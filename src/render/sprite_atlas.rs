@@ -23,6 +23,7 @@
 
 use crate::util::time::Instant;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::assets::asset_manager::AssetManager;
 use crate::assets::mix_archive::SharedBytes;
@@ -1412,6 +1413,8 @@ struct RenderedShpSprite {
     shp: SharedBytes,
     source_digest: [u8; 32],
     frame: usize,
+    /// Decoded on the raster worker before the render-thread upload.
+    indices: Option<Arc<[u8]>>,
     width: u32,
     height: u32,
     /// Offset from cell center to top-left of sprite.
@@ -1430,9 +1433,10 @@ impl RenderedShpSprite {
     }
 
     /// Palette indices of the stored frame rectangle, without canvas padding.
-    fn indices(&self) -> Vec<u8> {
-        ShpFile::decode_frame(&self.shp, self.frame)
-            .expect("a rendered sprite's SHP decoded whole when it was rendered")
+    fn indices(&self) -> &[u8] {
+        self.indices
+            .as_deref()
+            .expect("a rendered sprite must be decoded before atlas publication")
     }
 }
 
@@ -3077,6 +3081,9 @@ impl ShpRasterWork {
         } = self;
         let mut rendered: Vec<RenderedShpSprite> = Vec::with_capacity(keys.len());
         let mut unrenderable: Vec<ShpSpriteKey> = Vec::new();
+        // Decode palette indices on this worker, not while the render thread
+        // publishes the finished atlas. Palette aliases share the same bytes.
+        let mut decoded_indices: HashMap<ShpPhysicalFrame, Arc<[u8]>> = HashMap::new();
         // Only the current type's decoded file is held.
         let mut decoded: Option<(usize, Option<ShpSource>)> = None;
         for raster in keys {
@@ -3102,7 +3109,18 @@ impl ShpRasterWork {
                     )
                 });
             match sprite {
-                Some(sprite) => rendered.push(sprite),
+                Some(mut sprite) => {
+                    let indices = decoded_indices
+                        .entry(sprite.physical_frame())
+                        .or_insert_with(|| {
+                            Arc::from(
+                                ShpFile::decode_frame(&sprite.shp, sprite.frame)
+                                    .expect("a rendered sprite's SHP decoded whole when it was rendered"),
+                            )
+                        });
+                    sprite.indices = Some(Arc::clone(indices));
+                    rendered.push(sprite);
+                }
                 None if raster.required => {
                     return ShpRasterOutput(ShpRaster::Abandoned(format!(
                         "bound cell-drawer animation [{}] frame {} failed SHP rendering",
@@ -3740,6 +3758,7 @@ fn render_shp_frame(
         shp: source.data.clone(),
         source_digest: source.source_digest,
         frame: frame_idx,
+        indices: None,
         width: fw,
         height: fh,
         offset_x: offset_x + fx as f32,
@@ -3932,6 +3951,7 @@ fn render_harvest_overlay_frames(
             shp: source.data.clone(),
             source_digest: source.source_digest,
             frame: frame_idx,
+            indices: None,
             width: fw,
             height: fh,
             offset_x,
