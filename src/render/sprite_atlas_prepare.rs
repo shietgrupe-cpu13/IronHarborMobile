@@ -21,6 +21,46 @@ pub(crate) fn prepare_sprite_atlas(
     existing: Option<&SpriteAtlas>,
     interner: Option<&crate::sim::intern::StringInterner>,
 ) -> PreparedSpriteAtlas {
+    prepare_sprite_atlas_with_delta(
+        max_texture_dimension_2d,
+        entities,
+        asset_manager,
+        palette,
+        theater_ext,
+        theater_name,
+        rules,
+        art,
+        house_colors,
+        extra_building_types,
+        anim_remap_keys,
+        cell_drawer_type_ids,
+        additional_keys,
+        cell_palette,
+        existing,
+        interner,
+        None,
+    )
+}
+
+pub(crate) fn prepare_sprite_atlas_with_delta(
+    max_texture_dimension_2d: u32,
+    entities: &crate::sim::entity_store::EntityStore,
+    asset_manager: &AssetManager,
+    palette: &Palette,
+    theater_ext: &str,
+    theater_name: &str,
+    rules: Option<&RuleSet>,
+    art: Option<&ArtRegistry>,
+    house_colors: &HouseColorMap,
+    extra_building_types: &[&str],
+    anim_remap_keys: &HashSet<AnimRemapKey>,
+    cell_drawer_type_ids: &HashSet<String>,
+    additional_keys: &HashSet<ShpSpriteKey>,
+    cell_palette: Option<&Palette>,
+    existing: Option<&SpriteAtlas>,
+    interner: Option<&crate::sim::intern::StringInterner>,
+    delta_entities: Option<&[&crate::sim::game_entity::GameEntity]>,
+) -> PreparedSpriteAtlas {
     let started = Instant::now();
     let previous_atlas = existing;
 
@@ -30,11 +70,17 @@ pub(crate) fn prepare_sprite_atlas(
     let collected = |type_id: &str, color| {
         previous_atlas.is_some_and(|atlas| atlas.covers_object(type_id, color))
     };
-    let new_objects: HashSet<(String, HouseColorIndex)> =
+    let new_objects: HashSet<(String, HouseColorIndex)> = if let Some(changed) = delta_entities {
+        entity_pairs(changed.iter().copied(), house_colors, interner)
+            .filter(|&(type_id, color)| !collected(type_id, color))
+            .map(|(type_id, color)| (type_id.to_string(), color))
+            .collect()
+    } else {
         object_pairs(entities, house_colors, extra_building_types, interner)
             .filter(|&(type_id, color)| !collected(type_id, color))
             .map(|(type_id, color)| (type_id.to_string(), color))
-            .collect();
+            .collect()
+    };
     let new_remaps: HashSet<AnimRemapKey> = anim_remap_keys
         .iter()
         .filter(|remap| {
@@ -57,6 +103,7 @@ pub(crate) fn prepare_sprite_atlas(
         &new_objects,
         entities,
         interner,
+        delta_entities,
         asset_manager,
         theater_ext,
         theater_name,
@@ -1195,8 +1242,12 @@ pub(crate) fn prepare_sprite_atlas(
 
     // Step 2b: Render the harvest overlay frames once harvesters exist. Uses
     // anim.pal (effect palette) — no house color remap.
-    let load_harvest_overlay = !previous_atlas.is_some_and(|atlas| atlas.harvest_overlay_loaded)
-        && entities.values().any(|e| e.miner.is_some());
+    let has_harvester = delta_entities.map_or_else(
+        || entities.values().any(|entity| entity.miner.is_some()),
+        |changed| changed.iter().any(|entity| entity.miner.is_some()),
+    );
+    let load_harvest_overlay =
+        !previous_atlas.is_some_and(|atlas| atlas.harvest_overlay_loaded) && has_harvester;
     if load_harvest_overlay {
         raster.harvest_overlay = harvest_overlay_source(asset_manager);
     }

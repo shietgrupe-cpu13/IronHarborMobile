@@ -48,6 +48,7 @@ pub(crate) use loading::SpriteAtlasLoadingJob;
 #[path = "sprite_atlas_prepare.rs"]
 mod prepare;
 pub(crate) use prepare::prepare_sprite_atlas;
+pub(crate) use prepare::prepare_sprite_atlas_with_delta;
 
 /// Edge of a growth page: 16 MiB of newly needed physical frame indices.
 /// New palette/context aliases reuse their existing rectangles.
@@ -1265,17 +1266,25 @@ impl SpriteAtlas {
             .texture
             .as_ref()
             .map(|(texture, _)| texture.height());
+        let palette_upload_started = Instant::now();
         let palette_rows = self.palettes.upload(device, queue);
-        if old_rows
-            != self
-                .palettes
-                .texture
-                .as_ref()
-                .map(|(texture, _)| texture.height())
-        {
+        let palette_upload_ms = palette_upload_started.elapsed().as_secs_f64() * 1000.0;
+        let new_rows = self
+            .palettes
+            .texture
+            .as_ref()
+            .map(|(texture, _)| texture.height());
+        if old_rows != new_rows {
             // All resident pages keep their index planes/row IDs and bind the
             // replacement palette texture. Nothing needs repacking.
             let hd = self.hd.as_ref().and_then(Option::as_ref);
+            let resident_pages = self
+                .pages
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !self.picture_pages.contains(index))
+                .count();
+            let rebind_started = Instant::now();
             for (index, page) in self.pages.iter_mut().enumerate() {
                 if !self.picture_pages.contains(&index) && !hd.is_some_and(|hd| hd.is_page(index)) {
                     batch.rebind_indexed_palette(device, &mut page.texture, &palette_rows);
@@ -1284,6 +1293,16 @@ impl SpriteAtlas {
             if let Some(hd) = hd {
                 hd.rebind(device, batch, &mut self.pages, &palette_rows);
             }
+            let rebind_ms = rebind_started.elapsed().as_secs_f64() * 1000.0;
+            log::info!(
+                "SHP atlas palette texture resized: rows {} -> {}, {} registered palettes; upload {:.2} ms, rebind {:.2} ms across {} resident pages",
+                old_rows.unwrap_or(0),
+                new_rows.unwrap_or(0),
+                self.palettes.colors.len(),
+                palette_upload_ms,
+                rebind_ms,
+                resident_pages,
+            );
         }
         let (pages, growth_indices) = (&mut self.pages, &mut self.growth_indices);
         let (placed, unplaced) = atlas_growth::place_on_growth_pages(
@@ -1662,6 +1681,53 @@ impl<'r> EntityAtlasCoverage<'r> {
             frozen_keys: rules.map_or_else(HashSet::new, |rules| {
                 fogged_sprite_keys(
                     sim.fog().fogged_objects().values(),
+                    sim.interner(),
+                    rules,
+                    house_colors,
+                )
+            }),
+        }
+    }
+
+    /// Collect live changes while reusing rule and terrain coverage cached
+    /// for the match. Fog records are restricted to records added since the
+    /// previous check.
+    pub(crate) fn collect_changes_with_static(
+        sim: &crate::sim::world::Simulation,
+        rules: Option<&'r RuleSet>,
+        house_colors: &HouseColorMap,
+        anims: &[&crate::sim::anim_class::AnimObject],
+        records: &[&crate::sim::vision::FoggedObjectFootprintRecord],
+        static_coverage: &'r EntityAtlasStaticCoverage,
+    ) -> Self {
+        let mut extra_types: Vec<&str> = static_coverage
+            .extra_types
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if let Some(rules) = rules {
+            for image in sim.ext_module_images() {
+                if let Some(object) = rules.object(image)
+                    && !extra_types
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(&object.id))
+                {
+                    extra_types.push(&object.id);
+                }
+            }
+        }
+        Self {
+            extra_types,
+            anim_remap_keys: anim_remap_keys(
+                anims.iter().copied(),
+                sim.interner(),
+                house_colors,
+            )
+            .collect(),
+            cell_drawer_type_ids: static_coverage.cell_drawer_type_ids.clone(),
+            frozen_keys: rules.map_or_else(HashSet::new, |rules| {
+                fogged_sprite_keys(
+                    records.iter().copied(),
                     sim.interner(),
                     rules,
                     house_colors,
@@ -2420,6 +2486,7 @@ fn insert_new_object_keys(
     new_objects: &HashSet<(String, HouseColorIndex)>,
     entities: &crate::sim::entity_store::EntityStore,
     interner: Option<&crate::sim::intern::StringInterner>,
+    delta_entities: Option<&[&crate::sim::game_entity::GameEntity]>,
     asset_manager: &AssetManager,
     theater_ext: &str,
     theater_name: &str,
@@ -2427,16 +2494,29 @@ fn insert_new_object_keys(
     art: Option<&ArtRegistry>,
     mut pictures: Option<&mut PictureRoutes<'_>>,
 ) -> HashMap<(ShpImageKind, String), Option<ShpSource>> {
-    let categories: HashMap<&str, EntityCategory> = entities
-        .values()
-        .filter(|entity| !entity.is_voxel())
-        .map(|entity| {
-            (
-                interner.map_or("", |i| i.resolve(entity.type_ref())),
-                entity.category(),
-            )
-        })
-        .collect();
+    let categories: HashMap<&str, EntityCategory> = match delta_entities {
+        Some(objects) => objects
+            .iter()
+            .copied()
+            .filter(|entity| !entity.is_voxel())
+            .map(|entity| {
+                (
+                    interner.map_or("", |i| i.resolve(entity.type_ref())),
+                    entity.category(),
+                )
+            })
+            .collect(),
+        None => entities
+            .values()
+            .filter(|entity| !entity.is_voxel())
+            .map(|entity| {
+                (
+                    interner.map_or("", |i| i.resolve(entity.type_ref())),
+                    entity.category(),
+                )
+            })
+            .collect(),
+    };
     let mut sources = HashMap::new();
     let mut frame_sets: HashMap<&str, Vec<u16>> = HashMap::new();
     let water_images = ares_shp_water_image_types(rules);
@@ -2894,8 +2974,8 @@ impl<'a> PictureRoutes<'a> {
 /// 2. Renders the keys not yet resolved, decoding each type's SHP whole once
 ///    ([`ShpRasterWork`], which needs no simulation, Rules or asset manager).
 /// 3. Packs them into new pages at map load, onto growth pages afterwards.
-///    Each upload band decodes its sprites' frames again, so the build never
-///    holds every sprite's pixels at once.
+///    Live growth decodes frames on its raster worker and shares index buffers
+///    between aliases of the same physical frame.
 ///
 /// Returns None if no sprite entities exist or all fail to load.
 ///

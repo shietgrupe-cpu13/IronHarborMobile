@@ -4118,6 +4118,19 @@ fn the_atlas_check_asks_for_the_full_check_only_for_an_uncovered_look() {
 
     sim.change_owner(rifleman, russians);
     check.note(sim.take_looks());
+    let (changed, anims, frozen) = check
+        .changed_inputs(&sim, &colors)
+        .expect("an ordinary uncovered look has an incremental input set");
+    assert_eq!(
+        changed
+            .iter()
+            .map(|object| object.stable_id())
+            .collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([rifleman]),
+        "incremental atlas prep should receive changed object IDs only"
+    );
+    assert!(anims.is_empty());
+    assert!(frozen.is_empty());
     assert!(finds_miss(&check, &sim, &colors));
 }
 
