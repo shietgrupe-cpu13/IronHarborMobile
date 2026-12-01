@@ -1397,13 +1397,11 @@ fn separate_physical_frames(
     })
 }
 
-/// Intermediate rendered sprite before atlas packing.
+/// Intermediate sprite prepared for atlas packing.
 ///
-/// It names its frame instead of holding the pixels, so the sprites waiting
-/// for the pack hold none: each band decodes its sprites' frames as it is
-/// uploaded ([`RenderedShpSprite::indices`]). The shared physical file pins
-/// the resolver's selected storage without borrowing the process AssetManager
-/// or copying its bytes; CPU preparation can therefore outlive that lease.
+/// The raster worker decodes palette indices once per physical SHP frame.
+/// Palette aliases share those bytes, which remain alive until upload. The
+/// shared file pins the selected source for this batch.
 struct RenderedShpSprite {
     key: ShpSpriteKey,
     /// The atlas palette row its indices resolve through ([`ShpPalettes`]).
@@ -3115,7 +3113,9 @@ impl ShpRasterWork {
                         .or_insert_with(|| {
                             Arc::from(
                                 ShpFile::decode_frame(&sprite.shp, sprite.frame)
-                                    .expect("a rendered sprite's SHP decoded whole when it was rendered"),
+                                    .expect(
+                                        "a rendered sprite's SHP decoded whole when it was rendered",
+                                    ),
                             )
                         });
                     sprite.indices = Some(Arc::clone(indices));
