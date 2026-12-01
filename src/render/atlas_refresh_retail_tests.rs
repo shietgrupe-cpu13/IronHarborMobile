@@ -316,6 +316,7 @@ fn retail_atlas_refresh_costs() {
                 max_texture_dimension_2d,
             },
             sprites.as_ref(),
+            None,
         );
     };
     let grow = |growth: &mut EntityAtlasGrowth,
