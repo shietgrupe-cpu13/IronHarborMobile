@@ -11,7 +11,13 @@ dependencies {
     implementation(project(":vera-activity"))
     testImplementation("junit:junit:4.13.2")
     testImplementation("androidx.test:core:1.6.1")
-    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
 }
 
 // versionName reads the Cargo package version, so the APK and the binary inside
@@ -24,8 +30,8 @@ val veraVersionName: String = rootProject.file("../Cargo.toml")
     .first { it.trimStart().startsWith("version = ") }
     .substringAfter('"')
     .substringBefore('"')
-val veraVersionCode = 288
-val veraBuildLabel = "B81-MIGRATION"
+val veraVersionCode = 295
+val veraBuildLabel = "B88-ENGINE-RESTORE"
 
 android {
     // Not org.vera20k: the library owns that namespace (and its R class).
@@ -91,6 +97,10 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
     }
 
     packaging {

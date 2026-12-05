@@ -9,6 +9,8 @@ import android.content.Intent
 import android.content.ClipData
 import android.content.pm.PackageManager
 import android.graphics.Typeface
+import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.media.MediaMetadataRetriever
@@ -29,6 +31,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -63,6 +66,7 @@ class LauncherActivity : Activity() {
         MAPS("Maps", R.drawable.ic_ih_maps),
         MUSIC("Music", R.drawable.ic_ih_music),
         DIAGNOSTICS("Diagnostics", R.drawable.ic_ih_diagnostics),
+        ABOUT("About", R.drawable.ic_ih_list),
     }
 
     private companion object {
@@ -75,11 +79,11 @@ class LauncherActivity : Activity() {
         const val REQUEST_PICK_MUSIC_FOLDER = 0x5654
         const val REQUEST_EXPORT_HUD = 0x564e
         const val REQUEST_IMPORT_HUD = 0x564f
+        const val REQUEST_PROFILE_ART = 0x5655
         const val REQUIRED_FREE_BYTES = 1700L shl 20
         const val PROGRESS_STEP_BYTES = 16L shl 20
         const val ARES_RELEASE_URL = "https://raw.githubusercontent.com/Ares-Developers/Ares-release/4a4c4a247e61b5d5429113e7cb600423f4039abb/ares.mix"
         const val ARES_RELEASE_SHA256 = "1fdaa7ece6f079f92c4b4d7d7ce55fa7eeea6fa30c80119a31037315d18d6bb1"
-
         init {
             System.loadLibrary("vera20k_android")
         }
@@ -142,6 +146,11 @@ class LauncherActivity : Activity() {
     private var importNote: String? = null
     private var storageNote: String? = null
     private var gameWasLaunched = false
+    private var cachedHeroBitmap: Bitmap? = null
+    private var deploymentProfiles = emptyList<DeploymentProfile>()
+    private var activeDeploymentId: String? = null
+    private var selectedTheme = "crimson"
+    private var launcherCatalogLoaded = false
 
     private external fun nativeConfigForImport(directory: String, filesDirectory: String): String
     private external fun nativeConfigForSelection(modName: String, profile: String, filesDirectory: String): String
@@ -155,6 +164,11 @@ class LauncherActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        deploymentProfiles = DeploymentProfiles.load(this)
+        activeDeploymentId = DeploymentProfiles.activeId(this)
+        selectedTheme = getSharedPreferences("ironharbor_appearance", MODE_PRIVATE)
+            .getString("theme", "crimson")?.takeIf { it in setOf("crimson", "azure", "amber", "midnight", "arctic") } ?: "crimson"
+        applyLauncherSystemColors()
         page = savedInstanceState?.getString("launcher_page")?.let { value ->
             Page.entries.firstOrNull { it.name == value }
         } ?: Page.HOME
@@ -318,6 +332,18 @@ class LauncherActivity : Activity() {
             if (requestCode == REQUEST_EXPORT_HUD) exportHudLayout(uri) else importHudLayout(uri)
             return
         }
+        if (requestCode == REQUEST_PROFILE_ART) {
+            val uri = if (resultCode == RESULT_OK) data?.data else null
+            val profileId = getSharedPreferences("ironharbor_deployments", MODE_PRIVATE).getString("pending_art_profile", null)
+            if (uri != null && profileId != null) {
+                runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                deploymentProfiles = deploymentProfiles.map { if (it.id == profileId) it.copy(artworkUri = uri.toString()) else it }
+                saveDeploymentProfiles()
+                Toast.makeText(this, "Profile artwork saved.", Toast.LENGTH_SHORT).show()
+            }
+            renderPage()
+            return
+        }
         if (requestCode != REQUEST_PICK_GAME) return
         val tree = if (resultCode == RESULT_OK) data?.data else null
         if (tree == null) {
@@ -343,10 +369,8 @@ class LauncherActivity : Activity() {
         val baseTop = dp(12)
         val baseRight = dp(20)
         val baseBottom = dp(8)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val root = FrameLayout(this).apply {
             setBackgroundColor(color(R.color.launcher_background))
-            setPadding(baseLeft, baseTop, baseRight, baseBottom)
         }
         root.setOnApplyWindowInsetsListener { view, insets ->
             val safeInsets = android.graphics.Rect()
@@ -372,57 +396,67 @@ class LauncherActivity : Activity() {
             )
             insets
         }
+        val shell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(shell, FrameLayout.LayoutParams(-1, -1))
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(2), dp(4), dp(8))
+            setPadding(dp(2), dp(2), dp(2), dp(7))
         }
         val logo = ImageView(this).apply {
             setImageResource(R.mipmap.iron_harbor_beacon_logo)
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = "Iron Harbor Mobile app icon"
         }
-        header.addView(logo, LinearLayout.LayoutParams(dp(52), dp(52)))
+        header.addView(logo, LinearLayout.LayoutParams(dp(44), dp(44)))
         val brand = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), 0, dp(8), 0)
         }
-        brand.addView(text("IRON HARBOR", 18, R.color.launcher_text, bold = true, tracking = 0.08f))
-        brand.addView(text("MOBILE COMMAND   /   ${appVersion()}", 10, R.color.launcher_muted, tracking = 0.06f))
+        brand.addView(text("IRON HARBOR", 16, R.color.launcher_text, bold = true, tracking = 0.08f))
+        brand.addView(text("FLEET COMMAND", 9, R.color.launcher_muted, tracking = 0.11f))
         header.addView(brand, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        header.addView(text("GPLv3", 11, R.color.launcher_accent, bold = true, tracking = 0.08f))
-        root.addView(header)
-
-        val compactNavigation = resources.configuration.screenWidthDp < 600
-        val navScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            clipToPadding = false
-            isFillViewport = compactNavigation
+        val buildBadge = text(appVersion(), 10, R.color.launcher_accent, bold = true, tracking = 0.02f).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(40)
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            background = rounded(color(R.color.launcher_surface_alt), color(R.color.launcher_border), 14)
+            contentDescription = "Build version ${appVersion()}"
         }
-        tabs = LinearLayout(this).apply {
-            orientation = if (compactNavigation) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-        }
-        navScroll.addView(
-            tabs,
-            ViewGroup.LayoutParams(if (compactNavigation) -1 else -2, -2),
-        )
-        root.addView(navScroll, LinearLayout.LayoutParams(-1, dp(if (compactNavigation) 100 else 48)))
+        header.addView(buildBadge)
+        shell.addView(header)
 
         pageScroll = ScrollView(this).apply {
             isFillViewport = true
             clipToPadding = false
-            setPadding(0, dp(8), 0, dp(12))
+            setPadding(0, dp(4), 0, dp(84))
+            contentDescription = "Launcher content"
         }
         val centered = FrameLayout(this)
         pageBody = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(2), dp(2), dp(2), dp(20))
+            setPadding(dp(2), dp(2), dp(2), dp(18))
         }
-        val maxWidth = minOf(dp(960), resources.displayMetrics.widthPixels - dp(44))
+        val maxWidth = minOf(dp(1040), resources.displayMetrics.widthPixels - dp(36)).coerceAtLeast(dp(280))
         centered.addView(pageBody, FrameLayout.LayoutParams(maxWidth, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         pageScroll.addView(centered)
-        root.addView(pageScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        shell.addView(pageScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val commandHub = ImageView(this).apply {
+            setImageResource(R.mipmap.iron_harbor_beacon_logo)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "Open Fleet Command hub"
+            isFocusable = true
+            isClickable = true
+            background = rounded(color(R.color.launcher_surface_alt), color(R.color.launcher_accent), 40)
+            clipToOutline = true
+            elevation = dp(10).toFloat()
+            setOnClickListener { showCommandHub() }
+        }
+        root.addView(commandHub, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(0, 0, dp(20), dp(18))
+        })
         setContentView(root)
         // Accessing Window.insetsController before setContentView can dereference
         // a missing DecorView on Android 16. The launcher must first install its
@@ -446,9 +480,10 @@ class LauncherActivity : Activity() {
     private fun renderPage() {
         if (!::pageBody.isInitialized) return
         val pageChanged = lastRenderedPage != page
-        renderTabs()
         pageBody.animate().cancel()
-        pageBody.alpha = 0.72f
+        val appearance = getSharedPreferences("ironharbor_appearance", MODE_PRIVATE)
+        val reduceMotion = appearance.getBoolean("reduced_motion", false) || appearance.getBoolean("low_power_ui", false)
+        pageBody.alpha = if (pageChanged && !reduceMotion) 0.72f else 1f
         pageBody.removeAllViews()
         when (page) {
             Page.HOME -> renderHome()
@@ -459,10 +494,11 @@ class LauncherActivity : Activity() {
             Page.MAPS -> renderMaps()
             Page.MUSIC -> renderMusic()
             Page.DIAGNOSTICS -> renderDiagnostics()
+            Page.ABOUT -> renderAbout()
         }
         lastRenderedPage = page
         if (pageChanged) pageScroll.post { pageScroll.scrollTo(0, 0) }
-        pageBody.animate().alpha(1f).setDuration(140).start()
+        if (pageChanged && !reduceMotion) pageBody.animate().alpha(1f).setDuration(140).start()
     }
 
     private fun renderTabs() {
@@ -518,101 +554,390 @@ class LauncherActivity : Activity() {
     }
 
     private fun renderHome() {
-        val hero = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(20), dp(14), dp(20))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(color(R.color.launcher_surface_alt), color(R.color.launcher_surface), color(R.color.launcher_background)),
-            ).apply {
-                cornerRadius = dp(22).toFloat()
-                setStroke(dp(1), color(R.color.launcher_border))
-            }
+        ensureDeploymentProfiles()
+        val heroHeight = when {
+            resources.configuration.screenHeightDp < 520 -> 176
+            resources.configuration.screenWidthDp >= 700 -> 300
+            else -> 244
         }
-        val heroCopy = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        heroCopy.addView(kicker("INDEPENDENT MOBILE CLIENT  /  ${appVersion()}"))
-        heroCopy.addView(text("IRON HARBOR\nFIELD COMMAND", 27, R.color.launcher_text, bold = true, tracking = 0.025f))
-        heroCopy.addView(text("Based on YuriPlanet VERA20K", 13, R.color.launcher_muted), margin(top = 6))
-        hero.addView(heroCopy, LinearLayout.LayoutParams(0, -2, 1f))
+        val hero = FrameLayout(this).apply {
+            background = rounded(color(R.color.launcher_surface), color(R.color.launcher_border), 22)
+            clipToOutline = true
+            contentDescription = "Cinematic Iron Harbor fleet command banner"
+        }
         hero.addView(ImageView(this).apply {
-            setImageResource(R.mipmap.iron_harbor_beacon_logo)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = "Iron Harbor beacon and harbor gate emblem"
-        }, LinearLayout.LayoutParams(dp(92), dp(92)))
-        pageBody.addView(hero, margin(bottom = 14))
-        pageBody.addView(text(
-            "Your legally obtained game files stay on this device and are never bundled with the app.",
-            14,
-            R.color.launcher_muted,
-        ), margin(bottom = 14))
-
-        val stateCard = card()
-        val ready = installation.ready
-        stateCard.addView(kicker(if (ready) "INSTALLATION READY" else "SETUP REQUIRED", if (ready) R.color.launcher_accent else R.color.launcher_warning))
-        stateCard.addView(text(
-            if (ready && installation.iniProfile == "ra2") "Red Alert 2 files detected"
-            else if (ready) "Yuri's Revenge files detected" else "Add your own game files",
-            19,
-            R.color.launcher_text,
-            bold = true,
-        ))
-        stateCard.addView(text(
-            if (ready) installation.configuredDirectory?.absolutePath.orEmpty()
-            else if (installation.iniProfile == "ra2") "The launcher checks the configured folder for ra2.mix."
-            else "The launcher checks the engine's configured folder for ra2.mix and ra2md.mix.",
-            12,
-            R.color.launcher_muted,
-        ), margin(top = 5))
-        stateCard.addView(text(
-            "Play will use: ${modCatalog.selectedMod ?: "Vanilla Yuri's Revenge"}  /  ${modCatalog.profile.title} profile",
-            13,
-            if (modCatalog.containsSelectedMod()) R.color.launcher_accent else R.color.launcher_warning,
-            bold = true,
-        ), margin(top = 9))
-        if (!modCatalog.containsSelectedMod()) {
-            stateCard.addView(text(
-                "The selected mod folder is missing. Choose another mod before starting.",
-                12,
-                R.color.launcher_warning,
-            ), margin(top = 4))
+            setImageBitmap(cinematicHeroBitmap())
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = null
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, FrameLayout.LayoutParams(-1, -1))
+        hero.addView(View(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0xF2080F16.toInt(), 0xA5080F16.toInt(), 0x12080F16))
+        }, FrameLayout.LayoutParams(-1, -1))
+        val heroCopy = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.BOTTOM
+            setPadding(dp(20), dp(18), dp(20), dp(18))
         }
-        pageBody.addView(stateCard, margin(bottom = 12))
+        heroCopy.addView(kicker("FLEET COMMAND   /   MOBILE OPERATIONS"))
+        heroCopy.addView(text("COMMAND\nDECK", 32, R.color.launcher_text, bold = true, tracking = 0.035f))
+        heroCopy.addView(text("Set your deployment. Enter the theater.", 13, R.color.launcher_text), margin(top = 5))
+        hero.addView(heroCopy, FrameLayout.LayoutParams(-1, -1))
+        pageBody.addView(hero, LinearLayout.LayoutParams(-1, dp(heroHeight)).apply { bottomMargin = dp(14) })
 
-        playButton = actionButton(if (validatingLaunch) "CHECKING GAME FILES..." else "START GAME", primary = true) {
+        val quick = card()
+        quick.orientation = LinearLayout.VERTICAL
+        quick.addView(kicker("SAVED DEPLOYMENTS"))
+        quick.addView(text("Quick launch", 20, R.color.launcher_text, bold = true))
+        val shortcuts = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
+            setPadding(0, dp(8), 0, dp(2))
+            contentDescription = "Pinned deployment shortcuts"
+        }
+        val shortcutRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        deploymentProfiles.filter { it.pinned }.forEach { profile ->
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(5), dp(2), dp(11), dp(2))
+            }
+            val icon = ImageView(this).apply {
+                val defaultIcon = if (profile.modName?.contains("mental", true) == true) R.drawable.profile_mental_omega else R.drawable.profile_vanilla_yr
+                setImageResource(defaultIcon)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = "Select ${profile.name} deployment"
+                background = rounded(color(R.color.launcher_surface_alt), color(if (profile.id == activeDeploymentId) R.color.launcher_accent else R.color.launcher_border), 40)
+                clipToOutline = true
+                isFocusable = true
+                isClickable = true
+                setOnClickListener { applyDeploymentProfile(profile) }
+                profile.artworkUri?.let { uri -> loadDeploymentArtwork(this, profile.id, uri) }
+            }
+            item.addView(icon, LinearLayout.LayoutParams(dp(64), dp(64)))
+            item.addView(text(profile.name, 11, if (profile.id == activeDeploymentId) R.color.launcher_accent else R.color.launcher_muted, bold = profile.id == activeDeploymentId).apply {
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = dp(92)
+            }, LinearLayout.LayoutParams(dp(92), -2).apply { topMargin = dp(5) })
+            shortcutRow.addView(item)
+        }
+        val addShortcut = TextView(this).apply {
+            text = "+"
+            textSize = 29f
+            gravity = Gravity.CENTER
+            setTextColor(color(R.color.launcher_accent))
+            contentDescription = "Create a deployment profile"
+            background = rounded(color(R.color.launcher_surface_alt), color(R.color.launcher_border), 40)
+            isFocusable = true
+            setOnClickListener { showDeploymentEditor(null) }
+        }
+        shortcutRow.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(addShortcut, LinearLayout.LayoutParams(dp(64), dp(64)))
+            addView(text("New profile", 11, R.color.launcher_muted).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(dp(92), -2).apply { topMargin = dp(5) })
+        })
+        shortcuts.addView(shortcutRow)
+        quick.addView(shortcuts)
+        pageBody.addView(quick, margin(bottom = 12))
+
+        val selected = deploymentProfiles.firstOrNull { it.id == activeDeploymentId }
+        val selection = card()
+        selection.addView(kicker("SELECTED DEPLOYMENT"))
+        selection.addView(text(selected?.name ?: "Current configuration", 20, R.color.launcher_text, bold = true))
+        selection.addView(text(
+            "${selected?.modName?.let(::File)?.name ?: "Vanilla Yuri's Revenge"}   /   ${selected?.let { profileIniTitle(it.iniProfile) } ?: modCatalog.profile.title}   /   Ares ${selected?.aresMode ?: aresSetting}",
+            12, R.color.launcher_muted,
+        ), margin(top = 4, bottom = 8))
+        selection.addView(actionButton("MANAGE PROFILES", false) { page = Page.MODS; renderPage() }, margin(bottom = 7))
+        playButton = actionButton(
+            when { validatingLaunch -> "CHECKING GAME FILES…"; installation.ready -> "LAUNCH GAME"; else -> "LOCATE GAME FILES" },
+            primary = true,
+        ) {
             if (validatingLaunch) return@actionButton
-            if (installation.ready) launchGame() else {
-                importNote = "Locate your game folder before launching."
-                page = Page.FILES
+            if (installation.ready) launchGame() else { page = Page.FILES; renderPage() }
+        }
+        playButton.isEnabled = (installation.ready || !validatingLaunch) && !importing && !launchGate.isPending
+        selection.addView(playButton)
+        if (validatingLaunch) {
+            selection.addView(ProgressBar(this).apply { isIndeterminate = true }, margin(top = 7))
+            selection.addView(actionButton("CANCEL STARTUP CHECK", false) { launchCancellationRequested = true; renderPage() }, margin(top = 6))
+        }
+        pageBody.addView(selection)
+    }
+
+    private fun ensureDeploymentProfiles() {
+        if (!launcherCatalogLoaded) return
+        if (deploymentProfiles.isNotEmpty()) {
+            if (activeDeploymentId !in deploymentProfiles.map { it.id }) {
+                activeDeploymentId = deploymentProfiles.firstOrNull {
+                    it.modName == modCatalog.selectedMod && it.iniProfile == modCatalog.profile.configValue
+                }?.id
+                DeploymentProfiles.setActive(this, activeDeploymentId)
+            }
+            return
+        }
+        val current = DeploymentProfile(
+            id = java.util.UUID.randomUUID().toString(),
+            name = if (modCatalog.profile == LauncherIniProfile.RA2) "Vanilla YR · RA2" else "Vanilla YR",
+            modName = modCatalog.selectedMod,
+            iniProfile = modCatalog.profile.configValue,
+            aresMode = if (modCatalog.selectedMod == null) "Off" else aresSetting,
+            pinned = true,
+        )
+        val mentalOmega = modCatalog.installedMods.firstOrNull {
+            it.contains("mentalomega", ignoreCase = true) || it.contains("mental omega", ignoreCase = true)
+        }?.let { mod -> DeploymentProfile(
+            java.util.UUID.randomUUID().toString(), "Mental Omega", mod, "auto", "Auto", true,
+        ) }
+        deploymentProfiles = listOfNotNull(current, mentalOmega)
+        activeDeploymentId = current.id
+        saveDeploymentProfiles()
+    }
+
+    private fun cinematicHeroBitmap(): Bitmap? {
+        cachedHeroBitmap?.let { return it }
+        val options = BitmapFactory.Options().apply {
+            // A 720×480 decode already covers a compact 360 dp window at 2× density.
+            // Wider windows retain the source resolution for crisp expanded layouts.
+            inSampleSize = if (resources.configuration.screenWidthDp < 700) 2 else 1
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        return runCatching { BitmapFactory.decodeResource(resources, R.drawable.fleet_command_hero, options) }
+            .getOrNull()
+            .also { cachedHeroBitmap = it }
+    }
+
+    private fun saveDeploymentProfiles() {
+        DeploymentProfiles.save(this, deploymentProfiles)
+        DeploymentProfiles.setActive(this, activeDeploymentId)
+    }
+
+    private fun profileIniTitle(value: String) = runCatching {
+        LauncherIniProfile.fromConfig(value).title
+    }.getOrDefault("Auto-detect INI roots")
+
+    private fun applyDeploymentProfile(profile: DeploymentProfile) {
+        if (profile.modName != null && modCatalog.installedMods.none { it.equals(profile.modName, true) }) {
+            Toast.makeText(this, "${profile.name}: mod folder is not installed or accessible.", Toast.LENGTH_LONG).show()
+            page = Page.MODS
+            renderPage()
+            return
+        }
+        val ini = runCatching { LauncherIniProfile.fromConfig(profile.iniProfile) }.getOrElse {
+            Toast.makeText(this, "This profile has an unsupported INI configuration.", Toast.LENGTH_LONG).show()
+            return
+        }
+        applyModSelection(profile.modName, ini, deployment = profile)
+    }
+
+    private fun showDeploymentEditor(existing: DeploymentProfile?) {
+        val id = existing?.id ?: java.util.UUID.randomUUID().toString()
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(6))
+        }
+        val title = text(if (existing == null) "New deployment" else "Edit deployment", 21, R.color.launcher_text, bold = true)
+        content.addView(title, margin(bottom = 8))
+        val name = EditText(this).apply {
+            setSingleLine(true)
+            hint = "Deployment name"
+            setText(existing?.name.orEmpty())
+            minHeight = dp(52)
+            setTextColor(color(R.color.launcher_text))
+            setHintTextColor(color(R.color.launcher_muted))
+            background = rounded(color(R.color.launcher_surface_alt), color(R.color.launcher_border), 12)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            contentDescription = "Deployment profile name"
+        }
+        content.addView(name, margin(bottom = 6))
+        val modOptions = listOf("Vanilla Yuri's Revenge") + modCatalog.installedMods
+        val modSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@LauncherActivity, android.R.layout.simple_spinner_dropdown_item, modOptions)
+            setSelection(modOptions.indexOfFirst { option ->
+                if (option == "Vanilla Yuri's Revenge") existing?.modName == null
+                else option.equals(existing?.modName, true)
+            }.coerceAtLeast(0), false)
+            contentDescription = "Deployment data mod"
+        }
+        content.addView(text("Data mod", 13, R.color.launcher_accent, bold = true), margin(top = 4))
+        content.addView(modSpinner, margin(bottom = 4))
+        val iniOptions = listOf(LauncherIniProfile.YR, LauncherIniProfile.RA2, LauncherIniProfile.AUTO, LauncherIniProfile.MO)
+        val iniSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@LauncherActivity, android.R.layout.simple_spinner_dropdown_item, iniOptions.map { it.title })
+            setSelection(iniOptions.indexOfFirst { it.configValue == existing?.iniProfile }.coerceAtLeast(0), false)
+            contentDescription = "Deployment INI profile"
+        }
+        content.addView(text("INI root profile", 13, R.color.launcher_accent, bold = true), margin(top = 4))
+        content.addView(iniSpinner, margin(bottom = 4))
+        content.addView(text("Vanilla YR can use the Red Alert 2 INI family here. This does not create a separate RA2 mod shortcut.", 12, R.color.launcher_muted), margin(bottom = 4))
+        val aresOptions = listOf("Auto", "On", "Off")
+        val aresSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@LauncherActivity, android.R.layout.simple_spinner_dropdown_item, aresOptions)
+            setSelection(aresOptions.indexOf(existing?.aresMode ?: if (modSpinner.selectedItemPosition == 0) "Off" else "Auto").coerceAtLeast(0), false)
+            contentDescription = "Deployment Ares configuration"
+        }
+        content.addView(text("Ares configuration", 13, R.color.launcher_accent, bold = true), margin(top = 4))
+        content.addView(aresSpinner, margin(bottom = 4))
+        content.addView(text("Ares mode is saved per deployment. Vanilla YR always stays isolated from the shared Ares archive.", 12, R.color.launcher_muted), margin(bottom = 4))
+        val pinned = CheckBox(this).apply {
+            text = "Pin to home quick launch"
+            isChecked = existing?.pinned ?: true
+            minHeight = dp(48)
+            setTextColor(color(R.color.launcher_text))
+            contentDescription = "Pin deployment to home quick launch"
+        }
+        content.addView(pinned)
+        val scroll = ScrollView(this).apply { isFillViewport = false; addView(content) }
+        val dialog = AlertDialog.Builder(this).setView(scroll).setNegativeButton("Cancel", null).setPositiveButton("Save profile", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val profileName = name.text.toString().trim().take(48)
+                if (profileName.isBlank()) {
+                    name.error = "Enter a deployment name"
+                    return@setOnClickListener
+                }
+                val selectedMod = modOptions.getOrNull(modSpinner.selectedItemPosition)
+                    ?.takeUnless { it == "Vanilla Yuri's Revenge" }
+                val iniProfile = iniOptions.getOrNull(iniSpinner.selectedItemPosition) ?: LauncherIniProfile.YR
+                if (selectedMod == null && iniProfile == LauncherIniProfile.MO) {
+                    Toast.makeText(this, "Mental Omega INI roots require an installed mod.", Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                val profile = DeploymentProfile(
+                    id, profileName, selectedMod, iniProfile.configValue,
+                    aresOptions.getOrNull(aresSpinner.selectedItemPosition) ?: "Auto",
+                    pinned.isChecked, existing?.artworkUri,
+                )
+                deploymentProfiles = (deploymentProfiles.filterNot { it.id == id } + profile)
+                saveDeploymentProfiles()
                 renderPage()
+                dialog.dismiss()
+            }
+            dialog.window?.setLayout(
+                minOf(resources.displayMetrics.widthPixels - dp(32), dp(520)),
+                minOf(resources.displayMetrics.heightPixels - dp(112), dp(620)),
+            )
+        }
+        dialog.show()
+    }
+
+    private fun requestDeploymentArtwork(profile: DeploymentProfile) {
+        getSharedPreferences("ironharbor_deployments", MODE_PRIVATE).edit().putString("pending_art_profile", profile.id).apply()
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }, REQUEST_PROFILE_ART)
+    }
+
+    private fun loadDeploymentArtwork(view: ImageView, profileId: String, rawUri: String) {
+        view.tag = profileId
+        launcherIo.execute {
+            val bitmap = runCatching {
+                val uri = Uri.parse(rawUri)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                val sample = maxOf(1, Integer.highestOneBit(maxOf(bounds.outWidth, bounds.outHeight) / 160))
+                val options = BitmapFactory.Options().apply { inSampleSize = sample }
+                contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+            }.getOrNull()
+            if (bitmap != null) runOnUiThread {
+                if (!isFinishing && view.tag == profileId) view.setImageBitmap(bitmap)
+                else bitmap.recycle()
             }
         }
-        playButton.isEnabled = installation.ready && !importing && !validatingLaunch && !launchGate.isPending
-        pageBody.addView(playButton, margin(bottom = 10))
-        if (validatingLaunch) {
-            pageBody.addView(ProgressBar(this).apply { isIndeterminate = true }, margin(bottom = 6))
-            pageBody.addView(text("Checking paths and launcher configuration; archive indexing is performed once by the game engine after launch.", 12, R.color.launcher_muted), margin(bottom = 6))
-            pageBody.addView(actionButton("CANCEL STARTUP CHECK", primary = false) {
-                launchCancellationRequested = true
-                renderPage()
-            }, margin(bottom = 10))
-        }
-        pageBody.addView(actionButton("GAME FILES   /   IMPORT OR CHANGE", primary = false) {
-            page = Page.FILES
-            renderPage()
-        }, margin(bottom = 17))
+    }
 
-        val engine = card()
-        engine.addView(kicker("ENGINE STATUS"))
-        infoRow(engine, "Engine", "VERA20K ${appVersion()}")
-        infoRow(engine, "Renderer", "Engine-selected Android backend")
-        infoRow(engine, "Attribution", "YuriPlanet / VERA20K  /  GPLv3")
-        pageBody.addView(engine)
-        pageBody.addView(text(
-            "Unofficial community fork. Not affiliated with or endorsed by Electronic Arts.",
-            10,
-            R.color.launcher_muted,
-        ), margin(top = 14))
+    private fun showCommandHub() {
+        val dialog = AlertDialog.Builder(this).create()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(13), dp(16), dp(14))
+            background = rounded(color(R.color.launcher_surface), color(R.color.launcher_border), 24)
+        }
+        panel.addView(text("COMMAND HUB", 11, R.color.launcher_accent, bold = true, tracking = 0.14f), margin(bottom = 4))
+        panel.addView(text("Choose a station", 23, R.color.launcher_text, bold = true), margin(bottom = 10))
+        val entries = listOf(
+            Triple("Play", null, R.drawable.ic_ih_play),
+            Triple("Mods", Page.MODS, R.drawable.ic_ih_mods),
+            Triple("Maps", Page.MAPS, R.drawable.ic_ih_maps),
+            Triple("Music", Page.MUSIC, R.drawable.ic_ih_music),
+            Triple("Home", Page.HOME, R.mipmap.iron_harbor_beacon_logo),
+            Triple("Settings", Page.SETTINGS, R.drawable.ic_ih_settings),
+            Triple("Diagnostics", Page.DIAGNOSTICS, R.drawable.ic_ih_diagnostics),
+            Triple("Files", Page.FILES, R.drawable.ic_ih_files),
+            Triple("About", Page.ABOUT, R.drawable.ic_ih_list),
+        )
+        entries.chunked(3).forEachIndexed { rowIndex, rowItems ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            rowItems.forEachIndexed { col, entry ->
+                val (label, target, iconResource) = entry
+                val button = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    minimumHeight = dp(76)
+                    setPadding(dp(5), dp(7), dp(5), dp(7))
+                    background = rounded(color(R.color.launcher_surface_alt), color(R.color.launcher_border), 16)
+                    contentDescription = if (label == "Play") "Launch game" else "Open $label"
+                    isFocusable = true
+                    isClickable = true
+                    addView(ImageView(this@LauncherActivity).apply {
+                        setImageResource(iconResource)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        if (label != "Home") setColorFilter(color(if (label == "Play") R.color.launcher_accent else R.color.launcher_text))
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    }, LinearLayout.LayoutParams(dp(30), dp(30)))
+                    addView(text(label.uppercase(Locale.ROOT), 10, if (label == "Play") R.color.launcher_accent else R.color.launcher_text, bold = true),
+                        LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(3) })
+                    setOnClickListener {
+                        dialog.dismiss()
+                        if (label == "Play") {
+                            if (installation.ready) launchGame() else { page = Page.FILES; renderPage() }
+                        } else {
+                            page = target ?: Page.HOME
+                            renderPage()
+                        }
+                    }
+                }
+                val params = LinearLayout.LayoutParams(0, dp(76), 1f).apply {
+                    if (col > 0) leftMargin = dp(6)
+                }
+                row.addView(button, params)
+            }
+            if (rowItems.size < 3) repeat(3 - rowItems.size) { row.addView(View(this), LinearLayout.LayoutParams(0, dp(76), 1f)) }
+            panel.addView(row, LinearLayout.LayoutParams(-1, dp(76)).apply { if (rowIndex > 0) topMargin = dp(6) })
+        }
+        panel.addView(actionButton("CLOSE COMMAND HUB", false) { dialog.dismiss() }, margin(top = 9))
+        val hubScroll = ScrollView(this).apply {
+            isFillViewport = false
+            addView(panel, ViewGroup.LayoutParams(-1, -2))
+        }
+        dialog.setView(hubScroll)
+        dialog.setOnShowListener {
+            val width = minOf(resources.displayMetrics.widthPixels - dp(32), dp(520))
+            dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+            dialog.window?.setLayout(width, minOf(resources.displayMetrics.heightPixels - dp(96), dp(500)))
+        }
+        dialog.show()
+    }
+
+    private fun renderAbout() {
+        pageBody.addView(kicker("INFORMATION / 09"))
+        pageBody.addView(text("ABOUT IRON HARBOR", 28, R.color.launcher_text, bold = true))
+        pageBody.addView(text("Fleet Command V5 brings your game, deployment profiles and tools into one native Android command deck.", 15, R.color.launcher_muted), margin(top = 6, bottom = 14))
+        val about = card()
+        about.addView(kicker("BUILD INFORMATION"))
+        infoRow(about, "Version", appVersion())
+        infoRow(about, "Engine", "VERA20K / YuriPlanet")
+        infoRow(about, "Platform", "IronHarborMobile")
+        infoRow(about, "License", "GPLv3")
+        about.addView(text("Unofficial community fork. Not affiliated with or endorsed by Electronic Arts. Your legally obtained game files remain on this device and are never bundled with this application.", 13, R.color.launcher_muted), margin(top = 9))
+        pageBody.addView(about)
     }
 
     private fun renderFiles() {
@@ -720,6 +1045,8 @@ class LauncherActivity : Activity() {
             R.color.launcher_muted,
         ), margin(bottom = 14))
 
+        renderLauncherAppearance()
+
         val display = card()
         display.addView(kicker("DISPLAY & RENDERER"))
         val rendererValues = listOf("auto", "vulkan", "opengl")
@@ -810,6 +1137,66 @@ class LauncherActivity : Activity() {
         infoRow(audio, "Output", "Engine default; device volume controls")
         infoRow(audio, "Mixer settings", "No launcher control in this build")
         pageBody.addView(audio)
+    }
+
+    private fun renderLauncherAppearance() {
+        val prefs = getSharedPreferences("ironharbor_appearance", MODE_PRIVATE)
+        val appearance = card()
+        appearance.addView(kicker("FLEET COMMAND APPEARANCE"))
+        appearance.addView(text("Launcher theme", 18, R.color.launcher_text, bold = true))
+        appearance.addView(text("Choose one of five persistent command palettes.", 12, R.color.launcher_muted), margin(top = 3, bottom = 5))
+        val themes = listOf(
+            "crimson" to "Crimson Command", "azure" to "Azure Strike", "amber" to "Amber Industrial",
+            "midnight" to "Midnight Fleet", "arctic" to "Arctic Signal",
+        )
+        themes.forEach { (key, label) ->
+            val chosen = selectedTheme == key
+            val button = actionButton(if (chosen) "$label  /  ACTIVE" else "APPLY  /  $label", chosen) {
+                selectedTheme = key
+                prefs.edit().putString("theme", key).apply()
+                applyLauncherSystemColors()
+                renderPage()
+            }
+            button.contentDescription = "$label${if (chosen) ", selected" else ", apply theme"}"
+            appearance.addView(button, margin(top = 5))
+        }
+        val reduced = CheckBox(this).apply {
+            text = "Reduced motion"
+            isChecked = prefs.getBoolean("reduced_motion", false)
+            minHeight = dp(48)
+            setTextColor(color(R.color.launcher_text))
+            contentDescription = "Disable decorative launcher transitions"
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("reduced_motion", checked).apply()
+                renderPage()
+            }
+        }
+        appearance.addView(reduced, margin(top = 6))
+        appearance.addView(text("Decorative transitions only; gameplay and synchronization timing are unaffected.", 12, R.color.launcher_muted))
+        val lowPower = CheckBox(this).apply {
+            text = "Low-power interface effects"
+            isChecked = prefs.getBoolean("low_power_ui", false)
+            minHeight = dp(48)
+            setTextColor(color(R.color.launcher_text))
+            contentDescription = "Reduce launcher visual effects for lower-power devices"
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("low_power_ui", checked).apply()
+                renderPage()
+            }
+        }
+        appearance.addView(lowPower)
+        appearance.addView(text("Keeps the cinematic art static and reduces transitions while preserving launcher controls.", 12, R.color.launcher_muted))
+        appearance.addView(actionButton("TOUCH GESTURES & FLOATING HUD", false) {
+            page = Page.TOUCH
+            renderPage()
+        }, margin(top = 8))
+        pageBody.addView(appearance, margin(bottom = 12))
+    }
+
+    private fun applyLauncherSystemColors() {
+        window.statusBarColor = color(R.color.launcher_background)
+        window.navigationBarColor = color(R.color.launcher_background)
+        window.decorView.setBackgroundColor(color(R.color.launcher_background))
     }
     private fun renderTouch() {
         val controlPrefs = getSharedPreferences(TouchHudSettings.PREFS, MODE_PRIVATE)
@@ -1201,6 +1588,7 @@ class LauncherActivity : Activity() {
     private fun renderMods() {
         pageBody.addView(kicker("CONTENT PROFILES"))
         pageBody.addView(text("Mods", 30, R.color.launcher_text, bold = true))
+        renderDeploymentProfiles()
         val current = card()
         current.addView(kicker("ENGINE CONFIGURATION"))
         if (applyingModSelection) {
@@ -1359,6 +1747,66 @@ class LauncherActivity : Activity() {
         modImportNote?.let { note ->
             pageBody.addView(text(note, 13, R.color.launcher_muted), margin(top = 8))
         }
+    }
+
+    private fun renderDeploymentProfiles() {
+        val panel = card()
+        panel.addView(kicker("01 / SAVED CONFIGURATIONS"))
+        panel.addView(text("Deployment orders", 19, R.color.launcher_text, bold = true))
+        panel.addView(text("Each profile remembers its mod, INI roots and Ares mode independently. Pin orders to the home deck for one-tap selection.", 12, R.color.launcher_muted), margin(top = 4, bottom = 7))
+        panel.addView(actionButton("+ NEW DEPLOYMENT PROFILE", false) { showDeploymentEditor(null) }, margin(bottom = 5))
+        deploymentProfiles.forEachIndexed { index, profile ->
+            val entry = card().apply { setPadding(dp(12), dp(10), dp(12), dp(10)) }
+            val heading = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            val nameBlock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            nameBlock.addView(text(profile.name, 16, R.color.launcher_text, bold = true))
+            nameBlock.addView(text(
+                "${profile.modName?.let { File(it).name } ?: "Vanilla YR"}  ·  ${profileIniTitle(profile.iniProfile)}  ·  Ares ${profile.aresMode}${if (profile.pinned) "  ·  Pinned" else ""}",
+                11, R.color.launcher_muted,
+            ), margin(top = 2))
+            heading.addView(nameBlock, LinearLayout.LayoutParams(0, -2, 1f))
+            val artwork = ImageView(this).apply {
+                setImageResource(if (profile.modName?.contains("mental", true) == true) R.drawable.profile_mental_omega else R.drawable.profile_vanilla_yr)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = "${profile.name} icon"
+                clipToOutline = true
+                background = rounded(color(R.color.launcher_surface_alt), color(R.color.launcher_border), 32)
+                profile.artworkUri?.let { loadDeploymentArtwork(this, profile.id, it) }
+            }
+            heading.addView(artwork, LinearLayout.LayoutParams(dp(48), dp(48)))
+            entry.addView(heading)
+            val primaryRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            primaryRow.addView(actionButton(if (profile.id == activeDeploymentId) "SELECTED" else "USE ORDER", profile.id == activeDeploymentId) {
+                applyDeploymentProfile(profile)
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(5); topMargin = dp(7) })
+            primaryRow.addView(actionButton("EDIT", false) { showDeploymentEditor(profile) }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(5); topMargin = dp(7) })
+            entry.addView(primaryRow)
+            val secondaryRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            secondaryRow.addView(actionButton(if (profile.pinned) "UNPIN" else "PIN", false) {
+                deploymentProfiles = deploymentProfiles.map { if (it.id == profile.id) it.copy(pinned = !it.pinned) else it }
+                saveDeploymentProfiles(); renderPage()
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(5); topMargin = dp(5) })
+            secondaryRow.addView(actionButton("MOD ART", false) { requestDeploymentArtwork(profile) }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(5); rightMargin = dp(5); topMargin = dp(5) })
+            secondaryRow.addView(actionButton("DELETE", false) {
+                AlertDialog.Builder(this)
+                    .setTitle("Delete ${profile.name}?")
+                    .setMessage("This removes only the saved deployment profile. Installed game and mod files will stay in place.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Delete") { _, _ ->
+                        deploymentProfiles = deploymentProfiles.filterNot { it.id == profile.id }
+                        if (activeDeploymentId == profile.id) {
+                            activeDeploymentId = deploymentProfiles.firstOrNull {
+                                it.modName == modCatalog.selectedMod && it.iniProfile == modCatalog.profile.configValue
+                            }?.id
+                        }
+                        saveDeploymentProfiles()
+                        renderPage()
+                    }.show()
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(5); topMargin = dp(5) })
+            entry.addView(secondaryRow)
+            panel.addView(entry, margin(top = if (index == 0) 8 else 7))
+        }
+        pageBody.addView(panel, margin(bottom = 12))
     }
 
     private fun renderMaps() {
@@ -2095,6 +2543,7 @@ class LauncherActivity : Activity() {
                     Log.e("IronHarborLauncher", "Could not refresh installation and mod selection", error)
                     modCatalog = modCatalog.copy(configError = error.message ?: "Could not read launcher settings")
                 }
+                launcherCatalogLoaded = true
                 renderPage()
             }
         }
@@ -2197,6 +2646,10 @@ class LauncherActivity : Activity() {
         if (modCatalog.selectedMod == null) return
         try {
             aresSetting = nativeSetAresSetting(setting, requireSharedDataDirectory().absolutePath)
+            deploymentProfiles = deploymentProfiles.map { profile ->
+                if (profile.id == activeDeploymentId) profile.copy(aresMode = aresSetting) else profile
+            }
+            saveDeploymentProfiles()
             modSelectionNote = "Saved Ares $aresSetting. The engine reads it next launch; the running game was not changed."
             renderPage()
         } catch (error: Exception) {
@@ -2311,7 +2764,11 @@ class LauncherActivity : Activity() {
         dialog.show()
     }
 
-    private fun applyModSelection(modName: String?, profile: LauncherIniProfile?) {
+    private fun applyModSelection(
+        modName: String?,
+        profile: LauncherIniProfile?,
+        deployment: DeploymentProfile? = null,
+    ) {
         if (isFinishing || isDestroyed) return
         if (!installation.ready) {
             modSelectionNote = "Locate and verify a game installation before changing the mod or INI profile."
@@ -2346,6 +2803,7 @@ class LauncherActivity : Activity() {
             val timings = mutableListOf<String>()
             var stagedModMapCount: Int? = null
             var mapStageWarning: String? = null
+            var persistedCatalog: LauncherModCatalog? = null
             val selection = runCatching {
                 if (request != modSelectionGeneration.get()) throw java.util.concurrent.CancellationException("Superseded selection")
                 val nativeStarted = SystemClock.elapsedRealtime()
@@ -2358,6 +2816,10 @@ class LauncherActivity : Activity() {
                 if (request != modSelectionGeneration.get()) throw java.util.concurrent.CancellationException("Superseded selection")
                 val publishStarted = SystemClock.elapsedRealtime()
                 LauncherConfigPublisher.publish(dataDirectory, contents)
+                persistedCatalog = readModCatalog(dataDirectory)
+                if (deployment != null && deployment.modName != null) {
+                    aresSetting = nativeSetAresSetting(deployment.aresMode, dataDirectory.absolutePath)
+                }
                 timings += "config_publish_ms=${SystemClock.elapsedRealtime() - publishStarted}"
                 val preferenceStarted = SystemClock.elapsedRealtime()
                 val externalPath = modName?.takeIf {
@@ -2403,6 +2865,21 @@ class LauncherActivity : Activity() {
                 applyingModSelection = false
                 selection.fold(
                     onSuccess = {
+                        if (deployment != null) {
+                            aresSetting = if (deployment.modName == null) "Off" else deployment.aresMode
+                            activeDeploymentId = deployment.id
+                            DeploymentProfiles.setActive(this@LauncherActivity, deployment.id)
+                        } else if (activeDeploymentId != null && persistedCatalog?.configError == null) {
+                            val activeId = activeDeploymentId
+                            deploymentProfiles = deploymentProfiles.map { saved ->
+                                if (saved.id != activeId) saved else saved.copy(
+                                    modName = persistedCatalog?.selectedMod,
+                                    iniProfile = persistedCatalog?.profile?.configValue ?: saved.iniProfile,
+                                    aresMode = if (persistedCatalog?.selectedMod == null) "Off" else aresSetting,
+                                )
+                            }
+                            saveDeploymentProfiles()
+                        }
                         modSelectionNote = buildString {
                             append("Saved. Profile and mod selection completed in ${elapsed} ms. Archive indexing is deferred to game startup and runs once there.")
                             stagedModMapCount?.let { append(" $it temporary mod maps are in the unified Maps folder.") }
@@ -2419,6 +2896,7 @@ class LauncherActivity : Activity() {
                             modMapStagingNote = "Temporary mod-map sync failed: $mapStageWarning"
                         }
                         refreshInstallation()
+                        renderPage()
                     },
                     onFailure = { error ->
                         if (error !is java.util.concurrent.CancellationException) {
@@ -2973,6 +3451,27 @@ class LauncherActivity : Activity() {
         setMargins(0, dp(top), 0, dp(bottom))
     }
 
-    private fun color(id: Int) = getColor(id)
+    private fun color(id: Int): Int {
+        val role = when (id) {
+            R.color.launcher_background -> 0
+            R.color.launcher_surface -> 1
+            R.color.launcher_surface_alt -> 2
+            R.color.launcher_border -> 3
+            R.color.launcher_accent -> 4
+            R.color.launcher_accent_dark -> 5
+            R.color.launcher_text -> 6
+            R.color.launcher_muted -> 7
+            else -> -1
+        }
+        if (role < 0) return getColor(id)
+        val palette = when (selectedTheme) {
+            "azure" -> intArrayOf(0xFF07121B.toInt(), 0xFF0E1E2C.toInt(), 0xFF152E42.toInt(), 0xFF2E526B.toInt(), 0xFF51B7EF.toInt(), 0xFF267AA8.toInt(), 0xFFF1F7FC.toInt(), 0xFFABC0CF.toInt())
+            "amber" -> intArrayOf(0xFF17100A.toInt(), 0xFF24180D.toInt(), 0xFF382512.toInt(), 0xFF624323.toInt(), 0xFFE5A84E.toInt(), 0xFFAA6D28.toInt(), 0xFFFFF4E3.toInt(), 0xFFCDBA9A.toInt())
+            "midnight" -> intArrayOf(0xFF0C0A16.toInt(), 0xFF171226.toInt(), 0xFF251D3B.toInt(), 0xFF4A3B69.toInt(), 0xFFB49AFF.toInt(), 0xFF7857BE.toInt(), 0xFFF4F0FF.toInt(), 0xFFC1B8D6.toInt())
+            "arctic" -> intArrayOf(0xFF071617.toInt(), 0xFF0D2426.toInt(), 0xFF153638.toInt(), 0xFF2F686A.toInt(), 0xFF64DED6.toInt(), 0xFF328C8A.toInt(), 0xFFEEFFFD.toInt(), 0xFFA8D1CE.toInt())
+            else -> intArrayOf(0xFF100A10.toInt(), 0xFF1D1218.toInt(), 0xFF302027.toInt(), 0xFF59404A.toInt(), 0xFFF06A60.toInt(), 0xFFAB3C42.toInt(), 0xFFFFF3F0.toInt(), 0xFFD4B8B7.toInt())
+        }
+        return palette[role]
+    }
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 }

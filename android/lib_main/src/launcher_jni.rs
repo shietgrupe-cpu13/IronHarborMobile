@@ -78,6 +78,10 @@ fn launcher_config_for_selection(
     );
     Ok(contents)
 }
+// The B81 launcher already calls this two-argument config import bridge. Export it
+// with the JNI symbol name; without no_mangle the shipping library only contains
+// the unrelated one-argument VeraActivity import symbol.
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vera20k_LauncherActivity_nativeConfigForImport(
     mut env: jni::JNIEnv,
     _activity: JObject,

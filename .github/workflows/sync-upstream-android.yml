@@ -850,6 +850,30 @@ jobs:
             --locked --profile "$BUILD_PROFILE" -p vera20k-mappic \
             2>&1 | tee -a build-logs/rust-android-arm64.log
 
+      - name: Verify launcher JNI exports
+        shell: bash
+        run: |
+          set -euo pipefail
+          native=android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_android.so
+          symbols="$(readelf --dyn-syms -W "$native")"
+          for method in \
+            nativeConfigForImport \
+            nativeConfigForSelection \
+            nativeConfigForMod \
+            nativeValidateCurrentSelection \
+            nativeMapsDirectory \
+            nativeGetAresSetting \
+            nativeSetAresSetting \
+            nativeGetRenderer \
+            nativeSetRenderer; do
+            symbol="Java_org_vera20k_LauncherActivity_${method}"
+            grep -Fq "$symbol" <<<"$symbols" || {
+              echo "::error::Missing LauncherActivity JNI export: $symbol"
+              exit 1
+            }
+          done
+          echo "All LauncherActivity JNI methods resolve in the ARM64 engine library." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Report compiler cache statistics
         if: always() && steps.native-cache.outputs.cache-hit != 'true'
         run: sccache --show-stats || true
