@@ -865,57 +865,95 @@ class LauncherActivity : Activity() {
             background = rounded(color(R.color.launcher_surface), color(R.color.launcher_border), 24)
         }
         panel.addView(text("COMMAND HUB", 11, R.color.launcher_accent, bold = true, tracking = 0.14f), margin(bottom = 4))
-        panel.addView(text("Choose a station", 23, R.color.launcher_text, bold = true), margin(bottom = 10))
+        panel.addView(text("Choose a station", 20, R.color.launcher_text, bold = true), margin(bottom = 6))
+        val diameter = minOf(resources.displayMetrics.widthPixels - dp(64), dp(344)).coerceAtLeast(dp(200))
+        val orbit = FrameLayout(this).apply {
+            tag = "fleet-command-orbit"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color(R.color.launcher_surface_alt))
+                setStroke(dp(1), color(R.color.launcher_border))
+            }
+        }
+        val orbitCenter = diameter / 2f
+        val radius = diameter * 0.34f
+        val nodeSize = minOf(dp(58), diameter / 4)
         val entries = listOf(
             Triple("Play", null, R.drawable.ic_ih_play),
             Triple("Mods", Page.MODS, R.drawable.ic_ih_mods),
             Triple("Maps", Page.MAPS, R.drawable.ic_ih_maps),
             Triple("Music", Page.MUSIC, R.drawable.ic_ih_music),
-            Triple("Home", Page.HOME, R.mipmap.iron_harbor_beacon_logo),
             Triple("Settings", Page.SETTINGS, R.drawable.ic_ih_settings),
             Triple("Diagnostics", Page.DIAGNOSTICS, R.drawable.ic_ih_diagnostics),
             Triple("Files", Page.FILES, R.drawable.ic_ih_files),
             Triple("About", Page.ABOUT, R.drawable.ic_ih_list),
         )
-        entries.chunked(3).forEachIndexed { rowIndex, rowItems ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            rowItems.forEachIndexed { col, entry ->
-                val (label, target, iconResource) = entry
-                val button = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER
-                    minimumHeight = dp(76)
-                    setPadding(dp(5), dp(7), dp(5), dp(7))
-                    background = rounded(color(R.color.launcher_surface_alt), color(R.color.launcher_border), 16)
-                    contentDescription = if (label == "Play") "Launch game" else "Open $label"
-                    isFocusable = true
-                    isClickable = true
-                    addView(ImageView(this@LauncherActivity).apply {
-                        setImageResource(iconResource)
-                        scaleType = ImageView.ScaleType.FIT_CENTER
-                        if (label != "Home") setColorFilter(color(if (label == "Play") R.color.launcher_accent else R.color.launcher_text))
-                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    }, LinearLayout.LayoutParams(dp(30), dp(30)))
-                    addView(text(label.uppercase(Locale.ROOT), 10, if (label == "Play") R.color.launcher_accent else R.color.launcher_text, bold = true),
-                        LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(3) })
-                    setOnClickListener {
-                        dialog.dismiss()
-                        if (label == "Play") {
-                            if (installation.ready) launchGame() else { page = Page.FILES; renderPage() }
-                        } else {
-                            page = target ?: Page.HOME
-                            renderPage()
-                        }
+        entries.forEachIndexed { index, (label, target, iconResource) ->
+            val angle = -Math.PI / 2.0 + index * (Math.PI * 2.0 / entries.size)
+            val centerX = orbitCenter + (Math.cos(angle) * radius).toFloat()
+            val centerY = orbitCenter + (Math.sin(angle) * radius).toFloat()
+            val button = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                minimumWidth = dp(48)
+                minimumHeight = dp(48)
+                setPadding(dp(2), dp(3), dp(2), dp(3))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(color(R.color.launcher_surface))
+                    setStroke(dp(1), color(R.color.launcher_border))
+                }
+                contentDescription = if (label == "Play") "Launch game" else "Open $label"
+                isFocusable = true
+                isClickable = true
+                addView(ImageView(this@LauncherActivity).apply {
+                    setImageResource(iconResource)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setColorFilter(color(if (label == "Play") R.color.launcher_accent else R.color.launcher_text))
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LinearLayout.LayoutParams(dp(22), dp(22)))
+                addView(text(label.uppercase(Locale.ROOT), 8, if (label == "Play") R.color.launcher_accent else R.color.launcher_text, bold = true),
+                    LinearLayout.LayoutParams(-1, -2))
+                setOnClickListener {
+                    dialog.dismiss()
+                    if (label == "Play") {
+                        if (installation.ready) launchGame() else { page = Page.FILES; renderPage() }
+                    } else {
+                        page = target ?: Page.HOME
+                        renderPage()
                     }
                 }
-                val params = LinearLayout.LayoutParams(0, dp(76), 1f).apply {
-                    if (col > 0) leftMargin = dp(6)
-                }
-                row.addView(button, params)
             }
-            if (rowItems.size < 3) repeat(3 - rowItems.size) { row.addView(View(this), LinearLayout.LayoutParams(0, dp(76), 1f)) }
-            panel.addView(row, LinearLayout.LayoutParams(-1, dp(76)).apply { if (rowIndex > 0) topMargin = dp(6) })
+            orbit.addView(button, FrameLayout.LayoutParams(nodeSize, nodeSize, Gravity.TOP or Gravity.START).apply {
+                marginStart = (centerX - nodeSize / 2f).toInt()
+                topMargin = (centerY - nodeSize / 2f).toInt()
+            })
         }
+        val home = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            contentDescription = "Open Home"
+            isFocusable = true
+            isClickable = true
+            addView(ImageView(this@LauncherActivity).apply {
+                setImageResource(R.mipmap.iron_harbor_beacon_logo)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(34), dp(34)))
+            addView(text("HOME", 8, R.color.launcher_text, bold = true))
+            setOnClickListener {
+                dialog.dismiss()
+                page = Page.HOME
+                renderPage()
+            }
+        }
+        orbit.addView(home, FrameLayout.LayoutParams(dp(68), dp(68), Gravity.CENTER))
+        panel.addView(orbit, LinearLayout.LayoutParams(diameter, diameter).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(2)
+        })
         panel.addView(actionButton("CLOSE COMMAND HUB", false) { dialog.dismiss() }, margin(top = 9))
         val hubScroll = ScrollView(this).apply {
             isFillViewport = false
@@ -923,7 +961,7 @@ class LauncherActivity : Activity() {
         }
         dialog.setView(hubScroll)
         dialog.setOnShowListener {
-            val width = minOf(resources.displayMetrics.widthPixels - dp(32), dp(520))
+            val width = minOf(resources.displayMetrics.widthPixels - dp(32), dp(400))
             dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
             dialog.window?.setLayout(width, minOf(resources.displayMetrics.heightPixels - dp(96), dp(500)))
         }

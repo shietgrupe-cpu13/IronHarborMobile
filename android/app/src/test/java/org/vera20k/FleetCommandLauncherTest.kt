@@ -143,11 +143,20 @@ class FleetCommandLauncherTest {
         val hub = ShadowAlertDialog.getLatestAlertDialog()
         assertNotNull(hub)
         hub?.window?.decorView?.let { view ->
-            val settingsTarget = findDescription(view, "Open Settings")
-            val minHeightDp = (settingsTarget?.minimumHeight ?: 0) / view.resources.displayMetrics.density
-            assertTrue("command buttons keep a 48 dp touch target", minHeightDp >= 48f)
-            val hubPanel = (findText(view, "COMMAND HUB")?.parent as? View) ?: view
-            capture(hubPanel, screenshots.resolve("fleet-command-hub.png"))
+            listOf("Launch game", "Open Mods", "Open Maps", "Open Music", "Open Home", "Open Settings", "Open Diagnostics", "Open Files", "Open About")
+                .forEach { description ->
+                    val target = findDescription(view, description)
+                    assertNotNull("circular hub action $description is reachable", target)
+                    val minSizeDp = minOf(target?.minimumWidth ?: 0, target?.minimumHeight ?: 0) / view.resources.displayMetrics.density
+                    assertTrue("$description keeps a 48 dp touch target", minSizeDp >= 48f)
+                }
+            val orbit = findTagged(view, "fleet-command-orbit")
+            assertNotNull("command actions are arranged on the circular orbit", orbit)
+            assertTrue("command orbit stays circular", orbit != null && orbit.width > 0 && orbit.width == orbit.height)
+            orbit?.let {
+                val density = it.resources.displayMetrics.density
+                capture(it, screenshots.resolve("fleet-command-hub.png"), (it.width / density).toInt(), (it.height / density).toInt())
+            }
             findText(view, "CLOSE COMMAND HUB")?.performClick()
         }
     }
@@ -205,6 +214,15 @@ class FleetCommandLauncherTest {
         return null
     }
 
+    private fun findTagged(root: View?, tag: String): View? {
+        if (root == null) return null
+        if (root.tag == tag) return root
+        if (root is ViewGroup) for (index in 0 until root.childCount) {
+            findTagged(root.getChildAt(index), tag)?.let { return it }
+        }
+        return null
+    }
+
     private fun findText(root: View?, text: String): TextView? {
         if (root == null) return null
         if (root is TextView && root.text.toString().contains(text, ignoreCase = true)) return root
@@ -229,10 +247,10 @@ class FleetCommandLauncherTest {
         return root.resolve("android/app/build/launcher-screenshots").also { Files.createDirectories(it) }
     }
 
-    private fun capture(view: View, destination: Path) {
+    private fun capture(view: View, destination: Path, widthDp: Int = 393, heightDp: Int = 873) {
         val density = view.resources.displayMetrics.density
-        val width = (393 * density).toInt()
-        val height = (873 * density).toInt()
+        val width = (widthDp * density).toInt()
+        val height = (heightDp * density).toInt()
         view.measure(
             View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY),
