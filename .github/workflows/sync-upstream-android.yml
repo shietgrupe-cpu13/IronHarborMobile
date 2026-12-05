@@ -12,7 +12,12 @@ on:
         default: debug
         required: true
       reuse_native_run_id:
-        description: "Reuse the verified native artifact from run 47294114903 for this workflow-only candidate update"
+        description: "Run ID that contains a verified ARM64 native artifact for the supplied native source SHA"
+        type: string
+        default: ""
+        required: false
+      reuse_native_source_sha:
+        description: "Exact source SHA used by the verified ARM64 native artifact"
         type: string
         default: ""
         required: false
@@ -22,7 +27,12 @@ on:
         default: false
         required: false
       regression_resume_run_id:
-        description: "Resume the audited regression tail from a matching successful run"
+        description: "Reuse the first 60 audited regression results from a successful Rust job when only the workflow changed"
+        type: string
+        default: ""
+        required: false
+      regression_resume_source_sha:
+        description: "Exact candidate SHA whose Rust regression log is being reused"
         type: string
         default: ""
         required: false
@@ -183,8 +193,8 @@ jobs:
     needs: prepare
     if: >-
       needs.prepare.outputs.validate == 'true' &&
+      inputs.regression_resume_run_id == '' &&
       (inputs.package_while_validating != true || needs.prepare.outputs.build_type == 'release') &&
-      (inputs.regression_resume_run_id == '' || needs.prepare.outputs.build_type == 'release') &&
       (needs.prepare.outputs.remainder_only != 'true' || needs.prepare.outputs.build_type == 'release')
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -450,10 +460,28 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/prior-engine
 
+      - name: Verify prior regression source and successful Rust gate
+        id: prior-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR_RUN_ID: ${{ inputs.regression_resume_run_id }}
+          EXPECTED_PRIOR_SHA: ${{ inputs.regression_resume_source_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$PRIOR_RUN_ID"
+          test -n "$EXPECTED_PRIOR_SHA"
+          run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID")"
+          test "$(jq -r .head_sha <<<"$run_json")" = "$EXPECTED_PRIOR_SHA"
+          jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID/jobs?per_page=100")"
+          test "$(jq -r '[.jobs[] | select(.name == "Rust engine regressions" and .conclusion == "success")] | length' <<<"$jobs_json")" = 1
+          git cat-file -e "$EXPECTED_PRIOR_SHA^{commit}"
+          echo "source_sha=$EXPECTED_PRIOR_SHA" >> "$GITHUB_OUTPUT"
+
       - name: Verify prior results and all 68 filters
         env:
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          BASE_SHA: 20658ba7cc768e4b9c708eb462c04d470d158fe6
+          BASE_SHA: ${{ steps.prior-source.outputs.source_sha }}
         run: |
           python3 - <<'PY'
           import ast
@@ -764,7 +792,7 @@ jobs:
         if: steps.native-cache.outputs.cache-hit != 'true' && inputs.reuse_native_run_id != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: android-new-native-debug-20658ba7cc768e4b9c708eb462c04d470d158fe6-1
+          name: android-new-native-release-${{ inputs.reuse_native_source_sha }}-1
           run-id: ${{ inputs.reuse_native_run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/reuse-native
@@ -772,11 +800,20 @@ jobs:
       - name: Validate and adopt reused ARM64 libraries
         id: reuse-native
         if: steps.native-cache.outputs.cache-hit != 'true' && inputs.reuse_native_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE_RUN_ID: ${{ inputs.reuse_native_run_id }}
         shell: bash
         run: |
           set -euo pipefail
-          old_sha=20658ba7cc768e4b9c708eb462c04d470d158fe6
+          old_sha="${{ inputs.reuse_native_source_sha }}"
+          test -n "$old_sha"
+          run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NATIVE_RUN_ID")"
+          test "$(jq -r .head_sha <<<"$run_json")" = "$old_sha"
+          jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NATIVE_RUN_ID/jobs?per_page=100")"
+          test "$(jq -r '[.jobs[] | select(.name == "Optimized ARM64 Rust library" and .conclusion == "success")] | length' <<<"$jobs_json")" = 1
           test "$(git diff --name-only "$old_sha" "$SOURCE_SHA")" = ".github/workflows/sync-upstream-android.yml"
+          test "$BUILD_TYPE" = release
           manifest="$RUNNER_TEMP/reuse-native/native-build-manifest.txt"
           grep -Fx "source_sha=$old_sha" "$manifest"
           grep -Fx "native_source_sha=$old_sha" "$manifest"
@@ -962,7 +999,9 @@ jobs:
       always() && needs.prepare.outputs.validate == 'true' && inputs.validation_only != true &&
       needs.prepare.outputs.remainder_only != 'true' &&
       needs.launcher-tests.result == 'success' && needs.arm64-native.result == 'success' &&
-      (needs.prepare.outputs.build_type != 'release' || (needs.engine-tests.result == 'success' && needs.engine-remainder.result == 'success'))
+      (needs.prepare.outputs.build_type != 'release' ||
+       (inputs.regression_resume_run_id != '' && needs.engine-history.result == 'success' && needs.engine-remainder.result == 'success') ||
+       (needs.engine-tests.result == 'success' && needs.engine-remainder.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
