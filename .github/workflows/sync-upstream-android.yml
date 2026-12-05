@@ -41,6 +41,11 @@ on:
         type: boolean
         default: false
         required: false
+      test_only:
+        description: "Run Android launcher JVM tests and collect screenshots without native compilation or APK packaging"
+        type: boolean
+        default: false
+        required: false
       publish_release:
         description: "Publish the validated APK as a GitHub Release (workflow changes may require ANDROID_RELEASE_GITHUB_TOKEN)"
         type: boolean
@@ -550,9 +555,9 @@ jobs:
           print("All 68 filters accounted for; prior Rust log and nine successful matrix jobs cover all filters.")
           print("Prior log: 420 passed, 0 assertion failures, 0 empty-discovery filters.")
           PY
-          changed="$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | grep -Ev '^\.github/workflows/sync-upstream-android\.yml$|^android/app/src/main/java/org/vera20k/LauncherActivity\.kt$' || true)"
+          changed="$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | grep -Ev '^\.github/workflows/sync-upstream-android\.yml$|^android/app/src/main/java/org/vera20k/LauncherActivity\.kt$|^docs/ironharbor-migration-ledger\.md$' || true)"
           test -z "$changed"
-          echo "Candidate changes since prior validation are limited to the Android workflow and Robolectric host-JVM native-loader guard; Rust and native source are unchanged." >> "$GITHUB_STEP_SUMMARY"
+          echo "Candidate changes since prior validation are limited to the Android workflow, Robolectric host-JVM native-loader guard, and the B88 evidence ledger; Rust and native source are unchanged." >> "$GITHUB_STEP_SUMMARY"
 
   engine-remainder:
     name: Regression ${{ matrix.name }}
@@ -642,7 +647,7 @@ jobs:
   launcher-tests:
     name: Android launcher tests
     needs: prepare
-    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && needs.prepare.outputs.remainder_only != 'true'
+    if: needs.prepare.outputs.validate == 'true' && (inputs.validation_only != true || inputs.test_only == true) && needs.prepare.outputs.remainder_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -704,14 +709,16 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: android-new-launcher-tests-${{ github.run_id }}-${{ github.run_attempt }}
-          path: android/app/build/reports/tests/testDebugUnitTest/**
+          path: |
+            android/app/build/reports/tests/testDebugUnitTest/**
+            android/app/build/launcher-screenshots/**
           if-no-files-found: ignore
           retention-days: 7
 
   arm64-native:
     name: Optimized ARM64 Rust library
     needs: prepare
-    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && needs.prepare.outputs.remainder_only != 'true'
+    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -821,7 +828,7 @@ jobs:
           jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NATIVE_RUN_ID/jobs?per_page=100")"
           test "$(jq -r '[.jobs[] | select(.name == "Optimized ARM64 Rust library" and .conclusion == "success")] | length' <<<"$jobs_json")" = 1
           changed_paths="$(git diff --name-only "$old_sha" "$SOURCE_SHA")"
-          expected_paths=$' .github/workflows/sync-upstream-android.yml\nandroid/app/src/main/java/org/vera20k/LauncherActivity.kt'
+          expected_paths=$' .github/workflows/sync-upstream-android.yml\nandroid/app/src/main/java/org/vera20k/LauncherActivity.kt\ndocs/ironharbor-migration-ledger.md'
           expected_paths="${expected_paths# }"
           test "$changed_paths" = "$expected_paths"
           test "$BUILD_TYPE" = release
@@ -838,7 +845,7 @@ jobs:
           cp "$RUNNER_TEMP/reuse-native/libvera20k_mappic.so" android/vera-activity/src/main/jniLibs/arm64-v8a/
           echo "VERA20K_COMMIT=$old_sha" >> "$GITHUB_ENV"
           echo "hit=true" >> "$GITHUB_OUTPUT"
-          echo "Reused hash-verified ARM64 libraries from run ${{ inputs.reuse_native_run_id }}; only workflow and Kotlin launcher host-testability sources changed." >> "$GITHUB_STEP_SUMMARY"
+          echo "Reused hash-verified ARM64 libraries from run ${{ inputs.reuse_native_run_id }}; only workflow, Kotlin launcher host-testability, and documentation sources changed." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cache ARM64 Cargo artifacts
         if: steps.native-cache.outputs.cache-hit != 'true' && steps.reuse-native.outputs.hit != 'true'
@@ -1008,7 +1015,7 @@ jobs:
     needs: [prepare, engine-tests, engine-history, engine-remainder, launcher-tests, arm64-native]
     if: >-
       always() && needs.prepare.outputs.validate == 'true' && inputs.validation_only != true &&
-      needs.prepare.outputs.remainder_only != 'true' &&
+      needs.prepare.outputs.remainder_only != 'true' && inputs.test_only != true &&
       needs.launcher-tests.result == 'success' && needs.arm64-native.result == 'success' &&
       (needs.prepare.outputs.build_type != 'release' ||
        (inputs.regression_resume_run_id != '' && needs.engine-history.result == 'success') ||
