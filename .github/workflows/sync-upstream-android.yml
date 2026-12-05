@@ -851,9 +851,8 @@ jobs:
       always() && needs.prepare.outputs.validate == 'true' && inputs.validation_only != true &&
       needs.prepare.outputs.remainder_only != 'true' && inputs.test_only != true &&
       needs.launcher-tests.result == 'success' && needs.native-preflight.result == 'success' && needs.arm64-native.result == 'success' &&
-      (needs.prepare.outputs.build_type != 'release' ||
-       (inputs.regression_resume_run_id != '' && needs.engine-history.result == 'success') ||
-       needs.engine-tests.result == 'success')
+      (needs.engine-tests.result == 'success' ||
+       (inputs.regression_resume_run_id != '' && needs.engine-history.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
