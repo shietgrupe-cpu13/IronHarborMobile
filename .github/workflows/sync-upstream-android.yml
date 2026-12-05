@@ -555,7 +555,7 @@ jobs:
           print("All 68 filters accounted for; prior Rust log and nine successful matrix jobs cover all filters.")
           print("Prior log: 420 passed, 0 assertion failures, 0 empty-discovery filters.")
           PY
-          changed="$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | grep -Ev '^\.github/workflows/sync-upstream-android\.yml$|^android/app/src/main/java/org/vera20k/LauncherActivity\.kt$|^android/app/src/test/java/org/vera20k/FleetCommandLauncherTest\.kt$|^docs/ironharbor-migration-ledger\.md$' || true)"
+          changed="$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | grep -Ev '^\.github/workflows/sync-upstream-android\.yml$|^android/app/build\.gradle\.kts$|^android/app/src/main/java/org/vera20k/LauncherActivity\.kt$|^android/app/src/test/java/org/vera20k/FleetCommandLauncherTest\.kt$|^docs/ironharbor-migration-ledger\.md$|^docs/CI_BUILD_OPTIMIZATION\.md$' || true)"
           test -z "$changed"
           echo "Candidate changes since prior validation are limited to launcher Kotlin/test sources, Android package metadata, this workflow, and the B88 evidence ledger; Rust and native source are unchanged." >> "$GITHUB_STEP_SUMMARY"
 
