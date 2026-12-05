@@ -85,7 +85,11 @@ class LauncherActivity : Activity() {
         const val ARES_RELEASE_URL = "https://raw.githubusercontent.com/Ares-Developers/Ares-release/4a4c4a247e61b5d5429113e7cb600423f4039abb/ares.mix"
         const val ARES_RELEASE_SHA256 = "1fdaa7ece6f079f92c4b4d7d7ce55fa7eeea6fa30c80119a31037315d18d6bb1"
         init {
-            System.loadLibrary("vera20k_android")
+            // Robolectric runs launcher UI tests on the host JVM, which cannot
+            // load the Android ARM64 library. Keep production fail-fast behavior.
+            if (Build.FINGERPRINT != "robolectric") {
+                System.loadLibrary("vera20k_android")
+            }
         }
     }
 

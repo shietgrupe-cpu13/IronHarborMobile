@@ -550,9 +550,9 @@ jobs:
           print("All 68 filters accounted for; prior Rust log and nine successful matrix jobs cover all filters.")
           print("Prior log: 420 passed, 0 assertion failures, 0 empty-discovery filters.")
           PY
-          changed="$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | grep -Ev '^\.github/workflows/sync-upstream-android\.yml$' || true)"
+          changed="$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | grep -Ev '^\.github/workflows/sync-upstream-android\.yml$|^android/app/src/main/java/org/vera20k/LauncherActivity\.kt$' || true)"
           test -z "$changed"
-          echo "Candidate differs from the prior tested source only in the Android workflow." >> "$GITHUB_STEP_SUMMARY"
+          echo "Candidate changes since prior validation are limited to the Android workflow and Robolectric host-JVM native-loader guard; Rust and native source are unchanged." >> "$GITHUB_STEP_SUMMARY"
 
   engine-remainder:
     name: Regression ${{ matrix.name }}
@@ -820,7 +820,10 @@ jobs:
           test "$(jq -r .head_sha <<<"$run_json")" = "$old_sha"
           jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NATIVE_RUN_ID/jobs?per_page=100")"
           test "$(jq -r '[.jobs[] | select(.name == "Optimized ARM64 Rust library" and .conclusion == "success")] | length' <<<"$jobs_json")" = 1
-          test "$(git diff --name-only "$old_sha" "$SOURCE_SHA")" = ".github/workflows/sync-upstream-android.yml"
+          changed_paths="$(git diff --name-only "$old_sha" "$SOURCE_SHA")"
+          expected_paths=$' .github/workflows/sync-upstream-android.yml\nandroid/app/src/main/java/org/vera20k/LauncherActivity.kt'
+          expected_paths="${expected_paths# }"
+          test "$changed_paths" = "$expected_paths"
           test "$BUILD_TYPE" = release
           manifest="$RUNNER_TEMP/reuse-native/native-build-manifest.txt"
           grep -Fx "source_sha=$old_sha" "$manifest"
@@ -835,7 +838,7 @@ jobs:
           cp "$RUNNER_TEMP/reuse-native/libvera20k_mappic.so" android/vera-activity/src/main/jniLibs/arm64-v8a/
           echo "VERA20K_COMMIT=$old_sha" >> "$GITHUB_ENV"
           echo "hit=true" >> "$GITHUB_OUTPUT"
-          echo "Reused hash-verified ARM64 libraries from run ${{ inputs.reuse_native_run_id }}; source changes are workflow-only." >> "$GITHUB_STEP_SUMMARY"
+          echo "Reused hash-verified ARM64 libraries from run ${{ inputs.reuse_native_run_id }}; only workflow and Kotlin launcher host-testability sources changed." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cache ARM64 Cargo artifacts
         if: steps.native-cache.outputs.cache-hit != 'true' && steps.reuse-native.outputs.hit != 'true'
