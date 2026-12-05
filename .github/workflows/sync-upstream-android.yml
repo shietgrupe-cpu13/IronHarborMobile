@@ -255,8 +255,9 @@ jobs:
         run: |
           set -euo pipefail
           toolchain="$(rustc -vV | sha256sum | cut -d' ' -f1)"
+          test_inputs="$(git ls-tree -r "$SOURCE_SHA" | awk -F '\t' '$2 !~ /^\.github\/workflows\// && $2 !~ /^docs\// && $2 !~ /^android\/app\/src\/main\/(java|res)\//' | sha256sum | cut -d' ' -f1)"
           focus="$(printf '%s\n' "$PACKAGE" "$TEST_FEATURES" "$FILTERS" | sha256sum | cut -d' ' -f1)"
-          echo "key=ih-regression-result-v2-${RUNNER_OS}-${ImageVersion:-unknown}-${SOURCE_SHA}-${toolchain}-${focus}" >> "$GITHUB_OUTPUT"
+          echo "key=ih-regression-result-v3-${RUNNER_OS}-${ImageVersion:-unknown}-${test_inputs}-${toolchain}-${focus}" >> "$GITHUB_OUTPUT"
 
       - name: Restore exact successful regression result
         id: test-result-cache
@@ -605,6 +606,10 @@ jobs:
       - name: Install cargo-ndk
         if: matrix.target == 'android'
         run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Install Linux audio headers for host checks
+        if: matrix.target == 'host'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends pkg-config libasound2-dev
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.9
