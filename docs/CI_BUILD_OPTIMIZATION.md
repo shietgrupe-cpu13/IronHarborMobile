@@ -19,4 +19,20 @@ The follow-up B89 validation ([47527854664](https://github.com/shietgrupe-cpu13/
 
 ## Results
 
-Post-change workflow timing is pending the first full GitHub Actions run from this branch. Record its run URL, source SHA, total wall time, parallel ARM64 lane durations, grouped regression duration, cache restore times and package/sign/verify duration here after it completes. Compare the ARM64 wall time against the 29m09s serialized baseline, and report cache-hit and cache-miss component times separately. CI compilation and test success do not establish device FPS or gameplay performance.
+The corrected full run [47533233239](https://github.com/shietgrupe-cpu13/IronHarborMobile/actions/runs/47533233239) succeeded for source `e1cd27b71b33007acb181f33d765ff8fed778a26` in 18m08s. The first trial found that host `alsa-sys` checks needed `libasound2-dev`; the preflight now installs that dependency, and the corrected run passed every preflight.
+
+| Stage | Before | After |
+|---|---:|---:|
+| ARM64 native job wall time | 29m09s, both libraries serial | 10m59s longest parallel lane |
+| Game library build | 14m06s in the serial job | 9m20s Cargo build; 10m59s job |
+| Map preview build | 13m15s in the serial job | 8m35s Cargo build; 10m03s job |
+| Regression gate wall time | 31m28s in one job | 10m58s across 30 parallel groups |
+| Launcher Kotlin compile / JVM tests | 1m36s combined | 13s / 24s |
+| APK assemble / signing / verification | 2m44s failed package attempt | 1m38s / 2s / 3s; package job 2m47s |
+| Complete workflow | about 35m on the prior attempt | 18m08s |
+
+All five preflights passed: host standard 3m33s, host perf 3m14s, ARM64 game standard 1m26s, ARM64 game perf 1m22s, and ARM64 mappic 1m27s. All 30 regression groups passed, covering all 68 filters. The matrix wall span was 10m58s; its longest single group job was 3m14s. The launcher JVM tests passed.
+
+The existing 514 MB ARM64 Cargo target cache restored successfully. Host sccache reported 74.66% Rust hits in the standard preflight. Each shipping native build emitted a Cargo timing HTML report; those two reports are attached to the workflow run. The game and mappic native artifacts each passed the checksum, JNI/alignment (game JNI exports and 16 KB LOAD alignment), source/profile/feature/version/ABI/API/NDK manifest checks. The signed B89 perf APK (`IronHarborMobile B89-SESSION-DIAGNOSTICS.perf.apk`, 151,274,617 bytes) passed package identity, signing, ABI, native checksum and ZIP alignment checks. It remains a workflow artifact; this feature-branch run did not publish a release or update `android-new`.
+
+The result cache is exact to Rust/test inputs, toolchain, runner image and filter configuration. Native `.so` cache keys are separate for game and mappic and exclude launcher, documentation and workflow files. This first run populated both component caches; subsequent launcher-only cache reuse follows from the verified fingerprint and manifest but was not separately benchmarked. CI results do not establish device FPS or gameplay performance.
