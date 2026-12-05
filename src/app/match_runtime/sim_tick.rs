@@ -2699,7 +2699,7 @@ fn advance_one_simulation_frame(
     #[cfg(not(feature = "perf"))]
     let perf_recording = false;
     sim.set_frame_profiling(
-        crate::app::diagnostics::perf_recorder::should_profile_simulation_frame(
+        crate::app::diagnostics::state::should_profile_simulation_frame(
             cfg!(feature = "telemetry-dashboard"),
             perf_recording,
             fps_panel_shown,

@@ -204,6 +204,17 @@ enum PresentationClock {
 pub(crate) const MAP_PRESENTATION_CLOCK_POLICY: &str = "map-exact-step-presentation-v1";
 pub(crate) const MAP_PRESENTATION_INTERVAL_MS: u64 = 22;
 
+/// Whether the frame's SIM profiling should run for an active diagnostic
+/// consumer. Keep this policy available in non-`perf` builds too: simulation
+/// call sites are unconditional, while the CSV recorder is feature-gated.
+pub(crate) fn should_profile_simulation_frame(
+    telemetry_dashboard_build: bool,
+    csv_recording_enabled: bool,
+    fps_panel_shown: bool,
+) -> bool {
+    telemetry_dashboard_build || csv_recording_enabled || fps_panel_shown
+}
+
 impl DiagnosticsState {
     pub(crate) fn new(
         parity_digest_sink: Option<crate::sim::parity_digest::ParityDigestSink>,

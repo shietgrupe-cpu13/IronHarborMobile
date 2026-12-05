@@ -75,14 +75,6 @@ pub(crate) struct PerfRecorder {
     last_tick: Option<PerfTickSnapshot>,
 }
 
-pub(crate) fn should_profile_simulation_frame(
-    telemetry_dashboard_build: bool,
-    csv_recording_enabled: bool,
-    fps_panel_shown: bool,
-) -> bool {
-    telemetry_dashboard_build || csv_recording_enabled || fps_panel_shown
-}
-
 impl Default for PerfRecorder {
     fn default() -> Self {
         Self::new()
@@ -424,6 +416,7 @@ mod tests {
 
     #[test]
     fn simulation_profiling_stays_off_until_a_diagnostic_is_requested() {
+        use crate::app::diagnostics::state::should_profile_simulation_frame;
         assert!(!should_profile_simulation_frame(false, false, false));
         assert!(should_profile_simulation_frame(false, true, false));
         assert!(should_profile_simulation_frame(true, false, false));
