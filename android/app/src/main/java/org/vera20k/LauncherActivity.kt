@@ -177,6 +177,8 @@ class LauncherActivity : Activity() {
             Page.entries.firstOrNull { it.name == value }
         } ?: Page.HOME
         updateEngineDataRoot()
+        runCatching { PerformanceCsvSettings.sync(this, engineDataDirectory()) }
+            .onFailure { android.util.Log.w("IronHarborLauncher", "Could not sync performance CSV preference", it) }
         buildShell()
         refreshInstallation()
         synchronizePersistedModMaps()
@@ -2475,6 +2477,34 @@ class LauncherActivity : Activity() {
             12,
             R.color.launcher_muted,
         ), margin(bottom = 8))
+        val performanceCsv = CheckBox(this).apply {
+            text = "Record performance CSV"
+            setTextColor(color(R.color.launcher_text))
+            contentDescription = "Opt in to per-frame performance CSV recording for the next game session"
+            isChecked = PerformanceCsvSettings.isEnabled(this@LauncherActivity)
+            setOnCheckedChangeListener { _, enabled ->
+                runCatching {
+                    PerformanceCsvSettings.setEnabled(this@LauncherActivity, engineDataDirectory(), enabled)
+                }.onSuccess {
+                    Toast.makeText(
+                        this@LauncherActivity,
+                        if (enabled) "Performance CSV recording enabled for the next game session"
+                        else "Performance CSV recording disabled",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }.onFailure { error ->
+                    android.util.Log.w("IronHarborLauncher", "Could not save performance CSV preference", error)
+                    Toast.makeText(this@LauncherActivity, "Could not save CSV setting: ${error.message}", Toast.LENGTH_LONG).show()
+                    renderPage()
+                }
+            }
+        }
+        device.addView(performanceCsv, margin(top = 4, bottom = 2))
+        device.addView(text(
+            "Off by default. In builds with the performance recorder, this opts into per-frame CSV logging for the next game session. Exports include only that session's CSV; older captures are never attached.",
+            12,
+            R.color.launcher_muted,
+        ), margin(bottom = 8))
         pageBody.addView(device, margin(bottom = 12))
         pageBody.addView(actionButton("SHARE AUTOMATIC STARTUP LOG", primary = false) {
             StartupDiagnostics.shareLatest(this)
@@ -2502,6 +2532,7 @@ class LauncherActivity : Activity() {
             appendLine("Available memory: ${memory.availMem / (1024 * 1024)} MB")
             appendLine("Native heap: ${Debug.getNativeHeapAllocatedSize() / (1024 * 1024)} MB")
             appendLine("Performance CSV process working_set_mb is RSS on Android (resident pages), not PSS or GPU allocation; peak_working_set_mb is peak RSS.")
+            appendLine("Performance CSV recording preference: ${if (PerformanceCsvSettings.isEnabled(this)) "enabled for the next session" else "disabled"}.")
             appendLine("Installation configured: ${installation.configuredDirectory?.absolutePath ?: "no"}")
             appendLine("Engine logs: ${File(engineDataDirectory(), "Logs").absolutePath}")
             val preflight = File(engineDataDirectory(), "Logs/launcher-preflight-latest.txt")
@@ -2511,7 +2542,7 @@ class LauncherActivity : Activity() {
             } else {
                 appendLine("No launcher preflight timing has been recorded yet.")
             }
-            appendLine("The attached ZIP includes recognized engine logs, the newest performance CSV when recorded, retained crash/ANR details when available, a bounded startup diagnostic report, and recent app-UID logcat.")
+            appendLine("The attached ZIP includes the current-session performance CSV only when recording is enabled, current engine logs, retained crash/ANR details when available, a bounded startup diagnostic report, and recent app-UID logcat.")
             appendLine("The logcat capture cannot include system-wide logs or guarantee that entries remain available.")
             appendLine("No game assets are included in this report.")
         }

@@ -16,7 +16,7 @@ import org.junit.rules.TemporaryFolder;
 public class DiagnosticLogArchiveTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
-    @Test public void exportsCompleteCurrentRolledAndPanicLogsWithoutOtherPrivateFiles() throws Exception {
+    @Test public void exportsCurrentEngineLogAndPanicReportWithoutPriorSessionOrPrivateFiles() throws Exception {
         File files = temporary.newFolder("files");
         File logs = new File(files, "Logs");
         assertTrue(logs.mkdir());
@@ -31,12 +31,12 @@ public class DiagnosticLogArchiveTest {
 
         DiagnosticLogArchive.ExportBundle bundle = DiagnosticLogArchive.create(
                 files, temporary.newFolder("cache"), "device summary", "app-uid logcat");
-        assertEquals(2, bundle.logFileCount);
+        assertEquals(1, bundle.logFileCount);
         assertTrue(bundle.crashReportIncluded);
 
         try (ZipFile zip = new ZipFile(bundle.file)) {
             assertArrayEquals(current, readEntry(zip, "logs/ra2.log"));
-            assertEquals("previous-session", new String(readEntry(zip, "logs/ra2.log.1")));
+            assertNull(zip.getEntry("logs/ra2.log.1"));
             assertEquals("panic backtrace", new String(readEntry(zip, "crash/except.txt")));
             assertEquals("device summary", new String(readEntry(zip, "diagnostics.txt")));
             assertEquals("app-uid logcat", new String(readEntry(zip, "android-logcat.txt")));
@@ -55,17 +55,17 @@ public class DiagnosticLogArchiveTest {
         }
     }
 
-    @Test public void exportsNewestRecognizedPerfCsvWithoutPrivateFiles() throws Exception {
+    @Test public void exportsOnlyTheCsvNamedByTheCurrentSessionMarker() throws Exception {
         File files = temporary.newFolder("perf-files");
         File perf = new File(files, "perf");
         assertTrue(perf.mkdir());
         File stale = new File(perf, "perf-100-1.csv");
-        Files.write(stale.toPath(), "stale".getBytes());
-        assertTrue(stale.setLastModified(System.currentTimeMillis() - 48L * 60 * 60 * 1000));
+        Files.write(stale.toPath(), "earlier-session".getBytes());
         File fresh = new File(perf, "perf-200-1.csv");
         Files.write(fresh.toPath(),
                 "tick,working_set_mb\n1,2345.9\n".getBytes());
-        assertTrue(fresh.setLastModified(System.currentTimeMillis() - 60_000));
+        Files.write(new File(perf, "current-session.txt").toPath(),
+                "perf-200-1.csv\n".getBytes());
         Files.write(new File(perf, "private.csv").toPath(), "secret".getBytes());
         DiagnosticLogArchive.ExportBundle bundle = DiagnosticLogArchive.create(
                 files, temporary.newFolder("perf-cache"), "summary");
@@ -78,20 +78,35 @@ public class DiagnosticLogArchiveTest {
         }
     }
 
-    @Test public void omitsStalePerformanceCsvAndExplainsWhy() throws Exception {
+    @Test public void omitsPriorSessionCsvWhenNoCurrentSessionMarkerExists() throws Exception {
         File files = temporary.newFolder("stale-perf-files");
         File perf = new File(files, "perf");
         assertTrue(perf.mkdir());
         File stale = new File(perf, "perf-100-1.csv");
         Files.write(stale.toPath(), "old capture".getBytes());
-        assertTrue(stale.setLastModified(System.currentTimeMillis() - 48L * 60 * 60 * 1000));
 
         DiagnosticLogArchive.ExportBundle bundle = DiagnosticLogArchive.create(
                 files, temporary.newFolder("stale-perf-cache"), "summary");
         try (ZipFile zip = new ZipFile(bundle.file)) {
             assertNull(zip.getEntry("perf/perf-100-1.csv"));
             assertTrue(new String(readEntry(zip, "contents.txt"))
-                    .contains("older captures were omitted"));
+                    .contains("captures from earlier sessions were omitted"));
+        }
+    }
+
+    @Test public void rejectsInvalidCurrentSessionMarkerWithoutScanningOtherCsvFiles() throws Exception {
+        File files = temporary.newFolder("invalid-perf-files");
+        File perf = new File(files, "perf");
+        assertTrue(perf.mkdir());
+        File current = new File(perf, "perf-200-1.csv");
+        Files.write(current.toPath(), "current".getBytes());
+        Files.write(new File(perf, "current-session.txt").toPath(),
+                "../perf-200-1.csv\n".getBytes());
+
+        DiagnosticLogArchive.ExportBundle bundle = DiagnosticLogArchive.create(
+                files, temporary.newFolder("invalid-perf-cache"), "summary");
+        try (ZipFile zip = new ZipFile(bundle.file)) {
+            assertNull(zip.getEntry("perf/perf-200-1.csv"));
         }
     }
 
@@ -146,7 +161,7 @@ public class DiagnosticLogArchiveTest {
         assertTrue(second.file.length() <= DiagnosticLogArchive.MAX_ARCHIVE_BYTES);
         try (ZipFile zip = new ZipFile(second.file)) {
             assertNotNull(zip.getEntry("logs/ra2.log"));
-            assertNotNull(zip.getEntry("logs/ra2.log.1"));
+            assertNull(zip.getEntry("logs/ra2.log.1"));
             assertNotNull(zip.getEntry("logs/launcher-preflight-latest.txt"));
             assertNotNull(zip.getEntry("startup-diagnostics.txt"));
             assertNull(zip.getEntry("logs/export.zip"));

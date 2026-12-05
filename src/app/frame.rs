@@ -3057,14 +3057,16 @@ impl App {
                 .record_render_phases(phases);
             #[cfg(feature = "perf")]
             {
-                let wall_ms = presented_at.duration_since(draw_started).as_secs_f64() * 1000.0;
-                // The GPU read is destructive and windowed (lags a few frames);
-                // in a perf build it steals the panel's sample if both show.
-                let gpu_ms = state.renderer.gpu.timer().take_frame_ms();
-                state
-                    .diag
-                    .perf_recorder
-                    .record_frame(wall_ms, phases, gpu_ms);
+                if state.diag.perf_recorder.is_enabled() {
+                    let wall_ms = presented_at.duration_since(draw_started).as_secs_f64() * 1000.0;
+                    // The GPU read is destructive and windowed (lags a few frames);
+                    // an enabled CSV recorder owns that sample in a perf build.
+                    let gpu_ms = state.renderer.gpu.timer().take_frame_ms();
+                    state
+                        .diag
+                        .perf_recorder
+                        .record_frame(wall_ms, phases, gpu_ms);
+                }
             }
         }
         let battlefield = state.frontend.screen == GameScreen::InGame;

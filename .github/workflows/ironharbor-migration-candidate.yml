@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       build_type:
-        description: "Build the pinned signed migration candidate APK"
+        description: "Build an artifact-only Android candidate APK"
         type: choice
-        options: [release]
-        default: release
+        options: [perf, release]
+        default: perf
         required: true
 
 permissions:
@@ -249,7 +249,8 @@ jobs:
             python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-sim-trigger -- sim::trigger_runtime::ares_tests::category_scan_counts_only_the_requested_type_and_house
             python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features tests-assets -- assets::mix_hash::tests::mix_hash_matches_padded_crc_for_mixed_case_residues
             python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-sim-c-g -- sim::game_entity::voxel_recoil::tests::inline_recoil_keeps_the_record_ceiling_and_old_wire_encoding
-            python -m tools.cargo_run -- test --locked -p vera20k --lib --features tests-app -- app::diagnostics::perf_recorder::tests::a_new_recorder_creates_no_file_until_a_frame_is_recorded
+            python -m tools.cargo_run -- test --locked -p vera20k --lib --features perf,tests-app -- app::diagnostics::perf_recorder::tests::
+            python -m tools.cargo_run -- test --locked -p vera20k --lib --features perf,tests-app -- app::frame::tests::
             python -m tools.cargo_run -- test --locked -p vera20k --lib --features tests-app-presentation-render -- app::presentation::render::terrain_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom
             python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features tests-sim-a-b -- sim::anim_class::store::follow_up_buffer_tests::draining_follow_ups_retains_the_store_buffer
             python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features tests-sim-world-c-o -- sim::world::follow_ups::tests::

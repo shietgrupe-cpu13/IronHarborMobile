@@ -30,7 +30,7 @@ final class DiagnosticLogArchive {
     private static final long MAX_DIAGNOSTIC_SUMMARY_BYTES = 512L * 1024;
     private static final long MAX_PREFLIGHT_BYTES = 256L * 1024;
     private static final long MAX_PERF_CSV_BYTES = 8L * 1024 * 1024;
-    private static final long MAX_PERF_CSV_AGE_MILLIS = 24L * 60 * 60 * 1000;
+    private static final String CURRENT_PERF_SESSION_FILE = "current-session.txt";
 
     private DiagnosticLogArchive() {}
 
@@ -55,11 +55,10 @@ final class DiagnosticLogArchive {
         }
 
         List<File> children = regularDirectChildren(new File(filesDir, "Logs"));
-        File perfCsv = newestFreshPerfCsv(new File(filesDir, "perf"), System.currentTimeMillis());
+        File perfCsv = currentSessionPerfCsv(new File(filesDir, "perf"));
         List<File> logs = new ArrayList<>();
-        children.stream().filter(file -> isCampaignEngineLog(file.getName()))
-                .sorted(Comparator.comparingInt(DiagnosticLogArchive::engineLogOrder))
-                .limit(2).forEach(logs::add);
+        children.stream().filter(file -> file.getName().equals("ra2.log"))
+                .findFirst().ifPresent(logs::add);
         children.stream().filter(file -> file.getName().equals("launcher-preflight-latest.txt"))
                 .forEach(logs::add);
         List<File> crashReports = new ArrayList<>();
@@ -156,28 +155,6 @@ final class DiagnosticLogArchive {
                 || lower.contains("full-diagnostics-");
     }
 
-    private static boolean isCampaignEngineLog(String name) {
-        if (isArchiveOrPartial(name)) return false;
-        if (name.equals("ra2.log")) return true;
-        String prefix = "ra2.log.";
-        if (!name.startsWith(prefix)) return false;
-        String rotation = name.substring(prefix.length());
-        return !rotation.isEmpty() && rotation.chars().allMatch(Character::isDigit);
-    }
-
-    private static int engineLogOrder(File file) {
-        String name = file.getName();
-        if (name.equals("ra2.log")) return 0;
-        if (name.startsWith("ra2.log.")) {
-            try {
-                return Integer.parseInt(name.substring("ra2.log.".length()));
-            } catch (NumberFormatException ignored) {
-                return Integer.MAX_VALUE - 1;
-            }
-        }
-        return Integer.MAX_VALUE;
-    }
-
     private static boolean isCrashReport(File file) {
         String name = file.getName().toLowerCase(Locale.ROOT);
         if (isArchiveOrPartial(name)) return false;
@@ -194,21 +171,20 @@ final class DiagnosticLogArchive {
                 ? file : null;
     }
 
-    static File newestFreshPerfCsv(File directory, long nowMillis) throws IOException {
-        return regularDirectChildren(directory).stream()
-                .filter(file -> file.getName().matches("perf-[0-9]+-[0-9]+\\.csv"))
-                .filter(file -> file.lastModified() <= nowMillis
-                        && nowMillis - file.lastModified() <= MAX_PERF_CSV_AGE_MILLIS)
-                .max(Comparator.comparingLong(File::lastModified)
-                        .thenComparing(File::getName))
-                .orElse(null);
+    static File currentSessionPerfCsv(File directory) throws IOException {
+        File session = regularFile(new File(directory, CURRENT_PERF_SESSION_FILE));
+        if (session == null || session.length() > 128) return null;
+        String name = new String(Files.readAllBytes(session.toPath()), StandardCharsets.UTF_8).trim();
+        if (!name.matches("perf-[0-9]+-[0-9]+\\.csv")) return null;
+        File csv = regularFile(new File(directory, name));
+        return csv != null ? csv : null;
     }
 
     private static String contentsReport(
             List<File> logs, List<File> crashReports, File panicReport,
             String startupDiagnostics, File perfCsv) {
         StringBuilder contents = new StringBuilder(
-                "Included recognized diagnostic files and bounded best-effort Android logs:\n"
+                "Included current-session diagnostics and bounded best-effort Android logs:\n"
                         + "android-logcat.txt (filtered to this app UID; capture may be unavailable)\n");
         if (hasText(startupDiagnostics)) {
             contents.append("startup-diagnostics.txt (recent app exits and available crash/ANR traces)\n");
@@ -217,10 +193,10 @@ final class DiagnosticLogArchive {
             appendBoundedFile(contents, "perf/" + perfCsv.getName(), perfCsv, MAX_PERF_CSV_BYTES);
             contents.append("perf working_set_mb and peak_working_set_mb are process RSS on Android, not PSS or GPU memory.\n");
         } else {
-            contents.append("No performance CSV captured in the last 24 hours was available; older captures were omitted.\n");
+            contents.append("No current-session performance CSV was available; captures from earlier sessions were omitted.\n");
         }
         if (logs.isEmpty() && crashReports.isEmpty() && panicReport == null) {
-            contents.append("No saved engine logs or panic report were present.\n");
+            contents.append("No current engine log or panic report was present.\n");
         }
         for (File log : logs) {
             appendBoundedFile(contents, "logs/" + log.getName(), log,
