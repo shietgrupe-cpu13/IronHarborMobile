@@ -32,6 +32,7 @@ val veraVersionName: String = rootProject.file("../Cargo.toml")
     .substringBefore('"')
 val veraVersionCode = 296
 val veraBuildLabel = "B89-SESSION-DIAGNOSTICS"
+val ironHarborPerf = providers.gradleProperty("ironHarborPerf").orNull == "true"
 
 android {
     // Not org.vera20k: the library owns that namespace (and its R class).
@@ -84,7 +85,7 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = if (ironHarborPerf) ".perf" else ".debug"
         }
         release {
             // Keep JVM entry points named for the native JNI callbacks.

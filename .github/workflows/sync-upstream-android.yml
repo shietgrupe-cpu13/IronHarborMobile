@@ -557,7 +557,7 @@ jobs:
           PY
           changed="$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | grep -Ev '^\.github/workflows/sync-upstream-android\.yml$|^android/app/src/main/java/org/vera20k/LauncherActivity\.kt$|^android/app/src/test/java/org/vera20k/FleetCommandLauncherTest\.kt$|^docs/ironharbor-migration-ledger\.md$' || true)"
           test -z "$changed"
-          echo "Candidate changes since prior validation are limited to launcher Kotlin/test sources, this workflow, and the B88 evidence ledger; Rust and native source are unchanged." >> "$GITHUB_STEP_SUMMARY"
+          echo "Candidate changes since prior validation are limited to launcher Kotlin/test sources, Android package metadata, this workflow, and the B88 evidence ledger; Rust and native source are unchanged." >> "$GITHUB_STEP_SUMMARY"
 
   engine-remainder:
     name: Regression ${{ matrix.name }}
@@ -807,7 +807,7 @@ jobs:
         if: steps.native-cache.outputs.cache-hit != 'true' && inputs.reuse_native_run_id != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: android-new-native-release-${{ inputs.reuse_native_source_sha }}-1
+          name: android-new-native-${{ inputs.build_type }}-${{ inputs.reuse_native_source_sha }}-1
           run-id: ${{ inputs.reuse_native_run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/reuse-native
@@ -828,13 +828,18 @@ jobs:
           jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NATIVE_RUN_ID/jobs?per_page=100")"
           test "$(jq -r '[.jobs[] | select(.name == "Optimized ARM64 Rust library" and .conclusion == "success")] | length' <<<"$jobs_json")" = 1
           changed_paths="$(git diff --name-only "$old_sha" "$SOURCE_SHA")"
-          expected_paths=$' .github/workflows/sync-upstream-android.yml\nandroid/app/src/main/java/org/vera20k/LauncherActivity.kt\nandroid/app/src/test/java/org/vera20k/FleetCommandLauncherTest.kt\ndocs/ironharbor-migration-ledger.md'
-          expected_paths="${expected_paths# }"
-          test "$changed_paths" = "$expected_paths"
-          test "$BUILD_TYPE" = release
+          test -n "$changed_paths"
+          while IFS= read -r path; do
+            case "$path" in
+              .github/workflows/sync-upstream-android.yml|android/app/build.gradle.kts|android/app/src/main/java/org/vera20k/LauncherActivity.kt|android/app/src/test/java/org/vera20k/FleetCommandLauncherTest.kt|docs/ironharbor-migration-ledger.md|docs/CI_BUILD_OPTIMIZATION.md) ;;
+              *) echo "::error::Cannot reuse native artifacts after native input changed: $path"; exit 1 ;;
+            esac
+          done <<< "$changed_paths"
+          case "$BUILD_TYPE" in release|perf|debug) ;; *) exit 1 ;; esac
           manifest="$RUNNER_TEMP/reuse-native/native-build-manifest.txt"
           grep -Fx "source_sha=$old_sha" "$manifest"
           grep -Fx "native_source_sha=$old_sha" "$manifest"
+          grep -Fx "build_type=$BUILD_TYPE" "$manifest"
           expected_android="$(sed -n 's/^sha256_android=//p' "$manifest")"
           expected_mappic="$(sed -n 's/^sha256_mappic=//p' "$manifest")"
           test "$(sha256sum "$RUNNER_TEMP/reuse-native/libvera20k_android.so" | cut -d' ' -f1)" = "$expected_android"
@@ -845,7 +850,7 @@ jobs:
           cp "$RUNNER_TEMP/reuse-native/libvera20k_mappic.so" android/vera-activity/src/main/jniLibs/arm64-v8a/
           echo "VERA20K_COMMIT=$old_sha" >> "$GITHUB_ENV"
           echo "hit=true" >> "$GITHUB_OUTPUT"
-          echo "Reused hash-verified ARM64 libraries from run ${{ inputs.reuse_native_run_id }}; launcher Kotlin/tests, workflow, and documentation changed, while native build inputs stayed identical." >> "$GITHUB_STEP_SUMMARY"
+          echo "Reused hash-verified ARM64 libraries from run ${{ inputs.reuse_native_run_id }}; launcher, package metadata, workflow, and documentation changes are allowed only with the exact prior native source SHA and matching build type." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cache ARM64 Cargo artifacts
         if: steps.native-cache.outputs.cache-hit != 'true' && steps.reuse-native.outputs.hit != 'true'
