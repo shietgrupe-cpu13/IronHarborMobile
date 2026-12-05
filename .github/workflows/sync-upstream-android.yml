@@ -720,7 +720,7 @@ jobs:
         run: |
           set -euo pipefail
           grep -Fx "native_source_sha=$NATIVE_SOURCE_SHA" ".native-cache-${LIBRARY}-manifest"
-          grep -Fx "build_profile=${{ steps.native-key.outputs.build_profile }}" ".native-cache-${LIBRARY}-manifest"
+          grep -Fx "build_profile=${{ needs.prepare.outputs.build_profile }}" ".native-cache-${LIBRARY}-manifest"
           grep -Fx "features=${{ steps.native-key.outputs.cargo_features }}" ".native-cache-${LIBRARY}-manifest"
           grep -Fx "fingerprint=$EXPECTED_FINGERPRINT" ".native-cache-${LIBRARY}-manifest"
           (cd android/vera-activity/src/main/jniLibs/arm64-v8a && sha256sum --check "$GITHUB_WORKSPACE/.native-cache-${LIBRARY}-manifest.sha256")
