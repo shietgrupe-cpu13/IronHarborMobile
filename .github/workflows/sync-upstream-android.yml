@@ -27,7 +27,7 @@ on:
         default: false
         required: false
       regression_resume_run_id:
-        description: "Reuse the first 60 audited regression results from a successful Rust job when only the workflow changed"
+        description: "Reuse all audited regression filters from a successful run when only the Android workflow changed"
         type: string
         default: ""
         required: false
@@ -475,6 +475,18 @@ jobs:
           test "$(jq -r .head_sha <<<"$run_json")" = "$EXPECTED_PRIOR_SHA"
           jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID/jobs?per_page=100")"
           test "$(jq -r '[.jobs[] | select(.name == "Rust engine regressions" and .conclusion == "success")] | length' <<<"$jobs_json")" = 1
+          for name in \
+            "Regression perf-recorder" \
+            "Regression terrain-picture" \
+            "Regression animation-class" \
+            "Regression follow-ups" \
+            "Regression wol-login" \
+            "Regression wol-account" \
+            "Regression android-autofill" \
+            "Regression android-credentials" \
+            "Regression android-ime"; do
+            test "$(jq --arg name "$name" '[.jobs[] | select(.name == $name and .conclusion == "success")] | length' <<<"$jobs_json")" = 1
+          done
           git cat-file -e "$EXPECTED_PRIOR_SHA^{commit}"
           echo "source_sha=$EXPECTED_PRIOR_SHA" >> "$GITHUB_OUTPUT"
 
@@ -509,39 +521,34 @@ jobs:
               if line.startswith("Command: "):
                   args = ast.literal_eval(line.removeprefix("Command: "))
                   prior_commands.append(args[-1])
-          if len(prior_commands) != 60 or prior_commands != current_filters[:60]:
-              raise SystemExit("Prior run does not cover the first 60 current workflow filters in order")
+          if len(prior_commands) != 59 or prior_commands != current_filters[:59]:
+              raise SystemExit("Prior run does not cover the first 59 current workflow filters in order")
 
           results = re.findall(r"test result: ok\.\s*(\d+) passed;\s*(\d+) failed", log)
           passed = sum(int(ok) for ok, _ in results)
           failed = sum(int(bad) for _, bad in results)
           empty = sum(int(ok) == 0 for ok, _ in results)
-          if (len(results), passed, failed, empty) != (60, 412, 0, 1):
+          if (len(results), passed, failed, empty) != (59, 420, 0, 0):
               raise SystemExit(f"Unexpected prior results: records={len(results)}, passed={passed}, failed={failed}, empty={empty}")
-          if "SKIPPED" in log or "test result: FAILED" in log or "error: no test matched" not in log:
-              raise SystemExit("Prior log contains a skip/assertion failure or lacks the recorded empty filter")
+          if "SKIPPED" in log or "test result: FAILED" in log or "error: no test matched" in log:
+              raise SystemExit("Prior log contains a skipped test, assertion failure, or empty-discovery filter")
 
-          remaining = current_filters[59:63]
+          remaining = current_filters[59:]
           expected = [
               "app::diagnostics::perf_recorder::tests::a_new_recorder_creates_no_file_until_a_frame_is_recorded",
               "app::presentation::render::terrain_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom",
               "sim::anim_class::tests::",
               "sim::world::follow_ups::tests::",
-          ]
-          if remaining != expected:
-              raise SystemExit(f"Unexpected unresolved filters: {remaining}")
-          upstream_additions = [
               "app::shell_wol::login::tests::",
               "ui::wol_account::tests::",
               "util::android_autofill::tests::",
               "util::android_credentials::tests::",
               "util::android_ime::tests::",
           ]
-          if current_filters[63:] != upstream_additions:
-              raise SystemExit(f"Unexpected upstream regression additions: {current_filters[63:]}")
-          print("All 68 filters accounted for; prior run covered the first 60 in order.")
-          print("Prior log: 412 passed, 0 assertion failures, 1 empty-discovery filter.")
-          print("The four previously unresolved filters and five upstream additions run independently.")
+          if remaining != expected:
+              raise SystemExit(f"Unexpected matrix filters: {remaining}")
+          print("All 68 filters accounted for; prior Rust log and nine successful matrix jobs cover all filters.")
+          print("Prior log: 420 passed, 0 assertion failures, 0 empty-discovery filters.")
           PY
           changed="$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | grep -Ev '^\.github/workflows/sync-upstream-android\.yml$' || true)"
           test -z "$changed"
@@ -553,6 +560,7 @@ jobs:
     if: >-
       always() &&
       needs.prepare.outputs.validate == 'true' &&
+      inputs.regression_resume_run_id == '' &&
       (inputs.regression_resume_run_id != '' || needs.prepare.outputs.remainder_only != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -1000,7 +1008,7 @@ jobs:
       needs.prepare.outputs.remainder_only != 'true' &&
       needs.launcher-tests.result == 'success' && needs.arm64-native.result == 'success' &&
       (needs.prepare.outputs.build_type != 'release' ||
-       (inputs.regression_resume_run_id != '' && needs.engine-history.result == 'success' && needs.engine-remainder.result == 'success') ||
+       (inputs.regression_resume_run_id != '' && needs.engine-history.result == 'success') ||
        (needs.engine-tests.result == 'success' && needs.engine-remainder.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
