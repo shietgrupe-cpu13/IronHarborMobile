@@ -1,5 +1,34 @@
 # Iron Harbor upstream migration ledger
 
+> **B88 status update (2026-12-05):** This section is the authoritative status for
+> `feature/b88-engine-restore`. The integration ledger below is a historical snapshot
+> from the earlier upstream-migration attempt and does not describe this B88 candidate.
+
+## B88-ENGINE-RESTORE candidate
+
+The owner's later B88 instruction supersedes the earlier request to move this candidate
+onto upstream `main`: B88 must use the exact B81 engine and port only the modern launcher.
+Accordingly, this candidate intentionally does **not** complete the broader upstream
+engine migration in the handoff below. No upstream gameplay, renderer, simulation, AI,
+pathfinding, or dependency changes were merged into B88.
+
+| Item | Evidence / result |
+|---|---|
+| Base | `4e5b53739570afddd73799d249528924a97c7270` (B81); isolated branch `feature/b88-engine-restore`. |
+| APK candidate source | `973dba2ce77105a0a3ba292025286c4a113d4e10`; the later ledger-only commit does not change APK inputs. Android branch `android-new` was not changed. |
+| Upstream observed by CI | `cd1cb6f9c46fe00dc1135b8e72fd79be7ec3c98b`; fetched for provenance only, not merged. |
+| Engine delta from B81 | Only `android/lib_main/src/launcher_jni.rs`: export the existing two-argument `LauncherActivity.nativeConfigForImport` bridge with `#[unsafe(no_mangle)]`. B81's compiled Android library lacked this symbol, so the exact old binary could not support the launcher import flow. No simulation or gameplay source changed. |
+| Launcher scope | Fleet Command V5 activity, deployment profiles, five themes, approved artwork, app icon assets, and launcher tests. Existing B81 touch/HUD implementation and app identity remain. |
+| Build metadata | `org.ironharbor.mobile`, version `0.4.5`, build label `B88-ENGINE-RESTORE`, `versionCode=295`, shipping/release profile. |
+| CI | [Run 47505764131](https://github.com/shietgrupe-cpu13/IronHarborMobile/actions/runs/47505764131), success. Launcher JVM suite: 83 passed, 0 failed. Run 47501403334 ran the B88 Rust regression gate (59 filters, 420 passed, 0 failed) and all nine independent regression jobs passed; run 47505764131 audited and reused those results after confirming Rust sources were unchanged. |
+| Native provenance | Run 47505764131 reused the hash-verified B88 ARM64 native artifact from run 47501403334. APK libraries match it byte-for-byte: `libvera20k_android.so` SHA-256 `155c088e9f1fed716e70bc1c9a8b975a75a9597e9112f2e0853857ab464b20b3`; `libvera20k_mappic.so` SHA-256 `796596fddc2482f3d3fb56b4f1d791482b44925b1c6cd5515fc41a8077f475ee`. Both passed JNI-export checks; all ELF LOAD segments use 16 KB alignment. |
+| APK | CI artifact `IronHarborMobile B88-ENGINE-RESTORE.apk`; SHA-256 `9d74f891ca3b2778520510a8ca0d2256afe1d07f67094c8fac876c685dd4c477`. APK verification passed for package/version, ARM64 ABI, persistent signer (`7440ad6a732f410f570b55b8d7e0138b0a9ab318ce5553afc02e8e0527ce1711`), and 16 KB ZIP alignment. Promotion and release publication were skipped. |
+| Device validation | Pending. `adb` is not available in this workspace; no gameplay, FPS, memory, loading, or touch-feel result is claimed. Owner device testing remains necessary. |
+
+For owner testing, install as an in-place update without clearing app data. Verify launcher startup and saved settings, each profile's independent mod/INI/Ares values and CRUD/pin actions, theme persistence, storage access, mod and map/music flows, then start and exit a vanilla YR match and a supported mod match. Check one-finger camera movement, two-finger pan/pinch, selection/long-press behavior, HUD layout and button visibility/position persistence, and review exported diagnostics. If comparing B81 and B88 performance, use the same device, renderer, map, AI setup, resolution, zoom, thermal state and cache state; report repeated frame-time samples separately from CI results.
+
+## Historical upstream-migration snapshot
+
 Candidate branch: `integration/upstream-android-refresh` in `E:\Temp\IH-upstream-android-refresh`.
 The protected checkout `E:\VERA20K-ANDROID` remains untouched.
 
