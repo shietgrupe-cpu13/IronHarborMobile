@@ -22,6 +22,8 @@ crate-type = ["cdylib"]
 [features]
 default = ["dev-overlays"]
 dev-overlays = ["vera20k/dev-overlays"]
+# Diagnostic performance candidate builds enable the client's opt-in recorder.
+perf = ["vera20k/perf"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The client, for entry::run_with_loop and the App it drives, with the

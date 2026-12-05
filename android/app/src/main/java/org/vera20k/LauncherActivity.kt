@@ -2532,7 +2532,7 @@ class LauncherActivity : Activity() {
             appendLine("Available memory: ${memory.availMem / (1024 * 1024)} MB")
             appendLine("Native heap: ${Debug.getNativeHeapAllocatedSize() / (1024 * 1024)} MB")
             appendLine("Performance CSV process working_set_mb is RSS on Android (resident pages), not PSS or GPU allocation; peak_working_set_mb is peak RSS.")
-            appendLine("Performance CSV recording preference: ${if (PerformanceCsvSettings.isEnabled(this)) "enabled for the next session" else "disabled"}.")
+            appendLine("Performance CSV recording preference: ${if (PerformanceCsvSettings.isEnabled(this@LauncherActivity)) "enabled for the next session" else "disabled"}.")
             appendLine("Installation configured: ${installation.configuredDirectory?.absolutePath ?: "no"}")
             appendLine("Engine logs: ${File(engineDataDirectory(), "Logs").absolutePath}")
             val preflight = File(engineDataDirectory(), "Logs/launcher-preflight-latest.txt")
