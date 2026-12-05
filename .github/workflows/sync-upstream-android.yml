@@ -11,16 +11,6 @@ on:
         options: [debug, release, perf]
         default: debug
         required: true
-      reuse_native_run_id:
-        description: "Run ID that contains a verified ARM64 native artifact for the supplied native source SHA"
-        type: string
-        default: ""
-        required: false
-      reuse_native_source_sha:
-        description: "Exact source SHA used by the verified ARM64 native artifact"
-        type: string
-        default: ""
-        required: false
       package_while_validating:
         description: "Build an internal debug candidate independently while a separate run validates regressions"
         type: boolean
@@ -58,6 +48,9 @@ on:
       - "Cargo.lock"
       - "src/**"
       - "android/**"
+      - "ci/android-regression-filters.json"
+      - "tools/android_ci_matrix.py"
+      - "tools/android_native_fingerprint.py"
       - ".github/workflows/sync-upstream-android.yml"
 
 permissions:
@@ -65,7 +58,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: "sync-android-${{ github.ref_name }}-${{ github.event_name == 'workflow_dispatch' && inputs.build_type || (github.event_name == 'push' && github.ref_name == 'integration/upstream-android-refresh' && 'release' || (github.event_name == 'push' && 'perf' || 'debug')) }}-${{ inputs.package_while_validating == true && 'package' || 'validate' }}"
+  group: "sync-android-${{ github.workflow }}-${{ github.ref }}"
   cancel-in-progress: true
 
 jobs:
@@ -83,6 +76,7 @@ jobs:
       build_profile: ${{ steps.upstream.outputs.build_profile }}
       promote: ${{ steps.upstream.outputs.promote }}
       remainder_only: ${{ steps.upstream.outputs.remainder_only }}
+      regression_matrix: ${{ steps.regression-matrix.outputs.value }}
     env:
       BUILD_TYPE: "${{ inputs.build_type || (github.event_name == 'push' && github.ref_name == 'integration/upstream-android-refresh' && 'release' || (github.event_name == 'push' && 'perf' || 'debug')) }}"
       PUBLISH_RELEASE: "${{ inputs.publish_release || false }}"
@@ -174,6 +168,15 @@ jobs:
             echo "- May promote to android-new/release: $promote"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Build grouped regression matrix
+        id: regression-matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          matrix="$(python -m tools.android_ci_matrix regression-matrix)"
+          echo "value=$matrix" >> "$GITHUB_OUTPUT"
+          echo "Regression inventory: 68 filters in $(python -c 'import json,sys; print(len(json.load(sys.stdin)))' <<<"$matrix") package/feature/test-focus groups." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Bundle candidate merge for parallel jobs
         if: steps.upstream.outputs.changed == 'true'
         shell: bash
@@ -194,7 +197,7 @@ jobs:
           retention-days: 1
 
   engine-tests:
-    name: Rust engine regressions
+    name: Regression ${{ matrix.name }}
     needs: prepare
     if: >-
       needs.prepare.outputs.validate == 'true' &&
@@ -203,10 +206,18 @@ jobs:
       (needs.prepare.outputs.remainder_only != 'true' || needs.prepare.outputs.build_type == 'release')
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.regression_matrix) }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
       SOURCE_CHANGED: ${{ needs.prepare.outputs.changed }}
+      PACKAGE: ${{ matrix.package }}
+      TEST_FEATURES: ${{ matrix.features }}
+      FILTERS: ${{ toJson(matrix.filters) }}
     steps:
       - name: Check out frozen base revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -226,8 +237,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$SOURCE_CHANGED" == true ]]; then
-            git fetch "$RUNNER_TEMP/android-new-source.bundle" \
-              refs/heads/ci/android-new-candidate:refs/remotes/ci/android-new-candidate
+            git fetch "$RUNNER_TEMP/android-new-source.bundle" refs/heads/ci/android-new-candidate:refs/remotes/ci/android-new-candidate
             git checkout --detach refs/remotes/ci/android-new-candidate
           else
             git checkout --detach "$SOURCE_SHA"
@@ -239,209 +249,114 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Calculate exact regression identity
-        id: regression-key
+      - name: Calculate exact successful regression result key
+        id: test-key
         shell: bash
         run: |
           set -euo pipefail
-          fingerprint="$(git ls-tree -r "$SOURCE_SHA" | awk -F '\t' '$2 !~ /^android\/app\/src\/main\/(java|res)\//' | sha256sum | cut -d' ' -f1)"
           toolchain="$(rustc -vV | sha256sum | cut -d' ' -f1)"
-          echo "key=ih-regressions-v1-${RUNNER_OS}-${ImageVersion:-unknown}-$toolchain-$fingerprint" >> "$GITHUB_OUTPUT"
+          focus="$(printf '%s\n' "$PACKAGE" "$TEST_FEATURES" "$FILTERS" | sha256sum | cut -d' ' -f1)"
+          echo "key=ih-regression-result-v2-${RUNNER_OS}-${ImageVersion:-unknown}-${SOURCE_SHA}-${toolchain}-${focus}" >> "$GITHUB_OUTPUT"
 
-      - name: Restore successful regression log
-        id: regression-cache
+      - name: Restore exact successful regression result
+        id: test-result-cache
         uses: actions/cache/restore@v4
         with:
-          path: build-logs/engine-tests.log
-          key: ${{ steps.regression-key.outputs.key }}
+          path: build-logs/regression-group.log
+          key: ${{ steps.test-key.outputs.key }}
 
-      - name: Verify cached regression result
-        if: steps.regression-cache.outputs.cache-hit == 'true'
+      - name: Verify exact cached regression result
+        if: steps.test-result-cache.outputs.cache-hit == 'true'
+        env:
+          FILTERS: ${{ toJson(matrix.filters) }}
         run: |
-          test -s build-logs/engine-tests.log
-          echo "Exact regression result reused" >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          filters=json.loads(os.environ["FILTERS"])
+          log=Path("build-logs/regression-group.log").read_text(errors="replace")
+          starts=re.findall(r"^=== Regression filter [0-9]+/[0-9]+: (.*) ===$",log,re.M)
+          results=re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored",log)
+          if starts != filters or len(results) != len(filters):
+              raise SystemExit("Cached result does not contain one result and discovery run for every exact filter")
+          if any(int(failed) or int(passed)+int(ignored)==0 for passed,failed,ignored in results) or "SKIPPED" in log or "test result: FAILED" in log:
+              raise SystemExit("Cached regression record contains a failed or skipped filter")
+          print(f"Exact source/configuration result reused for {len(filters)} filters.")
+          PY
+          echo "Exact successful regression results reused for ${{ matrix.name }}." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Cache host-side engine test artifacts
-        if: steps.regression-cache.outputs.cache-hit != 'true'
+      - name: Restore focused test target cache
+        if: steps.test-result-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: android-new-engine-tests
-          key: host-test-support
+          key: host-test-support-${{ matrix.name }}
 
-      - name: Set up host Rust compiler cache
-        if: steps.regression-cache.outputs.cache-hit != 'true'
+      - name: Set up compiler cache
+        if: steps.test-result-cache.outputs.cache-hit != 'true'
         uses: mozilla-actions/sccache-action@v0.0.9
 
-      - name: Enable compiler caching for engine tests
-        if: steps.regression-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
-          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-
       - name: Install Linux audio headers
-        if: steps.regression-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends pkg-config libasound2-dev
+        if: steps.test-result-cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends pkg-config libasound2-dev
 
-      - name: Run focused storage, renderer, mod, and input regressions
-        if: steps.regression-cache.outputs.cache-hit != 'true'
+      - name: Discover and run every filter in this compiled configuration
+        if: steps.test-result-cache.outputs.cache-hit != 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CARGO_INCREMENTAL: "0"
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p build-logs
-          echo "Focused tests use frozen source SHA $SOURCE_SHA"
-          failures=()
-          index=0
-          {
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-util -- util::config::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-assets -- assets::asset_manager::install_inspection_tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-util -- util::ini_roots::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-util -- util::archive_names::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-util -- util::mod_definition::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-assets -- assets::mod_filenames::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-map -- map::scenario_sources::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-assets -- assets::client_install::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-assets -- assets::asset_manager::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::world::tests::navigation_tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::overlay_grid::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::world::world_spawn::construction::sparse_building_facts_keep_the_original_type_facts_wire_layout; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::radio::contacts::tests::sparse_contacts_avoid_default_allocation_and_roundtrip; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::passenger::tests::sparse_passenger_role_avoids_default_storage_and_roundtrips; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::credit_income::tests::sparse_drain_avoids_default_storage_and_roundtrips; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::airstrike::tests::sparse_airstrike_state_avoids_default_storage_and_roundtrips; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::particles::spawn::tests::sparse_particle_links_avoid_default_storage_and_roundtrip; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::vision::shroud_knowledge::tests::sparse_viewer_clocks_avoid_default_storage_and_roundtrip; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::slave_manager::tests::sparse_slave_link_avoids_default_storage_and_roundtrips; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::game_entity::distributed_fire::tests::sparse_distributed_fire_avoids_default_storage_and_roundtrips; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features tests-util -- util::sparse::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::mods::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::persistence::options_profile::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::persistence::options_profile::tests::launcher_graphics_api_update_preserves_unrelated_profile_values; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::persistence::startup_backend::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::input::touch::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::input::camera::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::input::dispatch::android_hud_group_tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::input::android_stylus::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- render::skirmish_shell_chrome::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- render::sprite_atlas::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- render::sprite_atlas::prepare::chunk_tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- render::picture_atlas::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features tests-util -- util::android_memory::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- render::unit_atlas::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features tests-util -- util::config::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features tests-sim-p-s -- sim::snapshot::storage::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::persistence::tests::zlib_storage_writes_a_smaller_file_and_reads_back_the_same_snapshot; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::persistence::tests::save_compression_option_drives_the_repository_storage; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::persistence::options_profile::tests::save_compression_defaults_off_and_round_trips_from_the_profile; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib --features tests-audio -- audio::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib --features tests-app -- app::map_picture::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib --features tests-ui -- ui::shell::sound::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::combat::fire_plan_tests::an_entry_after_a_burnt_first_bullet_takes_its_own_id; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::combat::fire_error_world::tests::npatch_a_submerged_unit_refuses_a_shore_tree; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::combat::fire_error_world::tests::npatch_a_crashing_firer_or_target_is_illegal; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::spawn_probe::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- render::shell_text::tests::keyboard_description_uses_six_full_natural_lines_at_each_scale; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::world::bridge_orchestrator::deck_tests::a_detonated_bridge_huts_collapse_reaches_the_frames_end; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::ares_firestorm::tests::a_damaged_trench_draws_its_first_frame; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- render::sprite_atlas::tests::an_ares_firestorm_wall_body_holds_every_connection_frame_its_shp_has; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::presentation::instances::shp::building_sale_draw_tests::an_ares_trench_sale_holds_its_buildup_at_frame_zero; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- render::sidebar_smoothing::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::input::android_stylus::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::frontend::startup_splash::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k --lib -- app::diagnostics::thread_load::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-sim-trigger -- sim::trigger_runtime::ares_tests::category_scan_counts_only_the_requested_type_and_house; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features tests-assets -- assets::mix_hash::tests::; then :; else failures+=("filter-$index"); fi
-          index=$((index + 1))
-          if python -m tools.cargo_run -- test --locked -p vera20k-core --lib --features dev-overlays,test-support,tests-sim-c-g -- sim::game_entity::voxel_recoil::tests::inline_recoil_keeps_the_record_ceiling_and_old_wire_encoding; then :; else failures+=("filter-$index"); fi
-          echo "Regression filters attempted: $index"
-          if grep -Fq 'SKIPPED' build-logs/engine-tests.log; then failures+=("retail-skip"); fi
-          if (( ${#failures[@]} > 0 )); then
-            printf '::error::Regression failures: %s\n' "${failures[*]}"
-            exit 1
-          fi
-          } 2>&1 | tee build-logs/engine-tests.log
+          python3 - 2>&1 <<'PY' | tee build-logs/regression-group.log
+          import json, os, re, subprocess, sys, time
+          from pathlib import Path
+          filters = json.loads(os.environ["FILTERS"])
+          command = [sys.executable, "-m", "tools.cargo_run", "--", "test", "--locked", "-p", os.environ["PACKAGE"], "--lib"]
+          if os.environ["TEST_FEATURES"]:
+              command += ["--features", os.environ["TEST_FEATURES"]]
+          failures = []
+          for index, filter_text in enumerate(filters, 1):
+              print(f"\n=== Regression filter {index}/{len(filters)}: {filter_text} ===", flush=True)
+              started = time.monotonic()
+              result = subprocess.run(command + ["--", filter_text], check=False)
+              print(f"FILTER_WALL_SECONDS {filter_text} {time.monotonic() - started:.3f}", flush=True)
+              if result.returncode:
+                  failures.append(filter_text)
+          log = Path("build-logs/regression-group.log").read_text(errors="replace")
+          results = re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored", log)
+          if len(results) != len(filters):
+              failures.append(f"expected {len(filters)} nonempty test summaries, found {len(results)}")
+          if any(int(failed) or int(passed) + int(ignored) == 0 for passed, failed, ignored in results):
+              failures.append("failed or empty test discovery")
+          if "SKIPPED" in log:
+              failures.append("retail test skip")
+          if failures:
+              print("Failed filters: " + ", ".join(failures), file=sys.stderr)
+              raise SystemExit(1)
+          PY
 
-      - name: Report host compiler cache statistics
-        if: always() && steps.regression-cache.outputs.cache-hit != 'true'
-        run: sccache --show-stats || true
-
-      - name: Save successful regression result
-        if: success() && steps.regression-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: build-logs/engine-tests.log
-          key: ${{ steps.regression-key.outputs.key }}
-
-      - name: Upload engine test log
+      - name: Upload grouped regression timing and logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: android-new-engine-tests-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build-logs/engine-tests.log
+          name: android-regression-${{ matrix.name }}-${{ github.run_attempt }}
+          path: build-logs/regression-group.log
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Save successful regression result
+        if: success() && steps.test-result-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build-logs/regression-group.log
+          key: ${{ steps.test-key.outputs.key }}
+
+      - name: Report compiler cache statistics
+        if: always()
+        run: sccache --show-stats || true
 
   engine-history:
     name: Audit prior regression results and all filters
@@ -502,24 +417,16 @@ jobs:
         run: |
           python3 - <<'PY'
           import ast
+          import json
           import re
-          import shlex
           from pathlib import Path
 
-          workflow = Path(".github/workflows/sync-upstream-android.yml").read_text()
+          records = json.loads(Path("ci/android-regression-filters.json").read_text())
+          current_filters = [record["filter"] for record in records]
+          if len(current_filters) != 68:
+              raise SystemExit(f"Expected 68 regression filters, found {len(current_filters)}")
           log = Path("${{ runner.temp }}/prior-engine/engine-tests.log").read_text(errors="replace")
           log = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", log)
-          current_filters = []
-          for line in workflow.split("  engine-history:", 1)[0].splitlines():
-              if "if python -m tools.cargo_run -- test" not in line:
-                  continue
-              command = line.split("if ", 1)[1].split("; then", 1)[0]
-              args = shlex.split(command)
-              current_filters.append(args[-1])
-          matrix = workflow.split("\n  engine-remainder:\n", 1)[1].split("\n  launcher-tests:\n", 1)[0]
-          current_filters.extend(re.findall(r'^\s+filter:\s*"?([^"\n]+)"?\s*$', matrix, re.MULTILINE))
-          if len(current_filters) != 68:
-              raise SystemExit(f"Expected 68 workflow filters, found {len(current_filters)}")
 
           prior_commands = []
           for line in log.splitlines():
@@ -558,91 +465,6 @@ jobs:
           changed="$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | grep -Ev '^\.github/workflows/sync-upstream-android\.yml$|^android/app/build\.gradle\.kts$|^android/app/src/main/java/org/vera20k/LauncherActivity\.kt$|^android/app/src/test/java/org/vera20k/FleetCommandLauncherTest\.kt$|^docs/ironharbor-migration-ledger\.md$|^docs/CI_BUILD_OPTIMIZATION\.md$' || true)"
           test -z "$changed"
           echo "Candidate changes since prior validation are limited to launcher Kotlin/test sources, Android package metadata, this workflow, and the B88 evidence ledger; Rust and native source are unchanged." >> "$GITHUB_STEP_SUMMARY"
-
-  engine-remainder:
-    name: Regression ${{ matrix.name }}
-    needs: [prepare, engine-history]
-    if: >-
-      always() &&
-      needs.prepare.outputs.validate == 'true' &&
-      inputs.regression_resume_run_id == '' &&
-      (inputs.regression_resume_run_id != '' || needs.prepare.outputs.remainder_only != 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: perf-recorder
-            package: vera20k
-            features: perf,tests-app
-            filter: "app::diagnostics::perf_recorder::tests::"
-          - name: terrain-picture
-            package: vera20k
-            features: tests-app-presentation-render
-            filter: app::presentation::render::terrain_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom
-          - name: animation-class
-            package: vera20k-core
-            features: tests-sim-a-b
-            filter: "sim::anim_class::tests::"
-          - name: follow-ups
-            package: vera20k-core
-            features: tests-sim-world-c-o
-            filter: "sim::world::follow_ups::tests::"
-          - name: wol-login
-            package: vera20k
-            features: tests-app
-            filter: "app::shell_wol::login::tests::"
-          - name: wol-account
-            package: vera20k
-            features: tests-ui
-            filter: "ui::wol_account::tests::"
-          - name: android-autofill
-            package: vera20k-core
-            features: tests-util
-            filter: "util::android_autofill::tests::"
-          - name: android-credentials
-            package: vera20k-core
-            features: tests-util
-            filter: "util::android_credentials::tests::"
-          - name: android-ime
-            package: vera20k-core
-            features: tests-util
-            filter: "util::android_ime::tests::"
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-    steps:
-      - name: Check out current candidate
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
-        with:
-          toolchain: stable
-
-      - name: Cache Rust test artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: android-migration-remainder-${{ matrix.name }}
-
-      - name: Set up compiler cache
-        uses: mozilla-actions/sccache-action@v0.0.9
-
-      - name: Install Linux audio headers
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends pkg-config libasound2-dev
-
-      - name: Run independently audited regression filter
-        env:
-          RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: "true"
-          CARGO_INCREMENTAL: "0"
-          FILTER: ${{ matrix.filter }}
-          PACKAGE: ${{ matrix.package }}
-          TEST_FEATURES: ${{ matrix.features }}
-        run: |
-          python -m tools.cargo_run -- test --locked -p "$PACKAGE" --lib --features "$TEST_FEATURES" -- "$FILTER"
 
   launcher-tests:
     name: Android launcher tests
@@ -696,13 +518,20 @@ jobs:
         with:
           packages: "platform-tools platforms;android-36 build-tools;36.1.0"
 
-      - name: Compile launcher and run JVM tests
+      - name: Compile launcher Kotlin
         shell: bash
         run: |
           set -euo pipefail
           chmod +x android/gradlew
           bash .github/scripts/gradle-with-network-retry.sh -p android \
-            :app:compileDebugKotlin :app:testDebugUnitTest :vera-activity:testDebugUnitTest --no-daemon --max-workers=2
+            :app:compileDebugKotlin --no-daemon --max-workers=2
+
+      - name: Run launcher JVM tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/gradle-with-network-retry.sh -p android \
+            :app:testDebugUnitTest :vera-activity:testDebugUnitTest --no-daemon --max-workers=2
 
       - name: Upload launcher test reports
         if: always()
@@ -715,47 +544,121 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  arm64-native:
-    name: Optimized ARM64 Rust library
+  native-preflight:
+    name: Native compile preflight (${{ matrix.name }})
     needs: prepare
     if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - name: host-standard
+            target: host
+            package: vera20k
+            features: ""
+          - name: host-perf
+            target: host
+            package: vera20k
+            features: perf
+          - name: arm64-game-standard
+            target: android
+            package: vera20k-android
+            features: ""
+          - name: arm64-game-perf
+            target: android
+            package: vera20k-android
+            features: perf
+          - name: arm64-mappic
+            target: android
+            package: vera20k-mappic
+            features: ""
+    env:
+      ANDROID_NDK_VERSION: "28.2.13676358"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - name: Check out frozen source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+
+      - name: Set up Rust and Android target
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+
+      - name: Restore preflight Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: android-native-preflight-${{ matrix.name }}
+          key: ${{ runner.os }}-${{ matrix.features || 'standard' }}
+
+      - name: Set up Android SDK and NDK for ARM64 checks
+        if: matrix.target == 'android'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.1.0 ndk;28.2.13676358"
+
+      - name: Install cargo-ndk
+        if: matrix.target == 'android'
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Compile preflight configuration
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CARGO_INCREMENTAL: "0"
+          MATRIX_TARGET: ${{ matrix.target }}
+          PACKAGE: ${{ matrix.package }}
+          FEATURES: ${{ matrix.features }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$MATRIX_TARGET" == android ]]; then
+            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+            args=(-t arm64-v8a --platform 26 check --locked --profile dev -p "$PACKAGE")
+            if [[ "$PACKAGE" == vera20k-android ]]; then args+=(--no-default-features); fi
+            if [[ -n "$FEATURES" ]]; then args+=(--features "$FEATURES"); fi
+            cargo ndk "${args[@]}"
+          else
+            args=(check --locked -p "$PACKAGE" --lib)
+            if [[ -n "$FEATURES" ]]; then args+=(--features "$FEATURES"); fi
+            python -m tools.cargo_run -- "${args[@]}"
+          fi
+          sccache --show-stats
+
+  arm64-native:
+    name: ARM64 native (${{ matrix.library }})
+    needs: [prepare, native-preflight]
+    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        library: [game, mappic]
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       ANDROID_NDK_VERSION: "28.2.13676358"
       SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-      SOURCE_CHANGED: ${{ needs.prepare.outputs.changed }}
       BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}
       BUILD_PROFILE: ${{ needs.prepare.outputs.build_profile }}
+      LIBRARY: ${{ matrix.library }}
       VERA20K_COMMIT: ${{ needs.prepare.outputs.source_sha }}
       CARGO_PROFILE_SHIPPING_STRIP: symbols
     steps:
-      - name: Check out frozen base revision
+      - name: Check out frozen source revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.prepare.outputs.base_sha }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
-
-      - name: Download upstream merge bundle when needed
-        if: needs.prepare.outputs.changed == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: android-new-source-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}
-
-      - name: Check out frozen source revision
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$SOURCE_CHANGED" == true ]]; then
-            git fetch "$RUNNER_TEMP/android-new-source.bundle" \
-              refs/heads/ci/android-new-candidate:refs/remotes/ci/android-new-candidate
-            git checkout --detach refs/remotes/ci/android-new-candidate
-          else
-            git checkout --detach "$SOURCE_SHA"
-          fi
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
 
       - name: Set up Rust and ARM64 target
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
@@ -763,268 +666,194 @@ jobs:
           toolchain: stable
           targets: aarch64-linux-android
 
-      - name: Calculate native source identity and cache key
+      - name: Calculate component source fingerprint
         id: native-key
         shell: bash
         run: |
           set -euo pipefail
-          # Exclude only launcher Java/Kotlin and Android resource files.
-          # Everything else (including workflow, shaders, terrain and build scripts)
-          # conservatively invalidates the library.
-          exclusions=(':(exclude)android/app/src/main/java/**' ':(exclude)android/app/src/main/res/**')
-          native_commit="$(git log -1 --format=%H "$SOURCE_SHA" -- . "${exclusions[@]}")"
+          echo "ANDROID_NDK_VERSION=$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          rustc_identity="$(rustc -vV)"
+          rustc_manifest="$(printf '%s' "$rustc_identity" | tr '\n' ';')"
+          embedded_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$LIBRARY" == game ]]; then
+            native_file=libvera20k_android.so
+            cargo_features=none
+            if [[ "$BUILD_TYPE" == perf ]]; then cargo_features=perf; fi
+          else
+            native_file=libvera20k_mappic.so
+            cargo_features=none
+          fi
+          native_commit="$(python -m tools.android_native_fingerprint "$LIBRARY" --source-commit)"
           test -n "$native_commit"
-          fingerprint="$(git ls-tree -r "$SOURCE_SHA" | awk -F '\t' '$2 !~ /^android\/app\/src\/main\/(java|res)\//' | sha256sum | cut -d' ' -f1)"
-          toolchain="$(rustc -vV | sha256sum | cut -d' ' -f1)"
-          flags="$(printf '%s\n%s\n%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}" "${CARGO_PROFILE_SHIPPING_STRIP:-}" | sha256sum | cut -d' ' -f1)"
-          game_fingerprint="$(printf '%s\n%s\n%s\n' "$fingerprint" 'vera20k-android|no-default-features|arm64-v8a|api26' "$BUILD_PROFILE|$BUILD_TYPE|$flags" | sha256sum | cut -d' ' -f1)"
-          mappic_fingerprint="$(printf '%s\n%s\n%s\n' "$fingerprint" 'vera20k-mappic|default-features|arm64-v8a|api26' "$BUILD_PROFILE|$flags" | sha256sum | cut -d' ' -f1)"
-          echo "VERA20K_COMMIT=$native_commit" >> "$GITHUB_ENV"
+          fingerprint="$(python -m tools.android_native_fingerprint "$LIBRARY" "$native_commit" "$BUILD_PROFILE" "$cargo_features" arm64-v8a api26 "ndk-$ANDROID_NDK_VERSION" cargo-ndk-4.1.2 "$rustc_identity" "strip-${CARGO_PROFILE_SHIPPING_STRIP:-none}" "version-$embedded_version" "runner-${ImageVersion:-unknown}" "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}")"
+          echo "native_file=$native_file" >> "$GITHUB_OUTPUT"
           echo "native_commit=$native_commit" >> "$GITHUB_OUTPUT"
-          echo "key=ih-native-v2-${RUNNER_OS}-${ImageVersion:-unknown}-sdk36-buildtools36.1.0-ndk$ANDROID_NDK_VERSION-api26-aarch64-linux-android-cargo-ndk4.1.2-$BUILD_PROFILE-$toolchain-$game_fingerprint-$mappic_fingerprint-$native_commit" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "embedded_version=$embedded_version" >> "$GITHUB_OUTPUT"
+          echo "cargo_features=$cargo_features" >> "$GITHUB_OUTPUT"
+          echo "rustc_identity=$rustc_manifest" >> "$GITHUB_OUTPUT"
+          echo "VERA20K_COMMIT=$native_commit" >> "$GITHUB_ENV"
+          echo "NATIVE_SOURCE_SHA=$native_commit" >> "$GITHUB_ENV"
+          echo "cache_key=ih-native-v3-${RUNNER_OS}-${ImageVersion:-unknown}-$LIBRARY-$BUILD_PROFILE-$cargo_features-$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "Native component $LIBRARY fingerprint: $fingerprint" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Restore exact native library cache
+      - name: Restore exact component library cache
         id: native-cache
         uses: actions/cache/restore@v4
         with:
           path: |
-            android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_android.so
-            android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_mappic.so
-            .native-cache-sha256
-          key: ${{ steps.native-key.outputs.key }}
+            android/vera-activity/src/main/jniLibs/arm64-v8a/${{ steps.native-key.outputs.native_file }}
+            .native-cache-${{ matrix.library }}-manifest
+            .native-cache-${{ matrix.library }}-manifest.sha256
+          key: ${{ steps.native-key.outputs.cache_key }}
 
-      - name: Verify cached native library
+      - name: Verify exact cached component
         if: steps.native-cache.outputs.cache-hit == 'true'
         shell: bash
-        run: |
-          set -euo pipefail
-          sha256sum --check .native-cache-sha256
-          mkdir -p build-logs
-          echo "Exact native library cache hit; skipped ARM64 compilation." | tee build-logs/rust-android-arm64.log
-          echo "Native library cache hit" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Download previously verified ARM64 libraries
-        if: steps.native-cache.outputs.cache-hit != 'true' && inputs.reuse_native_run_id != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: android-new-native-${{ inputs.build_type }}-${{ inputs.reuse_native_source_sha }}-1
-          run-id: ${{ inputs.reuse_native_run_id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/reuse-native
-
-      - name: Validate and adopt reused ARM64 libraries
-        id: reuse-native
-        if: steps.native-cache.outputs.cache-hit != 'true' && inputs.reuse_native_run_id != ''
         env:
-          GH_TOKEN: ${{ github.token }}
-          NATIVE_RUN_ID: ${{ inputs.reuse_native_run_id }}
-        shell: bash
+          EXPECTED_FINGERPRINT: ${{ steps.native-key.outputs.fingerprint }}
         run: |
           set -euo pipefail
-          old_sha="${{ inputs.reuse_native_source_sha }}"
-          test -n "$old_sha"
-          run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NATIVE_RUN_ID")"
-          test "$(jq -r .head_sha <<<"$run_json")" = "$old_sha"
-          jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NATIVE_RUN_ID/jobs?per_page=100")"
-          test "$(jq -r '[.jobs[] | select(.name == "Optimized ARM64 Rust library" and .conclusion == "success")] | length' <<<"$jobs_json")" = 1
-          changed_paths="$(git diff --name-only "$old_sha" "$SOURCE_SHA")"
-          test -n "$changed_paths"
-          while IFS= read -r path; do
-            case "$path" in
-              .github/workflows/sync-upstream-android.yml|android/app/build.gradle.kts|android/app/src/main/java/org/vera20k/LauncherActivity.kt|android/app/src/test/java/org/vera20k/FleetCommandLauncherTest.kt|docs/ironharbor-migration-ledger.md|docs/CI_BUILD_OPTIMIZATION.md) ;;
-              *) echo "::error::Cannot reuse native artifacts after native input changed: $path"; exit 1 ;;
-            esac
-          done <<< "$changed_paths"
-          case "$BUILD_TYPE" in release|perf|debug) ;; *) exit 1 ;; esac
-          manifest="$RUNNER_TEMP/reuse-native/native-build-manifest.txt"
-          grep -Fx "source_sha=$old_sha" "$manifest"
-          grep -Fx "native_source_sha=$old_sha" "$manifest"
-          grep -Fx "build_type=$BUILD_TYPE" "$manifest"
-          expected_android="$(sed -n 's/^sha256_android=//p' "$manifest")"
-          expected_mappic="$(sed -n 's/^sha256_mappic=//p' "$manifest")"
-          test "$(sha256sum "$RUNNER_TEMP/reuse-native/libvera20k_android.so" | cut -d' ' -f1)" = "$expected_android"
-          test "$(sha256sum "$RUNNER_TEMP/reuse-native/libvera20k_mappic.so" | cut -d' ' -f1)" = "$expected_mappic"
-          mkdir -p build-logs android/vera-activity/src/main/jniLibs/arm64-v8a
-          cp "$RUNNER_TEMP/reuse-native/rust-android-arm64.log" build-logs/
-          cp "$RUNNER_TEMP/reuse-native/libvera20k_android.so" android/vera-activity/src/main/jniLibs/arm64-v8a/
-          cp "$RUNNER_TEMP/reuse-native/libvera20k_mappic.so" android/vera-activity/src/main/jniLibs/arm64-v8a/
-          echo "VERA20K_COMMIT=$old_sha" >> "$GITHUB_ENV"
-          echo "hit=true" >> "$GITHUB_OUTPUT"
-          echo "Reused hash-verified ARM64 libraries from run ${{ inputs.reuse_native_run_id }}; launcher, package metadata, workflow, and documentation changes are allowed only with the exact prior native source SHA and matching build type." >> "$GITHUB_STEP_SUMMARY"
+          grep -Fx "native_source_sha=$NATIVE_SOURCE_SHA" ".native-cache-${LIBRARY}-manifest"
+          grep -Fx "build_profile=${{ steps.native-key.outputs.build_profile }}" ".native-cache-${LIBRARY}-manifest"
+          grep -Fx "features=${{ steps.native-key.outputs.cargo_features }}" ".native-cache-${LIBRARY}-manifest"
+          grep -Fx "fingerprint=$EXPECTED_FINGERPRINT" ".native-cache-${LIBRARY}-manifest"
+          (cd android/vera-activity/src/main/jniLibs/arm64-v8a && sha256sum --check "$GITHUB_WORKSPACE/.native-cache-${LIBRARY}-manifest.sha256")
+          mkdir -p build-logs
+          echo "Exact $LIBRARY component cache hit; skipped shipping compilation." | tee "build-logs/native-$LIBRARY.log"
 
-      - name: Cache ARM64 Cargo artifacts
-        if: steps.native-cache.outputs.cache-hit != 'true' && steps.reuse-native.outputs.hit != 'true'
+      - name: Restore Cargo target cache
+        if: steps.native-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Keep the proven ARM64 target cache namespace so this split can restore the
+          # existing combined cache. Cargo validates package, features, profile and toolchain.
           shared-key: android-new-arm64
-          # Keep the former fast/shipping suffixes so this refactor can restore
-          # the existing ARM64 caches instead of forcing a cold rebuild.
           key: ${{ needs.prepare.outputs.build_profile }}
 
-      - name: Set up Android SDK
-        if: steps.native-cache.outputs.cache-hit != 'true' && steps.reuse-native.outputs.hit != 'true'
+      - name: Set up Android SDK and pinned NDK
+        if: steps.native-cache.outputs.cache-hit != 'true'
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.1.0"
-
-      - name: Install pinned Android NDK
-        if: steps.native-cache.outputs.cache-hit != 'true' && steps.reuse-native.outputs.hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          packages: "platform-tools platforms;android-36 build-tools;36.1.0 ndk;28.2.13676358"
 
       - name: Install cargo-ndk
-        if: steps.native-cache.outputs.cache-hit != 'true' && steps.reuse-native.outputs.hit != 'true'
-        shell: bash
-        run: |
-          if ! cargo ndk --version 2>/dev/null | grep -Fq "4.1.2"; then
-            cargo install cargo-ndk --version 4.1.2 --locked
-          fi
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --version 4.1.2 --locked
 
-      - name: Set up Rust compiler cache
-        if: steps.native-cache.outputs.cache-hit != 'true' && steps.reuse-native.outputs.hit != 'true'
+      - name: Set up sccache
+        if: steps.native-cache.outputs.cache-hit != 'true'
         uses: mozilla-actions/sccache-action@v0.0.9
 
-      - name: Enable compiler caching for ARM64 build
-        if: steps.native-cache.outputs.cache-hit != 'true' && steps.reuse-native.outputs.hit != 'true'
-        shell: bash
-        run: |
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
-          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-
-      - name: Build optimized ARM64 native library
-        if: steps.native-cache.outputs.cache-hit != 'true' && steps.reuse-native.outputs.hit != 'true'
+      - name: Build shipping ARM64 component
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CARGO_INCREMENTAL: "0"
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build-logs
-          perf_features=()
-          if [[ "$BUILD_TYPE" == perf ]]; then perf_features=(--features perf); fi
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          mkdir -p build-logs android/vera-activity/src/main/jniLibs/arm64-v8a
+          package=vera20k-mappic
+          crate_args=()
+          if [[ "$LIBRARY" == game ]]; then
+            package=vera20k-android
+            crate_args+=(--no-default-features)
+            if [[ "$BUILD_TYPE" == perf ]]; then crate_args+=(--features perf); fi
+          fi
+          log="build-logs/native-$LIBRARY.log"
           cargo ndk -t arm64-v8a --platform 26 -o android/vera-activity/src/main/jniLibs build \
-            --locked --profile "$BUILD_PROFILE" -p vera20k-android --no-default-features "${perf_features[@]}" \
-            2>&1 | tee build-logs/rust-android-arm64.log
-          cargo ndk -t arm64-v8a --platform 26 -o android/vera-activity/src/main/jniLibs build \
-            --locked --profile "$BUILD_PROFILE" -p vera20k-mappic \
-            2>&1 | tee -a build-logs/rust-android-arm64.log
+            --timings --locked --profile "$BUILD_PROFILE" -p "$package" "${crate_args[@]}" 2>&1 | tee "$log"
+          sccache --show-stats | tee -a "$log"
 
-      - name: Verify launcher JNI exports
+      - name: Verify JNI exports for game library
+        if: matrix.library == 'game'
         shell: bash
         run: |
           set -euo pipefail
           native=android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_android.so
           symbols="$(readelf --dyn-syms -W "$native")"
-          for method in \
-            nativeConfigForImport \
-            nativeConfigForSelection \
-            nativeConfigForMod \
-            nativeValidateCurrentSelection \
-            nativeMapsDirectory \
-            nativeGetAresSetting \
-            nativeSetAresSetting \
-            nativeGetRenderer \
-            nativeSetRenderer; do
-            symbol="Java_org_vera20k_LauncherActivity_${method}"
-            grep -Fq "$symbol" <<<"$symbols" || {
-              echo "::error::Missing LauncherActivity JNI export: $symbol"
-              exit 1
-            }
+          for method in nativeConfigForImport nativeConfigForSelection nativeConfigForMod nativeValidateCurrentSelection nativeMapsDirectory nativeGetAresSetting nativeSetAresSetting nativeGetRenderer nativeSetRenderer; do
+            grep -Fq "Java_org_vera20k_LauncherActivity_${method}" <<<"$symbols" || { echo "::error::Missing LauncherActivity JNI export: $method"; exit 1; }
           done
-          echo "All LauncherActivity JNI methods resolve in the ARM64 engine library." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Report compiler cache statistics
-        if: always() && steps.native-cache.outputs.cache-hit != 'true'
-        run: sccache --show-stats || true
-
-      - name: Verify native library alignment and record hash
+      - name: Verify component alignment and record fingerprint and checksum
+        id: manifest
+        env:
+          FINGERPRINT: ${{ steps.native-key.outputs.fingerprint }}
         shell: bash
         run: |
           set -euo pipefail
-          native=android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_android.so
-          mappic=android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_mappic.so
+          native="android/vera-activity/src/main/jniLibs/arm64-v8a/${{ steps.native-key.outputs.native_file }}"
           test -s "$native"
-          test -s "$mappic"
-          readelf -lW "$native" | tee build-logs/native-program-headers.txt
-          readelf -lW "$mappic" | tee build-logs/mappic-program-headers.txt
-          python3 - "$native" "$mappic" "$SOURCE_SHA" "$BUILD_TYPE" "$VERA20K_COMMIT" <<'PY'
-          import re
-          import sys
+          readelf -lW "$native" | tee "build-logs/native-$LIBRARY-program-headers.txt"
+          python3 - "$native" "$LIBRARY" "$SOURCE_SHA" "$BUILD_TYPE" "$FINGERPRINT" "$NATIVE_SOURCE_SHA" "${{ steps.native-key.outputs.embedded_version }}" "${{ needs.prepare.outputs.build_profile }}" "${{ steps.native-key.outputs.cargo_features }}" "${{ steps.native-key.outputs.rustc_identity }}" "$ANDROID_NDK_VERSION" <<'PY'
+          import re,subprocess,sys
           from hashlib import sha256
           from pathlib import Path
-
-          native, mappic = Path(sys.argv[1]), Path(sys.argv[2])
-          source_sha, build_type, native_commit = sys.argv[3:]
-          import subprocess
-          def load_alignments(path):
-              text = subprocess.check_output(["readelf", "-lW", str(path)], text=True)
-              return [
-                  int(match.group(1), 16)
-                  for line in text.splitlines()
-                  if line.strip().startswith("LOAD")
-                  for match in [re.search(r"0x([0-9a-fA-F]+)\s*$", line)]
-                  if match
-              ]
-          alignments = load_alignments(native)
-          mappic_alignments = load_alignments(mappic)
-          if not alignments or min(alignments) < 16 * 1024:
-              raise SystemExit(f"Game library LOAD alignment is below 16 KB: {alignments}")
-          if not mappic_alignments or min(mappic_alignments) < 16 * 1024:
-              raise SystemExit(f"Map library LOAD alignment is below 16 KB: {mappic_alignments}")
-          Path("dist").mkdir(exist_ok=True)
-          Path("dist/native-build-manifest.txt").write_text(
-              f"source_sha={source_sha}\nbuild_type={build_type}\nnative_source_sha={native_commit}\n"
-              f"sha256_android={sha256(native.read_bytes()).hexdigest()}\n"
-              f"sha256_mappic={sha256(mappic.read_bytes()).hexdigest()}\n"
-              f"load_alignments_android={','.join(hex(value) for value in alignments)}\n"
-              f"load_alignments_mappic={','.join(hex(value) for value in mappic_alignments)}\n"
-          )
-          print(f"Verified ARM64 LOAD alignments: {alignments}")
+          path=Path(sys.argv[1]); component,source,build_type,fingerprint,native_source,version,profile,features,rustc,ndk=sys.argv[2:]
+          text=subprocess.check_output(["readelf","-lW",str(path)],text=True)
+          alignments=[int(m.group(1),16) for line in text.splitlines() if line.strip().startswith("LOAD") for m in [re.search(r"0x([0-9a-fA-F]+)\s*$",line)] if m]
+          if not alignments or min(alignments)<16384: raise SystemExit(f"16 KB LOAD alignment check failed: {alignments}")
+          checksum=sha256(path.read_bytes()).hexdigest()
+          manifest=Path(f".native-{component}-manifest")
+          metadata=f"embedded_version={version}\nbuild_profile={profile}\nfeatures={features}\nabi=arm64-v8a\napi=26\nrustc={rustc.replace(chr(10), ';')}\nndk={ndk}\n"
+          manifest.write_text(f"component={component}\nsource_sha={source}\nbuild_type={build_type}\nnative_source_sha={native_source}\nfingerprint={fingerprint}\nsha256={checksum}\n{metadata}load_alignments={','.join(hex(x) for x in alignments)}\n")
+          Path(f".native-cache-{component}-manifest").write_text(f"component={component}\nnative_source_sha={native_source}\nfingerprint={fingerprint}\nsha256={checksum}\n{metadata}")
+          print(f"{component} LOAD alignments: {alignments}")
           PY
+          (cd android/vera-activity/src/main/jniLibs/arm64-v8a && sha256sum "${{ steps.native-key.outputs.native_file }}") > ".native-cache-${LIBRARY}-manifest.sha256"
 
-      - name: Record native library cache checksum
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        run: sha256sum android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_android.so android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_mappic.so > .native-cache-sha256
-
-      - name: Save verified native library cache
+      - name: Save exact component library cache
         if: steps.native-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
-            android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_android.so
-            android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_mappic.so
-            .native-cache-sha256
-          key: ${{ steps.native-key.outputs.key }}
+            android/vera-activity/src/main/jniLibs/arm64-v8a/${{ steps.native-key.outputs.native_file }}
+            .native-cache-${{ matrix.library }}-manifest
+            .native-cache-${{ matrix.library }}-manifest.sha256
+          key: ${{ steps.native-key.outputs.cache_key }}
 
-      - name: Stage native artifact with a flat download layout
+      - name: Upload Cargo timing report
+        if: always() && steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-cargo-timings-${{ matrix.library }}-${{ needs.prepare.outputs.source_sha }}
+          path: target/cargo-timings/*.html
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Stage and upload independent native artifact
+        if: success()
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/native
-          cp android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_android.so dist/native/
-          cp android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_mappic.so dist/native/
-          cp dist/native-build-manifest.txt dist/native/
-          cp build-logs/rust-android-arm64.log dist/native/
+          mkdir -p "dist/native-${LIBRARY}"
+          cp "android/vera-activity/src/main/jniLibs/arm64-v8a/${{ steps.native-key.outputs.native_file }}" "dist/native-${LIBRARY}/"
+          cp ".native-${LIBRARY}-manifest" "dist/native-${LIBRARY}/native-manifest.txt"
+          cp "build-logs/native-${LIBRARY}.log" "dist/native-${LIBRARY}/" || true
 
-      - name: Upload ARM64 native library for packaging
+      - name: Upload independent ARM64 component
+        if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: android-new-native-${{ needs.prepare.outputs.build_type }}-${{ needs.prepare.outputs.source_sha }}-${{ github.run_attempt }}
-          path: dist/native/**
+          name: android-native-${{ needs.prepare.outputs.build_type }}-${{ needs.prepare.outputs.source_sha }}-${{ matrix.library }}-${{ github.run_attempt }}
+          path: dist/native-${{ matrix.library }}/*
           if-no-files-found: error
           retention-days: 14
 
   android-package:
     name: Package, verify, and publish Android APK
-    needs: [prepare, engine-tests, engine-history, engine-remainder, launcher-tests, arm64-native]
+    needs: [prepare, native-preflight, engine-tests, engine-history, launcher-tests, arm64-native]
     if: >-
       always() && needs.prepare.outputs.validate == 'true' && inputs.validation_only != true &&
       needs.prepare.outputs.remainder_only != 'true' && inputs.test_only != true &&
-      needs.launcher-tests.result == 'success' && needs.arm64-native.result == 'success' &&
+      needs.launcher-tests.result == 'success' && needs.native-preflight.result == 'success' && needs.arm64-native.result == 'success' &&
       (needs.prepare.outputs.build_type != 'release' ||
        (inputs.regression_resume_run_id != '' && needs.engine-history.result == 'success') ||
-       (needs.engine-tests.result == 'success' && needs.engine-remainder.result == 'success'))
+       needs.engine-tests.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -1080,24 +909,58 @@ jobs:
         with:
           packages: "platform-tools platforms;android-36 build-tools;36.1.0"
 
-      - name: Download native artifact for exact source revision
+      - name: Download game ARM64 component for exact source revision
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: android-new-native-${{ needs.prepare.outputs.build_type }}-${{ needs.prepare.outputs.source_sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/native-output
+          name: android-native-${{ needs.prepare.outputs.build_type }}-${{ needs.prepare.outputs.source_sha }}-game-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-game
 
-      - name: Install native library into clean packaging checkout
+      - name: Download map preview ARM64 component for exact source revision
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-native-${{ needs.prepare.outputs.build_type }}-${{ needs.prepare.outputs.source_sha }}-mappic-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-mappic
+
+      - name: Verify and install independent native components
         shell: bash
         run: |
           set -euo pipefail
-          native="$RUNNER_TEMP/native-output/libvera20k_android.so"
-          mappic="$RUNNER_TEMP/native-output/libvera20k_mappic.so"
-          test -s "$native"
-          test -s "$mappic"
-          grep -Fx "source_sha=$SOURCE_SHA" "$RUNNER_TEMP/native-output/native-build-manifest.txt"
-          mkdir -p android/vera-activity/src/main/jniLibs/arm64-v8a
-          cp "$native" android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_android.so
-          cp "$mappic" android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_mappic.so
+          game_manifest="$RUNNER_TEMP/native-game/native-manifest.txt"
+          map_manifest="$RUNNER_TEMP/native-mappic/native-manifest.txt"
+          for manifest in "$game_manifest" "$map_manifest"; do
+            grep -Fx "source_sha=$SOURCE_SHA" "$manifest"
+            grep -Fx "build_type=$BUILD_TYPE" "$manifest"
+          done
+          grep -Fx 'component=game' "$game_manifest"
+          grep -Fx 'component=mappic' "$map_manifest"
+          version_name="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          for manifest in "$game_manifest" "$map_manifest"; do
+            grep -Fx "embedded_version=$version_name" "$manifest"
+            grep -Fx 'abi=arm64-v8a' "$manifest"
+            grep -Fx 'api=26' "$manifest"
+            grep -Fx 'ndk=28.2.13676358' "$manifest"
+            grep -Fq 'rustc=rustc ' "$manifest"
+          done
+          expected_profile="${{ needs.prepare.outputs.build_profile }}"
+          grep -Fx "build_profile=$expected_profile" "$game_manifest"
+          grep -Fx "build_profile=$expected_profile" "$map_manifest"
+          expected_game_features=none
+          if [[ "$BUILD_TYPE" == perf ]]; then expected_game_features=perf; fi
+          grep -Fx "features=$expected_game_features" "$game_manifest"
+          grep -Fx 'features=none' "$map_manifest"
+          game_sha="$(sed -n 's/^sha256=//p' "$game_manifest")"
+          map_sha="$(sed -n 's/^sha256=//p' "$map_manifest")"
+          game="$(find "$RUNNER_TEMP/native-game" -name libvera20k_android.so -print -quit)"
+          mappic="$(find "$RUNNER_TEMP/native-mappic" -name libvera20k_mappic.so -print -quit)"
+          test -n "$game" && test -n "$mappic"
+          test "$(sha256sum "$game" | cut -d' ' -f1)" = "$game_sha"
+          test "$(sha256sum "$mappic" | cut -d' ' -f1)" = "$map_sha"
+          mkdir -p android/vera-activity/src/main/jniLibs/arm64-v8a "$RUNNER_TEMP/native-output"
+          cp "$game" android/vera-activity/src/main/jniLibs/arm64-v8a/
+          cp "$mappic" android/vera-activity/src/main/jniLibs/arm64-v8a/
+          cp "$game" "$RUNNER_TEMP/native-output/"
+          cp "$mappic" "$RUNNER_TEMP/native-output/"
+          printf 'source_sha=%s\nbuild_type=%s\nsha256_android=%s\nsha256_mappic=%s\n' "$SOURCE_SHA" "$BUILD_TYPE" "$game_sha" "$map_sha" > "$RUNNER_TEMP/native-output/native-build-manifest.txt"
 
       - name: Prepare persistent release signing key
         if: env.BUILD_TYPE == 'release'
@@ -1371,3 +1234,41 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "Iron Harbor Mobile v${version_name} ${build_label}" \
             --notes-file "$notes" --target "$SOURCE_SHA" --latest
+
+  timing-summary:
+    name: CI timing summary
+    needs: [prepare, native-preflight, engine-tests, engine-history, launcher-tests, arm64-native, android-package]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Collect job and step timings
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime
+          from pathlib import Path
+          payload=json.loads(Path("jobs.json").read_text())
+          def seconds(start,end):
+              if not start: return "n/a"
+              if not end: return "running"
+              a=datetime.fromisoformat(start.replace("Z","+00:00")); b=datetime.fromisoformat(end.replace("Z","+00:00"))
+              return f"{(b-a).total_seconds():.1f}s"
+          lines=["## CI timing summary", "", "| Job | Result | Wall time |", "|---|---:|---:|"]
+          for job in sorted(payload.get("jobs",[]),key=lambda item:item.get("started_at") or ""):
+              lines.append(f"| {job['name']} | {job.get('conclusion') or job.get('status')} | {seconds(job.get('started_at'),job.get('completed_at'))} |")
+              for step in job.get("steps",[]):
+                  name=step.get("name","")
+                  if any(word in name.lower() for word in ("cache","compile","build","preflight","test","assemble","package","verify","download","cargo timing")):
+                      lines.append(f"| ? {name} | {step.get('conclusion') or step.get('status')} | {seconds(step.get('started_at'),step.get('completed_at'))} |")
+          lines += ["", "Cargo timing HTML reports expose crate scheduling and unit wall times. Cargo reports the final cdylib link inside the crate unit; the linker own time is not separately exposed by stable Cargo."]
+          with open(Path(os.environ["GITHUB_STEP_SUMMARY"]),"a") as summary:
+              summary.write("\n".join(lines)+"\n")
+          PY
