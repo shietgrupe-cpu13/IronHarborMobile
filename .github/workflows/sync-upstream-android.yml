@@ -639,11 +639,11 @@ jobs:
           fi
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
 
-      - name: Set up Temurin JDK 17
+      - name: Set up Temurin JDK 21 for Android 36 Robolectric tests
         uses: actions/setup-java@8df1039502a15bceb9433410b1a100fbe190c53b # v4.5.0
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Configure Gradle cache
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
