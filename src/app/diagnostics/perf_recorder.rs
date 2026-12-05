@@ -8,8 +8,9 @@
 //!
 //! This is a tool, not a game feature: desktop `perf` builds record by default;
 //! Android `perf` builds require the launcher's explicit opt-in. A disabled
-//! Android recorder returns before sampling or formatting a frame. The timing
-//! ledgers are still selected at compile time by the `perf` feature.
+//! Android recorder returns before sampling or formatting a frame, and the
+//! simulation profiling clock remains off until recording or another diagnostic
+//! requests it.
 
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
@@ -72,6 +73,14 @@ pub(crate) struct PerfRecorder {
     /// (runtime home) and read at present time (runtime may be lent). Keeps
     /// the CSV's SIM columns populated while a tick is on the SIM thread.
     last_tick: Option<PerfTickSnapshot>,
+}
+
+pub(crate) fn should_profile_simulation_frame(
+    telemetry_dashboard_build: bool,
+    csv_recording_enabled: bool,
+    fps_panel_shown: bool,
+) -> bool {
+    telemetry_dashboard_build || csv_recording_enabled || fps_panel_shown
 }
 
 impl Default for PerfRecorder {
@@ -411,6 +420,14 @@ mod tests {
         assert!(!recorder.opened);
         assert!(recorder.writer.is_none());
         assert_eq!(recorder.frames, 0);
+    }
+
+    #[test]
+    fn simulation_profiling_stays_off_until_a_diagnostic_is_requested() {
+        assert!(!should_profile_simulation_frame(false, false, false));
+        assert!(should_profile_simulation_frame(false, true, false));
+        assert!(should_profile_simulation_frame(true, false, false));
+        assert!(should_profile_simulation_frame(false, false, true));
     }
 
     #[test]

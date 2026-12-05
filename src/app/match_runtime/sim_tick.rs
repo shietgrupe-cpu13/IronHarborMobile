@@ -2694,8 +2694,16 @@ fn advance_one_simulation_frame(
     // Report points need the ledger whether or not a dashboard is
     // attached; `publish_if_due` only runs with a client. Elsewhere
     // the performance panel's Most CPU row reads it while the panel shows.
+    #[cfg(feature = "perf")]
+    let perf_recording = state.diag.perf_recorder.is_enabled();
+    #[cfg(not(feature = "perf"))]
+    let perf_recording = false;
     sim.set_frame_profiling(
-        cfg!(feature = "telemetry-dashboard") || cfg!(feature = "perf") || fps_panel_shown,
+        crate::app::diagnostics::perf_recorder::should_profile_simulation_frame(
+            cfg!(feature = "telemetry-dashboard"),
+            perf_recording,
+            fps_panel_shown,
+        ),
     );
     // Delay-zero AnimClass construction can emit StartSound during the
     // final map-load sweep. Keep it until this first tactical drain;

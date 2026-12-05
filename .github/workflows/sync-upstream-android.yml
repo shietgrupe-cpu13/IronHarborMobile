@@ -540,7 +540,7 @@ jobs:
 
           remaining = current_filters[59:]
           expected = [
-              "app::diagnostics::perf_recorder::tests::a_new_recorder_creates_no_file_until_a_frame_is_recorded",
+              "app::diagnostics::perf_recorder::tests::",
               "app::presentation::render::terrain_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom",
               "sim::anim_class::tests::",
               "sim::world::follow_ups::tests::",
@@ -576,7 +576,7 @@ jobs:
           - name: perf-recorder
             package: vera20k
             features: perf,tests-app
-            filter: app::diagnostics::perf_recorder::tests::a_new_recorder_creates_no_file_until_a_frame_is_recorded
+            filter: "app::diagnostics::perf_recorder::tests::"
           - name: terrain-picture
             package: vera20k
             features: tests-app-presentation-render
