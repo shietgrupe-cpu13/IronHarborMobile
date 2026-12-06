@@ -135,19 +135,29 @@ fn skirmish_scenario_records_in(
             }
             records.push(record);
         }
+        // The launcher stages selected-mod maps into VERA's shared Maps
+        // directory, which a client catalog does not enumerate.
+        let staged_start = records.len();
+        append_loose_map_records(&mut records, &[], maps_dir, assets)?;
+        log::info!(
+            "Discovered {} launcher-staged mod maps",
+            records.len() - staged_start
+        );
         return Ok(records);
     }
 
-    if let Some(pkt) = assets
-        .get_ref(assets.ini_roots().map_catalog())
-        .and_then(|bytes| IniFile::from_bytes(bytes).ok())
-    {
+    if let Some((pkt, source)) = selected_map_catalog(assets) {
+        let catalog_start = records.len();
         append_pkt_records(
             &mut records,
             &pkt,
-            SkirmishScenarioSource::MissionsMdPkt,
+            source,
             csf,
-            |file_name| archived_map_ini(assets, file_name),
+            |file_name| installed_map_ini(assets, file_name),
+        );
+        log::info!(
+            "Discovered {} map records from the selected multiplayer catalog",
+            records.len() - catalog_start
         );
     }
 
@@ -238,6 +248,92 @@ fn skirmish_scenario_records_in(
     }
 
     Ok(records)
+}
+
+/// Prefer Mental Omega's nested multiplayer catalog when its rows name paths
+/// below the mod root (`MapsMO/...`). Otherwise use the selected game catalog
+/// from the mounted asset stack. The named-root check also covers launcher
+/// profiles that preserve MO's files under the `Custom` profile.
+fn selected_map_catalog(assets: &AssetManager) -> Option<(IniFile, SkirmishScenarioSource)> {
+    let mental_omega_roots = assets.ini_roots().profile()
+        == crate::util::ini_roots::IniProfile::Mo
+        || assets
+            .ini_roots()
+            .rules()
+            .eq_ignore_ascii_case("rulesmo.ini");
+    if mental_omega_roots
+        && let Some(mod_dir) = assets.mod_dir()
+        && let Some(ini_dir) = crate::util::case_insensitive_path::find(mod_dir, "ini")
+        && let Ok(paths) = native_listing(&ini_dir)
+    {
+        for path in paths {
+            if !crate::util::file_system::is_file(&path)
+                || !path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("ini"))
+                || crate::util::file_system::metadata(&path)
+                    .is_ok_and(|metadata| metadata.len() > 1024 * 1024)
+            {
+                continue;
+            }
+            let Some(catalog) = read_ini_file(&path) else {
+                continue;
+            };
+            let has_nested_map = catalog.section("MultiMaps").is_some_and(|section| {
+                section.keys().any(|key| {
+                    section.read_name(key, 0x40).is_some_and(|name| {
+                        normalize_catalog_map_stem(&name)
+                            .is_some_and(|relative| relative.contains('/'))
+                    })
+                })
+            });
+            if has_nested_map {
+                log::info!("Selected mod map catalog from {}", path.display());
+                let source_name = path
+                    .strip_prefix(mod_dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return Some((catalog, SkirmishScenarioSource::LoosePkt(source_name)));
+            }
+        }
+    }
+
+    assets
+        .get_ref(assets.ini_roots().map_catalog())
+        .and_then(|bytes| IniFile::from_bytes(bytes).ok())
+        .map(|catalog| (catalog, SkirmishScenarioSource::MissionsMdPkt))
+}
+
+/// Normalize a mod catalog path and reject absolute or traversal components
+/// before it is joined to the selected mod's root.
+fn normalize_catalog_map_stem(value: &str) -> Option<String> {
+    let normalized = value.replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.bytes().any(|byte| byte < 32 || byte == b':')
+        || normalized
+            .split('/')
+            .any(|component| component.is_empty() || matches!(component, "." | ".."))
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn installed_map_ini(assets: &AssetManager, file_name: &str) -> Option<IniFile> {
+    let stem = file_name
+        .strip_suffix(".MAP")
+        .or_else(|| file_name.strip_suffix(".map"))?;
+    let relative = format!("{}.MAP", normalize_catalog_map_stem(stem)?);
+    assets
+        .read_install_file(&relative)
+        .and_then(|bytes| IniFile::from_bytes(&bytes).ok())
+        .or_else(|| {
+            assets
+                .get_ref(file_name)
+                .and_then(|bytes| IniFile::from_bytes(bytes).ok())
+        })
 }
 
 fn append_loose_pkt_records(
@@ -537,7 +633,11 @@ fn append_pkt_records<F>(
         let Some(map_stem) = multimaps.read_name(key, 0x40) else {
             continue;
         };
-        let file_name = format!("{map_stem}.MAP");
+        let Some(normalized_stem) = normalize_catalog_map_stem(map_stem) else {
+            log::warn!("Skipping unsafe multiplayer map path in catalog: {map_stem:?}");
+            continue;
+        };
+        let file_name = format!("{normalized_stem}.MAP");
         let Some(map_ini) = map_ini(&file_name) else {
             continue;
         };
@@ -771,6 +871,147 @@ mod tests {
         assert_eq!(records[0].max_players, Some(2));
         assert_eq!(records[1].game_modes, vec!["teamgame"]);
         assert_eq!(records[1].max_players, Some(4));
+    }
+
+    #[test]
+    fn selected_mod_catalog_discovers_and_loads_nested_map_files() {
+        use crate::assets::asset_manager::MediaArchiveMode;
+        use crate::map::source::load_map_by_name_or_path_with_assets;
+        use crate::util::ini_roots::{IniProfile, IniRootConfig};
+        use crate::util::mod_definition::ResourceConfig;
+        use crate::util::mod_package::ModFolder;
+
+        let base = crate::assets::asset_manager::test_support::audio_test_install(
+            "nested-mod-map-base",
+        );
+        let selected_mod = TestDirectory::new("nested-mod-map-mod");
+        std::fs::create_dir_all(selected_mod.path().join("ini")).unwrap();
+        std::fs::create_dir_all(selected_mod.path().join("mapsmo/standard")).unwrap();
+        selected_mod.write(
+            "ini/mentalomegamaps.ini",
+            b"[MultiMaps]\n0=MapsMO\\Standard\\arena\n[MapsMO\\Standard\\arena]\nDescriptionText=Mental Omega Arena\nGameMode=standard\nMinPlayers=2\nMaxPlayers=4\n",
+        );
+        selected_mod.write(
+            "mapsmo/standard/arena.map",
+            b"[Basic]\nName=Arena from selected mod\nGameMode=standard\n[Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n[Waypoints]\n0=100010\n1=120012\n[IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n",
+        );
+        selected_mod.write("rulesmo.ini", b"[General]\nName=MO\n");
+        selected_mod.write("artmo.ini", b"[Art]\n");
+        selected_mod.write("aimo.ini", b"[AI]\n");
+
+        // The Android launcher stores the selected MO INI names as a custom
+        // profile, so discovery must use the selected mod catalog, not assume
+        // the profile enum is `Mo`.
+        let resource_config = ResourceConfig {
+            ini: IniRootConfig {
+                profile: IniProfile::Custom,
+                rules: Some("rulesmo.ini".into()),
+                art: Some("artmo.ini".into()),
+                ai: Some("aimo.ini".into()),
+                ..Default::default()
+            },
+            mod_folder: Some(ModFolder::loose(selected_mod.path().to_owned())),
+            ..Default::default()
+        };
+        let mut assets = AssetManager::with_mod(
+            base.path(),
+            Some(selected_mod.path()),
+            MediaArchiveMode::STOCK_DIGITAL,
+        )
+        .unwrap()
+        .with_resource_config(&resource_config)
+        .unwrap();
+
+        let records = skirmish_scenario_records_in(base.path(), &mut assets, None, None).unwrap();
+        let row = records
+            .iter()
+            .find(|record| record.file_name == "MapsMO/Standard/arena.MAP")
+            .expect("nested mod map appears in Choose Map");
+        assert_eq!(row.display_name, "Mental Omega Arena");
+        assert_eq!(row.game_modes, ["standard"]);
+        assert_eq!(
+            row.source,
+            SkirmishScenarioSource::LoosePkt("ini/mentalomegamaps.ini".into())
+        );
+
+        let loaded = load_map_by_name_or_path_with_assets(base.path(), &row.file_name, &assets)
+            .unwrap();
+        assert_eq!(loaded.map.basic.name.as_deref(), Some("Arena from selected mod"));
+    }
+
+    #[test]
+    fn client_catalog_keeps_launcher_staged_mod_maps() {
+        use crate::assets::asset_manager::MediaArchiveMode;
+        use crate::util::{mod_definition::ModDefinition, mod_package::ModFolder};
+
+        let base = crate::assets::asset_manager::test_support::audio_test_install(
+            "client-catalog-staged-map-base",
+        );
+        std::fs::write(
+            base.path().join("MPModesMD.ini"),
+            b"[Battle]\n1=GUI:Battle, STT:ModeBattle, MPBattleMD.ini, standard, true\n",
+        )
+        .unwrap();
+        let selected_mod = TestDirectory::new("client-catalog-staged-map-mod");
+        std::fs::create_dir_all(selected_mod.path().join("Resources")).unwrap();
+        std::fs::create_dir_all(selected_mod.path().join("INI")).unwrap();
+        selected_mod.write(
+            "Resources/ClientDefinitions.ini",
+            b"[Settings]\nMPMapsPath=INI/MPMaps.ini\n",
+        );
+        selected_mod.write(
+            "INI/MPMaps.ini",
+            b"[MultiMaps]\n0=ClientArena\n[Custom]\nDescription=Custom mode\n[ClientArena]\nGameModes=Custom\n",
+        );
+        selected_mod.write(
+            "ClientArena.map",
+            b"[Basic]\nName=Client catalog map\nGameMode=custom\n[Map]\nSize=0,0,2,1\n",
+        );
+        let shared_maps = TestDirectory::new("client-catalog-staged-maps");
+        shared_maps.write(
+            "ihmod_staged.map",
+            b"[Basic]\nName=Staged mod map\nGameMode=standard\n[Map]\nSize=0,0,2,1\n",
+        );
+        let mod_folder = ModFolder::loose(selected_mod.path().to_owned());
+        let definition = ModDefinition::parse("[Mod]\nName=Client catalog regression\n").unwrap();
+        let resources = crate::assets::asset_manager::mod_resources(
+            &mod_folder,
+            &definition,
+            &crate::util::ini_roots::IniRootConfig::default(),
+        )
+        .unwrap();
+        let mut assets = AssetManager::with_mod(
+            base.path(),
+            Some(selected_mod.path()),
+            MediaArchiveMode::STOCK_DIGITAL,
+        )
+        .unwrap()
+        .with_resource_config(&resources)
+        .unwrap();
+        assert_eq!(assets.client_install().unwrap().maps.len(), 1);
+
+        let records = skirmish_scenario_records_in(
+            base.path(),
+            &mut assets,
+            None,
+            Some(shared_maps.path()),
+        )
+        .unwrap();
+        assert!(records.iter().any(|record| {
+            record.file_name == "ihmod_staged.map"
+                && record.display_name == "Staged mod map"
+                && record.source == SkirmishScenarioSource::LooseMap("ihmod_staged.map".into())
+        }));
+    }
+
+    #[test]
+    fn catalog_map_paths_reject_parent_and_absolute_components() {
+        assert_eq!(
+            normalize_catalog_map_stem("MapsMO\\Standard\\arena"),
+            Some("MapsMO/Standard/arena".into())
+        );
+        assert_eq!(normalize_catalog_map_stem("../outside/arena"), None);
+        assert_eq!(normalize_catalog_map_stem("/outside/arena"), None);
     }
 
     #[test]
