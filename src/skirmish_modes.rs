@@ -393,14 +393,6 @@ pub fn skirmish_modes_from_selected_ini(
             })
             .ok()
     });
-    if assets.client_install().is_some() {
-        // Client game categories are distinct from native MPModes filters.
-        // Keep the native roster intact and retain the client-launch policy
-        // that disables the engine's random-map option for client installs.
-        for mode in &mut modes {
-            mode.random_maps_allowed = false;
-        }
-    }
     if modes.is_empty() {
         Err(SkirmishModeLoadError::EmptyRoster {
             name: assets.ini_roots().modes().to_owned(),
