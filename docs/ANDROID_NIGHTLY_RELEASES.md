@@ -19,3 +19,14 @@ explicit release-blocking requirement.
 - Regression workflow: [47618298422](https://github.com/shietgrupe-cpu13/IronHarborMobile/actions/runs/47618298422)
 - APK SHA-256: `1199ab945768b649d4d7b39e548afab9f1dede124f072a8cbc9968bb795469ee`
 - CI and regression validation passed; device testing is pending.
+
+## B91 follow-up — Mental Omega Skirmish load failure
+
+The 2026-12-06 08:18 UTC device log showed `MPModesMD.ini` and fallback
+`MPModes.ini` both producing no usable Skirmish modes. The client-install path
+was treating CnCNet `GameModes` labels as native `MPModes` map filters and
+returned before the Mental Omega nested catalog could supply scenario rows.
+The next candidate routes Mental Omega through its selected native map catalog
+and does not cross-filter its native roster with client-only labels. Regression
+coverage now uses intentionally different client and native mode labels.
+Candidate validation and on-device retry are pending.
