@@ -29,4 +29,14 @@ returned before the Mental Omega nested catalog could supply scenario rows.
 The next candidate routes Mental Omega through its selected native map catalog
 and does not cross-filter its native roster with client-only labels. Regression
 coverage now uses intentionally different client and native mode labels.
-Candidate validation and on-device retry are pending.
+The B92 candidate subsequently passed its CI and regression gates; device retry is pending.
+
+## B92 — Mental Omega Skirmish Fix
+
+- Release: [IronHarborMobile B92 — Mental Omega Skirmish Fix](https://github.com/shietgrupe-cpu13/IronHarborMobile/releases/tag/android-b92-mo-skirmish-load-299)
+- Direct APK: [IronHarborMobile-B92-MO-SKIRMISH-LOAD.apk](https://github.com/shietgrupe-cpu13/IronHarborMobile/releases/download/android-b92-mo-skirmish-load-299/IronHarborMobile-B92-MO-SKIRMISH-LOAD.apk)
+- Version: 0.4.6, version code 299, ARM64
+- Source commit: `f25290ccc5cdeeba16419d32a96fab31cfad69ca`
+- CI workflow: [47628030960](https://github.com/shietgrupe-cpu13/IronHarborMobile/actions/runs/47628030960)
+- APK SHA-256: `a6f7a9e765b871f66ae3d0aac5d19e9b54a0a067f5b4eee7c4039f8687454a88`
+- Launcher tests, native preflights, regression matrix, ARM64 build, signing, package identity, ABI, native library, and ZIP alignment checks passed. Device testing of Mental Omega Skirmish is pending.
