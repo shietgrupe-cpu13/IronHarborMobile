@@ -55,5 +55,10 @@ B92's code compared CnCNet client `GameModes` category labels directly with
 native `MPModes` filters, and special-cased Mental Omega to bypass that mismatch.
 The general follow-up removes the cross-catalog comparison for all client mods
 and uses each map's native `[Basic] GameMode` when building scenario records.
-Its regression fixture uses unrelated client and native labels. Validation and
-device retest are pending; B92 itself remains the public release.
+Its regression fixture uses unrelated client and native labels. The change
+passed on source commit `1edbaf38fc37a1f6305185f86e981968a9ab24c3` in [workflow
+47636687998](https://github.com/shietgrupe-cpu13/IronHarborMobile/actions/runs/47636687998):
+all 68 filters across 30 package/feature groups passed. The map catalog group
+ran 10 tests, including the mismatched-label regression. This validation-only
+run did not compile an APK; device retest is pending, and B92 remains the public
+release.
