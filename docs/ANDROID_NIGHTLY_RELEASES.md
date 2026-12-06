@@ -33,6 +33,8 @@ The B92 candidate subsequently passed its CI and regression gates; device retry 
 
 ## B92 — Mental Omega Skirmish Fix
 
+- Release channel: public, non-prerelease GitHub release (latest), promoted at the owner's request.
+
 - Release: [IronHarborMobile B92 — Mental Omega Skirmish Fix](https://github.com/shietgrupe-cpu13/IronHarborMobile/releases/tag/android-b92-mo-skirmish-load-299)
 - Direct APK: [IronHarborMobile-B92-MO-SKIRMISH-LOAD.apk](https://github.com/shietgrupe-cpu13/IronHarborMobile/releases/download/android-b92-mo-skirmish-load-299/IronHarborMobile-B92-MO-SKIRMISH-LOAD.apk)
 - Version: 0.4.6, version code 299, ARM64
