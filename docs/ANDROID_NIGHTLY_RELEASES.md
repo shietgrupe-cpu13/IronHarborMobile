@@ -66,6 +66,10 @@ release.
 ## B93 candidate — General client mod catalogs
 
 - Build label: `B93-GENERAL-MOD-CATALOG`; version code 300; ARM64 release profile.
+- Version name: 0.4.6.
 - Source commit: `24e8eb5e2f4167fdee8407aaad44418ded8409b6`.
 - CI workflow: [47639170767](https://github.com/shietgrupe-cpu13/IronHarborMobile/actions/runs/47639170767).
-- Status: signed candidate build and full regression validation are running; release publication is disabled. Device testing is pending.
+- APK artifact: [IronHarborMobile B93-GENERAL-MOD-CATALOG.apk](https://github.com/shietgrupe-cpu13/IronHarborMobile/actions/runs/47639170767/artifacts/15983044919).
+- APK SHA-256: `48b5e625fc395a53df01d049987203bf36218b18b5821a88f58d6912bfb74882`.
+- Validation passed: 30 regression groups, five native preflights, launcher JVM tests, both ARM64 native libraries, APK signing, package identity, ABI and ZIP alignment. The downloaded APK hash matches CI metadata.
+- Release publication is disabled. Device testing is pending; B92 remains the public release.
