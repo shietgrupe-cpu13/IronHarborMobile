@@ -62,3 +62,10 @@ all 68 filters across 30 package/feature groups passed. The map catalog group
 ran 10 tests, including the mismatched-label regression. This validation-only
 run did not compile an APK; device retest is pending, and B92 remains the public
 release.
+
+## B93 candidate — General client mod catalogs
+
+- Build label: `B93-GENERAL-MOD-CATALOG`; version code 300; ARM64 release profile.
+- Source commit: `24e8eb5e2f4167fdee8407aaad44418ded8409b6`.
+- CI workflow: [47639170767](https://github.com/shietgrupe-cpu13/IronHarborMobile/actions/runs/47639170767).
+- Status: signed candidate build and full regression validation are running; release publication is disabled. Device testing is pending.
