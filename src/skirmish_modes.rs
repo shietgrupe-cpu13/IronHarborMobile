@@ -393,30 +393,14 @@ pub fn skirmish_modes_from_selected_ini(
             })
             .ok()
     });
-    let mental_omega = assets.ini_roots().profile() == crate::util::ini_roots::IniProfile::Mo
-        || assets
-            .ini_roots()
-            .rules()
-            .eq_ignore_ascii_case("rulesmo.ini");
-    if mental_omega && assets.client_install().is_some() {
-        log::info!(
-            "Mental Omega: keeping native Skirmish modes; its client GameModes labels are not native map filters"
-        );
-    }
-    if let Some(client) = assets.client_install().filter(|_| !mental_omega) {
-        modes.retain_mut(|mode| {
-            // The native mode supplies gameplay policy. The client list
-            // tells us which of those modes can use its supplied maps.
+    if assets.client_install().is_some() {
+        // Client game categories are distinct from native MPModes filters.
+        // Keep the native roster intact and retain the client-launch policy
+        // that disables the engine's random-map option for client installs.
+        for mode in &mut modes {
             mode.random_maps_allowed = false;
-            mode.class.policy().lists_in_skirmish
-                && client.maps.iter().any(|map| {
-                    map.game_modes
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(&mode.map_filter))
-                })
-        });
+        }
     }
-
     if modes.is_empty() {
         Err(SkirmishModeLoadError::EmptyRoster {
             name: assets.ini_roots().modes().to_owned(),

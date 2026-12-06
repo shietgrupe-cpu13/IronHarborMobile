@@ -42,3 +42,18 @@ The B92 candidate subsequently passed its CI and regression gates; device retry 
 - CI workflow: [47628030960](https://github.com/shietgrupe-cpu13/IronHarborMobile/actions/runs/47628030960)
 - APK SHA-256: `a6f7a9e765b871f66ae3d0aac5d19e9b54a0a067f5b4eee7c4039f8687454a88`
 - Launcher tests, native preflights, regression matrix, ARM64 build, signing, package identity, ABI, native library, and ZIP alignment checks passed. Device testing of Mental Omega Skirmish is pending.
+
+## B92 follow-up — general client mod catalog routing
+
+The newest IHLOGS archive (`10bOuoJIgVZZOsaNTjenFbiH1JTZy-o-T`, 2026-12-06
+09:51 UTC) is from RA2XX v1.0.8. It shows the Android client catalog parsed,
+then both native mode-roster attempts logged no usable rows; startup also logged
+that it could not list Skirmish scenario records. The game exited cleanly before
+any scenario load, so these logs do not demonstrate a playable match.
+
+B92's code compared CnCNet client `GameModes` category labels directly with
+native `MPModes` filters, and special-cased Mental Omega to bypass that mismatch.
+The general follow-up removes the cross-catalog comparison for all client mods
+and uses each map's native `[Basic] GameMode` when building scenario records.
+Its regression fixture uses unrelated client and native labels. Validation and
+device retest are pending; B92 itself remains the public release.

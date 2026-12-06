@@ -103,33 +103,13 @@ fn skirmish_scenario_records_in(
 ) -> Result<Vec<SkirmishScenarioRecord>> {
     let mut records = Vec::new();
 
-    let selected_catalog = selected_map_catalog(assets);
-    let mental_omega_catalog = selected_catalog
-        .as_ref()
-        .is_some_and(|(_, source)| matches!(source, SkirmishScenarioSource::LoosePkt(_)))
-        && (assets.ini_roots().profile() == crate::util::ini_roots::IniProfile::Mo
-            || assets
-                .ini_roots()
-                .rules()
-                .eq_ignore_ascii_case("rulesmo.ini"));
-    if mental_omega_catalog {
-        log::info!("Using Mental Omega's native multiplayer map catalog for Skirmish scenarios");
-    }
-
-    if !mental_omega_catalog
-        && let (Some(client), Some(root)) = (assets.client_install(), assets.mod_dir())
-    {
+    if let (Some(client), Some(root)) = (assets.client_install(), assets.mod_dir()) {
         // A client catalog owns this folder's scenarios. The retail PKT is
         // unrelated and can list maps with the wrong rules for this game.
-        let modes = crate::skirmish_modes::skirmish_modes_from_assets(assets)?;
+        // Client GameModes are catalog categories, not the native [Basic]
+        // GameMode filters consumed by the engine's MPModes roster. Keep map
+        // discovery independent from the selected native mode roster.
         for map in &client.maps {
-            if !modes.iter().any(|mode| {
-                map.game_modes
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&mode.map_filter))
-            }) {
-                continue;
-            }
             let Some(ini) = read_map_ini_for_metadata(&root.join(&map.file_name)) else {
                 continue;
             };
@@ -142,7 +122,6 @@ fn skirmish_scenario_records_in(
             if let Some(name) = &map.display_name {
                 record.display_name.clone_from(name);
             }
-            record.game_modes.clone_from(&map.game_modes);
             record.min_players = map.min_players;
             record.max_players = map.max_players;
             if let Some(max_players) = map.max_players {
@@ -161,6 +140,7 @@ fn skirmish_scenario_records_in(
         return Ok(records);
     }
 
+    let selected_catalog = selected_map_catalog(assets);
     if let Some((pkt, source)) = selected_catalog {
         let catalog_start = records.len();
         append_pkt_records(
@@ -265,19 +245,11 @@ fn skirmish_scenario_records_in(
     Ok(records)
 }
 
-/// Prefer Mental Omega's nested multiplayer catalog when its rows name paths
-/// below the mod root (`MapsMO/...`). Otherwise use the selected game catalog
-/// from the mounted asset stack. The named-root check also covers launcher
-/// profiles that preserve MO's files under the `Custom` profile.
+/// Find a nested mod multiplayer catalog when its rows name map paths below
+/// the mod root. Otherwise use the selected game catalog from the mounted
+/// asset stack.
 fn selected_map_catalog(assets: &AssetManager) -> Option<(IniFile, SkirmishScenarioSource)> {
-    let mental_omega_roots = assets.ini_roots().profile()
-        == crate::util::ini_roots::IniProfile::Mo
-        || assets
-            .ini_roots()
-            .rules()
-            .eq_ignore_ascii_case("rulesmo.ini");
-    if mental_omega_roots
-        && let Some(mod_dir) = assets.mod_dir()
+    if let Some(mod_dir) = assets.mod_dir()
         && let Some(ini_dir) = crate::util::case_insensitive_path::find(mod_dir, "ini")
         && let Ok(paths) = native_listing(&ini_dir)
     {
@@ -889,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_mod_catalog_discovers_and_loads_nested_map_files() {
+    fn client_catalog_uses_native_map_filters_independent_of_client_mode_names() {
         use crate::assets::asset_manager::MediaArchiveMode;
         use crate::map::source::load_map_by_name_or_path_with_assets;
         use crate::util::ini_roots::{IniProfile, IniRootConfig};
@@ -897,11 +869,11 @@ mod tests {
         use crate::util::mod_package::ModFolder;
 
         let base = crate::assets::asset_manager::test_support::audio_test_install(
-            "nested-mod-map-base",
+            "client-map-filter-base",
         );
-        let selected_mod = TestDirectory::new("nested-mod-map-mod");
+        let selected_mod = TestDirectory::new("client-map-filter-mod");
         std::fs::create_dir_all(selected_mod.path().join("ini")).unwrap();
-        std::fs::create_dir_all(selected_mod.path().join("MapsMO/Standard")).unwrap();
+        std::fs::create_dir_all(selected_mod.path().join("Maps/Standard")).unwrap();
         std::fs::create_dir_all(selected_mod.path().join("Resources")).unwrap();
         std::fs::write(
             base.path().join("MPModesMD.ini"),
@@ -910,32 +882,29 @@ mod tests {
         .unwrap();
         selected_mod.write(
             "Resources/ClientDefinitions.ini",
-            b"[Settings]\nMPMapsPath=ini/mentalomegamaps.ini\n",
+            b"[Settings]\nMPMapsPath=ini/maps.ini\n",
         );
         selected_mod.write(
-            "ini/mentalomegamaps.ini",
-            b"[GameModes]\n0=MO-Standard\n[MO-Standard]\nDescription=Standard\n[MultiMaps]\n0=MapsMO\\Standard\\arena\n[MapsMO\\Standard\\arena]\nDescriptionText=Mental Omega Arena\nGameModes=MO-Standard\nGameMode=standard\nMinPlayers=2\nMaxPlayers=4\n",
+            "ini/maps.ini",
+            b"[GameModes]\n0=Client-Standard\n[Client-Standard]\nDescription=Standard\n[MultiMaps]\n0=Maps\\Standard\\arena\n[Maps\\Standard\\arena]\nDescription=Mod Arena\nGameModes=Client-Standard\nGameMode=standard\nMinPlayers=2\nMaxPlayers=4\n",
         );
         selected_mod.write(
-            "MapsMO/Standard/arena.MAP",
+            "Maps/Standard/arena.MAP",
             b"[Basic]\nName=Arena from selected mod\nGameMode=standard\n[Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n[Waypoints]\n0=100010\n1=120012\n[IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n",
         );
-        selected_mod.write("rulesmo.ini", b"[General]\nName=MO\n");
-        selected_mod.write("artmo.ini", b"[Art]\n");
-        selected_mod.write("aimo.ini", b"[AI]\n");
+        selected_mod.write("rulesmod.ini", b"[General]\nName=Test Mod\n");
+        selected_mod.write("artmod.ini", b"[Art]\n");
+        selected_mod.write("aimod.ini", b"[AI]\n");
 
-        // The Android launcher stores the selected MO INI names as a custom
-        // profile, so discovery must use the selected mod catalog, not assume
-        // the profile enum is `Mo`.
         let client = crate::assets::client_install::ClientInstall::read(selected_mod.path())
             .unwrap()
             .unwrap();
         let resource_config = ResourceConfig {
             ini: IniRootConfig {
                 profile: IniProfile::Custom,
-                rules: Some("rulesmo.ini".into()),
-                art: Some("artmo.ini".into()),
-                ai: Some("aimo.ini".into()),
+                rules: Some("rulesmod.ini".into()),
+                art: Some("artmod.ini".into()),
+                ai: Some("aimod.ini".into()),
                 ..Default::default()
             },
             client_install: Some(std::sync::Arc::new(client)),
@@ -952,19 +921,20 @@ mod tests {
         .unwrap();
 
         let modes = crate::skirmish_modes::skirmish_modes_from_assets(&assets).unwrap();
-        assert!(modes.iter().any(|mode| mode.map_filter == "standard"));
+        let native_standard = modes
+            .iter()
+            .find(|mode| mode.map_filter == "standard")
+            .expect("native mode remains available despite a different client category name");
+        assert!(!native_standard.random_maps_allowed);
 
         let records = skirmish_scenario_records_in(base.path(), &mut assets, None, None).unwrap();
         let row = records
             .iter()
-            .find(|record| record.file_name == "MapsMO/Standard/arena.MAP")
-            .expect("nested mod map appears in Choose Map");
-        assert_eq!(row.display_name, "Mental Omega Arena");
+            .find(|record| record.file_name == "Maps/Standard/arena.MAP")
+            .expect("client-catalog map appears in Choose Map");
+        assert_eq!(row.display_name, "Mod Arena");
         assert_eq!(row.game_modes, ["standard"]);
-        assert_eq!(
-            row.source,
-            SkirmishScenarioSource::LoosePkt("ini/mentalomegamaps.ini".into())
-        );
+        assert_eq!(row.source, SkirmishScenarioSource::ClientCatalog);
 
         let loaded = load_map_by_name_or_path_with_assets(base.path(), &row.file_name, &assets)
             .unwrap();
