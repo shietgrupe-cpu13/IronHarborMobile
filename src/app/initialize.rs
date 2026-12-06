@@ -17,6 +17,21 @@ use super::{
 use super::{MusicPlayer, SfxPlayer};
 use crate::map::scenario_sources;
 
+#[cfg(target_os = "android")]
+fn log_android_startup_stage(
+    name: &str,
+    overall: std::time::Instant,
+    stage_started: &mut std::time::Instant,
+) {
+    let now = std::time::Instant::now();
+    log::info!(
+        "Android startup stage {name}: {} ms ({} ms total)",
+        now.duration_since(*stage_started).as_millis(),
+        now.duration_since(overall).as_millis()
+    );
+    *stage_started = now;
+}
+
 /// Where startup gets its window: winit's event loop for the game, or no
 /// window at all for a hidden run in an Android service.
 pub(super) enum WindowHost<'a> {
@@ -377,6 +392,10 @@ impl App {
         // instead of VERA.INI's.
         spawn_ares: Option<crate::util::ares_launch::AresSetting>,
     ) -> Result<InitializationStep> {
+        #[cfg(target_os = "android")]
+        let android_startup_started = std::time::Instant::now();
+        #[cfg(target_os = "android")]
+        let mut android_startup_stage_started = android_startup_started;
         // One parsed retail profile snapshot yields two ordered products: the
         // independent frontend size selected after the early Video read, and the later
         // full-read profile `AppState::settings` keeps. Capture is a sealed
@@ -427,6 +446,12 @@ impl App {
             }
             crate::map::source::set_downloaded_maps_dir(maps_dir);
         }
+        #[cfg(target_os = "android")]
+        log_android_startup_stage(
+            "config, migration and writable paths",
+            android_startup_started,
+            &mut android_startup_stage_started,
+        );
         let startup_files = StartupFiles {
             config_file: GameConfig::path(),
             problem: startup_problem,
@@ -443,6 +468,12 @@ impl App {
             options_load.startup_shell_screen,
         );
         let options_profile = options_load.retained_profile;
+        #[cfg(target_os = "android")]
+        log_android_startup_stage(
+            "settings and options profile",
+            android_startup_started,
+            &mut android_startup_stage_started,
+        );
         // RA2 mode holds for the whole launch, as the mod does: the `-ra2`
         // switch or the saved edition, before any archive or CSF opens.
         if let Some(config) = game_config.as_mut() {
@@ -510,6 +541,12 @@ impl App {
             startup_options.media_archive_mode,
             ares_setting,
             kratos_setting,
+        );
+        #[cfg(target_os = "android")]
+        log_android_startup_stage(
+            "mod resolution and resource selection",
+            android_startup_started,
+            &mut android_startup_stage_started,
         );
         // VERARULES.INI is no longer read: a file that still holds settings
         // is named once the main menu is up, in the language just chosen.
@@ -630,6 +667,12 @@ impl App {
             Some(event_loop) => Some(Arc::new(event_loop.create_window(window_attrs)?)),
             None => None,
         };
+        #[cfg(target_os = "android")]
+        log_android_startup_stage(
+            "window creation",
+            android_startup_started,
+            &mut android_startup_stage_started,
+        );
         // A windowed launch opens in the middle of the chosen screen, or of the
         // one the system picked when none is chosen. Full screen already covers
         // it from the attributes above.
@@ -712,6 +755,12 @@ impl App {
                 backends = next;
             }
         };
+        #[cfg(target_os = "android")]
+        log_android_startup_stage(
+            "graphics adapter and device initialization",
+            android_startup_started,
+            &mut android_startup_stage_started,
+        );
         // The API VERA.INI names gave way to another: the player is told,
         // with the line to remove, while the start goes on.
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]

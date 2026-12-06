@@ -11,6 +11,14 @@ use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
 use crate::util::save_codec;
 use serde_json::Value;
 
+#[test]
+fn repeated_unknown_armor_warnings_are_deduplicated_by_name() {
+    let mut reported = std::collections::HashSet::new();
+    assert!(should_report_unknown_armor("concrete_b", &mut reported));
+    assert!(!should_report_unknown_armor("CONCRETE_B", &mut reported));
+    assert!(should_report_unknown_armor("wood_b", &mut reported));
+}
+
 fn native() -> &'static Value {
     crate::test_fixture::json("tools/rules_oracle/ares_armor.json")
 }

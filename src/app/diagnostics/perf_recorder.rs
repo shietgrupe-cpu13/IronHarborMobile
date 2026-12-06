@@ -1,13 +1,14 @@
-//! The perf build's per-frame CSV recorder.
+//! The optional per-frame CSV recorder.
 //!
-//! Compiled only with the `perf` feature. It writes one row per rendered
+//! It writes one row per rendered
 //! frame to `perf/perf-<unix_nanos>-<pid>.csv` under the process data folder
 //! (or the working directory), with every SIM phase, render phase, path batch
 //! counter, process counter and the GPU mean. All of these are derived timing
 //! owned outside the simulation; nothing here is hashed or affects gameplay.
 //!
 //! This is a tool, not a game feature: desktop `perf` builds record by default;
-//! Android `perf` builds require the launcher's explicit opt-in. A disabled
+//! Android builds require the launcher's explicit opt-in, including standard
+//! builds. A disabled
 //! Android recorder returns before sampling or formatting a frame, and the
 //! simulation profiling clock remains off until recording or another diagnostic
 //! requests it.
@@ -88,8 +89,7 @@ impl PerfRecorder {
 
     pub(crate) fn new() -> Self {
         #[cfg(target_os = "android")]
-        let enabled = cfg!(feature = "perf")
-            && crate::util::platform_dir::get().is_some_and(android_recording_enabled);
+        let enabled = android_recording_requested(crate::util::platform_dir::get());
         #[cfg(not(target_os = "android"))]
         let enabled = cfg!(feature = "perf");
         #[cfg(target_os = "android")]
@@ -338,6 +338,11 @@ fn android_recording_enabled(data_dir: &std::path::Path) -> bool {
         .is_ok_and(|value| value.trim() == "enabled")
 }
 
+#[cfg(any(target_os = "android", test))]
+fn android_recording_requested(data_dir: Option<&std::path::Path>) -> bool {
+    data_dir.is_some_and(android_recording_enabled)
+}
+
 fn publish_current_session_marker(csv_path: &std::path::Path) -> std::io::Result<()> {
     let Some(directory) = csv_path.parent() else {
         return Err(std::io::Error::other("performance CSV has no parent directory"));
@@ -439,6 +444,24 @@ mod tests {
         assert!(!android_recording_enabled(&root));
         std::fs::write(root.join(ENABLED_MARKER), "enabled\n").unwrap();
         assert!(android_recording_enabled(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn android_csv_opt_in_is_available_to_standard_builds() {
+        let root = std::env::temp_dir().join(format!(
+            "vera20k-standard-perf-setting-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!android_recording_requested(None));
+        assert!(!android_recording_requested(Some(&root)));
+        std::fs::write(root.join(ENABLED_MARKER), "enabled\n").unwrap();
+        assert!(android_recording_requested(Some(&root)));
         std::fs::remove_dir_all(root).unwrap();
     }
 

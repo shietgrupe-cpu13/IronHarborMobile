@@ -645,7 +645,14 @@ pub fn mod_resources_for_media(
     if definition.declares_loading() {
         return Ok(resources);
     }
+    #[cfg(target_os = "android")]
+    let client_catalog_started = std::time::Instant::now();
     let (client, dlls) = ClientInstall::read_with_resource_dlls(dir)?;
+    #[cfg(target_os = "android")]
+    log::info!(
+        "Android mod client catalog parsed in {} ms",
+        client_catalog_started.elapsed().as_millis()
+    );
     if let Some(client) = client {
         let has_file = |name| {
             crate::util::case_insensitive_path::find(dir, name)

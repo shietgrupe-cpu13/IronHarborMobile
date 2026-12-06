@@ -13,6 +13,33 @@ use crate::rules::ini_parser::{IniFile, IniSection};
 use crate::rules::ini_value::truncate_native_bytes;
 use crate::util::native_x87::NativeF64Bits;
 use crate::util::native_x87::{MaskedX87Chop53 as X87, MaskedX87Ordering};
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
+fn should_report_unknown_armor(name: &str, reported: &mut HashSet<String>) -> bool {
+    if reported
+        .iter()
+        .any(|seen| seen.eq_ignore_ascii_case(name))
+    {
+        false
+    } else {
+        reported.insert(name.to_ascii_lowercase())
+    }
+}
+
+fn report_unknown_armor(name: &str, section: &str) {
+    static REPORTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut reported = REPORTED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if should_report_unknown_armor(name, &mut reported) {
+        log::warn!(
+            "Unknown Ares armor {name:?} in [{}]; repeated uses are suppressed",
+            section
+        );
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct Versus {
@@ -177,7 +204,7 @@ impl ArmorCatalog {
             current,
             |name| {
                 self.find(name).unwrap_or_else(|| {
-                    log::warn!("Unknown Ares armor {name:?} in [{}]", section.name);
+                    report_unknown_armor(name, &section.name);
                     ArmorId::NONE
                 })
             },

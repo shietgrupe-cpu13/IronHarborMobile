@@ -325,21 +325,43 @@ pub fn skirmish_modes_from_assets(
     assets: &AssetManager,
 ) -> Result<Vec<SkirmishGameMode>, SkirmishModeLoadError> {
     let name = assets.ini_roots().modes();
-    let (data, source) =
-        assets
-            .get_with_source(name)
-            .ok_or_else(|| SkirmishModeLoadError::MissingRoster {
-                name: name.to_owned(),
-            })?;
-    log::info!("Loading {} ({} bytes) from {}", name, data.len(), source);
-    let roster_ini =
-        IniFile::from_bytes(&data).map_err(|err| SkirmishModeLoadError::InvalidRoster {
+    let (data, source) = assets
+        .get_with_source(name)
+        .ok_or_else(|| SkirmishModeLoadError::MissingRoster {
             name: name.to_owned(),
-            archive: source.clone(),
-            message: err.to_string(),
         })?;
+    log::info!("Loading {} ({} bytes) from {}", name, data.len(), source);
+    let roster_ini = parse_mode_roster(name, &source, &data)?;
+    match skirmish_modes_from_selected_ini(assets, &roster_ini, &source) {
+        Err(error @ SkirmishModeLoadError::EmptyRoster { .. })
+            if assets.mod_selected() && !name.eq_ignore_ascii_case("MPModes.ini") =>
+        {
+            // Some client-packaged mods ship their native roster as
+            // MPModes.ini while the YR MPModesMD.ini remains visible from the
+            // base game's localmd.mix. Keep the configured root first, then
+            // try the mod-overlaid stock name only when it has no usable rows.
+            let Some((data, fallback_source)) = assets.get_with_source("MPModes.ini") else {
+                return Err(error);
+            };
+            log::info!(
+                "Configured {} contains no usable mode rows; trying MPModes.ini ({} bytes) from {}",
+                name,
+                data.len(),
+                fallback_source
+            );
+            let fallback = parse_mode_roster("MPModes.ini", &fallback_source, &data)?;
+            skirmish_modes_from_selected_ini(assets, &fallback, &fallback_source)
+        }
+        result => result,
+    }
+}
 
-    skirmish_modes_from_selected_ini(assets, &roster_ini, &source)
+fn parse_mode_roster(name: &str, source: &str, data: &[u8]) -> Result<IniFile, SkirmishModeLoadError> {
+    IniFile::from_bytes(data).map_err(|err| SkirmishModeLoadError::InvalidRoster {
+        name: name.to_owned(),
+        archive: source.to_owned(),
+        message: err.to_string(),
+    })
 }
 
 /// Consume the same selected roster in the app and provenance-bearing tools.
@@ -432,6 +454,44 @@ pub fn mode_by_id(modes: &[SkirmishGameMode], id: i32) -> Option<&SkirmishGameMo
 
 #[cfg(all(test, tests_scenario))]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn mod_with_empty_md_roster_falls_back_to_its_mpmodes_ini() {
+        let root = std::env::temp_dir().join(format!(
+            "vera20k-mod-mode-roster-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let base = root.join("base");
+        let mod_dir = root.join("mod");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(mod_dir.join("MPModesMD.ini"), "[MultiplayerDialogSettings]\n").unwrap();
+        std::fs::write(
+            mod_dir.join("MPModes.ini"),
+            "[Battle]\n1=GUI:Battle, STT:ModeBattle, MPBattleMD.ini, standard, true\n",
+        )
+        .unwrap();
+        let roots = crate::util::ini_roots::IniRootConfig {
+            profile: crate::util::ini_roots::IniProfile::Mo,
+            modes: Some("MPModesMD.ini".into()),
+            ..Default::default()
+        }
+        .resolve(|_| true)
+        .unwrap();
+        let assets = AssetManager::from_loose_roots_with_mod_for_test(&base, &mod_dir)
+            .with_selected_ini_roots(roots);
+
+        let modes = skirmish_modes_from_assets(&assets).unwrap();
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].ui_name_key, "GUI:Battle");
+        drop(assets);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn network_start_validation_keeps_mode_effects_and_failure_order() {
@@ -473,8 +533,6 @@ mod tests {
             Err(Some("MP:IllegalTeam"))
         );
     }
-    use super::*;
-
     #[test]
     fn team_game_has_must_ally() {
         let modes = stock_skirmish_modes();
