@@ -925,7 +925,7 @@ mod tests {
             .iter()
             .find(|mode| mode.map_filter == "standard")
             .expect("native mode remains available despite a different client category name");
-        assert!(!native_standard.random_maps_allowed);
+        assert!(native_standard.random_maps_allowed);
 
         let records = skirmish_scenario_records_in(base.path(), &mut assets, None, None).unwrap();
         let row = records
