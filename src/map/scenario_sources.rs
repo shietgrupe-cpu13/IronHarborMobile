@@ -886,13 +886,13 @@ mod tests {
         );
         let selected_mod = TestDirectory::new("nested-mod-map-mod");
         std::fs::create_dir_all(selected_mod.path().join("ini")).unwrap();
-        std::fs::create_dir_all(selected_mod.path().join("mapsmo/standard")).unwrap();
+        std::fs::create_dir_all(selected_mod.path().join("MapsMO/Standard")).unwrap();
         selected_mod.write(
             "ini/mentalomegamaps.ini",
             b"[MultiMaps]\n0=MapsMO\\Standard\\arena\n[MapsMO\\Standard\\arena]\nDescriptionText=Mental Omega Arena\nGameMode=standard\nMinPlayers=2\nMaxPlayers=4\n",
         );
         selected_mod.write(
-            "mapsmo/standard/arena.map",
+            "MapsMO/Standard/arena.MAP",
             b"[Basic]\nName=Arena from selected mod\nGameMode=standard\n[Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n[Waypoints]\n0=100010\n1=120012\n[IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n",
         );
         selected_mod.write("rulesmo.ini", b"[General]\nName=MO\n");
@@ -961,7 +961,7 @@ mod tests {
         );
         selected_mod.write(
             "INI/MPMaps.ini",
-            b"[MultiMaps]\n0=ClientArena\n[Custom]\nDescription=Custom mode\n[ClientArena]\nGameModes=Custom\n",
+            b"[GameModes]\n0=Custom\n[Custom]\nDescription=Custom mode\n[MultiMaps]\n0=ClientArena\n[ClientArena]\nGameModes=Custom\n",
         );
         selected_mod.write(
             "ClientArena.map",
