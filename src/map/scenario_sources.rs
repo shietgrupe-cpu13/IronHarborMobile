@@ -961,7 +961,7 @@ mod tests {
         );
         selected_mod.write(
             "INI/MPMaps.ini",
-            b"[GameModes]\n0=Custom\n[Custom]\nDescription=Custom mode\n[MultiMaps]\n0=ClientArena\n[ClientArena]\nGameModes=Custom\n",
+            b"[GameModes]\n0=standard\n[standard]\nDescription=Standard mode\n[MultiMaps]\n0=ClientArena\n[ClientArena]\nGameModes=standard\n",
         );
         selected_mod.write(
             "ClientArena.map",
