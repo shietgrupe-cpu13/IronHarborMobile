@@ -159,6 +159,31 @@ class FleetCommandLauncherTest {
             }
             findText(view, "CLOSE COMMAND HUB")?.performClick()
         }
+
+        // Verify 4-tab bottom navigation & Profiles / Resolution controls
+        findDescription(activity.window.decorView, "Command")?.performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(findText(activity.window.decorView, "GAME LIBRARY") != null)
+        capture(activity.window.decorView, screenshots.resolve("launcher-redesign-command.png"))
+
+        findDescription(activity.window.decorView, "Library")?.performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(findText(activity.window.decorView, "FILES") != null)
+        capture(activity.window.decorView, screenshots.resolve("launcher-redesign-library.png"))
+
+        findDescription(activity.window.decorView, "Profiles")?.performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(findText(activity.window.decorView, "Profile editor") != null)
+        assertTrue(findText(activity.window.decorView, "Image presentation") != null)
+        findText(activity.window.decorView, "Circle")?.performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(DeploymentProfiles.load(app).any { it.artworkShape == "circle" })
+        capture(activity.window.decorView, screenshots.resolve("launcher-redesign-profiles.png"))
+
+        findDescription(activity.window.decorView, "Settings")?.performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(findText(activity.window.decorView, "Resolution scaling (next launch)") != null)
+        capture(activity.window.decorView, screenshots.resolve("launcher-redesign-settings.png"))
     }
 
     private fun openPage(activity: LauncherActivity, label: String) {

@@ -14,6 +14,9 @@ internal data class DeploymentProfile(
     val aresMode: String,
     val pinned: Boolean,
     val artworkUri: String? = null,
+    val description: String = "",
+    val artworkShape: String = "auto",
+    val artworkSource: String = "",
 )
 
 internal object DeploymentProfiles {
@@ -31,6 +34,8 @@ internal object DeploymentProfiles {
                     val row = rows.optJSONObject(i) ?: continue
                     val ini = row.optString("ini", "yr").takeIf { it in setOf("yr", "ra2", "mo", "auto", "custom") } ?: "yr"
                     val ares = row.optString("ares", "Auto").takeIf { it in setOf("Auto", "On", "Off") } ?: "Auto"
+                    val shape = row.optString("shape", "auto")
+                        .takeIf { it in setOf("auto", "square", "circle") } ?: "auto"
                     add(DeploymentProfile(
                         row.optString("id").ifBlank { UUID.randomUUID().toString() },
                         row.optString("name").ifBlank { "Deployment ${i + 1}" }.take(48),
@@ -39,6 +44,9 @@ internal object DeploymentProfiles {
                         ares,
                         row.optBoolean("pinned", false),
                         row.optString("artwork").takeIf { it.isNotBlank() && it != "null" },
+                        row.optString("description", "").take(240),
+                        shape,
+                        row.optString("artworkSource", "").take(96),
                     ))
                 }
             }
@@ -56,6 +64,9 @@ internal object DeploymentProfiles {
                 put("ares", profile.aresMode)
                 put("pinned", profile.pinned)
                 put("artwork", profile.artworkUri)
+                put("description", profile.description)
+                put("shape", profile.artworkShape)
+                put("artworkSource", profile.artworkSource)
             })
         }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, rows.toString()).apply()
