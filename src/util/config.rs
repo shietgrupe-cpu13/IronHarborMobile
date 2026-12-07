@@ -370,12 +370,31 @@ impl GameConfig {
                     Err(err) => return Err(err).context(ConfigFileError::read(&path)),
                 }
             }
-            let root = retail_asset_root_from_executable(executable)?;
-            log::info!(
-                "No {}; using retail executable directory: {}",
-                CONFIG_FILE_NAME,
-                root.display()
-            );
+            // Android: the executable is the system's app_process, whose
+            // folder an app may not read (a fresh install's card said "access
+            // denied"). Without an imported game, name a folder in the app's
+            // own data folder, outside the settings, so the card says the game
+            // files are missing. An import writes config.toml.
+            #[cfg(target_os = "android")]
+            let root = {
+                let root = android_unconfigured_asset_root()?;
+                log::info!(
+                    "No {}; using the app's data folder: {}",
+                    CONFIG_FILE_NAME,
+                    root.display()
+                );
+                root
+            };
+            #[cfg(not(target_os = "android"))]
+            let root = {
+                let root = retail_asset_root_from_executable(executable)?;
+                log::info!(
+                    "No {}; using retail executable directory: {}",
+                    CONFIG_FILE_NAME,
+                    root.display()
+                );
+                root
+            };
             Self::from_retail_asset_root(root)?
         };
         config.apply_ra2_launch();
@@ -837,7 +856,8 @@ impl std::fmt::Display for ConfigFileError {
 /// Where [`GameConfig::load_from`] looks for config.toml. Desktop checks the
 /// working directory, then beside the executable. Android keeps a prepared
 /// run's local file first; interactive launches prefer the launcher's shared
-/// `Config/config.toml`, then its root-level legacy file, before the executable.
+/// `Config/config.toml`, then its root-level legacy file, and never probes
+/// `app_process`'s system directory.
 fn config_candidates(working_dir: &Path, executable: &Path) -> Result<Vec<PathBuf>> {
     #[cfg(target_os = "android")]
     let app_data_dir = crate::util::platform_dir::get();
@@ -854,7 +874,6 @@ fn config_candidates_for(
     executable: &Path,
     app_data_dir: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
-    let root = retail_asset_root_from_executable(executable)?;
     let working = working_dir.join(CONFIG_FILE_NAME);
     let mut candidates = Vec::with_capacity(4);
     if let Some(data_dir) = app_data_dir {
@@ -873,14 +892,33 @@ fn config_candidates_for(
     if !candidates.contains(&working) {
         candidates.push(working);
     }
-    let executable_config = root.join(CONFIG_FILE_NAME);
-    if !candidates.contains(&executable_config) {
-        candidates.push(executable_config);
+    // Android's executable is the system's app_process, in a folder an app
+    // may not read: reading a missing config.toml there returns permission
+    // denied instead of not found, stopping startup on a fresh install
+    // (`load_from`).
+    #[cfg(not(target_os = "android"))]
+    {
+        let root = retail_asset_root_from_executable(executable)?;
+        let executable_config = root.join(CONFIG_FILE_NAME);
+        if !candidates.contains(&executable_config) {
+            candidates.push(executable_config);
+        }
     }
+    #[cfg(target_os = "android")]
+    let _ = executable;
     Ok(candidates)
 }
 
+/// Fallback game folder Android names when no `config.toml` has been written
+/// yet (`<data_dir>/ra2`, outside the settings files). Shared with the startup
+/// card and import dialog so an unconfigured install still displays
+/// `VERA:NoGameInstallation`.
+pub fn android_unconfigured_asset_root() -> Result<PathBuf> {
+    Ok(default_settings_dir()?.join("ra2"))
+}
+
 /// Return the directory that retail `WinMain` makes its file-search root.
+#[cfg(any(not(target_os = "android"), test))]
 fn retail_asset_root_from_executable(executable: &Path) -> Result<PathBuf> {
     executable
         .parent()

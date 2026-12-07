@@ -250,6 +250,9 @@ impl Simulation {
             movement_pass_cache: Default::default(),
             reveal_viewers: Default::default(),
             civilian_house_memo: Default::default(),
+            kill_witnesses: Default::default(),
+            fire_answers: Default::default(),
+            commander_profiles: Default::default(),
             expiry_listeners: Default::default(),
             path_batch: Forked::new(None),
             idle_sleep: Default::default(),
@@ -449,6 +452,21 @@ impl Simulation {
     /// The entity store. Read access for systems above sim/.
     pub fn entities(&self) -> &EntityStore {
         &self.substrate.entities
+    }
+
+    /// The authoritative bomb records. Read access for systems above sim/.
+    pub fn bombs(&self) -> &crate::sim::bomb::BombList {
+        &self.bombs
+    }
+
+    /// Whether `carrier` holds a planted bomb.
+    pub fn has_bomb(&self, carrier: u64) -> bool {
+        self.bombs.has_bomb(carrier)
+    }
+
+    /// The planted bomb on `carrier`, if any.
+    pub fn bomb_record(&self, carrier: u64) -> Option<&crate::sim::bomb::Bomb> {
+        self.bombs.record(carrier)
     }
 
     /// The objects that may draw differently since the last take, leaving
