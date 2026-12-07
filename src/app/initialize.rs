@@ -698,6 +698,8 @@ impl App {
         // An invisible spawn test window renders into the same offscreen
         // target as a hidden capture: it has no presentable swapchain.
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        let requested_renderer = options_profile.graphics_api().ini_value();
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         let named_api = options_profile.graphics_api().backend();
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         let first_backends = crate::app::persistence::startup_backend::backends(
@@ -715,8 +717,9 @@ impl App {
             "graphics adapter and device",
         );
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-        let (gpu, backends) = {
+        let (gpu, precreated_parts, backends, fallback_reason) = {
             let mut backends = first_backends;
+            let mut fallback_reason = String::new();
             loop {
                 let created = match &window {
                     Some(window) => GpuContext::new(
@@ -741,32 +744,95 @@ impl App {
                     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
                     None => unreachable!("the browser always has a window"),
                 };
-                let error = match created {
-                    Ok(gpu) => break (gpu, backends),
-                    Err(error) => error,
+                let gpu = match created {
+                    Ok(gpu) => gpu,
+                    Err(error) => {
+                        let next = crate::app::persistence::startup_backend::after_failure(backends)
+                            .or_else(|| {
+                                (cfg!(target_os = "android") && backends != wgpu::Backends::GL)
+                                    .then_some(wgpu::Backends::GL)
+                            });
+                        let Some(next) = next else {
+                            android_timer.finish(
+                                "rendering_and_gpu_initialization",
+                                false,
+                                format_args!("{error:#}"),
+                            );
+                            return Err(error);
+                        };
+                        log::warn!(
+                            "No graphics adapter through {backends:?} ({error:#}); starting on {next:?}"
+                        );
+                        if fallback_reason.is_empty() {
+                            fallback_reason = format!("adapter_init_failed: {error:#}");
+                        }
+                        backends = next;
+                        continue;
+                    }
                 };
-                let Some(next) = crate::app::persistence::startup_backend::after_failure(backends)
-                else {
-                    android_timer.finish(
-                        "rendering_and_gpu_initialization",
-                        false,
-                        format_args!("{error:#}"),
-                    );
-                    return Err(error);
-                };
-                log::warn!(
-                    "No graphics adapter through {backends:?} ({error:#}); starting on {next:?}"
+                android_timer.record_gpu(&gpu);
+                android_timer.finish(
+                    "rendering_and_gpu_initialization",
+                    true,
+                    format_args!("backend={:?}", gpu.graphics_api()),
                 );
-                backends = next;
+                android_timer.begin("renderer_pipelines", "shaders and render passes");
+                match crate::app::renderer_state::RendererParts::new(&gpu) {
+                    Ok(parts) => {
+                        android_timer.finish("renderer_pipelines", true, format_args!(""));
+                        break (gpu, Some(parts), backends, fallback_reason);
+                    }
+                    Err(error) => {
+                        let failed_api = gpu.graphics_api();
+                        let next = crate::app::persistence::startup_backend::after_failure(backends)
+                            .or_else(|| {
+                                (cfg!(target_os = "android")
+                                    && failed_api != wgpu::Backend::Gl
+                                    && backends != wgpu::Backends::GL)
+                                    .then_some(wgpu::Backends::GL)
+                            });
+                        if let Some(next) = next {
+                            log::warn!(
+                                "Renderer pipelines failed on {failed_api:?} ({error:#}); falling back to {next:?}"
+                            );
+                            android_timer.finish(
+                                "renderer_pipelines",
+                                false,
+                                format_args!("fallback_to_{next:?}: {error:#}"),
+                            );
+                            if fallback_reason.is_empty() {
+                                fallback_reason =
+                                    format!("pipeline_init_failed_on_{failed_api:?}: {error:#}");
+                            }
+                            drop(gpu);
+                            backends = next;
+                            android_timer.begin(
+                                "rendering_and_gpu_initialization",
+                                "fallback graphics adapter and device",
+                            );
+                            continue;
+                        }
+                        android_timer.finish(
+                            "renderer_pipelines",
+                            false,
+                            format_args!("{error:#}"),
+                        );
+                        return Err(error);
+                    }
+                }
             }
         };
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         {
-            android_timer.record_gpu(&gpu);
-            android_timer.finish(
-                "rendering_and_gpu_initialization",
-                true,
-                format_args!("backend={:?}", gpu.graphics_api()),
+            let recorded_fallback = if fallback_reason.is_empty() && backends != first_backends {
+                format!("backend_changed_from_{first_backends:?}_to_{backends:?}")
+            } else {
+                fallback_reason
+            };
+            android_timer.record_renderer_selection(
+                requested_renderer,
+                &format!("{:?}", gpu.graphics_api()),
+                &recorded_fallback,
             );
         }
         // The API VERA.INI names gave way to another: the player is told,
@@ -809,9 +875,12 @@ impl App {
                 window_height,
             )),
         };
+        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        let precreated_parts: Option<crate::app::renderer_state::RendererParts> = None;
         let resume = move |gpu| {
             Self::initialize_with_gpu(
                 gpu,
+                precreated_parts,
                 platform_window,
                 game_config,
                 main_menu_shell_error,
@@ -845,6 +914,7 @@ impl App {
 
     fn initialize_with_gpu(
         gpu: GpuContext,
+        precreated_parts: Option<crate::app::renderer_state::RendererParts>,
         window: super::state::PlatformWindow,
         game_config: Option<GameConfig>,
         mut main_menu_shell_error: Option<String>,
@@ -865,7 +935,26 @@ impl App {
         mut android_timer: AndroidStartupTimer,
         phobos_setting: crate::util::phobos_launch::PhobosSetting,
     ) -> Result<InitializationStep> {
-        android_timer.begin("renderer_pipelines", "shaders and render passes");
+        let parts = match precreated_parts {
+            Some(parts) => parts,
+            None => {
+                android_timer.begin("renderer_pipelines", "shaders and render passes");
+                match crate::app::renderer_state::RendererParts::new(&gpu) {
+                    Ok(parts) => {
+                        android_timer.finish("renderer_pipelines", true, format_args!(""));
+                        parts
+                    }
+                    Err(error) => {
+                        android_timer.finish(
+                            "renderer_pipelines",
+                            false,
+                            format_args!("{error:#}"),
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+        };
         let crate::app::renderer_state::RendererParts {
             batch_renderer,
             status_screen_fill,
@@ -876,14 +965,7 @@ impl App {
             window_ui,
             depth_view,
             shell_surface_presenter,
-        } = match crate::app::renderer_state::RendererParts::new(&gpu) {
-            Ok(parts) => parts,
-            Err(error) => {
-                android_timer.finish("renderer_pipelines", false, format_args!("{error:#}"));
-                return Err(error);
-            }
-        };
-        android_timer.finish("renderer_pipelines", true, format_args!(""));
+        } = parts;
         android_timer.begin("game_asset_discovery", "archive mount, CSF and fonts");
         let input_delay_ticks: u64 = game_config
             .as_ref()

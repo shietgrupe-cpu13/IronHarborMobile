@@ -96,6 +96,22 @@ impl StartupStageTrace {
         let _ = self.file.flush();
     }
 
+    pub(crate) fn record_renderer_selection(
+        &mut self,
+        requested: &str,
+        initialized: &str,
+        fallback_reason: &str,
+    ) {
+        let _ = writeln!(
+            self.file,
+            "RENDERER_SELECTION|requested={}|initialized={}|fallback={}",
+            sanitize_field(requested),
+            sanitize_field(initialized),
+            sanitize_field(fallback_reason),
+        );
+        let _ = self.file.flush();
+    }
+
     pub(crate) fn record_clean_exit(&mut self, status: i32, total_ms: u128) {
         let _ = writeln!(
             self.file,
@@ -241,6 +257,21 @@ impl AndroidStartupTimer {
             );
         }
     }
+
+    pub(crate) fn record_renderer_selection(
+        &self,
+        requested: &str,
+        initialized: &str,
+        fallback_reason: &str,
+    ) {
+        if let Some(lock) = PROCESS_TRACE.get()
+            && let Ok(mut guard) = lock.lock()
+        {
+            guard
+                .trace
+                .record_renderer_selection(requested, initialized, fallback_reason);
+        }
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -263,6 +294,15 @@ impl AndroidStartupTimer {
 
     pub(crate) fn record_gpu(&self, gpu: &crate::render::gpu::GpuContext) {
         let _ = gpu;
+    }
+
+    pub(crate) fn record_renderer_selection(
+        &self,
+        requested: &str,
+        initialized: &str,
+        fallback_reason: &str,
+    ) {
+        let _ = (requested, initialized, fallback_reason);
     }
 }
 
@@ -294,6 +334,7 @@ mod tests {
             "Qualcomm",
             "512.762\n0",
         );
+        trace.record_renderer_selection("auto", "Vulkan", "");
         trace.end_stage(
             "rendering_and_gpu_initialization",
             true,
@@ -309,7 +350,7 @@ mod tests {
         let contents =
             fs::read_to_string(temp.join("logs").join(TRACE_FILE_NAME)).expect("read trace");
         let lines: Vec<&str> = contents.lines().collect();
-        assert_eq!(lines.len(), 7, "{contents}");
+        assert_eq!(lines.len(), 8, "{contents}");
         assert!(lines[0].starts_with("SESSION|pid=4242|started_utc_ms=1796617800000|root="));
         assert_eq!(
             lines[1],
@@ -321,17 +362,21 @@ mod tests {
         );
         assert_eq!(
             lines[3],
-            "STAGE_END|rendering_and_gpu_initialization|ok|48ms|+60ms|Vulkan ready"
+            "RENDERER_SELECTION|requested=auto|initialized=Vulkan|fallback="
         );
         assert_eq!(
             lines[4],
-            "STAGE_BEGIN|game_asset_discovery|+60ms|mounting archives"
+            "STAGE_END|rendering_and_gpu_initialization|ok|48ms|+60ms|Vulkan ready"
         );
         assert_eq!(
             lines[5],
+            "STAGE_BEGIN|game_asset_discovery|+60ms|mounting archives"
+        );
+        assert_eq!(
+            lines[6],
             "STAGE_END|game_asset_discovery|failed|9ms|+69ms|missing ra2md.mix"
         );
-        assert_eq!(lines[6], "SESSION_CLEAN_EXIT|status=0|+120ms");
+        assert_eq!(lines[7], "SESSION_CLEAN_EXIT|status=0|+120ms");
 
         let _ = fs::remove_dir_all(&temp);
     }

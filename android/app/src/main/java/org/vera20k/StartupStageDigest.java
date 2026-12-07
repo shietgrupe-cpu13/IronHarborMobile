@@ -66,6 +66,10 @@ final class StartupStageDigest {
         int pid = -1;
         long startedUtcMs = -1;
         String gpuAdapter = "";
+        String gpuBackend = "";
+        String requestedRenderer = "";
+        String initializedRenderer = "";
+        String fallbackReason = "";
         boolean cleanExit = false;
         int exitStatus = 0;
         String exitElapsed = "";
@@ -115,6 +119,20 @@ final class StartupStageDigest {
                     }
                     gpu.append(')');
                     gpuAdapter = gpu.toString();
+                    gpuBackend = backend;
+                    if (initializedRenderer.isEmpty()) {
+                        initializedRenderer = backend;
+                    }
+                } else if ("RENDERER_SELECTION".equals(kind)) {
+                    for (int i = 1; i < parts.length; i++) {
+                        if (parts[i].startsWith("requested=")) {
+                            requestedRenderer = parts[i].substring(10);
+                        } else if (parts[i].startsWith("initialized=")) {
+                            initializedRenderer = parts[i].substring(12);
+                        } else if (parts[i].startsWith("fallback=")) {
+                            fallbackReason = parts[i].substring(9);
+                        }
+                    }
                 } else if ("SESSION_CLEAN_EXIT".equals(kind)) {
                     cleanExit = true;
                     for (int i = 1; i < parts.length; i++) {
@@ -144,6 +162,10 @@ final class StartupStageDigest {
                 lastCompleted,
                 inProgress,
                 gpuAdapter,
+                gpuBackend,
+                requestedRenderer,
+                initializedRenderer,
+                fallbackReason,
                 cleanExit,
                 exitStatus,
                 exitElapsed);
@@ -192,7 +214,7 @@ final class StartupStageDigest {
 
     static final class Parsed {
         static final Parsed EMPTY = new Parsed(
-                false, -1, -1, Collections.emptyList(), "", "", "", false, 0, "");
+                false, -1, -1, Collections.emptyList(), "", "", "", "", "", "", "", false, 0, "");
 
         final boolean present;
         final int pid;
@@ -201,6 +223,10 @@ final class StartupStageDigest {
         final String lastCompletedStage;
         final String inProgressStage;
         final String gpuAdapter;
+        final String gpuBackend;
+        final String requestedRenderer;
+        final String initializedRenderer;
+        final String fallbackReason;
         final boolean cleanExit;
         final int exitStatus;
         final String exitElapsed;
@@ -216,6 +242,38 @@ final class StartupStageDigest {
                 boolean cleanExit,
                 int exitStatus,
                 String exitElapsed) {
+            this(
+                    present,
+                    pid,
+                    startedUtcMs,
+                    stages,
+                    lastCompletedStage,
+                    inProgressStage,
+                    gpuAdapter,
+                    "",
+                    "",
+                    "",
+                    "",
+                    cleanExit,
+                    exitStatus,
+                    exitElapsed);
+        }
+
+        Parsed(
+                boolean present,
+                int pid,
+                long startedUtcMs,
+                List<StageRecord> stages,
+                String lastCompletedStage,
+                String inProgressStage,
+                String gpuAdapter,
+                String gpuBackend,
+                String requestedRenderer,
+                String initializedRenderer,
+                String fallbackReason,
+                boolean cleanExit,
+                int exitStatus,
+                String exitElapsed) {
             this.present = present;
             this.pid = pid;
             this.startedUtcMs = startedUtcMs;
@@ -223,6 +281,10 @@ final class StartupStageDigest {
             this.lastCompletedStage = lastCompletedStage;
             this.inProgressStage = inProgressStage;
             this.gpuAdapter = gpuAdapter;
+            this.gpuBackend = gpuBackend;
+            this.requestedRenderer = requestedRenderer;
+            this.initializedRenderer = initializedRenderer;
+            this.fallbackReason = fallbackReason;
             this.cleanExit = cleanExit;
             this.exitStatus = exitStatus;
             this.exitElapsed = exitElapsed;
@@ -236,6 +298,16 @@ final class StartupStageDigest {
             out.append("Engine process pid: ").append(pid < 0 ? "unknown" : pid).append('\n');
             if (!gpuAdapter.isEmpty()) {
                 out.append("Active GPU adapter: ").append(gpuAdapter).append('\n');
+            }
+            if (!requestedRenderer.isEmpty() || !initializedRenderer.isEmpty()) {
+                out.append("Renderer selection: requested=")
+                        .append(requestedRenderer.isEmpty() ? "unknown" : requestedRenderer)
+                        .append(", actual=")
+                        .append(initializedRenderer.isEmpty() ? "unknown" : initializedRenderer);
+                if (!fallbackReason.isEmpty()) {
+                    out.append(", fallback=").append(fallbackReason);
+                }
+                out.append('\n');
             }
             out.append("Last completed engine stage: ")
                     .append(lastCompletedStage.isEmpty() ? "none" : lastCompletedStage).append('\n');

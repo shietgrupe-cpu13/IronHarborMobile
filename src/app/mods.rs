@@ -688,20 +688,35 @@ fn claim(path: &Path, folder: &str) -> std::io::Result<Claim> {
     }))
 }
 
+fn is_lock_unsupported(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported || error.raw_os_error() == Some(38)
+}
+
 fn claim_with_fallback(
     path: &Path,
     fallback: Option<&Path>,
     folder: &str,
 ) -> std::io::Result<Claim> {
     match claim(path, folder) {
-        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
-            let Some(fallback) = fallback.filter(|fallback| *fallback != path) else {
-                return Err(error);
-            };
+        Err(error) if is_lock_unsupported(&error) => {
+            if let Some(fallback) = fallback.filter(|fallback| *fallback != path) {
+                log::info!(
+                    "Shared storage does not support mod-start locking; using private app storage"
+                );
+                match claim(fallback, folder) {
+                    Err(fallback_error) if is_lock_unsupported(&fallback_error) => {
+                        log::info!(
+                            "Private app storage also does not support mod-start locking; skipping lock"
+                        );
+                        return Ok(Claim::Elsewhere);
+                    }
+                    result => return result,
+                }
+            }
             log::info!(
-                "Shared storage does not support mod-start locking; using private app storage"
+                "Storage does not support mod-start locking; skipping lock"
             );
-            claim(fallback, folder)
+            Ok(Claim::Elsewhere)
         }
         result => result,
     }
@@ -1165,5 +1180,13 @@ mod tests {
         let refused = begin(&paths, None, false);
         assert!(refused.active.is_none() && refused.notice.is_some());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn enosys_lock_error_is_recognized_as_unsupported_for_fallback() {
+        let enosys = std::io::Error::from_raw_os_error(38);
+        assert!(is_lock_unsupported(&enosys));
+        let unsupported = std::io::Error::from(std::io::ErrorKind::Unsupported);
+        assert!(is_lock_unsupported(&unsupported));
     }
 }

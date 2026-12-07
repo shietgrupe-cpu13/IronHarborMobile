@@ -343,5 +343,15 @@
     "package": "vera20k",
     "features": "tests-app",
     "filter": "app::diagnostics::android_startup_trace::tests::"
+  },
+  {
+    "package": "vera20k-core",
+    "features": "tests-util",
+    "filter": "util::case_insensitive_path::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::mods::tests::enosys_lock_error_is_recognized_as_unsupported_for_fallback"
   }
 ]

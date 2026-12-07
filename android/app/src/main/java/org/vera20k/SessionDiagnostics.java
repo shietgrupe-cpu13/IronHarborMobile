@@ -151,15 +151,18 @@ final class SessionDiagnostics {
         return SharedLogMirror.RELATIVE_PATH;
     }
 
-    static String latestEngineGpuAdapter(Context context) {
+    static StartupStageDigest.Parsed latestStageDigest(Context context) {
         try {
             File stageFile = StartupStageDigest.findStageFile(
                     resolveEngineDataDir(context), context.getFilesDir());
-            StartupStageDigest.Parsed parsed = StartupStageDigest.read(stageFile);
-            return parsed.gpuAdapter;
+            return StartupStageDigest.read(stageFile);
         } catch (Throwable error) {
-            return "";
+            return StartupStageDigest.Parsed.EMPTY;
         }
+    }
+
+    static String latestEngineGpuAdapter(Context context) {
+        return latestStageDigest(context).gpuAdapter;
     }
 
     static void beginStage(String stage, String detail) {
@@ -417,7 +420,25 @@ final class SessionDiagnostics {
             out.append("Interrupted session stage: ").append(openLauncherStage).append('\n');
         }
 
-        appendExitReasonForPid(sessionPid, out);
+        boolean nativeCrash = appendExitReasonForPid(sessionPid, out);
+        if (isGameSession && nativeCrash) {
+            String activeOrRequested = !stageParsed.initializedRenderer.isEmpty()
+                    ? stageParsed.initializedRenderer
+                    : stageParsed.requestedRenderer;
+            boolean guarded = RendererCrashGuard.evaluateAndRecordIfNeeded(
+                    appContext,
+                    true,
+                    true,
+                    stageParsed.inProgressStage,
+                    stageParsed.gpuAdapter,
+                    activeOrRequested,
+                    null);
+            if (guarded) {
+                out.append("Renderer crash guard: switched next launch to OpenGL ES safe-mode after native crash in ")
+                        .append(stageParsed.inProgressStage)
+                        .append('\n');
+            }
+        }
 
         if (isGameSession) {
             out.append("\n--- NATIVE ENGINE STARTUP STAGE TRACE ---\n");
@@ -462,25 +483,29 @@ final class SessionDiagnostics {
         return completed ? lastCompleted : inProgress;
     }
 
-    private void appendExitReasonForPid(int targetPid, StringBuilder out) {
+    private boolean appendExitReasonForPid(int targetPid, StringBuilder out) {
+        boolean nativeCrash = false;
         if (appContext == null || Build.VERSION.SDK_INT < 30) {
             out.append("Android ApplicationExitInfo: unavailable (API < 30 or headless test)\n");
-            return;
+            return false;
         }
         try {
             ActivityManager manager = appContext.getSystemService(ActivityManager.class);
             if (manager == null) {
                 out.append("Android ApplicationExitInfo: ActivityManager unavailable\n");
-                return;
+                return false;
             }
             List<ApplicationExitInfo> exits = manager.getHistoricalProcessExitReasons(
                     appContext.getPackageName(), targetPid > 0 ? targetPid : 0, 5);
             if (exits == null || exits.isEmpty()) {
                 out.append("Android ApplicationExitInfo: no OS exit record found for pid ")
                         .append(targetPid).append('\n');
-                return;
+                return false;
             }
             for (ApplicationExitInfo exit : exits) {
+                if (exit.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                    nativeCrash = true;
+                }
                 out.append("OS exit record: time=").append(Instant.ofEpochMilli(exit.getTimestamp()))
                         .append(" process=").append(exit.getProcessName())
                         .append(" pid=").append(exit.getPid())
@@ -505,6 +530,7 @@ final class SessionDiagnostics {
             out.append("Android ApplicationExitInfo error: ")
                     .append(error.getClass().getSimpleName()).append('\n');
         }
+        return nativeCrash;
     }
 
     static String formatNativeOrAnrTrace(byte[] bytes) {

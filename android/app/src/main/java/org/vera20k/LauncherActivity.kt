@@ -3400,6 +3400,7 @@ class LauncherActivity : Activity() {
                             )
                             startActivity(Intent(this, VeraActivity::class.java).apply {
                                 putExtra(ImmersiveFullscreenSettings.INTENT_EXTRA, immersiveFullscreen)
+                                ResolutionSettings.applyLaunchExtras(this@LauncherActivity, this)
                             })
                             SessionDiagnostics.endStage(
                                 "game_launch_handoff",

@@ -216,6 +216,82 @@ class VeraActivity : GameActivity() {
         )
         pruneModShortcuts()
         clearPickedModParts()
+        configureSurfaceResolutionScaling()
+    }
+
+    private fun configureSurfaceResolutionScaling() {
+        val scalePercent = intent.getIntExtra("org.vera20k.extra.RENDER_SCALE_PERCENT", 100)
+        val customW = intent.getIntExtra("org.vera20k.extra.RENDER_CUSTOM_WIDTH", 0)
+        val customH = intent.getIntExtra("org.vera20k.extra.RENDER_CUSTOM_HEIGHT", 0)
+        val useCustom = scalePercent == 0 && customW >= 640 && customH >= 360
+        val usePercent = scalePercent in 40..99
+        if (!useCustom && !usePercent) return
+
+        val surfaceView = mSurfaceView ?: return
+        var appliedW = 0
+        var appliedH = 0
+        surfaceView.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            val vw = view.width
+            val vh = view.height
+            if (vw <= 0 || vh <= 0) return@addOnLayoutChangeListener
+            val targetW: Int
+            val targetH: Int
+            if (useCustom) {
+                targetW = (customW.coerceIn(640, vw.coerceAtLeast(640)) and 1.inv()).coerceAtLeast(640)
+                targetH = (customH.coerceIn(360, vh.coerceAtLeast(360)) and 1.inv()).coerceAtLeast(360)
+            } else {
+                targetW = ((vw * scalePercent / 100.0).toInt() and 1.inv()).coerceAtLeast(640).coerceAtMost(vw)
+                targetH = ((vh * scalePercent / 100.0).toInt() and 1.inv()).coerceAtLeast(360).coerceAtMost(vh)
+            }
+            if (targetW > 0 && targetH > 0 && (targetW != appliedW || targetH != appliedH)) {
+                appliedW = targetW
+                appliedH = targetH
+                surfaceView.holder.setFixedSize(targetW, targetH)
+            }
+        }
+        surfaceView.setOnTouchListener { view, event ->
+            val vw = view.width
+            val vh = view.height
+            if (vw <= 0 || vh <= 0 || appliedW <= 0 || appliedH <= 0 ||
+                (appliedW == vw && appliedH == vh)
+            ) {
+                return@setOnTouchListener view.onTouchEvent(event)
+            }
+            val sx = appliedW.toFloat() / vw.toFloat()
+            val sy = appliedH.toFloat() / vh.toFloat()
+            val count = event.pointerCount
+            val props = Array(count) { i ->
+                MotionEvent.PointerProperties().also { event.getPointerProperties(i, it) }
+            }
+            val coords = Array(count) { i ->
+                MotionEvent.PointerCoords().also {
+                    event.getPointerCoords(i, it)
+                    it.x *= sx
+                    it.y *= sy
+                }
+            }
+            val scaled = MotionEvent.obtain(
+                event.downTime,
+                event.eventTime,
+                event.action,
+                count,
+                props,
+                coords,
+                event.metaState,
+                event.buttonState,
+                event.xPrecision * sx,
+                event.yPrecision * sy,
+                event.deviceId,
+                event.edgeFlags,
+                event.source,
+                event.flags,
+            )
+            try {
+                view.onTouchEvent(scaled)
+            } finally {
+                scaled.recycle()
+            }
+        }
     }
 
     private fun updateDisplayInsets(insets: WindowInsets) {
