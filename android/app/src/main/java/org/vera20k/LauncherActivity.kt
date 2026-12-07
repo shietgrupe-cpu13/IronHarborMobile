@@ -85,13 +85,11 @@ class LauncherActivity : Activity() {
         const val PROGRESS_STEP_BYTES = 16L shl 20
         const val ARES_RELEASE_URL = "https://raw.githubusercontent.com/Ares-Developers/Ares-release/4a4c4a247e61b5d5429113e7cb600423f4039abb/ares.mix"
         const val ARES_RELEASE_SHA256 = "1fdaa7ece6f079f92c4b4d7d7ce55fa7eeea6fa30c80119a31037315d18d6bb1"
-        init {
-            // Robolectric runs launcher UI tests on the host JVM, which cannot
-            // load the Android ARM64 library. Keep production fail-fast behavior.
-            if (Build.FINGERPRINT != "robolectric") {
-                System.loadLibrary("vera20k_android")
-            }
-        }
+
+        // The native engine library is acquired lazily through
+        // [LauncherActivity.ensureNativeEngineLibrary]; the launcher shell never
+        // touches SDL3 or the engine before that point, and the game loop itself
+        // only starts through the PLAY handoff in [launchGame].
     }
 
     private var page = Page.HOME
@@ -122,6 +120,7 @@ class LauncherActivity : Activity() {
         Thread(task, "ironharbor-launcher-io")
     }
     private val launchGate = GameLaunchGate()
+    @Volatile private var nativeEngineLibraryReady = false
     @Volatile private var importing = false
     @Volatile private var importCancellationRequested = false
     @Volatile private var importCommitting = false
@@ -715,6 +714,7 @@ class LauncherActivity : Activity() {
         }
         val stageDigest = SessionDiagnostics.latestStageDigest(this)
         val guardState = RendererCrashGuard.readState(this)
+        ensureNativeEngineLibrary()
         val requestedRenderer = runCatching { nativeGetRenderer(engineDataDirectory().absolutePath) }.getOrDefault("auto")
         val actualRenderer = when {
             guardState.active -> "OpenGL ES (safe-mode)"
@@ -1742,6 +1742,7 @@ class LauncherActivity : Activity() {
         val dataDirectory = engineDataDirectory()
         val guardState = RendererCrashGuard.readState(this)
         val stageDigest = SessionDiagnostics.latestStageDigest(this)
+        ensureNativeEngineLibrary()
         val requestedRenderer = runCatching {
             nativeGetRenderer(dataDirectory.absolutePath)
         }.getOrDefault("auto")
@@ -1764,6 +1765,7 @@ class LauncherActivity : Activity() {
                 val selected = rendererValues[position.coerceIn(rendererValues.indices)]
                 if (selected == visibleRenderer) return
                 try {
+                    ensureNativeEngineLibrary()
                     RendererCrashGuard.clearOnManualRendererChange(this@LauncherActivity)
                     nativeSetRenderer(selected, dataDirectory.absolutePath)
                     Toast.makeText(
@@ -2598,6 +2600,7 @@ class LauncherActivity : Activity() {
             R.color.launcher_muted,
         ), margin(bottom = 14))
 
+        ensureNativeEngineLibrary()
         val location = runCatching { File(nativeMapsDirectory(engineDataDirectory().absolutePath)).canonicalFile }
         val mapDirectory = location.getOrNull()
         val card = card()
@@ -3125,6 +3128,7 @@ class LauncherActivity : Activity() {
         mapImportNote = "Preparing selected map files..."
         renderPage()
         Thread({
+            ensureNativeEngineLibrary()
             var result: String
             var completedCount = 0
             try {
@@ -3184,6 +3188,7 @@ class LauncherActivity : Activity() {
         infoRow(device, "Device", "${Build.MANUFACTURER} ${Build.MODEL}")
         infoRow(device, "Android", "${Build.VERSION.RELEASE}  /  API ${Build.VERSION.SDK_INT}")
         infoRow(device, "ABI", Build.SUPPORTED_ABIS.joinToString())
+        ensureNativeEngineLibrary()
         infoRow(device, "Requested renderer", rendererTitle(runCatching {
             nativeGetRenderer(engineDataDirectory().absolutePath)
         }.getOrDefault("auto")))
@@ -3258,6 +3263,7 @@ class LauncherActivity : Activity() {
 
     private fun shareDiagnostics(memory: ActivityManager.MemoryInfo) {
         if (exportingDiagnostics) return
+        ensureNativeEngineLibrary()
         val report = buildString {
             appendLine("Iron Harbor Mobile diagnostics (based on YuriPlanet VERA20K)")
             appendLine("Version: ${appVersion()}")
@@ -3348,6 +3354,7 @@ class LauncherActivity : Activity() {
             val scanStarted = SystemClock.elapsedRealtime()
             SessionDiagnostics.beginStage("launcher_asset_and_mod_discovery", data.name)
             val result = runCatching {
+                ensureNativeEngineLibrary()
                 Triple(
                     LauncherInstallation.read(data),
                     readModCatalog(data, extraMods),
@@ -3513,6 +3520,7 @@ class LauncherActivity : Activity() {
     private fun applyAresSetting(setting: String) {
         if (modCatalog.selectedMod == null) return
         try {
+            ensureNativeEngineLibrary()
             aresSetting = nativeSetAresSetting(setting, requireSharedDataDirectory().absolutePath)
             deploymentProfiles = deploymentProfiles.map { profile ->
                 if (profile.id == activeDeploymentId) profile.copy(aresMode = aresSetting) else profile
@@ -3673,6 +3681,7 @@ class LauncherActivity : Activity() {
             var mapStageWarning: String? = null
             var persistedCatalog: LauncherModCatalog? = null
             val selection = runCatching {
+                ensureNativeEngineLibrary()
                 if (request != modSelectionGeneration.get()) throw java.util.concurrent.CancellationException("Superseded selection")
                 val nativeStarted = SystemClock.elapsedRealtime()
                 val contents = if (profile == null) {
@@ -3784,6 +3793,7 @@ class LauncherActivity : Activity() {
             val catalog = runCatching { readModCatalog(dataDirectory) }.getOrNull() ?: return@execute
             if (catalog.configError != null || !catalog.containsSelectedMod()) return@execute
             val result = runCatching {
+                ensureNativeEngineLibrary()
                 val mapsDirectory = File(nativeMapsDirectory(dataDirectory.absolutePath))
                 val modDirectory = catalog.selectedMod?.let { selectedModDirectory(it) }
                 if (catalog.selectedMod != null && modDirectory == null) {
@@ -3984,6 +3994,7 @@ class LauncherActivity : Activity() {
         page = Page.FILES
         renderPage()
         Thread({
+            ensureNativeEngineLibrary()
             val result = try {
                 if (importCancellationRequested) throw java.util.concurrent.CancellationException()
                 val missing = LauncherInstallation.missingRequiredArchives(
@@ -4033,13 +4044,29 @@ class LauncherActivity : Activity() {
         renderPage()
     }
 
-    private fun launchGame() {
-        if (RendererCrashGuard.readState(this).active) {
-            runCatching { nativeSetRenderer("opengl", engineDataDirectory().absolutePath) }
+    /**
+     * Lazily acquires the native engine JNI library on first real need.
+     * The launcher shell itself never touches SDL3 or the engine before this
+     * runs; the game loop only starts through the PLAY handoff in [launchGame].
+     * Robolectric runs launcher UI tests on the host JVM, which cannot load the
+     * Android ARM64 library, so it is skipped there.
+     */
+    private fun ensureNativeEngineLibrary() {
+        if (nativeEngineLibraryReady) return
+        if (Build.FINGERPRINT != "robolectric") {
+            System.loadLibrary("vera20k_android")
         }
+        nativeEngineLibraryReady = true
+    }
+
+    private fun launchGame() {
         if (validatingLaunch || !launchGate.begin()) return
         launchCancellationRequested = false
         validatingLaunch = true
+        ensureNativeEngineLibrary()
+        if (RendererCrashGuard.readState(this).active) {
+            runCatching { nativeSetRenderer("opengl", engineDataDirectory().absolutePath) }
+        }
         renderPage()
         val selectedModLabel = modCatalog.selectedMod ?: "Vanilla"
         SessionDiagnostics.beginStage("game_launch_handoff", selectedModLabel)
