@@ -1,6 +1,7 @@
 package org.vera20k;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -46,9 +47,15 @@ final class StartupStageDigest {
 
     static Parsed read(File file) {
         if (file == null || !file.isFile()) return Parsed.EMPTY;
-        try (FileInputStream stream = new FileInputStream(file)) {
-            byte[] bytes = stream.readNBytes(MAX_BYTES);
-            return parse(new String(bytes, StandardCharsets.UTF_8));
+        try (FileInputStream stream = new FileInputStream(file);
+                ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[4096];
+            int count;
+            while (output.size() < MAX_BYTES
+                    && (count = stream.read(buffer, 0, Math.min(buffer.length, MAX_BYTES - output.size()))) != -1) {
+                output.write(buffer, 0, count);
+            }
+            return parse(new String(output.toByteArray(), StandardCharsets.UTF_8));
         } catch (IOException | RuntimeException error) {
             return Parsed.EMPTY;
         }

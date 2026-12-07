@@ -174,7 +174,7 @@ final class DiagnosticLogArchive {
     private static List<File> recentSessionLogs(File sessionLogsDir) throws IOException {
         if (sessionLogsDir == null || !sessionLogsDir.isDirectory()
                 || Files.isSymbolicLink(sessionLogsDir.toPath())) {
-            return List.of();
+            return java.util.Collections.emptyList();
         }
         List<File> all = SessionLogStore.listSessions(sessionLogsDir);
         int from = Math.max(0, all.size() - MAX_EXPORTED_SESSION_LOGS);

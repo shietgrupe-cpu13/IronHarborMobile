@@ -169,21 +169,19 @@ public class SessionDiagnosticsTest {
                 "GPU_ADAPTER|Adreno (TM) 750|Vulkan|IntegratedGpu|Qualcomm|512.762.0",
                 "STAGE_END|rendering_and_gpu_initialization|ok|42ms|+61ms|backend=Vulkan",
                 "STAGE_BEGIN|rules_and_map_catalog_loading|+61ms|neutral archives, skirmish maps and modes") + "\n";
-        Files.writeString(
+        Files.write(
                 new File(dataDir, "logs/android-startup-stages.txt").toPath(),
-                stageTrace,
-                StandardCharsets.UTF_8);
-        Files.writeString(
+                stageTrace.getBytes(StandardCharsets.UTF_8));
+        Files.write(
                 new File(dataDir, "except.txt").toPath(),
-                "panicked at src/rules/ini.rs:42: corrupt mod rules\n",
-                StandardCharsets.UTF_8);
-        Files.writeString(
+                "panicked at src/rules/ini.rs:42: corrupt mod rules\n".getBytes(StandardCharsets.UTF_8));
+        Files.write(
                 new File(dataDir, "logs/ra2.log").toPath(),
-                "[2026-12-06T04:33:20Z INFO  vera20k::entry] VERA20k 0.4.6 starting (android/aarch64)\n"
+                ("[2026-12-06T04:33:20Z INFO  vera20k::entry] VERA20k 0.4.6 starting (android/aarch64)\n"
                         + "[2026-12-06T04:33:20Z INFO  vera20k::render::gpu] Adapter: Adreno (TM) 750 (Vulkan)\n"
                         + "[2026-12-06T04:33:21Z INFO  vera20k::app::initialize] Android startup stage mod_initialization: 14 ms (19 ms total; mod=MentalOmega ares=On)\n"
-                        + "[2026-12-06T04:33:22Z ERROR vera20k_core::rules] Failed while loading MentalOmega rules\n",
-                StandardCharsets.UTF_8);
+                        + "[2026-12-06T04:33:22Z ERROR vera20k_core::rules] Failed while loading MentalOmega rules\n")
+                        .getBytes(StandardCharsets.UTF_8));
 
         // 2. Simulate a launcher session that exited cleanly, resumed in the same process, then threw in Java.
         SessionDiagnostics resumedLauncher = new SessionDiagnostics(
@@ -233,13 +231,13 @@ public class SessionDiagnosticsTest {
         SessionDiagnostics game = new SessionDiagnostics(
                 null, privateDir, () -> dataDir, mirror, 7777, "game", 1_796_618_100_000L);
         game.openAndInitializeSync();
-        Files.writeString(
+        Files.write(
                 new File(dataDir, "logs/android-startup-stages.txt").toPath(),
-                "SESSION|pid=7777|started_utc_ms=1796618100050|root=/data\n"
+                ("SESSION|pid=7777|started_utc_ms=1796618100050|root=/data\n"
                         + "STAGE_END|audio_initialization|ok|22ms|+140ms|music=true sfx=true\n"
                         + "STAGE_END|engine_initialization|ok|15ms|+155ms|ready\n"
-                        + "SESSION_CLEAN_EXIT|status=0|+48200ms\n",
-                StandardCharsets.UTF_8);
+                        + "SESSION_CLEAN_EXIT|status=0|+48200ms\n")
+                        .getBytes(StandardCharsets.UTF_8));
 
         SessionDiagnostics launcher = new SessionDiagnostics(
                 null, privateDir, () -> dataDir, mirror, 7800, "launcher", 1_796_618_160_000L);
