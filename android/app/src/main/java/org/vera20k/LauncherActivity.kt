@@ -1156,6 +1156,7 @@ class LauncherActivity : Activity() {
                 )
                 isFocusable = true
                 isClickable = true
+                contentDescription = "Shape $shapeLabel"
                 setOnClickListener {
                     chosenShape = shapeKey
                     if (selected != null) {

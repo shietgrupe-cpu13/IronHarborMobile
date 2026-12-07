@@ -175,7 +175,7 @@ class FleetCommandLauncherTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertTrue(findText(activity.window.decorView, "Profile editor") != null)
         assertTrue(findText(activity.window.decorView, "Image presentation") != null)
-        findText(activity.window.decorView, "Circle")?.performClick()
+        findDescription(activity.window.decorView, "Shape Circle")?.performClick()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertTrue(DeploymentProfiles.load(app).any { it.artworkShape == "circle" })
         capture(activity.window.decorView, screenshots.resolve("launcher-redesign-profiles.png"))
