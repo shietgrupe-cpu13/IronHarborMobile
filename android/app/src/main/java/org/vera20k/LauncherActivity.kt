@@ -447,7 +447,9 @@ class LauncherActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(11), 0, dp(8), 0)
         }
-        brand.addView(text("IRONHARBOR", 13, R.color.launcher_text, bold = true, tracking = 0.14f))
+        brand.addView(text("IRONHARBOR", 13, R.color.launcher_text, bold = true, tracking = 0.14f).apply {
+            maxLines = 1
+        })
         val statusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -462,15 +464,18 @@ class LauncherActivity : Activity() {
         topStatusLabel = TextView(this).apply {
             text = "COMMAND SYSTEM"
             textSize = 9f
-            letterSpacing = 0.13f
+            letterSpacing = 0.10f
+            maxLines = 1
             setTextColor(0xFF8FC4A0.toInt())
         }
         statusRow.addView(topStatusLabel)
         brand.addView(statusRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(2) })
         header.addView(brand, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val buildBadge = text(appVersion(), 10, R.color.launcher_muted, bold = true, tracking = 0.04f).apply {
+        val shortVersion = appVersion().substringBefore(' ')
+        val buildBadge = text(shortVersion, 10, R.color.launcher_muted, bold = true, tracking = 0.04f).apply {
             gravity = Gravity.CENTER
-            minHeight = dp(36)
+            minHeight = dp(34)
+            maxLines = 1
             setPadding(dp(10), dp(4), dp(10), dp(4))
             background = rounded(color(R.color.launcher_surface_alt), color(R.color.launcher_border), 8)
             contentDescription = "Build version ${appVersion()}"

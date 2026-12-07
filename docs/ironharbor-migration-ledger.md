@@ -1,5 +1,12 @@
 # Iron Harbor upstream migration ledger
 
+> **B95 status update (2026-12-07):** Branch `feature/b95-upstream-perf-redesign` integrates
+> upstream `origin/main` (`6b0c584b4`, `0.4.8`, including `wgpu 31.0.1` and `#5780` Android picture
+> budgets) onto `vera20k-fork/feature/b94-session-diagnostics`, restores B70's catalog directory
+> index, adds Mali `RendererCrashGuard` + in-process OpenGL ES fallback + `ResolutionSettings`,
+> and implements the dynamic vertical launcher redesign. See
+> [ironharbor-b95-report.md](en/ironharbor-b95-report.md) for full details.
+
 > **B88 status update (2026-12-05):** This section is the authoritative status for
 > `feature/b88-engine-restore`. The integration ledger below is a historical snapshot
 > from the earlier upstream-migration attempt and does not describe this B88 candidate.
