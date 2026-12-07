@@ -57,15 +57,28 @@ public class SessionDiagnosticsTest {
         assertEquals(3, privateSessions.size());
         assertEquals(3, mirroredSessions.size());
 
-        assertTrue(privateSessions.get(0).getName().matches("session-\\d{8}-\\d{6}-launcher-p1001\\.log"));
-        assertTrue(privateSessions.get(1).getName().matches("session-\\d{8}-\\d{6}-launcher-p1001-2\\.log"));
-        assertTrue(privateSessions.get(2).getName().matches("session-\\d{8}-\\d{6}-game-p2048\\.log"));
-        assertEquals(1001, SessionLogStore.pidOf(privateSessions.get(0).getName()));
-        assertEquals(1001, SessionLogStore.pidOf(privateSessions.get(1).getName()));
-        assertEquals(2048, SessionLogStore.pidOf(privateSessions.get(2).getName()));
+        File firstFile = first.sessionFileForTest();
+        File collisionFile = collision.sessionFileForTest();
+        File gameFile = game.sessionFileForTest();
+        assertTrue(firstFile.getName().matches("session-\\d{8}-\\d{6}-launcher-p1001\\.log"));
+        assertTrue(collisionFile.getName().matches("session-\\d{8}-\\d{6}-launcher-p1001-2\\.log"));
+        assertTrue(gameFile.getName().matches("session-\\d{8}-\\d{6}-game-p2048\\.log"));
+        assertEquals(1001, SessionLogStore.pidOf(firstFile.getName()));
+        assertEquals(1001, SessionLogStore.pidOf(collisionFile.getName()));
+        assertEquals(2048, SessionLogStore.pidOf(gameFile.getName()));
+        assertTrue(privateSessions.contains(firstFile));
+        assertTrue(privateSessions.contains(collisionFile));
+        assertTrue(privateSessions.contains(gameFile));
 
-        String firstBody = SessionLogStore.readAll(mirroredSessions.get(0));
-        String secondBody = SessionLogStore.readAll(mirroredSessions.get(1));
+        File firstMirrored = new File(mirrorDir, firstFile.getName());
+        File collisionMirrored = new File(mirrorDir, collisionFile.getName());
+        File gameMirrored = new File(mirrorDir, gameFile.getName());
+        assertTrue(mirroredSessions.contains(firstMirrored));
+        assertTrue(mirroredSessions.contains(collisionMirrored));
+        assertTrue(mirroredSessions.contains(gameMirrored));
+
+        String firstBody = SessionLogStore.readAll(firstMirrored);
+        String secondBody = SessionLogStore.readAll(collisionMirrored);
         assertTrue(firstBody.contains("STAGE_END   | launcher_initialization | ok | 18 ms"));
         assertFalse(firstBody.contains("second launch in same second"));
         assertTrue(secondBody.contains("second launch in same second"));
