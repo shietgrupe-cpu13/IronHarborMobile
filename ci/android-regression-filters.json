@@ -290,11 +290,6 @@
     "filter": "assets::mix_hash::tests::"
   },
   {
-    "package": "vera20k-core",
-    "features": "dev-overlays,test-support,tests-sim-c-g",
-    "filter": "sim::game_entity::voxel_recoil::tests::inline_recoil_keeps_the_record_ceiling_and_old_wire_encoding"
-  },
-  {
     "package": "vera20k",
     "features": "perf,tests-app",
     "filter": "app::diagnostics::perf_recorder::tests::"

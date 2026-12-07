@@ -1147,7 +1147,7 @@ class LauncherActivity : Activity() {
             val shapeBtn = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                minHeight = dp(62)
+                minimumHeight = dp(62)
                 setPadding(dp(6), dp(8), dp(6), dp(8))
                 background = rounded(
                     if (isActive) 0xFF3B2024.toInt() else 0xFF111316.toInt(),

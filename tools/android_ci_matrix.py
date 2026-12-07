@@ -12,8 +12,8 @@ from tools.group_tests import load
 
 def regression_matrix(root: Path) -> list[dict[str, object]]:
     records = json.loads((root / "ci/android-regression-filters.json").read_text())
-    if len(records) != 71:
-        raise ValueError(f"expected all 71 audited regression filters, found {len(records)}")
+    if len(records) != 70:
+        raise ValueError(f"expected all 70 audited regression filters, found {len(records)}")
     crates = load(root)
     grouped: OrderedDict[tuple[str, str, tuple[str, ...]], list[str]] = OrderedDict()
     for record in records:

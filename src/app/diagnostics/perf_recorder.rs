@@ -507,7 +507,7 @@ mod tests {
             last_tick: None,
         };
 
-        recorder.record_frame(16.0, RenderPhases::default(), None);
+        recorder.record_frame(16.0, RenderPhases::default(), RenderPerfStats::default(), None);
 
         assert!(!recorder.opened);
         assert!(recorder.writer.is_none());
