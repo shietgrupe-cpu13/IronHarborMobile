@@ -43,18 +43,43 @@ final class SessionLogStore {
         return PREFIX + STAMP.format(Instant.ofEpochMilli(epochMillis)) + "-" + tag + "-p" + pid + SUFFIX;
     }
 
+    /**
+     * Picks a fresh session file in {@code directory} without ever overwriting an existing log,
+     * adding {@code -2}, {@code -3}, ... before {@code .log} when two sessions share the same
+     * second and PID.
+     */
+    static File allocateSessionFile(File directory, long epochMillis, String processTag, int pid)
+            throws IOException {
+        if (!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory()) {
+            throw new IOException("Cannot create session log directory " + directory);
+        }
+        String base = sessionFileName(epochMillis, processTag, pid);
+        String stem = base.substring(0, base.length() - SUFFIX.length());
+        for (int attempt = 1; attempt <= 999; attempt++) {
+            String candidateName = attempt == 1 ? base : stem + "-" + attempt + SUFFIX;
+            File candidate = new File(directory, candidateName);
+            if (!candidate.exists() && candidate.createNewFile()) {
+                return candidate;
+            }
+        }
+        throw new IOException("No free session log file name for " + base);
+    }
+
     static boolean isSessionFile(String name) {
         return name != null && name.startsWith(PREFIX) && name.endsWith(SUFFIX)
                 && name.indexOf('/') < 0 && name.indexOf('\\') < 0;
     }
 
-    /** The process id encoded in a session file name, or -1. */
+    /** The process id encoded in a session file name, or -1 (handles collision suffixes). */
     static int pidOf(String name) {
         if (!isSessionFile(name)) return -1;
         int marker = name.lastIndexOf("-p");
         if (marker < 0) return -1;
+        String tail = name.substring(marker + 2, name.length() - SUFFIX.length());
+        int dash = tail.indexOf('-');
+        String digits = dash < 0 ? tail : tail.substring(0, dash);
         try {
-            return Integer.parseInt(name.substring(marker + 2, name.length() - SUFFIX.length()));
+            return Integer.parseInt(digits);
         } catch (NumberFormatException error) {
             return -1;
         }
@@ -63,7 +88,7 @@ final class SessionLogStore {
     /** Session files in {@code directory}, oldest first. */
     static List<File> listSessions(File directory) {
         List<File> sessions = new ArrayList<>();
-        File[] children = directory.listFiles();
+        File[] children = directory == null ? null : directory.listFiles();
         if (children != null) {
             for (File child : children) {
                 if (child.isFile() && isSessionFile(child.getName())) sessions.add(child);
@@ -114,6 +139,7 @@ final class SessionLogStore {
 
     /** Last {@code maxBytes} of a file as text; empty when unreadable. */
     static String tail(File file, int maxBytes) {
+        if (file == null) return "";
         try (RandomAccessFile input = new RandomAccessFile(file, "r")) {
             long length = input.length();
             int count = (int) Math.min(length, Math.max(0, maxBytes));

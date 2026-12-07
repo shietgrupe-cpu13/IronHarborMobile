@@ -96,6 +96,46 @@ pub fn adopt_android_data_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Open `logs/android-startup-stages.txt` for this Android game process and
+/// record the data-root resolution stage that ran before the logger started.
+#[cfg(target_os = "android")]
+pub fn begin_android_startup_trace(
+    root: &Path,
+    filesystem_ok: bool,
+    filesystem_ms: u128,
+    filesystem_detail: &str,
+) {
+    crate::app::diagnostics::android_startup_trace::init_process_trace(
+        root,
+        filesystem_ok,
+        filesystem_ms,
+        filesystem_detail,
+    );
+}
+
+/// Record the start of an Android pre-engine launch stage.
+#[cfg(target_os = "android")]
+pub fn begin_android_stage(stage: &str, detail: &str) {
+    crate::app::diagnostics::android_startup_trace::process_begin_stage(stage, detail);
+}
+
+/// Record completion or failure of an Android pre-engine launch stage.
+#[cfg(target_os = "android")]
+pub fn end_android_stage(stage: &str, ok: bool, duration_ms: u128, detail: &str) {
+    crate::app::diagnostics::android_startup_trace::process_end_stage(
+        stage,
+        ok,
+        duration_ms,
+        detail,
+    );
+}
+
+/// Record a clean Android game-process exit before `_exit(0)`.
+#[cfg(target_os = "android")]
+pub fn record_android_clean_exit(status: i32) {
+    crate::app::diagnostics::android_startup_trace::process_clean_exit(status);
+}
+
 /// Run one of the launcher's headless commands (`--version`, `--probe ...`,
 /// `--generate-map ...`; docs/en/spawn.md) inside an Android process that never
 /// ran `android_main`, such as a launcher shell. `args` are the desktop

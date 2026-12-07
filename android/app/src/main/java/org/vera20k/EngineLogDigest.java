@@ -19,23 +19,23 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Summarizes the engine's {@code ra2.log} into per-subsystem time windows.
+ * Summarizes the engine's {@code ra2.log} into per-subsystem time windows and startup stage
+ * lines without modifying the original log.
  *
  * <p>The engine writes one line per record as {@code [2026-10-18T20:44:36Z INFO  module::path]
- * message}. This digest reads that file as it is (the engine is not touched) and reports, for
- * each top-level module such as {@code assets}, {@code render} or {@code audio}, when it first
- * and last logged relative to the first line of the run, with warning and error counts. The
- * engine timestamps have one-second resolution, so these windows are coarse by construction.
- * It also keeps the opening lines (build, Ares and mod selection), renderer and audio lines,
- * the first warnings and errors, and the last lines, which show what the engine was doing when
- * a native crash ended the process. Memory use is bounded regardless of log size.
+ * message}. This digest reports, for each top-level module such as {@code assets}, {@code render}
+ * or {@code audio}, when it first and last logged relative to the first line of the run, with
+ * warning and error counts. It also extracts exact millisecond {@code Android startup stage ...}
+ * records, renderer/GPU adapter lines, audio lines, the first warnings and errors, and the last
+ * lines before the log ended. Memory use is bounded regardless of log size.
  */
 final class EngineLogDigest {
     static final int MAX_LINE_CHARS = 300;
     static final int OPENING_LINES = 12;
     static final int TAIL_LINES = 40;
     static final int PROBLEM_LINES = 30;
-    static final int TOPIC_LINES = 6;
+    static final int TOPIC_LINES = 8;
+    static final int STAGE_LINES = 20;
     static final long MAX_READ_BYTES = 12L * 1024 * 1024;
     static final int MAX_DIGEST_CHARS = 24 * 1024;
     private static final Pattern RECORD = Pattern.compile(
@@ -44,6 +44,27 @@ final class EngineLogDigest {
             {"vera20k_core::", "vera20k_android::", "vera20k_mappic::", "vera20k::"};
 
     private EngineLogDigest() {}
+
+    /**
+     * Finds the newest {@code ra2.log} across candidate roots, checking both lowercase
+     * {@code logs/} (used by the Rust logger on case-sensitive private storage) and uppercase
+     * {@code Logs/} (used on migrated/shared folders).
+     */
+    static File findEngineLog(File... roots) {
+        File newest = null;
+        if (roots == null) return null;
+        for (File root : roots) {
+            if (root == null) continue;
+            for (String folder : new String[] {"logs", "Logs"}) {
+                File candidate = new File(new File(root, folder), "ra2.log");
+                if (candidate.isFile()
+                        && (newest == null || candidate.lastModified() > newest.lastModified())) {
+                    newest = candidate;
+                }
+            }
+        }
+        return newest;
+    }
 
     static String summarize(File log) {
         if (log == null || !log.isFile()) return "No engine log (ra2.log) was found.\n";
@@ -58,6 +79,7 @@ final class EngineLogDigest {
     static String summarize(BufferedReader reader, long sourceBytes) throws IOException {
         Map<String, Group> groups = new LinkedHashMap<>();
         List<String> opening = new ArrayList<>();
+        List<String> stages = new ArrayList<>();
         List<String> problems = new ArrayList<>();
         List<String> render = new ArrayList<>();
         List<String> audio = new ArrayList<>();
@@ -99,6 +121,9 @@ final class EngineLogDigest {
             if (level.equals("ERROR")) group.errors++;
             else if (level.equals("WARN")) group.warnings++;
             if (opening.size() < OPENING_LINES) opening.add(clip(line));
+            if (stages.size() < STAGE_LINES && message.startsWith("Android startup stage ")) {
+                stages.add(clip(message));
+            }
             if (problem) {
                 problemCount++;
                 if (problems.size() < PROBLEM_LINES) problems.add(clip(line));
@@ -130,6 +155,7 @@ final class EngineLogDigest {
                         group.name, group.first, group.last, group.count, group.warnings, group.errors));
             }
         }
+        section(out, "Engine startup stage records", stages);
         section(out, "Opening records", opening);
         section(out, "Renderer / GPU records", render);
         section(out, "Audio records", audio);

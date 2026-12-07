@@ -196,4 +196,39 @@ public class DiagnosticLogArchiveTest {
         }
         assertTrue(bundle.file.length() <= DiagnosticLogArchive.MAX_ARCHIVE_BYTES);
     }
+
+    @Test public void exportsLowercaseLogsStartupStagesAndLatestThreeSessionLogs() throws Exception {
+        File files = temporary.newFolder("session-export-files");
+        File lowerLogs = new File(files, "logs");
+        assertTrue(lowerLogs.mkdir());
+        Files.write(new File(lowerLogs, "ra2.log").toPath(), "lowercase engine log".getBytes());
+        Files.write(new File(lowerLogs, "android-startup-stages.txt").toPath(),
+                "SESSION|pid=99|started_utc_ms=1\nSTAGE_END|engine_initialization|ok|10ms|+10ms|ready\n".getBytes());
+
+        File sessionLogs = temporary.newFolder("external-session-logs");
+        for (int i = 1; i <= 4; i++) {
+            Files.write(
+                    new File(sessionLogs, "session-20261207-04000" + i + "-launcher-p10" + i + ".log").toPath(),
+                    ("session-" + i).getBytes());
+        }
+
+        DiagnosticLogArchive.ExportBundle bundle = DiagnosticLogArchive.create(
+                files,
+                temporary.newFolder("session-export-cache"),
+                "summary",
+                "logcat",
+                "startup",
+                sessionLogs);
+        assertEquals(1, bundle.logFileCount);
+        try (ZipFile zip = new ZipFile(bundle.file)) {
+            assertEquals("lowercase engine log", new String(readEntry(zip, "logs/ra2.log")));
+            assertTrue(new String(readEntry(zip, "logs/android-startup-stages.txt"))
+                    .contains("engine_initialization"));
+            assertNull("oldest session beyond latest 3 is omitted from ZIP",
+                    zip.getEntry("sessions/session-20261207-040001-launcher-p101.log"));
+            assertNotNull(zip.getEntry("sessions/session-20261207-040002-launcher-p102.log"));
+            assertNotNull(zip.getEntry("sessions/session-20261207-040003-launcher-p103.log"));
+            assertNotNull(zip.getEntry("sessions/session-20261207-040004-launcher-p104.log"));
+        }
+    }
 }

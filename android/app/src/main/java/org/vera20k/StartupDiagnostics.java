@@ -185,6 +185,12 @@ final class StartupDiagnostics {
                 .append("Process: ").append(processName(context)).append(" / pid ").append(Process.myPid()).append('\n')
                 .append("App UID: ").append(Process.myUid()).append('\n')
                 .append("This file is overwritten on the next automatic capture. Logs are limited to this app UID.\n");
+        report.append('\n').append(DeviceProfile.describe(context));
+        File stageFile = StartupStageDigest.findStageFile(context.getFilesDir());
+        if (stageFile != null) {
+            report.append("\n--- NATIVE ENGINE STARTUP STAGES ---\n")
+                    .append(StartupStageDigest.read(stageFile).formatSummary());
+        }
         appendPreviousExits(context, report);
         return report.toString();
     }
@@ -228,7 +234,7 @@ final class StartupDiagnostics {
         }
     }
 
-    private static String exitReason(int reason) {
+    static String exitReason(int reason) {
         switch (reason) {
             case ApplicationExitInfo.REASON_CRASH: return "JAVA_CRASH";
             case ApplicationExitInfo.REASON_CRASH_NATIVE: return "NATIVE_CRASH";
@@ -325,7 +331,7 @@ final class StartupDiagnostics {
         return output.toByteArray();
     }
 
-    private static String processName(Context context) {
+    static String processName(Context context) {
         if (Build.VERSION.SDK_INT >= 28) return Application.getProcessName();
         try (FileInputStream input = new FileInputStream("/proc/self/cmdline")) {
             byte[] bytes = new byte[256];

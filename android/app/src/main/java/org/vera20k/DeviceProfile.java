@@ -21,8 +21,8 @@ import java.util.TreeMap;
 /**
  * Device, CPU, GPU and memory facts that Java can read without a graphics context. Each
  * section is independent and best effort: a vendor that hides a file or API costs one line,
- * never the report. The actual GPU adapter and backend are only known to the engine and are
- * taken from its log by {@link EngineLogDigest} after a game run.
+ * never the report. The actual GPU adapter and backend are known to the engine and are
+ * captured from {@link StartupStageDigest} and {@link EngineLogDigest} after a game run.
  */
 final class DeviceProfile {
     private static final int MAX_CPUINFO_BYTES = 64 * 1024;
@@ -34,7 +34,7 @@ final class DeviceProfile {
         section(out, "Device", () -> device(out));
         section(out, "CPU", () -> cpu(out));
         section(out, "Memory", () -> memory(context, out));
-        section(out, "GPU (Java-visible only; adapter and backend are in the engine log digest)",
+        section(out, "GPU (Java-visible features; active adapter is recorded by the engine)",
                 () -> gpu(context, out));
         section(out, "Display", () -> display(context, out));
         return out.toString();
@@ -54,56 +54,84 @@ final class DeviceProfile {
     }
 
     private static void device(StringBuilder out) {
-        out.append("  model: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
-                .append(" (").append(Build.DEVICE).append(")\n");
-        out.append("  android: ").append(Build.VERSION.RELEASE).append(" / API ")
+        out.append("  model: ").append(safe(Build.MANUFACTURER, "unknown")).append(' ')
+                .append(safe(Build.MODEL, "unknown"))
+                .append(" (").append(safe(Build.DEVICE, "unknown")).append(")\n");
+        out.append("  android: ").append(safe(Build.VERSION.RELEASE, "unknown")).append(" / API ")
                 .append(Build.VERSION.SDK_INT).append(", security patch ")
-                .append(Build.VERSION.SECURITY_PATCH).append('\n');
-        out.append("  build: ").append(Build.DISPLAY).append('\n');
-        out.append("  abis: ").append(String.join(", ", Build.SUPPORTED_ABIS)).append('\n');
+                .append(safe(Build.VERSION.SECURITY_PATCH, "unknown")).append('\n');
+        out.append("  build: ").append(safe(Build.DISPLAY, "unknown")).append('\n');
+        String[] abis = Build.SUPPORTED_ABIS;
+        out.append("  abis: ")
+                .append(abis == null || abis.length == 0 ? "unknown" : String.join(", ", abis))
+                .append('\n');
     }
 
     private static void cpu(StringBuilder out) {
-        out.append("  hardware: ").append(Build.HARDWARE).append(", board ").append(Build.BOARD).append('\n');
+        out.append("  hardware: ").append(safe(Build.HARDWARE, "unknown"))
+                .append(", board ").append(safe(Build.BOARD, "unknown")).append('\n');
         if (Build.VERSION.SDK_INT >= 31) {
-            out.append("  soc: ").append(Build.SOC_MANUFACTURER).append(' ').append(Build.SOC_MODEL).append('\n');
+            out.append("  soc: ").append(safe(Build.SOC_MANUFACTURER, "unknown"))
+                    .append(' ').append(safe(Build.SOC_MODEL, "unknown")).append('\n');
         }
-        int cores = Runtime.getRuntime().availableProcessors();
+        int cores = Math.max(1, Runtime.getRuntime().availableProcessors());
         out.append("  logical cores: ").append(cores).append('\n');
+        String freqs = formatCoreMaxFrequencies(cores, index ->
+                readSmall(new File("/sys/devices/system/cpu/cpu" + index + "/cpufreq/cpuinfo_max_freq")));
+        out.append("  max frequency per core: ").append(freqs).append('\n');
+        Map<String, Integer> fields = cpuInfoFields(readSmall(new File("/proc/cpuinfo")));
+        if (fields.isEmpty()) {
+            out.append("  cpuinfo: not readable\n");
+        } else {
+            for (Map.Entry<String, Integer> entry : fields.entrySet()) {
+                out.append("  ").append(entry.getKey()).append(" (x").append(entry.getValue()).append(")\n");
+            }
+        }
+    }
+
+    interface IntStringReader {
+        String read(int index);
+    }
+
+    static String formatCoreMaxFrequencies(int cores, IntStringReader reader) {
+        if (cores <= 0 || reader == null) return "not readable";
         StringBuilder freqs = new StringBuilder();
         for (int index = 0; index < cores; index++) {
-            String value = readSmall(new File("/sys/devices/system/cpu/cpu" + index + "/cpufreq/cpuinfo_max_freq"));
-            if (value.isEmpty()) continue;
+            String value = reader.read(index);
+            if (value == null || value.trim().isEmpty()) continue;
             try {
+                long khz = Long.parseLong(value.trim());
+                if (khz <= 0) continue;
                 if (freqs.length() > 0) freqs.append(", ");
-                freqs.append(Long.parseLong(value.trim()) / 1000).append(" MHz");
+                freqs.append(khz / 1000).append(" MHz");
             } catch (NumberFormatException ignored) {
                 // Skip a malformed vendor value.
             }
         }
-        out.append("  max frequency per core: ").append(freqs.length() == 0 ? "not readable" : freqs).append('\n');
-        for (Map.Entry<String, Integer> entry : cpuInfoFields(readSmall(new File("/proc/cpuinfo"))).entrySet()) {
-            out.append("  ").append(entry.getKey()).append(" (x").append(entry.getValue()).append(")\n");
-        }
+        return freqs.length() == 0 ? "not readable" : freqs.toString();
     }
 
     /** Distinct {@code Hardware}, {@code model name} and {@code CPU part} lines with counts. */
     static Map<String, Integer> cpuInfoFields(String cpuinfo) {
         Map<String, Integer> counts = new TreeMap<>();
+        if (cpuinfo == null || cpuinfo.isEmpty()) return counts;
         for (String line : cpuinfo.split("\n")) {
             int colon = line.indexOf(':');
             if (colon < 0) continue;
             String key = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+            String value = line.substring(colon + 1).trim();
+            if (value.isEmpty()) continue;
             if (key.equals("hardware") || key.equals("model name") || key.equals("cpu part")
-                    || key.equals("cpu implementer")) {
-                counts.merge(key + ": " + line.substring(colon + 1).trim(), 1, Integer::sum);
+                    || key.equals("cpu implementer") || key.equals("processor")) {
+                if (key.equals("processor")) continue;
+                counts.merge(key + ": " + value, 1, Integer::sum);
             }
         }
         return counts;
     }
 
     private static void memory(Context context, StringBuilder out) {
-        ActivityManager manager = context.getSystemService(ActivityManager.class);
+        ActivityManager manager = context == null ? null : context.getSystemService(ActivityManager.class);
         if (manager == null) {
             out.append("  ActivityManager unavailable\n");
             return;
@@ -118,18 +146,31 @@ final class DeviceProfile {
     }
 
     private static void gpu(Context context, StringBuilder out) {
+        if (context == null) {
+            out.append("  context unavailable\n");
+            return;
+        }
         ActivityManager manager = context.getSystemService(ActivityManager.class);
         if (manager != null) {
             ConfigurationInfo configuration = manager.getDeviceConfigurationInfo();
-            out.append("  OpenGL ES: ").append(configuration.getGlEsVersion()).append('\n');
+            out.append("  OpenGL ES: ")
+                    .append(configuration == null ? "unknown" : safe(configuration.getGlEsVersion(), "unknown"))
+                    .append('\n');
+        } else {
+            out.append("  OpenGL ES: ActivityManager unavailable\n");
         }
+        PackageManager pm = context.getPackageManager();
+        FeatureInfo[] features = pm == null ? null : pm.getSystemAvailableFeatures();
         int vulkanVersion = 0;
         int vulkanLevel = -1;
-        for (FeatureInfo feature : context.getPackageManager().getSystemAvailableFeatures()) {
-            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(feature.name)) {
-                vulkanVersion = feature.version;
-            } else if (PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL.equals(feature.name)) {
-                vulkanLevel = feature.version;
+        if (features != null) {
+            for (FeatureInfo feature : features) {
+                if (feature == null) continue;
+                if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(feature.name)) {
+                    vulkanVersion = feature.version;
+                } else if (PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL.equals(feature.name)) {
+                    vulkanLevel = feature.version;
+                }
             }
         }
         out.append("  Vulkan: ").append(vulkanVersion == 0 ? "not declared" : formatVulkan(vulkanVersion))
@@ -138,11 +179,12 @@ final class DeviceProfile {
 
     /** Vulkan packs {@code major<<22 | minor<<12 | patch}. */
     static String formatVulkan(int packed) {
+        if (packed <= 0) return "not declared";
         return (packed >>> 22) + "." + ((packed >>> 12) & 0x3ff) + "." + (packed & 0xfff);
     }
 
     private static void display(Context context, StringBuilder out) {
-        DisplayManager manager = context.getSystemService(DisplayManager.class);
+        DisplayManager manager = context == null ? null : context.getSystemService(DisplayManager.class);
         Display display = manager == null ? null : manager.getDisplay(Display.DEFAULT_DISPLAY);
         if (display == null) {
             out.append("  default display unavailable\n");
@@ -153,6 +195,10 @@ final class DeviceProfile {
         out.append("  ").append(metrics.widthPixels).append('x').append(metrics.heightPixels)
                 .append(" px, ").append(metrics.densityDpi).append(" dpi, ")
                 .append(String.format(Locale.ROOT, "%.1f", display.getRefreshRate())).append(" Hz\n");
+    }
+
+    static String safe(String value, String fallback) {
+        return value == null || value.trim().isEmpty() ? fallback : value;
     }
 
     private static String readSmall(File file) {

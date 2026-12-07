@@ -1126,24 +1126,49 @@ fn android_main(app: AndroidApp) {
     // private folder to the engine before anything opens a file: it becomes
     // both the working directory and the settings folder, so logs, config.toml,
     // VERA.INI, saves and replays all persist there.
+    let filesystem_started = std::time::Instant::now();
+    let mut filesystem_ok = false;
+    let mut filesystem_detail = String::from("no internal data path");
     match app.internal_data_path() {
         Some(internal_dir) => {
-            let dir = match launcher_jni::android_user_data_root(&internal_dir) {
-                Ok(Some(shared_dir)) => shared_dir,
-                Ok(None) => internal_dir,
+            let (dir, root_ok, detail) = match launcher_jni::android_user_data_root(&internal_dir) {
+                Ok(Some(shared_dir)) => (shared_dir, true, String::from("shared data root")),
+                Ok(None) => (internal_dir, true, String::from("app-private data root")),
                 Err(error) => {
                     log::error!("saved shared data directory is unavailable: {error:#}");
-                    internal_dir
+                    (
+                        internal_dir,
+                        false,
+                        format!("shared root unavailable ({error}); fell back to private data"),
+                    )
                 }
             };
-            if let Err(error) = vera20k::entry::adopt_android_data_dir(&dir) {
-                eprintln!("cannot use the app data directory: {error:#}");
+            match vera20k::entry::adopt_android_data_dir(&dir) {
+                Ok(()) => {
+                    filesystem_ok = root_ok;
+                    filesystem_detail = detail;
+                }
+                Err(error) => {
+                    filesystem_ok = false;
+                    filesystem_detail = format!("adopt data dir failed: {error}");
+                    eprintln!("cannot use the app data directory: {error:#}");
+                }
             }
         }
         None => eprintln!("no internal data path; logs and settings will not persist"),
     }
     let data_dir = vera20k::util::platform_dir::get();
+    if let Some(root) = data_dir.as_deref() {
+        vera20k::entry::begin_android_startup_trace(
+            root,
+            filesystem_ok,
+            filesystem_started.elapsed().as_millis(),
+            &filesystem_detail,
+        );
+    }
 
+    let handoff_started = std::time::Instant::now();
+    vera20k::entry::begin_android_stage("game_launch_handoff", "Android activity and event loop");
     let log_path = vera20k::entry::init_logging();
     vera20k::entry::log_banner(log_path.as_deref());
     if let Err(error) = install_packaged_map(&app) {
@@ -1172,6 +1197,12 @@ fn android_main(app: AndroidApp) {
         RunRequest::Dir(dir) => Some(dir),
         RunRequest::Rejected => {
             log::error!("the launcher's SPAWN intent named no usable run directory");
+            vera20k::entry::end_android_stage(
+                "game_launch_handoff",
+                false,
+                handoff_started.elapsed().as_millis(),
+                "rejected SPAWN run directory",
+            );
             finish_with_exit_code(REJECTED_EXIT_CODE);
             exit_android_process();
         }
@@ -1194,6 +1225,12 @@ fn android_main(app: AndroidApp) {
         Ok(event_loop) => event_loop,
         Err(error) => {
             log::error!("cannot create the Android event loop: {error}");
+            vera20k::entry::end_android_stage(
+                "game_launch_handoff",
+                false,
+                handoff_started.elapsed().as_millis(),
+                &format!("event loop failed: {error}"),
+            );
             return;
         }
     };
@@ -1228,6 +1265,12 @@ fn android_main(app: AndroidApp) {
         Ok(mode) => mode,
         Err(error) => {
             log::error!("cannot start the launcher's match: {error:#}");
+            vera20k::entry::end_android_stage(
+                "game_launch_handoff",
+                false,
+                handoff_started.elapsed().as_millis(),
+                &format!("launch args failed: {error}"),
+            );
             finish_with_exit_code(REJECTED_EXIT_CODE);
             exit_android_process();
         }
@@ -1248,6 +1291,12 @@ fn android_main(app: AndroidApp) {
             None => log::warn!("Launch entry {id_entry} names no mod here"),
         }
     }
+    vera20k::entry::end_android_stage(
+        "game_launch_handoff",
+        true,
+        handoff_started.elapsed().as_millis(),
+        entry.as_deref().unwrap_or("interactive"),
+    );
     let status = match vera20k::entry::run_with_loop_and_entry(
         launch_mode,
         false,
@@ -1273,6 +1322,7 @@ fn android_main(app: AndroidApp) {
     // Android cache the process) is what makes the launcher's next tap start
     // from a clean slate: the event loop above cannot be rebuilt, so a cached
     // process would serve the new activity nothing but its splash.
+    vera20k::entry::record_android_clean_exit(status);
     exit_android_process();
 }
 

@@ -2,6 +2,7 @@
 //! shell/tactical capture harnesses. Match-lifetime diagnostic replay lives
 //! in `app::match_diagnostics`.
 
+pub(crate) mod android_startup_trace;
 pub(crate) mod core_load;
 pub(crate) mod debug_overlays;
 #[cfg(feature = "perf")]

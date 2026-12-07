@@ -167,6 +167,8 @@ class LauncherActivity : Activity() {
     private external fun nativeSetRenderer(renderer: String, filesDirectory: String): String
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val launcherInitStarted = SystemClock.elapsedRealtime()
+        SessionDiagnostics.beginStage("launcher_initialization", "Fleet Command shell")
         super.onCreate(savedInstanceState)
         deploymentProfiles = DeploymentProfiles.load(this)
         activeDeploymentId = DeploymentProfiles.activeId(this)
@@ -183,6 +185,12 @@ class LauncherActivity : Activity() {
         refreshInstallation()
         synchronizePersistedModMaps()
         showSupportPromptForBuild()
+        SessionDiagnostics.endStage(
+            "launcher_initialization",
+            true,
+            SystemClock.elapsedRealtime() - launcherInitStarted,
+            "theme=$selectedTheme profiles=${deploymentProfiles.size}",
+        )
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -191,6 +199,9 @@ class LauncherActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (isFinishing) {
+            SessionDiagnostics.onLauncherFinishing()
+        }
         installationRefreshGeneration.incrementAndGet()
         modSelectionGeneration.incrementAndGet()
         stopMusicPreview()
@@ -205,11 +216,13 @@ class LauncherActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        SessionDiagnostics.onLauncherResumed(this)
         launchGate.returnedToLauncher()
         updateEngineDataRoot()
         if (gameWasLaunched) {
             gameWasLaunched = false
             StartupDiagnostics.captureAfterGame(this)
+            SessionDiagnostics.onReturnedFromGame(this)
         }
         if (::pageBody.isInitialized) {
             refreshInstallation()
@@ -2450,8 +2463,10 @@ class LauncherActivity : Activity() {
         infoRow(device, "Requested renderer", rendererTitle(runCatching {
             nativeGetRenderer(engineDataDirectory().absolutePath)
         }.getOrDefault("auto")))
-        infoRow(device, "Actual adapter", "See the engine startup log for adapter and fallback")
+        val recordedGpu = SessionDiagnostics.latestEngineGpuAdapter(this)
+        infoRow(device, "Actual adapter", recordedGpu.ifEmpty { "See the engine startup log for adapter and fallback" })
         infoRow(device, "Memory", "${memory.availMem / (1024 * 1024)} MB available  /  native heap ${Debug.getNativeHeapAllocatedSize() / (1024 * 1024)} MB")
+        infoRow(device, "Session logs", "${SessionDiagnostics.sharedLocationDescription()} (retained per session, up to ${SessionLogStore.MAX_SESSIONS} files / ${SessionLogStore.MAX_TOTAL_BYTES / (1024 * 1024)} MiB)")
         infoRow(device, "Performance profile", "In-game Options > Performance Stats shows frame/tick rate, CPU phases, core load and GPU timing")
         val preflight = File(engineDataDirectory(), "Logs/launcher-preflight-latest.txt")
         infoRow(device, "File/launch timing", if (preflight.isFile) preflight.readLines().take(5).joinToString("  /  ") else "Recorded after the next Play preflight")
@@ -2528,7 +2543,9 @@ class LauncherActivity : Activity() {
             appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
             appendLine("ABI: ${Build.SUPPORTED_ABIS.joinToString()}")
             appendLine("Requested renderer: ${rendererTitle(runCatching { nativeGetRenderer(engineDataDirectory().absolutePath) }.getOrDefault("auto"))}")
-            appendLine("Actual renderer: inspect the engine startup log for adapter and fallback")
+            val recordedGpu = SessionDiagnostics.latestEngineGpuAdapter(this@LauncherActivity)
+            appendLine("Actual renderer: ${recordedGpu.ifEmpty { "inspect the engine startup log for adapter and fallback" }}")
+            appendLine("Session logs mirror: ${SessionDiagnostics.sharedLocationDescription()}")
             appendLine("Available memory: ${memory.availMem / (1024 * 1024)} MB")
             appendLine("Native heap: ${Debug.getNativeHeapAllocatedSize() / (1024 * 1024)} MB")
             appendLine("Performance CSV process working_set_mb is RSS on Android (resident pages), not PSS or GPU allocation; peak_working_set_mb is peak RSS.")
@@ -2554,7 +2571,12 @@ class LauncherActivity : Activity() {
                 val logcat = AndroidLogcatCapture.capture(android.os.Process.myUid(), cacheDir)
                 val startupDiagnostics = StartupDiagnostics.readLatest(this)
                 val bundle = DiagnosticLogArchive.create(
-                    engineDataDirectory(), cacheDir, report, logcat, startupDiagnostics,
+                    engineDataDirectory(),
+                    cacheDir,
+                    report,
+                    logcat,
+                    startupDiagnostics,
+                    SessionDiagnostics.sessionDirectory(filesDir),
                 )
                 val uri = Uri.Builder()
                     .scheme("content")
@@ -2599,6 +2621,8 @@ class LauncherActivity : Activity() {
         val extraMods = sharedModNames.toList()
         launcherIo.execute {
             if (generation != installationRefreshGeneration.get()) return@execute
+            val scanStarted = SystemClock.elapsedRealtime()
+            SessionDiagnostics.beginStage("launcher_asset_and_mod_discovery", data.name)
             val result = runCatching {
                 Triple(
                     LauncherInstallation.read(data),
@@ -2606,6 +2630,25 @@ class LauncherActivity : Activity() {
                     runCatching { nativeGetAresSetting(data.absolutePath) }.getOrDefault("Auto"),
                 )
             }
+            val scanElapsed = SystemClock.elapsedRealtime() - scanStarted
+            result.fold(
+                onSuccess = { (nextInstallation, nextMods, _) ->
+                    SessionDiagnostics.endStage(
+                        "launcher_asset_and_mod_discovery",
+                        true,
+                        scanElapsed,
+                        "configured=${nextInstallation.configuredDirectory != null} selectedMod=${nextMods.selectedMod ?: "Vanilla"}",
+                    )
+                },
+                onFailure = { error ->
+                    SessionDiagnostics.endStage(
+                        "launcher_asset_and_mod_discovery",
+                        false,
+                        scanElapsed,
+                        error.message ?: error.javaClass.simpleName,
+                    )
+                },
+            )
             runOnUiThread {
                 if (generation != installationRefreshGeneration.get() || isFinishing || isDestroyed) return@runOnUiThread
                 result.onSuccess { (nextInstallation, nextMods, nextAresSetting) ->
@@ -2642,20 +2685,48 @@ class LauncherActivity : Activity() {
 
     /** Point NativeActivity at the same public data directory the launcher edits. */
     private fun updateEngineDataRoot() {
+        val rootStarted = SystemClock.elapsedRealtime()
+        SessionDiagnostics.beginStage("filesystem_and_data_root_discovery", "launcher data root")
         val pointer = File(filesDir, "launcher-data-root.txt")
         val target = SharedDataStorage(this).directRootPath()
         if (target == null) {
             if (pointer.isFile) {
                 val selected = rememberedEngineDataRoot()?.absolutePath ?: "the selected shared folder"
                 storageNote = "Android access to $selected is unavailable. Existing files and the saved folder selection were preserved; restore All files access or choose the folder again."
+                SessionDiagnostics.endStage(
+                    "filesystem_and_data_root_discovery",
+                    false,
+                    SystemClock.elapsedRealtime() - rootStarted,
+                    "shared root unavailable ($selected)",
+                )
+            } else {
+                SessionDiagnostics.endStage(
+                    "filesystem_and_data_root_discovery",
+                    true,
+                    SystemClock.elapsedRealtime() - rootStarted,
+                    "app-private storage (${filesDir.name})",
+                )
             }
             return
         }
         runCatching {
             migratePrivateUserData(target)
             LauncherDataRootPointer.publish(filesDir, target)
+        }.onSuccess {
+            SessionDiagnostics.endStage(
+                "filesystem_and_data_root_discovery",
+                true,
+                SystemClock.elapsedRealtime() - rootStarted,
+                "shared root (${target.name})",
+            )
         }.onFailure { error ->
             storageNote = "Shared data folder is not ready: ${error.message ?: error.javaClass.simpleName}"
+            SessionDiagnostics.endStage(
+                "filesystem_and_data_root_discovery",
+                false,
+                SystemClock.elapsedRealtime() - rootStarted,
+                error.message ?: error.javaClass.simpleName,
+            )
         }
     }
 
@@ -3243,6 +3314,8 @@ class LauncherActivity : Activity() {
         launchCancellationRequested = false
         validatingLaunch = true
         renderPage()
+        val selectedModLabel = modCatalog.selectedMod ?: "Vanilla"
+        SessionDiagnostics.beginStage("game_launch_handoff", selectedModLabel)
         Thread({
             val started = SystemClock.elapsedRealtime()
             val stages = mutableListOf<String>()
@@ -3300,9 +3373,11 @@ class LauncherActivity : Activity() {
                 Log.i("IronHarborTiming", trace)
             }
             runOnUiThread {
+                val handoffElapsed = SystemClock.elapsedRealtime() - started
                 validatingLaunch = false
                 if (isFinishing || isDestroyed) {
                     launchGate.completedWithoutLaunch()
+                    SessionDiagnostics.endStage("game_launch_handoff", false, handoffElapsed, "launcher destroyed before handoff")
                     return@runOnUiThread
                 }
                 validation.fold(
@@ -3310,6 +3385,7 @@ class LauncherActivity : Activity() {
                         if (cancelled || launchCancellationRequested) {
                             launchGate.completedWithoutLaunch()
                             modSelectionNote = "Startup check cancelled. The game was not started."
+                            SessionDiagnostics.endStage("game_launch_handoff", false, handoffElapsed, "cancelled by player")
                             renderPage()
                             return@fold
                         }
@@ -3325,15 +3401,33 @@ class LauncherActivity : Activity() {
                             startActivity(Intent(this, VeraActivity::class.java).apply {
                                 putExtra(ImmersiveFullscreenSettings.INTENT_EXTRA, immersiveFullscreen)
                             })
+                            SessionDiagnostics.endStage(
+                                "game_launch_handoff",
+                                true,
+                                SystemClock.elapsedRealtime() - started,
+                                "started VeraActivity ($selectedModLabel)",
+                            )
                         } catch (error: Exception) {
                             gameWasLaunched = false
                             launchGate.completedWithoutLaunch()
+                            SessionDiagnostics.endStage(
+                                "game_launch_handoff",
+                                false,
+                                SystemClock.elapsedRealtime() - started,
+                                "startActivity failed: ${error.message ?: error.javaClass.simpleName}",
+                            )
                             Toast.makeText(this, "Could not start the game: ${error.message}", Toast.LENGTH_LONG).show()
                             renderPage()
                         }
                     },
                     onFailure = { error ->
                         launchGate.completedWithoutLaunch()
+                        SessionDiagnostics.endStage(
+                            "game_launch_handoff",
+                            false,
+                            handoffElapsed,
+                            error.message ?: error.javaClass.simpleName,
+                        )
                         modSelectionNote = if (error is java.util.concurrent.CancellationException) {
                             "Startup check cancelled. The game was not started."
                         } else {

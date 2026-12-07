@@ -15,22 +15,8 @@ use super::{
 };
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 use super::{MusicPlayer, SfxPlayer};
+use crate::app::diagnostics::android_startup_trace::AndroidStartupTimer;
 use crate::map::scenario_sources;
-
-#[cfg(target_os = "android")]
-fn log_android_startup_stage(
-    name: &str,
-    overall: std::time::Instant,
-    stage_started: &mut std::time::Instant,
-) {
-    let now = std::time::Instant::now();
-    log::info!(
-        "Android startup stage {name}: {} ms ({} ms total)",
-        now.duration_since(*stage_started).as_millis(),
-        now.duration_since(overall).as_millis()
-    );
-    *stage_started = now;
-}
 
 /// Where startup gets its window: winit's event loop for the game, or no
 /// window at all for a hidden run in an Android service.
@@ -392,10 +378,8 @@ impl App {
         // instead of VERA.INI's.
         spawn_ares: Option<crate::util::ares_launch::AresSetting>,
     ) -> Result<InitializationStep> {
-        #[cfg(target_os = "android")]
-        let android_startup_started = std::time::Instant::now();
-        #[cfg(target_os = "android")]
-        let mut android_startup_stage_started = android_startup_started;
+        let mut android_timer = AndroidStartupTimer::start();
+        android_timer.begin("config_and_writable_paths", "config.toml and VERA.INI");
         // One parsed retail profile snapshot yields two ordered products: the
         // independent frontend size selected after the early Video read, and the later
         // full-read profile `AppState::settings` keeps. Capture is a sealed
@@ -446,12 +430,12 @@ impl App {
             }
             crate::map::source::set_downloaded_maps_dir(maps_dir);
         }
-        #[cfg(target_os = "android")]
-        log_android_startup_stage(
-            "config, migration and writable paths",
-            android_startup_started,
-            &mut android_startup_stage_started,
+        android_timer.finish(
+            "config_and_writable_paths",
+            main_menu_shell_error.is_none(),
+            format_args!("{}", main_menu_shell_error.as_deref().unwrap_or("ok")),
         );
+        android_timer.begin("settings_and_options_profile", "options profile");
         let startup_files = StartupFiles {
             config_file: GameConfig::path(),
             problem: startup_problem,
@@ -468,12 +452,8 @@ impl App {
             options_load.startup_shell_screen,
         );
         let options_profile = options_load.retained_profile;
-        #[cfg(target_os = "android")]
-        log_android_startup_stage(
-            "settings and options profile",
-            android_startup_started,
-            &mut android_startup_stage_started,
-        );
+        android_timer.finish("settings_and_options_profile", true, format_args!(""));
+        android_timer.begin("mod_initialization", "mod resolution and resource selection");
         // RA2 mode holds for the whole launch, as the mod does: the `-ra2`
         // switch or the saved edition, before any archive or CSF opens.
         if let Some(config) = game_config.as_mut() {
@@ -542,11 +522,14 @@ impl App {
             ares_setting,
             kratos_setting,
         );
-        #[cfg(target_os = "android")]
-        log_android_startup_stage(
-            "mod resolution and resource selection",
-            android_startup_started,
-            &mut android_startup_stage_started,
+        android_timer.finish(
+            "mod_initialization",
+            true,
+            format_args!(
+                "mod={} ares={}",
+                mods.active.as_ref().map_or("Vanilla", |m| m.folder.as_str()),
+                ares_setting.ini_value()
+            ),
         );
         // VERARULES.INI is no longer read: a file that still holds settings
         // is named once the main menu is up, in the language just chosen.
@@ -663,16 +646,18 @@ impl App {
             use winit::platform::web::WindowAttributesExtWebSys;
             window_attrs = window_attrs.with_canvas(Some(crate::web::canvas()));
         }
+        android_timer.begin("window_creation", "surface window");
         let window: Option<Arc<Window>> = match host.event_loop() {
-            Some(event_loop) => Some(Arc::new(event_loop.create_window(window_attrs)?)),
+            Some(event_loop) => match event_loop.create_window(window_attrs) {
+                Ok(window) => Some(Arc::new(window)),
+                Err(error) => {
+                    android_timer.finish("window_creation", false, format_args!("{error}"));
+                    return Err(error.into());
+                }
+            },
             None => None,
         };
-        #[cfg(target_os = "android")]
-        log_android_startup_stage(
-            "window creation",
-            android_startup_started,
-            &mut android_startup_stage_started,
-        );
+        android_timer.finish("window_creation", true, format_args!(""));
         // A windowed launch opens in the middle of the chosen screen, or of the
         // one the system picked when none is chosen. Full screen already covers
         // it from the attributes above.
@@ -715,6 +700,11 @@ impl App {
         // names, or the start record's DirectX 12 on a Windows without it)
         // gives way to the next the start record allows, the default set last.
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        android_timer.begin(
+            "rendering_and_gpu_initialization",
+            "graphics adapter and device",
+        );
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         let (gpu, backends) = {
             let mut backends = first_backends;
             loop {
@@ -747,6 +737,11 @@ impl App {
                 };
                 let Some(next) = crate::app::persistence::startup_backend::after_failure(backends)
                 else {
+                    android_timer.finish(
+                        "rendering_and_gpu_initialization",
+                        false,
+                        format_args!("{error:#}"),
+                    );
                     return Err(error);
                 };
                 log::warn!(
@@ -755,12 +750,15 @@ impl App {
                 backends = next;
             }
         };
-        #[cfg(target_os = "android")]
-        log_android_startup_stage(
-            "graphics adapter and device initialization",
-            android_startup_started,
-            &mut android_startup_stage_started,
-        );
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        {
+            android_timer.record_gpu(&gpu);
+            android_timer.finish(
+                "rendering_and_gpu_initialization",
+                true,
+                format_args!("backend={:?}", gpu.graphics_api()),
+            );
+        }
         // The API VERA.INI names gave way to another: the player is told,
         // with the line to remove, while the start goes on.
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
@@ -821,6 +819,7 @@ impl App {
                 ares_setting,
                 kratos_setting,
                 npatch_setting,
+                android_timer,
             )
         };
         #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
@@ -852,7 +851,9 @@ impl App {
         ares_setting: crate::util::ares_launch::AresSetting,
         kratos_setting: crate::util::kratos_launch::KratosSetting,
         npatch_setting: crate::util::npatch_launch::NpatchSetting,
+        mut android_timer: AndroidStartupTimer,
     ) -> Result<InitializationStep> {
+        android_timer.begin("renderer_pipelines", "shaders and render passes");
         let crate::app::renderer_state::RendererParts {
             batch_renderer,
             status_screen_fill,
@@ -863,7 +864,15 @@ impl App {
             window_ui,
             depth_view,
             shell_surface_presenter,
-        } = crate::app::renderer_state::RendererParts::new(&gpu)?;
+        } = match crate::app::renderer_state::RendererParts::new(&gpu) {
+            Ok(parts) => parts,
+            Err(error) => {
+                android_timer.finish("renderer_pipelines", false, format_args!("{error:#}"));
+                return Err(error);
+            }
+        };
+        android_timer.finish("renderer_pipelines", true, format_args!(""));
+        android_timer.begin("game_asset_discovery", "archive mount, CSF and fonts");
         let input_delay_ticks: u64 = game_config
             .as_ref()
             .map(|cfg| u64::from(cfg.gameplay.input_delay_ticks))
@@ -997,7 +1006,16 @@ impl App {
         if external_launch {
             log::info!("External launch: process-start splash skipped");
         }
+        android_timer.finish(
+            "game_asset_discovery",
+            startup_asset_manager.is_some() && main_menu_shell_error.is_none(),
+            format_args!(
+                "{}",
+                main_menu_shell_error.as_deref().unwrap_or("archives mounted")
+            ),
+        );
         InitializationStep::pending(window.clone(), move || {
+            android_timer.begin("rules_and_startup_sources", "ProcessAssets rules");
             // Ordinary interactive startup runs with the frame above on
             // screen: the presented swapchain frame stays composited while this
             // thread blocks.
@@ -1021,8 +1039,24 @@ impl App {
                         .ok()
                 })
                 .unwrap_or((None, None));
+            android_timer.finish(
+                "rules_and_startup_sources",
+                startup_rules.is_some(),
+                format_args!(
+                    "{}",
+                    if startup_rules.is_some() {
+                        "rules loaded"
+                    } else {
+                        "rules unavailable"
+                    }
+                ),
+            );
             // Return to the host only after the process Rules registry is complete.
             InitializationStep::pending(window.clone(), move || {
+                android_timer.begin(
+                    "rules_and_map_catalog_loading",
+                    "neutral archives, skirmish maps and modes",
+                );
                 if let Some(assets) = startup_asset_manager.as_mut() {
                     match assets.register_neutral_archives() {
                         Ok(true) => {
@@ -1164,6 +1198,15 @@ impl App {
                     &mut skirmish_shell_state,
                     scenario_catalog.shell_maps(),
                 );
+                android_timer.finish(
+                    "rules_and_map_catalog_loading",
+                    true,
+                    format_args!(
+                        "maps={} modes={}",
+                        scenario_catalog.shell_maps().len(),
+                        skirmish_modes.len()
+                    ),
+                );
 
                 // Build the software cursor at startup so the main menu draws the SHP
                 // arrow and hides the OS cursor, matching the original which hides the
@@ -1208,6 +1251,7 @@ impl App {
                     &startup_in_game_options,
                 );
 
+                android_timer.begin("audio_initialization", "music, sfx and theme");
                 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
                 let (music_player, sfx_player) = (
                     crate::web::take_music_output(),
@@ -1223,6 +1267,8 @@ impl App {
                     .initialize_sfx_output
                     .then(|| SfxPlayer::on_output(options_profile.audio_output()))
                     .flatten();
+                let has_music = music_player.is_some();
+                let has_sfx = sfx_player.is_some();
                 // Player-supplied in-match music: read once at startup from
                 // <settings>/musics/music.ini. Any absence or error keeps the
                 // retail playlist; this is a VERA-only, data-gated extension.
@@ -1245,6 +1291,12 @@ impl App {
                 if let Some(assets) = startup_asset_manager {
                     process_assets.return_from_loading(assets);
                 }
+                android_timer.finish(
+                    "audio_initialization",
+                    true,
+                    format_args!("music={has_music} sfx={has_sfx}"),
+                );
+                android_timer.begin("engine_initialization", "AppState assembly");
                 // Phobos `[Phobos]` client switches (RA2MD.INI, imported into
                 // VERA.INI). The `phobos` build is the capability; the profile keys are
                 // the user's switches. Sealed capture keeps the source defaults, like
@@ -1648,6 +1700,7 @@ impl App {
                     &state.process_assets,
                     external_launch,
                 );
+                android_timer.finish("engine_initialization", true, format_args!("ready"));
                 Ok(InitializationStep::Ready(Box::new(state), Vec::new()))
             })
         })

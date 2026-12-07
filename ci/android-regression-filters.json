@@ -338,5 +338,10 @@
     "package": "vera20k-core",
     "features": "tests-util",
     "filter": "util::android_ime::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::diagnostics::android_startup_trace::tests::"
   }
 ]

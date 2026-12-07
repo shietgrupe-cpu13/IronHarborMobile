@@ -29,6 +29,9 @@ final class DiagnosticLogArchive {
     private static final long MAX_ANDROID_LOGCAT_BYTES = 2L * 1024 * 1024;
     private static final long MAX_DIAGNOSTIC_SUMMARY_BYTES = 512L * 1024;
     private static final long MAX_PREFLIGHT_BYTES = 256L * 1024;
+    private static final long MAX_STAGE_TRACE_BYTES = 256L * 1024;
+    private static final long MAX_SESSION_LOG_BYTES = 2L * 1024 * 1024;
+    private static final int MAX_EXPORTED_SESSION_LOGS = 3;
     private static final long MAX_PERF_CSV_BYTES = 8L * 1024 * 1024;
     private static final String CURRENT_PERF_SESSION_FILE = "current-session.txt";
 
@@ -49,18 +52,38 @@ final class DiagnosticLogArchive {
             String report,
             String androidLogcat,
             String startupDiagnostics) throws IOException {
+        return create(
+                filesDir,
+                cacheDir,
+                report,
+                androidLogcat,
+                startupDiagnostics,
+                new File(filesDir, SessionDiagnostics.PRIVATE_DIR_NAME));
+    }
+
+    static ExportBundle create(
+            File filesDir,
+            File cacheDir,
+            String report,
+            String androidLogcat,
+            String startupDiagnostics,
+            File sessionLogsDir) throws IOException {
         File exportDirectory = new File(cacheDir, EXPORT_DIRECTORY).getCanonicalFile();
         if (!exportDirectory.isDirectory() && !exportDirectory.mkdirs()) {
             throw new IOException("Could not create diagnostic export directory");
         }
 
-        List<File> children = regularDirectChildren(new File(filesDir, "Logs"));
+        List<File> children = regularLogChildren(filesDir);
         File perfCsv = currentSessionPerfCsv(new File(filesDir, "perf"));
         List<File> logs = new ArrayList<>();
         children.stream().filter(file -> file.getName().equals("ra2.log"))
                 .findFirst().ifPresent(logs::add);
         children.stream().filter(file -> file.getName().equals("launcher-preflight-latest.txt"))
-                .forEach(logs::add);
+                .findFirst().ifPresent(logs::add);
+        File stageTrace = children.stream()
+                .filter(file -> file.getName().equals(StartupStageDigest.FILE_NAME))
+                .findFirst().orElse(null);
+        List<File> sessionLogs = recentSessionLogs(sessionLogsDir);
         List<File> crashReports = new ArrayList<>();
         children.stream().filter(DiagnosticLogArchive::isCrashReport)
                 .limit(2).forEach(crashReports::add);
@@ -81,7 +104,7 @@ final class DiagnosticLogArchive {
                 putText(zip, "startup-diagnostics.txt", startupDiagnostics, MAX_STARTUP_REPORT_BYTES);
             }
             putText(zip, "contents.txt",
-                    contentsReport(logs, crashReports, panicReport, startupDiagnostics, perfCsv),
+                    contentsReport(logs, stageTrace, sessionLogs, crashReports, panicReport, startupDiagnostics, perfCsv),
                     MAX_DIAGNOSTIC_SUMMARY_BYTES);
             if (perfCsv != null) {
                 putBoundedFile(zip, "perf/" + perfCsv.getName(), perfCsv, MAX_PERF_CSV_BYTES);
@@ -90,6 +113,12 @@ final class DiagnosticLogArchive {
                 long limit = log.getName().equals("launcher-preflight-latest.txt")
                         ? MAX_PREFLIGHT_BYTES : MAX_ENGINE_LOG_BYTES;
                 putBoundedFile(zip, "logs/" + log.getName(), log, limit);
+            }
+            if (stageTrace != null) {
+                putBoundedFile(zip, "logs/" + stageTrace.getName(), stageTrace, MAX_STAGE_TRACE_BYTES);
+            }
+            for (File sessionLog : sessionLogs) {
+                putBoundedFile(zip, "sessions/" + sessionLog.getName(), sessionLog, MAX_SESSION_LOG_BYTES);
             }
             if (panicReport != null) {
                 putBoundedFile(zip, "crash/except.txt", panicReport, MAX_CRASH_REPORT_BYTES);
@@ -128,6 +157,33 @@ final class DiagnosticLogArchive {
             missing.initCause(error);
             throw missing;
         }
+    }
+
+    private static List<File> regularLogChildren(File filesDir) throws IOException {
+        File upper = new File(filesDir, "Logs");
+        List<File> result = new ArrayList<>(regularDirectChildren(upper));
+        File lower = new File(filesDir, "logs");
+        if (lower.isDirectory() && (!upper.isDirectory()
+                || !upper.getCanonicalFile().equals(lower.getCanonicalFile()))) {
+            result.addAll(regularDirectChildren(lower));
+            result.sort(Comparator.comparing(File::getName));
+        }
+        return result;
+    }
+
+    private static List<File> recentSessionLogs(File sessionLogsDir) throws IOException {
+        if (sessionLogsDir == null || !sessionLogsDir.isDirectory()
+                || Files.isSymbolicLink(sessionLogsDir.toPath())) {
+            return List.of();
+        }
+        List<File> all = SessionLogStore.listSessions(sessionLogsDir);
+        int from = Math.max(0, all.size() - MAX_EXPORTED_SESSION_LOGS);
+        List<File> selected = new ArrayList<>();
+        for (int i = from; i < all.size(); i++) {
+            File checked = regularFile(all.get(i));
+            if (checked != null) selected.add(checked);
+        }
+        return selected;
     }
 
     private static List<File> regularDirectChildren(File directory) throws IOException {
@@ -181,7 +237,7 @@ final class DiagnosticLogArchive {
     }
 
     private static String contentsReport(
-            List<File> logs, List<File> crashReports, File panicReport,
+            List<File> logs, File stageTrace, List<File> sessionLogs, List<File> crashReports, File panicReport,
             String startupDiagnostics, File perfCsv) {
         StringBuilder contents = new StringBuilder(
                 "Included current-session diagnostics and bounded best-effort Android logs:\n"
@@ -202,6 +258,12 @@ final class DiagnosticLogArchive {
             appendBoundedFile(contents, "logs/" + log.getName(), log,
                     log.getName().equals("launcher-preflight-latest.txt")
                             ? MAX_PREFLIGHT_BYTES : MAX_ENGINE_LOG_BYTES);
+        }
+        if (stageTrace != null) {
+            appendBoundedFile(contents, "logs/" + stageTrace.getName(), stageTrace, MAX_STAGE_TRACE_BYTES);
+        }
+        for (File sessionLog : sessionLogs) {
+            appendBoundedFile(contents, "sessions/" + sessionLog.getName(), sessionLog, MAX_SESSION_LOG_BYTES);
         }
         if (panicReport != null) {
             appendBoundedFile(contents, "crash/except.txt", panicReport, MAX_CRASH_REPORT_BYTES);
