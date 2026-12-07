@@ -641,7 +641,7 @@ jobs:
 
   arm64-native:
     name: ARM64 native (${{ matrix.library }})
-    needs: [prepare, native-preflight]
+    needs: [prepare]
     if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
