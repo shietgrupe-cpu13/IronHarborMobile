@@ -271,7 +271,8 @@ impl MapPictures {
                 log::info!("The helper drew the picture of {}", request.map);
             } else {
                 log::warn!(
-                    "The helper did not draw the map picture {} (map-picture.log has why)",
+                    "The helper did not draw the map picture of {} ({}) (map-picture.log has why)",
+                    request.map,
                     request.sha256
                 );
                 let _ = std::fs::remove_file(&request.output);

@@ -865,10 +865,18 @@ pub fn build_skirmish_shell_chrome_atlas(
         white_pixel: get("skirmish_white_pixel"),
         start_marker: first("startbut.shp"),
         random_map_progress: first("progbar2.shp"),
-        flags: flag_names
-            .into_iter()
-            .filter_map(|name| Some((name.to_string(), get(&name.to_ascii_lowercase())?)))
-            .collect(),
+        flags: {
+            let mut flags = Vec::new();
+            for name in flag_names {
+                match get(&name.to_ascii_lowercase()) {
+                    Some(entry) => flags.push((name.to_string(), entry)),
+                    // The row then draws no flag; name the file a device
+                    // capture should look for in the log.
+                    None => log::warn!("Skirmish flag {name} is not in the shell atlas"),
+                }
+            }
+            flags
+        },
     })
 }
 

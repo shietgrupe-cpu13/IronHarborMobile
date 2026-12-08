@@ -141,8 +141,6 @@ pub(crate) fn flag_pcx_for_side_item_data(item_data: i32) -> Option<&'static str
         7 => Some("lati.pcx"),
         8 => Some("rusi.pcx"),
         9 => Some("yrii.pcx"),
-        10 => Some("obsi.pcx"),
-        11 => Some("rani.pcx"),
         _ => None,
     }
 }

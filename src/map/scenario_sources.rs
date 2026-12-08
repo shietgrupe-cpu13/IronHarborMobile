@@ -130,31 +130,28 @@ fn skirmish_scenario_records_in(
                     record.display_name.clone_from(name);
                 }
                 // Preserve the map's own [Basic] GameMode= when the client
-                // catalog only carries launcher category labels; copy client
-                // game_modes when the header has none, and always fall back to
-                // native MPModes when client labels don't match (rather than
-                // leaving the record with empty game_modes, which would cause
-                // the map to be filtered out of the skirmish chooser).
+                // catalog only carries launcher category labels; only copy
+                // client game_modes when the header has none and the client
+                // labels match native MPModes filters.
                 if record.game_modes.is_empty()
                     && let Some(native_modes) = &native_modes
+                    && map.game_modes.iter().any(|client_mode| {
+                        native_modes
+                            .iter()
+                            .any(|m| m.map_filter.eq_ignore_ascii_case(client_mode))
+                    })
                 {
-                    // First try to match client labels to native modes.
-                    let mut matched = false;
-                    if !map.game_modes.is_empty() {
-                        for client_mode in &map.game_modes {
-                            if native_modes
-                                .iter()
-                                .any(|m| m.map_filter.eq_ignore_ascii_case(client_mode))
-                            {
-                                matched = true;
-                                break;
-                            }
-                        }
-                    }
-                    // If no client label matched, use the first native mode.
-                    if !matched && !native_modes.is_empty() {
-                        record.game_modes.clone_from(&native_modes[..1].to_vec());
-                    }
+                    record.game_modes.clone_from(&map.game_modes);
+                } else if record.game_modes.is_empty() && !map.game_modes.is_empty() {
+                    // Diagnostics only: the map has no GameMode of its own and
+                    // the client's labels matched no native MPModes filter, so
+                    // it is offered under standard only. The log names the map
+                    // and labels a device capture can be checked against.
+                    log::info!(
+                        "Client map {} has no native GameMode ({:?}); offered under standard only",
+                        map.file_name,
+                        map.game_modes
+                    );
                 }
                 record.min_players = map.min_players;
                 record.max_players = map.max_players;

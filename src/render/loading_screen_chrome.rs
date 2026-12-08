@@ -758,11 +758,15 @@ fn mandatory_shp(
             log::info!("Loading asset {file_name} came from {shp_name}");
             return Some(piece);
         }
+        log::warn!(
+            "Missing mandatory loading asset {file_name} frame {frame}: no PCX and no {shp_name} decoded with {palette_name}"
+        );
         return None;
     }
     shp_file_piece(assets, file_name, file_name, palette, frame).or_else(|| {
         // A mod may keep an SHP name but ship a PCX under it.
         if let Some(piece) = pcx_loading_piece_quiet(assets, file_name) {
+            log::info!("Loading asset {file_name} came from a PCX of the same name");
             return Some(piece);
         }
         log::warn!(

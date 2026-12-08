@@ -128,7 +128,15 @@ pub(crate) fn requested_texture_dim(
 /// unwritten integer scratch attachments of the merged pass, which resolved
 /// cloaked and submerged units as opaque white.
 pub(crate) fn separate_packed_snapshot_pass(device: &wgpu::Device) -> bool {
-    webgl_fallback(device) || separate_packed_snapshot_platform()
+    let separate = webgl_fallback(device) || separate_packed_snapshot_platform();
+    // One line per pipeline build: a device capture shows which snapshot path
+    // ran, so a packed-sprite (cloak/submerge) artifact can be attributed.
+    log::info!(
+        "Packed sprite snapshot pass: {} (android platform: {})",
+        if separate { "separate" } else { "merged" },
+        separate_packed_snapshot_platform()
+    );
+    separate
 }
 
 /// The platform half of `separate_packed_snapshot_pass`.

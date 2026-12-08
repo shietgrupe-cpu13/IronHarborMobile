@@ -1,18 +1,17 @@
 # IronHarborMobile B99 progress
 
-Last updated by the B99 development session on 2026-12-08.
+Last updated by the B99 development session on 2026-12-09.
 
 ## Repository state
 
 - Branch: `feature/android-upstream-native`
-- HEAD at this checkpoint: `4f5638c77 fix(android): budget session files across a unified export`
-- B99 commits on top of B98 `a1b85b6c1`:
-  - `46b5c379a feat(android): B99 session diagnostics, CSV rotation and unified exports`
-  - `9032cbd07 docs(android): B99 progress checkpoint for resumable development`
-  - `346e6c737 fix(android): import IOException for atomic session writes`
-  - `cbc0df137 test(android): cover session-folder export window and file allowlist`
-  - `061a3706d fix(diagnostics): keep CSV segments unique and clear both session markers`
-  - `4f5638c77 fix(android): budget session files across a unified export`
+- B99 commits on top of B98 `2e3a80ba6` (`2e3a80ba6..HEAD`):
+  - `5e2cde379` b99: HD preview fallback hardening, CnCNet catalog GameMode fix, AGENTS.md parallel dev docs, loading screen asset improvements
+  - `1ab869653` b99: HD preview fallback order hardened, B99 progress update
+  - `84290e521` b99: Update progress status after workflow completion
+  - `ae758e496` b99: Bump APK versionCode to 306 for B99 nightly
+- Later B99 commits only update this file and add diagnostics; check
+  `git log --oneline 2e3a80ba6..HEAD` for the exact list.
 - Remote: `vera20k-fork` = https://github.com/shietgrupe-cpu13/IronHarborMobile
 - Upstream: https://github.com/YuriPlanet/vera20k
 
@@ -24,9 +23,11 @@ low-resource check is ever approved.
 
 - Android JVM tests (test_only): run `48080372947` - **Android launcher tests passed**
   on `2e3a80ba6`. The earlier failure in `48074775288` was the fixed budget bug.
-- Android full sync/validation/APK: run `48084672007` - **completed** on
-  All regression tests + ARM64 native builds + APK publish succeeded.
-  `2e3a80ba6`. Dispatched after green JVM test run.
+- Android full sync/validation/APK: run `48084672007` completed on `2e3a80ba6`
+  (B98 code, versionCode 305). All regression groups and both ARM64 native
+  builds passed, and the rolling nightly was republished from that commit.
+  It did **not** validate the B99 commits listed above it: the B99 nightly
+  (versionCode 306) needs its own run on the current HEAD.
 - Android full sync/validation/APK: cancelled runs `48073485735`, `48068913545`
   after fixes landed; re-dispatch the full run once JVM tests are green.
 - Linux full test workflow: run `48068563053` FAILED. The failures are broad and
@@ -124,39 +125,52 @@ Workflow efficiency changes:
 - sccache hit/miss statistics are written to the workflow step summaries.
 
 ## Findings for the remaining objectives
-- **Cloak/submersible white (1):** `src/render/gpu.rs` already has
+- **Cloak/submersible white (1): UNRESOLVED.** `src/render/gpu.rs` has
   `separate_packed_snapshot_pass`, forced on Android because Mali corrupts unwritten
-  integer attachments of the merged pass (exactly the opaque-white cloak/submerge
-  symptom). B98 already shipped it; what remains needs a device run in Mental Omega
-  to tell whether another path (SHP/voxel blending or palette handling) is still
-  wrong. Do not add arbitrary transparency.
+  integer attachments of the merged pass. That mechanism shipped in B98; no B99
+  change has been shown to fix the symptom, so the bug is not claimed fixed.
+  Diagnostics added: `PackedSpriteGpu` logs which snapshot pass runs, and the
+  tactical capture (`map_observation`) records each cloaked entity's state and
+  depth when `observe_cloak` is on. A device capture in Mental Omega with both
+  logs is what will identify the remaining path (SHP/voxel blending or palette).
+  Do not add arbitrary transparency.
 - **Faction flags (2):** Ares `File.Flag=` is read into the country catalog
   (`RuleSet::country_flag_surface`), preloaded into the Skirmish shell atlas
   (`ProcessAssets::country_flag_files` -> `shell_skirmish`) and resolved
   case-insensitively by `SkirmishShellChromeAtlas::lan_player_side`, with
   `rani.pcx` as the unknown-country fallback. The B98 log's second chrome build
-  grew from 219 to 231 atlas pieces, so flags are being loaded; a recent fix
-  expanded `flag_pcx_for_side_item_data` to cover all 12 standard country flag
-  indices (previously only covered 0-9). Remaining bug: which rows request a flag,
-  or PCX lookup for MO's nested/cased file names. Needs an MO capture with the
+  grew from 219 to 231 atlas pieces, so flags are being loaded. An earlier
+  attempt here to extend the stock index table to 10/11 was reverted: the
+  meaning of those registry indices is unverified, and mod countries already
+  resolve through the catalog. Remaining bug: which rows request a flag, or PCX
+  lookup for MO's nested/cased file names. Diagnostics: the shell atlas now
+  logs every requested flag PCX that failed to load, so a device log names the
+  missing file instead of silently drawing no flag. Needs an MO capture with the
   row that shows no flag.
 - **Loading screens (4):** `src/render/loading_screen_chrome.rs` selects stock
   country/campaign art. A mod's custom loading art needs the same generalized
-  asset resolution as flags; needs RA2 20XX assets/logs to reproduce.
-- **Mod catalog (5):** the B98 log shows
-  `CnCNet client catalog uses non-native GameModes labels (0 client maps); retaining 3 native skirmish modes`.
-  Preserve the fallback and fix parsing, not validation.
+  asset resolution as flags; B99 adds a PCX/SHP same-stem fallback in
+  `mandatory_shp` plus info/warn logs naming which asset resolved or failed, so a
+  device capture shows the exact precedence. Still needs RA2 20XX assets/logs to
+  reproduce the original failure.
+- **Mod catalog (5):** B98 already decoupled native `MPModes` retention from
+  non-native client `[GameModes]` labels and preserved each map's
+  `[Basic] GameMode=`. B99 keeps that logic (an earlier unvalidated rewrite was
+  reverted) and logs each client map left with no native GameMode, naming the
+  map and its client labels.
 
 ## Next safe actions
 
-1. Read the CI results above and fix any compile/test failures on CI.
-2. Re-dispatch the Android workflow after fixes (never compile heavily locally).
+1. B99 versionCode is 306 and the build label is `B99-UPSTREAM-NATIVE`.
+2. Dispatch the Android workflow on the current HEAD; it validates the B99
+   commits and republishes the rolling nightly on success. Check the run's
+   `headSha`/frozen source revision and the build manifest's `version_code=306`.
 3. Export one diagnostics ZIP on device and confirm the Sessions tree, rotation and
    a single full export.
 4. Reproduce the flag, loading-screen and cloak issues with a device capture, then
-   implement the next generalized fix.
-5. Publish the B99 nightly only after the Android workflow is green and the owner
-   approves the release step.
+   implement the next generalized fix (cloak still needs the capture; flags and
+   loading assets log the exact missing names).
+5. No stable release: only the rolling `nightly` prerelease.
 
 ## Constraints learned this session
 
