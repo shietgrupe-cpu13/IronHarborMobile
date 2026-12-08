@@ -59,6 +59,28 @@ suggestions:
 - Preserve the machine's build caches on E: unless cleanup is explicitly
   authorized.
 
+### Autonomous parallel development
+
+- While a GitHub Actions workflow run is active (queued/running), agents may
+  continue independent development on separate B99 objectives in parallel,
+  **provided**: (a) no files touched overlap with the workflow's change set,
+  (b) no heavy local compilation is performed, and (c) the background watcher
+  is active and its registry entry is current. This enables maximum development
+  velocity without blocking on CI, consistent with the constraint that local
+  heavy builds require explicit user approval.
+- Track the exact commit SHA validated by each workflow run (`headSha` from
+  `gh run view`). Batch related changes together; avoid spreading a single
+  logical fix across multiple commits when the workflow is active.
+- Reconcile CI results on wake (`<background-result>`): verify the run's
+  `status/conclusion`, update the job registry, and only then integrate any
+  related fixes. Do not speculate on CI outcomes during active runs.
+- Never dispatch duplicate workflows or dispatch a workflow while an identical
+  one is already active for the same commit/SHA. Check `gh run list` and the
+  job registry before dispatching.
+- Only become idle when all actionable tasks are complete or genuinely blocked
+  by a pending CI result. Do not idle prematurely if independent development
+  tasks remain.
+
 Before opening a PR, validate only focused tests that cover the change on CI.
 Do not pass
 `--profile fast` or `--release` to `cargo test`, `cargo check`, or

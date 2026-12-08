@@ -16,7 +16,7 @@ use crate::render::batch::{BatchRenderer, BatchTexture};
 pub(crate) use crate::render::chrome_atlas::load_palette as load_named_ui_palette;
 use crate::render::chrome_atlas::{
     ChromeAtlasEntry, ChromePiece, load_palette, load_shp, pack_chrome_atlas, pcx_piece,
-    shp_file_piece, shp_piece,
+    shp_file_piece, shp_piece, try_pcx_piece,
 };
 use crate::render::gpu::GpuContext;
 
@@ -728,10 +728,13 @@ pub(crate) fn is_pcx_name(name: &str) -> bool {
 
 /// A loading PCX (8-bit or 24-bit), uncoloured-keyed, logged when missing.
 fn pcx_loading_piece(assets: &AssetManager, file_name: &str) -> Option<ChromePiece> {
-    pcx_loading_piece_quiet(assets, file_name).or_else(|| {
-        log::warn!("Missing mandatory loading asset {file_name} (PCX)");
-        None
-    })
+    match try_pcx_piece(assets, file_name, false) {
+        Ok(piece) => Some(piece),
+        Err(error) => {
+            log::warn!("Missing mandatory loading asset {file_name} (PCX): {error:#}");
+            None
+        }
+    }
 }
 
 fn pcx_loading_piece_quiet(assets: &AssetManager, file_name: &str) -> Option<ChromePiece> {
@@ -746,7 +749,16 @@ fn mandatory_shp(
     palette_name: &str,
 ) -> Option<ChromePiece> {
     if is_pcx_name(file_name) {
-        return pcx_loading_piece(assets, file_name);
+        if let Some(piece) = pcx_loading_piece(assets, file_name) {
+            return Some(piece);
+        }
+        // A mod may name a PCX but ship the SHP under the same stem.
+        let shp_name = format!("{}.shp", &file_name[..file_name.len() - 4]);
+        if let Some(piece) = shp_file_piece(assets, &shp_name, &shp_name, palette, frame) {
+            log::info!("Loading asset {file_name} came from {shp_name}");
+            return Some(piece);
+        }
+        return None;
     }
     shp_file_piece(assets, file_name, file_name, palette, frame).or_else(|| {
         // A mod may keep an SHP name but ship a PCX under it.

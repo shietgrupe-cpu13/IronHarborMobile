@@ -3246,9 +3246,9 @@ pub(crate) fn ensure_native_loading_atlas(
                 .and_then(|native| native.early_country_loading.as_ref())
                 .expect("late Country art retains its early palette");
             crate::render::loading_screen_chrome::LoadingCountryBackground {
-                name: file,
+                name: file.trim(),
                 palette: early.palette.as_ref(),
-                palette_name: &early.palette_name,
+                palette_name: early.palette_name.trim(),
             }
         })
     });

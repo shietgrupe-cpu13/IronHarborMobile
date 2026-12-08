@@ -22,7 +22,10 @@ Local heavy builds are prohibited by `AGENTS.md`. Local Rust toolchain is at
 `E:\DevTools\Rust\cargo\bin` (set `RUSTUP_HOME=E:\DevTools\Rust\rustup`) if a
 low-resource check is ever approved.
 
-- Android JVM tests (test_only): run `48074775288` (latest dispatched).
+- Android JVM tests (test_only): run `48080372947` - **Android launcher tests passed**
+  on `2e3a80ba6`. The earlier failure in `48074775288` was the fixed budget bug.
+- Android full sync/validation/APK: run `48084672007` - **queued** on
+  `2e3a80ba6`. Dispatched after green JVM test run.
 - Android full sync/validation/APK: cancelled runs `48073485735`, `48068913545`
   after fixes landed; re-dispatch the full run once JVM tests are green.
 - Linux full test workflow: run `48068563053` FAILED. The failures are broad and
@@ -129,9 +132,11 @@ Workflow efficiency changes:
   (`ProcessAssets::country_flag_files` -> `shell_skirmish`) and resolved
   case-insensitively by `SkirmishShellChromeAtlas::lan_player_side`, with
   `rani.pcx` as the unknown-country fallback. The B98 log's second chrome build
-  grew from 219 to 231 atlas pieces, so flags are being loaded; the remaining bug
-  is likely in which rows request a flag, or in PCX lookup for MO's nested/cased
-  file names. Needs an MO capture with the row that shows no flag.
+  grew from 219 to 231 atlas pieces, so flags are being loaded; a recent fix
+  expanded `flag_pcx_for_side_item_data` to cover all 12 standard country flag
+  indices (previously only covered 0-9). Remaining bug: which rows request a flag,
+  or PCX lookup for MO's nested/cased file names. Needs an MO capture with the
+  row that shows no flag.
 - **Loading screens (4):** `src/render/loading_screen_chrome.rs` selects stock
   country/campaign art. A mod's custom loading art needs the same generalized
   asset resolution as flags; needs RA2 20XX assets/logs to reproduce.

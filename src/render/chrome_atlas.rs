@@ -176,22 +176,28 @@ pub(crate) fn shp_file_piece(
 }
 
 /// A PCX through its embedded palette, full canvas, labelled by its
-/// lower-case name. `keyed` applies [`PACKED_TRANSPARENT_RGB`].
-pub(crate) fn pcx_piece(assets: &AssetManager, file: &str, keyed: bool) -> Option<ChromePiece> {
-    let pcx = read_ui_pcx(assets, file)
-        .map_err(|err| log::debug!("Could not load {file}: {err:#}"))
-        .ok()?;
+/// lower-case name. `keyed` applies [`PACKED_TRANSPARENT_RGB`]. The error says
+/// why every candidate failed.
+pub(crate) fn try_pcx_piece(assets: &AssetManager, file: &str, keyed: bool) -> Result<ChromePiece> {
+    let pcx = read_ui_pcx(assets, file)?;
     let mut rgba = pcx.to_rgba(None);
     if keyed {
         ACTIVE_RETAIL_RGB565_PRESENTATION
             .apply_packed_color_key_rgba8(&mut rgba, PACKED_TRANSPARENT_RGB);
     }
-    Some(ChromePiece {
+    Ok(ChromePiece {
         label: file.to_ascii_lowercase(),
         width: pcx.width as u32,
         height: pcx.height as u32,
         rgba,
     })
+}
+
+/// [`try_pcx_piece`] for optional art: a failure is only a debug note.
+pub(crate) fn pcx_piece(assets: &AssetManager, file: &str, keyed: bool) -> Option<ChromePiece> {
+    try_pcx_piece(assets, file, keyed)
+        .inspect_err(|err| log::debug!("Could not load {file}: {err:#}"))
+        .ok()
 }
 
 /// A `width` x `height` piece of one colour.
