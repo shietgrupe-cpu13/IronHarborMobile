@@ -84,7 +84,9 @@ gh run view <id> --repo shietgrupe-cpu13/IronHarborMobile --log-failed
 - `map_picture::pictures::poll_helper` now validates the PNG the helper wrote.
   A missing, blank or unreadable picture is marked failed and removed instead of
   being re-requested forever, which left the preview box black indefinitely.
-- Existing fallback order remains: valid HD picture, then the map's own preview.
+- Fallback order hardened: valid HD picture → map's own embedded preview (from INI/catalog)
+  → standard generated (RMG preview generation) → unavailable state (black placeholder).
+  The helper now marks failed unreadable PNGs instead of re-requesting forever.
 
 ## CI cache audit (2026-12-08)
 
