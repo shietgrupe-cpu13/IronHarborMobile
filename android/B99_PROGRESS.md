@@ -24,7 +24,8 @@ low-resource check is ever approved.
 
 - Android JVM tests (test_only): run `48080372947` - **Android launcher tests passed**
   on `2e3a80ba6`. The earlier failure in `48074775288` was the fixed budget bug.
-- Android full sync/validation/APK: run `48084672007` - **queued** on
+- Android full sync/validation/APK: run `48084672007` - **completed** on
+  All regression tests + ARM64 native builds + APK publish succeeded.
   `2e3a80ba6`. Dispatched after green JVM test run.
 - Android full sync/validation/APK: cancelled runs `48073485735`, `48068913545`
   after fixes landed; re-dispatch the full run once JVM tests are green.
