@@ -101,6 +101,19 @@ gh run view <id> --repo shietgrupe-cpu13/IronHarborMobile --log-failed
   a full 10 MB perf segment fits the 11 MB per-file cap.
 - Post-export cleanup runs only after the archive has been copied successfully.
 
+### Skirmish country flags (objective 2, partial)
+
+- The Skirmish shell chrome cache identity now includes the Ares country flag
+  file set, not only `YROriginalStyle`/wide. Country names are populated while
+  the selected mod's Rules are retained, so an atlas built earlier (for the
+  launcher) could stay vanilla-only and paint no flag for a mod country even
+  though its `File.Flag=` was read later. `same_country_flag_files` compares the
+  names case-insensitively and order-independently; a changed set rebuilds the
+  atlas. Ported from the proven `2273815c9` implementation found in the
+  `android-v0.4.2` history, adapted to the current build signature.
+  Regression: `render::skirmish_shell_chrome::tests::
+  skirmish_chrome_flag_identity_tracks_mod_country_files`.
+
 ### HD map preview (objective 3, partial)
 
 - `map_picture::pictures::poll_helper` now validates the PNG the helper wrote.

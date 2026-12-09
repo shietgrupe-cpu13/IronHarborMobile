@@ -464,10 +464,24 @@ impl App {
         let yr_original_style = options_profile.plays_yr_original_style();
         // VERA: the wide pages' art comes and goes with `[VERA] WideMainMenu=`.
         let wide = options_profile.wide_main_menu();
-        if shell_art
-            .skirmish_chrome()
-            .is_some_and(|atlas| atlas.yr_original_style == yr_original_style && atlas.wide == wide)
-        {
+        // Country flags a mod's rules author join the atlas whether or not
+        // the game is read the Ares way: the rules record `File.Flag=` only
+        // when the Ares reader ran, so an empty list costs nothing. The names
+        // are populated as the selected mod's Rules are retained, so the
+        // atlas identity must include them: a chrome built for the launcher
+        // before those names existed would otherwise stay vanilla-only.
+        let extra_flags = process_assets
+            .native_rules()
+            .map(|rules| rules.country_flag_files())
+            .unwrap_or_default();
+        if shell_art.skirmish_chrome().is_some_and(|atlas| {
+            atlas.yr_original_style == yr_original_style
+                && atlas.wide == wide
+                && crate::render::skirmish_shell_chrome::same_country_flag_files(
+                    &atlas.country_flag_files,
+                    &extra_flags,
+                )
+        }) {
             return true;
         }
 
@@ -481,13 +495,6 @@ impl App {
             return false;
         };
 
-        // Country flags a mod's rules author join the atlas whether or not
-        // the game is read the Ares way: the rules record `File.Flag=` only
-        // when the Ares reader ran, so an empty list costs nothing.
-        let extra_flags = process_assets
-            .native_rules()
-            .map(|rules| rules.country_flag_files())
-            .unwrap_or_default();
         // The atlas build warns about each flag it cannot load; this names the
         // requested set, so a device log shows whether the rules were even
         // available when the chrome was built.
