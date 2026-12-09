@@ -34,6 +34,14 @@ low-resource check is ever approved.
   fork revision `bc7ce6998`, upstream `b8e2c174b`, APK SHA-256
   `2e8c219547264bff837ab7a8347cd70e04f00be3c4f37ed1674d799ebd139371`,
   verified from the release asset and `build-manifest.txt`.
+- Android full sync/validation/APK: run `48208555447` on `63d2ae78f` passed
+  every regression group and both ARM64 native builds, but its nightly publish
+  step failed: the prune compared the release asset name (GitHub turns the
+  space in `IronHarborMobile B99....apk` into a dot) with the local file name
+  and deleted the just-uploaded APK, so the read-back found nothing. Fixed by
+  resolving the actual asset name from the release (newest `.apk`) and using
+  it for pruning and verification. The `nightly` release is missing its APK
+  until the next successful run republishes it.
 - Android full sync/validation/APK: cancelled runs `48073485735`, `48068913545`
   after fixes landed; re-dispatch the full run once JVM tests are green.
 - Linux full test workflow: run `48068563053` FAILED. The failures are broad and

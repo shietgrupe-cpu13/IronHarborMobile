@@ -1146,7 +1146,6 @@ jobs:
           version_code="$(sed -n 's/^val veraVersionCode = \([0-9][0-9]*\)$/\1/p' android/app/build.gradle.kts)"
           apk="dist/IronHarborMobile ${build_label}.${BUILD_TYPE}.apk"
           test -s "$apk"
-          apk_name="$(basename "$apk")"
           apk_sha="$(sha256sum "$apk" | cut -d ' ' -f1)"
           tag="nightly"
           title="IronHarbor Nightly (${build_label} ${BUILD_TYPE})"
@@ -1217,13 +1216,25 @@ jobs:
           EOF
           { echo; echo "## Changes since the previous nightly"; echo; printf '%s\n' "$changelog"; } >> "$notes"
 
+          # The asset name is the release's, not the local file's: the upload
+          # normalizes characters (a space becomes a dot), so the newest .apk
+          # asset is the one just uploaded - never match it by a guess.
+          apk_asset_name() {
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '[.assets[] | select(.name | endswith(".apk"))] | sort_by(.createdAt) | last | .name'
+          }
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # Upload first: a failed upload must not leave the nightly without
             # its last successful APK (the prune below runs only afterwards).
             gh release upload "$tag" "$apk" dist/SHA256SUMS.txt dist/build-manifest.txt \
               --repo "$GITHUB_REPOSITORY" --clobber
+            apk_asset="$(apk_asset_name)"
+            if [[ -z "$apk_asset" ]]; then
+              echo "::error::The nightly has no APK asset after the upload"
+              exit 1
+            fi
             while IFS= read -r asset; do
-              if [[ "$asset" == *.apk && "$asset" != "$apk_name" ]]; then
+              if [[ "$asset" == *.apk && "$asset" != "$apk_asset" ]]; then
                 gh release delete-asset "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --yes
               fi
             done < <(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
@@ -1239,6 +1250,11 @@ jobs:
               --title "$title" \
               --notes-file "$notes" \
               --prerelease --latest=false
+            apk_asset="$(apk_asset_name)"
+            if [[ -z "$apk_asset" ]]; then
+              echo "::error::The new nightly has no APK asset"
+              exit 1
+            fi
           fi
 
           # Publication is claimed only after reading the release back: the
@@ -1246,8 +1262,8 @@ jobs:
           # name this source revision and versionCode.
           verify="$(mktemp -d)"
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
-            --pattern "$apk_name" --pattern build-manifest.txt --dir "$verify"
-          published_sha="$(sha256sum "$verify/$apk_name" | cut -d ' ' -f1)"
+            --pattern "$apk_asset" --pattern build-manifest.txt --dir "$verify"
+          published_sha="$(sha256sum "$verify/$apk_asset" | cut -d ' ' -f1)"
           published_source="$(sed -n 's/^source_sha=//p' "$verify/build-manifest.txt")"
           published_code="$(sed -n 's/^version_code=//p' "$verify/build-manifest.txt")"
           rm -rf "$verify"
