@@ -60,5 +60,9 @@ Ares on.
 
 ## Validation
 
-No compile or device validation of these changes yet. Heavy compilation stays
-on GitHub Actions.
+- Labeled `cargo check --offline -p vera20k --lib` passed on commit
+  `15114258db` for the Rust-side fixes (helper lifecycle, lock path, catalog
+  filtering). Gradle/Kotlin compilation, Android ARM64 builds and APK packaging
+  are still to run on GitHub Actions.
+- No real-device validation of these changes yet. Heavy compilation stays on
+  GitHub Actions.
