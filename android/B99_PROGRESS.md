@@ -127,6 +127,31 @@ gh run view <id> --repo shietgrupe-cpu13/IronHarborMobile --log-failed
   resolve logic is pixel-correct, not the source of the white cloak/submerge
   words; the remaining difference is device-specific (Mali) or in a path the
   oracle does not cover. Do not change the snapshot split on this evidence.
+  The 4K packed-dispatch oracle
+  (`retained_packed_high_resolution_dispatch_preserves_native_pixels`) fails on
+  this AMD Vulkan adapter in the ordinary merged path too ([0,0,0,255] instead
+  of [25,49,99,255]), so its failure is pre-existing and not evidence about
+  the Android split; do not attribute it to the separate pass.
+
+### Handoff archive audit (2026-12-09)
+
+The active handoff `out/logs/android-upstream-active-handoff.md` lists eight
+validated fork fixes. Each was checked semantically in HEAD, not by hash:
+
+| Fix | State in HEAD |
+| --- | --- |
+| mod menu theme fallback `b0e9ee724` | **was lost**, restored in this session |
+| Ares upgrade Put cash timer + own factory plans `8bdf9236e` | present (`sim/building_upgrades.rs`, `sim/credit_income.rs`) |
+| Skirmish chrome identity includes Ares flag names `2273815c9` | **was lost**, restored in this session |
+| Powered-factory check for ready Ares products `ac678585d` | present (`app/sidebar_projection.rs` `FindFactory(1,1,1)`) |
+| Ares Crazy Ivan enters an allied Grinder `d16b14366` | present (`app/input/context_order_retail_entry_tests.rs`) |
+| Hide ore-gather overlay under EMP in Ares games `f6a8f2489` | present (`app/presentation/instances/units.rs`) |
+| Keep crates on user-load in Ares games `6aa884332` | present (`sim/crates/runtime.rs` `user_load_keeps_crates_only_in_an_ares_game`) |
+| Ares TogglePower command and mode reset `b994ddc4d`+`633b0416e` | present (`app/input/power_mode.rs`, `app/input/power_mode_tests.rs`) |
+
+The two lost fixes were on the older `android-v0.4.2` lineage and were not
+carried by the upstream-integration branch; both now have their regression
+tests back. No other listed fix needed restoration.
 
 ### Custom mod loading screens (objective 4, partial)
 
