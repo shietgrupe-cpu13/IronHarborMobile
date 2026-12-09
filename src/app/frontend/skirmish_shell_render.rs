@@ -158,7 +158,10 @@ fn flag_name_for_country_choice<'a>(
         if random {
             flag_pcx_for_side_item_data(-2)
         } else {
-            flag_name_for_country(country)
+            // A country the chooser does not list (a mod country outside its
+            // Multiplay set, an AI row's house) still draws the unknown-country
+            // insignia: never a blank slot, and never a guessed index.
+            flag_name_for_country(country).or_else(|| flag_pcx_for_side_item_data(-2))
         }
     })
 }

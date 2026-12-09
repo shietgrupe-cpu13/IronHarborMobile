@@ -92,9 +92,11 @@ gh run view <id> --repo shietgrupe-cpu13/IronHarborMobile --log-failed
 - `map_picture::pictures::poll_helper` now validates the PNG the helper wrote.
   A missing, blank or unreadable picture is marked failed and removed instead of
   being re-requested forever, which left the preview box black indefinitely.
-- Fallback order hardened: valid HD picture → map's own embedded preview (from INI/catalog)
-  → standard generated (RMG preview generation) → unavailable state (black placeholder).
-  The helper now marks failed unreadable PNGs instead of re-requesting forever.
+- Fallback order: valid HD picture → map's own embedded preview (INI or
+  catalog bytes) → the helper-generated picture while it draws (awaiting state)
+  → black placeholder only where no preview of the map's own exists. The helper
+  now marks failed unreadable PNGs instead of re-requesting forever, and its
+  failure log names the map.
 
 ## CI cache audit (2026-12-08)
 
@@ -150,9 +152,11 @@ Workflow efficiency changes:
   meaning of those registry indices is unverified, and mod countries already
   resolve through the catalog. Remaining bug: which rows request a flag, or PCX
   lookup for MO's nested/cased file names. Diagnostics: the shell atlas now
-  logs every requested flag PCX that failed to load, so a device log names the
-  missing file instead of silently drawing no flag. Needs an MO capture with the
-  row that shows no flag.
+  logs every requested flag PCX that failed to load and the extra flag set
+  read from the rules, so a device log names the missing file instead of
+  silently drawing no flag. A row for a country outside the chooser now falls
+  back to the unknown-country insignia instead of a blank slot. Needs an MO
+  capture with the row that shows no flag.
 - **Loading screens (4):** `src/render/loading_screen_chrome.rs` selects stock
   country/campaign art. A mod's custom loading art needs the same generalized
   asset resolution as flags; B99 adds a PCX/SHP same-stem fallback in
@@ -167,7 +171,7 @@ Workflow efficiency changes:
 
 ## Next safe actions
 
-1. B99 versionCode is 306 and the build label is `B99-UPSTREAM-NATIVE`.
+1. B99 versionCode is 307 and the build label is `B99-UPSTREAM-NATIVE`.
 2. The rolling nightly policy is permanent (AGENTS.md, AndroidDevSkill
    `docs/ROLLING_NIGHTLY_RELEASE_POLICY.md`). The publish step now guards
    monotonicity, uploads before pruning, writes a changelog and checksum, and

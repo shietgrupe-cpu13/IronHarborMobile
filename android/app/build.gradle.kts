@@ -30,7 +30,7 @@ val veraVersionName: String = rootProject.file("../Cargo.toml")
     .first { it.trimStart().startsWith("version = ") }
     .substringAfter('"')
     .substringBefore('"')
-val veraVersionCode = 306
+val veraVersionCode = 307
 val veraBuildLabel = "B99-UPSTREAM-NATIVE"
 val ironHarborPerf = providers.gradleProperty("ironHarborPerf").orNull == "true"
 

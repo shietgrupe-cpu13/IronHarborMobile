@@ -488,6 +488,21 @@ impl App {
             .native_rules()
             .map(|rules| rules.country_flag_files())
             .unwrap_or_default();
+        // The atlas build warns about each flag it cannot load; this names the
+        // requested set, so a device log shows whether the rules were even
+        // available when the chrome was built.
+        if !extra_flags.is_empty() {
+            log::info!(
+                "Skirmish shell extra country flags from rules ({}): {}",
+                extra_flags.len(),
+                extra_flags
+                    .iter()
+                    .take(24)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         // The player's pictures sit beside VERA.INI.
         let config = wide
             .then(|| crate::util::config::GameConfig::load().ok())
