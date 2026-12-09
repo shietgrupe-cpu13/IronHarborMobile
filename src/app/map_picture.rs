@@ -42,7 +42,9 @@ const FLAG: &str = "--map-picture";
 /// deletes it once it holds its lock ([`take_request_file`]).
 pub(crate) const HELPER_REQUEST: &str = "tmp/mappic-request";
 /// Android: the lock a helper holds until its process ends
-/// ([`hold_helper_lock`]).
+/// ([`hold_helper_lock`]). It lives in the app's private files directory when
+/// that is known, because the shared `/sdcard` data root cannot lock (os error
+/// 38); the relative path is the fallback.
 const HELPER_LOCK: &str = "tmp/mappic.lock";
 /// The longest a run lives, however it hangs: past it the run ends itself,
 /// so no run outlives the game that started it for long.
@@ -208,18 +210,24 @@ pub(crate) fn helper_done_with_request() -> bool {
 pub(crate) fn helper_ended() -> bool {
     match open_helper_lock() {
         Ok(file) => !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-        // No helper made it yet; and a lock that fails otherwise must not stop
-        // the pictures for good.
-        Err(_) => true,
+        // The data root cannot lock (Android FUSE, os error 38). The helper
+        // takes the request file before it draws, so a pending request means
+        // no helper owns the run yet; a taken one means it may still be alive
+        // and must not be declared ended. A crashed helper then waits for the
+        // run timeout instead of causing a premature failure.
+        Err(_) => Path::new(HELPER_REQUEST).exists(),
     }
 }
 
 fn open_helper_lock() -> std::io::Result<std::fs::File> {
+    let path = crate::util::platform_dir::app_files_dir()
+        .map(|dir| dir.join("mappic.lock"))
+        .unwrap_or_else(|| PathBuf::from(HELPER_LOCK));
     std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(HELPER_LOCK)
+        .open(path)
 }
 
 /// Whether these process arguments start a map-picture run. Checked before

@@ -17,6 +17,8 @@
 #![cfg(target_os = "android")]
 
 use std::path::Path;
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use jni::JNIEnv;
 use jni::objects::JObject;
@@ -87,28 +89,51 @@ pub extern "system" fn Java_org_vera20k_MapPictureService_nativeRun(
     mut env: JNIEnv,
     service: JObject,
 ) -> jboolean {
+    // Android may deliver more than one start intent to the same service
+    // process. A second concurrent run would race the engine's process-wide
+    // state, so a duplicate start is refused; the first run owns the request.
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        eprintln!("The map-picture service is already drawing; ignoring the duplicate start");
+        return JNI_FALSE;
+    }
+    struct RunningGuard;
+    impl Drop for RunningGuard {
+        fn drop(&mut self) {
+            RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _running = RunningGuard;
     // The service owns no AndroidApp; hand the context to `ndk_context` so the
     // engine's JNI helpers see the same process state an activity gives them.
     // They run on other threads, which a local reference does not reach.
+    // `ndk_context` may be initialized only once per process: a later start
+    // intent reuses the first context instead of aborting on its assertion.
+    static NDK_CONTEXT: Once = Once::new();
     if let (Ok(vm), Ok(context)) = (env.get_java_vm(), env.new_global_ref(&service)) {
         let context_object = context.as_obj().as_raw();
-        // Never deleted: `ndk_context` keeps it for the rest of the process.
-        std::mem::forget(context);
-        // SAFETY: `vm` is this process's JavaVM and `context_object` a global
-        // reference that stays valid for the rest of the process. The service
-        // ends its process after this call, so no second call initializes
-        // `ndk_context` again.
-        unsafe {
-            ndk_context::initialize_android_context(
-                vm.get_java_vm_pointer().cast(),
-                context_object.cast(),
-            );
-        }
+        NDK_CONTEXT.call_once(|| {
+            // Never deleted: `ndk_context` keeps it for the rest of the process.
+            std::mem::forget(context);
+            // SAFETY: `vm` is this process's JavaVM and `context_object` a
+            // global reference that stays valid for the rest of the process.
+            unsafe {
+                ndk_context::initialize_android_context(
+                    vm.get_java_vm_pointer().cast(),
+                    context_object.cast(),
+                );
+            }
+        });
     }
     let Some(files_dir) = files_dir(&mut env, &service) else {
         eprintln!("The map-picture service has no files directory");
         return JNI_FALSE;
     };
+    // Locking the shared /sdcard data root fails on Android's FUSE storage
+    // (os error 38), which made the menus think the helper had ended. The
+    // app-private files directory supports file locks and both processes see
+    // the same one.
+    vera20k::util::platform_dir::set_app_files_dir(std::path::PathBuf::from(files_dir.as_str()));
     // The game process works in the shared data root the launcher chose; the
     // helper must read and write the same request, lock, mods and previews.
     let data_dir = shared_data_root(Path::new(&files_dir)).unwrap_or_else(|| files_dir.clone().into());

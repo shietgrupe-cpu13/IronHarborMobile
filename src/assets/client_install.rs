@@ -299,6 +299,7 @@ impl ClientInstall {
         let mut rejected_missing = 0usize;
         let mut rejected_modes_mismatch = 0usize;
         let mut rejected_players = 0usize;
+        let mut unresolved_kept = 0usize;
         for (_, name) in catalog.entries("MultiMaps") {
             if name.is_empty() {
                 continue;
@@ -323,9 +324,9 @@ impl ClientInstall {
                 rejected_missing += 1;
                 continue;
             };
-            let memberships = catalog.value(name, "GameModes").unwrap_or("Default");
+            let memberships = catalog.value(name, "GameModes");
             let mut game_modes: Vec<String> = Vec::new();
-            for token in expand_mode_aliases(&catalog, memberships) {
+            for token in expand_mode_aliases(&catalog, memberships.unwrap_or("Default")) {
                 match mode_names.get(&token.to_ascii_lowercase()) {
                     Some(mode) => {
                         if !game_modes.contains(mode) {
@@ -334,6 +335,18 @@ impl ClientInstall {
                     }
                     None => {
                         unmatched_modes.insert(token);
+                    }
+                }
+            }
+            if game_modes.is_empty() && modes.is_empty() {
+                // The catalog has no [GameModes] table (Mental Omega), so its
+                // map labels cannot be resolved here. Keep the authored tokens
+                // for the native MPModes filter in the scenario catalog; never
+                // invent a mode for them.
+                if let Some(memberships) = memberships {
+                    game_modes = expand_mode_aliases(&catalog, memberships);
+                    if !game_modes.is_empty() {
+                        unresolved_kept += 1;
                     }
                 }
             }
@@ -395,6 +408,13 @@ impl ClientInstall {
                 "Client catalog {}: map GameModes tokens matching no accepted mode (first 5): {:?}",
                 catalog_name.unwrap_or("INI/MPMaps.ini"),
                 unmatched_modes.iter().take(5).collect::<Vec<_>>()
+            );
+        }
+        if unresolved_kept > 0 {
+            log::info!(
+                "Client catalog {}: kept {} maps with unresolved mode labels for native MPModes filtering",
+                catalog_name.unwrap_or("INI/MPMaps.ini"),
+                unresolved_kept
             );
         }
         self.maps = maps;
@@ -1039,6 +1059,34 @@ mod tests {
         let install = ClientInstall::read(dir.path()).unwrap().unwrap();
         assert_eq!(install.theme.skirmish_background, None);
         assert_eq!(install.maps[0].file_name, "Arena.map");
+    }
+
+    #[test]
+    fn a_catalog_without_mode_definitions_keeps_authored_map_labels() {
+        let dir = TestDirectory::new("client-no-modes");
+        std::fs::create_dir_all(dir.path().join("Resources")).unwrap();
+        std::fs::create_dir_all(dir.path().join("INI")).unwrap();
+        std::fs::write(
+            dir.path().join("Resources/ClientDefinitions.ini"),
+            "[Settings]\nMPMapsPath=INI/MPMaps.ini\nMapFileExtension=map\n",
+        )
+        .unwrap();
+        // Mental Omega's shape: maps name their modes, but no [GameModes]
+        // table defines them. The native MPModes filter decides later.
+        std::fs::write(
+            dir.path().join("INI/MPMaps.ini"),
+            "[MultiMaps]\n0=Arena\n1=Plain\n\
+             [Arena]\nDescription=Arena\nGameModes=Assault,Capture\nMinPlayers=2\nMaxPlayers=4\n\
+             [Plain]\nDescription=Plain\nMinPlayers=2\nMaxPlayers=2\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Arena.map"), []).unwrap();
+        std::fs::write(dir.path().join("Plain.map"), []).unwrap();
+
+        let install = ClientInstall::read(dir.path()).unwrap().unwrap();
+        assert_eq!(install.maps.len(), 1);
+        assert_eq!(install.maps[0].file_name, "Arena.map");
+        assert_eq!(install.maps[0].game_modes, vec!["Assault", "Capture"]);
     }
 
     #[test]

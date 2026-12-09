@@ -36,6 +36,20 @@ pub fn get() -> Option<&'static Path> {
 
 static DIAGNOSTICS_SESSION_DIR: OnceLock<PathBuf> = OnceLock::new();
 
+static APP_FILES_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Record the app's private files directory, which supports file locks on
+/// Android while the shared `/sdcard` data root does not. Both the game and its
+/// helper processes set the same path. The first call wins.
+pub fn set_app_files_dir(path: PathBuf) -> bool {
+    APP_FILES_DIR.set(path).is_ok()
+}
+
+/// The app's private files directory, when this process was given one.
+pub fn app_files_dir() -> Option<&'static Path> {
+    APP_FILES_DIR.get().map(PathBuf::as_path)
+}
+
 /// Record this process's diagnostics session folder, where its logs, startup
 /// trace, performance CSV segments and crash reports are kept. The first call
 /// wins. Desktop launches never set one and keep their own convention.

@@ -20,6 +20,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -71,6 +72,8 @@ final class DiagnosticLogArchive {
         report.append("Iron Harbor Mobile unified diagnostics\n");
         report.append("Generated UTC: ").append(Instant.now()).append('\n');
         report.append("Data root: ").append(effectiveRoot.getAbsolutePath()).append('\n');
+        report.append("Build: ").append(appVersionLabel(context)).append('\n');
+        report.append("Source commit: ").append(appSourceSha(context)).append('\n');
         StartupStageDigest.Parsed stage = SessionDiagnostics.latestStageDigest(context);
         if (stage.present) {
             report.append("\n--- LATEST STARTUP STAGE TRACE ---\n").append(stage.formatSummary());
@@ -93,28 +96,53 @@ final class DiagnosticLogArchive {
                 appVersionLabel(context));
     }
 
-    /** The installed version, used in the export file name; never fails an export. */
+    /** The installed version and session, used in the export file name; never fails an export. */
     private static String appVersionLabel(Context context) {
         try {
-            String version = context.getPackageManager()
-                    .getPackageInfo(context.getPackageName(), 0).versionName;
-            return version == null ? "dev" : version;
+            android.content.pm.PackageInfo info =
+                    context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            String version = info.versionName == null ? "dev" : info.versionName;
+            String session = SessionDiagnostics.sessionDirectory(context.getFilesDir()).getName();
+            return version + "-" + info.versionCode + "-" + session;
         } catch (Throwable ignored) {
             return "dev";
         }
+    }
+
+    /** The source commit stamped into the APK resources, for the archive's build identity. */
+    private static String appSourceSha(Context context) {
+        int id = context.getResources()
+                .getIdentifier("app_source_sha", "string", context.getPackageName());
+        return id == 0 ? "unknown" : context.getString(id);
+    }
+
+    /**
+     * Copy a saved export into the cache directory the share provider serves,
+     * so Share Again uses the same least-privilege content URI as a fresh share.
+     */
+    static File stageForSharing(Context context, File archive) throws IOException {
+        File directory = new File(context.getCacheDir(), EXPORT_DIRECTORY).getCanonicalFile();
+        if (!directory.isDirectory() && !directory.mkdirs()) {
+            throw new IOException("Could not create diagnostic export directory");
+        }
+        File staged = new File(directory, archive.getName()).getCanonicalFile();
+        if (!staged.equals(archive.getCanonicalFile())) {
+            Files.copy(archive.toPath(), staged.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+        return staged;
     }
 
     static File createZipAndSave(Context context, File dataDir) throws IOException {
         ExportBundle bundle = createZip(context, dataDir);
         File targetDir = null;
         if (dataDir != null && (dataDir.isDirectory() || dataDir.mkdirs())) {
-            File candidate = new File(dataDir, "Diagnostics");
+            File candidate = new File(new File(dataDir, "Diagnostics"), "Exports");
             if (candidate.isDirectory() || candidate.mkdirs()) {
                 targetDir = candidate;
             }
         }
         if (targetDir == null) {
-            File fallback = new File(context.getFilesDir(), "Diagnostics");
+            File fallback = new File(new File(context.getFilesDir(), "Diagnostics"), "Exports");
             if (!fallback.isDirectory() && !fallback.mkdirs()) {
                 throw new IOException("Could not create Diagnostics output folder");
             }
@@ -581,9 +609,13 @@ final class DiagnosticLogArchive {
                 .append("\",\n");
         json.append("  \"crash_report_included\": ").append(panicReport != null || !crashReports.isEmpty()).append(",\n");
         json.append("  \"startup_diagnostics_included\": ").append(hasText(startupDiagnostics)).append(",\n");
-        json.append("  \"perf_csv_included\": ").append(perfCsv != null).append(",\n");
+        json.append("  \"perf_csv_included\": ")
+                .append(perfCsv != null || sessionFiles.stream().anyMatch(
+                        entry -> entry.entryName.toLowerCase(Locale.ROOT).endsWith(".csv")))
+                .append(",\n");
         json.append("  \"files\": [\n");
-        List<String> entries = new ArrayList<>();
+        // One entry per file: overlapping sources must not list a log twice.
+        Set<String> entries = new LinkedHashSet<>();
         if (perfCsv != null) entries.add("perf/" + perfCsv.getName());
         for (File log : logs) entries.add("logs/" + log.getName());
         if (stageTrace != null) entries.add("logs/" + stageTrace.getName());
@@ -591,9 +623,10 @@ final class DiagnosticLogArchive {
         for (SessionFile s : sessionFiles) entries.add(s.entryName);
         if (panicReport != null) entries.add("crash/except.txt");
         for (File c : crashReports) entries.add("crash/" + c.getName());
-        for (int i = 0; i < entries.size(); i++) {
-            json.append("    \"").append(entries.get(i).replace("\"", "\\\"")).append("\"");
-            if (i + 1 < entries.size()) json.append(',');
+        List<String> ordered = new ArrayList<>(entries);
+        for (int i = 0; i < ordered.size(); i++) {
+            json.append("    \"").append(ordered.get(i).replace("\"", "\\\"")).append("\"");
+            if (i + 1 < ordered.size()) json.append(',');
             json.append('\n');
         }
         json.append("  ]\n");

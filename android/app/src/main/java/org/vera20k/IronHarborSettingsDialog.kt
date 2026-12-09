@@ -355,6 +355,36 @@ object IronHarborSettingsDialog {
             shareDiagnosticsZip(activity, sharedRoot)
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
 
+        // Latest exports, newest first: Share Again and Delete without a file manager.
+        val exports = diagnosticsExports(sharedRoot)
+        if (exports.isNotEmpty()) {
+            heading("Diagnostic export history")
+            exports.take(10).forEach { export ->
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                row.addView(TextView(activity).apply {
+                    text = export.name
+                    textSize = 12f
+                    setTextColor(0xFFC4C7CB.toInt())
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                })
+                row.addView(actionButton("Share again") {
+                    shareExistingDiagnosticsZip(activity, export)
+                })
+                row.addView(actionButton("Delete") {
+                    if (export.delete()) {
+                        root.removeView(row)
+                        Toast.makeText(activity, "Deleted ${export.name}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(activity, "Could not delete ${export.name}", Toast.LENGTH_LONG).show()
+                    }
+                })
+                root.addView(row)
+            }
+        }
+
         // 7. About and Build Information
         heading("7. About and Build Information")
         val pkgInfo = runCatching { activity.packageManager.getPackageInfo(activity.packageName, 0) }.getOrNull()
@@ -394,25 +424,58 @@ object IronHarborSettingsDialog {
     @JvmStatic
     fun shareDiagnosticsZip(activity: android.app.Activity, sharedRoot: File) {
         Thread {
-            val result = runCatching { DiagnosticLogArchive.createZip(activity, sharedRoot).file }
+            // Share the same persisted copy the history lists; stage it for the
+            // content provider only after the archive is safely written.
+            val result = runCatching {
+                val saved = DiagnosticLogArchive.createZipAndSave(activity, sharedRoot)
+                DiagnosticLogArchive.stageForSharing(activity, saved)
+            }
             activity.runOnUiThread {
                 result.fold(
-                    onSuccess = { zip ->
-                        val uri = DiagnosticArchiveProvider.uriFor(activity, zip)
-                        val share = Intent(Intent.ACTION_SEND).apply {
-                            type = "application/zip"
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            putExtra(Intent.EXTRA_TITLE, zip.name)
-                            clipData = android.content.ClipData.newUri(activity.contentResolver, zip.name, uri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        activity.startActivity(Intent.createChooser(share, "Share IronHarbor Diagnostics ZIP"))
-                    },
+                    onSuccess = { zip -> shareArchive(activity, zip) },
                     onFailure = { err ->
                         Toast.makeText(activity, "Diagnostics ZIP failed: ${err.message}", Toast.LENGTH_LONG).show()
                     },
                 )
             }
         }.start()
+    }
+
+    /** Share an export already in the history; never regenerates it. */
+    @JvmStatic
+    fun shareExistingDiagnosticsZip(activity: android.app.Activity, archive: File) {
+        Thread {
+            val result = runCatching { DiagnosticLogArchive.stageForSharing(activity, archive) }
+            activity.runOnUiThread {
+                result.fold(
+                    onSuccess = { zip -> shareArchive(activity, zip) },
+                    onFailure = { err ->
+                        Toast.makeText(activity, "Could not share ${archive.name}: ${err.message}", Toast.LENGTH_LONG).show()
+                    },
+                )
+            }
+        }.start()
+    }
+
+    private fun shareArchive(activity: android.app.Activity, zip: File) {
+        val uri = DiagnosticArchiveProvider.uriFor(activity, zip)
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, zip.name)
+            clipData = android.content.ClipData.newUri(activity.contentResolver, zip.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        activity.startActivity(Intent.createChooser(share, "Share IronHarbor Diagnostics ZIP"))
+    }
+
+    private fun diagnosticsExports(sharedRoot: File): List<File> {
+        val roots = listOf(
+            File(File(sharedRoot, "Diagnostics"), "Exports"),
+            File(sharedRoot, "Diagnostics"),
+        )
+        return roots.flatMap { root ->
+            root.listFiles { file -> file.isFile && file.name.endsWith(".zip") }?.toList() ?: emptyList()
+        }.distinctBy { it.name }.sortedByDescending { it.lastModified() }
     }
 }

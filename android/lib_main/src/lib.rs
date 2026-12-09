@@ -1148,6 +1148,10 @@ fn android_main(app: AndroidApp) {
     match app.internal_data_path() {
         Some(internal_dir) => {
             ironharbor_jni::adopt_diagnostics_session(&internal_dir);
+            // File locks on the shared /sdcard data root fail on Android
+            // (FUSE, os error 38); the app-private folder supports them and
+            // the :mappic helper sets the same path.
+            vera20k::util::platform_dir::set_app_files_dir(internal_dir.clone());
             let (dir, root_ok, detail) = match ironharbor_jni::android_user_data_root(&internal_dir) {
                 Ok(Some(shared_dir)) => (shared_dir, true, String::from("shared data root")),
                 Ok(None) => (internal_dir, true, String::from("app-private data root")),
