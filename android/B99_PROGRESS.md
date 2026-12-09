@@ -140,6 +140,17 @@ gh run view <id> --repo shietgrupe-cpu13/IronHarborMobile --log-failed
   `app::loading::pump::tests::
   a_campaign_with_unusable_loading_art_renders_blank_instead_of_failing`.
 
+### Mod menu music (audit restoration)
+
+- Restored the previously validated fork fix `b0e9ee724` (found in the
+  `android-v0.4.2` history, absent from HEAD): with a mod selected, a menu
+  `INTRO` theme whose song is missing or unplayable (MO's `Sound=nothing`) now
+  falls back to the mod's first playable `Normal=yes` theme. Vanilla keeps its
+  exact `INTRO` choice, and a working mod `INTRO` still wins. Resolved once with
+  the startup catalog (opus overrides included), so the choice is stable.
+  Regression: `audio::theme::tests::
+  mod_menu_uses_first_playable_normal_theme_when_intro_is_silent`.
+
 ### HD map preview (objective 3, partial)
 
 - `map_picture::pictures::poll_helper` now validates the PNG the helper wrote.
