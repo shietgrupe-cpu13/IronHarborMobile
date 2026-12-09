@@ -116,6 +116,24 @@ hash across refactors.
 Finish one player-visible gameplay chain per PR. Maintain a concise
 [checkpoint](.agents/skills/_shared/handoff.md) for sustained work.
 
+## Android nightly releases
+
+The rolling `nightly` prerelease (fixed tag `nightly`, so its download URLs are
+permanent) is the default artifact of every validated build. A successful
+release-eligible Android run (debug or perf) publishes or updates it
+automatically; no repeated owner approval. Stable `release` builds still need
+explicit owner approval.
+
+- Never claim a nightly publication from a successful compile alone: verify
+  the release page, `build-manifest.txt` (`source_sha`, `version_code`) and the
+  APK checksum after the run.
+- A failed or cancelled run never replaces the last nightly; the publish step
+  uploads before pruning and refuses an older `versionCode` or source commit
+  than the published nightly.
+- `versionCode` in `android/app/build.gradle.kts` rises per build generation
+  and never decreases; the build label changes with it.
+- Reusable policy: AndroidDevSkill `docs/ROLLING_NIGHTLY_RELEASE_POLICY.md`.
+
 ## Critic review
 
 Run one independent, read-only critic after validation and before merging each PR.

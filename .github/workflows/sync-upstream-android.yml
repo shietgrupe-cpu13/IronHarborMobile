@@ -1147,9 +1147,53 @@ jobs:
           apk="dist/IronHarborMobile ${build_label}.${BUILD_TYPE}.apk"
           test -s "$apk"
           apk_name="$(basename "$apk")"
+          apk_sha="$(sha256sum "$apk" | cut -d ' ' -f1)"
           tag="nightly"
           title="IronHarbor Nightly (${build_label} ${BUILD_TYPE})"
           notes="$RUNNER_TEMP/development-release-notes.md"
+
+          # Monotonic guard: a concurrent older run must never replace a newer
+          # nightly. versionCode is the build generation; an equal code is
+          # tie-broken by the source commit's date, so an older queued run is
+          # refused instead of overwriting.
+          current_code=""
+          current_sha=""
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            probe="$(mktemp -d)"
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+                --pattern build-manifest.txt --dir "$probe" >/dev/null 2>&1; then
+              current_code="$(sed -n 's/^version_code=//p' "$probe/build-manifest.txt")"
+              current_sha="$(sed -n 's/^source_sha=//p' "$probe/build-manifest.txt")"
+            fi
+            rm -rf "$probe"
+          fi
+          if [[ "$current_code" =~ ^[0-9]+$ ]]; then
+            if (( version_code < current_code )); then
+              echo "::error::Refusing to publish versionCode $version_code over the nightly's $current_code"
+              exit 1
+            fi
+            if (( version_code == current_code )) && [[ -n "$current_sha" && "$current_sha" != "$SOURCE_SHA" ]]; then
+              published_date="$(gh api "repos/$GITHUB_REPOSITORY/commits/$current_sha" --jq .commit.committer.date 2>/dev/null || true)"
+              candidate_date="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SOURCE_SHA" --jq .commit.committer.date 2>/dev/null || true)"
+              if [[ -n "$published_date" && -n "$candidate_date" && "$candidate_date" < "$published_date" ]]; then
+                echo "::error::Refusing to publish older source $SOURCE_SHA over the nightly's $current_sha"
+                exit 1
+              fi
+            fi
+          fi
+
+          # Changelog: commits between the previous nightly target and this
+          # source, read from the tag the release already carries.
+          previous_target="$(git ls-remote --tags origin "refs/tags/$tag" | cut -f1 || true)"
+          changelog=""
+          if [[ -n "$previous_target" && "$previous_target" != "$SOURCE_SHA" ]]; then
+            changelog="$(gh api "repos/$GITHUB_REPOSITORY/compare/$previous_target...$SOURCE_SHA" \
+              --jq '.commits[] | "- " + (.commit.message | split("\n")[0])' 2>/dev/null | head -n 25 || true)"
+          fi
+          if [[ -z "$changelog" ]]; then
+            changelog="- No commit range available; see the workflow run."
+          fi
+
           if [[ "$BUILD_TYPE" == perf ]]; then
             build_description="Performance diagnostic build (rolling \`nightly\` pre-release); not a stable release."
           else
@@ -1167,23 +1211,28 @@ jobs:
           - Fork revision: \`${SOURCE_SHA}\`
           - Upstream revision: \`${UPSTREAM_SHA}\`
           - Workflow run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - APK SHA-256: \`${apk_sha}\`
 
           The APK passed this workflow's regression, ARM64 compilation, signing, identity and alignment checks. Physical-device gameplay and performance results are not implied.
           EOF
+          { echo; echo "## Changes since the previous nightly"; echo; printf '%s\n' "$changelog"; } >> "$notes"
+
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Upload first: a failed upload must not leave the nightly without
+            # its last successful APK (the prune below runs only afterwards).
+            gh release upload "$tag" "$apk" dist/SHA256SUMS.txt dist/build-manifest.txt \
+              --repo "$GITHUB_REPOSITORY" --clobber
             while IFS= read -r asset; do
               if [[ "$asset" == *.apk && "$asset" != "$apk_name" ]]; then
                 gh release delete-asset "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --yes
               fi
             done < <(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-            git push origin "+${SOURCE_SHA}:refs/tags/${tag}"
-            gh release upload "$tag" "$apk" dist/SHA256SUMS.txt dist/build-manifest.txt \
-              --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$tag" \
               --repo "$GITHUB_REPOSITORY" \
               --title "$title" \
               --notes-file "$notes" \
               --prerelease --latest=false
+            git push origin "+${SOURCE_SHA}:refs/tags/${tag}"
           else
             gh release create "$tag" "$apk" dist/SHA256SUMS.txt dist/build-manifest.txt \
               --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
@@ -1191,6 +1240,26 @@ jobs:
               --notes-file "$notes" \
               --prerelease --latest=false
           fi
+
+          # Publication is claimed only after reading the release back: the
+          # downloaded APK must hash to the validated one and its manifest must
+          # name this source revision and versionCode.
+          verify="$(mktemp -d)"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$apk_name" --pattern build-manifest.txt --dir "$verify"
+          published_sha="$(sha256sum "$verify/$apk_name" | cut -d ' ' -f1)"
+          published_source="$(sed -n 's/^source_sha=//p' "$verify/build-manifest.txt")"
+          published_code="$(sed -n 's/^version_code=//p' "$verify/build-manifest.txt")"
+          rm -rf "$verify"
+          if [[ "$published_sha" != "$apk_sha" ]]; then
+            echo "::error::The nightly APK hashes to $published_sha, not the validated $apk_sha"
+            exit 1
+          fi
+          if [[ "$published_source" != "$SOURCE_SHA" || "$published_code" != "$version_code" ]]; then
+            echo "::error::The nightly manifest ($published_source, $published_code) does not match the validated ($SOURCE_SHA, $version_code)"
+            exit 1
+          fi
+          echo "Verified the published nightly APK $published_sha for $SOURCE_SHA (versionCode $version_code)."
           echo "APK release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish verified B81 release

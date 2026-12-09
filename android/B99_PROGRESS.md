@@ -28,6 +28,12 @@ low-resource check is ever approved.
   builds passed, and the rolling nightly was republished from that commit.
   It did **not** validate the B99 commits listed above it: the B99 nightly
   (versionCode 306) needs its own run on the current HEAD.
+- Android full sync/validation/APK: run `48123957718` completed successfully on
+  `bc7ce6998` and republished the rolling nightly as B99:
+  `IronHarborMobile.B99-UPSTREAM-NATIVE.debug.apk`, `versionCode 306`,
+  fork revision `bc7ce6998`, upstream `b8e2c174b`, APK SHA-256
+  `2e8c219547264bff837ab7a8347cd70e04f00be3c4f37ed1674d799ebd139371`,
+  verified from the release asset and `build-manifest.txt`.
 - Android full sync/validation/APK: cancelled runs `48073485735`, `48068913545`
   after fixes landed; re-dispatch the full run once JVM tests are green.
 - Linux full test workflow: run `48068563053` FAILED. The failures are broad and
@@ -162,15 +168,18 @@ Workflow efficiency changes:
 ## Next safe actions
 
 1. B99 versionCode is 306 and the build label is `B99-UPSTREAM-NATIVE`.
-2. Dispatch the Android workflow on the current HEAD; it validates the B99
-   commits and republishes the rolling nightly on success. Check the run's
-   `headSha`/frozen source revision and the build manifest's `version_code=306`.
-3. Export one diagnostics ZIP on device and confirm the Sessions tree, rotation and
+2. The rolling nightly policy is permanent (AGENTS.md, AndroidDevSkill
+   `docs/ROLLING_NIGHTLY_RELEASE_POLICY.md`). The publish step now guards
+   monotonicity, uploads before pruning, writes a changelog and checksum, and
+   verifies the released APK against the validated source.
+3. Validate the hardened publish step with the next Android run on HEAD, then
+   read the nightly back (`gh release view nightly`) before claiming it.
+4. Export one diagnostics ZIP on device and confirm the Sessions tree, rotation and
    a single full export.
-4. Reproduce the flag, loading-screen and cloak issues with a device capture, then
+5. Reproduce the flag, loading-screen and cloak issues with a device capture, then
    implement the next generalized fix (cloak still needs the capture; flags and
    loading assets log the exact missing names).
-5. No stable release: only the rolling `nightly` prerelease.
+6. No stable release: only the rolling `nightly` prerelease.
 
 ## Constraints learned this session
 
