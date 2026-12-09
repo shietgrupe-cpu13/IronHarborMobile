@@ -34,6 +34,12 @@ low-resource check is ever approved.
   fork revision `bc7ce6998`, upstream `b8e2c174b`, APK SHA-256
   `2e8c219547264bff837ab7a8347cd70e04f00be3c4f37ed1674d799ebd139371`,
   verified from the release asset and `build-manifest.txt`.
+- Android full sync/validation/APK: run `48211907144` completed successfully on
+  `5f148df45` and republished the rolling nightly as B99:
+  `IronHarborMobile.B99-UPSTREAM-NATIVE.debug.apk`, `versionCode 307`,
+  APK SHA-256 `6d9c2cec306ad3a264157245b78f00af41c6e609766a1d73ad937b53938d34a8`,
+  changelog attached, verified from the release asset digest and
+  `build-manifest.txt`. The publish step's own read-back verification passed.
 - Android full sync/validation/APK: run `48208555447` on `63d2ae78f` passed
   every regression group and both ARM64 native builds, but its nightly publish
   step failed: the prune compared the release asset name (GitHub turns the
@@ -179,19 +185,20 @@ Workflow efficiency changes:
 
 ## Next safe actions
 
-1. B99 versionCode is 307 and the build label is `B99-UPSTREAM-NATIVE`.
+1. B99 versionCode is 307 and the build label is `B99-UPSTREAM-NATIVE`; the
+   rolling nightly is verified B99/307 from `5f148df45`.
 2. The rolling nightly policy is permanent (AGENTS.md, AndroidDevSkill
-   `docs/ROLLING_NIGHTLY_RELEASE_POLICY.md`). The publish step now guards
-   monotonicity, uploads before pruning, writes a changelog and checksum, and
-   verifies the released APK against the validated source.
-3. Validate the hardened publish step with the next Android run on HEAD, then
-   read the nightly back (`gh release view nightly`) before claiming it.
-4. Export one diagnostics ZIP on device and confirm the Sessions tree, rotation and
+   `docs/ROLLING_NIGHTLY_RELEASE_POLICY.md`). The publish step is fail-closed,
+   keeps a verified safety copy before any clobber, matches assets by exact
+   name/digest, verifies metadata before pruning, and the package job is
+   serialized across branches by a concurrency group. Those workflow changes
+   ride the next validated run; they are not yet exercised.
+3. Export one diagnostics ZIP on device and confirm the Sessions tree, rotation and
    a single full export.
-5. Reproduce the flag, loading-screen and cloak issues with a device capture, then
+4. Reproduce the flag, loading-screen and cloak issues with a device capture, then
    implement the next generalized fix (cloak still needs the capture; flags and
    loading assets log the exact missing names).
-6. No stable release: only the rolling `nightly` prerelease.
+5. No stable release: only the rolling `nightly` prerelease.
 
 ## Constraints learned this session
 
