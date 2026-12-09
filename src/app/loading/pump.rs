@@ -923,6 +923,15 @@ struct EarlyCountryLoading {
     text_rgb: Option<[f32; 3]>,
 }
 
+/// Whether a campaign loading screen has no chrome to draw: the selected
+/// background is empty, or its atlas could not be built (a mod names art it
+/// does not ship). The original DrawLoading skips only the missing background
+/// rather than aborting the load, so a campaign with unusable loading art
+/// still reaches its mission. Non-campaign screens keep their own atlas rules.
+fn campaign_chrome_suppressed(background_name: Option<&str>, atlas_present: bool) -> bool {
+    background_name.is_some_and(|name| name.is_empty() || !atlas_present)
+}
+
 impl NativeLoadingScreenState {
     fn standard_skirmish(
         variant: Option<LoadingArtVariant>,
@@ -977,9 +986,12 @@ impl NativeLoadingScreenState {
     }
 
     fn suppresses_chrome(&self) -> bool {
-        self.campaign_presentation
-            .as_ref()
-            .is_some_and(|presentation| presentation.background_name.is_empty())
+        campaign_chrome_suppressed(
+            self.campaign_presentation
+                .as_ref()
+                .map(|presentation| presentation.background_name.as_str()),
+            self.atlas.is_some(),
+        )
     }
 
     /// Resolve the backing fill + progress ramp from the rules `[Colors]` data. The
@@ -3100,9 +3112,13 @@ pub(crate) fn ensure_native_loading_atlas(
             &presentation.background_palette_name,
         );
         if atlas.is_none() && !presentation.background_name.is_empty() {
-            anyhow::bail!(
-                "campaign loading assets unavailable for {}",
-                presentation.background_name
+            // Original DrawLoading5535C1/5535C7 leaves a missing Convert null
+            // and skips only the background; the mission still loads. A mod
+            // that names art it does not ship must not abort the campaign.
+            log::warn!(
+                "Campaign loading art unavailable for {} with {}; drawing a blank loading frame",
+                presentation.background_name,
+                presentation.background_palette_name
             );
         }
         loading.show_campaign_art(presentation, ares_text_rgb, names, atlas);

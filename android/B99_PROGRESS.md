@@ -114,6 +114,32 @@ gh run view <id> --repo shietgrupe-cpu13/IronHarborMobile --log-failed
   Regression: `render::skirmish_shell_chrome::tests::
   skirmish_chrome_flag_identity_tracks_mod_country_files`.
 
+### Packed snapshot path (objective 1, diagnostic)
+
+- The Android separate packed snapshot pass was exercised on the desktop GPU by
+  forcing the shared WebGL fallback (`VERA20K_TEST_WEBGL_FALLBACK=1`) and running
+  the packed-translucency oracle
+  `app::presentation::render::merge_passes::packed_material_gpu_tests::
+  retained_mobile_translucency_matches_original_packed_words` (ignored by
+  default, AMD Vulkan adapter). It passed for SHP (RGBA and indexed pages) and
+  voxel routes, comparing every native word against the original executed
+  blitter corpus, including both resolve pipelines. So the separate snapshot and
+  resolve logic is pixel-correct, not the source of the white cloak/submerge
+  words; the remaining difference is device-specific (Mali) or in a path the
+  oracle does not cover. Do not change the snapshot split on this evidence.
+
+### Custom mod loading screens (objective 4, partial)
+
+- A campaign whose MISSION section names loading art the mod does not ship no
+  longer aborts the load. Original DrawLoading (`0x005535C1/5535C7`) leaves a
+  missing Convert null and skips only the background; the VERA pump used to
+  bail. It now logs the background and palette names and draws a blank loading
+  frame, and the campaign continues to its mission. `campaign_chrome_suppressed`
+  keeps the stock empty-background branch and leaves skirmish screens' atlas
+  rules unchanged. Regression:
+  `app::loading::pump::tests::
+  a_campaign_with_unusable_loading_art_renders_blank_instead_of_failing`.
+
 ### HD map preview (objective 3, partial)
 
 - `map_picture::pictures::poll_helper` now validates the PNG the helper wrote.

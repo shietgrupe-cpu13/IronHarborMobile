@@ -1084,6 +1084,19 @@ fn loading_timeout_retires_only_live_peer_and_flags_existing_house_before_instal
     assert!(apply_network_loading_disconnects(&mut session, &mut result, &[1]).is_empty());
 }
 
+#[test]
+fn a_campaign_with_unusable_loading_art_renders_blank_instead_of_failing() {
+    // A mod that names a background it does not ship: the original skips the
+    // background and keeps loading, so the frame is blank but the load goes on.
+    assert!(campaign_chrome_suppressed(Some("LS800A01.SHP"), false));
+    // A usable atlas keeps the authored campaign chrome.
+    assert!(!campaign_chrome_suppressed(Some("LS800A01.SHP"), true));
+    // No selected background already suppresses it (the stock empty branch).
+    assert!(campaign_chrome_suppressed(Some(""), true));
+    // Screens with no campaign presentation keep their own atlas rules.
+    assert!(!campaign_chrome_suppressed(None, false));
+}
+
 #[cfg(target_os = "linux")]
 #[path = "campaign_miner_tests.rs"]
 mod campaign_miner;
