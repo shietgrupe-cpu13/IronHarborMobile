@@ -59,6 +59,20 @@ suggestions:
 - Preserve the machine's build caches on E: unless cleanup is explicitly
   authorized.
 
+### CI monitoring with AndroidDevSkill Watch Guard (mandatory)
+
+- Always use AndroidDevSkill's existing `tools/watchdog` Watch Guard to monitor
+  GitHub Actions runs. Register each run in the shared project registry with
+  the supported registration mechanism before yielding or ending a session.
+- Never repeatedly poll GitHub Actions manually, including `gh run view`,
+  `gh run watch`, status-query loops or sleep loops. Let the installed watcher
+  reconcile runs and consume only meaningful completion or failure results.
+- Never create a duplicate watcher or restart a healthy supervisor. Preserve
+  the registered run and watcher state across agent sessions.
+- If registry access or registration is blocked, investigate and resolve the
+  permission issue. Do not bypass Watch Guard, relocate its registry or create
+  a replacement watcher.
+
 ### Autonomous parallel development
 
 - While a GitHub Actions workflow run is active (queued/running), agents may
