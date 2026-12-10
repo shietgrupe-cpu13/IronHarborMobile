@@ -299,7 +299,17 @@ jobs:
 
       - name: Install Linux audio headers
         if: steps.test-result-cache.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends pkg-config libasound2-dev
+        run: |
+  sudo apt-get update
+  if apt-cache show libasound2-dev >/dev/null 2>&1; then
+    alsa_dev=libasound2-dev
+  elif apt-cache show libasound2t64-dev >/dev/null 2>&1; then
+    alsa_dev=libasound2t64-dev
+  else
+    echo "No ALSA development package is available from the configured Ubuntu repositories" >&2
+    exit 1
+  fi
+  sudo apt-get install --yes --no-install-recommends pkg-config "$alsa_dev"
 
       - name: Discover and run every filter in this compiled configuration
         if: steps.test-result-cache.outputs.cache-hit != 'true'
@@ -605,7 +615,17 @@ jobs:
 
       - name: Install Linux audio headers for host checks
         if: matrix.target == 'host'
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends pkg-config libasound2-dev
+        run: |
+  sudo apt-get update
+  if apt-cache show libasound2-dev >/dev/null 2>&1; then
+    alsa_dev=libasound2-dev
+  elif apt-cache show libasound2t64-dev >/dev/null 2>&1; then
+    alsa_dev=libasound2t64-dev
+  else
+    echo "No ALSA development package is available from the configured Ubuntu repositories" >&2
+    exit 1
+  fi
+  sudo apt-get install --yes --no-install-recommends pkg-config "$alsa_dev"
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.9
