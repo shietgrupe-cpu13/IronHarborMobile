@@ -199,7 +199,7 @@ The owner handles builds, fixes confirmed issues in the change, and verifies the
 ### Watch Guard and Codex continuation
 
 - Preserve the shared Watch Guard registry and event files across sessions. Never create a second watcher, restart a healthy supervisor, or repeatedly poll Actions.
-- Use native Codex background-terminal completion delivery when the job was launched by the current Codex session and that runtime supports it.
+- Codex CLI delivers native background-terminal results to an active tool/session, but the stock CLI does not start a new turn when a process exits after the thread is idle ([openai/codex #32188](https://github.com/openai/codex/issues/32188)). Do not assume terminal session completion is an idle-thread wake registration.
 - Watch Guard's GitHub Actions jobs are external to Codex's terminal manager. The supervisor records terminal results but cannot natively resume a desktop-owned Codex thread with a non-user event as of 2026-12-10.
 - Do not use `codex queue --message` or `--resume` to relay machine events: queued text is represented as `UserInput` and impersonates the human. Do not fabricate user messages or install a second continuation service.
 - On the next session turn, inspect the existing registry and pending Watch Guard event first, retrieve the terminal result once, then acknowledge that event after consuming it. If Codex later provides a supported attributed non-user continuation API, integrate that existing event source through the documented API and preserve deduplication.
