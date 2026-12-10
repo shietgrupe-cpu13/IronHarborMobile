@@ -204,7 +204,7 @@ jobs:
       inputs.regression_resume_run_id == '' &&
       (inputs.package_while_validating != true || needs.prepare.outputs.build_type == 'release') &&
       (needs.prepare.outputs.remainder_only != 'true' || needs.prepare.outputs.build_type == 'release')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -555,7 +555,7 @@ jobs:
     name: Native compile preflight (${{ matrix.name }})
     needs: prepare
     if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
