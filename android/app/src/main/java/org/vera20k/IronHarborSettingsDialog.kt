@@ -269,6 +269,27 @@ object IronHarborSettingsDialog {
         val sharedRoot = IronHarborBridge.sharedDataRoot(activity)
         val gameRoot = IronHarborBridge.savedGameRoot(activity)
         body("SharedDataRoot: ${sharedRoot.absolutePath}")
+        if (!runCatching { SharedDataStorage(activity).hasDirectSharedStorageAccess() }.getOrDefault(false)) {
+            root.addView(actionButton("Grant UserDataRoot storage access") {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        activity.startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:${activity.packageName}"),
+                            ),
+                        )
+                    } else {
+                        activity.requestPermissions(
+                            arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                            0x5241,
+                        )
+                    }
+                }.onFailure {
+                    Toast.makeText(activity, "Open app storage settings and grant file access.", Toast.LENGTH_LONG).show()
+                }
+            })
+        }
         val gameRootLabel = TextView(activity).apply {
             text = "GameRoot (direct read, no copy): ${gameRoot.ifBlank { "Not selected yet" }}"
             textSize = 12f

@@ -2,6 +2,7 @@ package org.vera20k
 
 import android.content.Context
 import android.os.Build
+import android.os.Environment
 import java.io.File
 
 /**
@@ -23,16 +24,21 @@ object IronHarborBridge {
 
     @JvmStatic
     fun sharedDataRoot(context: Context): File {
-        // The running engine's root is fixed. Granting storage access must not
-        // redirect settings to Documents/RA2Harbor behind the engine's back.
-        if (context is VeraActivity) {
-            context.engineConfigFile()?.parentFile?.parentFile?.let { return it }
+        val shared = runCatching { SharedDataStorage(context).directRootPath() }.getOrNull()
+        if (shared != null) {
+            runCatching { LauncherDataRootPointer.publish(context.filesDir, shared) }
+            return shared
         }
-        val saved = File(context.filesDir, "launcher-data-root.txt")
-        runCatching { File(saved.readText().trim()) }.getOrNull()
-            ?.takeIf { it.isAbsolute && it.isDirectory && it.canRead() }
-            ?.let { return it }
-        return context.filesDir
+
+        // Keep a selected shared path stable while Android access is revoked.
+        // Never infer UserDataRoot from the running engine's config path or
+        // substitute app-private filesDir.
+        val privateRoot = runCatching { context.filesDir.canonicalFile }.getOrNull()
+        val remembered = LauncherDataRootPointer.read(context.filesDir)
+            ?.takeIf { it.isAbsolute && runCatching { it.canonicalFile != privateRoot }.getOrDefault(false) }
+        val expected = remembered ?: AndroidSharedStoragePath.defaultDataRoot(Environment.getExternalStorageDirectory())
+        runCatching { LauncherDataRootPointer.publish(context.filesDir, expected) }
+        return expected
     }
 
     @JvmStatic

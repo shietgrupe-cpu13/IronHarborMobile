@@ -1154,10 +1154,8 @@ fn android_main(app: AndroidApp) {
         commit: autofill_commit,
         cancel: autofill_cancel,
     });
-    // Android starts every process in "/" with no writable home. Hand the app's
-    // private folder to the engine before anything opens a file: it becomes
-    // both the working directory and the settings folder, so logs, config.toml,
-    // VERA.INI, saves and replays all persist there.
+    // Keep app-private storage for Java session/crash recovery only. User data
+    // and the engine working directory must resolve to Documents/RA2Harbor.
     vera20k::util::ironharbor_settings::install(open_ironharbor_settings);
     let filesystem_started = std::time::Instant::now();
     let mut filesystem_ok = false;
@@ -1172,52 +1170,58 @@ fn android_main(app: AndroidApp) {
             let internal_files = internal_dir.clone();
             let (dir, root_ok, detail) = match ironharbor_jni::android_user_data_root(&internal_dir) {
                 Ok(Some(shared_dir)) => (shared_dir, true, String::from("shared data root")),
-                Ok(None) => (internal_dir, true, String::from("app-private data root")),
+                Ok(None) => (
+                    internal_dir.clone(),
+                    false,
+                    String::from("launcher did not provide Documents/RA2Harbor; private fallback disabled"),
+                ),
                 Err(error) => {
                     log::error!("saved shared data directory is unavailable: {error:#}");
                     (
-                        internal_dir,
+                        internal_dir.clone(),
                         false,
-                        format!("shared root unavailable ({error}); fell back to private data"),
+                        format!("shared root unavailable ({error}); private fallback disabled"),
                     )
                 }
             };
-            match vera20k::entry::adopt_android_data_dir(&dir) {
-                Ok(()) => {
-                    filesystem_ok = root_ok;
-                    filesystem_detail = detail;
-                    // Recover saved direct selections and still-readable SAF
-                    // grants before probing app-owned imported installations.
-                    let recovered = with_activity(|env, activity| {
-                        let value = env.call_method(activity, "recoverExistingGameRoot", "()Ljava/lang/String;", &[])?.l()?;
-                        env.get_string(&JString::from(value))
-                            .map(|text| text.to_string_lossy().into_owned())
-                    });
-                    if let Some(Ok(game_root)) = recovered {
-                        if !game_root.is_empty() {
-                            match ironharbor_jni::prepare_game_config(&game_root, &dir.to_string_lossy())
-                                .and_then(|text| {
-                                    vera20k::util::android_storage::publish_config(&dir, &text)
-                                        .map_err(Into::into)
-                                })
-                            {
-                                Ok(path) => log::info!("Recovered direct GameRoot at {}", path.display()),
-                                Err(error) => log::warn!("Cannot recover saved GameRoot: {error:#}"),
+            filesystem_detail = detail;
+            if root_ok {
+                match vera20k::entry::adopt_android_data_dir(&dir) {
+                    Ok(()) => {
+                        filesystem_ok = true;
+                        // Recover saved direct selections and still-readable SAF
+                        // grants before probing app-owned imported installations.
+                        let recovered = with_activity(|env, activity| {
+                            let value = env.call_method(activity, "recoverExistingGameRoot", "()Ljava/lang/String;", &[])?.l()?;
+                            env.get_string(&JString::from(value))
+                                .map(|text| text.to_string_lossy().into_owned())
+                        });
+                        if let Some(Ok(game_root)) = recovered {
+                            if !game_root.is_empty() {
+                                match ironharbor_jni::prepare_game_config(&game_root, &dir.to_string_lossy())
+                                    .and_then(|text| {
+                                        vera20k::util::android_storage::publish_config(&dir, &text)
+                                            .map_err(Into::into)
+                                    })
+                                {
+                                    Ok(path) => log::info!("Recovered direct GameRoot at {}", path.display()),
+                                    Err(error) => log::warn!("Cannot recover saved GameRoot: {error:#}"),
+                                }
                             }
+                        } else {
+                            with_activity(|env, _| { let _ = env.exception_clear(); });
                         }
-                    } else {
-                        with_activity(|env, _| { let _ = env.exception_clear(); });
+                        if let Some(config) =
+                            vera20k::util::android_storage::discover_installation(&dir, &internal_files)
+                        {
+                            log::info!("Android installation config: {}", config.display());
+                        }
                     }
-                    if let Some(config) =
-                        vera20k::util::android_storage::discover_installation(&dir, &internal_files)
-                    {
-                        log::info!("Android installation config: {}", config.display());
+                    Err(error) => {
+                        filesystem_ok = false;
+                        filesystem_detail = format!("adopt data dir failed: {error}");
+                        eprintln!("cannot use Documents/RA2Harbor: {error:#}");
                     }
-                }
-                Err(error) => {
-                    filesystem_ok = false;
-                    filesystem_detail = format!("adopt data dir failed: {error}");
-                    eprintln!("cannot use the app data directory: {error:#}");
                 }
             }
         }

@@ -6,12 +6,6 @@ import java.util.Locale
 /** Resolves only local primary-volume SAF selections to paths usable by Rust. */
 internal object AndroidSharedStoragePath {
     private const val DATA_ROOT_NAME = "RA2Harbor"
-    private val existingDataRootNames = listOf(
-        DATA_ROOT_NAME,
-        "Ra2Harbor",
-        "IronHarborRA2YR",
-        "RA2IRONHARBOR",
-    )
 
     fun fromDocumentId(documentId: String, primaryStorage: File): File? {
         val separator = documentId.indexOf(':')
@@ -30,15 +24,9 @@ internal object AndroidSharedStoragePath {
         }.getOrNull()
     }
 
-    /** Reuse an existing Iron Harbor data root before creating the canonical name. */
-    fun sharedDataRoot(primaryStorage: File): File {
-        val documents = File(primaryStorage, "Documents")
-        val existing = existingDataRootNames.firstNotNullOfOrNull { expectedName ->
-            documents.listFiles()
-                ?.firstOrNull { it.isDirectory && it.name.equals(expectedName, ignoreCase = true) }
-        }
-        return existing ?: File(documents, DATA_ROOT_NAME)
-    }
+    /** One stable user data root; legacy folders are left intact for manual recovery. */
+    fun sharedDataRoot(primaryStorage: File): File =
+        File(File(primaryStorage, "Documents"), DATA_ROOT_NAME)
 
     /** Default engine data root, reusing the user's established Iron Harbor directory. */
     fun defaultDataRoot(primaryStorage: File): File = sharedDataRoot(primaryStorage)

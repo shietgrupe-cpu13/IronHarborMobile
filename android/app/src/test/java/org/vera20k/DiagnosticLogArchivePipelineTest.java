@@ -1,0 +1,94 @@
+package org.vera20k;
+
+import static org.junit.Assert.*;
+
+import android.content.Context;
+import android.content.ContextWrapper;
+import androidx.test.core.app.ApplicationProvider;
+import java.io.File;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.zip.ZipFile;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+
+@RunWith(RobolectricTestRunner.class)
+public class DiagnosticLogArchivePipelineTest {
+    @Rule public TemporaryFolder temporary = new TemporaryFolder();
+
+    @Test public void packagesSharedLogsAndPrivateRecoveryEvidenceInTheSameShareableArchive() throws Exception {
+        Context app = ApplicationProvider.getApplicationContext();
+        File files = temporary.newFolder("private-files");
+        File cache = temporary.newFolder("cache");
+        Context context = new ContextWrapper(app) {
+            @Override public File getFilesDir() { return files; }
+            @Override public File getCacheDir() { return cache; }
+        };
+
+        File userRoot = temporary.newFolder("Documents-RA2Harbor");
+        File logs = new File(userRoot, "Logs");
+        assertTrue(logs.mkdir());
+        Files.write(new File(logs, "ra2.log").toPath(), "engine session log".getBytes(StandardCharsets.UTF_8));
+
+        File perf = new File(userRoot, "perf");
+        assertTrue(perf.mkdir());
+        Files.write(new File(perf, "current-session.txt").toPath(), "perf-123-456.csv\n".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(perf, "perf-123-456.csv").toPath(), "tick,working_set_mb\n1,12\n".getBytes(StandardCharsets.UTF_8));
+
+        File sessionLogs = new File(files, SessionDiagnostics.PRIVATE_DIR_NAME);
+        assertTrue(sessionLogs.mkdirs());
+        Files.write(new File(sessionLogs, "session-20261210-120000-launcher-p44.log").toPath(),
+                "launcher session evidence".getBytes(StandardCharsets.UTF_8));
+
+        File crashSession = new File(files,
+                "Diagnostics/Sessions/session-20261210-120001-game-p45/crash");
+        assertTrue(crashSession.mkdirs());
+        Files.write(new File(crashSession.getParentFile(), "session.json").toPath(),
+                "{\"session_id\":\"crash-recovery\"}".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(crashSession, "except.txt").toPath(),
+                "private native crash recovery report".getBytes(StandardCharsets.UTF_8));
+
+        DiagnosticLogArchive.ExportBundle bundle = DiagnosticLogArchive.createZip(context, userRoot);
+        try (ZipFile zip = new ZipFile(bundle.file)) {
+            assertEquals("engine session log", read(zip, "logs/ra2.log"));
+            assertEquals("launcher session evidence",
+                    read(zip, "sessions/session-20261210-120000-launcher-p44.log"));
+            assertEquals("private native crash recovery report",
+                    read(zip, "sessions/session-20261210-120001-game-p45/crash/except.txt"));
+            assertEquals("tick,working_set_mb\n1,12\n", read(zip, "perf/perf-123-456.csv"));
+            assertNotNull("startup diagnostics are part of IHLOGS", zip.getEntry("startup-diagnostics.txt"));
+            assertNotNull(zip.getEntry("manifest.json"));
+            assertNotNull(DiagnosticLogArchive.resolveShareableArchive(cache, bundle.file.getName()));
+        }
+
+        File saved = DiagnosticLogArchive.createZipAndSave(context, userRoot);
+        assertEquals(new File(userRoot, "Diagnostics/Exports").getCanonicalFile(), saved.getParentFile().getCanonicalFile());
+        File staged = DiagnosticLogArchive.stageForSharing(context, saved);
+        assertEquals(new File(cache, "diagnostic-exports").getCanonicalFile(), staged.getParentFile().getCanonicalFile());
+        assertNotNull(DiagnosticLogArchive.resolveShareableArchive(cache, staged.getName()));
+    }
+
+    @Test public void savingWithoutTheSharedRootNeverFallsBackIntoPrivateFiles() throws Exception {
+        Context app = ApplicationProvider.getApplicationContext();
+        File files = temporary.newFolder("private-only-files");
+        File cache = temporary.newFolder("private-only-cache");
+        Context context = new ContextWrapper(app) {
+            @Override public File getFilesDir() { return files; }
+            @Override public File getCacheDir() { return cache; }
+        };
+
+        assertThrows(java.io.IOException.class, () -> DiagnosticLogArchive.createZipAndSave(
+                context, new File(files, "Documents/RA2Harbor")));
+        assertFalse(new File(files, "Diagnostics").exists());
+    }
+
+    private static String read(ZipFile zip, String name) throws Exception {
+        try (InputStream input = zip.getInputStream(zip.getEntry(name))) {
+            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+}

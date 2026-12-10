@@ -136,7 +136,10 @@ pub extern "system" fn Java_org_vera20k_MapPictureService_nativeRun(
     vera20k::util::platform_dir::set_app_files_dir(std::path::PathBuf::from(files_dir.as_str()));
     // The game process works in the shared data root the launcher chose; the
     // helper must read and write the same request, lock, mods and previews.
-    let data_dir = shared_data_root(Path::new(&files_dir)).unwrap_or_else(|| files_dir.clone().into());
+    let Some(data_dir) = shared_data_root(Path::new(&files_dir)) else {
+        eprintln!("The map-picture service has no accessible shared data root");
+        return JNI_FALSE;
+    };
     if let Err(error) = vera20k::entry::adopt_android_data_dir(&data_dir) {
         eprintln!("The map-picture service cannot use its folder: {error:#}");
         return JNI_FALSE;

@@ -23,14 +23,15 @@ class AndroidSharedStoragePathTest {
                 .replace(File.separatorChar, '/'))
     }
 
-    @Test fun reusesExistingDataRootSpellingAndLegacyFolders() {
+    @Test fun keepsCanonicalDataRootAndLeavesLegacyFoldersIntact() {
         listOf("Ra2Harbor", "RA2Harbor", "IronHarborRA2YR", "RA2IRONHARBOR").forEachIndexed { index, name ->
             val primary = temporary.newFolder("primary-$index")
             val documents = File(primary, "Documents").apply { assertTrue(mkdirs()) }
-            val existing = File(documents, name).apply { assertTrue(mkdirs()) }
+            val legacy = File(documents, name).apply { assertTrue(mkdirs()) }
 
-            assertEquals(existing.canonicalFile,
+            assertEquals(File(documents, "RA2Harbor").canonicalFile,
                 AndroidSharedStoragePath.sharedDataRoot(primary).canonicalFile)
+            assertTrue(legacy.isDirectory)
         }
     }
 

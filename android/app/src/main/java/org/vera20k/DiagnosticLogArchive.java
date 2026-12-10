@@ -1,6 +1,7 @@
 package org.vera20k;
 
 import android.content.Context;
+import android.os.Environment;
 import android.os.Process;
 
 import java.io.BufferedInputStream;
@@ -67,7 +68,16 @@ final class DiagnosticLogArchive {
     private DiagnosticLogArchive() {}
 
     static ExportBundle createZip(Context context, File dataDir) throws IOException {
-        File effectiveRoot = (dataDir != null && dataDir.isDirectory()) ? dataDir : context.getFilesDir();
+        File effectiveRoot = dataDir;
+        if (effectiveRoot == null || !effectiveRoot.isDirectory()) {
+            File remembered = LauncherDataRootPointer.read(context.getFilesDir());
+            if (remembered != null && remembered.isDirectory()) effectiveRoot = remembered;
+        }
+        // Private session/crash evidence is passed separately below; it is never
+        // a substitute for the user-managed data root.
+        if (effectiveRoot == null || !effectiveRoot.isDirectory()) {
+            effectiveRoot = AndroidSharedStoragePath.defaultDataRoot(Environment.getExternalStorageDirectory());
+        }
         StringBuilder report = new StringBuilder(2048);
         report.append("Iron Harbor Mobile unified diagnostics\n");
         report.append("Generated UTC: ").append(Instant.now()).append('\n');
@@ -133,26 +143,22 @@ final class DiagnosticLogArchive {
     }
 
     static File createZipAndSave(Context context, File dataDir) throws IOException {
-        ExportBundle bundle = createZip(context, dataDir);
-        File targetDir = null;
-        if (dataDir != null && (dataDir.isDirectory() || dataDir.mkdirs())) {
-            File candidate = new File(new File(dataDir, "Diagnostics"), "Exports");
-            if (candidate.isDirectory() || candidate.mkdirs()) {
-                targetDir = candidate;
-            }
+        if (dataDir == null || !dataDir.isDirectory()) {
+            File remembered = LauncherDataRootPointer.read(context.getFilesDir());
+            if (remembered != null && remembered.isDirectory()) dataDir = remembered;
         }
-        if (targetDir == null) {
-            File fallback = new File(new File(context.getFilesDir(), "Diagnostics"), "Exports");
-            if (!fallback.isDirectory() && !fallback.mkdirs()) {
-                throw new IOException("Could not create Diagnostics output folder");
-            }
-            targetDir = fallback;
+        if (dataDir == null || !dataDir.isDirectory()) {
+            throw new IOException("Documents/RA2Harbor is unavailable; diagnostics were not saved privately");
+        }
+        ExportBundle bundle = createZip(context, dataDir);
+        File targetDir = new File(new File(dataDir, "Diagnostics"), "Exports");
+        if (!targetDir.isDirectory() && !targetDir.mkdirs()) {
+            throw new IOException("Could not create Documents/RA2Harbor/Diagnostics/Exports");
         }
         File dest = new File(targetDir, bundle.file.getName());
         Files.copy(bundle.file.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
         // Only after the archive is safely written: retained evidence may be trimmed.
-        SessionDiagnostics.pruneArchivedSessions(dataDir != null && dataDir.isDirectory()
-                ? dataDir : context.getFilesDir());
+        SessionDiagnostics.pruneArchivedSessions(dataDir);
         return dest;
     }
 
