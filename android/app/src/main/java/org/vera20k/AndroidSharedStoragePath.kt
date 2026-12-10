@@ -29,7 +29,7 @@ internal object AndroidSharedStoragePath {
         File(File(primaryStorage, "Documents"), DATA_ROOT_NAME)
 
     /** Default engine data root, reusing the user's established Iron Harbor directory. */
-    fun defaultDataRoot(primaryStorage: File): File = sharedDataRoot(primaryStorage)
+    @JvmStatic`n    fun defaultDataRoot(primaryStorage: File): File = sharedDataRoot(primaryStorage)
 
     /** Return a managed mod path only when the selected folder stays below Mods. */
     fun relativeFolderName(modsRoot: File, selected: File): String? = runCatching {
