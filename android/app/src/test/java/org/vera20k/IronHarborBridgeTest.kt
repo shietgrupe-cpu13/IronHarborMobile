@@ -8,6 +8,7 @@ import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -16,6 +17,15 @@ import org.robolectric.Shadows
 
 @RunWith(RobolectricTestRunner::class)
 class IronHarborBridgeTest {
+    @Test
+    @Config(sdk = [36])
+    fun storagePermissionProbeFailureDoesNotCrashDiagnostics() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        assertTrue(!SharedDataStorage(context).hasDirectSharedStorageAccess())
+        assertNotNull(StartupDiagnostics.latestReportText(context))
+    }
+
     @Test
     @Config(sdk = [28])
     fun deniedStoragePermissionKeepsCanonicalSharedRootAndPublishesItForJni() {
