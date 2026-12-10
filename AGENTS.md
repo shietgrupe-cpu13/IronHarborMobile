@@ -195,3 +195,12 @@ results. The critic reports actionable findings with sources and impact, marks t
 confirmed or plausible, and lists coverage gaps.
 
 The owner handles builds, fixes confirmed issues in the change, and verifies the fixes.
+
+### Watch Guard and Codex continuation
+
+- Preserve the shared Watch Guard registry and event files across sessions. Never create a second watcher, restart a healthy supervisor, or repeatedly poll Actions.
+- Use native Codex background-terminal completion delivery when the job was launched by the current Codex session and that runtime supports it.
+- Watch Guard's GitHub Actions jobs are external to Codex's terminal manager. The supervisor records terminal results but cannot natively resume a desktop-owned Codex thread with a non-user event as of 2026-12-10.
+- Do not use `codex queue --message` or `--resume` to relay machine events: queued text is represented as `UserInput` and impersonates the human. Do not fabricate user messages or install a second continuation service.
+- On the next session turn, inspect the existing registry and pending Watch Guard event first, retrieve the terminal result once, then acknowledge that event after consuming it. If Codex later provides a supported attributed non-user continuation API, integrate that existing event source through the documented API and preserve deduplication.
+- Reference: AndroidDevSkill `tools/watchdog/README.md`, “Codex session continuation boundary”. Upstream capability tracking: openai/codex issues #32188 and #54991.
