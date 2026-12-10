@@ -109,13 +109,18 @@ internal class SharedDataStorage(private val context: Context) {
         return primaryPathForTree(tree)
     }
 
-    fun hasDirectSharedStorageAccess(): Boolean = if (
-        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
-    ) {
-        Environment.isExternalStorageManager()
-    } else {
-        context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
+    fun hasDirectSharedStorageAccess(): Boolean = try {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+    } catch (_: RuntimeException) {
+        // Permission APIs can fail on restricted/partially initialized platform states.
+        // Treat that as unavailable access; startup diagnostics must never crash or
+        // redirect user data into app-private storage because a probe failed.
+        false
     }
 
     /** Resolve the selected primary-volume folder even after access is revoked, to prevent self-mirroring. */
