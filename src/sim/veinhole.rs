@@ -1710,7 +1710,7 @@ fn vein_occupier_is_eligible(
         && crate::sim::movement::air_movement::queried_flight_height(entity, cells) <= 5
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_sim_t_z))]
 mod tests {
     use super::*;
     use crate::map::resolved_terrain::{ResolvedTerrainCell, ResolvedTerrainGrid};

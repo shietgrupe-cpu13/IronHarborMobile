@@ -127,4 +127,3 @@ even if another remains attached.
 Residual: the shrink queue orders by squared distance, which preserves native
 farthest-first order for map-sized deltas. A shape frame the atlas does not
 carry falls back to frame 0.
-
