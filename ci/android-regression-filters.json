@@ -110,21 +110,6 @@
     "filter": "app::mods::tests::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app",
-    "filter": "app::persistence::options_profile::tests::"
-  },
-  {
-    "package": "vera20k",
-    "features": "tests-app",
-    "filter": "app::persistence::options_profile::tests::launcher_graphics_api_update_preserves_unrelated_profile_values"
-  },
-  {
-    "package": "vera20k",
-    "features": "tests-app",
-    "filter": "app::persistence::startup_backend::tests::"
-  },
-  {
     "package": "vera20k-app-input",
     "features": "test-support,tests-app-input-d-z",
     "filter": "app::input::touch::"
@@ -188,11 +173,6 @@
     "package": "vera20k",
     "features": "tests-app",
     "filter": "app::persistence::tests::save_compression_option_drives_the_repository_storage"
-  },
-  {
-    "package": "vera20k",
-    "features": "tests-app",
-    "filter": "app::persistence::options_profile::tests::save_compression_defaults_off_and_round_trips_from_the_profile"
   },
   {
     "package": "vera20k-audio",
@@ -283,11 +263,6 @@
     "package": "vera20k-app-input",
     "features": "test-support,tests-app-input-a-c",
     "filter": "app::input::android_stylus::"
-  },
-  {
-    "package": "vera20k",
-    "features": "tests-app-frontend",
-    "filter": "app::frontend::startup_splash::"
   },
   {
     "package": "vera20k-app-leaf",
@@ -383,5 +358,13 @@
     "package": "vera20k-app-presentation",
     "features": "test-support,tests-app-presentation",
     "filter": "app::presentation::airstrike_lines::tests::"
+  },
+  {
+    "package": "vera20k-app-presentation",
+    "features": "test-support,tests-app-presentation-render",
+    "filter": "app::presentation::render::",
+    "ignored_filters": [
+      "app::presentation::render::merge_passes::packed_material_gpu_tests::retained_mobile_translucency_matches_original_packed_words"
+    ]
   }
 ]

@@ -2,7 +2,7 @@
 
 import unittest
 
-from tools.android_ci_regression import test_names_from_list
+from tools.android_ci_regression import missing_ignored_tests, test_names_from_list
 
 
 class LibtestListParsingTests(unittest.TestCase):
@@ -18,6 +18,17 @@ class LibtestListParsingTests(unittest.TestCase):
         discovered = "crate::test_case: test\ncrate::bench_case: benchmark\n2 tests, 1 benchmark\n"
 
         self.assertEqual(test_names_from_list(discovered), ["crate::test_case"])
+
+    def test_ignored_test_filters_require_exact_discovery(self):
+        discovered = ["app::render::gpu_case", "app::render::other_gpu_case"]
+
+        self.assertEqual(
+            missing_ignored_tests(["app::render::gpu_case"], discovered), []
+        )
+        self.assertEqual(
+            missing_ignored_tests(["app::render::gpu"], discovered),
+            ["app::render::gpu"],
+        )
 
 
 if __name__ == "__main__":

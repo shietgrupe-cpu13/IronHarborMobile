@@ -20,10 +20,17 @@ def test_names_from_list(discovered: str) -> list[str]:
     return [line[:-len(suffix)] for line in discovered.splitlines() if line.endswith(suffix)]
 
 
+def missing_ignored_tests(ignored_filters: list[str], test_names: list[str]) -> list[str]:
+    """Ignored filters are exact libtest names so no unrelated GPU test runs."""
+    known = set(test_names)
+    return [filter_text for filter_text in ignored_filters if filter_text not in known]
+
+
 def main() -> int:
     log_path = Path("build-logs/regression-group.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     filters = json.loads(os.environ["FILTERS"])
+    ignored_filters = json.loads(os.environ.get("IGNORED_FILTERS", "[]"))
     package = os.environ["PACKAGE"]
     features = os.environ["TEST_FEATURES"]
     label = "reg-" + hashlib.sha256((package + features + os.environ["FILTERS"]).encode()).hexdigest()[:24]
@@ -76,7 +83,13 @@ def main() -> int:
         stderr=subprocess.STDOUT, check=True,
     ).stdout
     test_names = test_names_from_list(discovered)
-    failures = []
+    missing_ignored = missing_ignored_tests(ignored_filters, test_names)
+    if missing_ignored:
+        failures = [f"ignored filter matched no exact test: {item}" for item in missing_ignored]
+        log.append("\n=== Ignored test discovery diagnostics ===\n")
+        log.extend(f"MISSING_IGNORED_TEST {item}\n" for item in missing_ignored)
+    else:
+        failures = []
     unmatched = []
     for index, filter_text in enumerate(filters, 1):
         if not any(filter_text in name for name in test_names):
@@ -92,6 +105,30 @@ def main() -> int:
         log.append(f"FILTER_WALL_SECONDS {filter_text} {time.monotonic() - started:.3f}\n")
         if result.returncode:
             failures.append(filter_text)
+    for filter_text in ignored_filters:
+        if filter_text in missing_ignored:
+            continue
+        log.append(f"\n=== Ignored exact filter: {filter_text} ===\n")
+        started = time.monotonic()
+        result = subprocess.run(
+            [str(executable), filter_text, "--ignored", "--exact"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        log.append(result.stdout)
+        log.append(f"IGNORED_FILTER_WALL_SECONDS {filter_text} {time.monotonic() - started:.3f}\n")
+        summaries = [
+            line.strip()
+            for line in result.stdout.splitlines()
+            if line.strip().startswith("test result:")
+        ]
+        summary = summaries[-1] if summaries else "missing test result summary"
+        log.append(f"IGNORED_FILTER_RESULT {filter_text} | {summary}\n")
+        if result.returncode or len(summaries) != 1 or not re.search(
+            r"test result: ok\.\s+1 passed;\s+0 failed;\s+0 ignored", summary
+        ):
+            failures.append(f"ignored: {filter_text}")
     complete = "".join(log)
     if unmatched:
         complete += "\n=== Test discovery diagnostics ===\n"
@@ -101,15 +138,20 @@ def main() -> int:
             complete += f"UNMATCHED_FILTER {filter_text}; nearest discovered tests: {closest or 'none'}\n"
     log_path.write_text(complete, encoding="utf-8")
     results = re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored", complete)
-    if len(results) != len(filters):
-        failures.append(f"expected {len(filters)} result summaries, found {len(results)}")
+    if len(results) != len(filters) + len(ignored_filters):
+        failures.append(
+            f"expected {len(filters) + len(ignored_filters)} result summaries, found {len(results)}"
+        )
     if any(int(failed) or int(passed) + int(ignored) == 0 for passed, failed, ignored in results):
         failures.append("failed or empty test discovery")
     if "SKIPPED" in complete:
         failures.append("retail test skip")
     if failures:
-        print("\n".join(line for line in complete.splitlines()
-                          if line.startswith(("=== Regression", "test result:", "FILTER_WALL_SECONDS"))))
+        print("\n".join(
+            line for line in complete.splitlines()
+            if line.startswith(("=== Regression", "=== Ignored", "test result:",
+                                "FILTER_WALL_SECONDS", "IGNORED_FILTER_"))
+        ))
         print(f"TEST_DISCOVERY_COUNT {len(test_names)}", file=sys.stderr)
         for filter_text in unmatched:
             closest = get_close_matches(filter_text, test_names, n=3, cutoff=0.18)
@@ -117,7 +159,10 @@ def main() -> int:
                   file=sys.stderr)
         print("Failed filters: " + ", ".join(failures), file=sys.stderr)
         return 1
-    print(f"Compiled {package} once and passed {len(filters)} filters using one test executable.")
+    print(
+        f"Compiled {package} once and passed {len(filters)} filters plus "
+        f"{len(ignored_filters)} exact ignored tests using one test executable."
+    )
     return 0
 
 

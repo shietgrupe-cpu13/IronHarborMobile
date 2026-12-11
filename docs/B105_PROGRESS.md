@@ -35,10 +35,11 @@ Updated: 2026-12-11
   Shadow Tank or submarine pixels on device; no comparison screenshot has been
   supplied in this worktree.
 - The ignored GPU replay test
-  `retained_mobile_translucency_matches_original_packed_words` is not covered
-  by ordinary grouped Android regression filters. It must be explicitly run
-  on GitHub Actions with a suitable Vulkan/software GPU environment before the
-  B105 candidate gate is considered complete.
+  `retained_mobile_translucency_matches_original_packed_words` is now an exact
+  ignored-test entry in the Android regression inventory. Its grouped runner
+  compiles the presentation-render configuration once, runs ordinary filters,
+  then executes the ignored GPU test on Mesa lavapipe. This workflow change is
+  pending GitHub validation; no GPU result is claimed yet.
 - The connected test device is a Poco X7 Pro (`2412DPC0AG`, Android 17). It
   currently has the B104 APK installed and has not yet been used to validate a
   B105 build.
@@ -55,8 +56,15 @@ Updated: 2026-12-11
 - Lightweight checks passed before the current run:
   `python -m tools.group_tests check` (77 unique filters, 33 configurations),
   `python -m tools.android_ci_matrix validate`, and `git diff --check`.
-- Next: consume the Watch Guard terminal result; if clean, run the focused
-  ignored Vulkan GPU regression, then dispatch one signed B105 release
+- Current lightweight CI checks pass for the inventory expansion:
+  `python -m unittest tools.test_android_ci_regression` (3 tests),
+  `python -m tools.group_tests check`, and
+  `python -m tools.android_ci_matrix validate` (78 filters + 1 exact ignored
+  test across 34 configurations). Run 48800878764 was dispatched before this
+  workflow change and does not cover the GPU test.
+- Next: consume the Watch Guard result for 48800878764; if clean, run targeted
+  `vera20k-app-presentation` validation to execute the ignored GPU test on
+  GitHub Actions, then dispatch one signed B105 release
   candidate workflow. Publish to `testing` only; verify APK identity,
   certificate, versionCode 314, source SHA, ABI and SHA-256 independently.
   Install that exact APK on the Poco for launch, existing-file access, HUD,

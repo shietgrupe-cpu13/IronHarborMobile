@@ -92,6 +92,15 @@ pub(crate) mod in_game_dispatch;
 pub(crate) mod input;
 pub(crate) mod input_driver;
 
+/// Small public bridge for the Android library's external touch HUD JNI.
+/// Gameplay-side processing remains owned by the app input layer.
+#[cfg(target_os = "android")]
+pub mod android_touch_hud {
+    pub use super::input::android_hud::{
+        external_hud_visible, push_control_group, set_external_hud,
+    };
+}
+
 /// Android's hardware pointing-device bridge (the JNI entry point in the
 /// `vera20k-android` cdylib).
 #[cfg(target_os = "android")]

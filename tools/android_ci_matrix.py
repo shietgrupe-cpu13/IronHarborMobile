@@ -16,7 +16,10 @@ def regression_matrix(root: Path, packages: set[str] | None = None) -> list[dict
     if packages and packages - crates.keys():
         raise ValueError(f"unknown packages requested for regression validation: {sorted(packages - crates.keys())}")
     seen: set[tuple[str, tuple[str, ...], str]] = set()
-    grouped: OrderedDict[tuple[str, tuple[str, ...], tuple[str, ...]], list[str]] = OrderedDict()
+    seen_ignored: set[tuple[str, tuple[str, ...], str]] = set()
+    grouped: OrderedDict[
+        tuple[str, tuple[str, ...], tuple[str, ...]], dict[str, list[str]]
+    ] = OrderedDict()
     for index, record in enumerate(records, 1):
         package = record.get("package")
         if package not in crates:
@@ -38,8 +41,27 @@ def regression_matrix(root: Path, packages: set[str] | None = None) -> list[dict
             raise ValueError(f"inventory row {index}: {package} filter resolves to no test group: {filter_text}")
         if not any(feature.startswith("tests-") for feature in features):
             raise ValueError(f"inventory row {index}: no test-group feature enables {filter_text}")
+        ignored_filters = record.get("ignored_filters", [])
+        if not isinstance(ignored_filters, list) or any(
+            not isinstance(item, str) or not item.strip() for item in ignored_filters
+        ):
+            raise ValueError(f"inventory row {index}: ignored_filters must be a list of non-empty strings")
+        for ignored in ignored_filters:
+            ignored_key = (package, features, ignored)
+            if ignored_key in seen_ignored:
+                raise ValueError(f"duplicate ignored regression filter: {package} {features} {ignored}")
+            seen_ignored.add(ignored_key)
+            ignored_groups = tuple(crate.groups_for_filter(ignored))
+            if not ignored_groups or ignored_groups != groups:
+                raise ValueError(
+                    f"inventory row {index}: ignored filter resolves to {ignored_groups}, expected {groups}: {ignored}"
+                )
         if packages is None or package in packages:
-            grouped.setdefault((package, features, groups), []).append(filter_text)
+            config = grouped.setdefault(
+                (package, features, groups), {"filters": [], "ignored_filters": []}
+            )
+            config["filters"].append(filter_text)
+            config["ignored_filters"].extend(ignored_filters)
     matrix = [
         {
             "name": f"{package}-{','.join(features) or 'default'}-{'-'.join(groups)}",
@@ -47,9 +69,10 @@ def regression_matrix(root: Path, packages: set[str] | None = None) -> list[dict
             "library": crates[package].library,
             "features": ",".join(features),
             "groups": list(groups),
-            "filters": filters,
+            "filters": config["filters"],
+            "ignored_filters": config["ignored_filters"],
         }
-        for (package, features, groups), filters in grouped.items()
+        for (package, features, groups), config in grouped.items()
     ]
     if not matrix:
         raise ValueError("regression package selection produced no configurations")
@@ -64,7 +87,12 @@ def main() -> None:
     packages = set(args.packages.split(",")) if args.packages else None
     matrix = regression_matrix(Path.cwd(), packages)
     if args.command == "validate":
-        print(f"Validated {sum(len(job['filters']) for job in matrix)} unique filters in {len(matrix)} package/feature/group configurations.")
+        normal = sum(len(job["filters"]) for job in matrix)
+        ignored = sum(len(job["ignored_filters"]) for job in matrix)
+        print(
+            f"Validated {normal} unique filters and {ignored} exact ignored tests in "
+            f"{len(matrix)} package/feature/group configurations."
+        )
     else:
         print(json.dumps(matrix, separators=(",", ":")))
 

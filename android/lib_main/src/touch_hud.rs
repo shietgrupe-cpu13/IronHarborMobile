@@ -1,4 +1,4 @@
-use jni::objects::{JObject, JString};
+﻿use jni::objects::{JObject, JString};
 use jni::sys::{jboolean, jint, jintArray, jstring};
 use jni::{JNIEnv, NativeMethod};
 use vera20k::touch_hud::{self, Picture};
@@ -47,7 +47,7 @@ extern "system" fn control_group(
     group: jint,
     held: jboolean,
 ) -> jboolean {
-    let Some(wake) = vera20k::app::input::android_hud::push_control_group(group, held != 0) else {
+    let Some(wake) = vera20k::app::android_touch_hud::push_control_group(group, held != 0) else {
         return 0;
     };
     if wake && let Some(proxy) = super::POINTER_WAKE.get() {
@@ -65,13 +65,13 @@ fn method(name: &str, sig: &str, fn_ptr: *mut std::ffi::c_void) -> NativeMethod 
 }
 
 extern "system" fn external_hud_visible(_env: JNIEnv, _activity: JObject) -> jboolean {
-    u8::from(vera20k::app::input::android_hud::external_hud_visible())
+    u8::from(vera20k::app::android_touch_hud::external_hud_visible())
 }
 
 extern "system" fn ready(_env: JNIEnv, _activity: JObject, engine_hud: jboolean) {
     let engine_hud = engine_hud != 0;
     touch_hud::set_active(engine_hud);
-    vera20k::app::input::android_hud::set_external_hud(!engine_hud);
+    vera20k::app::android_touch_hud::set_external_hud(!engine_hud);
 }
 
 extern "system" fn state(env: JNIEnv, _activity: JObject) -> jstring {

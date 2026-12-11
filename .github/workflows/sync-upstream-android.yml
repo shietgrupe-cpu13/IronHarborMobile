@@ -161,7 +161,7 @@ jobs:
             matrix="$(python -m tools.android_ci_matrix regression-matrix)"
           fi
           echo "value=$matrix" >> "$GITHUB_OUTPUT"
-          python -c 'import json,sys; m=json.load(sys.stdin); n=sum(len(x["filters"]) for x in m); print("Regression inventory: %d unique filters in %d package/feature/test-focus configurations." % (n,len(m)))' <<<"$matrix" >> "$GITHUB_STEP_SUMMARY"
+          python -c 'import json,sys; m=json.load(sys.stdin); n=sum(len(x["filters"]) for x in m); i=sum(len(x["ignored_filters"]) for x in m); print("Regression inventory: %d unique filters plus %d exact ignored tests in %d package/feature/test-focus configurations." % (n,i,len(m)))' <<<"$matrix" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Bundle candidate merge for parallel jobs
         if: steps.upstream.outputs.changed == 'true'
@@ -204,6 +204,7 @@ jobs:
       MATRIX_LIBRARY: ${{ matrix.library }}
       TEST_FEATURES: ${{ matrix.features }}
       FILTERS: ${{ toJson(matrix.filters) }}
+      IGNORED_FILTERS: ${{ toJson(matrix.ignored_filters) }}
     steps:
       - name: Check out frozen base revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -244,7 +245,9 @@ jobs:
           test_inputs="$(git ls-tree -r "$SOURCE_SHA" | awk -F '\t' '$2 !~ /^\.github\/workflows\// && $2 !~ /^docs\// && $2 !~ /^android\/app\/src\/main\/(java|res)\//' | sha256sum | cut -d' ' -f1)"
           workflow="$(git rev-parse "$SOURCE_SHA:.github/workflows/sync-upstream-android.yml")"
           cargo="$(cargo -V | sha256sum | cut -d' ' -f1)"
-          config="$(printf '%s\n' "$PACKAGE" "$TEST_FEATURES" "$FILTERS" "test-focus" "${CARGO_TARGET_DIR}" "${RUSTFLAGS:-}" "${CARGO_PROFILE_TEST_OPT_LEVEL:-}" "${CARGO_PROFILE_TEST_DEBUG:-}" | sha256sum | cut -d' ' -f1)"
+          gpu_backend=none
+          if [[ "$IGNORED_FILTERS" != "[]" ]]; then gpu_backend=vulkan-lavapipe; fi
+          config="$(printf '%s\n' "$PACKAGE" "$TEST_FEATURES" "$FILTERS" "$IGNORED_FILTERS" "$gpu_backend" "test-focus" "${CARGO_TARGET_DIR}" "${RUSTFLAGS:-}" "${CARGO_PROFILE_TEST_OPT_LEVEL:-}" "${CARGO_PROFILE_TEST_DEBUG:-}" | sha256sum | cut -d' ' -f1)"
           echo "key=ih-regression-result-v4-${RUNNER_OS}-${ImageVersion:-unknown}-${test_inputs}-${workflow}-${toolchain}-${cargo}-${config}" >> "$GITHUB_OUTPUT"
 
       - name: Restore exact successful regression result
@@ -258,19 +261,27 @@ jobs:
         if: steps.test-result-cache.outputs.cache-hit == 'true'
         env:
           FILTERS: ${{ toJson(matrix.filters) }}
+          IGNORED_FILTERS: ${{ toJson(matrix.ignored_filters) }}
         run: |
           python3 - <<'PY'
           import json, os, re
           from pathlib import Path
           filters=json.loads(os.environ["FILTERS"])
+          ignored=json.loads(os.environ["IGNORED_FILTERS"])
           log=Path("build-logs/regression-group.log").read_text(errors="replace")
           starts=re.findall(r"^=== Regression filter [0-9]+/[0-9]+: (.*) ===$",log,re.M)
+          ignored_starts=re.findall(r"^=== Ignored exact filter: (.*) ===$",log,re.M)
           results=re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored",log)
-          if starts != filters or len(results) != len(filters):
-              raise SystemExit("Cached result does not contain one result and discovery run for every exact filter")
+          ignored_results=re.findall(r"^IGNORED_FILTER_RESULT (.*) \| (.*)$",log,re.M)
+          if starts != filters or ignored_starts != ignored or len(results) != len(filters)+len(ignored):
+              raise SystemExit("Cached result does not contain every normal and exact ignored filter")
+          if ([name for name, _ in ignored_results] != ignored or
+              any(not re.match(r"test result: ok\.\s+1 passed;\s+0 failed;\s+0 ignored(?:;|$)", summary)
+                  for _, summary in ignored_results)):
+              raise SystemExit("Cached result does not prove every exact ignored test passed")
           if any(int(failed) or int(passed)+int(ignored)==0 for passed,failed,ignored in results) or "SKIPPED" in log or "test result: FAILED" in log:
               raise SystemExit("Cached regression record contains a failed or skipped filter")
-          print(f"Exact source/configuration result reused for {len(filters)} filters.")
+          print(f"Exact source/configuration result reused for {len(filters)} filters and {len(ignored)} ignored tests.")
           PY
           echo "Exact successful regression results reused for ${{ matrix.name }}." >> "$GITHUB_STEP_SUMMARY"
 
@@ -287,6 +298,8 @@ jobs:
 
       - name: Install Linux audio headers
         if: steps.test-result-cache.outputs.cache-hit != 'true'
+        env:
+          IGNORED_FILTERS: ${{ toJson(matrix.ignored_filters) }}
         run: |
           sudo apt-get update
           if apt-cache show libasound2-dev >/dev/null 2>&1; then
@@ -298,6 +311,14 @@ jobs:
             exit 1
           fi
           sudo apt-get install --yes --no-install-recommends pkg-config "$alsa_dev"
+          if [[ "$IGNORED_FILTERS" != "[]" ]]; then
+            sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers
+            lvp_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name '*lvp*.json' -print -quit)"
+            test -n "$lvp_icd"
+            echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
+            echo "VK_ICD_FILENAMES=$lvp_icd" >> "$GITHUB_ENV"
+            echo "Packed-material GPU regression uses Mesa lavapipe ($lvp_icd)." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Compile configuration once, then reuse its test executable
         if: steps.test-result-cache.outputs.cache-hit != 'true'
