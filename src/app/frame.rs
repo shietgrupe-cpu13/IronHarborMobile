@@ -92,6 +92,89 @@ fn performance_match_sample(
     })
 }
 
+/// Service the touch HUD from the Entry layer, where its deferred commands
+/// can be applied to the complete application state. The presentation crate
+/// owns HUD state and presentation only; the frame loop owns command routing.
+#[cfg(any(
+    target_os = "android",
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+fn service_mobile_hud(state: &mut AppState) {
+    loop {
+        let (step, begin_held_box_press) = {
+            let frontend = state
+                .frontend
+                .presentation_view(state.match_state.session_mode());
+            let mut ctx = crate::app::mobile_hud::MobileHudCtx {
+                platform: &state.platform,
+                config: &state.config,
+                renderer: &mut state.renderer,
+                diag: &state.diag,
+                frontend,
+                match_state: state.match_state.presentation_mut(),
+                shell_rules: &state.shell_rules,
+                process_assets: &state.process_assets,
+                strings: &state.strings,
+                sfx_player: &mut state.audio.sfx_player,
+                settings: &state.settings,
+            };
+            let step = crate::app::mobile_hud::step_next_command(&mut ctx);
+            let begin_held_box_press = step.is_none()
+                && crate::app::mobile_hud::finish_tick(&mut ctx);
+            (step, begin_held_box_press)
+        };
+
+        match step {
+            Some(crate::app::mobile_hud::HudStep::Action(dispatch)) => {
+                let _selection_kind = crate::app::in_game_dispatch::apply_mobile_hud_dispatch(
+                    &mut state.platform,
+                    &state.config,
+                    &mut state.renderer,
+                    &mut state.diag,
+                    &mut state.shell_art,
+                    &mut state.frontend,
+                    &mut state.dialogs,
+                    &state.shell_layout,
+                    &mut state.maps,
+                    &mut state.match_state,
+                    &state.shell_rules,
+                    &state.process_assets,
+                    &mut state.strings,
+                    &mut state.audio,
+                    &state.persistence,
+                    &mut state.settings,
+                    dispatch,
+                );
+            }
+            Some(crate::app::mobile_hud::HudStep::Chat(text)) => {
+                crate::app::input_driver::chat_send_line(state, &text);
+            }
+            Some(crate::app::mobile_hud::HudStep::Click(button)) => {
+                crate::app::input_driver::handle_mouse_input(
+                    state,
+                    button,
+                    winit::event::ElementState::Pressed,
+                );
+                crate::app::input_driver::handle_mouse_input(
+                    state,
+                    button,
+                    winit::event::ElementState::Released,
+                );
+            }
+            None => {
+                if begin_held_box_press {
+                    crate::app::input_driver::handle_mouse_input(
+                        state,
+                        winit::event::MouseButton::Left,
+                        winit::event::ElementState::Pressed,
+                    );
+                }
+                break;
+            }
+        }
+    }
+}
+
 /// The picture still visible while a worker owns the next tick uses its own
 /// committed interval. Exact captures and frozen or partial worlds draw the
 /// captured pose straight away.
@@ -653,7 +736,7 @@ impl App {
             // Playback never services lobby/relay or routes recorded EXIT and
             // outcomes into live teardown. Keep the final battlefield visible.
             #[cfg(target_os = "android")]
-            crate::app::mobile_hud::tick(state);
+            service_mobile_hud(state);
             #[cfg(target_os = "android")]
             if let Some(request) = crate::app::mobile_hud::take_leave_request() {
                 match request {
@@ -718,7 +801,7 @@ impl App {
             target_os = "android",
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
         ))]
-        crate::app::mobile_hud::tick(state);
+        service_mobile_hud(state);
         #[cfg(any(
             target_os = "android",
             all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
@@ -3786,10 +3869,24 @@ impl App {
                             .count(),
                     )
                 };
+                let unit_motion = state
+                    .match_state
+                    .match_presentation
+                    .effects()
+                    .unit_motion();
+                let motion = unit_motion.intermediate_kinds();
                 state.external_launch.count_cost(
                     crate::app::spawn_frame_cost::Sample::Battlefield {
                         at: presented_at,
-                        motion: state.match_state.match_presentation.effects().unit_motion(),
+                        motion: crate::app::spawn_frame_cost::IntermediateMotion {
+                            any: unit_motion.intermediate_units() != 0,
+                            jumpjet: motion.jumpjet,
+                            fly: motion.fly,
+                            infantry: motion.infantry,
+                            shp_drive: motion.shp_drive,
+                            hover: motion.hover,
+                            ship: motion.ship,
+                        },
                         buffered: state.renderer.unit_frame.buffered_draws(),
                         population: &population,
                     },

@@ -115,7 +115,7 @@ pub(crate) fn dock_bottom_inset(
 
 /// Whether an overlay plays: attached, and on for this battle
 /// (`touch_hud::set_enabled`).
-pub(crate) fn active() -> bool {
+pub fn active() -> bool {
     crate::touch_hud::active()
 }
 
