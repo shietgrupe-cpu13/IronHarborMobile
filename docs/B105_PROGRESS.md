@@ -30,8 +30,10 @@ Updated: 2026-12-11
 - Diagnostic export has separate share and Save ZIP flows, retained shared
   archives, and coverage for logs, startup evidence, crash-recovery reports and
   opt-in performance CSVs. The chooser now carries the read grant and ClipData
-  both on the payload and chooser; targeted JVM validation and device verification
-  of share and Save ZIP remain outstanding.
+  both on the payload and chooser. Run 48810335316 caught invalid Java method
+  chaining because `Intent.setClipData` returns `void`; commit `f627501410`
+  fixes it. Focused JVM run 48812212425 is registered; device verification of
+  share and Save ZIP remains outstanding.
 - Android keeps the separate packed-sprite snapshot pass. Cloak, palette,
   packed-material, depth and GPU readback coverage exists in the renderer and
   original-game oracle tree. This does not yet prove the reported Ghost Miner,
@@ -73,7 +75,7 @@ Updated: 2026-12-11
   passed the corrected app-leaf/frontend/render groups. Its GPU replay used the
   host merged path. Commit `b48e31c55a` forces the Android split snapshot path
   for the exact GPU test; run 48809383354 is validating that route.
-- Next: consume the Watch Guard result for 48810335316. If the share-intent JVM
+- Next: consume the Watch Guard result for 48812212425. If the share-intent JVM
   regression passes, dispatch the full signed B105 candidate workflow. Publish
   to `testing` only; verify APK identity,
   certificate, versionCode 314, source SHA, ABI and SHA-256 independently.
