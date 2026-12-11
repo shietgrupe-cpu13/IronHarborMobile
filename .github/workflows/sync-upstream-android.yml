@@ -408,7 +408,7 @@ jobs:
   native-preflight:
     name: Native compile preflight (${{ matrix.name }})
     needs: prepare
-    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
+    if: needs.prepare.outputs.validate == 'true' && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -512,8 +512,8 @@ jobs:
     name: ARM64 native (${{ matrix.library }})
     # Targeted validation first: a failing JVM test or compile preflight
     # must not spend an ARM64 build and its cache on code already known bad.
-    needs: [prepare, engine-tests, launcher-tests, native-preflight]
-    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true' && needs.engine-tests.result == 'success'
+    needs: [prepare, launcher-tests, native-preflight]
+    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
