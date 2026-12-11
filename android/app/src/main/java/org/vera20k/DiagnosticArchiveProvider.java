@@ -16,7 +16,7 @@ public final class DiagnosticArchiveProvider extends ContentProvider {
     static Uri uriFor(android.content.Context context, File archive) {
         return new Uri.Builder()
                 .scheme("content")
-                .authority(context.getPackageName() + ".diagnosticprovider")
+                .authority(context.getPackageName() + ".diagnostics")
                 .appendPath("diagnostics")
                 .appendPath(archive.getName())
                 .build();

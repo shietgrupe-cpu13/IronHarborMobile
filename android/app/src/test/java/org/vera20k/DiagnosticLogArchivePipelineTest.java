@@ -7,6 +7,7 @@ import android.content.ContextWrapper;
 import androidx.test.core.app.ApplicationProvider;
 import java.io.File;
 import java.io.InputStream;
+import android.net.Uri;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.zip.ZipFile;
@@ -84,6 +85,25 @@ public class DiagnosticLogArchivePipelineTest {
         assertThrows(java.io.IOException.class, () -> DiagnosticLogArchive.createZipAndSave(
                 context, new File(files, "Documents/RA2Harbor")));
         assertFalse(new File(files, "Diagnostics").exists());
+    }
+
+    @Test public void sharedArchiveUriResolvesThroughTheManifestProvider() throws Exception {
+        Context app = ApplicationProvider.getApplicationContext();
+        File exports = new File(app.getCacheDir(), "diagnostic-exports");
+        assertTrue(exports.isDirectory() || exports.mkdirs());
+        File archive = new File(exports, "full-diagnostics-123-456.zip");
+        byte[] payload = "IHLOGS provider regression".getBytes(StandardCharsets.UTF_8);
+        Files.write(archive.toPath(), payload);
+
+        Uri uri = DiagnosticArchiveProvider.uriFor(app, archive);
+        assertEquals(app.getPackageName() + ".diagnostics", uri.getAuthority());
+        assertEquals("application/zip", app.getContentResolver().getType(uri));
+        try (InputStream input = app.getContentResolver().openInputStream(uri)) {
+            assertNotNull(input);
+            assertArrayEquals(payload, input.readAllBytes());
+        } finally {
+            assertTrue(archive.delete());
+        }
     }
 
     private static String read(ZipFile zip, String name) throws Exception {
