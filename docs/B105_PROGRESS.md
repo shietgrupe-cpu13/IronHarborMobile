@@ -12,9 +12,9 @@ Updated: 2026-12-11
   merge commit `c98a5f93e65a165eed28e6e079e04b816ad7e6ef`.
 - The current branch includes the extracted app workspace crates. Recent
   Android compatibility fixes preserve the existing touch HUD, control-group
-  actions and touch chat. Commit `cc427dee5e` restored the JNI access to the existing Android touch HUD.
-  Run 48805020384 passed launcher JVM tests and ARM64 standard/performance
-  preflight against that commit.
+  actions and touch chat. Commit `cc427dee5e` restored JNI access to the existing
+  Android touch HUD. Run 48805020384 passed launcher JVM tests and ARM64
+  standard/performance preflight against that commit.
 - IronHarborMobile PR #6 is open and currently reported mergeable; no merge
   conflict is reported. B104 is already the latest official release. No B105
   artifact has been published.
@@ -63,13 +63,11 @@ Updated: 2026-12-11
   `python -m tools.android_ci_matrix validate` (78 unique filters + 1 exact
   ignored test across 34 configurations). Exact app-leaf and frontend filters
   were reassigned to their owning upstream workspace crates; this inventory
-  correction is being checked by targeted run 48806246930, registered with Watch Guard
-  against commit `3498eb576c`.
+  correction is being checked by targeted run 48806246930, registered with
+  Watch Guard against commit `3498eb576c`.
 - Next: consume the Watch Guard result for 48806246930. If the corrected
-  app-leaf/frontend groups and GPU replay pass, proceed to full signed release
-  validation and targeted
-  `vera20k-app-presentation` validation has the ignored GPU replay in the app-presentation group. Dispatch
-  one signed B105 release candidate workflow. Publish to `testing` only; verify APK identity,
+  app-leaf/frontend groups and GPU replay pass, dispatch the full signed B105
+  candidate workflow. Publish to `testing` only; verify APK identity,
   certificate, versionCode 314, source SHA, ABI and SHA-256 independently.
   Install that exact APK on the Poco for launch, existing-file access, HUD,
   renderer and diagnostics share/save checks. Leave nightly and official
