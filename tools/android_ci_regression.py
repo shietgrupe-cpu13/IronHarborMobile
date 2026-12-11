@@ -54,10 +54,10 @@ def main() -> int:
     common = Path(subprocess.check_output(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True
     ).strip())
-    manifests = list((common / "owned-builds").glob(f"*/artifacts/{label}/manifest.json"))
-    if len(manifests) != 1:
-        raise RuntimeError(f"expected one Cargo artifact manifest for {label}, found {len(manifests)}")
-    manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+    manifest_path = common / "owned-builds" / "artifacts" / label / "manifest.json"
+    if not manifest_path.is_file():
+        raise RuntimeError(f"Cargo artifact manifest is missing: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     library = os.environ["MATRIX_LIBRARY"]
     executables = [Path(item["source"]) for item in manifest["artifacts"]
                    if Path(item["source"]).name.startswith(library + "-")]

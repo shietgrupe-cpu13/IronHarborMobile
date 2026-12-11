@@ -1,12 +1,13 @@
 //! Input owner (F12): tactical/menu input dispatch, hotkeys, context orders,
 //! command scheduling, camera, cursor, entity picking, sidebar gadget input,
 //! in-game options input, tooltips, and messages.
-#[cfg(target_os = "android")]
-pub mod android_hud;
 //!
 //! `Layer::Messages` and `Layer::Input` modules live in `vera20k-app-input`
 //! and are re-exported here; `Presentation`, `Menus`, `Pages` and `Entry`
 //! input modules stay in the root crate until their layers extract.
+
+#[cfg(target_os = "android")]
+pub mod android_hud;
 
 #[cfg(target_os = "android")]
 pub use vera20k_app_input::app::input::{android_back, android_mouse, android_stylus};
