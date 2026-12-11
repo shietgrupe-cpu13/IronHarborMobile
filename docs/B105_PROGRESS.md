@@ -18,9 +18,10 @@ Updated: 2026-12-11
 - IronHarborMobile PR #6 is open and currently reported mergeable; no merge
   conflict is reported. B104 is already the latest official release. No B105
   artifact has been published.
-- No B105 upstream commits have been intentionally omitted yet. The newest
-  stable release tag audit and an explicit commit-by-commit omission list still
-  need to be recorded before candidate publication.
+- The upstream audit records stable tag `v0.4.8`, the 268-commit comparison
+  through the B105 checkpoint, and all 40 post-cut upstream commits explicitly
+  excluded from this release's frozen scope in
+  [B105_UPSTREAM_AUDIT.md](B105_UPSTREAM_AUDIT.md).
 
 ## Current implementation and evidence
 
@@ -61,12 +62,14 @@ Updated: 2026-12-11
   `python -m unittest tools.test_android_ci_regression` (3 tests),
   `python -m tools.group_tests check`, and
   `python -m tools.android_ci_matrix validate` (78 unique filters + 1 exact
-  ignored test across 34 configurations). Exact app-leaf and frontend filters
+  ignored test across 33 configurations). Exact app-leaf and frontend filters
   were reassigned to their owning upstream workspace crates; this inventory
-  Run 48806246930 found the startup-splash tests were owned by app-leaf, not
-  app-frontend. Its lavapipe GPU replay passed, but the wrapper double-counted
-  the summary embedded in its marker. Commit `7055b83246` fixes ownership and
-  summary parsing; run 48808132381 is registered with Watch Guard to revalidate.
+  Run 48806246930 confirmed the startup-splash tests belong to app-leaf and
+  proved the ignored GPU replay passes on lavapipe, while exposing a summary
+  counter bug. Commit `7055b83246` fixed ownership and parsing; run 48808132381
+  passed the corrected app-leaf/frontend/render groups. Its GPU replay used the
+  host merged path. Commit `b48e31c55a` forces the Android split snapshot path
+  for the exact GPU test; run 48809383354 is validating that route.
 - Next: consume the Watch Guard result for 48809383354. If the Android split
   pass and focused configurations pass, dispatch the full signed B105 candidate
   workflow. Publish to `testing` only; verify APK identity,
