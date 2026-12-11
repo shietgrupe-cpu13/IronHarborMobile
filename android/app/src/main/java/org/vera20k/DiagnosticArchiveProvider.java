@@ -2,6 +2,9 @@ package org.vera20k;
 
 import android.content.ContentProvider;
 import android.content.ContentValues;
+import android.content.ClipData;
+import android.content.Context;
+import android.content.Intent;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
@@ -20,6 +23,20 @@ public final class DiagnosticArchiveProvider extends ContentProvider {
                 .appendPath("diagnostics")
                 .appendPath(archive.getName())
                 .build();
+    }
+
+    /** Build the chooser intent with grants on both the payload and chooser. */
+    static Intent shareChooserIntent(Context context, File archive) {
+        Uri uri = uriFor(context, archive);
+        Intent send = new Intent(Intent.ACTION_SEND)
+                .setType("application/zip")
+                .putExtra(Intent.EXTRA_STREAM, uri)
+                .putExtra(Intent.EXTRA_TITLE, archive.getName())
+                .setClipData(ClipData.newUri(context.getContentResolver(), archive.getName(), uri))
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        Intent chooser = Intent.createChooser(send, "Share IronHarbor Diagnostics ZIP");
+        chooser.setClipData(send.getClipData());
+        return chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
     }
 
     @Override

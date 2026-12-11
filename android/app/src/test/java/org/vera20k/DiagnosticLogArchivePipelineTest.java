@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.Intent;
 import androidx.test.core.app.ApplicationProvider;
 import java.io.File;
 import java.io.InputStream;
@@ -114,6 +115,36 @@ public class DiagnosticLogArchivePipelineTest {
         try (InputStream input = app.getContentResolver().openInputStream(uri)) {
             assertNotNull(input);
             assertArrayEquals(payload, input.readAllBytes());
+        } finally {
+            assertTrue(archive.delete());
+        }
+    }
+
+    @Test public void shareChooserCarriesZipStreamClipAndReadGrants() throws Exception {
+        Context app = ApplicationProvider.getApplicationContext();
+        String name = "full-diagnostics-123-456.zip";
+        File exports = new File(app.getFilesDir(), "diagnostic-exports");
+        assertTrue(exports.isDirectory() || exports.mkdirs());
+        File archive = new File(exports, name);
+        Files.write(archive.toPath(), new byte[] {0});
+        try {
+            Intent chooser = DiagnosticArchiveProvider.shareChooserIntent(app, archive);
+            Intent send = chooser.getParcelableExtra(Intent.EXTRA_INTENT);
+
+            assertNotNull(send);
+            assertEquals(Intent.ACTION_CHOOSER, chooser.getAction());
+            assertEquals(Intent.ACTION_SEND, send.getAction());
+            assertEquals("application/zip", send.getType());
+            assertEquals(name, send.getStringExtra(Intent.EXTRA_TITLE));
+            Uri uri = (Uri) send.getParcelableExtra(Intent.EXTRA_STREAM);
+            assertNotNull(uri);
+            assertEquals(DiagnosticArchiveProvider.uriFor(app, archive), uri);
+            assertNotNull(send.getClipData());
+            assertEquals(uri, send.getClipData().getItemAt(0).getUri());
+            assertNotNull(chooser.getClipData());
+            assertEquals(uri, chooser.getClipData().getItemAt(0).getUri());
+            assertTrue((send.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0);
+            assertTrue((chooser.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0);
         } finally {
             assertTrue(archive.delete());
         }
