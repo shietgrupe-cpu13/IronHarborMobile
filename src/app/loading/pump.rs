@@ -11,6 +11,11 @@
 //! in the private `tests` child.
 
 mod screen;
+
+fn campaign_chrome_suppressed(background_name: Option<&str>, atlas_available: bool) -> bool {
+    background_name.is_some_and(|name| name.is_empty() || !atlas_available)
+}
+
 use super::render;
 pub(crate) use super::progress_state::{
     EarlyCountryLoading, FALLBACK_BACKING_RGB, FALLBACK_PROGRESS_RAMP, FTOL_EPSILON,
@@ -2861,7 +2866,10 @@ pub(crate) fn ensure_native_loading_atlas(
             &presentation.background_name,
             &presentation.background_palette_name,
         );
-        if atlas.is_none() && !presentation.background_name.is_empty() {
+        if campaign_chrome_suppressed(
+            Some(&presentation.background_name),
+            atlas.is_some(),
+        ) && !presentation.background_name.is_empty() {
             // Original DrawLoading5535C1/5535C7 leaves a missing Convert null
             // and skips only the background; the mission still loads. A mod
             // that names art it does not ship must not abort the campaign.

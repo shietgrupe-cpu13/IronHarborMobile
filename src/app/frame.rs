@@ -11,6 +11,7 @@ use super::input::precedence::{ModalPage, ScreenPage};
 use super::loading::transitions;
 use super::match_runtime::frame_pacer::{LocalFramePacer, MotionInterval};
 use super::match_runtime::redraw_gate::ProbeVerdict;
+use super::match_runtime::sim_tick_driver;
 use super::match_runtime::state::MatchState;
 use super::persistence::options_profile::RetailOptionsProfile;
 use super::presentation::state::MatchPresentationState;
@@ -1067,8 +1068,8 @@ impl App {
             scenario_now_ms,
         );
         let rules_source = crate::app::shell_rules::RulesSource::of(
-            state.frontend.shell_route,
-            &state.frontend.screen,
+            state.frontend.chrome.shell_route(),
+            state.frontend.chrome.screen(),
         );
         crate::app::commander_feedback::service(
             &state.renderer,
@@ -1759,8 +1760,8 @@ impl App {
             &state.config,
             &state.renderer,
             &state.diag,
-            &state.frontend,
-            &mut state.match_state,
+            state.frontend.presentation_view(state.match_state.session_mode()),
+            &mut state.match_state.presentation_mut(),
             rules_source,
             &state.shell_rules,
             &state.strings,
@@ -1986,7 +1987,8 @@ impl App {
         // for them, so their pictures never depend on worker timing.
         crate::app::presentation::entity_atlases::publish_entity_atlas_growth(
             &state.renderer,
-            &mut state.match_state,
+            &state.match_state.sim_runtime,
+            &mut state.match_state.match_presentation,
             &state.process_assets,
             shell_capture.is_some() || hidden_run.is_some(),
         );
@@ -2041,6 +2043,7 @@ impl App {
                     && state
                         .match_state
                         .match_presentation
+                        .effects()
                         .unit_motion()
                         .needs_redraw(motion_frame, phase),
             )
@@ -3065,7 +3068,7 @@ impl App {
             GameScreen::InGame => {
                 // Sample after acquiring the surface: VSync may have waited
                 // nearly a refresh since the probe judged the picture.
-                state.match_state.match_presentation.unit_motion_mut().begin_draw(
+                state.match_state.match_presentation.effects_mut().unit_motion_mut().begin_draw(
                     motion_frame,
                     motion_clock.map(|span| span.fraction(Instant::now())),
                     state.match_state.input.zoom_level(),
@@ -3087,6 +3090,7 @@ impl App {
                 state
                     .match_state
                     .match_presentation
+                    .effects_mut()
                     .chrono_screen_mut()
                     .before_frame(
                         &state.renderer.gpu,
@@ -3097,7 +3101,7 @@ impl App {
                 let times = render::GameRenderTimes {
                     radar_ms: crate::app::diagnostics::state::radar_presentation_ms(
                         &state.diag,
-                        &state.match_state,
+                        state.match_state.sim_runtime.committed_tick(),
                     ),
                     tooltip_ms,
                     message_ms,
@@ -3445,17 +3449,10 @@ impl App {
             }
         }
         let overlay_now = crate::util::time::Instant::now();
-        let (match_panel, sim_cpu) = if state.renderer.performance_overlay.is_visible() {
-            let collect_sample = state.renderer.performance_overlay.sample_due(overlay_now);
+        let (collect_sample, sim_cpu) = if state.renderer.performance_overlay.is_visible() {
+            let collect_sample = state.renderer.performance_overlay.readings_due(overlay_now);
             (
-                performance_match_panel(
-                    &state.platform,
-                    &state.renderer,
-                    state.frontend.chrome.screen(),
-                    &state.match_state,
-                    &state.settings,
-                    collect_sample,
-                ),
+                collect_sample,
                 if collect_sample {
                     state.match_state.sim_runtime.simulation_thread_cpu()
                 } else {
@@ -3463,18 +3460,26 @@ impl App {
                 },
             )
         } else {
-            (None, std::time::Duration::ZERO)
+            (false, std::time::Duration::ZERO)
         };
-        let match_panel = if state.frontend.screen == GameScreen::InGame {
+        let mut sample_match = || {
+            collect_sample.then(|| {
+                performance_match_sample(
+                    &state.match_state.sim_runtime,
+                    state.platform.frame_pacer.loop_counts(),
+                )
+            }).flatten()
+        };
+        let match_panel = if *state.frontend.chrome.screen() == GameScreen::InGame {
             let (x, y, width, _) = crate::app::input::camera::tactical_viewport_px(
                 &state.platform,
                 &state.renderer,
-                &state.frontend.screen,
+                state.frontend.chrome.screen(),
                 state.match_state.match_presentation.sidebar_layout_spec(),
                 &state.settings,
             );
             let (scale, origin) = state.renderer
-                .tactical_zoom(&state.frontend.screen)
+                .tactical_zoom(state.frontend.chrome.screen())
                 .map_or((1.0, (0, 0)), |zoom| {
                     (zoom.percent as f32 / 100.0, zoom.origin)
                 });
@@ -3482,7 +3487,7 @@ impl App {
             let (left, top) = {
                 let window = state.platform.window.inner_size();
                 let (_, dy) = crate::util::display_insets::frame_offset(
-                    state.renderer.render_size(&state.frontend.screen),
+                    state.renderer.render_size(state.frontend.chrome.screen()),
                     (window.width, window.height),
                 );
                 let lane = state.match_state.match_presentation.message_list.x() as f32;
@@ -3762,6 +3767,7 @@ impl App {
             state
                 .match_state
                 .match_presentation
+                .effects_mut()
                 .unit_motion_mut()
                 .commit_presented();
             if state.external_launch.progress().frame_cost.is_some() {
@@ -3783,7 +3789,7 @@ impl App {
                 state.external_launch.count_cost(
                     crate::app::spawn_frame_cost::Sample::Battlefield {
                         at: presented_at,
-                        motion: state.match_state.match_presentation.unit_motion(),
+                        motion: state.match_state.match_presentation.effects().unit_motion(),
                         buffered: state.renderer.unit_frame.buffered_draws(),
                         population: &population,
                     },
@@ -3792,6 +3798,7 @@ impl App {
             state
                 .match_state
                 .match_presentation
+                .effects_mut()
                 .outcome_banner_presentation_mut()
                 .record_presented(render_output.rendered_verdict);
         }
@@ -4048,7 +4055,7 @@ impl App {
                         rules,
                         crate::app::shell_rules::active_overlays(
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         &state.process_assets,
                         &state.settings,
@@ -4095,6 +4102,31 @@ impl App {
         );
 
         Ok(FrameRenderOutcome::Presented)
+    }
+}
+
+/// Once per presented frame: update the panel's simulation rate without
+/// advancing the simulation. Captures and paused/frozen windows read zero.
+fn observe_performance_simulation(
+    overlay: &crate::app::diagnostics::performance_overlay::PerformanceOverlay,
+    platform: &crate::app::PlatformState,
+    screen: &GameScreen,
+    match_state: &crate::app::match_runtime::state::MatchState,
+    exact_capture: bool,
+) {
+    if *screen != GameScreen::InGame {
+        overlay.clear_simulation_rate();
+        return;
+    }
+    let held = exact_capture
+        || match_state.presentation_paused(screen)
+        || crate::app::state::focus_freeze_active(platform, match_state);
+    if let Some(runtime) = match_state.sim_runtime.runtime() {
+        overlay.observe_simulation_frame(
+            runtime.simulation.session().binary_frame(),
+            crate::app::match_runtime::frame_pacer::wall_clock_ms() as u32,
+            held,
+        );
     }
 }
 

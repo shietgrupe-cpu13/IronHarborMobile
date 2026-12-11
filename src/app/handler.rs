@@ -14,7 +14,6 @@ use super::input::precedence::{InputLayer, ModalPage, ScreenPage};
 use super::input::state::MatchInputState;
 use super::match_runtime::state::MatchState;
 use super::persistence::options_profile::RetailOptionsProfile;
-use super::presentation::state::MatchPresentationState;
 use super::process_assets::ProcessAssets;
 use super::renderer_state::RendererState;
 use super::saved_games_page::SavedGamesPage;
@@ -348,7 +347,7 @@ impl App {
         platform: &mut PlatformState,
         config: &crate::app::config::Config,
         frontend: &mut FrontendState,
-        presentation: &mut MatchPresentationState,
+        match_state: &mut MatchState,
         settings: &mut RetailOptionsProfile,
     ) {
         if platform.capture.running() {
@@ -364,7 +363,7 @@ impl App {
         if let Some(dialog) = frontend.main_menu.options_dialog_mut() {
             dialog.sync_full_screen(full_screen);
         }
-        if let Some(page) = presentation.options_page.as_mut() {
+        if let Some(page) = match_state.menus.options_page_mut() {
             page.dialog.sync_full_screen(full_screen);
         }
         super::shell_menu::shell_menu_follow_full_screen(
@@ -999,22 +998,25 @@ impl App {
             && let PhysicalKey::Code(code) = event.physical_key
             && match_state.input.planning().owns_key(code)
         {
-            crate::app::input::planning_mode::key_edge(
+            let (input, mut bus, match_audio, _) = match_state.planning_ctx(
                 platform,
                 renderer,
                 diag,
                 frontend,
-                match_state,
                 rules_source,
                 shell_rules,
-                strings,
                 settings,
+            );
+            crate::app::input::planning_mode::key_edge(
+                input,
+                &mut bus,
+                match_audio,
+                strings,
                 crate::app::input::hotkeys::HotkeyResolution::Unhandled,
                 code,
                 event.state,
                 event.repeat,
             );
-            match_state.input.release_held_key(code);
             return true;
         }
         // VERA's every-screen keys, as the Keyboard page's VERA section
@@ -2299,9 +2301,8 @@ impl App {
             ScreenPage::InGameShell(_)
                 if state
                     .match_state
-                    .match_presentation
-                    .options_page
-                    .as_ref()
+                    .menus
+                    .options_page()
                     .is_some_and(|page| page.dialog.shell_list_open()) =>
             {
                 let rules_source = crate::app::shell_rules::RulesSource::of(
@@ -2769,7 +2770,7 @@ fn pump_android_hud(app: &mut App) {
         let Some(state) = app.state.as_mut() else {
             continue;
         };
-        if state.frontend.screen == GameScreen::InGame && !state.match_state.paused() {
+        if *state.frontend.chrome.screen() == GameScreen::InGame && !state.match_state.paused() {
             crate::app::input_driver::handle_android_hud_control_group(state, group, held);
             state.platform.window.request_redraw();
         }
@@ -2882,6 +2883,7 @@ impl ApplicationHandler for App {
             self.spawn_request
                 .as_ref()
                 .and_then(crate::app::frontend::cncnet_spawn::SpawnRequest::room_ra2_mode),
+            crate::app::app_bundle::own_game_folder(),
         );
         let result = if capture_dimensions.is_some() {
             result.and_then(super::initialize::InitializationStep::finish_synchronously)
@@ -3357,7 +3359,7 @@ impl ApplicationHandler for App {
                             );
                             let modifiers = state.match_state.input.hotkey_modifiers();
                             crate::app::ui_modules::key_unused(
-                                state,
+                                &mut state.match_state.ui_modules,
                                 key,
                                 event.location,
                                 modifiers,
@@ -3769,8 +3771,8 @@ impl ApplicationHandler for App {
                         &state.platform,
                         &mut state.renderer,
                         &state.diag,
-                        state.frontend.presentation_view(state.match_state.session_mode()),
-                        &mut state.match_state.presentation_mut(),
+                        &mut state.frontend,
+                        &mut state.match_state,
                         rules_source,
                         &state.shell_rules,
                         &state.process_assets,
@@ -3798,8 +3800,8 @@ impl ApplicationHandler for App {
                         &state.platform,
                         &mut state.renderer,
                         &state.diag,
-                        &mut state.frontend,
-                        &mut state.match_state,
+                        state.frontend.presentation_view(state.match_state.session_mode()),
+                        &mut state.match_state.presentation_mut(),
                         rules_source,
                         &state.shell_rules,
                         &state.process_assets,
@@ -4204,7 +4206,7 @@ impl ApplicationHandler for App {
                 &mut state.platform,
                 &state.config,
                 &mut state.frontend,
-                &mut state.match_state.match_presentation,
+                &mut state.match_state,
                 &mut state.settings,
             );
             // cursor lock: the OS drops the clip on focus loss /

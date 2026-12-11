@@ -502,7 +502,7 @@ impl App {
             .as_ref()
             .map(|config| config.ini.clone())
             .unwrap_or_default();
-        let base_ini = if mods.active.is_none() {
+        let base_ini = if mods.active().is_none() {
             crate::app::mods::sanitize_vanilla_ini(
                 &raw_ini,
                 game_config.as_ref().map(|config| config.paths.ra2_dir.as_path()),
@@ -521,7 +521,7 @@ impl App {
             true,
             format_args!(
                 "mod={} ares={}",
-                mods.active.as_ref().map_or("Vanilla", |m| m.folder.as_str()),
+                mods.active().map_or("Vanilla", |m| m.folder.as_str()),
                 ares_setting.ini_value()
             ),
         );
@@ -1630,15 +1630,15 @@ impl App {
                     state.process_assets.has_native_rules(),
                     external_launch || *state.frontend.chrome.screen() != GameScreen::MainMenu,
                 );
-                let startup_ready = state.frontend.main_menu_shell_error.is_none()
+                let startup_ready = state.frontend.main_menu.shell_error().is_none()
                     && state.shell_rules.rules().is_some();
                 if startup_ready {
                     android_timer.finish("engine_initialization", true, format_args!("ready"));
                 } else {
                     let reason = state
                         .frontend
-                        .main_menu_shell_error
-                        .as_deref()
+                        .main_menu
+                        .shell_error()
                         .unwrap_or("rules unavailable");
                     android_timer.finish(
                         "engine_initialization",
