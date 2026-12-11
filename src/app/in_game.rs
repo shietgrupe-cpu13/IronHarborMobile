@@ -17,7 +17,7 @@ use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::state::MatchPresentationState;
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
-use crate::app::shell_movies_credits::MovieReturn;
+use crate::app::shell_driver::MovieReturn;
 use crate::app::strings::Strings;
 use crate::app::ui_sound::{UiSounds, play_ui_sounds};
 use crate::ui::shell::controller::DialogController;
@@ -67,7 +67,7 @@ impl App {
                 .reset_campaign_mission_counter_on_shell_exit();
         }
         Self::retire_running_scenario(state);
-        state.frontend.screen = GameScreen::MainMenu;
+        state.frontend.chrome.set_screen(GameScreen::MainMenu);
         Self::resume_shell_after_match(state);
         log::info!("Returned to the shell");
     }
@@ -93,10 +93,12 @@ impl App {
     /// Quit Game's leave: a frame suspended in Wait_For_Players finishes its
     /// tail before the result-8 return.
     pub(super) fn leave_network_wait_to_main_menu(state: &mut AppState) {
-        crate::app::match_runtime::network_failure::hold_quit_line(
-            &mut state.frontend,
-            &state.match_state,
-        );
+        if let Some(line) = crate::app::match_runtime::network_failure::quit_problem_line(
+            state.match_state.session_mode(),
+            state.match_state.live_network.as_ref(),
+        ) {
+            crate::app::shell_wol::hold_problem_line(state.frontend.wol.as_mut(), line);
+        }
         if state
             .match_state
             .sim_runtime
@@ -126,11 +128,11 @@ impl App {
             &state.match_state,
             super::external_launch::ExternalMatchResult::Quit,
         );
-        state.match_state.input.planning.reset();
+        state.match_state.input.planning_mut().reset();
         let wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
         let rules_source = crate::app::shell_rules::RulesSource::of(
-            state.frontend.shell_route,
-            &state.frontend.screen,
+            state.frontend.chrome.shell_route(),
+            state.frontend.chrome.screen(),
         );
         let frontend_view = state
             .frontend
@@ -151,7 +153,7 @@ impl App {
         );
         crate::app::commander_feedback::retire(&mut state.match_state.match_presentation);
         crate::app::chrono_screen::retire(
-            &state.frontend.screen,
+            state.frontend.chrome.screen(),
             &mut state.match_state.presentation_mut(),
             &mut state.audio,
             wall_ms,
@@ -164,17 +166,12 @@ impl App {
             // Source: original gamemd.exe instructions.
             runtime.simulation.retire_scenario_started();
         }
-        state.match_state.scenario_restart_requested = false;
-        state.match_state.debug_pause = false;
-        // The pre-match hold belongs to the match that took it; the next one
-        // must not inherit it.
-        state.match_state.spectate_hold = false;
-        state.match_state.spectate_pause = false;
+        state.match_state.control.clear_match_pauses();
         let rules_source = crate::app::shell_rules::RulesSource::of(
-            state.frontend.shell_route,
-            &state.frontend.screen,
+            state.frontend.chrome.shell_route(),
+            state.frontend.chrome.screen(),
         );
-        crate::app::input::pause_menu::on_match_end(
+        crate::app::menus_driver::close_pause_menu(
             &mut state.platform,
             &state.config,
             &state.renderer,
@@ -190,6 +187,7 @@ impl App {
             &mut state.audio,
             &state.persistence,
             &mut state.settings,
+            false,
         );
         state.match_state.menus.set_options_page_category(None);
         state.match_state.menus.set_in_game_menu(crate::ui::pause_menu::InGameMenuState::Closed);
@@ -211,7 +209,7 @@ impl App {
         // Persist the deterministic diagnostic log before leaving the scenario.
         // Runtime and presentation resources remain retained in the shell.
         let _ = crate::app::match_runtime::sim_tick_driver::flush_replay_log(state);
-        state.match_state.frame_stopped = false;
+        state.match_state.control.set_frame_stopped(false);
         if !state.match_state.match_diagnostics.is_replay_playback() {
             Self::capture_returned_multiplayer_scenario(
                 &mut state.frontend,
@@ -278,7 +276,7 @@ impl App {
         Self::retire_running_scenario(state);
         // No tactical frame runs again: the Intro/Brief movie or loading owns
         // the screen until the restarted mission is installed.
-        state.frontend.screen = GameScreen::MainMenu;
+        state.frontend.chrome.set_screen(GameScreen::MainMenu);
         Self::start_campaign_scenario(
             state,
             crate::app::loading::pump::LoadingRequest::campaign(startup),
@@ -292,7 +290,7 @@ impl App {
         if Self::house_outcome_wait_pending(&state.match_state.sim_runtime) {
             return;
         }
-        if !std::mem::take(&mut state.match_state.scenario_restart_requested) {
+        if !state.match_state.control.take_scenario_restart_requested() {
             return;
         }
         let outcome_ready = Self::local_outcome_exit_ready(&state.match_state);
@@ -373,10 +371,10 @@ impl App {
         }
         match_state.input.clear_held_keys();
         // VERA formation line: its held key's release may never arrive.
-        match_state.input.formation_line.clear_key();
+        match_state.input.formation_line_mut().clear_key();
         match_state.input.clear_hotkey_modifiers();
         platform.modifiers.release_all();
-        match_state.input.type_select.clear_held();
+        match_state.input.type_select_mut().clear_held();
         let (input, mut bus, match_audio, _) = match_state.planning_ctx(
             platform,
             renderer,
@@ -451,7 +449,7 @@ impl App {
         presentation: &mut MatchPresentationState,
     ) {
         if !platform.focus.movie_activity(None).runs() {
-            frontend.main_menu_movie_clock.pause();
+            frontend.main_menu.movie_clock_mut().pause();
         }
         if let Some(return_to) = movie_player.return_to() {
             let activity = return_to.activity(platform, session);
@@ -522,30 +520,35 @@ impl App {
         use crate::ui::pause_menu::InGameMenuState;
 
         let current = match_state.menus.in_game_menu();
-        if current == InGameMenuState::Menu
-            && (crate::app::input::pause_menu::close_options_list(
-                platform,
-                config,
-                renderer,
-                diag,
-                shell_art,
-                frontend,
-                dialogs,
-                shell_layout,
-                maps,
-                match_state,
-                rules_source,
-                shell_rules,
-                process_assets,
-                strings,
-                audio,
-                persistence,
-                settings,
-            ) || crate::app::input::pause_menu::back_from_options(
-                &mut match_state.menus,
-            ))
-        {
-            return;
+        if current == InGameMenuState::Menu {
+            if let Some(output) =
+                crate::app::input::pause_menu::close_options_list(&mut match_state.menus)
+            {
+                crate::app::menus_driver::apply_pause_menu_options_output(
+                    platform,
+                    config,
+                    renderer,
+                    diag,
+                    shell_art,
+                    frontend,
+                    dialogs,
+                    shell_layout,
+                    maps,
+                    match_state,
+                    rules_source,
+                    shell_rules,
+                    process_assets,
+                    strings,
+                    audio,
+                    persistence,
+                    settings,
+                    output,
+                );
+                return;
+            }
+            if crate::app::input::pause_menu::back_from_options(&mut match_state.menus) {
+                return;
+            }
         }
         Self::enter_in_game_menu_state(
             platform,
@@ -604,7 +607,7 @@ impl App {
             return;
         }
         if previous == InGameMenuState::Menu {
-            crate::app::input::pause_menu::on_close(
+            crate::app::menus_driver::close_pause_menu(
                 platform,
                 config,
                 renderer,
@@ -620,6 +623,7 @@ impl App {
                 audio,
                 persistence,
                 settings,
+                true,
             );
         }
         if !next.is_open() {
@@ -634,11 +638,11 @@ impl App {
             // started: the menu's pages draw with it
             // (`native_in_game_shell_active`), so it is back before anything
             // in this frame reads the open state.
-            Self::ensure_skirmish_shell_chrome(renderer, shell_art, process_assets, settings);
+            super::shell_skirmish::ensure_skirmish_shell_chrome(renderer, shell_art, process_assets, settings);
         }
         if was_open != will_be_open {
             let locked = match_state.is_input_locked();
-            let cursor = &mut match_state.input.cursor_visibility;
+            let cursor = match_state.input.cursor_visibility_mut();
             if will_be_open {
                 cursor.show_for_menus();
             } else {
@@ -698,20 +702,33 @@ impl App {
             crate::app::input::pause_menu::on_open(
                 platform,
                 &renderer.performance_overlay,
-                frontend,
-                match_state,
+                frontend.chrome.shell_route(),
+                &match_state.session,
+                &match_state.sim_runtime,
+                match_state.live_network.as_ref(),
+                &mut match_state.match_presentation,
+                &mut match_state.menus,
                 strings,
                 audio.launcher_audio_available(),
                 settings,
             );
         }
         if next == InGameMenuState::AbortConfirm {
-            crate::app::input::abort::on_open(match_state);
+            let mode = match_state.session_mode();
+            crate::app::input::abort::on_open(
+                &mut match_state.menus,
+                mode,
+                match_state.startup.installed_campaign().is_some(),
+                match_state
+                    .sim_runtime
+                    .runtime()
+                    .map(|runtime| &runtime.simulation),
+            );
         }
 
         // An open modal is the pause (`MatchState::paused`); any transition
         // ends the debug pause.
-        match_state.debug_pause = false;
+        match_state.control.set_debug_pause(false);
         if !next.is_open() {
             // Elapsed modal time must not cause a catch-up frame.
             platform.frame_pacer.reset_for_immediate_frame();
@@ -767,13 +784,7 @@ impl App {
         latch: bool,
         local: Option<&crate::sim::house_state::HouseState>,
     ) -> Option<bool> {
-        let Some(house) = local.filter(|_| uses_match_latch) else {
-            return Some(latch);
-        };
-        if house.has_won() || house.has_lost() || house.is_to_die() {
-            return None;
-        }
-        (latch || house.is_defeated()).then_some(true)
+        crate::app::input::menus_state::state_machine_admission(uses_match_latch, latch, local)
     }
 
     /// Every physical or fallback modal commits through the same state/exit owner.
@@ -868,7 +879,7 @@ impl App {
             ModalOutcome::RestartScenario => {
                 // State machine48CB2E raises8B41C0 and the modal state
                 // returns to 0; the router consumes it on the next pass.
-                match_state.scenario_restart_requested = true;
+                match_state.control.set_scenario_restart_requested(true);
                 Self::enter_in_game_menu_state(
                     platform,
                     config,
@@ -1194,7 +1205,7 @@ impl App {
         );
         crate::app::commander_feedback::retire(&mut match_state.match_presentation);
         crate::app::chrono_screen::retire(
-            &frontend.screen,
+            frontend.chrome.screen(),
             &mut match_state.presentation_mut(),
             audio,
             wall_ms,
@@ -1260,7 +1271,7 @@ impl App {
             .is_some_and(|runtime| !runtime.simulation.session().uses_campaign_world())
             && match_state.live_network.is_none()
             && !crate::app::cooperative_round::applies(match_state)
-            && !match_state.map_basic.skip_score.unwrap_or(false);
+            && !match_state.map_meta.basic().skip_score.unwrap_or(false);
         if !eligible {
             return None;
         }
@@ -1339,7 +1350,7 @@ impl App {
         );
         crate::app::commander_feedback::retire(&mut match_state.match_presentation);
         crate::app::chrono_screen::retire(
-            &frontend.screen,
+            frontend.chrome.screen(),
             &mut match_state.presentation_mut(),
             audio,
             wall_ms,
@@ -1412,7 +1423,7 @@ impl App {
         let movie = state.process_assets.native_rules().and_then(|rules| {
             crate::app::campaign_victory::win_movie(
                 &destination,
-                &state.match_state.map_basic,
+                state.match_state.map_meta.basic(),
                 rules.movies(),
             )
             .map(str::to_owned)
@@ -1420,11 +1431,11 @@ impl App {
         if let Some(movie) = movie {
             // Keep the stopped world and its campaign identity until the movie
             // returns. The shared movie presenter runs on the shell screen.
-            state.frontend.screen = GameScreen::MainMenu;
+            state.frontend.chrome.set_screen(GameScreen::MainMenu);
             Self::start_fullscreen_movie(
                 state,
                 &movie,
-                crate::app::shell_movies_credits::MovieReturn::CampaignResult(Box::new(
+                crate::app::shell_driver::MovieReturn::CampaignResult(Box::new(
                     destination,
                 )),
             );
@@ -1452,10 +1463,13 @@ impl App {
                 )
                 .then(|| crate::app::match_runtime::sim_tick_driver::flush_replay_log(state))
                 .flatten();
-                Self::open_score_page(
+                super::shell_main_menu::open_score_page(
                     &state.renderer,
                     &mut state.shell_art,
-                    &mut state.frontend,
+                    &mut state.frontend.chrome,
+                    &mut state.frontend.main_menu,
+                    &mut state.frontend.scores,
+                    &mut state.frontend.replays,
                     &mut state.dialogs,
                     &state.shell_layout,
                     &state.process_assets,
@@ -1471,9 +1485,10 @@ impl App {
                 detail,
                 model,
             } => {
-                Self::open_campaign_score_page(
+                super::shell_main_menu::open_campaign_score_page(
                     &state.renderer,
-                    &mut state.frontend,
+                    &mut state.frontend.chrome,
+                    &mut state.frontend.scores,
                     &mut state.dialogs,
                     &state.shell_layout,
                     &state.process_assets,

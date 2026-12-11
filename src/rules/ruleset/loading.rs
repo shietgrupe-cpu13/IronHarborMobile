@@ -303,8 +303,8 @@ impl RuleSet {
         #[cfg(feature = "phobos")]
         {
             rules.general.timer_blink_color_scheme = processed.timer_blink_color_scheme();
-            rules.general.missing_cameo = processed.missing_cameo().to_owned();
         }
+        rules.general.missing_cameo = processed.missing_cameo().to_owned();
         let (drop_zone_anim, drop_zone_radius) = processed.drop_zone_controls();
         rules.general.drop_zone_anim = drop_zone_anim.map(str::to_owned);
         rules.general.drop_zone_radius = drop_zone_radius;
@@ -1687,6 +1687,18 @@ impl RuleSet {
                 })
             })
             .collect();
+        let side_weeds_counter: Vec<crate::rules::phobos_weeds_counter::WeedsCounterSideSettings> =
+            country_side_registry
+                .side_ids
+                .iter()
+                .map(|name| {
+                    ini.section(name)
+                    .map(
+                        crate::rules::phobos_weeds_counter::WeedsCounterSideSettings::from_section,
+                    )
+                    .unwrap_or_default()
+                })
+                .collect();
         let sw_sidebar = crate::rules::phobos_sw_sidebar::SuperWeaponSidebarGlobals::from_ini(ini);
         #[cfg(feature = "phobos")]
         let selection_flash =
@@ -2102,6 +2114,7 @@ impl RuleSet {
             ),
             #[cfg(feature = "phobos")]
             side_gdi_positions,
+            side_weeds_counter,
             sw_sidebar,
             #[cfg(feature = "phobos")]
             selection_flash,

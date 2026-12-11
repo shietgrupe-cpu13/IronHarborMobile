@@ -275,7 +275,7 @@ fn prepare_save<'a>(
         .runtime()
         .ok_or(SaveCommandError::MissingSimulation)?;
     let map_hash = match_state
-        .loaded_map_hash
+        .map_meta.hash()
         .ok_or(SaveCommandError::MissingMapHash)?;
     let sim = &runtime.simulation;
     let now = crate::util::time::SystemTime::now()
@@ -316,8 +316,7 @@ fn prepare_save<'a>(
         .ok_or(SaveCommandError::MissingResources("terrain template"))?
         .capture_saved_template()?;
     let source = match_state
-        .loaded_map_source
-        .as_ref()
+        .map_meta.source()
         .ok_or(SaveCommandError::MissingResources("map source"))?;
     let presentation = &match_state.match_presentation;
     let mut local_view = match_state.input.capture_saved_local_view(
@@ -352,8 +351,8 @@ fn prepare_save<'a>(
     let map = crate::sim::snapshot::scenario_resources::SavedMapMetadata::capture(
         map_hash,
         source,
-        &match_state.map_basic,
-        &match_state.map_ranking,
+        match_state.map_meta.basic(),
+        match_state.map_meta.ranking(),
         &match_state.campaign_names,
         presentation.map_view().terrain_objects(),
         presentation.colors().house_roster(),
@@ -550,53 +549,19 @@ pub(crate) fn poll_autosave(
         .mark_saved(crate::util::time::Instant::now(), frame);
 }
 
-/// The GameSpeed part of `OptionsClass__ApplyFromInGameDialog @ 0x004E1DE0`:
-/// in a match, the accepted `in_game_options.game_speed` becomes the local
-/// house's speed event, and the frame pacer reads the simulation's speed once
-/// that executes. The in-game menu's Game Controls page applies its slider
-/// through this too.
-pub(crate) fn apply_in_game_speed(match_state: &mut crate::app::match_runtime::state::MatchState) {
-    if match_state.sim_runtime.is_installed() {
-        let owner = crate::app::input::commands::preferred_local_owner_name(&match_state.sim_runtime);
-        let speed = u8::try_from(match_state.match_presentation.in_game_options().game_speed).ok();
-        let command = speed.and_then(|speed| {
-            super::options::in_game_speed_command(
-                &match_state.sim_runtime.runtime().unwrap().simulation,
-                speed,
-            )
-        });
-        if let Some(command) = command
-            && owner
-                .as_deref()
-                .and_then(|owner| match_state.try_schedule_command(owner, command))
-                .is_none()
-        {
-            log::warn!(
-                "In-game Options could not queue GameSpeed={} for the local house",
-                match_state.match_presentation.in_game_options().game_speed
-            );
-        }
-        // Native network Options retains the old speed when its OutList
-        // insertion fails. Reflect only the accepted pending/current value.
-        crate::app::loading::transitions::sync_in_game_options_speed_from_sim(match_state);
-    }
-}
-
 /// Called before ordinary frame service; the retained browser owns failure UI.
 pub(crate) fn pump_saved_game_load(state: &mut AppState) -> Option<bool> {
     let mut pending = state.persistence.pending_load.take()?;
     let Some(path) = pending.advance(|| {
         let rules_source = crate::app::shell_rules::RulesSource::of(
-            state.frontend.shell_route,
-            &state.frontend.screen,
+            state.frontend.chrome.shell_route(),
+            state.frontend.chrome.screen(),
         );
         match crate::app::loading::pump::present_saved_game_loading(
             &mut state.platform,
             &mut state.renderer,
             &mut state.shell_art,
             &mut state.frontend,
-            &state.movie_player,
-            &state.movies,
             &state.dialogs,
             &state.shell_layout,
             &mut state.match_state,
@@ -621,12 +586,12 @@ pub(crate) fn pump_saved_game_load(state: &mut AppState) -> Option<bool> {
         state.platform.window.request_redraw();
         return Some(presented);
     };
-    let from_menu = state.frontend.screen == crate::ui::game_screen::GameScreen::MainMenu;
+    let from_menu = *state.frontend.chrome.screen() == crate::ui::game_screen::GameScreen::MainMenu;
     let from_browser = state.match_state.menus.saved_game_browser().is_some();
     let result = restore_save_file(state, path);
     if from_menu {
-        crate::app::App::finish_load_saved_game_from_menu(
-            &state.frontend.screen,
+        crate::app::shell_load_saved_game::finish_load_saved_game_from_menu(
+            state.frontend.chrome.screen(),
             &mut state.saved_games,
             &mut state.match_state.menus,
             &state.strings,
@@ -635,8 +600,8 @@ pub(crate) fn pump_saved_game_load(state: &mut AppState) -> Option<bool> {
         );
     } else if from_browser {
         let rules_source = crate::app::shell_rules::RulesSource::of(
-            state.frontend.shell_route,
-            &state.frontend.screen,
+            state.frontend.chrome.shell_route(),
+            state.frontend.chrome.screen(),
         );
         crate::app::App::finish_saved_game_load(
             &mut state.platform,
@@ -676,16 +641,14 @@ pub(crate) fn try_load_save_file(
     path: &Path,
 ) -> Result<(), crate::app::persistence::PreparedLoadError> {
     let rules_source = crate::app::shell_rules::RulesSource::of(
-        state.frontend.shell_route,
-        &state.frontend.screen,
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
     );
     if let Err(error) = crate::app::loading::pump::present_saved_game_loading(
         &mut state.platform,
         &mut state.renderer,
         &mut state.shell_art,
         &mut state.frontend,
-        &state.movie_player,
-        &state.movies,
         &state.dialogs,
         &state.shell_layout,
         &mut state.match_state,
@@ -719,13 +682,13 @@ fn restore_save_file(
         wall_ms,
     );
     crate::app::chrono_screen::retire(
-        &state.frontend.screen,
+        state.frontend.chrome.screen(),
         &mut state.match_state.presentation_mut(),
         &mut state.audio,
         wall_ms,
     );
     use crate::app::persistence::{PreparedLoadError, PreparedSavedGame, SavedGamePreparationView};
-    let from_menu = state.frontend.screen == crate::ui::game_screen::GameScreen::MainMenu;
+    let from_menu = *state.frontend.chrome.screen() == crate::ui::game_screen::GameScreen::MainMenu;
     let Some(mut assets) = state.process_assets.lease_for_loading() else {
         return Err(PreparedLoadError::Resources(
             "retail assets are unavailable".into(),
