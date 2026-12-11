@@ -460,6 +460,17 @@ jobs:
           PY
           echo "reuse=true" >> "$GITHUB_OUTPUT"
           echo "Verified grouped regression artifacts reused from ${{ inputs.regression_resume_run_id }}." >> "$GITHUB_STEP_SUMMARY"
+
+  launcher-tests:
+    name: Android launcher tests
+    needs: prepare
+    if: needs.prepare.outputs.validate == 'true' && (inputs.validation_only != true || inputs.test_only == true) && needs.prepare.outputs.remainder_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      SOURCE_CHANGED: ${{ needs.prepare.outputs.changed }}
+    steps:
       - name: Check out frozen base revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
