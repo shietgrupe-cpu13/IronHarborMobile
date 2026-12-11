@@ -458,7 +458,7 @@ pub fn resources_for(
 
 /// Prevent a stale global Mental Omega INI profile from breaking Vanilla
 /// startup when `rulesmo.ini` is not present in the base game directory.
-pub(crate) fn sanitize_vanilla_ini(
+pub fn sanitize_vanilla_ini(
     base: &crate::util::ini_roots::IniRootConfig,
     game_dir: Option<&std::path::Path>,
 ) -> crate::util::ini_roots::IniRootConfig {

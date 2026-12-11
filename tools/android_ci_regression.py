@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from difflib import get_close_matches
 import hashlib
 import json
 import os
@@ -70,9 +71,11 @@ def main() -> int:
     ).stdout
     test_names = [line.split(":", 1)[0] for line in discovered.splitlines() if line.endswith(": test")]
     failures = []
+    unmatched = []
     for index, filter_text in enumerate(filters, 1):
         if not any(filter_text in name for name in test_names):
             failures.append(f"filter matched no discovered test: {filter_text}")
+            unmatched.append(filter_text)
             continue
         log.append(f"\n=== Regression filter {index}/{len(filters)}: {filter_text} ===\n")
         started = time.monotonic()
@@ -95,6 +98,11 @@ def main() -> int:
     if failures:
         print("\n".join(line for line in complete.splitlines()
                           if line.startswith(("=== Regression", "test result:", "FILTER_WALL_SECONDS"))))
+        print(f"TEST_DISCOVERY_COUNT {len(test_names)}", file=sys.stderr)
+        for filter_text in unmatched:
+            closest = get_close_matches(filter_text, test_names, n=3, cutoff=0.18)
+            print(f"UNMATCHED_FILTER {filter_text}; nearest discovered tests: {closest or 'none'}",
+                  file=sys.stderr)
         print("Failed filters: " + ", ".join(failures), file=sys.stderr)
         return 1
     print(f"Compiled {package} once and passed {len(filters)} filters using one test executable.")

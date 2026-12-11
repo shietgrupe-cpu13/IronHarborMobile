@@ -72,10 +72,20 @@ fn performance_match_sample(
     host: &crate::app::match_runtime::sim_host::SimHost,
     loop_counts: crate::app::match_runtime::frame_pacer::LoopCounts,
 ) -> Option<crate::app::diagnostics::performance_overlay::MatchSample> {
-    let frame = host.frame()?;
-    let profile = host.runtime()?.simulation.frame_profile().totals_ns();
+    let runtime = host.runtime()?;
+    let simulation = &runtime.simulation;
+    let units = simulation
+        .entities()
+        .values()
+        .filter(|object| {
+            object.category() != crate::map::entities::EntityCategory::Structure
+                && object.is_object_alive()
+                && !object.in_limbo()
+        })
+        .count();
+    let profile = simulation.frame_profile().totals_ns();
     Some(crate::app::diagnostics::performance_overlay::MatchSample {
-        units: frame.objects().len() - frame.structures().len(),
+        units,
         profile,
         loop_counts,
     })
@@ -138,7 +148,7 @@ fn shake_central_rect(
         settings,
         renderer,
         screen,
-        &presentation.sidebar_layout_spec,
+        presentation.sidebar_layout_spec(),
     );
     let (_, _, tactical_width, _) = sidebar_frame.tactical_rect();
     let (central_source_x, central_source_width) = (
@@ -994,7 +1004,7 @@ impl App {
                 state.frontend.shell_route,
                 &state.frontend.screen,
             );
-            let pass = crate::app::match_runtime::network_match::service_wait(
+            let pass = crate::app::match_runtime::network_match_driver::service_wait(
                 &state.platform,
                 &state.renderer,
                 &state.diag,
@@ -1172,7 +1182,7 @@ impl App {
         movie_player: &MoviePlayer<MovieReturn>,
         match_state: &MatchState,
     ) -> bool {
-        crate::app::match_runtime::narrative_sync::owns_fullscreen(
+        crate::app::match_runtime::narrative_driver::owns_fullscreen(
             movie_player,
             &match_state.match_presentation,
         ) || match_screen_runs_while_hidden(
@@ -1382,7 +1392,7 @@ impl App {
                 }
             },
         );
-        crate::app::input::hardware_cursor::show(
+        let menu_cursor_scale = crate::app::frontend::shell_cursor::menu_cursor_scale(
             platform,
             renderer,
             shell_art,
@@ -1394,6 +1404,13 @@ impl App {
             rules,
             settings,
             saved_games,
+        );
+        crate::app::input_driver::show_hardware_cursor(
+            platform,
+            renderer,
+            &frontend.screen,
+            match_state,
+            menu_cursor_scale,
             run,
             arrow,
         );
@@ -1696,7 +1713,7 @@ impl App {
                 &state.match_state.sim_runtime,
             );
             state.platform.redraw_gate.probe_verdict(
-                crate::app::match_runtime::redraw_gate::still_frame(
+                crate::app::redraw_policy::still_frame(
                     &state.platform,
                     &state.renderer,
                     &state.diag,
@@ -3163,10 +3180,12 @@ impl App {
                 .commit_presented();
             if state.external_launch.progress().frame_cost.is_some() {
                 let population = || {
-                    let frame = state.match_state.sim_runtime.frame()?;
+                    let runtime = state.match_state.sim_runtime.runtime()?;
                     Some(
-                        frame
-                            .objects()
+                        runtime
+                            .simulation
+                            .entities()
+                            .values()
                             .filter(|object| {
                                 object.category() != crate::map::entities::EntityCategory::Structure
                                     && object.is_object_alive()
@@ -3298,7 +3317,7 @@ impl App {
             &state.shell_rules,
             &state.match_state.sim_runtime,
         );
-        let still = crate::app::match_runtime::redraw_gate::still_frame(
+        let still = crate::app::redraw_policy::still_frame(
             &state.platform,
             &state.renderer,
             &state.diag,
@@ -3323,7 +3342,7 @@ impl App {
             &state.shell_rules,
             &state.match_state.sim_runtime,
         );
-        let limits = crate::app::match_runtime::redraw_gate::draw_limits(
+        let limits = crate::app::redraw_policy::draw_limits(
             &state.platform,
             &state.renderer,
             &state.shell_art,
