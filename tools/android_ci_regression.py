@@ -14,6 +14,12 @@ import sys
 import time
 
 
+def test_names_from_list(discovered: str) -> list[str]:
+    """Parse libtest's ``path::to::test: test`` rows without truncating ``::``."""
+    suffix = ": test"
+    return [line[:-len(suffix)] for line in discovered.splitlines() if line.endswith(suffix)]
+
+
 def main() -> int:
     log_path = Path("build-logs/regression-group.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -69,7 +75,7 @@ def main() -> int:
         [str(executable), "--list"], text=True, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, check=True,
     ).stdout
-    test_names = [line.split(":", 1)[0] for line in discovered.splitlines() if line.endswith(": test")]
+    test_names = test_names_from_list(discovered)
     failures = []
     unmatched = []
     for index, filter_text in enumerate(filters, 1):
