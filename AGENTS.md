@@ -167,7 +167,8 @@ releases require explicit owner approval.
 - An official versioned release is published only after the owner tests the
   signed `testing` candidate and approves it. The
   `Promote tested Android candidate to official release` workflow copies the
-  exact tested APK; it never recompiles, repackages or resigns it.
+  exact tested APK; it never recompiles, repackages or resigns it. Policy-only
+  workflow changes do not trigger a new APK build and replace the candidate.
 
 Rules:
 

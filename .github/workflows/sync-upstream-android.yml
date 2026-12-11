@@ -46,7 +46,6 @@ on:
       - "ci/android-regression-filters.json"
       - "tools/android_ci_matrix.py"
       - "tools/android_native_fingerprint.py"
-      - ".github/workflows/sync-upstream-android.yml"
 
 permissions:
   actions: read
