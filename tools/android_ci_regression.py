@@ -1,0 +1,105 @@
+"""Compile each focused Android regression configuration once and reuse its test binary."""
+
+from __future__ import annotations
+
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+def main() -> int:
+    log_path = Path("build-logs/regression-group.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    filters = json.loads(os.environ["FILTERS"])
+    package = os.environ["PACKAGE"]
+    features = os.environ["TEST_FEATURES"]
+    label = "reg-" + hashlib.sha256((package + features + os.environ["FILTERS"]).encode()).hexdigest()[:24]
+    compile_features = ",".join(["test-focus", *filter(None, features.split(","))])
+    command = [
+        sys.executable, "-m", "tools.cargo_run", "--label", label, "--", "test", "--locked",
+        "-p", package, "--lib", "--features", compile_features, "--no-run",
+    ]
+    started = time.monotonic()
+    compiled = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    log = [f"COMPILE_WALL_SECONDS {time.monotonic() - started:.3f}\n", compiled.stdout]
+    if compiled.returncode:
+        log.append("\nCOMPILE_FAILED; filters were not retried.\n")
+        log_path.write_text("".join(log), encoding="utf-8")
+        clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", compiled.stdout)
+        lines = clean.splitlines()
+        diagnostics: Counter[str] = Counter()
+        for index, line in enumerate(lines):
+            if not re.search(r"\berror(?:\[[A-Z0-9]+\])?:", line):
+                continue
+            location = next((candidate.strip().removeprefix("--> ") for candidate in lines[index + 1:index + 4]
+                             if candidate.lstrip().startswith("--> ")), "location unavailable")
+            diagnostics[f"{line.strip()} [{location}]"] += 1
+        report = Path("build-logs/compiler-errors.txt")
+        report.write_text("\n".join(f"{message} (repeated {count} times)" if count > 1 else message
+                                     for message, count in diagnostics.items()) + "\n", encoding="utf-8")
+        print("Compilation failed; regression filters were not run.", file=sys.stderr)
+        for message, count in diagnostics.most_common(24):
+            suffix = f" (repeated {count} times)" if count > 1 else ""
+            print(f"{message}{suffix}", file=sys.stderr)
+        if not diagnostics:
+            print("No Rust compiler error lines were found; inspect the uploaded grouped log.", file=sys.stderr)
+        return compiled.returncode
+
+    common = Path(subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True
+    ).strip())
+    manifests = list((common / "owned-builds").glob(f"*/artifacts/{label}/manifest.json"))
+    if len(manifests) != 1:
+        raise RuntimeError(f"expected one Cargo artifact manifest for {label}, found {len(manifests)}")
+    manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+    library = os.environ["MATRIX_LIBRARY"]
+    executables = [Path(item["source"]) for item in manifest["artifacts"]
+                   if Path(item["source"]).name.startswith(library + "-")]
+    if len(executables) != 1 or not executables[0].is_file():
+        raise RuntimeError(f"expected one compiled test executable for {library}, found {executables}")
+    executable = executables[0]
+    discovered = subprocess.run(
+        [str(executable), "--list"], text=True, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, check=True,
+    ).stdout
+    test_names = [line.split(":", 1)[0] for line in discovered.splitlines() if line.endswith(": test")]
+    failures = []
+    for index, filter_text in enumerate(filters, 1):
+        if not any(filter_text in name for name in test_names):
+            failures.append(f"filter matched no discovered test: {filter_text}")
+            continue
+        log.append(f"\n=== Regression filter {index}/{len(filters)}: {filter_text} ===\n")
+        started = time.monotonic()
+        result = subprocess.run(
+            [str(executable), filter_text], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        log.append(result.stdout)
+        log.append(f"FILTER_WALL_SECONDS {filter_text} {time.monotonic() - started:.3f}\n")
+        if result.returncode:
+            failures.append(filter_text)
+    complete = "".join(log)
+    log_path.write_text(complete, encoding="utf-8")
+    results = re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored", complete)
+    if len(results) != len(filters):
+        failures.append(f"expected {len(filters)} result summaries, found {len(results)}")
+    if any(int(failed) or int(passed) + int(ignored) == 0 for passed, failed, ignored in results):
+        failures.append("failed or empty test discovery")
+    if "SKIPPED" in complete:
+        failures.append("retail test skip")
+    if failures:
+        print("\n".join(line for line in complete.splitlines()
+                          if line.startswith(("=== Regression", "test result:", "FILTER_WALL_SECONDS"))))
+        print("Failed filters: " + ", ".join(failures), file=sys.stderr)
+        return 1
+    print(f"Compiled {package} once and passed {len(filters)} filters using one test executable.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

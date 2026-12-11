@@ -16,16 +16,6 @@ on:
         type: boolean
         default: false
         required: false
-      regression_resume_run_id:
-        description: "Reuse all audited regression filters from a successful run when only the Android workflow changed"
-        type: string
-        default: ""
-        required: false
-      regression_resume_source_sha:
-        description: "Exact candidate SHA whose Rust regression log is being reused"
-        type: string
-        default: ""
-        required: false
       validation_only:
         description: "Run regression validation without packaging another APK"
         type: boolean
@@ -35,6 +25,11 @@ on:
         description: "Run Android launcher JVM tests and collect screenshots without native compilation or APK packaging"
         type: boolean
         default: false
+        required: false
+      regression_packages:
+        description: "Optional comma-separated package allowlist for targeted regression validation"
+        type: string
+        default: ""
         required: false
   push:
     branches: [main, android-new, integration/upstream-android-refresh]
@@ -155,12 +150,18 @@ jobs:
 
       - name: Build grouped regression matrix
         id: regression-matrix
+        env:
+          REGRESSION_PACKAGES: ${{ inputs.regression_packages }}
         shell: bash
         run: |
           set -euo pipefail
-          matrix="$(python -m tools.android_ci_matrix regression-matrix)"
+          if [[ -n "$REGRESSION_PACKAGES" ]]; then
+            matrix="$(python -m tools.android_ci_matrix regression-matrix --packages "$REGRESSION_PACKAGES")"
+          else
+            matrix="$(python -m tools.android_ci_matrix regression-matrix)"
+          fi
           echo "value=$matrix" >> "$GITHUB_OUTPUT"
-          echo "Regression inventory: 69 filters in $(python -c 'import json,sys; print(len(json.load(sys.stdin)))' <<<"$matrix") package/feature/test-focus groups." >> "$GITHUB_STEP_SUMMARY"
+          python -c 'import json,sys; m=json.load(sys.stdin); n=sum(len(x["filters"]) for x in m); print("Regression inventory: %d unique filters in %d package/feature/test-focus configurations." % (n,len(m)))' <<<"$matrix" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Bundle candidate merge for parallel jobs
         if: steps.upstream.outputs.changed == 'true'
@@ -183,17 +184,16 @@ jobs:
 
   engine-tests:
     name: Regression ${{ matrix.name }}
-    needs: [prepare, engine-history]
+    needs: [prepare]
     if: >-
       always() && needs.prepare.outputs.validate == 'true' &&
-      (inputs.regression_resume_run_id == '' || needs.engine-history.outputs.reuse != 'true') &&
       (inputs.package_while_validating != true || needs.prepare.outputs.build_type == 'release') &&
       (needs.prepare.outputs.remainder_only != 'true' || needs.prepare.outputs.build_type == 'release')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 16
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.regression_matrix) }}
     env:
@@ -201,6 +201,7 @@ jobs:
       SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
       SOURCE_CHANGED: ${{ needs.prepare.outputs.changed }}
       PACKAGE: ${{ matrix.package }}
+      MATRIX_LIBRARY: ${{ matrix.library }}
       TEST_FEATURES: ${{ matrix.features }}
       FILTERS: ${{ toJson(matrix.filters) }}
     steps:
@@ -241,8 +242,10 @@ jobs:
           set -euo pipefail
           toolchain="$(rustc -vV | sha256sum | cut -d' ' -f1)"
           test_inputs="$(git ls-tree -r "$SOURCE_SHA" | awk -F '\t' '$2 !~ /^\.github\/workflows\// && $2 !~ /^docs\// && $2 !~ /^android\/app\/src\/main\/(java|res)\//' | sha256sum | cut -d' ' -f1)"
-          focus="$(printf '%s\n' "$PACKAGE" "$TEST_FEATURES" "$FILTERS" | sha256sum | cut -d' ' -f1)"
-          echo "key=ih-regression-result-v3-${RUNNER_OS}-${ImageVersion:-unknown}-${test_inputs}-${toolchain}-${focus}" >> "$GITHUB_OUTPUT"
+          workflow="$(git rev-parse "$SOURCE_SHA:.github/workflows/sync-upstream-android.yml")"
+          cargo="$(cargo -V | sha256sum | cut -d' ' -f1)"
+          config="$(printf '%s\n' "$PACKAGE" "$TEST_FEATURES" "$FILTERS" "test-focus" "${CARGO_TARGET_DIR}" "${RUSTFLAGS:-}" "${CARGO_PROFILE_TEST_OPT_LEVEL:-}" "${CARGO_PROFILE_TEST_DEBUG:-}" | sha256sum | cut -d' ' -f1)"
+          echo "key=ih-regression-result-v4-${RUNNER_OS}-${ImageVersion:-unknown}-${test_inputs}-${workflow}-${toolchain}-${cargo}-${config}" >> "$GITHUB_OUTPUT"
 
       - name: Restore exact successful regression result
         id: test-result-cache
@@ -296,7 +299,7 @@ jobs:
           fi
           sudo apt-get install --yes --no-install-recommends pkg-config "$alsa_dev"
 
-      - name: Discover and run every filter in this compiled configuration
+      - name: Compile configuration once, then reuse its test executable
         if: steps.test-result-cache.outputs.cache-hit != 'true'
         env:
           RUSTC_WRAPPER: sccache
@@ -306,40 +309,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build-logs
-          python3 - 2>&1 <<'PY' | tee build-logs/regression-group.log
-          import json, os, re, subprocess, sys, time
-          from pathlib import Path
-          filters = json.loads(os.environ["FILTERS"])
-          command = [sys.executable, "-m", "tools.cargo_run", "--", "test", "--locked", "-p", os.environ["PACKAGE"], "--lib"]
-          if os.environ["TEST_FEATURES"]:
-              command += ["--features", os.environ["TEST_FEATURES"]]
-          failures = []
-          for index, filter_text in enumerate(filters, 1):
-              print(f"\n=== Regression filter {index}/{len(filters)}: {filter_text} ===", flush=True)
-              started = time.monotonic()
-              result = subprocess.run(command + ["--", filter_text], check=False)
-              print(f"FILTER_WALL_SECONDS {filter_text} {time.monotonic() - started:.3f}", flush=True)
-              if result.returncode:
-                  failures.append(filter_text)
-          log = Path("build-logs/regression-group.log").read_text(errors="replace")
-          results = re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored", log)
-          if len(results) != len(filters):
-              failures.append(f"expected {len(filters)} nonempty test summaries, found {len(results)}")
-          if any(int(failed) or int(passed) + int(ignored) == 0 for passed, failed, ignored in results):
-              failures.append("failed or empty test discovery")
-          if "SKIPPED" in log:
-              failures.append("retail test skip")
-          if failures:
-              print("Failed filters: " + ", ".join(failures), file=sys.stderr)
-              raise SystemExit(1)
-          PY
+          python3 -m tools.android_ci_regression
 
       - name: Upload grouped regression timing and logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: android-regression-${{ matrix.name }}-${{ github.run_attempt }}
-          path: build-logs/regression-group.log
+          path: build-logs/*
           if-no-files-found: ignore
           retention-days: 7
 
@@ -354,105 +331,10 @@ jobs:
         if: always()
         run: sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY" || true
 
-  engine-history:
-    name: Audit prior regression results and all filters
-    needs: prepare
-    continue-on-error: true
-    outputs:
-      reuse: ${{ steps.prior-audit.outputs.reuse }}
-    if: >-
-      needs.prepare.outputs.validate == 'true' &&
-      (inputs.regression_resume_run_id != '' || (github.event_name == 'push' && needs.prepare.outputs.remainder_only == 'true'))
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out current candidate
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          fetch-depth: 0
-
-      - name: Download grouped prior regression logs
-        id: prior-logs
-        continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: android-regression-*
-          merge-multiple: false
-          run-id: ${{ inputs.regression_resume_run_id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/prior-engine
-
-      - name: Verify prior regression source and successful Rust gate
-        id: prior-source
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRIOR_RUN_ID: ${{ inputs.regression_resume_run_id }}
-          EXPECTED_PRIOR_SHA: ${{ inputs.regression_resume_source_sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$PRIOR_RUN_ID"
-          test -n "$EXPECTED_PRIOR_SHA"
-          run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID")"
-          test "$(jq -r .head_sha <<<"$run_json")" = "$EXPECTED_PRIOR_SHA"
-          jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID/jobs?per_page=100")"
-          regression_jobs="$(jq '[.jobs[] | select(.name | startswith("Regression "))]')"
-          regression_count="$(jq 'length' <<<"$regression_jobs")"
-          test "$regression_count" -gt 0
-          test "$(jq '[.[] | select(.conclusion == "success")] | length' <<<"$regression_jobs")" = "$regression_count"
-          git cat-file -e "$EXPECTED_PRIOR_SHA^{commit}"
-          echo "source_sha=$EXPECTED_PRIOR_SHA" >> "$GITHUB_OUTPUT"
-          echo "regression_count=$regression_count" >> "$GITHUB_OUTPUT"
-
-      - name: Verify grouped prior results and exact filter coverage
-        id: prior-audit
-        if: always()
-        continue-on-error: true
-        env:
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          BASE_SHA: ${{ steps.prior-source.outputs.source_sha }}
-          REGRESSION_COUNT: ${{ steps.prior-source.outputs.regression_count }}
-          DOWNLOAD_OUTCOME: ${{ steps.prior-logs.outcome }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$DOWNLOAD_OUTCOME" != success || -z "$BASE_SHA" ]]; then
-            echo "reuse=false" >> "$GITHUB_OUTPUT"
-            echo "Prior grouped artifacts unavailable; fresh regression validation will run." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          python3 - <<'PY'
-          import json, os, re
-          from pathlib import Path
-          current=[r["filter"] for r in json.loads(Path("ci/android-regression-filters.json").read_text())]
-          logs=sorted(Path("${{ runner.temp }}/prior-engine").glob("android-regression-*/regression-group.log"))
-          if len(logs) != int(os.environ["REGRESSION_COUNT"]):
-              raise SystemExit(f"Expected {os.environ['REGRESSION_COUNT']} grouped logs, found {len(logs)}")
-          prior=[]; result_count=0; passed=failed=empty=0; combined=[]
-          for path in logs:
-              text=path.read_text(errors="replace")
-              text=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
-              combined.append(text)
-              prior += re.findall(r"^=== Regression filter [0-9]+/[0-9]+: (.*) ===$",text,re.M)
-              results=re.findall(r"test result: ok\.\s*([0-9]+) passed;\s*([0-9]+) failed;\s*([0-9]+) ignored",text)
-              result_count += len(results)
-              passed += sum(int(a) for a,_,_ in results)
-              failed += sum(int(b) for _,b,_ in results)
-              empty += sum(int(a)+int(c)==0 for a,_,c in results)
-          expected_count=len(current)`n          if sorted(prior) != sorted(current) or len(prior) != expected_count or result_count != expected_count:
-              raise SystemExit(f"Grouped artifacts cover {len(prior)} filters and {result_count} result records, expected exact {expected_count}-filter matrix")
-          if failed or empty or "SKIPPED" in "\n".join(combined) or "test result: FAILED" in "\n".join(combined) or "error: no test matched" in "\n".join(combined):
-              raise SystemExit("Prior grouped evidence contains a failed, skipped, or undiscovered test")
-          print(f"Reused {len(logs)} exact grouped artifacts: {expected_count} filters, {passed} tests passed.")
-          PY
-          echo "reuse=true" >> "$GITHUB_OUTPUT"
-          echo "Verified grouped regression artifacts reused from ${{ inputs.regression_resume_run_id }}." >> "$GITHUB_STEP_SUMMARY"
-
   launcher-tests:
     name: Android launcher tests
     needs: prepare
-    if: needs.prepare.outputs.validate == 'true' && (inputs.validation_only != true || inputs.test_only == true) && needs.prepare.outputs.remainder_only != 'true'
+    if: needs.prepare.outputs.validate == 'true' && needs.prepare.outputs.remainder_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -630,8 +512,8 @@ jobs:
     name: ARM64 native (${{ matrix.library }})
     # Targeted validation first: a failing JVM test or compile preflight
     # must not spend an ARM64 build and its cache on code already known bad.
-    needs: [prepare, launcher-tests, native-preflight]
-    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
+    needs: [prepare, engine-tests, launcher-tests, native-preflight]
+    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true' && needs.engine-tests.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -843,13 +725,12 @@ jobs:
 
   android-package:
     name: Package, verify, and publish Android APK
-    needs: [prepare, native-preflight, engine-tests, engine-history, launcher-tests, arm64-native]
+    needs: [prepare, native-preflight, engine-tests, launcher-tests, arm64-native]
     if: >-
       always() && needs.prepare.outputs.validate == 'true' && inputs.validation_only != true &&
       needs.prepare.outputs.remainder_only != 'true' && inputs.test_only != true &&
       needs.launcher-tests.result == 'success' && needs.native-preflight.result == 'success' && needs.arm64-native.result == 'success' &&
-      (needs.engine-tests.result == 'success' ||
-       (inputs.regression_resume_run_id != '' && needs.engine-history.result == 'success'))
+      needs.engine-tests.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # One publish at a time across every branch and workflow run of this
@@ -1307,7 +1188,7 @@ jobs:
 
   timing-summary:
     name: CI timing summary
-    needs: [prepare, native-preflight, engine-tests, engine-history, launcher-tests, arm64-native, android-package]
+    needs: [prepare, native-preflight, engine-tests, launcher-tests, arm64-native, android-package]
     if: always()
     runs-on: ubuntu-latest
     permissions:

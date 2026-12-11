@@ -105,8 +105,8 @@
     "filter": "util::sparse::tests::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app",
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
     "filter": "app::mods::tests::"
   },
   {
@@ -125,24 +125,19 @@
     "filter": "app::persistence::startup_backend::tests::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app-input-d-z",
+    "package": "vera20k-app-input",
+    "features": "test-support,tests-app-input-d-z",
     "filter": "app::input::touch::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app-input-a-c",
+    "package": "vera20k-app-input",
+    "features": "test-support,tests-app-input-a-c",
     "filter": "app::input::camera::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app-input-d-z",
+    "package": "vera20k-app-input",
+    "features": "test-support,tests-app-input-d-z",
     "filter": "app::input::dispatch::android_hud_group_tests::"
-  },
-  {
-    "package": "vera20k",
-    "features": "tests-app-input-a-c",
-    "filter": "app::input::android_stylus::"
   },
   {
     "package": "vera20k-render",
@@ -205,8 +200,8 @@
     "filter": "audio::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app",
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
     "filter": "app::map_picture::"
   },
   {
@@ -240,8 +235,8 @@
     "filter": "skirmish_modes::tests::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app",
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
     "filter": "app::mod_additions::tests::"
   },
   {
@@ -275,8 +270,8 @@
     "filter": "render::sprite_atlas::tests::an_ares_firestorm_wall_body_holds_every_connection_frame_its_shp_has"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app-presentation-instances",
+    "package": "vera20k-app-presentation",
+    "features": "test-support,tests-app-presentation-instances",
     "filter": "app::presentation::instances::shp::building_sale_draw_tests::an_ares_trench_sale_holds_its_buildup_at_frame_zero"
   },
   {
@@ -285,8 +280,8 @@
     "filter": "render::sidebar_smoothing::tests::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app-input-a-c",
+    "package": "vera20k-app-input",
+    "features": "test-support,tests-app-input-a-c",
     "filter": "app::input::android_stylus::"
   },
   {
@@ -295,8 +290,8 @@
     "filter": "app::frontend::startup_splash::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app",
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
     "filter": "app::diagnostics::thread_load::"
   },
   {
@@ -310,13 +305,13 @@
     "filter": "assets::mix_hash::tests::"
   },
   {
-    "package": "vera20k",
-    "features": "perf,tests-app",
+    "package": "vera20k-app-leaf",
+    "features": "perf,test-support,tests-app-leaf",
     "filter": "app::diagnostics::perf_recorder::tests::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app-presentation-render",
+    "package": "vera20k-app-presentation",
+    "features": "test-support,tests-app-presentation-render",
     "filter": "app::presentation::render::terrain_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom"
   },
   {
@@ -355,8 +350,8 @@
     "filter": "util::android_ime::tests::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app",
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
     "filter": "app::diagnostics::android_startup_trace::tests::"
   },
   {
@@ -365,8 +360,28 @@
     "filter": "util::case_insensitive_path::tests::"
   },
   {
-    "package": "vera20k",
-    "features": "tests-app",
-    "filter": "app::mods::tests::enosys_lock_error_is_recognized_as_unsupported_for_fallback"
+    "package": "vera20k-app-leaf",
+    "features": "perf,test-support,tests-app-leaf",
+    "filter": "app::diagnostics::performance_overlay::tests::"
+  },
+  {
+    "package": "vera20k-app-match",
+    "features": "test-support,tests-app-match",
+    "filter": "app::match_audio::tests::"
+  },
+  {
+    "package": "vera20k-app-services",
+    "features": "test-support,tests-app-services",
+    "filter": "app::frontend::cncnet_spawn::tests::"
+  },
+  {
+    "package": "vera20k-app-presentation",
+    "features": "test-support,tests-app-presentation-chrome",
+    "filter": "app::chrono_screen::tests::"
+  },
+  {
+    "package": "vera20k-app-presentation",
+    "features": "test-support,tests-app-presentation",
+    "filter": "app::presentation::airstrike_lines::tests::"
   }
 ]
