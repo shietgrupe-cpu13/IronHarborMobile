@@ -36,11 +36,11 @@ Updated: 2026-12-11
   Shadow Tank or submarine pixels on device; no comparison screenshot has been
   supplied in this worktree.
 - The ignored GPU replay test
-  `retained_mobile_translucency_matches_original_packed_words` is now an exact
-  ignored-test entry in the Android regression inventory. Its grouped runner
-  compiles the presentation-render configuration once, runs ordinary filters,
-  then executes the ignored GPU test on Mesa lavapipe. This workflow change is
-  pending GitHub validation; no GPU result is claimed yet.
+  `retained_mobile_translucency_matches_original_packed_words` is an exact
+  ignored-test entry in the Android regression inventory. The 488081 run passed
+  it on lavapipe using the host merged path. Commit `b48e31c55a` makes the
+  ignored-test runner force the Android split snapshot path; run 48809383354 is
+  validating that route. The actual Poco render remains to be checked.
 - The connected test device is a Poco X7 Pro (`2412DPC0AG`, Android 17). It
   currently has the B104 APK installed and has not yet been used to validate a
   B105 build.
@@ -67,9 +67,9 @@ Updated: 2026-12-11
   app-frontend. Its lavapipe GPU replay passed, but the wrapper double-counted
   the summary embedded in its marker. Commit `7055b83246` fixes ownership and
   summary parsing; run 48808132381 is registered with Watch Guard to revalidate.
-- Next: consume the Watch Guard result for 48808132381. If the corrected
-  app-leaf/frontend groups and GPU replay pass, dispatch the full signed B105
-  candidate workflow. Publish to `testing` only; verify APK identity,
+- Next: consume the Watch Guard result for 48809383354. If the Android split
+  pass and focused configurations pass, dispatch the full signed B105 candidate
+  workflow. Publish to `testing` only; verify APK identity,
   certificate, versionCode 314, source SHA, ABI and SHA-256 independently.
   Install that exact APK on the Poco for launch, existing-file access, HUD,
   renderer and diagnostics share/save checks. Leave nightly and official
