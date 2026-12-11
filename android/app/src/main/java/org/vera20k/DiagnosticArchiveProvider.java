@@ -31,12 +31,13 @@ public final class DiagnosticArchiveProvider extends ContentProvider {
         Intent send = new Intent(Intent.ACTION_SEND)
                 .setType("application/zip")
                 .putExtra(Intent.EXTRA_STREAM, uri)
-                .putExtra(Intent.EXTRA_TITLE, archive.getName())
-                .setClipData(ClipData.newUri(context.getContentResolver(), archive.getName(), uri))
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                .putExtra(Intent.EXTRA_TITLE, archive.getName());
+        send.setClipData(ClipData.newUri(context.getContentResolver(), archive.getName(), uri));
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         Intent chooser = Intent.createChooser(send, "Share IronHarbor Diagnostics ZIP");
         chooser.setClipData(send.getClipData());
-        return chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        return chooser;
     }
 
     @Override
