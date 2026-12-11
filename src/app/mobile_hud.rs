@@ -1944,7 +1944,7 @@ fn super_keyword_matches(section: &str, name: &str, keyword: &str) -> bool {
 
 #[cfg(all(test, tests_app_presentation_chrome))]
 mod external_hud_command_tests {
-    use super::super_keyword_matches;
+    use super::{Command, super_keyword_matches};
 
     #[test]
     fn special_power_buttons_match_real_sidebar_names_without_collisions() {
@@ -1970,5 +1970,30 @@ mod external_hud_command_tests {
             "reveal"
         ));
         assert!(!super_keyword_matches("SomeOtherPower", "Some Power", "reveal"));
+    }
+
+    #[test]
+    fn iron_harbor_button_commands_match_the_engine_protocol() {
+        for line in [
+            r#"{"c":"order","order":"stop"}"#,
+            r#"{"c":"order","order":"guard"}"#,
+            r#"{"c":"order","order":"deploy"}"#,
+            r#"{"c":"order","order":"scatter"}"#,
+            r#"{"c":"order","order":"forceFire"}"#,
+            r#"{"c":"order","order":"attackMove"}"#,
+            r#"{"c":"order","order":"follow"}"#,
+            r#"{"c":"base"}"#,
+            r#"{"c":"event"}"#,
+            r#"{"c":"menu"}"#,
+            r#"{"c":"briefing"}"#,
+            r#"{"c":"combat"}"#,
+            r#"{"c":"confirm"}"#,
+            r#"{"c":"superMatch","keyword":"psi"}"#,
+            r#"{"c":"superMatch","keyword":"reveal"}"#,
+            r#"{"c":"superMatch","keyword":"dominator"}"#,
+            r#"{"c":"superMatch","keyword":"mutator"}"#,
+        ] {
+            assert!(serde_json::from_str::<Command>(line).is_ok(), "{line}");
+        }
     }
 }
