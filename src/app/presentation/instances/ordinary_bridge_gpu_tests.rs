@@ -196,7 +196,7 @@ impl Probe {
             );
         }
         let rules = &scene.runtime.resources.rules;
-        let registry = &scene.runtime.resources.overlay_registry;
+        let registry = scene.runtime.resources.rules.overlay_registry();
         let names = crate::render::overlay_assets::render_overlay_names(registry);
         let gpu = Gpu::new();
         let batch = BatchRenderer::new_with_device(&gpu.device, &gpu.queue, format);
@@ -248,6 +248,7 @@ impl Probe {
                 theater.extension,
                 &scene.map.header.theater,
                 registry,
+                &crate::rules::art_data::ArtRegistry::empty(),
                 &[],
             )
             .unwrap();
@@ -336,7 +337,7 @@ impl Probe {
                 atlas: &self.atlas,
                 names: &self.names,
                 live_grid: scene.sim().overlay_grid(),
-                registry: Some(&scene.runtime.resources.overlay_registry),
+                registry: Some(scene.runtime.resources.rules.overlay_registry()),
                 rules: None,
                 interner: None,
                 tiberium_types: Some(&scene.runtime.resources.rules.tiberium_types),
@@ -809,7 +810,7 @@ impl Probe {
             &self.names,
             entries,
             scene.sim().overlay_grid(),
-            Some(&scene.runtime.resources.overlay_registry),
+            Some(scene.runtime.resources.rules.overlay_registry()),
             None,
             view.world_origin_y,
             view.world_height,
@@ -883,7 +884,7 @@ impl Probe {
 #[ignore = "requires physical Anytown, retail assets and an offscreen GPU"]
 fn retail_concrete_bridge_publication_reaches_gpu_pixels() {
     let mut probe = None;
-    crate::sim::world::bridge_test_evidence::visit_anytown_concrete_stages(|phase, scene| {
+    crate::headless_scenario::bridge_test_evidence::visit_anytown_concrete_stages(|phase, scene| {
         probe
             .get_or_insert_with(|| Probe::new(scene, Fixture::AnytownConcrete))
             .observe(phase, scene);
@@ -895,7 +896,7 @@ fn retail_concrete_bridge_publication_reaches_gpu_pixels() {
 #[ignore = "requires physical Shrapnel, retail assets and an offscreen GPU"]
 fn retail_wood_bridge_publication_reaches_gpu_pixels() {
     let mut probe = None;
-    crate::sim::world::bridge_test_evidence::visit_shrapnel_wood_stages(|phase, scene| {
+    crate::headless_scenario::bridge_test_evidence::visit_shrapnel_wood_stages(|phase, scene| {
         probe
             .get_or_insert_with(|| Probe::new(scene, Fixture::ShrapnelWood))
             .observe(phase, scene);
@@ -921,7 +922,7 @@ fn retail_starting_mtnk_low_concrete_bridge_matches_native_raster() {
     let mut index = OverlayRenderIndex::default();
     let mut probes: Option<Vec<Probe>> = None;
     let mut seen = std::collections::BTreeSet::new();
-    crate::sim::world::bridge_test_evidence::visit_starting_mtnk_concrete_attack(
+    crate::headless_scenario::bridge_test_evidence::visit_starting_mtnk_concrete_attack(
         |phase, scene, output| {
             if let Some(output) = output {
                 index.remove_cells(&output.overlay_removals);
@@ -1045,7 +1046,7 @@ fn assert_retail_cell_body_then_shadow(packet: &Value) {
     let sim = scene.sim();
     let before = sim.state_hash();
     let rules = &scene.runtime.resources.rules;
-    let registry = &scene.runtime.resources.overlay_registry;
+    let registry = scene.runtime.resources.rules.overlay_registry();
     let mut assets = AssetManager::new(&root, MediaArchiveMode::STOCK_DIGITAL).unwrap();
     assert_eq!(scene.map.header.theater, "TEMPERATE");
     let theater = crate::map::theater::load_theater(&mut assets, &scene.map.header.theater)
@@ -1188,6 +1189,7 @@ fn assert_retail_cell_body_then_shadow(packet: &Value) {
             theater.extension,
             &scene.map.header.theater,
             registry,
+            &crate::rules::art_data::ArtRegistry::empty(),
             &rubble_arts,
         )
         .expect("physical rubble shadow atlas and overlay proxy");

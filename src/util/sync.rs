@@ -1,11 +1,11 @@
-//! Locks and once-cells that a tick and the draw can both reach: the Main
-//! RNG, and caches inside state the presentation frame shares with the live
-//! world. In the threaded browser build a tick runs on a Web Worker beside
-//! the draw (docs/sim-thread.md, "The browser"), and the browser's main
-//! thread traps when it waits on another thread. There the mutex spins on the
-//! main thread (`wasm_sync`) and the once-cell never waits
-//! ([`NeverWaitingOnceLock`]); everywhere else they are the standard
-//! library's.
+//! Locks and once-cells that two threads can both reach: the app's Main RNG
+//! cell, caches inside state the presentation frame shares with the live
+//! world, and memos the worker pool's searches share. In the threaded browser
+//! build a tick runs on a Web Worker beside the draw (docs/en/sim-thread.md,
+//! "The browser"), and the browser's main thread traps when it waits on
+//! another thread. There the locks spin on the main thread (`wasm_sync`) and
+//! the once-cell never waits ([`NeverWaitingOnceLock`]); everywhere else they
+//! are the standard library's.
 
 #[cfg(all(
     feature = "wasm-threads",
@@ -18,14 +18,14 @@ pub use NeverWaitingOnceLock as OnceLock;
     target_arch = "wasm32",
     target_os = "unknown"
 ))]
-pub use wasm_sync::Mutex;
+pub use wasm_sync::{Mutex, RwLock};
 
 #[cfg(not(all(
     feature = "wasm-threads",
     target_arch = "wasm32",
     target_os = "unknown"
 )))]
-pub use std::sync::{Mutex, OnceLock};
+pub use std::sync::{Mutex, OnceLock, RwLock};
 
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -45,6 +45,7 @@ pub struct NeverWaitingOnceLock<T> {
 // SAFETY: the cell owns its value as a `Box<T>` would; shared access hands
 // out `&T` and fills the cell with a `T` moved from the calling thread.
 unsafe impl<T: Send + Sync> Sync for NeverWaitingOnceLock<T> {}
+// SAFETY: moving the cell moves the owned `T` with it, as a `Box<T>` would.
 unsafe impl<T: Send> Send for NeverWaitingOnceLock<T> {}
 
 impl<T> NeverWaitingOnceLock<T> {

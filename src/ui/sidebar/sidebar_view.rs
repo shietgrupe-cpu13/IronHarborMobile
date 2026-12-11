@@ -17,32 +17,32 @@ use super::gadget_flash::SidebarGadgetState;
 /// request/clock. The same Factory can appear on multiple cameos after a rearm;
 /// queue badges still use the separate House/type count.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CameoFactoryStatus {
-    pub(crate) type_id: InternedId,
-    pub(crate) progress: u16,
-    pub(crate) is_ready: bool,
-    pub(crate) is_building: bool,
-    pub(crate) is_on_hold: bool,
+pub struct CameoFactoryStatus {
+    pub type_id: InternedId,
+    pub progress: u16,
+    pub is_ready: bool,
+    pub is_building: bool,
+    pub is_on_hold: bool,
 }
 
 /// One retained object cameo's live inputs to `StripClass::Draw @ 0x006A9540`,
 /// gathered by the app's sidebar projection for every drawn frame.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ObjectCameoDrawInputs {
+pub struct ObjectCameoDrawInputs {
     /// A live Factory link, which clears the unavailable overlay (Draw6A98D3).
-    pub(crate) linked: bool,
+    pub linked: bool,
     /// The retained strip's request word for this entry.
-    pub(crate) request: Option<CameoRequestState>,
+    pub request: Option<CameoRequestState>,
     /// Draw's own `FindFactory(1, 1, 1)`, `CanBuild(type, 0, 0)` and
     /// `CheckBuildLimit` answers.
-    pub(crate) draw: CameoDrawState,
+    pub draw: CameoDrawState,
     /// Draw6A978C: another BuildingType entry of this strip is pending or
     /// producing.
-    pub(crate) strip_blocks: bool,
+    pub strip_blocks: bool,
     /// The linked Factory's or pending request's stage, Ready and Hold.
-    pub(crate) status: Option<CameoFactoryStatus>,
+    pub status: Option<CameoFactoryStatus>,
     /// The armed building placement names this type.
-    pub(crate) armed: bool,
+    pub armed: bool,
     /// The House's primary Factory for this type's kind holds this type,
     /// finished or not: `StripClass::Draw` fetches it with BuildCat 0
     /// (`0x006A9C52..0x006A9C67`,
@@ -50,7 +50,7 @@ pub(crate) struct ObjectCameoDrawInputs {
     /// and compares its product (`Factory+0x58`) with the entry's type
     /// (`0x006A9CB0..0x006A9CC3`) before drawing a count of one. The cameo's
     /// own Factory link plays no part.
-    pub(crate) primary_holds_type: bool,
+    pub primary_holds_type: bool,
 }
 
 /// The one rule for a retained object cameo's drawn state: the unavailable
@@ -59,7 +59,7 @@ pub(crate) struct ObjectCameoDrawInputs {
 /// every later frame take these fields from here.
 /// Executed controls: tools/sidebar_oracle/draw_availability.json and
 /// factory_sale_sidebar.json.
-pub(crate) fn draw_object_cameo(item: &mut SidebarItem, inputs: &ObjectCameoDrawInputs) {
+pub fn draw_object_cameo(item: &mut SidebarItem, inputs: &ObjectCameoDrawInputs) {
     // Request2 darkens even an Infantry/Vehicle source until its Factory
     // arrives. A live link still overrides.
     item.enabled = inputs.linked
@@ -110,13 +110,13 @@ impl ArmedSidebarEntry {
     }
 }
 use super::{
-    Rect, SidebarAction, SidebarChromeLayoutSpec, SidebarItem, SidebarPart, SidebarScrollButton,
-    SidebarTab, SidebarTabButton, SidebarToggleButton, SidebarView, compute_layout_with_spec,
-    scroll_button_rects,
+    Rect, SidebarAction, SidebarChromeLayoutSpec, SidebarFrame, SidebarItem, SidebarPart,
+    SidebarScrollButton, SidebarTab, SidebarTabButton, SidebarToggleButton, SidebarView,
+    compute_layout_with_spec,
 };
 
 #[cfg(test)]
-pub(crate) fn build_sidebar_view(
+pub fn build_sidebar_view(
     screen_w: f32,
     screen_h: f32,
     active_tab: SidebarTab,
@@ -139,8 +139,7 @@ pub(crate) fn build_sidebar_view(
     cameos.set_scroll_row(active_tab, scroll_rows);
     build_sidebar_view_with_spec(
         SidebarChromeLayoutSpec::stock(),
-        screen_w,
-        screen_h,
+        SidebarFrame::native(screen_w as u32, screen_h as u32),
         active_tab,
         credits,
         power_produced,
@@ -162,10 +161,9 @@ pub(crate) fn build_sidebar_view(
     )
 }
 
-pub(crate) fn build_sidebar_view_with_spec(
+pub fn build_sidebar_view_with_spec(
     layout_spec: SidebarChromeLayoutSpec,
-    screen_w: f32,
-    screen_h: f32,
+    frame: SidebarFrame,
     active_tab: SidebarTab,
     credits: i32,
     power_produced: i32,
@@ -193,8 +191,11 @@ pub(crate) fn build_sidebar_view_with_spec(
     // four tab commands, on the tab buttons and on the two AddCameo/Recalculate
     // transitions, and it never substitutes another strip because the selected
     // one is empty (HasEntries refuses the switch instead).
+    let six_tabs = layout_spec.six_tabs;
+    let active_tab = active_tab.normalize(six_tabs);
     let all_entries = strip_entries(
         active_tab,
+        six_tabs,
         queue_items,
         build_options,
         ready_buildings,
@@ -209,114 +210,138 @@ pub(crate) fn build_sidebar_view_with_spec(
     let total_rows = total_items.div_ceil(columns);
 
     // Native screen capacity is independent of the item count.
-    let layout = compute_layout_with_spec(layout_spec, screen_w, screen_h, total_rows);
+    let layout = compute_layout_with_spec(layout_spec, frame);
+    let (side_width, side_height) = frame.surface_size();
     let panel_rect = Rect {
         x: layout.sidebar_x,
         y: 0.0,
-        w: layout_spec.side_width(screen_w),
-        h: screen_h,
+        w: side_width as f32,
+        h: side_height as f32,
     };
     let low_power = power_produced < power_drained;
 
-    // 6ABD30 positions the four SBGadgets with the side-specific tab pitch.
-    // Their actual SHP canvas determines size (`69DE00`), not the pitch.
-    // A part the layout leaves out keeps its place with an empty rect, so
-    // nothing hits it; the chrome builder skips its picture.
+    // 6ABD30 positions the four SBGadgets, Repair and Sell, and the two
+    // strip arrows. A button's actual SHP canvas determines its size
+    // (`69DE00`); without the atlas (a `None` size) its rect is empty, so
+    // hit-testing never matches. A part the layout leaves out keeps its place
+    // with an empty rect, so nothing hits it; the chrome builder skips its
+    // picture.
     let shows = |part| layout_spec.shows(part);
-    let [tab_w, tab_h] = tab_button_size.unwrap_or([0.0, 0.0]);
-    let tabs: Vec<SidebarTabButton> = SidebarTab::all()
-        .into_iter()
-        .enumerate()
-        .map(|(idx, tab)| SidebarTabButton {
-            tab,
-            rect: Rect {
-                x: layout.side1_x + layout_spec.tab_x + idx as f32 * layout_spec.tab_pitch,
-                y: layout.tabs_y,
-                w: tab_w,
-                h: tab_h,
-            }
-            .shown(shows(SidebarPart::Tabs)),
-            active: tab == active_tab,
-            disabled: gadget_state.tab_disabled[idx],
-            frame_index: gadget_state.tab_frame(idx, tab == active_tab),
-        })
-        .collect();
-
-    // Repair / Sell SHP-driven toggle buttons. Position comes from
-    // SidebarChromeLayoutSpec (already-scaled). Dimensions come from the
-    // chrome atlas via repair_button_size / sell_button_size — matches the
-    // tab_button_size convention so hit-test and render rects agree. When the
-    // atlas is unavailable
-    // (callers passing None), rects collapse to zero size so hit-test never
-    // matches. Frame index comes from SidebarGadgetState.
-    let [repair_w, repair_h] = repair_button_size.unwrap_or([0.0, 0.0]);
-    let [sell_w, sell_h] = sell_button_size.unwrap_or([0.0, 0.0]);
-    let side1_y_local = layout.side1_y;
-    let repair_rect = Rect {
-        x: layout.side1_x + layout_spec.repair_x,
-        y: side1_y_local + layout_spec.repair_y,
-        w: repair_w,
-        h: repair_h,
-    }
-    .shown(shows(SidebarPart::Repair));
-    let sell_rect = Rect {
-        x: layout.side1_x + layout_spec.sell_x,
-        y: side1_y_local + layout_spec.sell_y,
-        w: sell_w,
-        h: sell_h,
-    }
-    .shown(shows(SidebarPart::Sell));
-    let repair_button = SidebarToggleButton {
-        rect: repair_rect,
-        action: SidebarAction::ToggleRepairMode,
-        active: gadget_state.repair_mode_on,
-        frame_index: gadget_state.repair_frame(),
+    let rect = |part: SidebarPart, size: Option<[f32; 2]>, shown: bool| {
+        let [x, y] = layout.origin(&layout_spec, part);
+        let [w, h] = size.unwrap_or([0.0, 0.0]);
+        Rect { x, y, w, h }.shown(shown)
     };
-    let sell_button = SidebarToggleButton {
-        rect: sell_rect,
-        action: SidebarAction::ToggleSellMode,
-        active: gadget_state.sell_mode_on,
-        frame_index: gadget_state.sell_frame(),
+    let tabs: Vec<SidebarTabButton> = if six_tabs {
+        let unit_counts = six_tab_unit_counts(cameo_order, build_options);
+        let rects = layout_spec.six_tab_rects(
+            layout.origin(&layout_spec, SidebarPart::Tabs),
+            tab_button_size,
+        );
+        let tabs_shown = shows(SidebarPart::Tabs);
+        SidebarTab::all_six()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let disabled = if idx < 3 {
+                    gadget_state.tab_disabled[idx]
+                } else {
+                    gadget_state.tab_disabled[3] || unit_counts[idx - 3] == 0
+                };
+                let frame_index = if idx < 3 {
+                    gadget_state.tab_frame(idx, tab == active_tab)
+                } else {
+                    super::gadget_flash::shape_button_frame(
+                        disabled,
+                        true,
+                        false,
+                        tab == active_tab,
+                        false,
+                    )
+                };
+                SidebarTabButton {
+                    tab,
+                    rect: rects[idx].shown(tabs_shown),
+                    active: tab == active_tab,
+                    disabled,
+                    frame_index,
+                }
+            })
+            .collect()
+    } else {
+        SidebarTab::all()
+            .into_iter()
+            .zip(SidebarPart::TABS)
+            .enumerate()
+            .map(|(idx, (tab, part))| SidebarTabButton {
+                tab,
+                rect: rect(part, tab_button_size, shows(SidebarPart::Tabs)),
+                active: tab == active_tab,
+                disabled: gadget_state.tab_disabled[idx],
+                frame_index: gadget_state.tab_frame(idx, tab == active_tab),
+            })
+            .collect()
     };
-    let (scroll_down_rect, scroll_up_rect) = scroll_button_rects(
-        &layout,
-        layout_spec,
-        scroll_down_button_size,
-        scroll_up_button_size,
+    // Native never disables Repair or Sell; the frame comes from
+    // SidebarGadgetState.
+    let [repair_button, sell_button] = [
+        (
+            SidebarPart::Repair,
+            repair_button_size,
+            SidebarAction::ToggleRepairMode,
+            gadget_state.repair_mode_on,
+            gadget_state.repair_frame(),
+        ),
+        (
+            SidebarPart::Sell,
+            sell_button_size,
+            SidebarAction::ToggleSellMode,
+            gadget_state.sell_mode_on,
+            gadget_state.sell_frame(),
+        ),
+    ]
+    .map(
+        |(part, size, action, active, frame_index)| SidebarToggleButton {
+            rect: rect(part, size, shows(part)),
+            action,
+            active,
+            frame_index,
+        },
     );
-    // Ordinary local-player branch of 6A6610: both arrows share capacity
-    // availability, independent of the current end position.
-    let scroll_disabled = total_items <= layout.side2_tile_count * columns;
-    // `RadarClass::AddOrRemoveButtons @ 0x00652E50` adds both buttons to the
-    // gadget list whenever ToggleSidebar shows the sidebar, which every
+    // `RadarClass::AddOrRemoveButtons @ 0x00652E50` adds both top buttons to
+    // the gadget list whenever ToggleSidebar shows the sidebar, which every
     // scenario keeps shown (Init and Action pass 1), so they are always laid out.
     let top_buttons = std::array::from_fn(|i| {
-        let [w, h] = top_button_sizes[i].unwrap_or([0.0, 0.0]);
+        let part = [SidebarPart::Diplomacy, SidebarPart::Options][i];
         SidebarScrollButton {
-            rect: Rect {
-                x: layout.top_x + layout_spec.top_buttons[i][0],
-                y: layout.top_y + layout_spec.top_buttons[i][1],
-                w,
-                h,
-            }
-            .shown(shows([SidebarPart::Diplomacy, SidebarPart::Options][i])),
+            rect: rect(part, top_button_sizes[i], shows(part)),
             disabled: false,
             frame_index: gadget_state.top_button_frame(i),
         }
     });
-    let scroll_down_button = SidebarScrollButton {
-        rect: scroll_down_rect,
+    // Ordinary local-player branch of 6A6610: both arrows share capacity
+    // availability, independent of the current end position.
+    let scroll_disabled = total_items <= layout.side2_tile_count * columns;
+    let [scroll_down_button, scroll_up_button] = [
+        (
+            SidebarPart::ScrollDown,
+            scroll_down_button_size,
+            gadget_state.scroll_down_frame(scroll_disabled),
+        ),
+        (
+            SidebarPart::ScrollUp,
+            scroll_up_button_size,
+            gadget_state.scroll_up_frame(scroll_disabled),
+        ),
+    ]
+    .map(|(part, size, frame_index)| SidebarScrollButton {
+        rect: rect(part, size, shows(SidebarPart::Cameos)),
         disabled: scroll_disabled,
-        frame_index: gadget_state.scroll_down_frame(scroll_disabled),
-    };
-    let scroll_up_button = SidebarScrollButton {
-        rect: scroll_up_rect,
-        disabled: scroll_disabled,
-        frame_index: gadget_state.scroll_up_frame(scroll_disabled),
-    };
+        frame_index,
+    });
 
     // Cameo grid positioning.
-    let grid_top = layout.cameo_grid_top + layout_spec.cameo_inset_y;
+    let grid_origin = layout.grid_origin(&layout_spec);
     let visible_rows = layout.side2_tile_count;
     let max_scroll_rows = total_rows.saturating_sub(visible_rows);
     let scroll_rows = scroll_rows.min(max_scroll_rows);
@@ -334,7 +359,7 @@ pub(crate) fn build_sidebar_view_with_spec(
             .into_iter()
             .skip(visible_items)
             .take(max_visible),
-        [layout.strip_x + layout_spec.cameo_inset_x, grid_top],
+        grid_origin,
         columns,
         layout_spec,
         cameo_order,
@@ -344,14 +369,7 @@ pub(crate) fn build_sidebar_view_with_spec(
     let records = cameo_order.items(active_tab).len();
     let flash_empty_slots = (visible_items..visible_items + max_visible)
         .filter(|&slot| slot >= records && cameo_order.empty_slot_flash_darkened(active_tab, slot))
-        .map(|slot| {
-            grid_slot_rect(
-                [layout.strip_x + layout_spec.cameo_inset_x, grid_top],
-                slot - visible_items,
-                columns,
-                layout_spec,
-            )
-        })
+        .map(|slot| grid_slot_rect(grid_origin, slot - visible_items, columns, layout_spec))
         .collect();
 
     SidebarView {
@@ -376,14 +394,37 @@ pub(crate) fn build_sidebar_view_with_spec(
     }
 }
 
+/// Count how many retained Strip-3 cameos fall into `[Vehicle, Aircraft, Naval]`
+/// when experimental 6-tab mode splits Strip 3 by `ProductionCategory`.
+pub fn six_tab_unit_counts(
+    cameo_order: &CameoStrips,
+    build_options: &[BuildOption],
+) -> [usize; 3] {
+    let mut categories: LookupMap<InternedId, ProductionCategory> = LookupMap::default();
+    for opt in build_options {
+        categories.entry(opt.type_id).or_insert(opt.queue_category);
+    }
+    let mut counts = [0usize; 3];
+    for cameo in cameo_order.items(SidebarTab::Vehicle) {
+        if let CameoId::Object(type_id) = cameo.id
+            && let Some(&cat) = categories.get(&type_id)
+        {
+            match cat {
+                ProductionCategory::Vehicle => counts[0] += 1,
+                ProductionCategory::Aircraft => counts[1] += 1,
+                ProductionCategory::Ship => counts[2] += 1,
+                _ => {}
+            }
+        }
+    }
+    counts
+}
+
 /// One strip's retained entries in its cameo order, each with the name its
 /// cameo draws under.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the strip's inputs are the view builder's own"
-)]
 fn strip_entries<'a>(
     tab: SidebarTab,
+    six_tabs: bool,
     queue_items: &[QueueItemView],
     build_options: &[BuildOption],
     ready_buildings: &[ReadyBuildingView],
@@ -393,7 +434,8 @@ fn strip_entries<'a>(
     cameo_order: &'a CameoStrips,
 ) -> Vec<(BuildEntry, &'a str)> {
     let mut entries: LookupMap<_, _> = collect_build_entries(
-        tab.category(),
+        tab,
+        six_tabs,
         queue_items,
         build_options,
         ready_buildings,
@@ -412,15 +454,51 @@ fn strip_entries<'a>(
         .collect()
 }
 
+/// One strip's whole retained order as cameos, for a page overlay that lists
+/// every entry itself (the browser's touch HUD). Rects are unplaced; the
+/// caller writes their drawn state (`SidebarModel::apply_cameo_draw_state`).
+#[cfg_attr(
+    not(any(
+        target_os = "android",
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+    )),
+    expect(dead_code, reason = "only the touch HUD lists whole strips")
+)]
+pub fn strip_items(
+    tab: SidebarTab,
+    queue_items: &[QueueItemView],
+    build_options: &[BuildOption],
+    ready_buildings: &[ReadyBuildingView],
+    armed: Option<&ArmedSidebarEntry>,
+    interner: Option<&crate::sim::intern::StringInterner>,
+    sw_views: &[SuperWeaponView],
+    cameo_order: &CameoStrips,
+) -> Vec<SidebarItem> {
+    let entries = strip_entries(
+        tab,
+        false,
+        queue_items,
+        build_options,
+        ready_buildings,
+        armed,
+        interner,
+        sw_views,
+        cameo_order,
+    );
+    grid_items(
+        entries.into_iter(),
+        [0.0, 0.0],
+        1,
+        SidebarChromeLayoutSpec::stock(),
+        cameo_order,
+    )
+}
+
 /// The grids a layout adds beside the sidebar's own, appended to a built
 /// view: each shows one tab's strip from its own scroll row, clamped to the
 /// rows the strip has. The sidebar's own grid, tabs and scroll row are as the
 /// builder left them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the strip's inputs are the view builder's own"
-)]
-pub(crate) fn append_added_grids(
+pub fn append_added_grids(
     view: &mut SidebarView,
     layout_spec: SidebarChromeLayoutSpec,
     grids: &[super::AddedGrid],
@@ -436,6 +514,7 @@ pub(crate) fn append_added_grids(
         let (columns, rows) = (grid.columns.max(1), grid.rows);
         let entries = strip_entries(
             grid.tab,
+            layout_spec.six_tabs,
             queue_items,
             build_options,
             ready_buildings,
@@ -456,6 +535,7 @@ pub(crate) fn append_added_grids(
             layout_spec,
             cameo_order,
         );
+        let [w, h] = layout_spec.grid_size(columns, rows);
         view.added_grids.push(super::AddedGridView {
             part: grid.part,
             first: view.items.len(),
@@ -463,8 +543,8 @@ pub(crate) fn append_added_grids(
             rect: Rect {
                 x: grid.origin[0].round(),
                 y: grid.origin[1].round(),
-                w: columns as f32 * layout_spec.cameo_column_pitch,
-                h: rows as f32 * layout_spec.cameo_row_height,
+                w,
+                h,
             },
             scroll_rows,
             max_scroll_rows,
@@ -480,7 +560,7 @@ pub(crate) fn append_added_grids(
 /// 0x006A6610`'s observer branch (`0x006A66EA..`) enables both arrows while
 /// they do not all fit (`count * 4 > rows * 2`). A layout without the strip
 /// shows no House.
-pub(crate) fn apply_observer_strip(
+pub fn apply_observer_strip(
     view: &mut SidebarView,
     layout_spec: SidebarChromeLayoutSpec,
     houses: Vec<super::ObserverEntry>,
@@ -495,10 +575,7 @@ pub(crate) fn apply_observer_strip(
     } else {
         0
     };
-    let origin = [
-        view.layout.strip_x + layout_spec.cameo_inset_x,
-        view.layout.cameo_grid_top + layout_spec.cameo_inset_y,
-    ];
+    let origin = view.layout.grid_origin(&layout_spec);
     let disabled = houses.len() * 2 <= rows;
     view.observer = Some(
         houses
@@ -515,7 +592,10 @@ pub(crate) fn apply_observer_strip(
             })
             .collect(),
     );
-    // The observer branch of StripDraw draws Houses, not empty records.
+    // StripClass::Draw jumps past the production slots to the observer
+    // cards at 0x006A964E.
+    view.items.clear();
+    view.added_grids.clear();
     view.flash_empty_slots.clear();
     view.scroll_rows = top;
     view.max_scroll_rows = max_top;
@@ -582,10 +662,11 @@ fn grid_slot_rect(
 }
 
 fn category_is_on_tab(
-    selected_category: ProductionCategory,
+    selected_tab: SidebarTab,
     actual_category: ProductionCategory,
+    six_tabs: bool,
 ) -> bool {
-    SidebarTab::for_category(actual_category) == SidebarTab::for_category(selected_category)
+    SidebarTab::for_category_in_mode(actual_category, six_tabs) == selected_tab.normalize(six_tabs)
 }
 
 struct BuildEntry {
@@ -611,7 +692,8 @@ struct BuildEntry {
 }
 
 fn collect_build_entries(
-    category: ProductionCategory,
+    tab: SidebarTab,
+    six_tabs: bool,
     queue_items: &[QueueItemView],
     build_options: &[BuildOption],
     ready_buildings: &[ReadyBuildingView],
@@ -619,6 +701,7 @@ fn collect_build_entries(
     interner: Option<&crate::sim::intern::StringInterner>,
     sw_views: &[SuperWeaponView],
 ) -> Vec<BuildEntry> {
+    let category = tab.category();
     // SW is_armed: matched by section name (string compare). An object
     // cameo's armed state is part of its drawn state (`draw_object_cameo`).
     let armed_sw_section: Option<&str> = armed.and_then(ArmedSidebarEntry::as_super_weapon);
@@ -631,6 +714,9 @@ fn collect_build_entries(
     let mut sw_entries: Vec<BuildEntry> = Vec::new();
     if category == ProductionCategory::Defense {
         for sw in sw_views {
+            if !sw.ares_show_cameo {
+                continue;
+            }
             // The existing type identity selects its own atlas namespace. An
             // image filename cannot identify two types with different fallbacks.
             let type_id = interner.map_or_else(
@@ -667,7 +753,7 @@ fn collect_build_entries(
         .iter()
         // CameoStrips already owns membership. A retained entry must still
         // draw when Selling makes its current FindFactory query fail.
-        .filter(|opt| category_is_on_tab(category, opt.queue_category))
+        .filter(|opt| category_is_on_tab(tab, opt.queue_category, six_tabs))
         .map(|opt| {
             // Queue badges count this requested type (6A9C48..6A9CC3).
             let queued_count = queue_items
@@ -762,9 +848,11 @@ mod tests {
                 constraints_blocked: false,
                 ares_refusal: None,
                 ready_shots: 0,
+                ares_show_cameo: true,
             }];
             let entries = super::collect_build_entries(
-                ProductionCategory::Defense,
+                super::SidebarTab::Defense,
+                false,
                 &[],
                 &[],
                 &[],
@@ -943,5 +1031,97 @@ mod tests {
             compared, 5,
             "all five nonempty native Draw controls consumed"
         );
+    }
+
+    #[test]
+    fn six_tab_mode_splits_units_keeps_kirov_in_vehicle_and_toggles_cleanly() {
+        use super::{
+            CameoStrips, SidebarChromeLayoutSpec, SidebarFrame, SidebarGadgetState, SidebarTab,
+            build_sidebar_view_with_spec,
+        };
+        let mut interner = StringInterner::new();
+        let options = vec![
+            unit_option(&mut interner, "MTNK", ProductionCategory::Vehicle),
+            // Kirov is a VehicleType with ConsideredAircraft=yes -> ProductionCategory::Vehicle.
+            unit_option(&mut interner, "ZEP", ProductionCategory::Vehicle),
+            unit_option(&mut interner, "ORCA", ProductionCategory::Aircraft),
+            unit_option(&mut interner, "DEST", ProductionCategory::Ship),
+        ];
+        let strips = CameoStrips::layout_fixture(&options, &[], &[]);
+        let gadgets = SidebarGadgetState::new();
+        let frame = SidebarFrame::native(1024, 768);
+
+        let build = |six_tabs: bool, tab: SidebarTab, theme| {
+            let mut spec = SidebarChromeLayoutSpec::for_theme(theme);
+            spec.six_tabs = six_tabs;
+            let tab_size = if matches!(theme, crate::ui::sidebar::SidebarTheme::Allied) {
+                Some([28.0, 27.0])
+            } else {
+                Some([32.0, 28.0])
+            };
+            build_sidebar_view_with_spec(
+                spec,
+                frame,
+                tab,
+                1000,
+                100,
+                0,
+                tab_size,
+                &[],
+                &options,
+                &[],
+                None,
+                Some(&interner),
+                &[],
+                &gadgets,
+                None,
+                None,
+                None,
+                None,
+                [None; 2],
+                &strips,
+            )
+        };
+
+        // Stock 4-tab mode shows all 4 units in Vehicle.
+        let stock = build(false, SidebarTab::Vehicle, crate::ui::sidebar::SidebarTheme::Allied);
+        assert_eq!(stock.tabs.len(), 4);
+        assert_eq!(stock.items.len(), 4);
+
+        // 6-tab mode splits Vehicle (MTNK + ZEP), Aircraft (ORCA), Naval (DEST)
+        // and fits all 6 tabs cleanly inside the native 115px Allied / 128px Soviet bay.
+        for (theme, expected_bay_w) in [
+            (crate::ui::sidebar::SidebarTheme::Allied, 115.0),
+            (crate::ui::sidebar::SidebarTheme::Soviet, 128.0),
+        ] {
+            let veh = build(true, SidebarTab::Vehicle, theme);
+            assert_eq!(veh.tabs.len(), 6);
+            let total_w: f32 = veh.tabs.iter().map(|t| t.rect.w).sum();
+            assert_eq!(total_w, expected_bay_w);
+            for pair in veh.tabs.windows(2) {
+                assert!(
+                    (pair[0].rect.x + pair[0].rect.w - pair[1].rect.x).abs() < 0.01,
+                    "tabs must be contiguous with no overlap or gaps"
+                );
+            }
+            let veh_ids: Vec<&str> = veh.items.iter().map(|i| i.type_id.as_str()).collect();
+            assert_eq!(veh_ids, vec!["MTNK", "ZEP"]);
+
+            let air = build(true, SidebarTab::Aircraft, theme);
+            let air_ids: Vec<&str> = air.items.iter().map(|i| i.type_id.as_str()).collect();
+            assert_eq!(air_ids, vec!["ORCA"]);
+            assert!(air.tabs[4].active && !air.tabs[4].disabled);
+
+            let nav = build(true, SidebarTab::Naval, theme);
+            let nav_ids: Vec<&str> = nav.items.iter().map(|i| i.type_id.as_str()).collect();
+            assert_eq!(nav_ids, vec!["DEST"]);
+            assert!(nav.tabs[5].active && !nav.tabs[5].disabled);
+
+            // Live toggle off from Naval restores all 4 units on Vehicle without losing order.
+            let toggled_off = build(false, SidebarTab::Naval, theme);
+            assert_eq!(toggled_off.tabs.len(), 4);
+            assert_eq!(toggled_off.items.len(), 4);
+            assert!(toggled_off.tabs[3].active);
+        }
     }
 }

@@ -21,7 +21,7 @@ pub(super) struct Manifest {
 #[cfg(test)]
 pub(super) fn read_manifest() -> Result<Manifest, String> {
     let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/retail_goldens/manifest.json");
+        crate::test_fixture::checkout_root().join("tests/fixtures/retail_goldens/manifest.json");
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let manifest: Manifest =
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -47,7 +47,7 @@ pub struct CandidateReport {
 /// Collect the entire candidate before opening a new destination. Never updates
 /// the checked-in reference, merges partial fields, or overwrites an existing file.
 /// The caller must mount all disk MIXes using
-/// `root::open_manager(root, true, AresSetting::Auto, ArchiveFamily::Yr)`.
+/// `root::open_manager(root, true, AresSetting::Auto, &ArchiveNames::default())`.
 pub fn export_candidate(am: &AssetManager, destination: &Path) -> Result<CandidateReport, String> {
     reject_ambient_write()?;
     let manifest = collect_manifest(am)?;

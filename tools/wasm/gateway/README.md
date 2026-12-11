@@ -30,17 +30,24 @@ A browser bundle from before relay paths opens `/game/primary` and
 gateway then forwards the bare paths there. Unset, they get 403. Remove it once
 no such page can still be open.
 `VERA_LOBBY_URL` defaults to `https://lobby.vera20k.org`. It must be an HTTPS
-origin. `/v1/*` forwards the existing method, path, Authorization and body without
-JSON conversion, following redirects or replaying requests. It preserves the
-upstream status and body. CORS permits only `VERA_WEB_ORIGIN`, GET/POST and the
-Authorization/Content-Type headers. Ambient cookies are not forwarded.
+origin. `/v1/*` forwards the existing method, path, Authorization, the headers a
+game signs in with (`Vera-Version`, `Vera-Build`, `Vera-Quick-Match`,
+`Vera-Host-Handover`, `Vera-Watch-AI`, `Vera-Language` and `Vera-Changes`) and body without JSON
+conversion, following redirects or replaying requests. It preserves the upstream
+status and body. `VERA_WEB_ORIGIN` is required: the origin of every site that serves
+the game, comma-separated (`https://game.example.com,https://www.example.org`), each
+exactly as the browser sends it, so `www.` and a port count. CORS permits only those
+origins, each answered under its own name, GET/POST and those headers with
+Content-Type. Ambient cookies are not forwarded. Deploy a gateway at least as new as
+the browser package it serves: an older one refuses a newer package's sign-in headers
+at its CORS check, and that sign-in fails.
 
 The lobby keys its per-network limits on the requesting address, which for
 proxied requests is the gateway's. To give each browser player its own limits,
 set `VERA_GATEWAY_KEY` to the lobby Worker's `GATEWAY_KEY` secret, a random string
 of at least 32 characters (`openssl rand -hex 32`). The gateway then names each
 player's address (the socket peer, or `VERA_CLIENT_IP_HEADER`) with the headers
-[the lobby protocol](../../../docs/lobby-protocol.md) defines for it. Unset, every
+[the lobby protocol](../../../docs/en/lobby-protocol.md) defines for it. Unset, every
 browser player shares the gateway's address and limits.
 
 The browser's `WS_PROXY_URL` is compiled into its `wasm-net` build, defaulting to

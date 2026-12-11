@@ -31,12 +31,8 @@ const SOURCE: (i16, i16) = (15, 15);
 const TARGET: (i16, i16) = (16, 15);
 const EAST: i32 = 2;
 
-fn fixture() -> (
-    Simulation,
-    RuleSet,
-    crate::rules::overlay_types::OverlayTypeRegistry,
-) {
-    let (mut sim, rules, registry) = entry_test_fixture::fixture_with_rules(RULES);
+fn fixture() -> (Simulation, RuleSet) {
+    let (mut sim, rules, _) = entry_test_fixture::fixture_with_rules(RULES);
     let owner = sim.intern("Americans");
     for (id, name, category, kind) in [
         (
@@ -57,11 +53,12 @@ fn fixture() -> (
         mover.locomotor = Some(LocomotorState::for_test_kind(kind));
         sim.substrate.entities.insert(mover);
     }
-    (sim, rules, registry)
+    (sim, rules)
 }
 
 fn cell(sim: &Simulation, coord: (i16, i16)) -> NativeCellIdentity {
-    sim.resolved_terrain
+    sim.map
+        .resolved_terrain
         .as_ref()
         .unwrap()
         .native_cell_identity(coord)
@@ -71,7 +68,8 @@ fn terrain_cell(
     sim: &mut Simulation,
     (x, y): (i16, i16),
 ) -> &mut crate::map::resolved_terrain::ResolvedTerrainCell {
-    sim.resolved_terrain
+    sim.map
+        .resolved_terrain
         .as_mut()
         .unwrap()
         .cell_mut_for_test(x as u16, y as u16)
@@ -81,7 +79,7 @@ fn terrain_cell(
 /// A tube at `at`, rebuilding the terrain with it.
 fn tube_at(sim: &mut Simulation, at: (i16, i16)) {
     use crate::map::tube_facts::{TubeFact, TubeId, TubeSource};
-    let mut cells = sim.resolved_terrain.take().unwrap().cells().to_vec();
+    let mut cells = sim.map.resolved_terrain.take().unwrap().cells().to_vec();
     let at = (at.0 as u16, at.1 as u16);
     cells
         .iter_mut()
@@ -95,7 +93,7 @@ fn tube_at(sim: &mut Simulation, at: (i16, i16)) {
         path_steps: Vec::new(),
         source: TubeSource::ExplicitMap,
     };
-    sim.resolved_terrain = Some(ResolvedTerrainGrid::from_cells_with_tubes(
+    sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells_with_tubes(
         33,
         33,
         cells,
@@ -104,25 +102,65 @@ fn tube_at(sim: &mut Simulation, at: (i16, i16)) {
 }
 
 /// Mover `id`'s step to `target`: the shortcut's answer through a path
-/// batch's facts, and the full body's from the world, each reading
-/// `registry`.
+/// batch's facts, and the full body's from the world.
 fn step_to(
     sim: &Simulation,
     rules: &RuleSet,
-    registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
     id: u64,
     target: (i16, i16),
     args: InfantryEntryArgs,
 ) -> (Option<u8>, Result<u8, String>) {
-    let kept = EntryFacts::fitted(sim);
-    let batched = sim
-        .foot_entry_receiver(id, rules, registry, Some(&kept))
-        .unwrap();
-    let world = sim.foot_entry_receiver(id, rules, registry, None).unwrap();
+    let kept = EntryFacts::fitted(&sim.substrate.entities, sim.map.resolved_terrain.as_ref());
+    let batched = foot_entry_receiver(
+        sim.playfield_bounds(),
+        sim.object_placement_scope_depth(),
+        &sim.substrate.occupancy,
+        &sim.substrate.raw_cell_occupation,
+        &sim.substrate.entities,
+        &sim.substrate.slave_managers,
+        &sim.interner,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.debug_tools,
+        &sim.fog,
+        &sim.house_alliances,
+        &sim.team_script_vm,
+        &sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.ares_firestorm,
+        id,
+        rules,
+        Some(&kept),
+    )
+    .unwrap();
+    let world = foot_entry_receiver(
+        sim.playfield_bounds(),
+        sim.object_placement_scope_depth(),
+        &sim.substrate.occupancy,
+        &sim.substrate.raw_cell_occupation,
+        &sim.substrate.entities,
+        &sim.substrate.slave_managers,
+        &sim.interner,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.debug_tools,
+        &sim.fog,
+        &sim.house_alliances,
+        &sim.team_script_vm,
+        &sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.ares_firestorm,
+        id,
+        rules,
+        None,
+    )
+    .unwrap();
     let target = cell(sim, target);
     (
-        plain_entry(&batched.live, &batched.mover, target, args),
-        full_foot_entry(&world.live, &world.mover, target, args),
+        plain_entry(&batched.live, &batched.mover, target, args, false),
+        full_foot_entry(&world.live, &world.mover, target, args, false),
     )
 }
 
@@ -130,11 +168,10 @@ fn step_to(
 fn step(
     sim: &Simulation,
     rules: &RuleSet,
-    registry: &crate::rules::overlay_types::OverlayTypeRegistry,
     id: u64,
     args: InfantryEntryArgs,
 ) -> (Option<u8>, Result<u8, String>) {
-    step_to(sim, rules, Some(registry), id, TARGET, args)
+    step_to(sim, rules, id, TARGET, args)
 }
 
 fn east(sim: &Simulation, height: i32) -> InfantryEntryArgs {
@@ -150,16 +187,16 @@ fn east(sim: &Simulation, height: i32) -> InfantryEntryArgs {
 /// answered, each as the full body answers.
 #[test]
 fn a_plain_step_answers_as_the_full_body() {
-    let (mut sim, rules, registry) = fixture();
+    let (mut sim, rules) = fixture();
     // An interior target, whose backstep is found by its index.
-    let terrain = sim.resolved_terrain.as_ref().unwrap();
+    let terrain = sim.map.resolved_terrain.as_ref().unwrap();
     assert!(
         terrain
             .interior_cells()
             .is_some_and(|interior| interior.contains((16, 15)))
     );
     let answered = |sim: &Simulation, id, height| {
-        let (plain, full) = step(sim, &rules, &registry, id, east(sim, height));
+        let (plain, full) = step(sim, &rules, id, east(sim, height));
         assert_eq!(plain.map(Ok), Some(full.clone()), "mover {id}");
         full.unwrap()
     };
@@ -167,7 +204,8 @@ fn a_plain_step_answers_as_the_full_body() {
         assert_eq!(answered(&sim, id, 0), 0);
     }
     // An overlay that is neither wall nor crate (O5 is plain Clear land).
-    sim.overlay_grid
+    sim.map
+        .overlay_grid
         .as_mut()
         .unwrap()
         .place_overlay(16, 15, 5, 0);
@@ -186,6 +224,7 @@ fn a_plain_step_answers_as_the_full_body() {
         .entities
         .get_mut(ENGINEER)
         .unwrap()
+        .seldom
         .tether
         .set_for_test(Some(TRUCK));
     assert_eq!(answered(&sim, ENGINEER, 0), 0);
@@ -201,10 +240,10 @@ fn a_plain_step_answers_as_the_full_body() {
 fn a_step_needing_more_than_the_land_row_takes_the_full_body() {
     let skipped = |change: &dyn Fn(&mut Simulation),
                    args: &dyn Fn(&Simulation) -> InfantryEntryArgs| {
-        let (mut sim, rules, registry) = fixture();
+        let (mut sim, rules) = fixture();
         change(&mut sim);
         for id in [ENGINEER, TRUCK] {
-            assert_eq!(step(&sim, &rules, &registry, id, args(&sim)).0, None);
+            assert_eq!(step(&sim, &rules, id, args(&sim)).0, None);
         }
     };
     let level = |sim: &Simulation| east(sim, 0);
@@ -233,34 +272,25 @@ fn a_step_needing_more_than_the_land_row_takes_the_full_body() {
     );
     skipped(
         &|sim| {
-            sim.overlay_grid
+            sim.map
+                .overlay_grid
                 .as_mut()
                 .unwrap()
                 .place_overlay(16, 15, 2, 0);
         },
         &level,
     );
-    // A crate, and a plain overlay whose type the asker cannot read.
+    // A crate.
     skipped(
         &|sim| {
-            sim.overlay_grid
+            sim.map
+                .overlay_grid
                 .as_mut()
                 .unwrap()
                 .place_overlay(16, 15, 4, 0);
         },
         &level,
     );
-    {
-        let (mut sim, rules, _) = fixture();
-        sim.overlay_grid
-            .as_mut()
-            .unwrap()
-            .place_overlay(16, 15, 5, 0);
-        for id in [ENGINEER, TRUCK] {
-            let args = east(&sim, 0);
-            assert_eq!(step_to(&sim, &rules, None, id, TARGET, args).0, None);
-        }
-    }
     // A tube on either cell.
     skipped(&|sim| tube_at(sim, TARGET), &level);
     skipped(&|sim| tube_at(sim, SOURCE), &level);
@@ -300,8 +330,8 @@ fn a_step_needing_more_than_the_land_row_takes_the_full_body() {
 /// Unit with no land row (an unparsed SpeedType) go to the body.
 #[test]
 fn a_boundary_a_restricted_unit_or_an_unknown_speed_takes_the_full_body() {
-    let (sim, rules, registry) = fixture();
-    let terrain = sim.resolved_terrain.as_ref().unwrap();
+    let (sim, rules) = fixture();
+    let terrain = sim.map.resolved_terrain.as_ref().unwrap();
     let query = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
     let outside = (0..33)
         .flat_map(|y| (1..33).map(move |x| (x, y)))
@@ -319,13 +349,216 @@ fn a_boundary_a_restricted_unit_or_an_unknown_speed_takes_the_full_body() {
         ..east(&sim, 0)
     };
     for id in [ENGINEER, TRUCK] {
-        assert_eq!(
-            step_to(&sim, &rules, Some(&registry), id, outside, args).0,
-            None
-        );
+        assert_eq!(step_to(&sim, &rules, id, outside, args).0, None);
     }
-    assert_eq!(step(&sim, &rules, &registry, BOAT, east(&sim, 0)).0, None);
-    let (plain, full) = step(&sim, &rules, &registry, ODD, east(&sim, 0));
+    assert_eq!(step(&sim, &rules, BOAT, east(&sim, 0)).0, None);
+    let (plain, full) = step(&sim, &rules, ODD, east(&sim, 0));
     assert_eq!(plain, None);
     assert!(full.is_err(), "{full:?}");
+}
+
+/// Verified-backstep (`backstep_verified = true`) matches the un-shortcutted
+/// full body on both interior-to-interior and interior-to-border steps, and
+/// `plain_entry` answers without populating `EntryFacts::cells`.
+#[test]
+fn verified_backstep_matches_unverified_full_body_without_filling_cell_facts() {
+    let (sim, rules) = fixture();
+    let facts = EntryFacts::fitted(&sim.substrate.entities, sim.map.resolved_terrain.as_ref());
+    let ctx = foot_entry_receiver(
+        sim.playfield_bounds(),
+        sim.object_placement_scope_depth(),
+        &sim.substrate.occupancy,
+        &sim.substrate.raw_cell_occupation,
+        &sim.substrate.entities,
+        &sim.substrate.slave_managers,
+        &sim.interner,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.debug_tools,
+        &sim.fog,
+        &sim.house_alliances,
+        &sim.team_script_vm,
+        &sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.ares_firestorm,
+        ENGINEER,
+        &rules,
+        Some(&facts),
+    )
+    .unwrap();
+    let target = cell(&sim, TARGET);
+    let args = east(&sim, 0);
+    let verified_plain = plain_entry(&ctx.live, &ctx.mover, target, args, true);
+    let verified_full = full_foot_entry(&ctx.live, &ctx.mover, target, args, true);
+    let unverified_full = full_foot_entry(&ctx.live, &ctx.mover, target, args, false);
+    assert_eq!(verified_plain, Some(0));
+    assert_eq!(verified_full, Ok(0));
+    assert_eq!(unverified_full, Ok(0));
+
+    // Also verify interior-to-border step parity when `backstep_verified = true`.
+    let border_from = (1, 15);
+    let border_target = (0, 15);
+    let border_args = InfantryEntryArgs {
+        direction: 6, // West
+        previous_cell: Some(cell(&sim, border_from)),
+        ..east(&sim, 0)
+    };
+    let border_cell = cell(&sim, border_target);
+    assert_eq!(
+        full_foot_entry(&ctx.live, &ctx.mover, border_cell, border_args, true),
+        full_foot_entry(&ctx.live, &ctx.mover, border_cell, border_args, false),
+    );
+}
+
+/// Kept [`CellFacts`] inline single-occupant fast path and multi-occupant
+/// fallback must yield the exact same `(id, kind)` sequence as live
+/// [`OccupancyGrid`] walks across empty, single non-building + terrain, single
+/// building + multiple terrain, bridge, Air/Underground, and multi-occupant
+/// cells.
+#[test]
+fn entry_cell_kept_objects_order_matches_live_across_inline_and_multi_cases() {
+    use crate::sim::occupancy::CellListInsertion;
+    use crate::sim::terrain_object::TerrainObjectState;
+
+    let (mut sim, rules) = fixture();
+    let tree_type = sim.intern("TREE01");
+    let slot_eng = sim.substrate.entities.slot_of(ENGINEER);
+    let slot_truck = sim.substrate.entities.slot_of(TRUCK);
+
+    // Case A: empty cell (10, 10)
+    // Case B: single ground non-building + 1 terrain object at (11, 10)
+    //         -> non-building BEFORE terrain
+    sim.substrate.occupancy.add_with_slot(
+        11,
+        10,
+        ENGINEER,
+        slot_eng,
+        MovementLayer::Ground,
+        None,
+        CellListInsertion::PrependNonBuilding,
+    );
+    let tree_b = TerrainObjectState::for_test(501, tree_type, 11, 10);
+    sim.terrain_objects.insert_constructed(tree_b, false);
+    sim.terrain_objects.add_to_cell(501, (11, 10));
+
+    // Case C: single ground building + 2 chained terrain objects at (12, 10)
+    //         -> both terrain objects BEFORE building
+    sim.substrate.occupancy.add_with_slot(
+        12,
+        10,
+        700,
+        None,
+        MovementLayer::Ground,
+        None,
+        CellListInsertion::AppendBuilding,
+    );
+    let tree_c1 = TerrainObjectState::for_test(502, tree_type, 12, 10);
+    let tree_c2 = TerrainObjectState::for_test(503, tree_type, 12, 10);
+    sim.terrain_objects.insert_constructed(tree_c1, false);
+    sim.terrain_objects.insert_constructed(tree_c2, false);
+    sim.terrain_objects.add_to_cell(502, (12, 10));
+    sim.terrain_objects.add_to_cell(503, (12, 10));
+
+    // Case D: single bridge occupant at (13, 10)
+    sim.substrate.occupancy.add_with_slot(
+        13,
+        10,
+        TRUCK,
+        slot_truck,
+        MovementLayer::Bridge,
+        None,
+        CellListInsertion::PrependNonBuilding,
+    );
+
+    // Case E: single Air occupant at (14, 10) -> Ground & Bridge both empty
+    sim.substrate.occupancy.add_with_slot(
+        14,
+        10,
+        800,
+        None,
+        MovementLayer::Air,
+        None,
+        CellListInsertion::PrependNonBuilding,
+    );
+
+    // Case F: multi-occupant (non-building + building + terrain) at (15, 10)
+    sim.substrate.occupancy.add_with_slot(
+        15,
+        10,
+        ENGINEER,
+        slot_eng,
+        MovementLayer::Ground,
+        None,
+        CellListInsertion::PrependNonBuilding,
+    );
+    sim.substrate.occupancy.add_with_slot(
+        15,
+        10,
+        701,
+        None,
+        MovementLayer::Ground,
+        None,
+        CellListInsertion::AppendBuilding,
+    );
+    let tree_f = TerrainObjectState::for_test(504, tree_type, 15, 10);
+    sim.terrain_objects.insert_constructed(tree_f, false);
+    sim.terrain_objects.add_to_cell(504, (15, 10));
+
+    let kept = EntryFacts::fitted(&sim.substrate.entities, sim.map.resolved_terrain.as_ref());
+    let ctx = foot_entry_receiver(
+        sim.playfield_bounds(),
+        sim.object_placement_scope_depth(),
+        &sim.substrate.occupancy,
+        &sim.substrate.raw_cell_occupation,
+        &sim.substrate.entities,
+        &sim.substrate.slave_managers,
+        &sim.interner,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.debug_tools,
+        &sim.fog,
+        &sim.house_alliances,
+        &sim.team_script_vm,
+        &sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.ares_firestorm,
+        ENGINEER,
+        &rules,
+        Some(&kept),
+    )
+    .unwrap();
+
+    for coord in [(10, 10), (11, 10), (12, 10), (13, 10), (14, 10), (15, 10)] {
+        let cell_id = cell(&sim, coord);
+        let kept_cell = ctx.live.entry_cell(cell_id);
+        assert!(matches!(kept_cell, EntryCell::Kept(_)));
+        let live_cell = EntryCell::Live(cell_id);
+        for layer in [MovementLayer::Ground, MovementLayer::Bridge] {
+            let kept_items: Vec<_> = kept_cell.objects(&ctx.live, coord, layer).collect();
+            let live_items: Vec<_> = live_cell.objects(&ctx.live, coord, layer).collect();
+            assert_eq!(
+                kept_items, live_items,
+                "mismatch at coord={coord:?} layer={layer:?}"
+            );
+        }
+    }
+    // Sanity-check exact ordering on the tricky single-building + 2-terrain cell.
+    let c_items: Vec<_> = ctx
+        .live
+        .entry_cell(cell(&sim, (12, 10)))
+        .objects(&ctx.live, (12, 10), MovementLayer::Ground)
+        .collect();
+    assert_eq!(
+        c_items,
+        vec![
+            CellObjectMemberSlot::Terrain(503),
+            CellObjectMemberSlot::Terrain(502),
+            CellObjectMemberSlot::Entity {
+                id: 700,
+                slot: None,
+            },
+        ]
+    );
 }

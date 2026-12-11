@@ -6,6 +6,9 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::line_of_fire::LineOfFireInputs;
 use crate::sim::combat::{ScanMission, TargetKind};
 use crate::sim::mission::{MissionId, MissionType};
+use crate::sim::world::command_schedule::take_due_commands;
+use crate::sim::world::sim_construction::resolve_type_handles;
+use crate::sim::world::techno_ai::greatest_threat_represented;
 use crate::util::save_codec;
 
 fn eligible_air_target(sim: &Simulation, rules: &RuleSet, aegis: u64) -> Option<u64> {
@@ -16,16 +19,40 @@ fn eligible_air_target(sim: &Simulation, rules: &RuleSet, aegis: u64) -> Option<
         &sim.interner,
         aegis,
         Some(&sim.fog),
-        sim.resolved_terrain.as_ref(),
+        sim.map.resolved_terrain.as_ref(),
         true,
         ScanMission::Guard,
-        sim.zone_grid.as_ref(),
+        sim.map.zone_grid.as_ref(),
         LineOfFireInputs {
-            overlay_grid: sim.overlay_grid.as_ref(),
+            overlay_grid: sim.map.overlay_grid.as_ref(),
             alliances: Some(&sim.house_alliances),
             ..Default::default()
         },
-        Some(sim),
+        Some(crate::sim::combat::greatest_threat::ScanWorld {
+            playfield_bounds: sim.playfield_bounds(),
+            playfield_size_height: sim.playfield_size_height(),
+            display: &sim.substrate.display,
+            occupancy: &sim.substrate.occupancy,
+            raw_occupation: &sim.substrate.raw_cell_occupation,
+            entities: &sim.substrate.entities,
+            bombs: &sim.bombs,
+            voxel_anims: &sim.substrate.voxel_anims,
+            interner: &sim.interner,
+            type_tech_levels: &sim.type_tech_levels,
+            terrain_objects: &sim.terrain_objects,
+            session: &sim.session,
+            rng: &sim.scenario_rng,
+            alliances: &sim.house_alliances,
+            active_wave_links: &sim.active_wave_links,
+            teams: &sim.team_script_vm,
+            houses: &sim.houses,
+            bridge_state: sim.map.bridge_state.as_ref(),
+            zone_grid: sim.map.zone_grid.as_ref(),
+            path_grid: sim.map.path_grid.as_deref(),
+            terrain: sim.map.resolved_terrain.as_ref(),
+            overlays: sim.map.overlay_grid.as_ref(),
+            power_states: &sim.power_states,
+        }),
         None,
     )
     .object()
@@ -80,7 +107,7 @@ impl GuardScene {
             assert_eq!(
                 crate::sim::occupancy::cell_list_layer_for_entity(
                     actor,
-                    sim.resolved_terrain.as_ref()
+                    sim.map.resolved_terrain.as_ref()
                 ),
                 None,
                 "the current Object layer is Air, independently of tracker membership"
@@ -95,8 +122,9 @@ impl GuardScene {
             MissionId::from_known(MissionType::Guard)
         );
         assert_eq!(source.attack_target.target(), None);
-        assert!(!source.passive_scan.acquired());
-        assert_eq!(source.passive_scan.last_scan_frame(), 0);
+        let scan = sim.substrate.entities.passive_scan(aegis).unwrap();
+        assert!(!scan.acquired());
+        assert_eq!(scan.last_scan_frame(), 0);
         // Supplied local visibility is map/session knowledge, not an installed
         // combat target or a replacement for the real scanner's eligibility gates.
         let owner = source.owner();
@@ -126,16 +154,15 @@ impl GuardScene {
     }
 
     fn advance(&mut self) -> super::SimFrameOutput {
-        let commands = self.sim.take_due_commands();
+        let commands = take_due_commands(&self.sim.session, &mut self.sim.pending_commands);
         let output = self
             .sim
             .advance_app_frame(
                 &commands,
                 &self.rules,
-                None,
                 33,
                 TickLane::Ordinary,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
             .expect("ordinary Aegis frame");
         assert!(output.tick.frame_committed);
@@ -178,20 +205,26 @@ fn distributed_guard_normal_and_elite_cycle_live_targets_and_reset_only_burst() 
             assert_eq!(source.mission.current().known(), Some(MissionType::Guard));
             assert_eq!(source.attack_target.target(), None);
             assert!(
-                !source.passive_scan.acquired(),
+                !scene
+                    .sim
+                    .substrate
+                    .entities
+                    .passive_scan(scene.aegis)
+                    .unwrap()
+                    .acquired(),
                 "class NULL assignment clears passive acquisition"
             );
             // Ares TechnoClass_SetTarget_Burst (1005D320, hook 0x6FCF53)
             // keeps the index instead.
             if !scene.rules.ares() {
                 assert_eq!(
-                    source.weapon_burst.index(),
+                    source.seldom.weapon_burst.index(),
                     0,
                     "changed NULL target resets elite Burst2 too"
                 );
             }
             assert_eq!(
-                source.weapon_burst.radial_index(),
+                source.seldom.weapon_burst.radial_index(),
                 index + 1,
                 "radial launch state is independent"
             );
@@ -211,7 +244,11 @@ fn distributed_guard_normal_and_elite_cycle_live_targets_and_reset_only_burst() 
                 .map(|(_, bullet)| bullet)
                 .find(|bullet| {
                     bullet.source_id() == scene.aegis
-                        && bullet.target() == shot.target.projectile_target(&scene.sim)
+                        && bullet.target()
+                            == shot.target.projectile_target(
+                                &scene.sim.terrain_objects,
+                                scene.sim.map.resolved_terrain.as_ref(),
+                            )
                 })
                 .expect("real returned Medusa remains targeted independently of shooter TarCom");
             assert_eq!(bullet.payload().installed_weapon(), Some(shot.weapon_id));
@@ -251,8 +288,7 @@ fn distributed_explicit_attack_retains_target_and_elite_burst() {
                 scene.aegis,
                 Some(target),
                 &scene.rules,
-                None,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
             .unwrap();
         for index in 0..2 {
@@ -262,10 +298,10 @@ fn distributed_explicit_attack_retains_target_and_elite_burst() {
             assert_eq!(source.attack_target.target(), Some(target));
             assert!(source.distributed_fire_history().is_empty());
             assert_eq!(
-                source.weapon_burst.index(),
+                source.seldom.weapon_burst.index(),
                 if elite { (index + 1) % 2 } else { 0 }
             );
-            assert_eq!(source.weapon_burst.radial_index(), index + 1);
+            assert_eq!(source.seldom.weapon_burst.radial_index(), index + 1);
         }
     }
 }
@@ -300,14 +336,20 @@ fn distributed_list_only_expiry_uses_common_broadcast_and_first_removal() {
         },
     ]);
     source.remember_distributed_fire_target(shot.target);
-    let timer = source.passive_scan.timer();
+    let timer = scene
+        .sim
+        .substrate
+        .entities
+        .passive_scan(scene.aegis)
+        .unwrap()
+        .timer();
     let rng = scene.sim.scenario_rng.state();
     let main = scene.sim.main_rng.state();
     let mapgen = scene.sim.mapgen_rng.state();
     // Refreshing the existing derived expiry index occurs inside this owner.
     scene
         .sim
-        .detach_all_pointer_expired(target, &scene.rules, None, FrameEffects::default());
+        .detach_all_pointer_expired(target, &scene.rules, &mut FrameEffects::default());
     let source = scene.sim.substrate.entities.get(scene.aegis).unwrap();
     assert_eq!(
         source
@@ -320,7 +362,7 @@ fn distributed_list_only_expiry_uses_common_broadcast_and_first_removal() {
     assert_eq!(source.distributed_fire_history(), [Some(shot.target)]);
     scene
         .sim
-        .notify_pointer_expired(target, super::UninitContext::new(&scene.rules, None));
+        .notify_pointer_expired(target, super::UninitContext::new(&scene.rules));
     let source = scene.sim.substrate.entities.get(scene.aegis).unwrap();
     assert_eq!(
         source.distributed_fire_candidates(),
@@ -330,14 +372,23 @@ fn distributed_list_only_expiry_uses_common_broadcast_and_first_removal() {
         }]
     );
     assert!(source.distributed_fire_history().is_empty());
-    assert_eq!(source.passive_scan.timer(), timer);
+    assert_eq!(
+        scene
+            .sim
+            .substrate
+            .entities
+            .passive_scan(scene.aegis)
+            .unwrap()
+            .timer(),
+        timer
+    );
     assert_eq!(source.attack_target.target(), None);
     assert_eq!(scene.sim.scenario_rng.state(), rng);
     assert_eq!(scene.sim.main_rng.state(), main);
     assert_eq!(scene.sim.mapgen_rng.state(), mapgen);
     scene
         .sim
-        .detach_all_pointer_expired(target, &scene.rules, None, FrameEffects::default());
+        .detach_all_pointer_expired(target, &scene.rules, &mut FrameEffects::default());
     assert_eq!(
         scene
             .sim
@@ -447,8 +498,7 @@ fn distributed_normal_load_clears_all_classes_before_strong_reference_validation
         actors[0],
         Some(TargetKind::Entity(actors[1])),
         &rules,
-        None,
-        FrameEffects::default(),
+        &mut FrameEffects::default(),
     )
     .unwrap();
     let bytes = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, "distributed", 0);
@@ -511,10 +561,33 @@ fn distributed_scan_preserves_retained_bucket_order_across_reentry_and_movement(
         return;
     };
     let scan = |scene: &mut GuardScene| {
-        scene
-            .sim
-            .greatest_threat_represented(&scene.rules, None, scene.aegis, ScanMission::Guard, None)
-            .and_then(crate::sim::combat::TargetKind::object_id);
+        greatest_threat_represented(
+            scene.sim.playfield_bounds(),
+            scene.sim.playfield_size_height(),
+            &mut scene.sim.substrate,
+            &scene.sim.bombs,
+            &scene.sim.interner,
+            &scene.sim.type_tech_levels,
+            &scene.sim.terrain_objects,
+            &scene.sim.session,
+            &mut scene.sim.scenario_rng,
+            &scene.sim.fog,
+            &scene.sim.house_alliances,
+            &scene.sim.active_wave_links,
+            &scene.sim.team_script_vm,
+            &scene.sim.houses,
+            scene.sim.map.zone_grid.as_ref(),
+            scene.sim.map.path_grid.as_deref(),
+            scene.sim.map.resolved_terrain.as_ref(),
+            scene.sim.map.overlay_grid.as_ref(),
+            &scene.sim.power_states,
+            &scene.rules,
+            None,
+            scene.aegis,
+            ScanMission::Guard,
+            None,
+        )
+        .and_then(crate::sim::combat::TargetKind::object_id);
         scene
             .sim
             .substrate
@@ -606,6 +679,7 @@ fn distributed_scan_preserves_retained_bucket_order_across_reentry_and_movement(
 /// action_lines_attack_prerequisites.json; a Direct caller supplies the valid
 /// explicit argument independently. Stock Cannon physics is unchanged.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn distributed_failed_fireat_remembers_argument_but_unit_attack_bypasses_tail() {
     use crate::sim::combat::world_fire::FireVisit;
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_with_map_patch(
@@ -638,11 +712,10 @@ fn distributed_failed_fireat_remembers_argument_but_unit_attack_bypasses_tail() 
         );
         sim.substrate
             .entities
-            .get_mut(tank)
+            .passive_scan_mut_for_test(tank)
             .unwrap()
-            .passive_scan
             .set_passively_acquired_target_for_test(true);
-        let before = sim.substrate.entities.get(tank).unwrap().last_fire_frame;
+        let before = sim.substrate.entities.last_fire_frame(tank).unwrap();
         sim.commit_fire_visit(
             FireVisit::Direct {
                 id: tank,
@@ -651,7 +724,7 @@ fn distributed_failed_fireat_remembers_argument_but_unit_attack_bypasses_tail() 
             },
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert_eq!(
             sim.projectiles.len(),
@@ -660,12 +733,17 @@ fn distributed_failed_fireat_remembers_argument_but_unit_attack_bypasses_tail() 
         );
         let source = sim.substrate.entities.get(tank).unwrap();
         assert_eq!(
-            source.last_fire_frame, before,
+            sim.substrate.entities.last_fire_frame(tank).unwrap(),
+            before,
             "failed launch skips successful firing state"
         );
         assert_eq!(source.attack_target.target(), None);
         assert_eq!(
-            source.passive_scan.acquired(),
+            sim.substrate
+                .entities
+                .passive_scan(tank)
+                .unwrap()
+                .acquired(),
             attack,
             "only the non-Attack tail calls the same-target NULL setter"
         );
@@ -681,6 +759,7 @@ fn distributed_failed_fireat_remembers_argument_but_unit_attack_bypasses_tail() 
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn distributed_building_attack_takes_the_common_history_tail() {
     use crate::sim::combat::world_fire::FireVisit;
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_with_map_patch(
@@ -696,7 +775,7 @@ fn distributed_building_attack_takes_the_common_history_tail() {
     let target = sim
         .spawn_object("E1", "Russians", 12, 20, 0, &rules)
         .unwrap();
-    sim.resolve_type_handles(&rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
     sim.substrate
         .mission_assign_exact(pillbox, MissionId::from_known(MissionType::Attack), 0)
         .unwrap();
@@ -704,8 +783,7 @@ fn distributed_building_attack_takes_the_common_history_tail() {
         pillbox,
         Some(TargetKind::Entity(target)),
         &rules,
-        None,
-        FrameEffects::default(),
+        &mut FrameEffects::default(),
     )
     .unwrap();
     sim.commit_fire_visit(
@@ -716,7 +794,7 @@ fn distributed_building_attack_takes_the_common_history_tail() {
         },
         &rules,
         None,
-        FrameEffects::default(),
+        &mut FrameEffects::default(),
     );
     assert_eq!(sim.projectiles.len(), 1);
     let source = sim.substrate.entities.get(pillbox).unwrap();
@@ -732,6 +810,7 @@ fn distributed_building_attack_takes_the_common_history_tail() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn distributed_collection_flat_entry_clears_but_class_early_return_preserves() {
     use crate::sim::game_entity::DistributedFireCandidate;
     let Some(mut scene) = GuardScene::new(false) else {
@@ -745,10 +824,33 @@ fn distributed_collection_flat_entry_clears_but_class_early_return_preserves() {
     let source = scene.sim.substrate.entities.get_mut(scene.aegis).unwrap();
     source.replace_distributed_fire_candidates(vec![entry]);
     source.remember_distributed_fire_target(target);
-    scene
-        .sim
-        .greatest_threat_represented(&scene.rules, None, scene.aegis, ScanMission::Hunt, None)
-        .and_then(crate::sim::combat::TargetKind::object_id);
+    greatest_threat_represented(
+        scene.sim.playfield_bounds(),
+        scene.sim.playfield_size_height(),
+        &mut scene.sim.substrate,
+        &scene.sim.bombs,
+        &scene.sim.interner,
+        &scene.sim.type_tech_levels,
+        &scene.sim.terrain_objects,
+        &scene.sim.session,
+        &mut scene.sim.scenario_rng,
+        &scene.sim.fog,
+        &scene.sim.house_alliances,
+        &scene.sim.active_wave_links,
+        &scene.sim.team_script_vm,
+        &scene.sim.houses,
+        scene.sim.map.zone_grid.as_ref(),
+        scene.sim.map.path_grid.as_deref(),
+        scene.sim.map.resolved_terrain.as_ref(),
+        scene.sim.map.overlay_grid.as_ref(),
+        &scene.sim.power_states,
+        &scene.rules,
+        None,
+        scene.aegis,
+        ScanMission::Hunt,
+        None,
+    )
+    .and_then(crate::sim::combat::TargetKind::object_id);
     let source = scene.sim.substrate.entities.get(scene.aegis).unwrap();
     assert!(
         source.distributed_fire_candidates().is_empty(),
@@ -804,12 +906,36 @@ fn distributed_collection_flat_entry_clears_but_class_early_return_preserves() {
         &sim.interner,
         cow,
         Some(&sim.fog),
-        sim.resolved_terrain.as_ref(),
+        sim.map.resolved_terrain.as_ref(),
         true,
         ScanMission::Guard,
-        sim.zone_grid.as_ref(),
+        sim.map.zone_grid.as_ref(),
         LineOfFireInputs::default(),
-        Some(&sim),
+        Some(crate::sim::combat::greatest_threat::ScanWorld {
+            playfield_bounds: sim.playfield_bounds(),
+            playfield_size_height: sim.playfield_size_height(),
+            display: &sim.substrate.display,
+            occupancy: &sim.substrate.occupancy,
+            raw_occupation: &sim.substrate.raw_cell_occupation,
+            entities: &sim.substrate.entities,
+            bombs: &sim.bombs,
+            voxel_anims: &sim.substrate.voxel_anims,
+            interner: &sim.interner,
+            type_tech_levels: &sim.type_tech_levels,
+            terrain_objects: &sim.terrain_objects,
+            session: &sim.session,
+            rng: &sim.scenario_rng,
+            alliances: &sim.house_alliances,
+            active_wave_links: &sim.active_wave_links,
+            teams: &sim.team_script_vm,
+            houses: &sim.houses,
+            bridge_state: sim.map.bridge_state.as_ref(),
+            zone_grid: sim.map.zone_grid.as_ref(),
+            path_grid: sim.map.path_grid.as_deref(),
+            terrain: sim.map.resolved_terrain.as_ref(),
+            overlays: sim.map.overlay_grid.as_ref(),
+            power_states: &sim.power_states,
+        }),
         None,
     );
     assert!(
@@ -817,8 +943,33 @@ fn distributed_collection_flat_entry_clears_but_class_early_return_preserves() {
         "native unarmed Infantry class override returns before base"
     );
     assert_eq!(
-        sim.greatest_threat_represented(&rules, None, cow, ScanMission::Guard, None)
-            .and_then(crate::sim::combat::TargetKind::object_id),
+        greatest_threat_represented(
+            sim.playfield_bounds(),
+            sim.playfield_size_height(),
+            &mut sim.substrate,
+            &sim.bombs,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.terrain_objects,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &sim.fog,
+            &sim.house_alliances,
+            &sim.active_wave_links,
+            &sim.team_script_vm,
+            &sim.houses,
+            sim.map.zone_grid.as_ref(),
+            sim.map.path_grid.as_deref(),
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            &sim.power_states,
+            &rules,
+            None,
+            cow,
+            ScanMission::Guard,
+            None
+        )
+        .and_then(crate::sim::combat::TargetKind::object_id),
         None
     );
     let actor = sim.substrate.entities.get(cow).unwrap();

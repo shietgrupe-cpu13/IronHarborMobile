@@ -102,10 +102,16 @@ pub(super) const UNIFONT_CJK_FILE: &str = "Unifont-CJK-15.bin";
 /// `tools/unifont_cjk.py`'s output: per glyph a little-endian code point,
 /// then [`CJK_SIDE`] big-endian rows whose top bit is the left column. The
 /// browser build fetches it before the game starts
-/// ([`super::web_fonts::preloaded`]).
+/// ([`super::web_fonts::preloaded`]); the Android map-picture helper, built
+/// without `ui-fonts`, has none.
 fn unifont_cjk() -> &'static [u8] {
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(any(
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+        all(target_os = "android", not(feature = "ui-fonts"))
+    )))]
     return include_bytes!("../fonts/Unifont-CJK-15.bin");
+    #[cfg(all(target_os = "android", not(feature = "ui-fonts")))]
+    return &[];
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
     super::web_fonts::preloaded(UNIFONT_CJK_FILE)
 }
@@ -125,7 +131,7 @@ const VIETNAMESE_BASELINE: i32 = 13;
 
 /// GAME.FNT-style glyphs for the characters `fnt` lacks: `fnt.bitmap_rows`
 /// tall like its own, with the baseline above row `baseline_row`.
-pub(crate) fn glyphs(fnt: &FntFile, baseline_row: u32) -> Vec<(u16, FntGlyph)> {
+pub fn glyphs(fnt: &FntFile, baseline_row: u32) -> Vec<(u16, FntGlyph)> {
     let rows = fnt.bitmap_rows as usize;
     let mut glyphs: Vec<(u16, FntGlyph)> = LOOKALIKES
         .iter()
@@ -319,6 +325,7 @@ mod tests {
     /// shipped languages in scripts it draws (all but Arabic and Thai) is
     /// its own or a fill-in.
     #[test]
+    #[ignore = "slow; CI runs it"]
     fn retail_game_fnt_gaps_fill_in_its_style() {
         let Some((_, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
             return;
@@ -369,7 +376,11 @@ mod tests {
         assert_eq!(rows, ink_rows(fnt.glyph(0x4E2D).expect("中")));
         assert!(!fnt.draws(0x4EEC) && fill_ins.contains_key(&0x4EEC), "们");
 
-        let undrawn: BTreeSet<char> = crate::i18n::shipped_texts(|_| true)
+        // macOS draws this one in its own file chooser
+        // (`app::mod_import_picker`), Command-key sign included; the game's
+        // font never does.
+        let system_drawn = |label: &str| label.eq_ignore_ascii_case("VERA:ModImportMacMultiSelect");
+        let undrawn: BTreeSet<char> = crate::i18n::shipped_texts(|label| !system_drawn(label))
             .into_iter()
             .filter(|(tag, _, _)| !matches!(tag.as_str(), "ar" | "th"))
             .flat_map(|(_, _, text)| text.chars().collect::<Vec<_>>())

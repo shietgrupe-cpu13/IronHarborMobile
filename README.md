@@ -1,5 +1,7 @@
 # Iron Harbor Mobile
 
+Engine documentation from the upstream VERA20K project is preserved in [README-VERA20K.md](README-VERA20K.md).
+
 **Unofficial Android adaptation of [VERA20K](https://github.com/YuriPlanet/vera20k).**
 
 Iron Harbor Mobile is an independently maintained, modified Android fork by Gamerbry. It is not an official VERA20K build and is not affiliated with, endorsed by, or officially supported by the upstream development team. Full credit remains with the original authors and contributors for their work.

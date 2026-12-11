@@ -4,7 +4,7 @@
 //! exercised separately by normal app capture, not by this component fixture.
 
 use super::draw_plan_lowering::{
-    NativeDisplayOrder, ObjectTexture, PlannedObjectInstance, lower_object_instances,
+    NativeDisplayOrder, ObjectTexture, OwnedPlannedObject, lower_object_instances,
 };
 use super::merge_passes::draw_native_object_pass;
 use crate::app::presentation::instances::{
@@ -74,6 +74,7 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
     let presented = crate::app::presentation::frame::PresentationFrame::capture(
         &scene.runtime,
         &Default::default(),
+        false,
     );
     let record = presented.object(actor_id).unwrap();
     let type_id = sim.interner().resolve(entity.type_ref());
@@ -87,19 +88,25 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
     // Match the completed-building GetCurrentFrame owner used by
     // build_shp_instances; the helper receives this actual body key and entry.
     let art = rules.art().resolve_metadata_entry(type_id, &object.image);
-    let occupants = entity.passenger_role.occupants().count();
+    let occupants = entity.passenger_role().occupants().count();
+    let hot = sim.entities().hot_of(entity.stable_id()).unwrap();
     let body_frame = if entity.category() == crate::map::entities::EntityCategory::Unit {
         i32::from(
             crate::sim::animation::resolve_shp_vehicle_body_frame(
                 rules
                     .animation_sequence(type_id)
                     .expect("retail Unit layout"),
-                entity.body_facing_byte(sim.session().binary_frame()),
-                entity.body_frame_counter.get(),
-                entity.unit_firing_counter.get(),
-                entity.unit_death_counter.get(),
+                crate::sim::animation::shp_vehicle_facing_slot(
+                    8,
+                    u16::from(entity.body_facing_byte(sim.session().binary_frame())) << 8,
+                    false,
+                    false,
+                ),
+                hot.body_frame_counter().get(),
+                hot.unit_firing_counter().get(),
+                hot.unit_death_counter().get(),
                 crate::sim::movement::motion_query::is_moving(entity) == Some(true),
-                false,
+                hot.foot_occupation_enabled_flag(),
             )
             .expect("admitted retail Unit body frame"),
         )
@@ -107,7 +114,7 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
         crate::sim::building_art::body_frame(
             crate::sim::building_art::BodyFrameInput {
                 state: entity.building_body_state().unwrap_or(1),
-                base_frame: entity.construction_stage_value(),
+                base_frame: hot.stage().value(),
                 laser_frame: object.laser_fence.then_some(0),
                 firestorm_frame: object.firestorm_wall.then_some(0),
                 gate_stages: object
@@ -147,6 +154,7 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
         &gpu.queue,
         &batch,
         sim.entities(),
+        false,
         &assets,
         &theater.unit_palette,
         theater.extension,
@@ -178,8 +186,13 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
     let body_entry = *atlas.get(&body_key).expect("retail body frame atlas entry");
     // The native draw decision is made for this spawned entity by the same
     // admission owner used by the tactical builder, not a test-supplied state.
-    let mut observer =
-        observer_draw_context(sim, entity, Some(owner_name), Some(owner_id), Some(rules));
+    let mut observer = observer_draw_context(
+        sim.client_world(),
+        entity,
+        Some(owner_name),
+        Some(owner_id),
+        Some(rules),
+    );
     observer.drawn_voxel = Some(false);
     let decision = tactical_entity_admission(
         TacticalEntityPurpose::Drawing,
@@ -194,7 +207,10 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
     .expect("ordinary visible actor DrawDecision");
     assert_eq!(decision.native_visual_state, 0);
 
-    let raw_screen = crate::render::locomotor_visual::screen_position(entity);
+    let raw_screen = crate::render::locomotor_visual::screen_position(
+        entity,
+        crate::render::locomotor_visual::HighTerrainLift::Native,
+    );
     let structure = entity.category() == crate::map::entities::EntityCategory::Structure;
     let (screen_x, screen_y) = if structure {
         crate::render::locomotor_visual::building_art_anchor(raw_screen.0, raw_screen.1)
@@ -206,7 +222,10 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
     } else {
         BlitPolicy::z_read(SpriteEncoding::Plain)
     };
-    let lift_px = crate::render::locomotor_visual::screen_lift_px(entity);
+    let lift_px = crate::render::locomotor_visual::screen_lift_px(
+        entity,
+        crate::render::locomotor_visual::HighTerrainLift::Native,
+    );
     let depth = crate::app::presentation::instances::compute_sprite_depth_params_lifted(
         DepthAxis::NONE.origin_y,
         DepthAxis::NONE.world_height,
@@ -226,19 +245,17 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
         draw_state: decision.state,
         ..Default::default()
     };
-    let cells = sim
-        .resolved_terrain()
-        .map(crate::map::resolved_terrain::NativeCellQuery::isolated);
     let shadow = embedded_shp_shadow_piece(
         &atlas,
         Some(object),
         record,
-        cells.as_ref(),
+        None,
         &body_key,
         &body_entry,
         body_instance,
         decision,
         policy,
+        crate::render::locomotor_visual::HighTerrainLift::Native,
     )
     .expect("production embedded second-half shadow plan");
     // Techno70647A/70649E and70654F/706576 fold both -2 terms into the
@@ -335,13 +352,12 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
     let solid_y = (solid_index / source_size[0] as usize) as i32;
     let mut view = camera(source_size);
     view.camera_pos = shadow.instance.position;
-    // Choose the camera from the independently established native caller Z,
-    // so an incorrect producer adjustment cannot cancel out of this test.
+    // Choose the seed from the independently established native caller Z, so
+    // an incorrect producer adjustment cannot cancel out of this test. A pan
+    // (`native_z::ZSeed`) leaves the view, with the shadow at its top, alone.
     let screen_top_goal = DEFAULT_Z + expected_shadow_z - solid_y - candidate;
-    let desired_camera_row = shadow.instance.position[1].round() as i32 - screen_top_goal;
-    view.native_z_origin_y = desired_camera_row as f32 - view.camera_pos[1];
-    let screen_top = shadow.instance.position[1].round() as i32
-        - (view.camera_pos[1] + view.native_z_origin_y).round() as i32;
+    view.native_z_pan = screen_top_goal as f32;
+    let screen_top = shadow.instance.position[1].round() as i32 - view.native_z_origin_row();
     assert_eq!(
         sprite_row_z(
             ZGradient::Flat,
@@ -361,7 +377,7 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
         assert_eq!(parent.policy.render_z, policy.render_z);
     }
     let planned = if structure {
-        PlannedObjectInstance::building(
+        OwnedPlannedObject::building(
             parent,
             vec![super::draw_plan_lowering::PlannedBuildingPieceInstance {
                 kind: BuildingPieceKind::Shadow,
@@ -372,9 +388,9 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
             }],
         )
     } else {
-        PlannedObjectInstance::object(parent, vec![shadow])
+        OwnedPlannedObject::object(parent, vec![shadow])
     };
-    let lowered = lower_object_instances(vec![planned]);
+    let lowered = lower_object_instances(vec![planned].into());
     let ground = &lowered[layer];
     let runs = if structure {
         &ground.building_base_runs

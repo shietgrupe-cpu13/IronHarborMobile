@@ -1,0 +1,372 @@
+[
+  {
+    "package": "vera20k-util",
+    "features": "test-support,tests-util",
+    "filter": "util::android_storage::tests::"
+  },
+  {
+    "package": "vera20k-util",
+    "features": "test-support,tests-util",
+    "filter": "util::config::tests::"
+  },
+  {
+    "package": "vera20k-assets",
+    "features": "test-support,tests-assets",
+    "filter": "assets::asset_manager::install_inspection_tests::"
+  },
+  {
+    "package": "vera20k-util",
+    "features": "test-support,tests-util",
+    "filter": "util::ini_roots::tests::"
+  },
+  {
+    "package": "vera20k-util",
+    "features": "test-support,tests-util",
+    "filter": "util::archive_names::tests::"
+  },
+  {
+    "package": "vera20k-assets",
+    "features": "test-support,tests-assets",
+    "filter": "assets::mod_definition::tests::"
+  },
+  {
+    "package": "vera20k-map",
+    "features": "test-support,tests-map",
+    "filter": "map::scenario_sources::tests::"
+  },
+  {
+    "package": "vera20k-assets",
+    "features": "test-support,tests-assets",
+    "filter": "assets::client_install::tests::"
+  },
+  {
+    "package": "vera20k-assets",
+    "features": "test-support,tests-assets",
+    "filter": "assets::asset_manager::tests::"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-world-t-z",
+    "filter": "sim::world::tests::navigation_tests::"
+  },
+  {
+    "package": "vera20k-sim-bridge",
+    "features": "test-support,tests-sim-bridge",
+    "filter": "sim::overlay_grid::tests::"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-world-t-z",
+    "filter": "sim::world::world_spawn::construction::sparse_building_facts_keep_the_original_type_facts_wire_layout"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-p-s",
+    "filter": "sim::radio::contacts::tests::sparse_contacts_avoid_default_allocation_and_roundtrip"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-p-s",
+    "filter": "sim::passenger::tests::sparse_passenger_role_avoids_default_storage_and_roundtrips"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-c-g",
+    "filter": "sim::credit_income::tests::sparse_drain_avoids_default_storage_and_roundtrips"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-a-b",
+    "filter": "sim::airstrike::tests::sparse_airstrike_state_avoids_default_storage_and_roundtrips"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-p-s",
+    "filter": "sim::particles::spawn::tests::sparse_particle_links_avoid_default_storage_and_roundtrip"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-t-z",
+    "filter": "sim::vision::shroud_knowledge::tests::sparse_viewer_clocks_avoid_default_storage_and_roundtrip"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-p-s",
+    "filter": "sim::slave_manager::tests::sparse_slave_link_avoids_default_storage_and_roundtrips"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-c-g",
+    "filter": "sim::game_entity::distributed_fire::tests::sparse_distributed_fire_avoids_default_storage_and_roundtrips"
+  },
+  {
+    "package": "vera20k-util",
+    "features": "tests-util",
+    "filter": "util::sparse::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::mods::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::persistence::options_profile::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::persistence::options_profile::tests::launcher_graphics_api_update_preserves_unrelated_profile_values"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::persistence::startup_backend::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app-input-d-z",
+    "filter": "app::input::touch::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app-input-a-c",
+    "filter": "app::input::camera::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app-input-d-z",
+    "filter": "app::input::dispatch::android_hud_group_tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app-input-a-c",
+    "filter": "app::input::android_stylus::"
+  },
+  {
+    "package": "vera20k-render",
+    "features": "tests-render-s-z",
+    "filter": "render::skirmish_shell_chrome::"
+  },
+  {
+    "package": "vera20k-render",
+    "features": "tests-render-s-z",
+    "filter": "render::sprite_atlas::tests::"
+  },
+  {
+    "package": "vera20k-render",
+    "features": "tests-render-s-z",
+    "filter": "render::sprite_atlas::prepare::chunk_tests::"
+  },
+  {
+    "package": "vera20k-render",
+    "features": "tests-render-a-r",
+    "filter": "render::picture_atlas::tests::"
+  },
+  {
+    "package": "vera20k-util",
+    "features": "tests-util",
+    "filter": "util::android_memory::tests::"
+  },
+  {
+    "package": "vera20k-render",
+    "features": "tests-render-s-z",
+    "filter": "render::unit_atlas::tests::"
+  },
+  {
+    "package": "vera20k-util",
+    "features": "tests-util",
+    "filter": "util::config::tests::"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "tests-sim-p-s",
+    "filter": "sim::snapshot::storage::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::persistence::tests::zlib_storage_writes_a_smaller_file_and_reads_back_the_same_snapshot"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::persistence::tests::save_compression_option_drives_the_repository_storage"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::persistence::options_profile::tests::save_compression_defaults_off_and_round_trips_from_the_profile"
+  },
+  {
+    "package": "vera20k-audio",
+    "features": "tests-audio",
+    "filter": "audio::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::map_picture::"
+  },
+  {
+    "package": "vera20k-ui",
+    "features": "tests-ui",
+    "filter": "ui::shell::sound::tests::"
+  },
+  {
+    "package": "vera20k-ui",
+    "features": "tests-ui",
+    "filter": "ui::main_menu_dialogs::options::shell::tests::"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-combat-d-z",
+    "filter": "sim::combat::fire_plan_tests::an_entry_after_a_burnt_first_bullet_takes_its_own_id"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-combat-d-z",
+    "filter": "sim::combat::fire_error_world::tests::npatch_a_submerged_unit_refuses_a_shore_tree"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-combat-d-z",
+    "filter": "sim::combat::fire_error_world::tests::npatch_a_crashing_firer_or_target_is_illegal"
+  },
+  {
+    "package": "vera20k-map",
+    "features": "test-support,tests-map",
+    "filter": "skirmish_modes::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::mod_additions::tests::"
+  },
+  {
+    "package": "vera20k-render",
+    "features": "tests-render-s-z",
+    "filter": "render::sidebar_cameo_atlas::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::spawn_probe::tests::"
+  },
+  {
+    "package": "vera20k-render",
+    "features": "tests-render-s-z",
+    "filter": "render::shell_text::tests::keyboard_description_uses_six_full_natural_lines_at_each_scale"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-world-a-b",
+    "filter": "sim::world::bridge_orchestrator::deck_tests::a_detonated_bridge_huts_collapse_reaches_the_frames_end"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-a-b",
+    "filter": "sim::ares_firestorm::tests::a_damaged_trench_draws_its_first_frame"
+  },
+  {
+    "package": "vera20k-render",
+    "features": "tests-render-s-z",
+    "filter": "render::sprite_atlas::tests::an_ares_firestorm_wall_body_holds_every_connection_frame_its_shp_has"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app-presentation-instances",
+    "filter": "app::presentation::instances::shp::building_sale_draw_tests::an_ares_trench_sale_holds_its_buildup_at_frame_zero"
+  },
+  {
+    "package": "vera20k-render",
+    "features": "tests-render-s-z",
+    "filter": "render::sidebar_smoothing::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app-input-a-c",
+    "filter": "app::input::android_stylus::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app-frontend",
+    "filter": "app::frontend::startup_splash::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::diagnostics::thread_load::"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "dev-overlays,test-support,tests-sim-trigger",
+    "filter": "sim::trigger_runtime::ares_tests::category_scan_counts_only_the_requested_type_and_house"
+  },
+  {
+    "package": "vera20k-assets",
+    "features": "tests-assets",
+    "filter": "assets::mix_hash::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "perf,tests-app",
+    "filter": "app::diagnostics::perf_recorder::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app-presentation-render",
+    "filter": "app::presentation::render::terrain_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "tests-sim-a-b",
+    "filter": "sim::anim_class::tests::"
+  },
+  {
+    "package": "vera20k-sim",
+    "features": "tests-sim-world-c-o",
+    "filter": "sim::world::follow_ups::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::shell_wol::login::tests::"
+  },
+  {
+    "package": "vera20k-ui",
+    "features": "tests-ui",
+    "filter": "ui::wol_account::tests::"
+  },
+  {
+    "package": "vera20k-util",
+    "features": "tests-util",
+    "filter": "util::android_autofill::tests::"
+  },
+  {
+    "package": "vera20k-util",
+    "features": "tests-util",
+    "filter": "util::android_credentials::tests::"
+  },
+  {
+    "package": "vera20k-util",
+    "features": "tests-util",
+    "filter": "util::android_ime::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::diagnostics::android_startup_trace::tests::"
+  },
+  {
+    "package": "vera20k-util",
+    "features": "tests-util",
+    "filter": "util::case_insensitive_path::tests::"
+  },
+  {
+    "package": "vera20k",
+    "features": "tests-app",
+    "filter": "app::mods::tests::enosys_lock_error_is_recognized_as_unsupported_for_fallback"
+  }
+]

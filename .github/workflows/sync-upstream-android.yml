@@ -1,0 +1,1339 @@
+name: Sync Android branch with VERA20K upstream
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Build a signed release candidate for testing, or an internal debug/perf APK"
+        type: choice
+        options: [debug, release, perf]
+        default: release
+        required: true
+      package_while_validating:
+        description: "Build an internal debug candidate independently while a separate run validates regressions"
+        type: boolean
+        default: false
+        required: false
+      regression_resume_run_id:
+        description: "Reuse all audited regression filters from a successful run when only the Android workflow changed"
+        type: string
+        default: ""
+        required: false
+      regression_resume_source_sha:
+        description: "Exact candidate SHA whose Rust regression log is being reused"
+        type: string
+        default: ""
+        required: false
+      validation_only:
+        description: "Run regression validation without packaging another APK"
+        type: boolean
+        default: false
+        required: false
+      test_only:
+        description: "Run Android launcher JVM tests and collect screenshots without native compilation or APK packaging"
+        type: boolean
+        default: false
+        required: false
+  push:
+    branches: [main, android-new, integration/upstream-android-refresh]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "android/**"
+      - "ci/android-regression-filters.json"
+      - "tools/android_ci_matrix.py"
+      - "tools/android_native_fingerprint.py"
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: "sync-android-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Resolve and freeze Android source
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      base_sha: ${{ steps.upstream.outputs.base_sha }}
+      source_sha: ${{ steps.upstream.outputs.source_sha }}
+      upstream_sha: ${{ steps.upstream.outputs.upstream_sha }}
+      changed: ${{ steps.upstream.outputs.changed }}
+      validate: ${{ steps.upstream.outputs.validate }}
+      build_type: ${{ steps.upstream.outputs.build_type }}
+      build_profile: ${{ steps.upstream.outputs.build_profile }}
+      promote: ${{ steps.upstream.outputs.promote }}
+      remainder_only: ${{ steps.upstream.outputs.remainder_only }}
+      regression_matrix: ${{ steps.regression-matrix.outputs.value }}
+    env:
+      BUILD_TYPE: "${{ inputs.build_type || 'release' }}"
+    steps:
+      - name: Check out selected candidate (android-new for scheduled runs)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || (github.event_name == 'push' && github.ref_name != 'main' && github.ref_name != 'android-new' && github.ref_name || 'android-new') }}
+          fetch-depth: 0
+
+      - name: Merge latest upstream main and freeze source revision
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/YuriPlanet/vera20k.git
+          git fetch upstream main
+          git fetch origin main
+          git fetch origin +refs/heads/android-new:refs/remotes/origin/android-new
+          base_sha="$(git rev-parse HEAD)"
+          upstream_sha="$(git rev-parse upstream/main)"
+          if [[ "$GITHUB_REF_NAME" == integration/upstream-android-refresh ]]; then
+            upstream_sha="738c7c723fc7353350156892d4c249c43c16e938"
+            git cat-file -e "$upstream_sha^{commit}"
+          fi
+          changed=false
+          promote=false
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF_NAME" == android-new ]]; then
+            promote=true
+          fi
+          if [[ "$promote" != true ]]; then
+            echo "Validating the selected candidate branch without upstream merge or promotion."
+          elif [[ "$BUILD_TYPE" == perf || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/android-new ) ]]; then
+            echo "Building the primary Android branch without automatic upstream merge; scheduled sync remains strict."
+            upstream_sha="$(git merge-base "$base_sha" "$upstream_sha")"
+          elif git merge-base --is-ancestor "$upstream_sha" "$base_sha"; then
+            echo "android-new already contains upstream $upstream_sha"
+          else
+            # Keep the candidate local until every dependent job validates it.
+            git merge --no-ff --no-edit "$upstream_sha"
+            changed=true
+            echo "Merged upstream $upstream_sha into candidate $(git rev-parse HEAD)"
+          fi
+          source_sha="$(git rev-parse HEAD)"
+          remainder_only=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" == integration/upstream-android-refresh ]]; then
+            changed_paths="$(git diff --name-only 20658ba7cc768e4b9c708eb462c04d470d158fe6 "$source_sha")"
+            if [[ "$changed_paths" == ".github/workflows/sync-upstream-android.yml" ]]; then
+              remainder_only=true
+            fi
+          fi
+          build_profile=fast
+          if [[ "$BUILD_TYPE" == release || "$BUILD_TYPE" == perf ]]; then build_profile=shipping; fi
+          validate=false
+          if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/android-new)" ]] ||
+             [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ||
+             [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_ACTOR" != github-actions\[bot\] ]]; then
+            validate=true
+          fi
+          {
+            echo "base_sha=$base_sha"
+            echo "source_sha=$source_sha"
+            echo "upstream_sha=$upstream_sha"
+            echo "changed=$changed"
+            echo "validate=$validate"
+            echo "build_type=$BUILD_TYPE"
+            echo "build_profile=$build_profile"
+            echo "promote=$promote"
+            echo "remainder_only=$remainder_only"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Frozen Android source"
+            echo "- Base fork revision: $base_sha"
+            echo "- Candidate revision: $source_sha"
+            echo "- Upstream revision: $upstream_sha"
+            echo "- Upstream merge required: $changed"
+            echo "- Build type: $BUILD_TYPE"
+            echo "- Rust profile: $build_profile"
+            echo "- May promote to android-new/release: $promote"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build grouped regression matrix
+        id: regression-matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          matrix="$(python -m tools.android_ci_matrix regression-matrix)"
+          echo "value=$matrix" >> "$GITHUB_OUTPUT"
+          echo "Regression inventory: 69 filters in $(python -c 'import json,sys; print(len(json.load(sys.stdin)))' <<<"$matrix") package/feature/test-focus groups." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Bundle candidate merge for parallel jobs
+        if: steps.upstream.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git update-ref refs/heads/ci/android-new-candidate "${{ steps.upstream.outputs.source_sha }}"
+          git bundle create "$RUNNER_TEMP/android-new-source.bundle" \
+            refs/heads/ci/android-new-candidate "^${{ steps.upstream.outputs.base_sha }}"
+
+      - name: Upload candidate merge bundle
+        if: steps.upstream.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-new-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/android-new-source.bundle
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  engine-tests:
+    name: Regression ${{ matrix.name }}
+    needs: [prepare, engine-history]
+    if: >-
+      always() && needs.prepare.outputs.validate == 'true' &&
+      (inputs.regression_resume_run_id == '' || needs.engine-history.outputs.reuse != 'true') &&
+      (inputs.package_while_validating != true || needs.prepare.outputs.build_type == 'release') &&
+      (needs.prepare.outputs.remainder_only != 'true' || needs.prepare.outputs.build_type == 'release')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.regression_matrix) }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      SOURCE_CHANGED: ${{ needs.prepare.outputs.changed }}
+      PACKAGE: ${{ matrix.package }}
+      TEST_FEATURES: ${{ matrix.features }}
+      FILTERS: ${{ toJson(matrix.filters) }}
+    steps:
+      - name: Check out frozen base revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          fetch-depth: 0
+
+      - name: Download upstream merge bundle when needed
+        if: needs.prepare.outputs.changed == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-new-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+
+      - name: Check out frozen source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE_CHANGED" == true ]]; then
+            git fetch "$RUNNER_TEMP/android-new-source.bundle" refs/heads/ci/android-new-candidate:refs/remotes/ci/android-new-candidate
+            git checkout --detach refs/remotes/ci/android-new-candidate
+          else
+            git checkout --detach "$SOURCE_SHA"
+          fi
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: stable
+
+      - name: Calculate exact successful regression result key
+        id: test-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(rustc -vV | sha256sum | cut -d' ' -f1)"
+          test_inputs="$(git ls-tree -r "$SOURCE_SHA" | awk -F '\t' '$2 !~ /^\.github\/workflows\// && $2 !~ /^docs\// && $2 !~ /^android\/app\/src\/main\/(java|res)\//' | sha256sum | cut -d' ' -f1)"
+          focus="$(printf '%s\n' "$PACKAGE" "$TEST_FEATURES" "$FILTERS" | sha256sum | cut -d' ' -f1)"
+          echo "key=ih-regression-result-v3-${RUNNER_OS}-${ImageVersion:-unknown}-${test_inputs}-${toolchain}-${focus}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore exact successful regression result
+        id: test-result-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build-logs/regression-group.log
+          key: ${{ steps.test-key.outputs.key }}
+
+      - name: Verify exact cached regression result
+        if: steps.test-result-cache.outputs.cache-hit == 'true'
+        env:
+          FILTERS: ${{ toJson(matrix.filters) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          filters=json.loads(os.environ["FILTERS"])
+          log=Path("build-logs/regression-group.log").read_text(errors="replace")
+          starts=re.findall(r"^=== Regression filter [0-9]+/[0-9]+: (.*) ===$",log,re.M)
+          results=re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored",log)
+          if starts != filters or len(results) != len(filters):
+              raise SystemExit("Cached result does not contain one result and discovery run for every exact filter")
+          if any(int(failed) or int(passed)+int(ignored)==0 for passed,failed,ignored in results) or "SKIPPED" in log or "test result: FAILED" in log:
+              raise SystemExit("Cached regression record contains a failed or skipped filter")
+          print(f"Exact source/configuration result reused for {len(filters)} filters.")
+          PY
+          echo "Exact successful regression results reused for ${{ matrix.name }}." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore focused test target cache
+        if: steps.test-result-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: android-new-engine-tests
+          key: host-test-support-${{ matrix.name }}
+
+      - name: Set up compiler cache
+        if: steps.test-result-cache.outputs.cache-hit != 'true'
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Install Linux audio headers
+        if: steps.test-result-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          if apt-cache show libasound2-dev >/dev/null 2>&1; then
+            alsa_dev=libasound2-dev
+          elif apt-cache show libasound2t64-dev >/dev/null 2>&1; then
+            alsa_dev=libasound2t64-dev
+          else
+            echo "No ALSA development package is available from the configured Ubuntu repositories" >&2
+            exit 1
+          fi
+          sudo apt-get install --yes --no-install-recommends pkg-config "$alsa_dev"
+
+      - name: Discover and run every filter in this compiled configuration
+        if: steps.test-result-cache.outputs.cache-hit != 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CARGO_INCREMENTAL: "0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          python3 - 2>&1 <<'PY' | tee build-logs/regression-group.log
+          import json, os, re, subprocess, sys, time
+          from pathlib import Path
+          filters = json.loads(os.environ["FILTERS"])
+          command = [sys.executable, "-m", "tools.cargo_run", "--", "test", "--locked", "-p", os.environ["PACKAGE"], "--lib"]
+          if os.environ["TEST_FEATURES"]:
+              command += ["--features", os.environ["TEST_FEATURES"]]
+          failures = []
+          for index, filter_text in enumerate(filters, 1):
+              print(f"\n=== Regression filter {index}/{len(filters)}: {filter_text} ===", flush=True)
+              started = time.monotonic()
+              result = subprocess.run(command + ["--", filter_text], check=False)
+              print(f"FILTER_WALL_SECONDS {filter_text} {time.monotonic() - started:.3f}", flush=True)
+              if result.returncode:
+                  failures.append(filter_text)
+          log = Path("build-logs/regression-group.log").read_text(errors="replace")
+          results = re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored", log)
+          if len(results) != len(filters):
+              failures.append(f"expected {len(filters)} nonempty test summaries, found {len(results)}")
+          if any(int(failed) or int(passed) + int(ignored) == 0 for passed, failed, ignored in results):
+              failures.append("failed or empty test discovery")
+          if "SKIPPED" in log:
+              failures.append("retail test skip")
+          if failures:
+              print("Failed filters: " + ", ".join(failures), file=sys.stderr)
+              raise SystemExit(1)
+          PY
+
+      - name: Upload grouped regression timing and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-regression-${{ matrix.name }}-${{ github.run_attempt }}
+          path: build-logs/regression-group.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save successful regression result
+        if: success() && steps.test-result-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build-logs/regression-group.log
+          key: ${{ steps.test-key.outputs.key }}
+
+      - name: Report compiler cache statistics
+        if: always()
+        run: sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+  engine-history:
+    name: Audit prior regression results and all filters
+    needs: prepare
+    continue-on-error: true
+    outputs:
+      reuse: ${{ steps.prior-audit.outputs.reuse }}
+    if: >-
+      needs.prepare.outputs.validate == 'true' &&
+      (inputs.regression_resume_run_id != '' || (github.event_name == 'push' && needs.prepare.outputs.remainder_only == 'true'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out current candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          fetch-depth: 0
+
+      - name: Download grouped prior regression logs
+        id: prior-logs
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: android-regression-*
+          merge-multiple: false
+          run-id: ${{ inputs.regression_resume_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/prior-engine
+
+      - name: Verify prior regression source and successful Rust gate
+        id: prior-source
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR_RUN_ID: ${{ inputs.regression_resume_run_id }}
+          EXPECTED_PRIOR_SHA: ${{ inputs.regression_resume_source_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$PRIOR_RUN_ID"
+          test -n "$EXPECTED_PRIOR_SHA"
+          run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID")"
+          test "$(jq -r .head_sha <<<"$run_json")" = "$EXPECTED_PRIOR_SHA"
+          jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID/jobs?per_page=100")"
+          regression_jobs="$(jq '[.jobs[] | select(.name | startswith("Regression "))]')"
+          regression_count="$(jq 'length' <<<"$regression_jobs")"
+          test "$regression_count" -gt 0
+          test "$(jq '[.[] | select(.conclusion == "success")] | length' <<<"$regression_jobs")" = "$regression_count"
+          git cat-file -e "$EXPECTED_PRIOR_SHA^{commit}"
+          echo "source_sha=$EXPECTED_PRIOR_SHA" >> "$GITHUB_OUTPUT"
+          echo "regression_count=$regression_count" >> "$GITHUB_OUTPUT"
+
+      - name: Verify grouped prior results and exact filter coverage
+        id: prior-audit
+        if: always()
+        continue-on-error: true
+        env:
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          BASE_SHA: ${{ steps.prior-source.outputs.source_sha }}
+          REGRESSION_COUNT: ${{ steps.prior-source.outputs.regression_count }}
+          DOWNLOAD_OUTCOME: ${{ steps.prior-logs.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$DOWNLOAD_OUTCOME" != success || -z "$BASE_SHA" ]]; then
+            echo "reuse=false" >> "$GITHUB_OUTPUT"
+            echo "Prior grouped artifacts unavailable; fresh regression validation will run." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          current=[r["filter"] for r in json.loads(Path("ci/android-regression-filters.json").read_text())]
+          logs=sorted(Path("${{ runner.temp }}/prior-engine").glob("android-regression-*/regression-group.log"))
+          if len(logs) != int(os.environ["REGRESSION_COUNT"]):
+              raise SystemExit(f"Expected {os.environ['REGRESSION_COUNT']} grouped logs, found {len(logs)}")
+          prior=[]; result_count=0; passed=failed=empty=0; combined=[]
+          for path in logs:
+              text=path.read_text(errors="replace")
+              text=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+              combined.append(text)
+              prior += re.findall(r"^=== Regression filter [0-9]+/[0-9]+: (.*) ===$",text,re.M)
+              results=re.findall(r"test result: ok\.\s*([0-9]+) passed;\s*([0-9]+) failed;\s*([0-9]+) ignored",text)
+              result_count += len(results)
+              passed += sum(int(a) for a,_,_ in results)
+              failed += sum(int(b) for _,b,_ in results)
+              empty += sum(int(a)+int(c)==0 for a,_,c in results)
+          expected_count=len(current)`n          if sorted(prior) != sorted(current) or len(prior) != expected_count or result_count != expected_count:
+              raise SystemExit(f"Grouped artifacts cover {len(prior)} filters and {result_count} result records, expected exact {expected_count}-filter matrix")
+          if failed or empty or "SKIPPED" in "\n".join(combined) or "test result: FAILED" in "\n".join(combined) or "error: no test matched" in "\n".join(combined):
+              raise SystemExit("Prior grouped evidence contains a failed, skipped, or undiscovered test")
+          print(f"Reused {len(logs)} exact grouped artifacts: {expected_count} filters, {passed} tests passed.")
+          PY
+          echo "reuse=true" >> "$GITHUB_OUTPUT"
+          echo "Verified grouped regression artifacts reused from ${{ inputs.regression_resume_run_id }}." >> "$GITHUB_STEP_SUMMARY"
+
+  launcher-tests:
+    name: Android launcher tests
+    needs: prepare
+    if: needs.prepare.outputs.validate == 'true' && (inputs.validation_only != true || inputs.test_only == true) && needs.prepare.outputs.remainder_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      SOURCE_CHANGED: ${{ needs.prepare.outputs.changed }}
+    steps:
+      - name: Check out frozen base revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          fetch-depth: 0
+
+      - name: Download upstream merge bundle when needed
+        if: needs.prepare.outputs.changed == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-new-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+
+      - name: Check out frozen source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE_CHANGED" == true ]]; then
+            git fetch "$RUNNER_TEMP/android-new-source.bundle" \
+              refs/heads/ci/android-new-candidate:refs/remotes/ci/android-new-candidate
+            git checkout --detach refs/remotes/ci/android-new-candidate
+          else
+            git checkout --detach "$SOURCE_SHA"
+          fi
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - name: Set up Temurin JDK 21 for Android 36 Robolectric tests
+        uses: actions/setup-java@8df1039502a15bceb9433410b1a100fbe190c53b # v4.5.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Configure Gradle cache
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: false
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.1.0"
+
+      - name: Run launcher JVM tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The test tasks depend on the Kotlin/Java compile tasks, so one
+          # Gradle invocation compiles and tests instead of paying a second
+          # JVM start for the same work.
+          chmod +x android/gradlew
+          bash .github/scripts/gradle-with-network-retry.sh -p android \
+            :app:testDebugUnitTest :vera-activity:testDebugUnitTest --no-daemon --max-workers=2
+
+      - name: Upload launcher test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-new-launcher-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            android/app/build/reports/tests/testDebugUnitTest/**
+            android/app/build/launcher-screenshots/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+  native-preflight:
+    name: Native compile preflight (${{ matrix.name }})
+    needs: prepare
+    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - name: host-standard
+            target: host
+            package: vera20k
+            features: ""
+          - name: host-perf
+            target: host
+            package: vera20k
+            features: perf
+          - name: arm64-game-standard
+            target: android
+            package: vera20k-android
+            features: ""
+          - name: arm64-game-perf
+            target: android
+            package: vera20k-android
+            features: perf
+          - name: arm64-mappic
+            target: android
+            package: vera20k-mappic
+            features: ""
+    env:
+      ANDROID_NDK_VERSION: "28.2.13676358"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - name: Check out frozen source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+
+      - name: Set up Rust and Android target
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+
+      - name: Restore preflight Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: android-native-preflight-${{ matrix.name }}
+          key: ${{ runner.os }}-${{ matrix.features || 'standard' }}
+
+      - name: Set up Android SDK and NDK for ARM64 checks
+        if: matrix.target == 'android'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.1.0 ndk;28.2.13676358"
+
+      - name: Install cargo-ndk
+        if: matrix.target == 'android'
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Install Linux audio headers for host checks
+        if: matrix.target == 'host'
+        run: |
+          sudo apt-get update
+          if apt-cache show libasound2-dev >/dev/null 2>&1; then
+            alsa_dev=libasound2-dev
+          elif apt-cache show libasound2t64-dev >/dev/null 2>&1; then
+            alsa_dev=libasound2t64-dev
+          else
+            echo "No ALSA development package is available from the configured Ubuntu repositories" >&2
+            exit 1
+          fi
+          sudo apt-get install --yes --no-install-recommends pkg-config "$alsa_dev"
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Compile preflight configuration
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CARGO_INCREMENTAL: "0"
+          MATRIX_TARGET: ${{ matrix.target }}
+          PACKAGE: ${{ matrix.package }}
+          FEATURES: ${{ matrix.features }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$MATRIX_TARGET" == android ]]; then
+            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+            args=(-t arm64-v8a --platform 26 check --locked --profile dev -p "$PACKAGE")
+            if [[ "$PACKAGE" == vera20k-android ]]; then args+=(--no-default-features); fi
+            if [[ -n "$FEATURES" ]]; then args+=(--features "$FEATURES"); fi
+            cargo ndk "${args[@]}"
+          else
+            args=(check --locked -p "$PACKAGE" --lib)
+            if [[ -n "$FEATURES" ]]; then args+=(--features "$FEATURES"); fi
+            python -m tools.cargo_run -- "${args[@]}"
+          fi
+          sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
+  arm64-native:
+    name: ARM64 native (${{ matrix.library }})
+    # Targeted validation first: a failing JVM test or compile preflight
+    # must not spend an ARM64 build and its cache on code already known bad.
+    needs: [prepare, launcher-tests, native-preflight]
+    if: needs.prepare.outputs.validate == 'true' && inputs.validation_only != true && inputs.test_only != true && needs.prepare.outputs.remainder_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        library: [game, mappic]
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      ANDROID_NDK_VERSION: "28.2.13676358"
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}
+      BUILD_PROFILE: ${{ needs.prepare.outputs.build_profile }}
+      LIBRARY: ${{ matrix.library }}
+      VERA20K_COMMIT: ${{ needs.prepare.outputs.source_sha }}
+      CARGO_PROFILE_SHIPPING_STRIP: symbols
+    steps:
+      - name: Check out frozen source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          fetch-depth: 0
+
+      - name: Set up Rust and ARM64 target
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+
+      - name: Calculate component source fingerprint
+        id: native-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "ANDROID_NDK_VERSION=$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          rustc_identity="$(rustc -vV)"
+          rustc_manifest="$(printf '%s' "$rustc_identity" | tr '\n' ';')"
+          embedded_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$LIBRARY" == game ]]; then
+            native_file=libvera20k_android.so
+            cargo_features=none
+            if [[ "$BUILD_TYPE" == perf ]]; then cargo_features=perf; fi
+          else
+            native_file=libvera20k_mappic.so
+            cargo_features=none
+          fi
+          native_commit="$(python -m tools.android_native_fingerprint "$LIBRARY" --source-commit)"
+          test -n "$native_commit"
+          fingerprint="$(python -m tools.android_native_fingerprint "$LIBRARY" "$native_commit" "$BUILD_PROFILE" "$cargo_features" arm64-v8a api26 "ndk-$ANDROID_NDK_VERSION" cargo-ndk-4.1.2 "$rustc_identity" "strip-${CARGO_PROFILE_SHIPPING_STRIP:-none}" "version-$embedded_version" "runner-${ImageVersion:-unknown}" "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}")"
+          echo "native_file=$native_file" >> "$GITHUB_OUTPUT"
+          echo "native_commit=$native_commit" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "embedded_version=$embedded_version" >> "$GITHUB_OUTPUT"
+          echo "cargo_features=$cargo_features" >> "$GITHUB_OUTPUT"
+          echo "rustc_identity=$rustc_manifest" >> "$GITHUB_OUTPUT"
+          echo "VERA20K_COMMIT=$native_commit" >> "$GITHUB_ENV"
+          echo "NATIVE_SOURCE_SHA=$native_commit" >> "$GITHUB_ENV"
+          echo "cache_key=ih-native-v3-${RUNNER_OS}-${ImageVersion:-unknown}-$LIBRARY-$BUILD_PROFILE-$cargo_features-$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "Native component $LIBRARY fingerprint: $fingerprint" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore exact component library cache
+        id: native-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            android/vera-activity/src/main/jniLibs/arm64-v8a/${{ steps.native-key.outputs.native_file }}
+            .native-cache-${{ matrix.library }}-manifest
+            .native-cache-${{ matrix.library }}-manifest.sha256
+          key: ${{ steps.native-key.outputs.cache_key }}
+
+      - name: Verify exact cached component
+        if: steps.native-cache.outputs.cache-hit == 'true'
+        shell: bash
+        env:
+          EXPECTED_FINGERPRINT: ${{ steps.native-key.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          grep -Fx "native_source_sha=$NATIVE_SOURCE_SHA" ".native-cache-${LIBRARY}-manifest"
+          grep -Fx "build_profile=${{ needs.prepare.outputs.build_profile }}" ".native-cache-${LIBRARY}-manifest"
+          grep -Fx "features=${{ steps.native-key.outputs.cargo_features }}" ".native-cache-${LIBRARY}-manifest"
+          grep -Fx "fingerprint=$EXPECTED_FINGERPRINT" ".native-cache-${LIBRARY}-manifest"
+          (cd android/vera-activity/src/main/jniLibs/arm64-v8a && sha256sum --check "$GITHUB_WORKSPACE/.native-cache-${LIBRARY}-manifest.sha256")
+          mkdir -p build-logs
+          echo "Exact $LIBRARY component cache hit; skipped shipping compilation." | tee "build-logs/native-$LIBRARY.log"
+
+      - name: Restore Cargo target cache
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Keep the proven ARM64 target cache namespace so this split can restore the
+          # existing combined cache. Cargo validates package, features, profile and toolchain.
+          shared-key: android-new-arm64
+          key: ${{ needs.prepare.outputs.build_profile }}
+
+      - name: Set up Android SDK and pinned NDK
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.1.0 ndk;28.2.13676358"
+
+      - name: Install cargo-ndk
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Set up sccache
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Build shipping ARM64 component
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CARGO_INCREMENTAL: "0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          mkdir -p build-logs android/vera-activity/src/main/jniLibs/arm64-v8a
+          package=vera20k-mappic
+          crate_args=()
+          if [[ "$LIBRARY" == game ]]; then
+            package=vera20k-android
+            crate_args+=(--no-default-features)
+            if [[ "$BUILD_TYPE" == perf ]]; then crate_args+=(--features perf); fi
+          fi
+          log="build-logs/native-$LIBRARY.log"
+          cargo ndk -t arm64-v8a --platform 26 -o android/vera-activity/src/main/jniLibs build \
+            --timings --locked --profile "$BUILD_PROFILE" -p "$package" "${crate_args[@]}" 2>&1 | tee "$log"
+          sccache --show-stats | tee -a "$log" "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify JNI exports for game library
+        if: matrix.library == 'game'
+        shell: bash
+        run: |
+          set -euo pipefail
+          native=android/vera-activity/src/main/jniLibs/arm64-v8a/libvera20k_android.so
+          symbols="$(readelf --dyn-syms -W "$native")"
+          for method in nativeSetGameRoot nativeGetRenderer nativeSetRenderer nativeGetAresSetting nativeSetAresSetting nativeGetIniProfile nativeSetIniProfile; do
+            grep -Fq "Java_org_vera20k_IronHarborBridge_${method}" <<<"$symbols" || { echo "::error::Missing IronHarborBridge JNI export: $method"; exit 1; }
+          done
+          for method in nativeBackPressed nativeInMatch; do
+            grep -Fq "Java_org_vera20k_VeraActivity_${method}" <<<"$symbols" || { echo "::error::Missing VeraActivity JNI export: $method"; exit 1; }
+          done
+
+      - name: Verify component alignment and record fingerprint and checksum
+        id: manifest
+        env:
+          FINGERPRINT: ${{ steps.native-key.outputs.fingerprint }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          native="android/vera-activity/src/main/jniLibs/arm64-v8a/${{ steps.native-key.outputs.native_file }}"
+          test -s "$native"
+          readelf -lW "$native" | tee "build-logs/native-$LIBRARY-program-headers.txt"
+          python3 - "$native" "$LIBRARY" "$SOURCE_SHA" "$BUILD_TYPE" "$FINGERPRINT" "$NATIVE_SOURCE_SHA" "${{ steps.native-key.outputs.embedded_version }}" "${{ needs.prepare.outputs.build_profile }}" "${{ steps.native-key.outputs.cargo_features }}" "${{ steps.native-key.outputs.rustc_identity }}" "$ANDROID_NDK_VERSION" <<'PY'
+          import re,subprocess,sys
+          from hashlib import sha256
+          from pathlib import Path
+          path=Path(sys.argv[1]); component,source,build_type,fingerprint,native_source,version,profile,features,rustc,ndk=sys.argv[2:]
+          text=subprocess.check_output(["readelf","-lW",str(path)],text=True)
+          alignments=[int(m.group(1),16) for line in text.splitlines() if line.strip().startswith("LOAD") for m in [re.search(r"0x([0-9a-fA-F]+)\s*$",line)] if m]
+          if not alignments or min(alignments)<16384: raise SystemExit(f"16 KB LOAD alignment check failed: {alignments}")
+          checksum=sha256(path.read_bytes()).hexdigest()
+          manifest=Path(f".native-{component}-manifest")
+          metadata=f"embedded_version={version}\nbuild_profile={profile}\nfeatures={features}\nabi=arm64-v8a\napi=26\nrustc={rustc.replace(chr(10), ';')}\nndk={ndk}\n"
+          manifest.write_text(f"component={component}\nsource_sha={source}\nbuild_type={build_type}\nnative_source_sha={native_source}\nfingerprint={fingerprint}\nsha256={checksum}\n{metadata}load_alignments={','.join(hex(x) for x in alignments)}\n")
+          Path(f".native-cache-{component}-manifest").write_text(f"component={component}\nnative_source_sha={native_source}\nfingerprint={fingerprint}\nsha256={checksum}\n{metadata}")
+          print(f"{component} LOAD alignments: {alignments}")
+          PY
+          (cd android/vera-activity/src/main/jniLibs/arm64-v8a && sha256sum "${{ steps.native-key.outputs.native_file }}") > ".native-cache-${LIBRARY}-manifest.sha256"
+
+      - name: Save exact component library cache
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            android/vera-activity/src/main/jniLibs/arm64-v8a/${{ steps.native-key.outputs.native_file }}
+            .native-cache-${{ matrix.library }}-manifest
+            .native-cache-${{ matrix.library }}-manifest.sha256
+          key: ${{ steps.native-key.outputs.cache_key }}
+
+      - name: Upload Cargo timing report
+        if: always() && steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-cargo-timings-${{ matrix.library }}-${{ needs.prepare.outputs.source_sha }}
+          path: target/cargo-timings/*.html
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Stage and upload independent native artifact
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/native-${LIBRARY}"
+          cp "android/vera-activity/src/main/jniLibs/arm64-v8a/${{ steps.native-key.outputs.native_file }}" "dist/native-${LIBRARY}/"
+          cp ".native-${LIBRARY}-manifest" "dist/native-${LIBRARY}/native-manifest.txt"
+          cp "build-logs/native-${LIBRARY}.log" "dist/native-${LIBRARY}/" || true
+
+      - name: Upload independent ARM64 component
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-native-${{ needs.prepare.outputs.build_type }}-${{ needs.prepare.outputs.source_sha }}-${{ matrix.library }}-${{ github.run_attempt }}
+          path: dist/native-${{ matrix.library }}/*
+          if-no-files-found: error
+          retention-days: 14
+
+  android-package:
+    name: Package, verify, and publish Android APK
+    needs: [prepare, native-preflight, engine-tests, engine-history, launcher-tests, arm64-native]
+    if: >-
+      always() && needs.prepare.outputs.validate == 'true' && inputs.validation_only != true &&
+      needs.prepare.outputs.remainder_only != 'true' && inputs.test_only != true &&
+      needs.launcher-tests.result == 'success' && needs.native-preflight.result == 'success' && needs.arm64-native.result == 'success' &&
+      (needs.engine-tests.result == 'success' ||
+       (inputs.regression_resume_run_id != '' && needs.engine-history.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # One publish at a time across every branch and workflow run of this
+    # repository: the monotonic guard in the publish step is the second line of
+    # defence, this queue is the first.
+    concurrency:
+      group: rolling-publish-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      ANDROID_BUILD_TOOLS: "36.1.0"
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      SOURCE_CHANGED: ${{ needs.prepare.outputs.changed }}
+      UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+      BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}
+      CARGO_PROFILE_SHIPPING_STRIP: symbols
+    steps:
+      - name: Check out frozen base revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          fetch-depth: 0
+
+      - name: Download upstream merge bundle when needed
+        if: needs.prepare.outputs.changed == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-new-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+
+      - name: Check out frozen source revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE_CHANGED" == true ]]; then
+            git fetch "$RUNNER_TEMP/android-new-source.bundle" \
+              refs/heads/ci/android-new-candidate:refs/remotes/ci/android-new-candidate
+            git checkout --detach refs/remotes/ci/android-new-candidate
+          else
+            git checkout --detach "$SOURCE_SHA"
+          fi
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@8df1039502a15bceb9433410b1a100fbe190c53b # v4.5.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Configure Gradle cache
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: true
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.1.0"
+
+      - name: Download game ARM64 component for exact source revision
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-native-${{ needs.prepare.outputs.build_type }}-${{ needs.prepare.outputs.source_sha }}-game-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-game
+
+      - name: Download map preview ARM64 component for exact source revision
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-native-${{ needs.prepare.outputs.build_type }}-${{ needs.prepare.outputs.source_sha }}-mappic-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-mappic
+
+      - name: Verify and install independent native components
+        shell: bash
+        run: |
+          set -euo pipefail
+          game_manifest="$RUNNER_TEMP/native-game/native-manifest.txt"
+          map_manifest="$RUNNER_TEMP/native-mappic/native-manifest.txt"
+          for manifest in "$game_manifest" "$map_manifest"; do
+            grep -Fx "source_sha=$SOURCE_SHA" "$manifest"
+            grep -Fx "build_type=$BUILD_TYPE" "$manifest"
+          done
+          grep -Fx 'component=game' "$game_manifest"
+          grep -Fx 'component=mappic' "$map_manifest"
+          version_name="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          for manifest in "$game_manifest" "$map_manifest"; do
+            grep -Fx "embedded_version=$version_name" "$manifest"
+            grep -Fx 'abi=arm64-v8a' "$manifest"
+            grep -Fx 'api=26' "$manifest"
+            grep -Fx 'ndk=28.2.13676358' "$manifest"
+            grep -Fq 'rustc=rustc ' "$manifest"
+          done
+          expected_profile="${{ needs.prepare.outputs.build_profile }}"
+          grep -Fx "build_profile=$expected_profile" "$game_manifest"
+          grep -Fx "build_profile=$expected_profile" "$map_manifest"
+          expected_game_features=none
+          if [[ "$BUILD_TYPE" == perf ]]; then expected_game_features=perf; fi
+          grep -Fx "features=$expected_game_features" "$game_manifest"
+          grep -Fx 'features=none' "$map_manifest"
+          game_sha="$(sed -n 's/^sha256=//p' "$game_manifest")"
+          map_sha="$(sed -n 's/^sha256=//p' "$map_manifest")"
+          game="$(find "$RUNNER_TEMP/native-game" -name libvera20k_android.so -print -quit)"
+          mappic="$(find "$RUNNER_TEMP/native-mappic" -name libvera20k_mappic.so -print -quit)"
+          test -n "$game" && test -n "$mappic"
+          test "$(sha256sum "$game" | cut -d' ' -f1)" = "$game_sha"
+          test "$(sha256sum "$mappic" | cut -d' ' -f1)" = "$map_sha"
+          mkdir -p android/vera-activity/src/main/jniLibs/arm64-v8a "$RUNNER_TEMP/native-output"
+          cp "$game" android/vera-activity/src/main/jniLibs/arm64-v8a/
+          cp "$mappic" android/vera-activity/src/main/jniLibs/arm64-v8a/
+          cp "$game" "$RUNNER_TEMP/native-output/"
+          cp "$mappic" "$RUNNER_TEMP/native-output/"
+          printf 'source_sha=%s\nbuild_type=%s\nsha256_android=%s\nsha256_mappic=%s\n' "$SOURCE_SHA" "$BUILD_TYPE" "$game_sha" "$map_sha" > "$RUNNER_TEMP/native-output/native-build-manifest.txt"
+
+      - name: Prepare persistent release signing key
+        if: env.BUILD_TYPE == 'release'
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in ANDROID_RELEASE_KEYSTORE_BASE64 ANDROID_RELEASE_STORE_PASSWORD \
+                      ANDROID_RELEASE_KEY_ALIAS ANDROID_RELEASE_KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing repository signing secret: $name"
+              exit 1
+            fi
+          done
+          keystore="$RUNNER_TEMP/iron-harbor-release.keystore"
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          chmod 600 "$keystore"
+          keytool -list -keystore "$keystore" \
+            -storepass "$ANDROID_RELEASE_STORE_PASSWORD" \
+            -alias "$ANDROID_RELEASE_KEY_ALIAS" >/dev/null
+          echo "ANDROID_RELEASE_STORE_FILE=$keystore" >> "$GITHUB_ENV"
+          echo "ANDROID_RELEASE_STORE_PASSWORD=$ANDROID_RELEASE_STORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_RELEASE_KEY_ALIAS=$ANDROID_RELEASE_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "ANDROID_RELEASE_KEY_PASSWORD=$ANDROID_RELEASE_KEY_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Assemble selected APK variant
+        shell: bash
+        env:
+          BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          if [[ "$BUILD_TYPE" == release ]]; then
+            bash .github/scripts/gradle-with-network-retry.sh -p android \
+              :app:assembleRelease --no-daemon --max-workers=2
+          else
+            mkdir -p android/.android
+            keytool -genkeypair -keystore android/.android/debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            perf_args=()
+            if [[ "$BUILD_TYPE" == perf ]]; then perf_args=(-PironHarborPerf=true); fi
+            bash .github/scripts/gradle-with-network-retry.sh -p android "${perf_args[@]}" \
+              :app:assembleDebug --no-daemon --max-workers=2
+          fi
+
+      - name: Apply persistent signing to debug APK
+        if: needs.prepare.outputs.build_type != 'release'
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in ANDROID_RELEASE_KEYSTORE_BASE64 ANDROID_RELEASE_STORE_PASSWORD \
+                      ANDROID_RELEASE_KEY_ALIAS ANDROID_RELEASE_KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing repository signing secret: $name"
+              exit 1
+            fi
+          done
+          keystore="$RUNNER_TEMP/iron-harbor-release.keystore"
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          chmod 600 "$keystore"
+          keytool -list -keystore "$keystore" \
+            -storepass "$ANDROID_RELEASE_STORE_PASSWORD" \
+            -alias "$ANDROID_RELEASE_KEY_ALIAS" >/dev/null
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          signed="$RUNNER_TEMP/app-debug-persistent-signed.apk"
+          "$tools/apksigner" sign --ks "$keystore" \
+            --ks-key-alias "$ANDROID_RELEASE_KEY_ALIAS" \
+            --ks-pass env:ANDROID_RELEASE_STORE_PASSWORD \
+            --key-pass env:ANDROID_RELEASE_KEY_PASSWORD --out "$signed" "$apk"
+          mv "$signed" "$apk"
+          rm -f "$keystore"
+
+      - name: Verify APK identity, signer, native library, and ZIP alignment
+        shell: bash
+        env:
+          BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}
+        run: |
+          set -euo pipefail
+          version_name="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          version_code="$(sed -n 's/^val veraVersionCode = \([0-9][0-9]*\)$/\1/p' android/app/build.gradle.kts)"
+          build_label="$(sed -n 's/^val veraBuildLabel = "\([^"]*\)"$/\1/p' android/app/build.gradle.kts)"
+          if [[ "$BUILD_TYPE" == release ]]; then
+            expected_id=org.ironharbor.mobile
+            apk=android/app/build/outputs/apk/release/app-release.apk
+          else
+            expected_id=org.ironharbor.mobile.debug
+            if [[ "$BUILD_TYPE" == perf ]]; then expected_id=org.ironharbor.mobile.perf; fi
+            apk=android/app/build/outputs/apk/debug/app-debug.apk
+          fi
+          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          test -s "$apk"
+          "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "package: name='$expected_id' versionCode='$version_code' versionName='$version_name'" "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "native-code: 'arm64-v8a'" "$RUNNER_TEMP/apk-badging.txt"
+          signature="$RUNNER_TEMP/apk-signature.txt"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$signature"
+          grep -F 'Signer #1 certificate SHA-256 digest: 7440ad6a732f410f570b55b8d7e0138b0a9ab318ce5553afc02e8e0527ce1711' "$signature"
+          "$tools/zipalign" -c -P 16 -v 4 "$apk"
+          unzip -t "$apk"
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libvera20k_android.so'
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libvera20k_mappic.so'
+          expected_native_sha="$(sed -n 's/^sha256_android=//p' "$RUNNER_TEMP/native-output/native-build-manifest.txt")"
+          actual_native_sha="$(unzip -p "$apk" lib/arm64-v8a/libvera20k_android.so | sha256sum | cut -d ' ' -f1)"
+          test "$actual_native_sha" = "$expected_native_sha"
+          expected_mappic_sha="$(sed -n 's/^sha256_mappic=//p' "$RUNNER_TEMP/native-output/native-build-manifest.txt")"
+          actual_mappic_sha="$(unzip -p "$apk" lib/arm64-v8a/libvera20k_mappic.so | sha256sum | cut -d ' ' -f1)"
+          test "$actual_mappic_sha" = "$expected_mappic_sha"
+          mkdir -p dist
+          suffix=".debug"
+          if [[ "$BUILD_TYPE" == perf ]]; then suffix=".perf"; fi
+          if [[ "$BUILD_TYPE" == release ]]; then suffix=""; fi
+          output="dist/IronHarborMobile ${build_label}${suffix}.apk"
+          cp "$apk" "$output"
+          sha256sum "$output" | tee dist/SHA256SUMS.txt
+          apk_sha="$(sha256sum "$output" | cut -d ' ' -f1)"
+          printf 'source_sha=%s\nupstream_sha=%s\nbuild_type=%s\nperformance_recording=runtime-opt-in\nversion_name=%s\nversion_code=%s\nbuild_label=%s\npackage_id=org.ironharbor.mobile\nsigning_cert_sha256=7440ad6a732f410f570b55b8d7e0138b0a9ab318ce5553afc02e8e0527ce1711\nworkflow_run_id=%s\napk_sha256=%s\n' \
+            "$SOURCE_SHA" "$UPSTREAM_SHA" "$BUILD_TYPE" "$version_name" "$version_code" "$build_label" "$GITHUB_RUN_ID" "$apk_sha" \
+            > dist/build-manifest.txt
+
+      - name: Upload directly downloadable verified ARM64 APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: IronHarborMobile-${{ needs.prepare.outputs.build_type }}-${{ needs.prepare.outputs.source_sha }}.apk
+          path: dist/*.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload APK verification metadata
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: IronHarborMobile-build-metadata-${{ needs.prepare.outputs.source_sha }}-${{ github.run_attempt }}
+          path: |
+            dist/SHA256SUMS.txt
+            dist/build-manifest.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Push validated candidate to android-new
+        if: success() && needs.prepare.outputs.promote == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin +refs/heads/android-new:refs/remotes/origin/android-new
+          remote="$(git rev-parse FETCH_HEAD)"
+          if git merge-base --is-ancestor "$SOURCE_SHA" "$remote"; then
+            echo "The validated source is already included in android-new ($remote)."
+          elif git merge-base --is-ancestor "$remote" "$SOURCE_SHA"; then
+            git push origin "$SOURCE_SHA":refs/heads/android-new
+          else
+            echo "android-new advanced on a separate line while candidate $SOURCE_SHA was validated." >&2
+            echo "Refusing to overwrite or publish an unvalidated combination." >&2
+            exit 1
+          fi
+
+
+      - name: Publish verified APK to rolling testing prerelease
+        if: success() && needs.prepare.outputs.build_type == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.ANDROID_RELEASE_GITHUB_TOKEN || github.token }}
+          BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_label="$(sed -n 's/^val veraBuildLabel = "\([^"]*\)"$/\1/p' android/app/build.gradle.kts)"
+          version_code="$(sed -n 's/^val veraVersionCode = \([0-9][0-9]*\)$/\1/p' android/app/build.gradle.kts)"
+          apk="dist/IronHarborMobile ${build_label}.apk"
+          test -s "$apk"
+          apk_sha="$(sha256sum "$apk" | cut -d ' ' -f1)"
+          tag="testing"
+          title="IronHarbor Testing (${build_label} signed release candidate)"
+          notes="$RUNNER_TEMP/development-release-notes.md"
+
+          # Monotonic guard, fail closed: a concurrent older run must never
+          # replace a newer testing build. versionCode is the build generation;
+          # an equal code is tie-broken by the source commit's date. An
+          # unreadable release refuses the publish instead of skipping the
+          # guard.
+          if ! [[ "$version_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::The version code '$version_code' is not a number"
+            exit 1
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            probe="$(mktemp -d)"
+            if ! gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+                --pattern build-manifest.txt --dir "$probe"; then
+              echo "::error::The testing release exists but its build manifest cannot be read; refusing to publish"
+              rm -rf "$probe"
+              exit 1
+            fi
+            current_code="$(sed -n 's/^version_code=//p' "$probe/build-manifest.txt" | tr -d '\r')"
+            current_sha="$(sed -n 's/^source_sha=//p' "$probe/build-manifest.txt" | tr -d '\r')"
+            rm -rf "$probe"
+            if ! [[ "$current_code" =~ ^[0-9]+$ ]]; then
+              echo "::error::The testing manifest has no numeric version code; refusing to publish"
+              exit 1
+            fi
+            if (( version_code < current_code )); then
+              echo "::error::Refusing to publish versionCode $version_code over the testing release's $current_code"
+              exit 1
+            fi
+            if (( version_code == current_code )) && [[ "$current_sha" != "$SOURCE_SHA" ]]; then
+              published_date="$(gh api "repos/$GITHUB_REPOSITORY/commits/$current_sha" --jq .commit.committer.date 2>/dev/null || true)"
+              candidate_date="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SOURCE_SHA" --jq .commit.committer.date 2>/dev/null || true)"
+              if [[ -z "$published_date" || -z "$candidate_date" ]]; then
+                echo "::error::Cannot order sources $current_sha and $SOURCE_SHA; refusing to publish"
+                exit 1
+              fi
+              if [[ "$candidate_date" < "$published_date" ]]; then
+                echo "::error::Refusing to publish older source $SOURCE_SHA over the testing release's $current_sha"
+                exit 1
+              fi
+            fi
+          fi
+
+          cat > "$notes" <<EOF
+          ## Signed release candidate
+
+          This B104 APK is published for owner testing. It is signed with the official
+          IronHarbor release certificate and is not an official release until the
+          owner approves the no-rebuild promotion workflow.
+
+          $(cat .github/release/notes/B104.md)
+
+          ## Candidate metadata
+
+          - Branch: \`${GITHUB_REF_NAME}\`
+          - Version: \`${build_label}\` (\`versionCode: ${version_code}\`, signed release)
+          - Fork revision: \`${SOURCE_SHA}\`
+          - Upstream revision: \`${UPSTREAM_SHA}\`
+          - Workflow run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - APK SHA-256: \`${apk_sha}\`
+
+          Performance CSV recording remains an optional in-app setting.
+          This APK passed regression, ARM64 compilation, official signing, identity,
+          and alignment checks. Device testing is pending.
+          EOF
+
+          # The canonical asset name is chosen here, with dots, so it is found
+          # by name: the upload normalizes spaces, so the local file name is
+          # never used as an asset identity.
+          # Fixed name: the release's direct download link is permanent.
+          final_name="IronHarborMobile.testing.apk"
+          manifest="dist/build-manifest.txt"
+          # The release checksum file names the permanent asset, not the
+          # local build artifact.
+          canonical_sums="$RUNNER_TEMP/SHA256SUMS.txt"
+          printf '%s  %s\n' "$apk_sha" "$final_name" > "$canonical_sums"
+          apk_digest="sha256:${apk_sha}"
+          asset_digest() {
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq ".assets[] | select(.name == \"$1\") | .digest"
+          }
+          apk_assets() {
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[] | select(.name | endswith(".apk")) | [.name, .digest] | @tsv'
+          }
+          verify_manifest() {
+            local dir source code
+            dir="$(mktemp -d)"
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern build-manifest.txt --dir "$dir"
+            source="$(sed -n 's/^source_sha=//p' "$dir/build-manifest.txt" | tr -d '\r')"
+            code="$(sed -n 's/^version_code=//p' "$dir/build-manifest.txt" | tr -d '\r')"
+            rm -rf "$dir"
+            if [[ "$source" != "$SOURCE_SHA" || "$code" != "$version_code" ]]; then
+              echo "::error::The testing manifest ($source, $code) does not match the validated ($SOURCE_SHA, $version_code)"
+              exit 1
+            fi
+          }
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # 1. A safety copy under a unique, space-free name first: this
+            #    upload never deletes the current APK.
+            pending_name="IronHarborMobile-${build_label}-release-${version_code}-${GITHUB_RUN_ID}.apk"
+            # gh release upload has no `file#name` rename (that syntax is only
+            # for gh release create): upload a local copy under the exact
+            # space-free name so the safety copy can be found by name.
+            cp "$apk" "$RUNNER_TEMP/$pending_name"
+            gh release upload "$tag" "$RUNNER_TEMP/$pending_name" --repo "$GITHUB_REPOSITORY"
+            pending_digest="$(asset_digest "$pending_name")"
+            if [[ "$pending_digest" != "$apk_digest" ]]; then
+              echo "::error::The safety copy has digest '$pending_digest', expected '$apk_digest'"
+              exit 1
+            fi
+            # 2. Only now replace the canonical asset (clobber deletes it
+            #    first, but a verified copy of the new APK already exists).
+            cp "$apk" "$RUNNER_TEMP/$final_name"
+            gh release upload "$tag" "$RUNNER_TEMP/$final_name" "$canonical_sums" "$manifest" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            final_digest="$(asset_digest "$final_name")"
+            if [[ "$final_digest" != "$apk_digest" ]]; then
+              echo "::error::The published APK has digest '$final_digest', expected '$apk_digest'"
+              exit 1
+            fi
+            # 3. Verify the metadata before pruning anything.
+            verify_manifest
+            # 4. Prune stale APKs only after the canonical one is verified.
+            while IFS=$'\t' read -r asset digest; do
+              if [[ "$asset" != "$final_name" ]]; then
+                gh release delete-asset "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --yes
+              fi
+            done < <(apk_assets)
+            gh release edit "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$title" \
+              --notes-file "$notes" \
+              --prerelease --latest=false
+            git push origin "+${SOURCE_SHA}:refs/tags/${tag}"
+          else
+            gh release create "$tag" "$RUNNER_TEMP/$final_name" "$canonical_sums" "$manifest" \
+              --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
+              --title "$title" \
+              --notes-file "$notes" \
+              --prerelease --latest=false
+            final_digest="$(asset_digest "$final_name")"
+            if [[ "$final_digest" != "$apk_digest" ]]; then
+              echo "::error::The new testing APK has digest '$final_digest', expected '$apk_digest'"
+              exit 1
+            fi
+            verify_manifest
+          fi
+          echo "Verified the signed testing candidate APK $apk_sha for $SOURCE_SHA (versionCode $version_code)."
+          echo "APK release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
+
+  timing-summary:
+    name: CI timing summary
+    needs: [prepare, native-preflight, engine-tests, engine-history, launcher-tests, arm64-native, android-package]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Collect job and step timings
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime
+          from pathlib import Path
+          payload=json.loads(Path("jobs.json").read_text())
+          def seconds(start,end):
+              if not start: return "n/a"
+              if not end: return "running"
+              a=datetime.fromisoformat(start.replace("Z","+00:00")); b=datetime.fromisoformat(end.replace("Z","+00:00"))
+              return f"{(b-a).total_seconds():.1f}s"
+          lines=["## CI timing summary", "", "| Job | Result | Wall time |", "|---|---:|---:|"]
+          for job in sorted(payload.get("jobs",[]),key=lambda item:item.get("started_at") or ""):
+              lines.append(f"| {job['name']} | {job.get('conclusion') or job.get('status')} | {seconds(job.get('started_at'),job.get('completed_at'))} |")
+              for step in job.get("steps",[]):
+                  name=step.get("name","")
+                  if any(word in name.lower() for word in ("cache","compile","build","preflight","test","assemble","package","verify","download","cargo timing")):
+                      lines.append(f"| ? {name} | {step.get('conclusion') or step.get('status')} | {seconds(step.get('started_at'),step.get('completed_at'))} |")
+          lines += ["", "Cargo timing HTML reports expose crate scheduling and unit wall times. Cargo reports the final cdylib link inside the crate unit; the linker own time is not separately exposed by stable Cargo."]
+          with open(Path(os.environ["GITHUB_STEP_SUMMARY"]),"a") as summary:
+              summary.write("\n".join(lines)+"\n")
+          PY

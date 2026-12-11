@@ -24,6 +24,20 @@ use crate::util::native_x87::NativeF64Bits;
 /// the attempted name independently of constructor or later Image text.
 use crate::rules::object_image::ObjectImageLoad;
 
+/// VERA's bound on `ShrapnelCount=`'s magnitude, read by
+/// `BulletTypeClass::ReadINI`'s ReadInt (`0x0046C325`, `+0x2B8`).
+/// SpawnShrapnel (`0x0046A322..0x0046A3D2`) builds one projectile per
+/// fragment, so a value near `i32::MAX` freezes the match; retail throws at
+/// most 8.
+pub const SHRAPNEL_COUNT_LIMIT: i32 = 256;
+
+/// VERA's bound on `Cluster=`, read by `BulletTypeClass::ReadINI`'s ReadInt
+/// (`0x0046C1A1`, `+0x2AC`). A non-airburst impact detonates once per
+/// cluster and an airburst lists one target per cluster, so a value near
+/// `i32::MAX` freezes the match or runs out of memory; retail clusters at
+/// most 9.
+pub const CLUSTER_LIMIT: i32 = 256;
+
 /// A projectile definition parsed from a rules.ini section.
 ///
 /// Projectiles define how a weapon's shot travels and what it can target.
@@ -38,13 +52,24 @@ pub struct ProjectileType {
     pub id: String,
     /// Inherited `ObjectTypeClass::ReadINI @ 0x005F92D0` AlphaImage buffer
     /// (`+0x213`, `char[25]`); BulletType reads its base at `0x0046BEE0`.
-    pub(crate) alpha_image: String,
+    pub alpha_image: String,
 
     // --- Targeting flags ---
     /// Can hit aircraft. Anti-air weapons need this flag.
     pub aa: bool,
     /// Can hit ground units and buildings. True by default for most projectiles.
     pub ag: bool,
+    /// Kratos `AAOnly` (`BulletTypeExt::TypeData`, `src/Extension/BulletTypeExt.h`):
+    /// the shot is refused against a target that is not in the air.
+    /// `TechnoStatus::CanFire_CheckBullet` runs it from the hook at `0x6FC339`.
+    pub aa_only: bool,
+    /// Tiberian Sun's `AV=` (docs/en/ts-limpets.md): the projectile hunts only
+    /// vehicles. Firestorm 2.0 reads it into BulletType+0x136 with ReadBool
+    /// over the current value (`0x00448027..0x00448047`; the constructor
+    /// zeroes it at `0x00447BB9`); gamemd has no such key. Its one reader is
+    /// `WeaponTypeClass::Allowable_Threat @ 0x00681150`
+    /// (`combat_weapon::weapon_class_bits`).
+    pub av: bool,
 
     // --- Flight behavior ---
     /// Ballistic arc trajectory (e.g., artillery shells). Cannot be intercepted.
@@ -107,9 +132,11 @@ pub struct ProjectileType {
     pub flat: bool,
 
     // --- Integer fields ---
-    /// Number of sub-projectiles on detonation. (+0x2AC)
+    /// Number of sub-projectiles on detonation. (+0x2AC) At most
+    /// [`CLUSTER_LIMIT`].
     pub cluster: i32,
-    /// Number of shrapnel fragments on impact. (+0x2B8)
+    /// Number of shrapnel fragments on impact. (+0x2B8) Its magnitude is at
+    /// most [`SHRAPNEL_COUNT_LIMIT`].
     pub shrapnel_count: i32,
     /// Altitude at which the projectile detonates (for airburst). (+0x2BC)
     pub detonation_altitude: i32,
@@ -155,7 +182,7 @@ pub struct ProjectileType {
     pub phobos_airburst: crate::rules::phobos_airburst::PhobosAirburstType,
     /// Ares BulletTypeExt keys (`rules::ares_bullet_type`, read by
     /// `100193C0`). A stock-way read keeps the constructor defaults.
-    pub(crate) bullet_type_ext: crate::rules::ares_bullet_type::BulletTypeExtRules,
+    pub bullet_type_ext: crate::rules::ares_bullet_type::BulletTypeExtRules,
     /// Current native Image25 text; SHP admission is separately retained below.
     pub image: Option<String>,
     /// Admitted native5F9070 requests, independently of later Image text.
@@ -183,7 +210,7 @@ pub struct ProjectileType {
 /// Native constructors46BBC0/5F7090 and full ReadINI46BEE0; executable inputs:
 /// tools/projectile_oracle/bridge_render_art_state.{py,json}.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ProjectileArtState {
+pub struct ProjectileArtState {
     /// Bullet ctor46BCA4 and ReadColor474A90 at46BFA5.
     #[serde(default)]
     color_scheme: i32,
@@ -208,7 +235,7 @@ pub(crate) struct ProjectileArtState {
 }
 
 impl ProjectileArtState {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             color_scheme: 0,
             degenerates: false,
@@ -228,7 +255,7 @@ impl ProjectileArtState {
         }
     }
 
-    pub(crate) fn read_pass(
+    pub fn read_pass(
         &mut self,
         image: &mut ObjectImageState,
         theater: ImageTheater,
@@ -307,7 +334,7 @@ impl ProjectileArtState {
         // Image may be empty: native then attempts .SHP and .GHP, clearing +A4
         // when neither exists. Inviso can instead retain the base-prefix load.
         if !self.inviso {
-            image.load_unowned_shp(ObjectImageKind::Ordinary, theater);
+            image.load_unowned_shp(ObjectImageKind::Ordinary, theater, None);
         }
         // 46C40B..46C417: independent of Inviso, after the clearing Image
         // read. A false Voxel flag preserves the prior pair; missing/empty
@@ -317,7 +344,7 @@ impl ProjectileArtState {
         }
     }
 
-    pub(crate) fn apply_to(&self, image: &ObjectImageState, projectile: &mut ProjectileType) {
+    pub fn apply_to(&self, image: &ObjectImageState, projectile: &mut ProjectileType) {
         projectile.image = (!image.image().is_empty()).then(|| image.image().to_string());
         projectile.image_loads = image.shp_loads().to_vec();
         projectile.voxel_image_load = image.voxel_load().map(str::to_string);
@@ -422,6 +449,10 @@ impl ProjectileType {
             // Targeting
             aa: section.read_bool("AA", false),
             ag: section.read_bool("AG", true),
+            aa_only: crate::rules::kratos_switch::kratos_read(|| {
+                section.read_bool("AAOnly", false)
+            }),
+            av: section.read_bool("AV", false),
             // Flight behavior
             arcing: section.read_bool("Arcing", false),
             rot: section.read_int("ROT", 0),
@@ -449,8 +480,10 @@ impl ProjectileType {
             vertical: section.read_bool("Vertical", false),
             flat: false,
             // Integer fields
-            cluster: section.read_int("Cluster", 1),
-            shrapnel_count: section.read_int("ShrapnelCount", 0),
+            cluster: section.read_int("Cluster", 1).min(CLUSTER_LIMIT),
+            shrapnel_count: section
+                .read_int("ShrapnelCount", 0)
+                .clamp(-SHRAPNEL_COUNT_LIMIT, SHRAPNEL_COUNT_LIMIT),
             detonation_altitude: section.read_int("DetonationAltitude", 0),
             acceleration: section.read_int("Acceleration", 3),
             course_lock_duration: section.read_int("CourseLockDuration", 0),
@@ -495,7 +528,7 @@ impl ProjectileType {
         let mut image = ObjectImageState::new(id);
         image.read_input(section);
         image.read_art(image_section);
-        image.load_for_read(ObjectImageKind::Ordinary, ImageTheater::Uninitialized);
+        image.load_for_read(ObjectImageKind::Ordinary, ImageTheater::Uninitialized, None);
         let mut art = ProjectileArtState::new();
         art.read_bullet_fields(
             &mut image,
@@ -584,29 +617,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn projectile_art_binding_does_not_reread_after_retained_processing() {
-        use crate::rules::{art_data::ArtRegistry, ruleset::RuleSet};
-        let ini = IniFile::from_str(
-            "[VehicleTypes]\n0=UNIT\n[UNIT]\nPrimary=GUN\n[GUN]\nProjectile=SHOT\n[SHOT]\nImage=OTHER\n",
-        );
-        let art = IniFile::from_str("[SHOT]\nVoxel=no\n[OTHER]\nVoxel=yes\nRotates=yes\n");
-        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
-        let hash = rules.simulation_config_hash();
-        rules.install_art_data(ArtRegistry::from_ini(&IniFile::from_str(
-            "[OTHER]\nVoxel=no\nRotates=no\nAnimPalette=yes\n",
-        )));
-        let projectile = rules.projectile("SHOT").unwrap();
-        assert!(projectile.voxel);
-        assert!(!projectile.rotates);
-        assert!(!projectile.anim_palette);
-        assert_eq!(
-            hash,
-            rules.simulation_config_hash(),
-            "late binding cannot replace Bullet state"
-        );
-    }
-
     /// Phobos `Nullable<double> Gravity`: absent keeps the Rules fallback
     /// (None), `<default>` clears it, a value keeps its exact binary64, and an
     /// infinite one is dropped.
@@ -624,6 +634,17 @@ mod tests {
         );
         assert_eq!(gravity("Q"), None);
         assert_eq!(gravity("R"), None);
+    }
+
+    #[test]
+    fn huge_fragment_counts_stop_at_their_bounds() {
+        let ini = IniFile::from_str(
+            "[A]\nShrapnelCount=2147483647\nCluster=2147483647\n[B]\nShrapnelCount=-2147483648\n",
+        );
+        let read = |name| ProjectileType::from_ini_section(name, ini.section(name).unwrap(), None);
+        assert_eq!(read("A").shrapnel_count, SHRAPNEL_COUNT_LIMIT);
+        assert_eq!(read("A").cluster, CLUSTER_LIMIT);
+        assert_eq!(read("B").shrapnel_count, -SHRAPNEL_COUNT_LIMIT);
     }
 
     #[test]

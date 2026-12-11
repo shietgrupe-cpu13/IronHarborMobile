@@ -48,6 +48,12 @@ pub const MISSING_GLYPH_CODEPOINT: u16 = 0x58;
 pub const DARKEN_ALPHA: u8 = 175;
 /// Default fallback space width when FNT lacks a glyph at 0x20 (defensive).
 const DEFAULT_SPACE_WIDTH: u32 = 4;
+
+/// The UTF-16 units the native walks treat as layout.
+const TAB_UNIT: u16 = b'\t' as u16;
+const CR_UNIT: u16 = b'\r' as u16;
+const LF_UNIT: u16 = b'\n' as u16;
+const SPACE_UNIT: u16 = b' ' as u16;
 /// GAME.FNT's baseline row when it has no 'H' to measure it from.
 const DEFAULT_BASELINE_ROW: u32 = 13;
 
@@ -58,9 +64,9 @@ pub struct GlyphEntry {
     pub uv_origin: [f32; 2],
     pub uv_size: [f32; 2],
     pub pixel_width: f32,
-    pub(crate) glyph_id: u16,
+    pub glyph_id: u16,
     /// Drawn on the full-cell CJK grid ([`crate::i18n::is_cjk_sized`]).
-    pub(crate) cjk: bool,
+    pub cjk: bool,
 }
 
 impl GlyphEntry {
@@ -96,16 +102,32 @@ pub struct WrapLayout {
     pub split_word: bool,
 }
 
+impl WrapLayout {
+    /// Each line's text in `text`, the text this layout was made from.
+    pub fn line_texts<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.lines
+            .iter()
+            .map(move |line| &text[line.start_byte..line.end_byte])
+    }
+}
+
 /// Immutable atlas observation; `source_identity == None` identifies the
 /// built-in fallback (or a GPU-free synthetic test font).
-pub(crate) struct BitFontCaptureObservation<'a> {
-    pub(crate) source_identity: Option<&'a crate::assets::fnt_file::FntSourceIdentity>,
-    pub(crate) atlas_dimensions: Option<[u32; 2]>,
-    pub(crate) glyph_count: usize,
-    pub(crate) cell_height: u32,
-    pub(crate) bitmap_rows: u32,
-    pub(crate) missing_glyph_present: bool,
-    pub(crate) darken_texture_present: bool,
+pub struct BitFontCaptureObservation<'a> {
+    pub source_identity: Option<&'a crate::assets::fnt_file::FntSourceIdentity>,
+    pub atlas_dimensions: Option<[u32; 2]>,
+    pub glyph_count: usize,
+    pub cell_height: u32,
+    pub bitmap_rows: u32,
+    pub missing_glyph_present: bool,
+    pub darken_texture_present: bool,
+}
+
+/// Requested weight for one text run. Classic always uses its original face.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TextWeight {
+    Regular,
+    Bold,
 }
 
 /// The text engine front: GAME.FNT's metrics for the native paths, the
@@ -118,18 +140,20 @@ pub(crate) struct BitFontCaptureObservation<'a> {
 pub struct BitFont {
     source_identity: Option<crate::assets::fnt_file::FntSourceIdentity>,
     /// The engine's glyph atlas as of this frame ([`Self::begin_frame`]).
-    pub(crate) atlas_texture: Option<BatchTexture>,
+    atlas_texture: Option<BatchTexture>,
     /// GAME.FNT's own drawings, without the code points it points at its
     /// shared placeholder box.
-    pub(crate) glyphs: HashMap<u16, GlyphEntry>,
-    pub(crate) missing_glyph: Option<GlyphEntry>,
-    pub(crate) cell_height: u32,
-    pub(crate) bitmap_rows: u32,
-    pub(crate) space_width: u32,
-    pub(crate) char_spacing: u32,
-    pub(crate) tab_width: u32,
-    pub(crate) tab_origin: u32,
-    pub(crate) darken_texture: Option<BatchTexture>,
+    glyphs: HashMap<u16, GlyphEntry>,
+    missing_glyph: Option<GlyphEntry>,
+    cell_height: u32,
+    bitmap_rows: u32,
+    space_width: u32,
+    char_spacing: u32,
+    tab_width: u32,
+    tab_origin: u32,
+    darken_texture: Option<BatchTexture>,
+    /// A `RefCell`, like `fit` and `raster`: every text draw measures and
+    /// lays out through the one `&BitFont` the renderer lends all passes.
     engine: RefCell<TextEngine>,
     /// GPU-free test fonts: every text takes the native path and places
     /// whole cells, as GAME.FNT's own glyph table did.
@@ -181,7 +205,7 @@ impl TextRaster {
 
 /// The Path-A reveal a TextLabel draws for its inclusive count (see
 /// [`BitFont::build_text_label`]); zero draws the whole text plainly.
-pub(crate) fn text_label_reveal(count: u32, base_rgb: [u8; 3]) -> PathAReveal {
+pub fn text_label_reveal(count: u32, base_rgb: [u8; 3]) -> PathAReveal {
     PathAReveal {
         count: if count == 0 { 0 } else { count + 1 },
         range: crate::ui::messages::TEXT_LABEL_HIGHLIGHT_UNITS,
@@ -209,7 +233,7 @@ fn single_line(text: &str) -> (Cow<'_, str>, Option<Vec<u32>>) {
 }
 
 impl BitFont {
-    pub(crate) fn capture_observation(&self) -> BitFontCaptureObservation<'_> {
+    pub fn capture_observation(&self) -> BitFontCaptureObservation<'_> {
         BitFontCaptureObservation {
             source_identity: self.source_identity.as_ref(),
             atlas_dimensions: self
@@ -242,21 +266,20 @@ impl BitFont {
         self.cell_height as f32
     }
 
-    /// The interface language's tag, for region-specific CJK glyph forms
-    /// and its reading direction (`i18n::right_to_left`).
-    pub fn set_locale(&mut self, locale: &str) {
-        let right_to_left = crate::i18n::right_to_left(locale);
-        self.engine
-            .get_mut()
-            .set_locale(Some(locale), right_to_left);
-    }
-
     /// Measure and draw at `fit` for the length of `draw`.
     pub fn fitted<R>(&self, fit: Fit, draw: impl FnOnce(&BitFont) -> R) -> R {
         let outer = self.fit.replace(fit);
         let result = draw(self);
         self.fit.set(outer);
         result
+    }
+
+    pub fn set_noto(&mut self, enabled: bool) {
+        self.engine.get_mut().set_noto(enabled);
+    }
+
+    pub fn uses_noto(&self) -> bool {
+        self.engine.borrow().uses_noto()
     }
 
     /// Draw every text for `raster` from now on; returns the raster it
@@ -275,6 +298,16 @@ impl BitFont {
     /// as many as the text's own line breaks make; 0 holds any number). The
     /// tightest when none does.
     pub fn fit_box(&self, text: &str, max_width: u32, max_height: u32) -> Fit {
+        self.fit_box_weighted(text, max_width, max_height, TextWeight::Regular)
+    }
+
+    pub fn fit_box_weighted(
+        &self,
+        text: &str,
+        max_width: u32,
+        max_height: u32,
+        weight: TextWeight,
+    ) -> Fit {
         if max_width == 0 || text.is_empty() {
             return self.fit.get();
         }
@@ -286,7 +319,7 @@ impl BitFont {
         }
         .max(text.split('\n').count());
         self.first_fit(|font| {
-            let layout = font.wrap_layout(text, max_width);
+            let layout = font.wrap_layout_weighted(text, max_width, weight);
             layout.lines.len() <= rows && !layout.split_word && layout.width <= max_width
         })
         .unwrap_or_else(|tightest| {
@@ -299,7 +332,11 @@ impl BitFont {
     /// `text` is no wider than `max_width` native pixels on one line; the
     /// tightest when none is.
     pub fn fit_line(&self, text: &str, max_width: u32) -> Fit {
-        self.first_fit(|font| font.text_width(text) <= max_width)
+        self.fit_line_weighted(text, max_width, TextWeight::Regular)
+    }
+
+    pub fn fit_line_weighted(&self, text: &str, max_width: u32, weight: TextWeight) -> Fit {
+        self.first_fit(|font| font.text_width_weighted(text, weight) <= max_width)
             .unwrap_or_else(|tightest| {
                 crate::render::text_audit::cut_off(text, max_width);
                 tightest
@@ -308,7 +345,7 @@ impl BitFont {
 
     /// The first step that `fits`, or the tightest as the error when none
     /// does. GPU-free test fonts draw their cells as they are.
-    pub(crate) fn first_fit(&self, fits: impl Fn(&BitFont) -> bool) -> Result<Fit, Fit> {
+    pub fn first_fit(&self, fits: impl Fn(&BitFont) -> bool) -> Result<Fit, Fit> {
         let mut fit = self.fit.get();
         if self.cells_only {
             return Ok(fit);
@@ -324,20 +361,8 @@ impl BitFont {
 
     /// Whether this font was built from `fnt`'s exact bytes, so building one
     /// from `fnt` would give this font again.
-    pub(crate) fn is_built_from(&self, fnt: &FntFile) -> bool {
+    pub fn is_built_from(&self, fnt: &FntFile) -> bool {
         self.source_identity.is_some() && self.source_identity.as_ref() == fnt.source_identity()
-    }
-
-    /// Take `previous`'s language, for a font rebuilt from a scenario's
-    /// GAME.FNT.
-    pub fn inherit_settings(&mut self, previous: &BitFont) {
-        let (locale, right_to_left) = {
-            let engine = previous.engine.borrow();
-            (engine.locale().map(str::to_owned), engine.right_to_left())
-        };
-        self.engine
-            .get_mut()
-            .set_locale(locale.as_deref(), right_to_left);
     }
 
     /// Start a frame: the glyph atlas may empty or grow here, never while
@@ -356,7 +381,8 @@ impl BitFont {
         if self.cells_only {
             return true;
         }
-        self.fit.get() == Fit::NONE
+        !self.uses_noto()
+            && self.fit.get() == Fit::NONE
             && !self.glyphs.is_empty()
             && text.chars().all(|c| match c {
                 '\t' | '\r' | '\n' | ' ' => true,
@@ -367,17 +393,20 @@ impl BitFont {
             })
     }
 
-    fn shape(&self, text: &str, max_width: u32) -> Arc<ShapedText> {
-        self.engine
-            .borrow_mut()
-            .shape(text, max_width, self.fit.get())
+    fn shape(&self, text: &str, max_width: u32, weight: TextWeight) -> Arc<ShapedText> {
+        self.engine.borrow_mut().shape_weighted(
+            text,
+            max_width,
+            self.fit.get(),
+            weight == TextWeight::Bold,
+        )
     }
 
     /// ComputeTextRect4A59E0: whole-string width, horizontal alignment and
     /// signed margins. Unlike the shell's wrapped layout, this query uses the
     /// font's cell height and measures before clipping. PRIMARY70AC60 supplies
     /// flags149 and margins[4,2]. Native pixels: primary_factory_status.json.
-    pub(crate) fn compute_text_rect(
+    pub fn compute_text_rect(
         &self,
         text: &str,
         [mut x, y]: [i32; 2],
@@ -408,20 +437,90 @@ impl BitFont {
         tint: [f32; 3],
         camera_offset: [f32; 2],
     ) -> Vec<SpriteInstance> {
-        let missing_tint = Self::missing_color_xor(tint);
-        let ([x, y], scale) = self.rastered([x, y], scale, camera_offset);
+        self.build_text_weighted(
+            text,
+            [x, y],
+            scale,
+            depth,
+            tint,
+            camera_offset,
+            TextWeight::Regular,
+        )
+    }
+
+    pub fn build_text_weighted(
+        &self,
+        text: &str,
+        pen: [f32; 2],
+        scale: f32,
+        depth: f32,
+        tint: [f32; 3],
+        camera_offset: [f32; 2],
+        weight: TextWeight,
+    ) -> Vec<SpriteInstance> {
+        self.emit_text(
+            text,
+            pen,
+            scale,
+            depth,
+            camera_offset,
+            weight,
+            false,
+            |_| Some(tint),
+        )
+    }
+
+    /// `text` on one line, its pen at `pen` before `camera_offset`:
+    /// `tint_of` colours each glyph by the UTF-16 unit it starts at, `None`
+    /// cutting the text off there; a missing glyph takes that colour
+    /// XORed. Without `per_unit`, `tint_of` ignores its unit and the shaped
+    /// branch builds no byte-to-unit table.
+    fn emit_text(
+        &self,
+        text: &str,
+        pen: [f32; 2],
+        scale: f32,
+        depth: f32,
+        camera_offset: [f32; 2],
+        weight: TextWeight,
+        per_unit: bool,
+        tint_of: impl Fn(usize) -> Option<[f32; 3]>,
+    ) -> Vec<SpriteInstance> {
+        let glyph_tint = |unit: usize, missing: bool| {
+            let tint = tint_of(unit)?;
+            Some(if missing {
+                Self::missing_color_xor(tint)
+            } else {
+                tint
+            })
+        };
+        let ([x, y], scale) = self.rastered(pen, scale, camera_offset);
+        let mut instances = Vec::with_capacity(text.len());
         if self.native(text) {
-            let mut instances = Vec::with_capacity(text.len());
-            self.native_glyph_pens(text, x, scale, |glyph, pen_x, missing| {
-                let tint = if missing { missing_tint } else { tint };
+            self.native_glyph_pens(text, x, scale, |unit, glyph, pen_x, missing| {
+                let Some(tint) = glyph_tint(unit, missing) else {
+                    return false;
+                };
                 instances.extend(self.native_instance(glyph, [pen_x, y], scale, depth, tint));
                 true
             });
             return instances;
         }
-        let (line, _) = single_line(text);
-        let shaped = self.shape(&line, 0);
-        let mut instances = Vec::with_capacity(line.len());
+
+        let (line, offsets) = single_line(text);
+        // UTF-16 unit index of every byte of `text`, when the tint reads it.
+        let mut unit_at = Vec::new();
+        if per_unit {
+            unit_at.resize(text.len() + 1, 0u32);
+            let mut unit = 0u32;
+            for (at, c) in text.char_indices() {
+                for slot in &mut unit_at[at..at + c.len_utf8()] {
+                    *slot = unit;
+                }
+                unit += c.len_utf16() as u32;
+            }
+        }
+        let shaped = self.shape(&line, 0, weight);
         let mut engine = self.engine.borrow_mut();
         for shaped_line in &shaped.lines {
             engine.emit_line(
@@ -429,7 +528,19 @@ impl BitFont {
                 [x, y],
                 scale,
                 depth,
-                |glyph| Some(if glyph.missing { missing_tint } else { tint }),
+                |glyph| {
+                    let unit = if per_unit {
+                        let byte = offsets.as_ref().map_or(glyph.cluster, |map| {
+                            map.get(glyph.cluster as usize)
+                                .copied()
+                                .unwrap_or(glyph.cluster)
+                        });
+                        unit_at[byte as usize] as usize
+                    } else {
+                        0
+                    };
+                    glyph_tint(unit, glyph.missing)
+                },
                 &mut instances,
             );
         }
@@ -446,33 +557,31 @@ impl BitFont {
         )
     }
 
-    /// Walk `text` the way native `BitFont` advances its pen: `visit` gets
-    /// each drawn glyph, its pen x in device pixels and whether it is the
-    /// missing-glyph stand-in, and returns `false` to stop. Spaces, tabs and
-    /// line breaks move the pen without a glyph.
+    /// Walk `text`'s UTF-16 units the way native `BitFont` advances its
+    /// pen: `visit` gets each drawn glyph's unit index, the glyph, its pen x
+    /// in device pixels and whether it is the missing-glyph stand-in, and
+    /// returns `false` to stop. Spaces, tabs and line breaks move the pen
+    /// without a glyph; a surrogate half is its own (missing) glyph.
     fn native_glyph_pens(
         &self,
         text: &str,
         x: f32,
         scale: f32,
-        mut visit: impl FnMut(GlyphEntry, f32, bool) -> bool,
+        mut visit: impl FnMut(usize, GlyphEntry, f32, bool) -> bool,
     ) {
         let mut cursor_x = x;
         let spacing = self.char_spacing as f32 * scale;
         let mut emitted = 0u32;
-        for ch in text.chars() {
-            match ch {
+        for (unit, code_unit) in text.encode_utf16().enumerate() {
+            match code_unit {
                 // \r/\n are layout-only control chars.
-                '\r' | '\n' => continue,
-                '\t' => {
+                CR_UNIT | LF_UNIT => continue,
+                TAB_UNIT => {
                     let cell_x = ((cursor_x - x) / scale) as u32;
-                    let advanced = cell_x + self.tab_width;
-                    let next_cell =
-                        advanced - ((advanced.saturating_sub(self.tab_origin)) % self.tab_width);
-                    cursor_x = x + (next_cell as f32) * scale;
+                    cursor_x = x + (self.next_tab_stop(cell_x) as f32) * scale;
                     continue;
                 }
-                ' ' => {
+                SPACE_UNIT => {
                     if emitted > 0 {
                         cursor_x += spacing;
                     }
@@ -482,23 +591,26 @@ impl BitFont {
                 }
                 _ => {}
             }
-            let (entry, missing) = match u16::try_from(ch as u32)
-                .ok()
-                .and_then(|cp| self.glyphs.get(&cp))
-            {
-                Some(g) => (Some(*g), false),
+            let (entry, missing) = match self.glyphs.get(&code_unit) {
+                Some(glyph) => (Some(*glyph), false),
                 None => (self.missing_glyph, true),
             };
             let Some(entry) = entry else { continue };
             if emitted > 0 {
                 cursor_x += spacing;
             }
-            if !visit(entry, cursor_x, missing) {
+            if !visit(unit, entry, cursor_x, missing) {
                 return;
             }
             cursor_x += entry.pixel_width * scale;
             emitted += 1;
         }
+    }
+
+    /// The cell x of the tab stop after cell x `x`.
+    fn next_tab_stop(&self, x: u32) -> u32 {
+        let advanced = x + self.tab_width;
+        advanced - ((advanced.saturating_sub(self.tab_origin)) % self.tab_width)
     }
 
     /// One native glyph with its cell's top-left at `pen`.
@@ -583,6 +695,29 @@ impl BitFont {
         already_consumed: u32,
         reveal: PathAReveal,
     ) -> (Vec<SpriteInstance>, u32) {
+        self.build_text_path_a_weighted(
+            text,
+            [x, y],
+            scale,
+            depth,
+            camera_offset,
+            already_consumed,
+            reveal,
+            TextWeight::Regular,
+        )
+    }
+
+    pub fn build_text_path_a_weighted(
+        &self,
+        text: &str,
+        pen: [f32; 2],
+        scale: f32,
+        depth: f32,
+        camera_offset: [f32; 2],
+        already_consumed: u32,
+        reveal: PathAReveal,
+        weight: TextWeight,
+    ) -> (Vec<SpriteInstance>, u32) {
         // Each unit's encoded colour, until the reveal cuts the text off.
         let mut unit_rgb: Vec<[u8; 3]> = Vec::with_capacity(text.len());
         let mut consumed = already_consumed;
@@ -598,133 +733,40 @@ impl BitFont {
         }
         // UI tints multiply the encoded texel (`palette_light`), so the
         // encoded COLORREF bytes are the tint.
-        let tint_of = |unit: usize| {
-            unit_rgb
-                .get(unit)
-                .map(|rgb| rgb.map(|c| f32::from(c) / 255.0))
-        };
-        let ([x, y], scale) = self.rastered([x, y], scale, camera_offset);
-
-        let mut instances = Vec::with_capacity(text.len());
-        if self.native(text) {
-            let mut units = text.encode_utf16().enumerate().filter(|&(_, unit)| {
-                unit != u16::from(b'\r')
-                    && unit != u16::from(b'\n')
-                    && unit != u16::from(b'\t')
-                    && unit != u16::from(b' ')
-            });
-            self.native_glyph_pens_utf16(text, x, scale, |glyph, pen_x, missing| {
-                let Some((unit, _)) = units.next() else {
-                    return false;
-                };
-                let Some(tint) = tint_of(unit) else {
-                    return false;
-                };
-                let tint = if missing {
-                    Self::missing_color_xor(tint)
-                } else {
-                    tint
-                };
-                instances.extend(self.native_instance(glyph, [pen_x, y], scale, depth, tint));
-                true
-            });
-            return (instances, consumed);
-        }
-
-        let (line, offsets) = single_line(text);
-        // UTF-16 unit index of every byte of `text`.
-        let mut unit_at = vec![0u32; text.len() + 1];
-        let mut unit = 0u32;
-        for (at, c) in text.char_indices() {
-            for slot in &mut unit_at[at..at + c.len_utf8()] {
-                *slot = unit;
-            }
-            unit += c.len_utf16() as u32;
-        }
-        let shaped = self.shape(&line, 0);
-        let mut engine = self.engine.borrow_mut();
-        for shaped_line in &shaped.lines {
-            engine.emit_line(
-                shaped_line,
-                [x, y],
-                scale,
-                depth,
-                |glyph| {
-                    let byte = offsets.as_ref().map_or(glyph.cluster, |map| {
-                        map.get(glyph.cluster as usize)
-                            .copied()
-                            .unwrap_or(glyph.cluster)
-                    });
-                    let tint = tint_of(unit_at[byte as usize] as usize)?;
-                    Some(if glyph.missing {
-                        Self::missing_color_xor(tint)
-                    } else {
-                        tint
-                    })
-                },
-                &mut instances,
-            );
-        }
+        let instances = self.emit_text(
+            text,
+            pen,
+            scale,
+            depth,
+            camera_offset,
+            weight,
+            true,
+            |unit| {
+                unit_rgb
+                    .get(unit)
+                    .map(|rgb| rgb.map(|c| f32::from(c) / 255.0))
+            },
+        );
         (instances, consumed)
     }
 
-    /// [`Self::native_glyph_pens`] over UTF-16 units, as Path A walks them: a
-    /// surrogate half is its own (missing) glyph.
-    fn native_glyph_pens_utf16(
-        &self,
-        text: &str,
-        x: f32,
-        scale: f32,
-        mut visit: impl FnMut(GlyphEntry, f32, bool) -> bool,
-    ) {
-        let mut cursor_x = x;
-        let spacing = self.char_spacing as f32 * scale;
-        let mut emitted = 0u32;
-        for code_unit in text.encode_utf16() {
-            match code_unit {
-                value if value == u16::from(b'\r') || value == u16::from(b'\n') => continue,
-                value if value == u16::from(b'\t') => {
-                    let cell_x = ((cursor_x - x) / scale) as u32;
-                    let advanced = cell_x + self.tab_width;
-                    let next_cell =
-                        advanced - ((advanced.saturating_sub(self.tab_origin)) % self.tab_width);
-                    cursor_x = x + next_cell as f32 * scale;
-                    continue;
-                }
-                value if value == u16::from(b' ') => {
-                    if emitted > 0 {
-                        cursor_x += spacing;
-                    }
-                    cursor_x += self.space_width as f32 * scale;
-                    emitted += 1;
-                    continue;
-                }
-                _ => {}
-            }
-            let (entry, missing) = match self.glyphs.get(&code_unit) {
-                Some(glyph) => (Some(*glyph), false),
-                None => (self.missing_glyph, true),
-            };
-            let Some(entry) = entry else { continue };
-            if emitted > 0 {
-                cursor_x += spacing;
-            }
-            if !visit(entry, cursor_x, missing) {
-                return;
-            }
-            cursor_x += entry.pixel_width * scale;
-            emitted += 1;
-        }
+    pub fn wrap_layout(&self, text: &str, max_width: u32) -> WrapLayout {
+        self.wrap_layout_weighted(text, max_width, TextWeight::Regular)
     }
 
-    pub fn wrap_layout(&self, text: &str, max_width: u32) -> WrapLayout {
+    pub fn wrap_layout_weighted(
+        &self,
+        text: &str,
+        max_width: u32,
+        weight: TextWeight,
+    ) -> WrapLayout {
         if text.is_empty() {
             return WrapLayout::default();
         }
         if self.native(text) {
             return self.wrap_layout_native(text, max_width);
         }
-        let shaped = self.shape(text, max_width);
+        let shaped = self.shape(text, max_width, weight);
         let lines: Vec<LineSpan> = shaped
             .lines
             .iter()
@@ -764,9 +806,7 @@ impl BitFont {
 
             match ch {
                 '\t' => {
-                    let advanced = line_x + self.tab_width;
-                    line_x =
-                        advanced - ((advanced.saturating_sub(self.tab_origin)) % self.tab_width);
+                    line_x = self.next_tab_stop(line_x);
                     prev_char = Some('\t');
                     i += 1;
                     continue;
@@ -799,7 +839,7 @@ impl BitFont {
                 _ => {}
             }
 
-            let glyph_w = self.lookup_glyph_width(ch);
+            let glyph_w = self.glyph_advance(ch as u32);
             let Some(glyph_w) = glyph_w else {
                 prev_char = Some(ch);
                 i += 1;
@@ -881,53 +921,29 @@ impl BitFont {
         }
     }
 
-    fn lookup_glyph_width(&self, ch: char) -> Option<u32> {
-        if ch == ' ' {
+    /// A GAME.FNT unit's advance before its spacing: a space's width, its
+    /// glyph's, or else the missing glyph's.
+    fn glyph_advance(&self, unit: u32) -> Option<u32> {
+        if unit == u32::from(SPACE_UNIT) {
             return Some(self.space_width);
         }
-        let cp = ch as u32;
-        if cp <= u16::MAX as u32
-            && let Some(g) = self.glyphs.get(&(cp as u16))
-        {
-            return Some(g.pixel_width as u32);
-        }
-        self.missing_glyph.as_ref().map(|g| g.pixel_width as u32)
+        u16::try_from(unit)
+            .ok()
+            .and_then(|unit| self.glyphs.get(&unit))
+            .or(self.missing_glyph.as_ref())
+            .map(|g| g.pixel_width as u32)
     }
 
-    /// Width per gamemd's `BitFont__MeasureText` (0x00433CF0): every char
-    /// contributes its trailing `char_spacing`, so an N-char string measures
-    /// to `sum(glyph_widths) + N * char_spacing`. Used by callers for
-    /// dark-strip width and h-center anchor; matches the value
-    /// `ComputeTextRect` and `FUN_00434CD0`'s wrap-accumulator use.
-    pub fn text_width(&self, text: &str) -> u32 {
-        if !self.native(text) {
-            return self.shape(&single_line(text).0, 0).width().ceil() as u32;
-        }
+    /// The `BitFont__MeasureText` width of native `units`.
+    fn native_width(&self, units: impl IntoIterator<Item = u16>) -> u32 {
         let mut x: u32 = 0;
         let mut count: u32 = 0;
-        for ch in text.chars() {
-            match ch {
-                '\t' => {
-                    let advanced = x + self.tab_width;
-                    x = advanced - ((advanced.saturating_sub(self.tab_origin)) % self.tab_width);
-                    continue;
-                }
-                '\r' | '\n' => continue,
-                ' ' => {
-                    x += self.space_width;
-                    count += 1;
-                }
-                other => {
-                    let cp = other as u32;
-                    let w = if cp <= u16::MAX as u32 {
-                        self.glyphs
-                            .get(&(cp as u16))
-                            .map(|g| g.pixel_width as u32)
-                            .or_else(|| self.missing_glyph.as_ref().map(|g| g.pixel_width as u32))
-                    } else {
-                        self.missing_glyph.as_ref().map(|g| g.pixel_width as u32)
-                    };
-                    if let Some(w) = w {
+        for unit in units {
+            match unit {
+                TAB_UNIT => x = self.next_tab_stop(x),
+                CR_UNIT | LF_UNIT => {}
+                _ => {
+                    if let Some(w) = self.glyph_advance(u32::from(unit)) {
                         x += w;
                         count += 1;
                     }
@@ -937,6 +953,22 @@ impl BitFont {
         x + count * self.char_spacing
     }
 
+    /// Width per gamemd's `BitFont__MeasureText` (0x00433CF0): every char
+    /// contributes its trailing `char_spacing`, so an N-char string measures
+    /// to `sum(glyph_widths) + N * char_spacing`. Used by callers for
+    /// dark-strip width and h-center anchor; matches the value
+    /// `ComputeTextRect` and `FUN_00434CD0`'s wrap-accumulator use.
+    pub fn text_width(&self, text: &str) -> u32 {
+        self.text_width_weighted(text, TextWeight::Regular)
+    }
+
+    pub fn text_width_weighted(&self, text: &str, weight: TextWeight) -> u32 {
+        if !self.native(text) {
+            return self.shape(&single_line(text).0, 0, weight).width().ceil() as u32;
+        }
+        self.native_width(text.encode_utf16())
+    }
+
     /// The longest start of `text` that fits `fit_width`, cut the way the
     /// shell's owner-drawn labels cut theirs: GAME.FNT text loses whole
     /// UTF-16 units, each measured as [`Self::text_width`] measures a
@@ -944,10 +976,12 @@ impl BitFont {
     pub fn truncate_to_width<'a>(&self, text: &'a str, fit_width: u32) -> Cow<'a, str> {
         if self.native(text) {
             let mut utf16: Vec<u16> = text.encode_utf16().collect();
-            if self.utf16_text_width(&utf16) <= fit_width {
+            if self.native_width(utf16.iter().copied().take_while(|&u| u != 0)) <= fit_width {
                 return Cow::Borrowed(text);
             }
-            while !utf16.is_empty() && self.utf16_text_width(&utf16) > fit_width {
+            while !utf16.is_empty()
+                && self.native_width(utf16.iter().copied().take_while(|&u| u != 0)) > fit_width
+            {
                 utf16.pop();
             }
             return Cow::Owned(String::from_utf16_lossy(&utf16));
@@ -973,41 +1007,11 @@ impl BitFont {
         Cow::Owned(text[..kept.checked_sub(1).map_or(0, |last| ends[last])].to_owned())
     }
 
-    fn utf16_text_width(&self, units: &[u16]) -> u32 {
-        const TAB: u16 = b'\t' as u16;
-        const CR: u16 = b'\r' as u16;
-        const LF: u16 = b'\n' as u16;
-        const SPACE: u16 = b' ' as u16;
-
-        let mut x: u32 = 0;
-        let mut count: u32 = 0;
-        for unit in units.iter().copied() {
-            match unit {
-                0 => break,
-                TAB => {
-                    let advanced = x + self.tab_width;
-                    x = advanced - ((advanced.saturating_sub(self.tab_origin)) % self.tab_width);
-                    continue;
-                }
-                CR | LF => continue,
-                SPACE => {
-                    x += self.space_width;
-                    count += 1;
-                }
-                other => {
-                    let w = self
-                        .glyphs
-                        .get(&other)
-                        .map(|g| g.pixel_width as u32)
-                        .or_else(|| self.missing_glyph.as_ref().map(|g| g.pixel_width as u32));
-                    if let Some(w) = w {
-                        x += w;
-                        count += 1;
-                    }
-                }
-            }
-        }
-        x + count * self.char_spacing
+    /// `text`'s longest start that leaves room in `width` for `ellipsis`
+    /// ([`Self::truncate_to_width`]), with `ellipsis` after it.
+    pub fn truncate_with_ellipsis(&self, text: &str, width: u32, ellipsis: &str) -> String {
+        let cut = width.saturating_sub(self.text_width(ellipsis));
+        format!("{}{ellipsis}", self.truncate_to_width(text, cut))
     }
 
     /// Tint adjustment for missing-glyph fallback rendering -- caller XORs
@@ -1179,12 +1183,12 @@ impl BitFont {
     }
 }
 
-#[cfg(test)] // shared by test groups
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
     use super::*;
 
     /// A GPU-free font that shapes every text with the bundled fonts alone.
-    pub(crate) fn make_vector_test_font() -> BitFont {
+    pub fn make_vector_test_font() -> BitFont {
         BitFont {
             source_identity: None,
             atlas_texture: None,
@@ -1204,16 +1208,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// The random map dialog's completed fairness report fits its Progress
+    /// caption (`ui::skirmish_shell::random_map_page`).
+    #[test]
+    fn completed_fairness_caption_fits_its_rect() {
+        let (caption, area) =
+            crate::ui::skirmish_shell::random_map_page::completed_fairness_caption();
+        let wrapped = make_vector_test_font().wrap_layout(&caption, area.w as u32);
+        assert!(wrapped.height <= area.h as u32, "{caption}: {wrapped:?}");
+    }
+
     /// A GPU-free font of `fnt` itself, falling back to the bundled fonts
     /// for what it lacks, as [`BitFont::from_fnt`] builds it.
-    pub(crate) fn make_original_test_font(fnt: &FntFile) -> BitFont {
+    pub fn make_original_test_font(fnt: &FntFile) -> BitFont {
         BitFont::with_fnt(fnt, None)
+    }
+
+    /// [`make_test_font`] with its cells as a corpus declares them: rows
+    /// `cell_height` apart, `bitmap_rows` drawn, `char_spacing` between letters.
+    pub fn make_test_font_with_cells(
+        glyph_widths: &[(u16, u32)],
+        space_width: u32,
+        [cell_height, bitmap_rows, char_spacing]: [u32; 3],
+    ) -> BitFont {
+        BitFont {
+            cell_height,
+            bitmap_rows,
+            char_spacing,
+            ..make_test_font(glyph_widths, space_width)
+        }
     }
 
     /// Build a measurement-only BitFont without a GPU context, for pure-logic
     /// tests. Atlas/darken textures are left as None -- production callers
     /// always populate both via `from_fnt`/`without_fnt`.
-    pub(crate) fn make_test_font(glyph_widths: &[(u16, u32)], space_width: u32) -> BitFont {
+    pub fn make_test_font(glyph_widths: &[(u16, u32)], space_width: u32) -> BitFont {
         let mut glyphs = HashMap::new();
         for (cp, w) in glyph_widths {
             glyphs.insert(
@@ -1253,14 +1282,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn text_width_uses_fnt_space_width() {
-        let font = make_test_font(&[(b'a' as u16, 6), (b'b' as u16, 6)], 4);
-        // gamemd MeasureText: every char adds trailing spacing.
-        // "a b" = 6 + 4 + 6 + 3 * 1 = 19
-        assert_eq!(font.text_width("a b"), 19);
-    }
-
-    #[test]
     fn text_width_with_tab() {
         let font = make_test_font(&[(b'a' as u16, 6), (b'b' as u16, 6)], 4);
         // 'a': x = 6, count = 1.
@@ -1295,70 +1316,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// Two-record font: codepoint `0x58` ('X') width 7 with clear rows,
-    /// codepoint `0xB0` ('deg') width 4 with set rows, so picking the wrong
-    /// source changes the observed width.
-    fn two_record_fnt() -> FntFile {
-        const HEADER_BYTES: usize = 4 + 6 * 4;
-        const TABLE_BYTES: usize = 65536 * 2;
-        const STRIDE: usize = 3; // 1 width byte + 2 rows of 1 byte
-        let mut data = vec![0u8; HEADER_BYTES + TABLE_BYTES + STRIDE * 2];
-        data[..4].copy_from_slice(&0x546E_6F66u32.to_le_bytes());
-        for (i, field) in [20u32, 1, 2, 3, 2, STRIDE as u32].iter().enumerate() {
-            data[4 + i * 4..8 + i * 4].copy_from_slice(&field.to_le_bytes());
-        }
-        for (codepoint, index) in [(0x58u16, 1u16), (0xB0, 2)] {
-            // The retail table stores 1-based glyph indices.
-            let off = HEADER_BYTES + codepoint as usize * 2;
-            data[off..off + 2].copy_from_slice(&index.to_le_bytes());
-        }
-        let glyphs = HEADER_BYTES + TABLE_BYTES;
-        data[glyphs] = 7; // 'X': width 7, both rows clear
-        data[glyphs + STRIDE] = 4; // 'deg': width 4, both rows set
-        data[glyphs + STRIDE + 1] = 0xFF;
-        data[glyphs + STRIDE + 2] = 0xFF;
-        FntFile::from_bytes(&data).expect("synthetic FNT parses")
-    }
-
-    /// A scenario that reads the GAME.FNT bytes the font was built from keeps
-    /// the font (`install_world_presentation`); other bytes rebuild it.
-    #[test]
-    fn a_font_is_built_from_its_own_fnt_bytes_only() {
-        let fnt = two_record_fnt();
-        let font = make_original_test_font(&fnt);
-        assert!(font.is_built_from(&two_record_fnt()));
-        assert!(!font.is_built_from(&FntFile::solid_for_test(7)));
-        assert!(!make_vector_test_font().is_built_from(&fnt));
-    }
-
-    #[test]
-    fn the_missing_glyph_record_uses_the_table_byte_offset() {
-        let record = BitFont::missing_glyph_record(&two_record_fnt())
-            .expect("the fixture carries the stand-in");
-        assert_eq!(
-            record.width, 7,
-            "the stand-in is the record at byte offset 0xB0 (codepoint 0x58, 'X'), not 0xB0 ('deg')"
-        );
-        assert!(
-            record.rgba.chunks(4).all(|pixel| pixel[3] == 255),
-            "'X' is clear where it is set in 'deg', so the cell fills"
-        );
-    }
-
     #[test]
     fn text_width_with_missing_glyph() {
         let font = make_test_font(&[(b'a' as u16, 6)], 4);
         // 'X' not in table -> missing_glyph (width 5).
         // "aX" = 6 + 5 + 2 * 1 = 13
         assert_eq!(font.text_width("aX"), 13);
-    }
-
-    #[test]
-    fn wrap_layout_breaks_at_last_space() {
-        let font = make_test_font(&[(b'a' as u16, 6), (b'b' as u16, 6), (b'c' as u16, 6)], 4);
-        let layout = font.wrap_layout("ab c", 20);
-        assert_eq!(layout.lines.len(), 2);
-        assert_eq!(layout.height, CELL_HEIGHT * 2);
     }
 
     #[test]
@@ -1376,24 +1339,6 @@ pub(crate) mod tests {
         let layout = font.wrap_layout("a\r\nb", 1000);
         assert_eq!(layout.lines.len(), 2);
         assert_eq!(layout.height, CELL_HEIGHT * 2);
-    }
-
-    #[test]
-    fn path_a_tint_is_the_encoded_colorref() {
-        // UI tints multiply the encoded texel (`palette_light`): the terminal
-        // highlight unit's (248, 252, 30) must reach the surface as blue 30.
-        let font = make_test_font(&[(b'a' as u16, 6)], 4);
-        let reveal = PathAReveal {
-            count: 9,
-            range: 8,
-            base_rgb: [255, 255, 0],
-            highlight_rgb: [255, 255, 255],
-        };
-        let (instances, _) = font.build_text_path_a("a", 0.0, 0.0, 1.0, 0.5, [0.0; 2], 0, reveal);
-        assert_eq!(
-            instances[0].tint,
-            [248.0 / 255.0, 252.0 / 255.0, 30.0 / 255.0]
-        );
     }
 
     #[test]

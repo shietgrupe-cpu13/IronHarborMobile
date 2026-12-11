@@ -13,19 +13,27 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use winit::window::{Icon, Window, WindowAttributes};
+use winit::window::{Icon, WindowAttributes};
 
 /// Retail executables carrying the red star, in order of preference.
 const ICON_SOURCES: [&str; 2] = ["GAME.EXE", "RA2.EXE"];
 
-/// VERA's own artwork, the VERA Icon box's choice.
+/// VERA's own artwork, the VERA Icon box's choice (contributed by jamesulip,
+/// incorporating VERA20K's brand artwork).
+///
+/// The GPLv3 grants no trademark or branding rights (see
+/// `LEGAL.md#vera20k-branding`). Forks and modified builds must replace this
+/// PNG (or remove its use) before distributing.
 const VERA_ICON_PNG: &[u8] = include_bytes!("vera_icon.png");
 
 /// The window, taskbar and Dock icon: Red Alert 2's red star or VERA's artwork.
 pub(super) struct WindowIcon {
     /// The icon as an image file: the red star's icon group as an `.ico`, or
     /// VERA's PNG. macOS takes every entry and picks its own resolution.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only macOS sets the icon from the file")
+    )]
     file: Vec<u8>,
     /// The largest entry, for winit's window icon (Windows and X11).
     rgba: image::RgbaImage,
@@ -105,10 +113,10 @@ impl WindowIcon {
 
     /// [`Self::apply`] and [`Self::set_dock_icon`] for a window that is already
     /// open: the VERA Icon box changes the icon at once.
-    pub(super) fn show_on(&self, window: &Window) {
+    pub(super) fn show_on(&self, window: &crate::app::state::PlatformWindow) {
         if let Some(icon) = self.icon() {
             #[cfg(windows)]
-            {
+            if let Some(window) = window.as_winit() {
                 use winit::platform::windows::WindowExtWindows;
                 window.set_taskbar_icon(Some(icon.clone()));
             }

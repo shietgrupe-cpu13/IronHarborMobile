@@ -13,7 +13,6 @@
 //! - Part of sim/.
 //! - sim/ NEVER depends on render/, ui/, audio/, net/.
 
-use crate::sim::cell_kernel::{CellCoordinate, WorldCoordinate, cell_center};
 use crate::sim::intern::InternedId;
 use crate::util::fixed_math::SimFixed;
 
@@ -68,7 +67,7 @@ impl NavTargetRef {
     /// Compare retained Abstract pointers without querying or restamping Map.
     /// Distinct missing-coordinate tokens name the one CellClass Dummy;
     /// packed fixed-stride aliases also name the same allocated Cell.
-    pub(crate) fn same_pointer(
+    pub fn same_pointer(
         self,
         other: Self,
         terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
@@ -100,7 +99,9 @@ impl NavTargetRef {
 pub struct FootPathRuntime {
     /// Foot+640/+648, including the native frame anchor.
     movement_timer: crate::sim::timer::CdTimer,
-    /// Foot+668/+670.
+    /// Foot+668/+670. The path batch also starts it again for a Foot whose
+    /// urgency-2 re-path it stopped at its limit, a sim-scale deviation
+    /// (`movement::path_batch`).
     blocked_timer: crate::sim::timer::CdTimer,
     /// Foot+6B7.
     path_blocked: bool,
@@ -160,12 +161,12 @@ impl FootPathRuntime {
     }
 
     /// `Foot+0x640`/`+0x648`, the movement timer.
-    pub(crate) const fn movement_timer(&self) -> crate::sim::timer::CdTimer {
+    pub const fn movement_timer(&self) -> crate::sim::timer::CdTimer {
         self.movement_timer
     }
 
     /// `Foot+0x668`/`+0x670`, the blockage timer.
-    pub(crate) const fn blocked_timer(&self) -> crate::sim::timer::CdTimer {
+    pub const fn blocked_timer(&self) -> crate::sim::timer::CdTimer {
         self.blocked_timer
     }
 
@@ -207,7 +208,7 @@ impl FootPathRuntime {
     }
 
     /// `Foot+0x64C`, the path retries left.
-    pub(crate) const fn retries_left(&self) -> u32 {
+    pub const fn retries_left(&self) -> u32 {
         self.retries_left
     }
 
@@ -269,34 +270,7 @@ impl FootPathRuntime {
     }
 }
 
-/// Integer world coordinate triplet used by DriveLocomotion state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct DriveCoord {
-    pub x: i32,
-    pub y: i32,
-    pub z: i32,
-}
-
-impl DriveCoord {
-    /// Cell (rx, ry)'s centre ([`cell_center`]) at height `z`.
-    pub fn cell(rx: u16, ry: u16, z: i32) -> Self {
-        let cell = CellCoordinate {
-            x: i32::from(rx),
-            y: i32::from(ry),
-        };
-        cell_center(cell, z).into()
-    }
-}
-
-impl From<WorldCoordinate> for DriveCoord {
-    fn from(point: WorldCoordinate) -> Self {
-        Self {
-            x: point.x,
-            y: point.y,
-            z: point.z,
-        }
-    }
-}
+pub use crate::sim::sim_geo::DriveCoord;
 
 /// The most direction words Find_Path's ordinary copy installs
 /// (`0x004D3E82..0x004D3EA1`): AStar returns the whole route, and a Foot
@@ -325,17 +299,17 @@ pub struct FootPathQueue {
 impl FootPathQueue {
     /// `Foot+0x5E0`, every direction word, consumed prefix included.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn directions(&self) -> &[u8] {
+    pub fn directions(&self) -> &[u8] {
         &self.directions
     }
 
     /// The index of the first unconsumed word.
-    pub(crate) fn cursor(&self) -> u16 {
+    pub fn cursor(&self) -> u16 {
         self.cursor
     }
 
     /// `Foot+0x558`, the reference cell.
-    pub(crate) fn reference_cell(&self) -> Option<(i16, i16)> {
+    pub fn reference_cell(&self) -> Option<(i16, i16)> {
         self.reference_cell
     }
 
@@ -357,43 +331,45 @@ impl FootPathQueue {
         self.reference_cell = Some(reference_cell);
     }
 
-    /// The queue `FootClass::Find_Path @ 0x004D3920` installs from a found
-    /// route (`0x004D393A..0x004D4003`): the directions from `reference`
-    /// through `path` from `first_destination` on, unconsumed. The ordinary
-    /// zero-prefix copy at `0x004D3E82..0x004D3EA1` takes at most
-    /// [`FIND_PATH_WINDOW_WORDS`] words of the whole AStar route; tube jumps
-    /// count as one word. The Vec's end represents a short route's
-    /// terminator without retaining unused native backing words.
+    /// Build a fixture's queue and reference from a coordinate path.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn install(
-        &mut self,
-        reference: (u16, u16),
-        path: &[(u16, u16)],
-        first_destination: usize,
-    ) {
-        self.install_directions(reference, path, first_destination);
-        self.rebase((reference.0 as i16, reference.1 as i16));
-    }
-
-    /// Find_Path's direction copy (`0x004D3E82..0x004D3EA1`) precedes
-    /// follower callbacks; its separate reference write is at `0x004D4003`.
-    /// Keep the previous reference until that continuation publishes it.
-    pub(crate) fn install_directions(
+    pub fn install(
         &mut self,
         reference: (u16, u16),
         path: &[(u16, u16)],
         first_destination: usize,
     ) {
         let mut from = (reference.0 as i16, reference.1 as i16);
-        self.directions.clear();
-        for &destination in path
+        let words: Vec<_> = path
             .iter()
             .skip(first_destination)
-            .take(FIND_PATH_WINDOW_WORDS)
-        {
-            self.directions.push(direction_from_step(from, destination));
-            from = (destination.0 as i16, destination.1 as i16);
+            .map(|&to| {
+                let direction = direction_from_step(from, to);
+                from = (to.0 as i16, to.1 as i16);
+                i32::from(direction)
+            })
+            .collect();
+        self.install_directions(&words, false);
+        self.rebase((reference.0 as i16, reference.1 as i16));
+    }
+
+    /// Find_Path's direction copy (`0x004D3E82..0x004D3EA1`) precedes
+    /// follower callbacks; its separate reference write is at `0x004D4003`.
+    /// Copy up to the end of the 24-word window. A train's one retained
+    /// head is the current word after the consumed prefix. The Vec's end
+    /// represents the native terminator.
+    pub(crate) fn install_directions(&mut self, directions: &[i32], retain_head: bool) {
+        let head = self.directions.get(usize::from(self.cursor)).copied();
+        self.directions.clear();
+        if retain_head {
+            self.directions.push(head.unwrap_or(u8::MAX));
         }
+        self.directions.extend(
+            directions
+                .iter()
+                .take(FIND_PATH_WINDOW_WORDS - usize::from(retain_head))
+                .map(|&dir| dir as u8),
+        );
         self.cursor = 0;
     }
 
@@ -496,7 +472,7 @@ impl FootPathQueue {
 
     /// The reference cell followed by the unpaid cells walked from it.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn route_cells(&self) -> Vec<(u16, u16)> {
+    pub fn route_cells(&self) -> Vec<(u16, u16)> {
         self.reference_cell
             .into_iter()
             .chain(self.remaining_cells_from(self.reference_cell.unwrap_or((0, 0))))
@@ -508,7 +484,7 @@ impl FootPathQueue {
     /// through from it: the route one Find_Path installed from `start`, while
     /// the queue still holds that install's words.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn installed_cells(&self, start: (u16, u16)) -> Vec<(u16, u16)> {
+    pub fn installed_cells(&self, start: (u16, u16)) -> Vec<(u16, u16)> {
         std::iter::once((start.0 as i16, start.1 as i16))
             .chain(Self::walk_words(
                 (start.0 as i16, start.1 as i16),
@@ -529,7 +505,7 @@ impl FootPathQueue {
 
     /// Drive4B224F/Ship6A1899 overwrites the live queue head with -1 after
     /// terminal PerCell2, preserving the backing suffix and reference cell.
-    pub(crate) fn clear_live_head(&mut self) {
+    pub fn clear_live_head(&mut self) {
         let cursor = usize::from(self.cursor).min(self.directions.len());
         if cursor == self.directions.len() {
             self.directions.push(u8::MAX);
@@ -573,6 +549,12 @@ pub struct FootSpeedState {
     /// spares every speed query of a game Ares doesn't play in that read.
     #[serde(default)]
     attached: bool,
+    /// Whether the object has Tiberian Sun limpets (`sim::limpet`), which
+    /// live in its seldom part; this byte, in the struct's padding, spares
+    /// the speed, sight and repair queries of every other object that read.
+    /// `sim::limpet` writes it with the limpets, for every category.
+    #[serde(default)]
+    limpeted: bool,
 }
 
 impl Default for FootSpeedState {
@@ -582,6 +564,7 @@ impl Default for FootSpeedState {
             crate_multiplier: crate::util::native_x87::NativeF64Bits::ONE,
             crush_slowdown: false,
             attached: false,
+            limpeted: false,
         }
     }
 }
@@ -619,6 +602,15 @@ impl FootSpeedState {
 
     pub(crate) fn set_attached(&mut self, attached: bool) {
         self.attached = attached;
+    }
+
+    /// Whether `Seldom::limpets` holds limpets; `sim::limpet` keeps it.
+    pub(crate) fn limpeted(&self) -> bool {
+        self.limpeted
+    }
+
+    pub(crate) fn sync_limpets(&mut self, limpets: &crate::sim::limpet::Limpets) {
+        self.limpeted = limpets.is_attached();
     }
 
     /// Fixed projection for diagnostics and fixed-input fixture adapters.
@@ -660,7 +652,7 @@ impl FootSpeedState {
     /// `FootClass::SetSpeedFraction @ 0x004D3710` for a fixed-point request:
     /// at least 1 stores 1, at most 0 stores 0, and anything between is
     /// stored as given ([`Self::stored_speed_fraction`]).
-    pub(crate) fn set_speed_fraction(&mut self, fraction: SimFixed) {
+    pub fn set_speed_fraction(&mut self, fraction: SimFixed) {
         let fraction = fraction.clamp(
             crate::util::fixed_math::SIM_ZERO,
             crate::util::fixed_math::SIM_ONE,
@@ -726,6 +718,13 @@ impl FootSpeedState {
             X::load_f64(multiplier),
         ));
         true
+    }
+
+    /// VERA's Upgrade Crate Limit: one more Speed crate multiplies the crate
+    /// multiplier by `ratio` (`crates::effects::speed_level_ratio`).
+    pub fn stack_speed_crate(&mut self, ratio: f64) {
+        let value = f64::from_bits(self.crate_multiplier.bits()) * ratio;
+        self.crate_multiplier = crate::util::native_x87::NativeF64Bits::from_bits(value.to_bits());
     }
 }
 

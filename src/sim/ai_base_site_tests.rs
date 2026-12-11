@@ -122,9 +122,16 @@ fn reserved_near_covers_the_native_bounds() {
                 cell: None,
                 lookups: 0,
             };
-            let game_mode_nonzero = int(&row["game_mode"]) != 0;
+            let requires_reservation_proximity = int(&row["game_mode"]) != 0;
             assert_eq!(
-                reserved_near_in(&mut world, spacing, width, height, site, game_mode_nonzero),
+                reserved_near_in(
+                    &mut world,
+                    spacing,
+                    width,
+                    height,
+                    site,
+                    requires_reservation_proximity,
+                ),
                 row["answer"].as_bool().unwrap(),
                 "{row}"
             );
@@ -259,7 +266,7 @@ fn replay_searches(searches: &[Value], key: impl Fn(&Value) -> Option<CoverageGr
             width: int(&row["width"]) as i32,
             height: int(&row["height"]) as i32,
             extra_border: row["protect"].as_bool().unwrap() || row["extra"].as_bool().unwrap(),
-            game_mode_nonzero: int(&row["game_mode"]) != 0,
+            requires_reservation_proximity: int(&row["game_mode"]) != 0,
             key: grid
                 .as_ref()
                 .map_or(SiteKey::Ordinary, |grid| SiteKey::Defense {
@@ -359,7 +366,7 @@ fn east_search<'a>(perimeter: &'a [(i16, i16)], key: SiteKey<'a>) -> SiteSearch<
         width: 1,
         height: 1,
         extra_border: false,
-        game_mode_nonzero: false,
+        requires_reservation_proximity: false,
         key,
     }
 }
@@ -382,4 +389,50 @@ fn inner_base_key_orders_the_perimeter_by_the_base_coordinate() {
         &east_search(&perimeter, SiteKey::InnerBase { base }),
     );
     assert!(ordinary.1 < 10 && inner.1 > 35, "{ordinary:?} {inner:?}");
+}
+
+/// game.exe's FindBaseSite (`0x004F03C0`) keys a `CloakGenerator=` type's
+/// sites by the distance from its centre coordinate
+/// (`0x004F05F7..0x004F069F`). Native execution
+/// (`tools/ra2_ai_oracle/cloak_site_key.json`): perimeter cells
+/// (18..22, 18) for a centre at cell (20,20) and at cell (5,20).
+#[test]
+fn ra2_cloak_generator_keys_sites_from_the_centre() {
+    let mut rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+        "[BuildingTypes]\n0=GAP\n1=POW\n[GAP]\nCloakGenerator=yes\n[POW]\nStrength=1\n",
+    ))
+    .unwrap();
+    let gap = rules.object("GAP").unwrap().clone();
+    let power = rules.object("POW").unwrap().clone();
+    let mut house = crate::sim::house_state::HouseState::new(
+        crate::sim::intern::StringInterner::new().intern("House"),
+        0,
+        None,
+        false,
+        0,
+        10,
+    );
+    house.set_base_center((20, 20));
+    assert_eq!(inner_base(&rules, &gap, &house, None), None);
+    rules.set_ra2_for_test(true);
+    assert_eq!(inner_base(&rules, &power, &house, None), None);
+    let oracle = crate::test_fixture::json("tools/ra2_ai_oracle/cloak_site_key.json");
+    let cases = oracle["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for case in cases {
+        let centre = (
+            case["centre"][0].as_u64().unwrap() as u16,
+            case["centre"][1].as_u64().unwrap() as u16,
+        );
+        house.set_base_center(centre);
+        let base = inner_base(&rules, &gap, &house, None).expect("the inner-base key");
+        let keys = case["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 5);
+        for row in keys {
+            let field = |at: usize| row[at].as_i64().unwrap();
+            let cell = (field(0) as i16, field(1) as i16);
+            let key = SiteKey::InnerBase { base }.key(field(2) as i32, cell, (20, 20));
+            assert_eq!(i64::from(key), field(3), "centre {centre:?}, cell {cell:?}");
+        }
+    }
 }

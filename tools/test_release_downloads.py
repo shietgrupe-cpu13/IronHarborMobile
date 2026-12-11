@@ -35,9 +35,9 @@ class ReleaseDownloadsTests(unittest.TestCase):
         self.config = {"tag": "v0.2.2", "commit": "a" * 40, "updater_version": f"{UPDATER}\n",
                        "release": {"id": 10, "tag_name": "v0.2.2", "draft": False, "prerelease": False, "assets": assets}}
 
-    def run_publisher(self, tag="v0.2.2", signing_key=None, roll_back=False):
+    def run_publisher(self, tag="v0.2.2", signing_key=None, roll_back=False, build=None):
         return self.publisher.run(tag, self.config, self.signing_key if signing_key is None else signing_key,
-                                  *(["--roll-back"] if roll_back else []))
+                                  *(["--roll-back"] if roll_back else []), build=build)
 
     def calls(self):
         path = self.root / "calls.jsonl"
@@ -65,6 +65,8 @@ class ReleaseDownloadsTests(unittest.TestCase):
         self.assertEqual(set(data["files"]), {"windows", "macos", "linux"})
         # What an older game needs to offer a release it cannot install.
         self.assertEqual((data["updater"], data["update_key"]), (UPDATER, self.public_key))
+        # A release whose program logs no multiplayer build names none.
+        self.assertNotIn("build", data)
         for entry in data["files"].values():
             contents = (self.root / "objects" / entry["key"]).read_bytes()
             self.assertEqual(len(contents), entry["size"])
@@ -99,6 +101,22 @@ class ReleaseDownloadsTests(unittest.TestCase):
         self.assertEqual(set(files), {"windows", "macos", "macos-x64", "linux"})
         self.assertEqual(files["macos-x64"]["name"], name)
         self.assertEqual((self.root / "objects" / files["macos-x64"]["key"]).read_bytes(), data)
+
+    def test_a_release_with_an_arm64_linux_image_publishes_it_for_arm64_linux(self):
+        name = "vera20k-0.2.2-linux-arm64.AppImage"
+        data = (name + "\n").encode()
+        (self.root / "assets" / name).write_bytes(data)
+        self.config["release"]["assets"].append({"id": 4, "name": name, "size": len(data),
+                                                 "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                                                 "state": "uploaded"})
+        # The pointer it replaces may already name both optional installers.
+        self.prior_pointer(platforms=("windows", "macos", "macos-x64", "linux", "linux-arm64"))
+        result = self.run_publisher()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = json.loads((self.root / "objects/latest.json").read_text())["files"]
+        self.assertEqual(set(files), {"windows", "macos", "linux", "linux-arm64"})
+        self.assertEqual(files["linux-arm64"]["name"], name)
+        self.assertEqual((self.root / "objects" / files["linux-arm64"]["key"]).read_bytes(), data)
 
     def test_signed_manifest_lists_the_release_pages_changes(self):
         # As .github/release/notes.sh writes it, saved from GitHub's editor.
@@ -149,6 +167,22 @@ class ReleaseDownloadsTests(unittest.TestCase):
         data = json.loads((self.root / "objects/releases/v0.2.2/manifest.json").read_text())
         self.assertNotIn("updater", data)
         self.assertEqual(data["update_key"], self.public_key)
+
+    def test_the_manifest_names_the_release_build_and_a_retry_keeps_it(self):
+        build = "0.2.2:" + "d" * 64
+        result = self.run_publisher(build=build)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.root / "objects/latest.json").read_text())["build"], build)
+        # Like the other fields, the build first published stays.
+        result = self.run_publisher(build="0.2.2:" + "e" * 64)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.root / "objects/latest.json").read_text())["build"], build)
+
+    def test_a_build_of_another_version_or_form_stops_before_remote_calls(self):
+        for build in ("0.2.3:" + "d" * 64, "0.2.2:" + "d" * 63, "0.2.2:" + "D" * 64, "0.2.2:" + "d" * 64 + ":0000"):
+            with self.subTest(build=build):
+                self.assertNotEqual(self.run_publisher(build=build).returncode, 0)
+                self.assertEqual(self.calls(), [])
 
     def test_signing_key_must_match_the_trusted_public_key(self):
         old_pointer = self.prior_pointer()

@@ -70,6 +70,7 @@ fn building_orders_for_hover(
         crate::app::input::context_order::OrderModifier::Normal,
         false,
         false,
+        &mut Default::default(),
     );
     assert_eq!(feedback, CursorFeedbackKind::RepairAction(repairable));
     assert_eq!(
@@ -108,7 +109,7 @@ fn advance_retail_frame(runtime: &mut crate::sim::runtime::SimRuntime) -> Vec<Si
             &due,
             crate::app::types::SIM_TICK_MS,
             TickLane::Ordinary,
-            crate::sim::world::FrameEffects::default(),
+            &mut crate::sim::world::FrameEffects::default(),
         )
         .unwrap()
         .sound_events
@@ -223,27 +224,11 @@ fn retail_camov02_alias_binds_damaged_art_and_engineer_repair_restores_normal() 
     // arrival and repair use their ordinary production transactions.
     let tank = runtime
         .simulation
-        .spawn_object_with_overlay_registry(
-            "MTNK",
-            &owner_name,
-            31,
-            60,
-            0,
-            rules,
-            &runtime.resources.overlay_registry,
-        )
+        .spawn_object_with_map_overlays("MTNK", &owner_name, 31, 60, 0, rules)
         .unwrap();
     let engineer = runtime
         .simulation
-        .spawn_object_with_overlay_registry(
-            "ENGINEER",
-            &owner_name,
-            32,
-            61,
-            0,
-            rules,
-            &runtime.resources.overlay_registry,
-        )
+        .spawn_object_with_map_overlays("ENGINEER", &owner_name, 32, 61, 0, rules)
         .unwrap();
     for (id, cell) in [(tank, (31, 60)), (engineer, (32, 61))] {
         let entity = runtime.simulation.entities().get(id).unwrap();
@@ -354,7 +339,7 @@ fn retail_camov02_alias_binds_damaged_art_and_engineer_repair_restores_normal() 
     for _ in 0..600 {
         let sounds = advance_retail_frame(runtime);
         repaired_sound += sounds.iter().filter(|event| {
-            matches!(event, SimSoundEvent::VocAt { sound_id, .. } if sound_id == "BuildingRepaired")
+            matches!(event, SimSoundEvent::VocAt { sound_id, .. } if sound_id.name_in(&runtime.resources.rules) == "BuildingRepaired")
         }).count();
         if let Some(entity) = runtime.simulation.entities().get(engineer) {
             walked |= crate::sim::movement::ground_pose::position_world_xy(&entity.position)
@@ -380,7 +365,15 @@ fn retail_camov02_alias_binds_damaged_art_and_engineer_repair_restores_normal() 
         "passive occupation repair is not capture"
     );
     assert_eq!(target.health.current(), 1000);
-    assert_eq!(target.estimated_health.get(), 1000);
+    assert_eq!(
+        runtime
+            .simulation
+            .entities()
+            .estimated_health(target.stable_id())
+            .unwrap()
+            .get(),
+        1000
+    );
     assert!(!target.building.repairing.is_on());
     assert!(!target.building_art.damage_state_active());
     let repaired_slot = target.building_art.anim_slots()[3].unwrap();
@@ -439,29 +432,26 @@ fn retail_building_repair_input_walk_art_sound_house_and_retirement() {
     runtime
         .simulation
         .entities_mut_for_test()
-        .get_mut(plant)
-        .unwrap()
-        .finish_building_construction_for_test();
+        .finish_building_construction_for_test(plant);
     runtime.simulation.grand_opening(
         plant,
         false,
         false,
         rules,
-        Some(&runtime.resources.overlay_registry),
-        crate::sim::world::FrameEffects::default(),
+        Some(runtime.resources.rules.overlay_registry()),
+        &mut crate::sim::world::FrameEffects::default(),
     );
-    let plant_entity = runtime
-        .simulation
-        .entities_mut_for_test()
-        .get_mut(plant)
-        .unwrap();
+    let plant_entity = runtime.simulation.entity_mut_for_test(plant).unwrap();
     plant_entity
         .health
         .set_for_test(before["actual_hp"].as_i64().unwrap() as i32);
-    plant_entity
-        .estimated_health
-        .reset(before["estimated_hp"].as_i64().unwrap() as i32);
     plant_entity.sample_building_health_for_power();
+    runtime
+        .simulation
+        .entities_mut_for_test()
+        .estimated_health_mut_for_test(plant)
+        .unwrap()
+        .reset(before["estimated_hp"].as_i64().unwrap() as i32);
     runtime
         .simulation
         .refresh_building_damage_state(plant, rules);
@@ -510,11 +500,11 @@ fn retail_building_repair_input_walk_art_sound_house_and_retirement() {
                 &due,
                 crate::app::types::SIM_TICK_MS,
                 TickLane::Ordinary,
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             )
             .unwrap();
         for event in output.sound_events {
-            if matches!(event, SimSoundEvent::VocAt { ref sound_id, .. } if sound_id == "BuildingRepaired")
+            if matches!(event, SimSoundEvent::VocAt { ref sound_id, .. } if sound_id.name_in(&runtime.resources.rules) == "BuildingRepaired")
             {
                 repaired_sound += 1;
             }
@@ -550,12 +540,17 @@ fn retail_building_repair_input_walk_art_sound_house_and_retirement() {
             &[],
             crate::app::types::SIM_TICK_MS,
             TickLane::Ordinary,
-            crate::sim::world::FrameEffects::default(),
+            &mut crate::sim::world::FrameEffects::default(),
         )
         .unwrap();
     let plant_entity = runtime.simulation.entities().get(plant).unwrap();
     assert_eq!(
-        plant_entity.estimated_health.get(),
+        runtime
+            .simulation
+            .entities()
+            .estimated_health(plant)
+            .unwrap()
+            .get(),
         after["estimated_hp"].as_i64().unwrap() as i32
     );
     assert!(!plant_entity.building.repairing.is_on());

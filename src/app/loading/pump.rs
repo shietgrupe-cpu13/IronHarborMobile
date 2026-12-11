@@ -6,11 +6,19 @@
 //! construction yields between completed native operations, then polls the
 //! display jobs; progress order and the consuming installation stay here.
 //! Private `render` owns frame drawing; this module retains preparation, cadence,
-//! failure and after-present continuation policy. Request/phase regressions live
+//! failure and after-present continuation policy. Its child `screen` owns the
+//! attempt between steps ([`LoadingScreen`]). Request/phase regressions live
 //! in the private `tests` child.
 
 mod render;
-pub(crate) use render::transfer_progress_draws;
+mod screen;
+use crate::app::frontend::fullscreen_movie::MoviePlayer;
+use crate::app::frontend::movies_page::MoviesPage;
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::shell_movies_credits::MovieReturn;
+use crate::app::ui_sound::{UiSounds, play_ui_sounds};
+pub(crate) use render::push_progress_meter;
+pub(crate) use screen::LoadingScreen;
 
 #[cfg(all(test, tests_app))]
 mod tests;
@@ -288,7 +296,37 @@ impl<'a> LoadingPhaseProgress<'a> {
     }
 }
 
+pub(crate) struct ReplayLaunch {
+    pub(crate) from: crate::app::frontend::shell_transition::ShellSlideKind,
+    pub(crate) replay: std::sync::Arc<crate::sim::replay::ReplayLog>,
+    pub(crate) sha256: String,
+    pub(crate) loading: crate::app::loading::pump::LoadingRequest,
+}
+
+impl ReplayLaunch {
+    pub(crate) fn load(
+        path: &std::path::Path,
+        from: crate::app::frontend::shell_transition::ShellSlideKind,
+    ) -> anyhow::Result<Self> {
+        let (replay, digest) = crate::sim::replay::ReplayLog::load_bound(path)?;
+        let startup = replay.standalone_startup()?;
+        let map = crate::app::frontend::launch::map_beside_replay(
+            path,
+            startup.map_name(),
+            startup.map_sha256(),
+        )?;
+        let loading = LoadingRequest::replay(startup, map.as_deref())?;
+        Ok(Self {
+            from,
+            replay: std::sync::Arc::new(replay),
+            sha256: digest,
+            loading,
+        })
+    }
+}
+
 pub(crate) struct LoadingRequest {
+    recorded_room_rules: Option<crate::rules::room_inis::RecordedRoomRules>,
     startup: LoadingStartup,
     /// Accepted setup start staging is small, provenance-bearing gameplay
     /// input. It is never reconstructed from the presentation preview.
@@ -303,35 +341,51 @@ pub(crate) struct LoadingRequest {
     /// Freeze the process flag before the early generated-map Full_Init; the
     /// later continuation consumes its result without selecting sources again.
     the_team_enabled: bool,
+    /// Replay frame zero or process staging from an earlier network game.
+    supplied_tiberium: Option<crate::sim::scenario_session::TiberiumFlags>,
 }
 
 impl LoadingRequest {
     pub(crate) fn replay(
         startup: &crate::sim::replay::ReplayStartup,
         map_beside: Option<&str>,
-    ) -> Self {
-        let mut session = startup.launch_session().clone();
-        if let Some(map) = map_beside {
-            session.selected_map_file = Some(map.to_owned());
-        }
-        Self {
-            startup: LoadingStartup::Replay {
-                session,
-                game_mode: startup.game_mode(),
-                native_id_prefix: startup
-                    .native_id_prefix()
-                    .expect("validated replay startup"),
-                seed: crate::app::match_bootstrap::MatchSeed {
-                    value: startup.seed(),
-                    source: crate::app::match_bootstrap::MatchSeedSource::SavedScenario,
-                    seed_authority_certifying: false,
-                },
-            },
+    ) -> anyhow::Result<Self> {
+        let map_file = map_beside.unwrap_or(startup.map_name());
+        let seed = crate::app::match_bootstrap::MatchSeed {
+            value: startup.seed(),
+            source: crate::app::match_bootstrap::MatchSeedSource::SavedScenario,
+            seed_authority_certifying: false,
+        };
+        let game_mode = startup.recorded_game_mode();
+        let native_id_prefix = startup.native_id_prefix()?;
+        let loading_startup = if let Some(start) = startup.authored_campaign() {
+            LoadingStartup::AuthoredCampaignReplay {
+                start: Box::new(start.clone()),
+                logical_map: startup.map_name().to_owned(),
+                local_map: map_file.to_owned(),
+                map_sha256: startup.map_sha256().to_owned(),
+                game_speed: startup.game_speed(),
+                seed,
+                game_mode,
+                native_id_prefix,
+            }
+        } else {
+            LoadingStartup::Replay {
+                launch: Box::new(startup.launch_descriptor(map_file)?),
+                game_mode,
+                native_id_prefix,
+                seed,
+            }
+        };
+        Ok(Self {
+            startup: loading_startup,
             accepted_rmg_start_staging: None,
             random_map_preview: None,
             skirmish_colors: None,
             the_team_enabled: false,
-        }
+            supplied_tiberium: Some(startup.tiberium_flags()),
+            recorded_room_rules: startup.room_inis.clone(),
+        })
     }
 
     pub(crate) fn campaign(startup: crate::app::match_bootstrap::PreparedCampaignStartup) -> Self {
@@ -341,6 +395,8 @@ impl LoadingRequest {
             random_map_preview: None,
             skirmish_colors: None,
             the_team_enabled: false,
+            supplied_tiberium: None,
+            recorded_room_rules: None,
         }
     }
 
@@ -355,6 +411,8 @@ impl LoadingRequest {
             random_map_preview: None,
             skirmish_colors: None,
             the_team_enabled: false,
+            supplied_tiberium: None,
+            recorded_room_rules: None,
         }
     }
 
@@ -365,6 +423,8 @@ impl LoadingRequest {
             random_map_preview: None,
             skirmish_colors: None,
             the_team_enabled: false,
+            supplied_tiberium: None,
+            recorded_room_rules: None,
         }
     }
 
@@ -381,6 +441,8 @@ impl LoadingRequest {
             random_map_preview: None,
             skirmish_colors: None,
             the_team_enabled: false,
+            supplied_tiberium: None,
+            recorded_room_rules: None,
         }
     }
 
@@ -394,6 +456,8 @@ impl LoadingRequest {
             random_map_preview: None,
             skirmish_colors: None,
             the_team_enabled: false,
+            supplied_tiberium: None,
+            recorded_room_rules: None,
         }
     }
 
@@ -429,16 +493,35 @@ impl LoadingRequest {
         map_additions: Option<&crate::app::mod_additions::MapAdditions>,
         progress: &mut dyn LoadingProgressSink,
     ) -> anyhow::Result<MapLoadInitial> {
+        let replay_map = match self.startup() {
+            LoadingStartup::AuthoredCampaignReplay {
+                logical_map,
+                local_map,
+                map_sha256,
+                ..
+            } if local_map == logical_map => crate::map::source::matching_loose_map_path(
+                &ra2_dir,
+                asset_manager.mod_dir(),
+                logical_map,
+                map_sha256,
+            ),
+            _ => None,
+        };
+        let map_file = replay_map
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or_else(|| self.startup().physical_map_file());
         let mut loaded = init::load_map_initial_with_assets(
             ra2_dir,
             asset_manager,
             native_rules,
             resident,
-            Some(self.startup().physical_map_file()),
+            Some(map_file),
             self.startup()
                 .launch_session()
                 .map(|launch| launch.mode.override_file.as_str()),
             self.startup().session_mode(),
+            self.startup().ai_file(asset_manager),
             self.the_team_enabled,
             self.startup().match_seed(),
             progress,
@@ -470,6 +553,21 @@ impl LoadingRequest {
                     "network map include files changed after admission"
                 );
             }
+        }
+        // The client applies the code for its mode to the map it launches.
+        // The native mode object and the normal Rules layers still own their
+        // separate setup. Only the imported catalog's own maps take this code.
+        if self.startup().session_mode()
+            == crate::app::match_runtime::session::SessionMode::Skirmish
+            && let Some(session) = self.skirmish_launch_session()
+            && let Some(additions) = crate::app::mod_additions::MapAdditions::client_mode(
+                asset_manager,
+                self.selected_map_file(),
+                &session.mode,
+            )
+            .map_err(anyhow::Error::msg)?
+        {
+            loaded = loaded.with_mod_additions(&additions)?;
         }
         match map_additions {
             Some(additions) => loaded.with_mod_additions(additions),
@@ -560,7 +658,11 @@ impl LoadingRequest {
             map_additions,
             progress,
         )?;
-        initial.retain_process_state(mapgen_retention, resident, self.startup().session_mode());
+        initial.retain_process_state(
+            mapgen_retention,
+            resident,
+            self.startup().match_spec().topology(),
+        );
         self.prepare_initial(initial)
     }
 
@@ -570,6 +672,7 @@ impl LoadingRequest {
         ra2_dir: PathBuf,
         assets: &mut AssetManager,
         native_rules: Option<&mut crate::rules::process_owner::NativeRulesProcessOwner>,
+        mapgen_retention: &mut crate::app::shell_random_map::RandomMapGenerationRetention,
         progress: &mut dyn LoadingProgressSink,
     ) -> anyhow::Result<init::RandomMapLaunchSnapshot> {
         let prepared = self.prepare(
@@ -577,7 +680,7 @@ impl LoadingRequest {
             assets,
             native_rules,
             None,
-            &mut Default::default(),
+            mapgen_retention,
             None,
             progress,
         )?;
@@ -598,8 +701,12 @@ impl LoadingRequest {
             .into_random_map_launch_snapshot(assets, prepared.context))
     }
 
-    fn prepare_initial(mut self, initial: MapLoadInitial) -> anyhow::Result<PreparedScenarioLoad> {
+    fn prepare_initial(
+        mut self,
+        mut initial: MapLoadInitial,
+    ) -> anyhow::Result<PreparedScenarioLoad> {
         let context = self.admit_context(&initial)?;
+        initial.supplied_tiberium = self.supplied_tiberium;
         Ok(PreparedScenarioLoad {
             request: self,
             initial,
@@ -647,7 +754,7 @@ impl PreparedScenarioLoad {
     }
 }
 
-#[allow(
+#[expect(
     clippy::large_enum_variant,
     reason = "one stage per loading session; Prepared carries the Selected request onward"
 )]
@@ -663,7 +770,7 @@ enum LoadingStage {
         wait: NetworkLoadWait,
     },
     /// Complete has been decided and terminal100 submitted to the same reliable
-    /// owner; that is not an ACK. A diagnostic may defer this retained result.
+    /// owner; that is not an ACK. The loaded-screen hold keeps this result here.
     ReadyToInstall {
         result: Box<MapLoadResult>,
     },
@@ -680,19 +787,6 @@ impl LoadingStage {
             | Self::ReadyToInstall { result } => &result.scenario.startup,
         }
     }
-}
-
-/// Borrowed diagnostic facts from this loading attempt. The real wait/cursor
-/// retain authority; observations never service a packet or advance progress.
-pub(crate) struct NetworkLoadingObservation<'a> {
-    pub stage: &'static str,
-    pub startup: &'a LoadingStartup,
-    pub progress: &'a LoadingProgressState,
-    pub rows: &'a LoadingProgressRowSnapshot,
-    pub incomplete: Vec<usize>,
-    pub simulation: Option<&'a crate::sim::world::Simulation>,
-    pub timeout: Option<crate::sim::timer::CdTimer>,
-    pub observed_bucket: i32,
 }
 
 impl LoadingSession {
@@ -718,34 +812,6 @@ impl LoadingSession {
             next_frame: NextLoadingFrame::Later,
             install_after_ms: None,
         }
-    }
-
-    fn network_observation(
-        &self,
-        stage: &'static str,
-        now: i32,
-    ) -> Option<NetworkLoadingObservation<'_>> {
-        if !matches!(self.stage.startup(), LoadingStartup::Network(_)) {
-            return None;
-        }
-        let native = self.native.as_ref()?;
-        let (simulation, timeout) = match &self.stage {
-            LoadingStage::AwaitingPeers { result, wait } => {
-                (result.scenario.simulation.as_ref(), Some(wait.timeout))
-            }
-            LoadingStage::ReadyToInstall { result } => (result.scenario.simulation.as_ref(), None),
-            _ => (None, None),
-        };
-        Some(NetworkLoadingObservation {
-            stage,
-            startup: self.stage.startup(),
-            progress: &native.progress,
-            rows: &native.progress_row,
-            incomplete: native.progress_row.incomplete_remote_indices(),
-            simulation,
-            timeout,
-            observed_bucket: now,
-        })
     }
 }
 
@@ -857,6 +923,15 @@ struct EarlyCountryLoading {
     text_rgb: Option<[f32; 3]>,
 }
 
+/// Whether a campaign loading screen has no chrome to draw: the selected
+/// background is empty, or its atlas could not be built (a mod names art it
+/// does not ship). The original DrawLoading skips only the missing background
+/// rather than aborting the load, so a campaign with unusable loading art
+/// still reaches its mission. Non-campaign screens keep their own atlas rules.
+fn campaign_chrome_suppressed(background_name: Option<&str>, atlas_present: bool) -> bool {
+    background_name.is_some_and(|name| name.is_empty() || !atlas_present)
+}
+
 impl NativeLoadingScreenState {
     fn standard_skirmish(
         variant: Option<LoadingArtVariant>,
@@ -911,9 +986,12 @@ impl NativeLoadingScreenState {
     }
 
     fn suppresses_chrome(&self) -> bool {
-        self.campaign_presentation
-            .as_ref()
-            .is_some_and(|presentation| presentation.background_name.is_empty())
+        campaign_chrome_suppressed(
+            self.campaign_presentation
+                .as_ref()
+                .map(|presentation| presentation.background_name.as_str()),
+            self.atlas.is_some(),
+        )
     }
 
     /// Resolve the backing fill + progress ramp from the rules `[Colors]` data. The
@@ -1089,7 +1167,8 @@ enum LoadingPump {
 pub(crate) enum LoadingRenderResult {
     NativeRendered,
     GenericFallback,
-    Failed,
+    /// The frame failed; the frame loop applies it with [`fail_loading`].
+    Failed(LoadingFailure),
 }
 
 struct LoadingJob {
@@ -1112,7 +1191,7 @@ fn ordinary_country_loading_index(
     // A replay of a network game has the same cold Rules boundary as a live
     // match. An ordinary Country prefix would transfer the old world's writes
     // into that rebuilt registry after the initial map load.
-    if startup.session_mode().is_network()
+    if startup.match_spec().topology().is_lockstep()
         || matches!(
             startup,
             LoadingStartup::Campaign(_) | LoadingStartup::Generic { .. }
@@ -1143,7 +1222,15 @@ fn bind_early_country_loading(
             index.0
         )
     })?;
-    let palette_name = country.files().1.to_owned();
+    // `-ra2`: original game.exe binds one MPLS.PAL for every Country (only
+    // the observer uses MPLSOBS.PAL). The YR per-country MPLSU/MPLSR/... PALs
+    // in the Country table are absent from an RA2 install, so keep them out
+    // of the frozen early observation and let the SHP render with MPLS.PAL.
+    let palette_name = if crate::util::ra2_launch::enabled() {
+        "MPLS.PAL".to_owned()
+    } else {
+        country.files().1.to_owned()
+    };
     let palette = if palette_name.is_empty() {
         None
     } else {
@@ -1207,48 +1294,9 @@ fn prepare_country_loading_prefix(
     Ok(())
 }
 
-/// Admit a peer's loading milestone into the active immutable source roster.
-/// Transport is outside this owner; controlled service input uses this same seam.
-pub(crate) fn accept_network_loading_progress(
-    state: &mut AppState,
-    source_index: usize,
-    percent: i32,
-) -> bool {
-    let session = &state.match_state.session;
-    state
-        .frontend
-        .loading_session
-        .as_mut()
-        .and_then(|loading| loading.native.as_mut())
-        .is_some_and(|native| {
-            accept_network_loading_progress_row(
-                session,
-                &mut native.progress_row,
-                source_index,
-                percent,
-            )
-        })
-}
-
-/// Read-only capture projection of the row already mutated by the native owner.
-/// It has no progress/transport policy and cannot update the held loader.
-pub(crate) fn network_loading_displayed_percent(state: &AppState, source: usize) -> Option<f64> {
-    state
-        .frontend
-        .loading_session
-        .as_ref()?
-        .native
-        .as_ref()?
-        .progress_row
-        .participants
-        .get(source)?
-        .remote_progress
-        .as_ref()
-        .map(LoadingProgressState::current_percent)
-}
-
 /// One source-membership and row mutation owner used while LoadingSession is
-/// either installed in Frontend or borrowed by its synchronous phase sink.
+/// either parked in the loading screen ([`LoadingScreen::accept_progress`]) or
+/// borrowed by its synchronous phase sink.
 pub(crate) fn accept_network_loading_progress_row(
     session: &crate::app::match_runtime::session::MatchSession,
     rows: &mut LoadingProgressRowSnapshot,
@@ -1263,19 +1311,17 @@ pub(crate) fn accept_network_loading_progress_row(
 }
 
 /// True only for the actual active frozen loader, never an old retained world.
-pub(crate) fn network_loading_active(state: &AppState) -> bool {
-    matches!(state.frontend.screen, GameScreen::Loading)
-        && state
-            .frontend
-            .loading_session
-            .as_ref()
+pub(crate) fn network_loading_active(screen: &GameScreen, loading: &LoadingScreen) -> bool {
+    matches!(screen, GameScreen::Loading)
+        && loading
+            .attempt()
             .is_some_and(|loading| matches!(loading.stage.startup(), LoadingStartup::Network(_)))
 }
 
 /// UDP Departure or a definitive HTTPS start/channel/session rejection uses the
 /// same failed-load retirement, asset return and shell reentry as loader errors.
 pub(crate) fn cancel_network_loading(state: &mut AppState, text: &str) -> bool {
-    if !network_loading_active(state) {
+    if !network_loading_active(&state.frontend.screen, &state.loading) {
         return false;
     }
     // No box: the lobby line below is this cancellation's message.
@@ -1287,9 +1333,25 @@ pub(crate) fn cancel_network_loading(state: &mut AppState, text: &str) -> bool {
     );
     // The failure has reopened the lobby. Native returns without a word;
     // VERA's lobbies say why the load stopped.
-    if !state.frontend.native_shell_ui && !state.frontend.external_launch {
+    if !state.shell_layout.native_controls() && !state.external_launch.is_external() {
+        let rules = crate::app::shell_rules::active_rules(
+            crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            ),
+            &state.shell_rules,
+            &state.match_state.sim_runtime,
+        );
         crate::app::shell_lan::append_chat(
-            state,
+            &state.renderer,
+            &mut state.frontend,
+            &mut state.dialogs,
+            &state.shell_layout,
+            &state.maps,
+            &state.match_state,
+            rules,
+            &state.process_assets,
+            &state.strings,
             crate::ui::lan_shell::LanChatLine {
                 text: text.encode_utf16().collect(),
                 color: u32::MAX,
@@ -1297,25 +1359,6 @@ pub(crate) fn cancel_network_loading(state: &mut AppState, text: &str) -> bool {
         );
     }
     true
-}
-
-/// Take a held result only while its ONE immutable MatchSession admission is
-/// still current. Reducers may already have retired/replaced it while servicing
-/// this boundary. The existing failure owner returns its lease exactly once.
-fn take_after_network_service(
-    slot: &mut Option<LoadingSession>,
-    session: &crate::app::match_runtime::session::MatchSession,
-) -> anyhow::Result<Option<LoadingSession>> {
-    anyhow::ensure!(
-        slot.as_ref().is_none_or(|loading| {
-            match loading.stage.startup() {
-                LoadingStartup::Network(admitted) => session.admits_network_start(admitted),
-                _ => true,
-            }
-        }),
-        "loading admission was retired before result handoff"
-    );
-    Ok(slot.take())
 }
 
 /// No ordinary reducer runs while synchronous phase/GPU/Rules borrows are held.
@@ -1326,8 +1369,8 @@ fn service_network_loading_boundary(
     state: &mut AppState,
     session: LoadingSession,
 ) -> Option<LoadingSession> {
-    debug_assert!(state.frontend.loading_session.is_none());
-    state.frontend.loading_session = Some(session);
+    debug_assert!(!state.loading.is_loading());
+    state.loading.park(session);
     if state
         .match_state
         .session
@@ -1338,26 +1381,36 @@ fn service_network_loading_boundary(
     {
         super::super::shell_wol::poll(state);
     }
-    if network_loading_active(state) {
+    if network_loading_active(&state.frontend.screen, &state.loading) {
         super::super::lan_service::poll(
             state,
             crate::app::match_runtime::frame_pacer::wall_clock_ms(),
         );
     }
     if !matches!(state.frontend.screen, GameScreen::Loading) {
-        clear_loading_state(state);
+        clear_loading_state(
+            &mut state.renderer,
+            &mut state.loading,
+            &mut state.process_assets,
+        );
         return None;
     }
     if state.frontend.shell_exit.is_some() {
         return None; // The ordinary transition still owns this restored slot.
     }
-    match take_after_network_service(
-        &mut state.frontend.loading_session,
-        &state.match_state.session,
-    ) {
+    match state
+        .loading
+        .take_after_network_service(&state.match_state.session)
+    {
         Ok(session) => session,
         Err(error) => {
-            fail_loading(state, LoadingFailurePolicy::RetryNetworkShell, error);
+            fail_loading(
+                state,
+                LoadingFailure {
+                    policy: LoadingFailurePolicy::RetryNetworkShell,
+                    error,
+                },
+            );
             None
         }
     }
@@ -1372,10 +1425,11 @@ fn prepare_session_for_loading(
         // The shell retains the recorded mode until its world is installed;
         // replay never admits a participant table or live connection.
         LoadingStartup::Replay {
-            session: launch,
-            game_mode,
-            ..
-        } => session.begin_replay(*game_mode, launch.local_player().name.clone()),
+            launch, game_mode, ..
+        } => session.begin_replay(*game_mode, launch.session().local_player().name.clone()),
+        LoadingStartup::AuthoredCampaignReplay { game_mode, .. } => {
+            session.begin_replay(*game_mode, String::new())
+        }
         startup => session.begin_offline(
             startup.session_mode(),
             startup
@@ -1385,50 +1439,101 @@ fn prepare_session_for_loading(
     }
 }
 
-/// VERA: a network match plays the rules its room took from its host
-/// (`HostRules`), which the room's agreement already compared, and so does
-/// a replay that recorded them; every other game, offline replays included,
-/// plays the player's own Options switches.
+/// VERA: a network match plays the switches its room agreed on
+/// ([`MatchSession::network_personal_rules`]); the session holds this start
+/// frozen. A replay applies the exact simulation switches recorded by its
+/// blueprint; an offline game plays the player's own.
+///
+/// [`MatchSession::network_personal_rules`]: crate::app::match_runtime::session::MatchSession::network_personal_rules
 fn play_startup_personal_rules(
     process_assets: &mut crate::app::process_assets::ProcessAssets,
+    session: &crate::app::match_runtime::session::MatchSession,
     startup: &LoadingStartup,
 ) {
-    let room = match startup {
-        LoadingStartup::Network(startup) => &startup.launch_session().options.host_rules,
-        // A network match recorded the room's, none included.
-        LoadingStartup::Replay {
-            session, game_mode, ..
-        } if game_mode.is_network() => &session.options.host_rules,
+    let rules = match startup {
+        LoadingStartup::Network(_) => session
+            .network_personal_rules()
+            .unwrap_or_else(|| Err("the start has no room setup".into()))
+            .unwrap_or_else(|error| {
+                // The room's agreement refused these before its start.
+                log::error!("The room's rules do not read: {error}");
+                Default::default()
+            }),
+        LoadingStartup::AuthoredCampaignReplay { .. } => Default::default(),
+        LoadingStartup::Replay { launch, .. } => {
+            launch.personal_rules().cloned().unwrap_or_default()
+        }
         _ => return process_assets.use_own_personal_rules(),
     };
-    match room.personal_rules() {
-        Ok(rules) => process_assets.use_personal_rules(rules),
-        // A network room refused these before its start; a replay plays on
-        // without them and its check reports the difference.
-        Err(error) => {
-            log::error!("The room's rules do not read: {error}");
-            process_assets.use_personal_rules(Default::default());
-        }
-    }
+    process_assets.use_personal_rules(rules);
 }
 
 pub(crate) fn begin_loading(state: &mut AppState, request: LoadingRequest) {
-    state
-        .frontend
-        .multiplayer_shell_runtime
-        .begin_fresh_scenario_load();
+    // Retiring the Radar FIFO can record an outgoing scenario service.
+    crate::app::match_runtime::sim_tick::finish_threaded_frame(state);
+    if matches!(
+        request.startup(),
+        LoadingStartup::Replay { .. } | LoadingStartup::AuthoredCampaignReplay { .. }
+    ) {
+        state.process_assets.clear_room_inis();
+    }
+    if !state.frontend.replays.playing() {
+        state
+            .frontend
+            .multiplayer_shell_runtime
+            .begin_fresh_scenario_load();
+    }
     let wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
-    crate::app::radar_movie::retire(state, wall_ms);
-    crate::app::chrono_screen::retire(state, wall_ms);
-    play_startup_personal_rules(&mut state.process_assets, request.startup());
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.shell_route,
+        &state.frontend.screen,
+    );
+    crate::app::radar_movie::retire(
+        &state.platform,
+        &state.renderer,
+        &state.diag,
+        &state.frontend,
+        &mut state.match_state,
+        rules_source,
+        &state.shell_rules,
+        &state.process_assets,
+        &state.strings,
+        &mut state.audio,
+        &state.settings,
+        wall_ms,
+    );
+    crate::app::chrono_screen::retire(
+        &state.frontend.screen,
+        &mut state.match_state,
+        &mut state.audio,
+        wall_ms,
+    );
     // The shell writes GameMode before the loading screen (`0x0052E10F`
     // Skirmish, `0x0052E175` campaign); the session owner is live from here.
     prepare_session_for_loading(&mut state.match_state.session, request.startup());
-    let mut request = request.with_skirmish_colors(
-        state
-            .rules()
-            .map(crate::rules::ruleset::RuleSet::skirmish_colors),
+    play_startup_personal_rules(
+        &mut state.process_assets,
+        &state.match_state.session,
+        request.startup(),
     );
+    let mut request = request.with_skirmish_colors(
+        crate::app::shell_rules::active_rules(
+            crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            ),
+            &state.shell_rules,
+            &state.match_state.sim_runtime,
+        )
+        .map(crate::rules::ruleset::RuleSet::skirmish_colors),
+    );
+    if request.startup().session_mode() == crate::sim::scenario_session::ScenarioGameMode::Skirmish
+        && request.startup().match_spec().rules().uses_room_options()
+    {
+        request
+            .supplied_tiberium
+            .get_or_insert(state.match_state.session.staged_tiberium());
+    }
     request.the_team_enabled = state
         .frontend
         .main_menu_shell_state
@@ -1436,13 +1541,22 @@ pub(crate) fn begin_loading(state: &mut AppState, request: LoadingRequest) {
         .the_team_enabled();
     let mut session = LoadingSession::from_request(request);
     session.job.ra2_dir = state
-        .platform
-        .game_config
-        .as_ref()
+        .config
+        .game_config()
         .map(|config| config.paths.ra2_dir.clone());
     // Resolve the backing fill from the live rules `[Colors]` schemes now that
     // `state.rules` is reachable (the native ctor only sees the launch session).
-    if let (Some(native), Some(rules)) = (session.native.as_mut(), state.rules()) {
+    if let (Some(native), Some(rules)) = (
+        session.native.as_mut(),
+        crate::app::shell_rules::active_rules(
+            crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            ),
+            &state.shell_rules,
+            &state.match_state.sim_runtime,
+        ),
+    ) {
         // ReadScenario68479D..6847C9 projects raw HouseType+BC; ctor-only
         // countries retain -1. Only observer country selection maps to entry0.
         if let Some(launch) = session.stage.startup().launch_session() {
@@ -1459,17 +1573,25 @@ pub(crate) fn begin_loading(state: &mut AppState, request: LoadingRequest) {
         native.resolve_player_colors(&rules.color_schemes, &rules.house_color_ramps);
     }
     let now_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
-    reset_loading_presentation(state);
+    reset_loading_presentation(&mut state.renderer, &mut state.loading);
     // A finished match keeps its presentation at the shell, and its entity
-    // atlases are its largest GPU allocations (SHP pages up to the texture
-    // limit). Nothing draws them once loading begins and the install replaces
-    // them, so free them before this load builds its own.
+    // atlases and ground atlases (with their HD art twins) are its largest
+    // GPU allocations (SHP pages up to the texture limit). Nothing draws them
+    // once loading begins and the install replaces them, so free them before
+    // this load builds its own.
     let outgoing = &mut state.match_state.match_presentation;
     outgoing.atlas_growth.cancel();
     outgoing.sprite_atlas = None;
+    outgoing.zshape_skips.get_mut().forget_frames();
     outgoing.unit_atlas = None;
-    replace_loading_attempt(
-        &mut state.frontend.loading_session,
+    outgoing.tile_atlas = None;
+    outgoing.overlay_atlas = None;
+    outgoing.bridge_atlas = None;
+    // Release any bind groups the kept terrain layer holds on those outgoing
+    // atlases and their HD twins so GPU memory actually frees before the new
+    // match allocates its own.
+    state.renderer.terrain_picture.clear();
+    state.loading.begin(
         &mut state.match_state.startup,
         &mut state.process_assets,
         &mut state.audio,
@@ -1478,26 +1600,6 @@ pub(crate) fn begin_loading(state: &mut AppState, request: LoadingRequest) {
     );
     crate::app::App::close_shell_menu_at_launch(state);
     state.frontend.screen = GameScreen::Loading;
-}
-
-/// Establish replacement admission before retiring the previous attempt's
-/// resources. Successful resource retirement must leave this correlation live
-/// for the installer's L0 acknowledgement.
-fn replace_loading_attempt(
-    slot: &mut Option<LoadingSession>,
-    startup: &mut crate::app::match_runtime::startup::MatchStartup,
-    assets: &mut crate::app::process_assets::ProcessAssets,
-    audio: &mut crate::app::audio_runtime::AppAudioRuntime,
-    next: LoadingSession,
-    now_ms: u64,
-) {
-    let correlation = next.stage.startup().accepted().map(|s| s.correlation);
-    startup.begin(correlation);
-    retire_loading_attempt(slot, assets);
-    *slot = Some(lease_loading_assets_and_play_loading_theme(
-        assets, audio, next, now_ms,
-    ));
-    log::debug!(target: "vera20k::loading_attempt", "selected correlation={correlation:?}");
 }
 
 /// The shell -> scenario boundary of `begin_loading`: lease the process asset
@@ -1512,6 +1614,7 @@ fn replace_loading_attempt(
 /// loading screen until the post-read `Stop(1)` / `Queue_Song`. Native never
 /// loses its MIX list across that boundary, so the request must resolve the
 /// manager through the lease rather than the (now empty) resident slot.
+/// [`LoadingScreen::begin`] parks the leased attempt.
 fn lease_loading_assets_and_play_loading_theme(
     process_assets: &mut crate::app::process_assets::ProcessAssets,
     audio: &mut crate::app::audio_runtime::AppAudioRuntime,
@@ -1523,7 +1626,10 @@ fn lease_loading_assets_and_play_loading_theme(
     // way its one playback occurs at the consuming Selected->Prepared
     // transition, before the Rules prefix reset.
     let ares = process_assets.reads_ares_way();
-    if !ares && let Some(assets) = audio_service_asset_manager(process_assets, Some(&session)) {
+    if !ares
+        && let Some(assets) =
+            audio_service_asset_manager(process_assets, loading_asset_manager(&session))
+    {
         let _ = audio.play_theme("LOADING", assets, now_ms);
     }
     session
@@ -1567,13 +1673,13 @@ fn play_ares_loading_theme(
 /// screen owns it. `AudioSystem__Pump @ 0x00406F70` keeps reaching
 /// `ThemeClass::AI` under the loading screen with the same process-global
 /// MIX list, so the lease must not blind the poll (LOADING repeats there).
+/// `loading_assets` is the loading job's lease
+/// ([`LoadingScreen::leased_assets`]).
 pub(crate) fn audio_service_asset_manager<'a>(
     process_assets: &'a crate::app::process_assets::ProcessAssets,
-    loading_session: Option<&'a LoadingSession>,
+    loading_assets: Option<&'a AssetManager>,
 ) -> Option<&'a AssetManager> {
-    process_assets
-        .manager()
-        .or_else(|| loading_session.and_then(loading_asset_manager))
+    process_assets.manager().or(loading_assets)
 }
 
 /// Read-only projection of the loading presentation actually selected by this
@@ -1594,9 +1700,9 @@ pub(crate) struct NetworkLoadingParticipantPresentation<'a> {
 }
 
 pub(crate) fn network_loading_presentation(
-    state: &AppState,
+    loading: &LoadingScreen,
 ) -> Option<NetworkLoadingPresentation<'_>> {
-    let session = state.frontend.loading_session.as_ref()?;
+    let session = loading.attempt()?;
     if !matches!(session.stage.startup(), LoadingStartup::Network(_)) {
         return None;
     }
@@ -1620,30 +1726,24 @@ pub(crate) fn network_loading_presentation(
     })
 }
 
-pub(crate) fn loading_map_name(state: &AppState) -> Option<&str> {
-    state
-        .frontend
-        .loading_session
-        .as_ref()
+pub(crate) fn loading_map_name(loading: &LoadingScreen) -> Option<&str> {
+    loading
+        .attempt()
         .map(|session| session.stage.startup().selected_map_file())
 }
 
 /// Immutable selected campaign for loading diagnostics; the stage retains
 /// authority over its request through preparation and terminal disposition.
 pub(crate) fn loading_campaign_startup(
-    state: &AppState,
+    loading: &LoadingScreen,
 ) -> Option<&crate::app::match_bootstrap::PreparedCampaignStartup> {
-    state
-        .frontend
-        .loading_session
-        .as_ref()?
-        .stage
-        .startup()
-        .campaign()
+    loading.attempt()?.stage.startup().campaign()
 }
 
-pub(crate) fn loading_map_source(state: &AppState) -> Option<&crate::map::source::LoadedMapSource> {
-    match &state.frontend.loading_session.as_ref()?.stage {
+pub(crate) fn loading_map_source(
+    loading: &LoadingScreen,
+) -> Option<&crate::map::source::LoadedMapSource> {
+    match &loading.attempt()?.stage {
         LoadingStage::Prepared(prepared) => Some(prepared.initial.map_source()),
         LoadingStage::ConstructingScenario(constructing) => Some(constructing.load.map_source()),
         LoadingStage::Selected(_) => None,
@@ -1653,27 +1753,21 @@ pub(crate) fn loading_map_source(state: &AppState) -> Option<&crate::map::source
     }
 }
 
-pub(crate) fn clear_loading_state(state: &mut AppState) {
-    retire_loading_attempt(
-        &mut state.frontend.loading_session,
-        &mut state.process_assets,
-    );
-    reset_loading_presentation(state);
-}
-
-fn reset_loading_presentation(state: &mut AppState) {
-    state.renderer.performance_overlay.clear_simulation_rate();
-    state.frontend.loading_screen_atlas = None;
-    state.frontend.loading_progress = LoadingProgressState::standard_skirmish();
-}
-
-fn retire_loading_attempt(
-    slot: &mut Option<LoadingSession>,
-    assets: &mut crate::app::process_assets::ProcessAssets,
+pub(crate) fn clear_loading_state(
+    renderer: &mut crate::app::renderer_state::RendererState,
+    loading: &mut LoadingScreen,
+    process_assets: &mut crate::app::process_assets::ProcessAssets,
 ) {
-    if let Some(session) = slot.take() {
-        session.retire(assets);
-    }
+    loading.retire(process_assets);
+    reset_loading_presentation(renderer, loading);
+}
+
+fn reset_loading_presentation(
+    renderer: &mut crate::app::renderer_state::RendererState,
+    loading: &mut LoadingScreen,
+) {
+    renderer.performance_overlay.clear_simulation_rate();
+    loading.reset_progress();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1684,42 +1778,28 @@ enum LoadingFailurePolicy {
     InstallGenericFallback,
 }
 
-fn retire_failed_loading_attempt(
-    slot: &mut Option<LoadingSession>,
-    startup: &mut crate::app::match_runtime::startup::MatchStartup,
-    assets: &mut crate::app::process_assets::ProcessAssets,
+/// A loading step that failed: the disposition its attempt chose before the
+/// step, and why it failed. [`fail_loading`] applies it.
+pub(crate) struct LoadingFailure {
     policy: LoadingFailurePolicy,
-) -> LoadingFailurePolicy {
-    retire_loading_attempt(slot, assets);
-    if policy != LoadingFailurePolicy::InstallGenericFallback {
-        startup.clear();
-    }
-    policy
+    error: anyhow::Error,
 }
 
-fn is_native_loading_session(state: &AppState) -> bool {
-    state
-        .frontend
-        .loading_session
-        .as_ref()
+fn is_native_loading_session(loading: &LoadingScreen) -> bool {
+    loading
+        .attempt()
         .is_some_and(|session| session.native.is_some())
 }
 
-fn loading_failure_policy(state: &AppState) -> LoadingFailurePolicy {
-    state.frontend.loading_session.as_ref().map_or(
+fn loading_failure_policy(loading: &LoadingScreen) -> LoadingFailurePolicy {
+    loading.attempt().map_or(
         LoadingFailurePolicy::InstallGenericFallback,
         LoadingSession::failure_policy,
     )
 }
 
-fn pump_loading(
-    state: &mut AppState,
-    show_progress: bool,
-    mut observer: Option<
-        &mut crate::app::diagnostics::shell_capture::loading_host_loss::LoadingObserver<'_>,
-    >,
-) -> anyhow::Result<LoadingPump> {
-    let Some(session) = state.frontend.loading_session.take() else {
+fn pump_loading(state: &mut AppState, show_progress: bool) -> anyhow::Result<LoadingPump> {
+    let Some(session) = state.loading.take_attempt() else {
         return Ok(LoadingPump::Pending);
     };
     #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
@@ -1734,7 +1814,7 @@ fn pump_loading(
                 && let Some(mut network) = crate::app::lan_service::LoadingNetworkService::borrow(
                     &mut state.match_state.session,
                     state.match_state.lan_service.as_mut(),
-                    state.platform.capture_client_size.is_some(),
+                    state.platform.capture.running(),
                 )?
             {
                 return network.resume(&mut native.progress_row);
@@ -1744,7 +1824,7 @@ fn pump_loading(
         match resumed {
             Ok(true) => {}
             Ok(false) => {
-                state.frontend.loading_session = Some(session);
+                state.loading.park(session);
                 return Ok(LoadingPump::Pending);
             }
             Err(error) => {
@@ -1757,16 +1837,35 @@ fn pump_loading(
         session
     };
     if matches!(session.stage, LoadingStage::ConstructingScenario(_)) {
-        return pump_map_construction(state, session, show_progress, observer);
+        return pump_map_construction(
+            &state.platform,
+            &state.renderer,
+            &mut state.loading,
+            &state.frontend.main_menu_shell_state.typed_codes,
+            &mut state.match_state,
+            &mut state.process_assets,
+            &state.audio.theme,
+            &state.settings,
+            session,
+            show_progress,
+        );
     }
     if matches!(session.stage, LoadingStage::PreparingPresentation { .. }) {
-        return pump_presentation(state, session, show_progress, observer);
+        return pump_presentation(
+            &state.platform,
+            &state.renderer,
+            &mut state.loading,
+            &mut state.match_state,
+            &mut state.process_assets,
+            session,
+            show_progress,
+        );
     }
     if matches!(session.stage, LoadingStage::ReadyToInstall { .. }) {
-        return finish_network_load(state, session, observer);
+        return finish_network_load(state, session);
     }
     if matches!(session.stage, LoadingStage::AwaitingPeers { .. }) {
-        return poll_network_load_wait(state, session, observer);
+        return poll_network_load_wait(state, session);
     }
     let session = if matches!(session.stage.startup(), LoadingStartup::Network(_))
         && !cfg!(all(
@@ -1788,23 +1887,11 @@ fn pump_loading(
         )));
     }
 
-    if let Some(observer) = observer.as_deref_mut()
-        && let Some(view) = session.network_observation(
-            if matches!(session.stage, LoadingStage::Selected(_)) {
-                "selected"
-            } else {
-                "prepared"
-            },
-            (crate::app::match_runtime::frame_pacer::wall_clock_ms() >> 4) as i32,
-        )
-    {
-        observer.observe(state, view)?;
-    }
     if matches!(session.stage, LoadingStage::Selected(_)) {
         let network = match crate::app::lan_service::LoadingNetworkService::borrow(
             &mut state.match_state.session,
             state.match_state.lan_service.as_mut(),
-            state.platform.capture_client_size.is_some(),
+            state.platform.capture.running(),
         ) {
             Ok(network) => network,
             Err(error) => {
@@ -1824,15 +1911,11 @@ fn pump_loading(
                     .map(|runtime| &mut runtime.simulation),
                 session,
                 false,
-                state
-                    .platform
-                    .game_config
-                    .as_ref()
-                    .map(|c| c.paths.ra2_dir.clone()),
+                state.config.game_config().map(|c| c.paths.ra2_dir.clone()),
                 network,
             ) {
                 Ok(session) => {
-                    state.frontend.loading_session = Some(session);
+                    state.loading.park(session);
                     LoadingPump::Pending
                 }
                 Err(err) => LoadingPump::Failed(err),
@@ -1854,10 +1937,12 @@ fn pump_loading(
         context: fresh_scenario_context,
         rules_prefix: mut prepared_rules_prefix,
     } = prepared;
-    state
-        .frontend
-        .multiplayer_shell_runtime
-        .observe_loaded_scenario_header(&initial.map_data().ini);
+    if !state.frontend.replays.playing() {
+        state
+            .frontend
+            .multiplayer_shell_runtime
+            .observe_loaded_scenario_header(&initial.map_data().ini);
+    }
     log::debug!(target: "vera20k::loading_attempt", "remaining_load_begin");
     let mut continuing = None;
     let result = (|| -> anyhow::Result<Option<MapLoadResult>> {
@@ -1878,10 +1963,10 @@ fn pump_loading(
         // native.progress &mut, native.atlas shared, request shared) all
         // hold simultaneously.
         let render_size = [
-            state.renderer.gpu.config.width,
-            state.renderer.gpu.config.height,
+            state.renderer.gpu.config().width,
+            state.renderer.gpu.config().height,
         ];
-        let scale = loading_scale(state);
+        let scale = loading_scale(&state.renderer.gpu);
         // The pre-parse swallowed the loader's raw 8 so it could not present
         // before the first frame; hand it over now for either native cadence.
         if let Some(native) = native.as_mut()
@@ -1893,10 +1978,11 @@ fn pump_loading(
                 show_progress,
                 &state.renderer.gpu,
                 &state.renderer.shell_surface_presenter,
-                &state.renderer.depth_view,
+                state.renderer.depth_target.view(),
                 &state.renderer.batch_renderer,
                 &state.renderer.bit_font,
                 &state.renderer.performance_overlay,
+                state.match_state.sim_runtime.simulation_thread_cpu(),
                 native,
                 8,
                 render_size,
@@ -1904,7 +1990,7 @@ fn pump_loading(
                 crate::app::lan_service::LoadingNetworkService::borrow(
                     &mut state.match_state.session,
                     state.match_state.lan_service.as_mut(),
-                    state.platform.capture_client_size.is_some(),
+                    state.platform.capture.running(),
                 )?,
             )?;
         }
@@ -1946,7 +2032,7 @@ fn pump_loading(
             let network = crate::app::lan_service::LoadingNetworkService::borrow(
                 &mut state.match_state.session,
                 state.match_state.lan_service.as_mut(),
-                state.platform.capture_client_size.is_some(),
+                state.platform.capture.running(),
             )?;
             let mut progress = LoadingPhaseProgress::select(
                 native.as_mut(),
@@ -1959,10 +2045,11 @@ fn pump_loading(
                         network,
                         &state.renderer.gpu,
                         &state.renderer.shell_surface_presenter,
-                        &state.renderer.depth_view,
+                        state.renderer.depth_target.view(),
                         &state.renderer.batch_renderer,
                         &state.renderer.bit_font,
                         &state.renderer.performance_overlay,
+                        state.match_state.sim_runtime.simulation_thread_cpu(),
                         render_size,
                         scale,
                     )
@@ -1992,7 +2079,7 @@ fn pump_loading(
                     shared_cell_dummy,
                     tile_variant_selector_cache,
                     &mut progress.sink,
-                    state.persistence.options_profile.house_color_strength,
+                    state.settings.house_color_strength(),
                 )
                 .map(Some)
             } else {
@@ -2015,7 +2102,7 @@ fn pump_loading(
                     shared_cell_dummy,
                     tile_variant_selector_cache,
                     progress: &mut progress.sink,
-                    house_color_strength: state.persistence.options_profile.house_color_strength,
+                    house_color_strength: state.settings.house_color_strength(),
                 })?;
                 if result.is_none() {
                     continuing = Some(load);
@@ -2028,11 +2115,12 @@ fn pump_loading(
             Ok(Some(mut result)) => {
                 if result.pending_atlases.is_none() {
                     publish_load_complete(
-                        state,
+                        &state.platform,
+                        &state.renderer,
+                        &mut state.match_state,
                         show_progress,
                         &mut native,
                         &mut result,
-                        observer.as_deref_mut(),
                     )?;
                 }
                 result.asset_manager = job.asset_manager.take();
@@ -2050,7 +2138,7 @@ fn pump_loading(
     }
     Ok(match result {
         Ok(None) => {
-            state.frontend.loading_session = Some(LoadingSession {
+            state.loading.park(LoadingSession {
                 stage: LoadingStage::ConstructingScenario(ConstructingScenarioLoad {
                     load: continuing.expect("pending native construction"),
                     rules_prefix: prepared_rules_prefix,
@@ -2064,7 +2152,7 @@ fn pump_loading(
         }
         Ok(Some(result)) => {
             if result.pending_atlases.is_some() {
-                state.frontend.loading_session = Some(LoadingSession {
+                state.loading.park(LoadingSession {
                     stage: LoadingStage::PreparingPresentation {
                         result: Box::new(result),
                     },
@@ -2078,7 +2166,7 @@ fn pump_loading(
             // VERA adaptation: a returning process has nobody to wait for, the
             // others left their own loading long ago and report nothing more.
             if matches!(result.scenario.startup, LoadingStartup::Network(_))
-                && !crate::app::lan_service::online_restore(state)
+                && !crate::app::lan_service::online_restore(&state.match_state)
             {
                 let native = native.expect("network load retains its source progress rows");
                 let now = (crate::app::match_runtime::frame_pacer::wall_clock_ms() >> 4) as i32;
@@ -2098,7 +2186,6 @@ fn pump_loading(
                         next_frame: NextLoadingFrame::Later,
                         install_after_ms: None,
                     },
-                    observer,
                 );
             } else {
                 LoadingPump::Finished {
@@ -2115,18 +2202,19 @@ fn pump_loading(
 }
 
 fn pump_map_construction(
-    state: &mut AppState,
+    platform: &crate::app::PlatformState,
+    renderer: &crate::app::renderer_state::RendererState,
+    loading: &mut LoadingScreen,
+    typed_codes: &crate::ui::main_menu_shell::MainMenuTypedCodes,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
+    process_assets: &mut crate::app::process_assets::ProcessAssets,
+    theme: &crate::audio::theme::ThemeRuntime,
+    options_profile: &crate::app::persistence::options_profile::RetailOptionsProfile,
     mut session: LoadingSession,
     show_progress: bool,
-    observer: Option<
-        &mut crate::app::diagnostics::shell_capture::loading_host_loss::LoadingObserver<'_>,
-    >,
 ) -> anyhow::Result<LoadingPump> {
-    let render_size = [
-        state.renderer.gpu.config.width,
-        state.renderer.gpu.config.height,
-    ];
-    let scale = loading_scale(state);
+    let render_size = [renderer.gpu.config().width, renderer.gpu.config().height];
+    let scale = loading_scale(&renderer.gpu);
     let step = (|| {
         let LoadingStage::ConstructingScenario(constructing) = &mut session.stage else {
             unreachable!()
@@ -2136,21 +2224,17 @@ fn pump_map_construction(
             .asset_manager
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("native construction lost its asset lease"))?;
-        let shared_cell_dummy = state.process_assets.shared_cell_dummy.clone();
+        let shared_cell_dummy = process_assets.shared_cell_dummy.clone();
         let (rules, tile_variant_selector_cache, audio) =
-            state.process_assets.native_rules_mut_with_tile_cache();
+            process_assets.native_rules_mut_with_tile_cache();
         let native_rules_owner =
             rules.ok_or_else(|| anyhow::anyhow!("native construction lost its Rules owner"))?;
-        let the_team_enabled = state
-            .frontend
-            .main_menu_shell_state
-            .typed_codes
-            .the_team_enabled();
+        let the_team_enabled = typed_codes.the_team_enabled();
         #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
         let network = crate::app::lan_service::LoadingNetworkService::borrow(
-            &mut state.match_state.session,
-            state.match_state.lan_service.as_mut(),
-            state.platform.capture_client_size.is_some(),
+            &mut match_state.session,
+            match_state.lan_service.as_mut(),
+            platform.capture.running(),
         )?;
         #[cfg(not(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown")))]
         let network = None;
@@ -2163,54 +2247,56 @@ fn pump_map_construction(
                 RenderingProgressSink::new(
                     native,
                     network,
-                    &state.renderer.gpu,
-                    &state.renderer.shell_surface_presenter,
-                    &state.renderer.depth_view,
-                    &state.renderer.batch_renderer,
-                    &state.renderer.bit_font,
-                    &state.renderer.performance_overlay,
+                    &renderer.gpu,
+                    &renderer.shell_surface_presenter,
+                    renderer.depth_target.view(),
+                    &renderer.batch_renderer,
+                    &renderer.bit_font,
+                    &renderer.performance_overlay,
+                    match_state.sim_runtime.simulation_thread_cpu(),
                     render_size,
                     scale,
                 )
             },
         );
         constructing.load.step(init::FreshMapLoadServices {
-            gpu: &state.renderer.gpu,
-            batch: &state.renderer.batch_renderer,
+            gpu: &renderer.gpu,
+            batch: &renderer.batch_renderer,
             asset_manager,
             native_rules_owner,
             the_team_enabled,
             prepared_noncampaign_prefix: &mut constructing.rules_prefix,
             audio,
-            themes: state.audio.theme.catalog(),
+            themes: theme.catalog(),
             shared_cell_dummy,
             tile_variant_selector_cache,
             progress: &mut progress.sink,
-            house_color_strength: state.persistence.options_profile.house_color_strength,
+            house_color_strength: options_profile.house_color_strength(),
         })
     })();
     match step {
         Err(error) => {
-            session.retire(&mut state.process_assets);
+            session.retire(process_assets);
             Ok(LoadingPump::Failed(error))
         }
         Ok(None) => {
-            state.frontend.loading_session = Some(session);
+            loading.park(session);
             Ok(LoadingPump::Pending)
         }
         Ok(Some(mut result)) => {
             if let LoadingStage::ConstructingScenario(constructing) = &mut session.stage {
-                retire_rules_prefix(constructing.rules_prefix.take(), &mut state.process_assets);
+                retire_rules_prefix(constructing.rules_prefix.take(), process_assets);
             }
             if result.pending_atlases.is_none() {
                 if let Err(error) = publish_load_complete(
-                    state,
+                    platform,
+                    renderer,
+                    match_state,
                     show_progress,
                     &mut session.native,
                     &mut result,
-                    observer,
                 ) {
-                    session.retire(&mut state.process_assets);
+                    session.retire(process_assets);
                     return Ok(LoadingPump::Failed(error));
                 }
             }
@@ -2219,17 +2305,16 @@ fn pump_map_construction(
                 session.stage = LoadingStage::PreparingPresentation {
                     result: Box::new(result),
                 };
-                state.frontend.loading_session = Some(session);
+                loading.park(session);
                 Ok(LoadingPump::Pending)
             } else {
                 #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
                 if matches!(result.scenario.startup, LoadingStartup::Network(_)) {
-                    state.frontend.loading_session =
-                        Some(LoadingSession::await_browser_network_peers(
-                            Box::new(result),
-                            session.native,
-                            session.job,
-                        ));
+                    loading.park(LoadingSession::await_browser_network_peers(
+                        Box::new(result),
+                        session.native,
+                        session.job,
+                    ));
                     return Ok(LoadingPump::Pending);
                 }
                 Ok(LoadingPump::Finished {
@@ -2242,54 +2327,35 @@ fn pump_map_construction(
 }
 
 fn publish_load_complete(
-    state: &mut AppState,
+    platform: &crate::app::PlatformState,
+    renderer: &crate::app::renderer_state::RendererState,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
     show_progress: bool,
     native: &mut Option<NativeLoadingScreenState>,
     result: &mut MapLoadResult,
-    mut observer: Option<
-        &mut crate::app::diagnostics::shell_capture::loading_host_loss::LoadingObserver<'_>,
-    >,
 ) -> anyhow::Result<()> {
-    let render_size = [
-        state.renderer.gpu.config.width,
-        state.renderer.gpu.config.height,
-    ];
-    let scale = loading_scale(state);
+    let render_size = [renderer.gpu.config().width, renderer.gpu.config().height];
+    let scale = loading_scale(&renderer.gpu);
     if let Some(native) = native.as_mut() {
         result.scenario.campaign_names = native.campaign_names.take();
         let terminal_raw_percent = native.progress_cadence.terminal_raw_percent();
-        if let Some(observer) = observer.as_deref_mut() {
-            observer.observe(
-                state,
-                NetworkLoadingObservation {
-                    stage: "before_complete",
-                    startup: &result.scenario.startup,
-                    progress: &native.progress,
-                    rows: &native.progress_row,
-                    incomplete: native.progress_row.incomplete_remote_indices(),
-                    simulation: result.scenario.simulation.as_ref(),
-                    timeout: None,
-                    observed_bucket: (crate::app::match_runtime::frame_pacer::wall_clock_ms() >> 4)
-                        as i32,
-                },
-            )?;
-        }
         advance_and_present_native_progress(
             show_progress,
-            &state.renderer.gpu,
-            &state.renderer.shell_surface_presenter,
-            &state.renderer.depth_view,
-            &state.renderer.batch_renderer,
-            &state.renderer.bit_font,
-            &state.renderer.performance_overlay,
+            &renderer.gpu,
+            &renderer.shell_surface_presenter,
+            renderer.depth_target.view(),
+            &renderer.batch_renderer,
+            &renderer.bit_font,
+            &renderer.performance_overlay,
+            match_state.sim_runtime.simulation_thread_cpu(),
             native,
             terminal_raw_percent,
             render_size,
             scale,
             crate::app::lan_service::LoadingNetworkService::borrow(
-                &mut state.match_state.session,
-                state.match_state.lan_service.as_mut(),
-                state.platform.capture_client_size.is_some(),
+                &mut match_state.session,
+                match_state.lan_service.as_mut(),
+                platform.capture.running(),
             )?,
         )?;
     }
@@ -2297,12 +2363,13 @@ fn publish_load_complete(
 }
 
 fn pump_presentation(
-    state: &mut AppState,
+    platform: &crate::app::PlatformState,
+    renderer: &crate::app::renderer_state::RendererState,
+    loading: &mut LoadingScreen,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
+    process_assets: &mut crate::app::process_assets::ProcessAssets,
     mut session: LoadingSession,
     show_progress: bool,
-    observer: Option<
-        &mut crate::app::diagnostics::shell_capture::loading_host_loss::LoadingObserver<'_>,
-    >,
 ) -> anyhow::Result<LoadingPump> {
     let LoadingStage::PreparingPresentation { result } = &mut session.stage else {
         unreachable!()
@@ -2311,24 +2378,33 @@ fn pump_presentation(
         .pending_atlases
         .as_mut()
         .expect("pending presentation owner")
-        .poll(&state.renderer.gpu, &mut result.presentation);
+        .poll(
+            &renderer.gpu,
+            &renderer.batch_renderer,
+            &mut result.presentation,
+        );
     match polled {
         Err(error) => {
-            session.retire(&mut state.process_assets);
+            session.retire(process_assets);
             return Ok(LoadingPump::Failed(error));
         }
         Ok(false) => {
-            state.frontend.loading_session = Some(session);
+            loading.park(session);
             return Ok(LoadingPump::Pending);
         }
         Ok(true) => {
             result.pending_atlases = None;
         }
     }
-    if let Err(error) =
-        publish_load_complete(state, show_progress, &mut session.native, result, observer)
-    {
-        session.retire(&mut state.process_assets);
+    if let Err(error) = publish_load_complete(
+        platform,
+        renderer,
+        match_state,
+        show_progress,
+        &mut session.native,
+        result,
+    ) {
+        session.retire(process_assets);
         return Ok(LoadingPump::Failed(error));
     }
     let LoadingStage::PreparingPresentation { result } = session.stage else {
@@ -2336,7 +2412,7 @@ fn pump_presentation(
     };
     #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
     if matches!(result.scenario.startup, LoadingStartup::Network(_)) {
-        state.frontend.loading_session = Some(LoadingSession::await_browser_network_peers(
+        loading.park(LoadingSession::await_browser_network_peers(
             result,
             session.native,
             session.job,
@@ -2349,20 +2425,20 @@ fn pump_presentation(
     })
 }
 
-fn ensure_job_asset_manager(state: &mut AppState) -> anyhow::Result<()> {
-    let Some(mut session) = state.frontend.loading_session.take() else {
+fn ensure_job_asset_manager(
+    config: &crate::app::config::Config,
+    loading: &mut LoadingScreen,
+    process_assets: &mut crate::app::process_assets::ProcessAssets,
+) -> anyhow::Result<()> {
+    let Some(mut session) = loading.take_attempt() else {
         return Ok(());
     };
     let result = ensure_session_job_asset_manager(
-        &mut state.process_assets,
+        process_assets,
         &mut session,
-        state
-            .platform
-            .game_config
-            .as_ref()
-            .map(|c| c.paths.ra2_dir.clone()),
+        config.game_config().map(|c| c.paths.ra2_dir.clone()),
     );
-    state.frontend.loading_session = Some(session);
+    loading.park(session);
     result
 }
 
@@ -2401,13 +2477,17 @@ fn ensure_session_job_asset_manager(
                 );
             }
             process_assets.note_lease_ended_without_return();
-            process_assets.reconstruct_manager(
+            let rebuilt = process_assets.reconstruct_manager(
                 session
                     .job
                     .ra2_dir
                     .as_deref()
                     .expect("RA2 directory was initialized above"),
-            )?
+            )?;
+            // The rebuilt manager is the game's from here on, so its answer
+            // is the launch's again, whatever another command published since.
+            rebuilt.open_for_play();
+            rebuilt
         };
         session.job.asset_manager = Some(asset_manager);
     }
@@ -2422,15 +2502,28 @@ fn ensure_session_job_asset_manager(
                 .expect("asset setup stores manager"),
         )
         .map_err(anyhow::Error::msg)?;
+    if let LoadingStage::Selected(request) = &mut session.stage
+        && let Some(recorded) = &request.recorded_room_rules
+    {
+        let manager = session
+            .job
+            .asset_manager
+            .as_mut()
+            .expect("loading owns the manager");
+        process_assets.restore_replay_inis(manager, recorded)?;
+        if let LoadingStartup::Replay { launch, .. } = request.startup() {
+            process_assets.use_personal_rules(launch.personal_rules().cloned().unwrap_or_default());
+        } else {
+            process_assets.use_personal_rules(Default::default());
+        }
+        request.recorded_room_rules = None;
+    }
     Ok(())
 }
 
 fn poll_network_load_wait(
     state: &mut AppState,
     session: LoadingSession,
-    mut observer: Option<
-        &mut crate::app::diagnostics::shell_capture::loading_host_loss::LoadingObserver<'_>,
-    >,
 ) -> anyhow::Result<LoadingPump> {
     let Some(mut session) = service_network_loading_boundary(state, session) else {
         return Ok(LoadingPump::Pending);
@@ -2441,19 +2534,6 @@ fn poll_network_load_wait(
     let native = session.native.as_ref().expect("network source progress");
     let now = (crate::app::match_runtime::frame_pacer::wall_clock_ms() >> 4) as i32;
     let poll = wait.poll(now, native.progress_row.total_fraction(&native.progress));
-    if let Some(observer) = observer.as_deref_mut()
-        && let Some(view) = session.network_observation(
-            if poll == NetworkLoadPoll::TimedOut {
-                "timed_out"
-            } else {
-                "awaiting_peers"
-            },
-            now,
-        )
-    {
-        observer.observe(state, view)?;
-    }
-    let native = session.native.as_ref().expect("network source progress");
     if matches!(
         poll,
         NetworkLoadPoll::ReportProgress | NetworkLoadPoll::Complete
@@ -2471,50 +2551,48 @@ fn poll_network_load_wait(
         };
         session.stage = LoadingStage::ReadyToInstall { result };
         // Captures keep their timing; players see the full bar a moment.
-        if state.platform.capture_client_size.is_none() {
+        if !state.platform.capture.running() {
             session.install_after_ms = Some(
                 crate::app::match_runtime::frame_pacer::wall_clock_ms() + NETWORK_LOADED_HOLD_MS,
             );
         }
-        return finish_network_load(state, session, observer);
+        return finish_network_load(state, session);
     }
     if poll == NetworkLoadPoll::TimedOut {
         let timed_out = native.progress_row.incomplete_remote_indices();
+        if state
+            .match_state
+            .session
+            .retire_cooperative_start_on_timeout(&timed_out)
+        {
+            // Retire the held result and its asset lease through the normal
+            // failure path before the world can be installed.
+            state.loading.park(session);
+            let text = state.strings.text("TXT_SYSTEM_NOT_RESPONDING");
+            return Ok(LoadingPump::Failed(anyhow::anyhow!(text)));
+        }
         let LoadingStage::AwaitingPeers { result, .. } = session.stage else {
             unreachable!()
         };
         Ok(LoadingPump::Finished { result, timed_out })
     } else {
-        state.frontend.loading_session = Some(session);
+        state.loading.park(session);
         Ok(LoadingPump::Pending)
     }
 }
 
-/// Consuming handoff after the native wait has completed exactly once. A
-/// deferred diagnostic uses this existing stage on later frames without
+/// Consuming handoff after the native wait has completed exactly once. The
+/// loaded-screen hold uses this existing stage on later frames without
 /// re-polling timers, regenerating the scenario or publishing progress again.
 fn finish_network_load(
     state: &mut AppState,
     session: LoadingSession,
-    observer: Option<
-        &mut crate::app::diagnostics::shell_capture::loading_host_loss::LoadingObserver<'_>,
-    >,
 ) -> anyhow::Result<LoadingPump> {
     let Some(session) = service_network_loading_boundary(state, session) else {
         return Ok(LoadingPump::Pending);
     };
     if session.holds_loaded_screen(crate::app::match_runtime::frame_pacer::wall_clock_ms()) {
-        state.frontend.loading_session = Some(session);
-        return Ok(LoadingPump::Pending);
-    }
-    if let Some(observer) = observer
-        && let Some(view) = session.network_observation(
-            "ready_to_install",
-            (crate::app::match_runtime::frame_pacer::wall_clock_ms() >> 4) as i32,
-        )
-        && observer.defer_install(state, view)?
-    {
-        state.frontend.loading_session = Some(session);
+        state.loading.park(session);
         return Ok(LoadingPump::Pending);
     }
     let LoadingStage::ReadyToInstall { result } = session.stage else {
@@ -2692,45 +2770,42 @@ fn prepare_loading_session(
 /// use `RandMap.img` pixels but still require regenerated header data and the
 /// accepted staged starts. The loader's raw 8 is intentionally swallowed here
 /// and visibly handed off only after the first frame has been presented.
-fn prepare_scenario_initial_before_first_frame(state: &mut AppState) -> anyhow::Result<()> {
-    let should_prepare = state
-        .frontend
-        .loading_session
-        .as_ref()
+fn prepare_scenario_initial_before_first_frame(
+    config: &crate::app::config::Config,
+    loading: &mut LoadingScreen,
+    mapgen_retention: &mut crate::app::shell_random_map::RandomMapGenerationRetention,
+    sim_runtime: &mut crate::app::match_runtime::sim_host::SimHost,
+    process_assets: &mut crate::app::process_assets::ProcessAssets,
+    audio: &mut crate::app::audio_runtime::AppAudioRuntime,
+) -> anyhow::Result<()> {
+    let should_prepare = loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
         .is_some_and(|native| {
             native
                 .progress_cadence
                 .prepares_scenario_before_first_frame()
         })
-        && state
-            .frontend
-            .loading_session
-            .as_ref()
+        && loading
+            .attempt()
             .is_some_and(|session| matches!(session.stage, LoadingStage::Selected(_)));
     if !should_prepare {
         return Ok(());
     }
 
-    let Some(session) = state.frontend.loading_session.take() else {
+    let Some(session) = loading.take_attempt() else {
         return Ok(());
     };
-    state.frontend.loading_session = Some(prepare_loading_session(
-        &mut state.process_assets,
-        &mut state.audio,
-        &mut state.frontend.random_map_retention,
-        state
-            .match_state
-            .sim_runtime
+    loading.park(prepare_loading_session(
+        process_assets,
+        audio,
+        mapgen_retention,
+        sim_runtime
             .write_sim(SimWrite::Lifecycle)
             .map(|runtime| &mut runtime.simulation),
         session,
         true,
-        state
-            .platform
-            .game_config
-            .as_ref()
-            .map(|c| c.paths.ra2_dir.clone()),
+        config.game_config().map(|c| c.paths.ra2_dir.clone()),
         None,
     )?);
     Ok(())
@@ -2830,9 +2905,13 @@ pub(crate) fn selected_map_start_assignments(
 /// layers sit after that branch and are drawn for both kinds. Splitting the
 /// snapshot on the branch (as this used to) dropped the country name, the
 /// special-unit line, the briefing and "Loading..." from every random-map load.
-fn ensure_loading_composition_snapshot(state: &mut AppState) {
+fn ensure_loading_composition_snapshot(
+    gpu: &GpuContext,
+    loading: &mut LoadingScreen,
+    strings: &crate::app::strings::Strings,
+) {
     let snapshot = {
-        let Some(session) = state.frontend.loading_session.as_ref() else {
+        let Some(session) = loading.attempt() else {
             return;
         };
         let Some(native) = session.native.as_ref() else {
@@ -2847,22 +2926,22 @@ fn ensure_loading_composition_snapshot(state: &mut AppState) {
         let LoadingStage::Prepared(prepared) = &session.stage else {
             return;
         };
+        if prepared.request.startup().authored_campaign().is_some() {
+            return;
+        }
         let context = &prepared.context;
         let initial = &prepared.initial;
         let launch_session = context.stock_offline_launch().session();
         let projection = context.stock_offline_projection();
-        let render_size = [
-            state.renderer.gpu.config.width,
-            state.renderer.gpu.config.height,
-        ];
-        let scale = loading_scale(state);
+        let render_size = [gpu.config().width, gpu.config().height];
+        let scale = loading_scale(gpu);
         match native.progress_cadence {
             NativeLoadingProgressCadence::SelectedMap => {
                 let assignments = selected_map_start_assignments(launch_session, Some(projection));
                 build_loading_composition(
                     initial.map_data(),
                     launch_session,
-                    state.process_assets.csf.as_ref(),
+                    strings.table(),
                     render_size,
                     scale,
                     &assignments,
@@ -2879,7 +2958,7 @@ fn ensure_loading_composition_snapshot(state: &mut AppState) {
                 let assignments = selected_map_start_assignments(launch_session, Some(projection));
                 build_random_map_loading_composition(
                     launch_session,
-                    state.process_assets.csf.as_ref(),
+                    strings.table(),
                     render_size,
                     scale,
                     preview,
@@ -2891,21 +2970,7 @@ fn ensure_loading_composition_snapshot(state: &mut AppState) {
         }
     };
 
-    if let Some(native) = state
-        .frontend
-        .loading_session
-        .as_mut()
-        .and_then(|session| session.native.as_mut())
-    {
-        let snapshot = {
-            let mut snapshot = snapshot;
-            if let Some(country) = native.late_country_loading.as_ref() {
-                snapshot.bind_country_loading(country, state.process_assets.csf.as_ref());
-            }
-            snapshot
-        };
-        native.composition = Some(snapshot);
-    }
+    loading.compose(snapshot, strings);
 }
 
 fn theater_cache_mismatch(
@@ -2938,60 +3003,57 @@ pub(crate) fn theater_ramp_changed_values(runtime_color_scheme_count: usize) -> 
     emitted
 }
 
-pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Result<()> {
-    if !is_native_loading_session(state) {
+pub(crate) fn ensure_native_loading_atlas(
+    config: &crate::app::config::Config,
+    renderer: &crate::app::renderer_state::RendererState,
+    loading: &mut LoadingScreen,
+    frontend: &mut crate::app::frontend::state::FrontendState,
+    shell_layout: &crate::app::frontend::shell_layout::ShellLayout,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &mut crate::app::process_assets::ProcessAssets,
+    strings: &crate::app::strings::Strings,
+    audio: &mut crate::app::audio_runtime::AppAudioRuntime,
+) -> anyhow::Result<()> {
+    if !is_native_loading_session(loading) {
         return Ok(());
     }
-    if state
-        .frontend
-        .loading_session
-        .as_ref()
+    if loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
         .is_some_and(|native| native.atlas.is_some() || native.suppresses_chrome())
     {
         return Ok(());
     }
-    if state
-        .frontend
-        .loading_session
-        .as_ref()
-        .and_then(loading_asset_manager)
-        .is_none()
-    {
-        ensure_job_asset_manager(state)?;
+    if loading.leased_assets().is_none() {
+        ensure_job_asset_manager(config, loading, process_assets)?;
     }
-    let loading_archives_ready = state
-        .frontend
-        .loading_session
-        .as_mut()
-        .and_then(|session| session.job.asset_manager.as_mut())
-        .ok_or_else(|| {
-            anyhow::anyhow!("native loading job has no asset manager after initialization")
-        })?
-        .register_loading_archives()?;
+    let loading_archives_ready = loading.register_loading_archives()?;
     if !loading_archives_ready {
         return Err(anyhow::anyhow!(
             "native loading archives LOADMD.MIX and LOAD.MIX are unavailable"
         ));
     }
-    prepare_scenario_initial_before_first_frame(state)?;
-    if state
-        .frontend
-        .loading_session
-        .as_ref()
+    prepare_scenario_initial_before_first_frame(
+        config,
+        loading,
+        &mut frontend.random_map_retention,
+        &mut match_state.sim_runtime,
+        process_assets,
+        audio,
+    )?;
+    if loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
         .is_some_and(|native| native.variant == NativeLoadingArt::Campaign)
     {
-        let session = state
-            .frontend
-            .loading_session
-            .as_ref()
-            .expect("native session");
+        let session = loading.attempt().expect("native session");
         let assets = loading_asset_manager(session)
             .ok_or_else(|| anyhow::anyhow!("campaign loading lost its asset manager"))?;
         let mut metadata = crate::rules::campaign_loading::CampaignLoadingMetadata::default();
-        let mut names = state.match_state.campaign_names.clone();
-        let csf = state.process_assets.csf.as_ref().ok_or_else(|| {
+        let mut names = match_state.campaign_names.clone();
+        let csf = strings.table().ok_or_else(|| {
             anyhow::anyhow!("campaign loading requires the initialized CSF table")
         })?;
         // Original Full_Init686D46 opens MISSIONMD for the current filename.
@@ -3019,9 +3081,14 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
         // 0x642B30 picks AlliedLoad/SovietLoad by Campaign.CD; no scheme of
         // that name keeps the stock colour. Only when the Rules are read the
         // Ares way.
-        let ares = state.process_assets.reads_ares_way();
+        let ares = process_assets.reads_ares_way();
         let ares_text_rgb = if ares {
-            state.rules().and_then(|rules| {
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                &match_state.sim_runtime,
+            )
+            .and_then(|rules| {
                 let schemes = &rules.color_schemes;
                 scheme_entry_by_name(schemes, metadata.load_text_color())
                     .and_then(|entry| scheme_hsv_by_entry(schemes, entry))
@@ -3033,49 +3100,37 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
         let presentation = super::campaign_presentation::CampaignLoadingPresentation::new(
             &metadata,
             csf,
-            [
-                state.renderer.gpu.config.width,
-                state.renderer.gpu.config.height,
-            ],
-            loading_scale(state),
+            [renderer.gpu.config().width, renderer.gpu.config().height],
+            loading_scale(&renderer.gpu),
         );
         let atlas = crate::render::loading_screen_chrome::build_campaign_loading_screen_atlas(
-            &state.renderer.gpu,
-            &state.renderer.batch_renderer,
+            &renderer.gpu,
+            &renderer.batch_renderer,
             assets,
             presentation.width,
             &presentation.background_name,
             &presentation.background_palette_name,
         );
         if atlas.is_none() && !presentation.background_name.is_empty() {
-            anyhow::bail!(
-                "campaign loading assets unavailable for {}",
-                presentation.background_name
+            // Original DrawLoading5535C1/5535C7 leaves a missing Convert null
+            // and skips only the background; the mission still loads. A mod
+            // that names art it does not ship must not abort the campaign.
+            log::warn!(
+                "Campaign loading art unavailable for {} with {}; drawing a blank loading frame",
+                presentation.background_name,
+                presentation.background_palette_name
             );
         }
-        let native = state
-            .frontend
-            .loading_session
-            .as_mut()
-            .and_then(|session| session.native.as_mut())
-            .expect("campaign native session");
-        native.campaign_presentation = Some(presentation);
-        if let Some(text_rgb) = ares_text_rgb {
-            native.text_rgb = text_rgb;
-        }
-        native.campaign_names = Some(names);
-        native.atlas = atlas;
+        loading.show_campaign_art(presentation, ares_text_rgb, names, atlas);
         log::info!("Native campaign loading atlas ready");
         return Ok(());
     }
-    let variant = selected_loading_art_variant(state);
-    ensure_loading_composition_snapshot(state);
+    let variant = selected_loading_art_variant(&frontend.screen, loading);
+    ensure_loading_composition_snapshot(&renderer.gpu, loading, strings);
     // DrawLoading553311..5533C0 asks the current mode's Cooperative slot,
     // then selects by ScenarioName rather than the active progress record.
-    let cooperative_background = state
-        .frontend
-        .loading_session
-        .as_ref()
+    let cooperative_background = loading
+        .attempt()
         .map(|session| session.stage.startup())
         .filter(|startup| {
             startup.launch_session().is_some_and(|launch| {
@@ -3083,18 +3138,12 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
             })
         })
         .and_then(|startup| {
-            state
-                .frontend
+            frontend
                 .multiplayer_shell_runtime
                 .cooperative_registry()
                 .loading_art(startup.selected_map_file())
         });
-    let Some(assets) = state
-        .frontend
-        .loading_session
-        .as_ref()
-        .and_then(loading_asset_manager)
-    else {
+    let Some(assets) = loading.leased_assets() else {
         return Err(anyhow::anyhow!(
             "native loading job has no asset manager after initialization"
         ));
@@ -3103,24 +3152,17 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
     // loads the 800px set and grows it, exactly as the shell family's pages do.
     let width = LoadingScreenWidth::for_render_width(
         loading_authored_size(
-            [
-                state.renderer.gpu.config.width,
-                state.renderer.gpu.config.height,
-            ],
-            loading_scale(state),
+            [renderer.gpu.config().width, renderer.gpu.config().height],
+            loading_scale(&renderer.gpu),
         )[0],
     );
-    let progress_ramp = state
-        .frontend
-        .loading_session
-        .as_ref()
+    let progress_ramp = loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
         .map(|native| native.progress_ramp)
         .ok_or_else(|| anyhow::anyhow!("native loading session lost its progress ramp"))?;
-    let prepared_preview = state
-        .frontend
-        .loading_session
-        .as_ref()
+    let prepared_preview = loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
         .and_then(|native| native.composition.as_ref())
         .and_then(|composition| composition.preview.as_ref())
@@ -3129,10 +3171,8 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
             height: preview.image.height,
             rgba: preview.image.rgba.clone(),
         });
-    let marker_remaps = state
-        .frontend
-        .loading_session
-        .as_ref()
+    let marker_remaps = loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
         .and_then(|native| {
             native
@@ -3140,7 +3180,11 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
                 .as_ref()
                 .map(|composition| (composition, native.progress_row.skirmish_colors))
         })
-        .zip(state.rules())
+        .zip(crate::app::shell_rules::active_rules(
+            rules_source,
+            shell_rules,
+            &match_state.sim_runtime,
+        ))
         .map(|((composition, skirmish_colors), rules)| {
             composition
                 .markers
@@ -3163,10 +3207,8 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
                 preview,
                 marker_remaps: &marker_remaps,
             });
-    let participant_art: Vec<_> = state
-        .frontend
-        .loading_session
-        .as_ref()
+    let participant_art: Vec<_> = loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
         .expect("native loading")
         .progress_row
@@ -3176,14 +3218,20 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
             |row| crate::render::loading_screen_chrome::LoadingParticipantArtInput {
                 variant: row.variant,
                 ramp: row.ramp,
-                side_icon: loading_row_insignia(state.rules(), row.variant, row.country_index),
+                side_icon: loading_row_insignia(
+                    crate::app::shell_rules::active_rules(
+                        rules_source,
+                        shell_rules,
+                        &match_state.sim_runtime,
+                    ),
+                    row.variant,
+                    row.country_index,
+                ),
             },
         )
         .collect();
-    let country_background = state
-        .frontend
-        .loading_session
-        .as_ref()
+    let country_background = loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
         .and_then(|native| native.late_country_loading.as_ref())
         .map(|country| {
@@ -3208,17 +3256,15 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
     });
     let background = background.or_else(|| {
         country_background.as_ref().map(|file| {
-            let early = state
-                .frontend
-                .loading_session
-                .as_ref()
+            let early = loading
+                .attempt()
                 .and_then(|session| session.native.as_ref())
                 .and_then(|native| native.early_country_loading.as_ref())
                 .expect("late Country art retains its early palette");
             crate::render::loading_screen_chrome::LoadingCountryBackground {
-                name: file,
+                name: file.trim(),
                 palette: early.palette.as_ref(),
-                palette_name: &early.palette_name,
+                palette_name: early.palette_name.trim(),
             }
         })
     });
@@ -3226,28 +3272,28 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
         variant,
         background,
     };
+    let wide_picture = shell_layout
+        .wide()
+        .then(|| art.background_name(width))
+        .flatten()
+        .and_then(|name| wide_loading_picture(renderer, assets, &name));
     let atlas = build_loading_screen_atlas_with_composition(
-        &state.renderer.gpu,
-        &state.renderer.batch_renderer,
+        &renderer.gpu,
+        &renderer.batch_renderer,
         assets,
         art,
         width,
         &progress_ramp,
         composition_input,
         &participant_art,
-    );
-    if let Some(native) = state
-        .frontend
-        .loading_session
-        .as_mut()
-        .and_then(|session| session.native.as_mut())
-    {
-        native.atlas = atlas;
-    }
-    if state
-        .frontend
-        .loading_session
-        .as_ref()
+    )
+    .map(|atlas| LoadingScreenAtlas {
+        wide_picture,
+        ..atlas
+    });
+    loading.show_atlas(atlas);
+    if loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
         .is_some_and(|native| native.atlas.is_some())
     {
@@ -3261,66 +3307,98 @@ pub(crate) fn ensure_native_loading_atlas(state: &mut AppState) -> anyhow::Resul
     }
 }
 
+/// Prepare and draw the loading frame. A failure comes back as
+/// [`LoadingRenderResult::Failed`], with the disposition the attempt had
+/// before the frame, for the frame loop to apply.
 pub(crate) fn render_loading_screen(
-    state: &mut AppState,
+    config: &crate::app::config::Config,
+    renderer: &crate::app::renderer_state::RendererState,
+    loading: &mut LoadingScreen,
+    frontend: &mut crate::app::frontend::state::FrontendState,
+    shell_layout: &crate::app::frontend::shell_layout::ShellLayout,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &mut crate::app::process_assets::ProcessAssets,
+    strings: &crate::app::strings::Strings,
+    audio: &mut crate::app::audio_runtime::AppAudioRuntime,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> LoadingRenderResult {
-    let failure_policy = loading_failure_policy(state);
-    match encode_loading_screen(state, encoder, destination) {
+    let policy = loading_failure_policy(loading);
+    match encode_loading_screen(
+        config,
+        renderer,
+        loading,
+        frontend,
+        shell_layout,
+        match_state,
+        rules_source,
+        shell_rules,
+        process_assets,
+        strings,
+        audio,
+        encoder,
+        destination,
+    ) {
         Ok(result) => result,
-        Err(err) => {
-            fail_loading(state, failure_policy, err);
-            LoadingRenderResult::Failed
-        }
+        Err(error) => LoadingRenderResult::Failed(LoadingFailure { policy, error }),
     }
 }
 
 fn encode_loading_screen(
-    state: &mut AppState,
+    config: &crate::app::config::Config,
+    renderer: &crate::app::renderer_state::RendererState,
+    loading: &mut LoadingScreen,
+    frontend: &mut crate::app::frontend::state::FrontendState,
+    shell_layout: &crate::app::frontend::shell_layout::ShellLayout,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &mut crate::app::process_assets::ProcessAssets,
+    strings: &crate::app::strings::Strings,
+    audio: &mut crate::app::audio_runtime::AppAudioRuntime,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> anyhow::Result<LoadingRenderResult> {
-    if !is_native_loading_session(state) {
+    if !is_native_loading_session(loading) {
         return Ok(LoadingRenderResult::GenericFallback);
     }
-    if state
-        .frontend
-        .loading_session
-        .as_ref()
+    if loading
+        .attempt()
         .is_some_and(|session| session.next_frame == NextLoadingFrame::Blank)
     {
-        render::encode_blank_loading_frame(&state.renderer, encoder, destination);
+        render::encode_blank_loading_frame(renderer, encoder, destination);
         return Ok(LoadingRenderResult::NativeRendered);
     }
-    ensure_native_loading_atlas(state)?;
-    if let Some(session) = state.frontend.loading_session.as_mut()
-        && session.next_frame == NextLoadingFrame::First
-        && let Some(native) = session.native.as_mut()
-    {
-        // Retail composes the LS country surface first, then ProgressClass
-        // supplies the first displayed value: selected maps show raw 3, while
-        // random-map seed loads halve it to 1.
-        native
-            .progress
-            .advance_progress(native.progress_cadence.effective_percent(3));
-    }
-    let Some(native) = state
-        .frontend
-        .loading_session
-        .as_ref()
+    ensure_native_loading_atlas(
+        config,
+        renderer,
+        loading,
+        frontend,
+        shell_layout,
+        match_state,
+        rules_source,
+        shell_rules,
+        process_assets,
+        strings,
+        audio,
+    )?;
+    loading.show_first_progress();
+    let Some(native) = loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
     else {
         return Ok(LoadingRenderResult::GenericFallback);
     };
     if native.suppresses_chrome() {
-        render::encode_blank_loading_frame(&state.renderer, encoder, destination);
+        render::encode_blank_loading_frame(renderer, encoder, destination);
         return Ok(LoadingRenderResult::NativeRendered);
     }
     render::encode_native_loading_frame(
-        &state.renderer,
+        renderer,
         native,
-        loading_scale(state),
+        loading_scale(&renderer.gpu),
         encoder,
         destination,
     )?;
@@ -3329,50 +3407,57 @@ fn encode_loading_screen(
 
 /// Called only after the submitted loading frame and its readbacks. Loading
 /// owns acknowledgement, continuation and terminal disposition as one step.
-pub(crate) fn after_loading_frame_presented(
-    state: &mut AppState,
-    observer: Option<
-        crate::app::diagnostics::shell_capture::loading_host_loss::LoadingObserver<'_>,
-    >,
-) -> anyhow::Result<()> {
+pub(crate) fn after_loading_frame_presented(state: &mut AppState) -> anyhow::Result<()> {
     if !matches!(state.frontend.screen, GameScreen::Loading) {
         return Ok(());
     }
     // The black frame is up: the scenario is read under it on the next frame.
-    if let Some(session) = state.frontend.loading_session.as_mut()
-        && session.next_frame == NextLoadingFrame::Blank
-    {
-        session.next_frame = NextLoadingFrame::First;
+    if state.loading.frame_presented() {
         state.platform.window.request_redraw();
         return Ok(());
     }
-    loading_screen_presented(state);
-    advance_loading(state, true, observer)
+    advance_loading(state, true)
 }
 
 /// An admitted online loader still reads its map and serves peer progress
 /// while the window is covered. Only a presented frame consumes its visual
 /// first-frame state, so uncovering a slow load paints it normally.
 pub(crate) fn advance_hidden_network_loading(state: &mut AppState) {
-    if !network_loading_active(state) {
+    if !network_loading_active(&state.frontend.screen, &state.loading) {
         return;
     }
-    if let Err(error) =
-        ensure_native_loading_atlas(state).and_then(|()| advance_loading(state, false, None))
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.shell_route,
+        &state.frontend.screen,
+    );
+    if let Err(error) = ensure_native_loading_atlas(
+        &state.config,
+        &state.renderer,
+        &mut state.loading,
+        &mut state.frontend,
+        &state.shell_layout,
+        &mut state.match_state,
+        rules_source,
+        &state.shell_rules,
+        &mut state.process_assets,
+        &state.strings,
+        &mut state.audio,
+    )
+    .and_then(|()| advance_loading(state, false))
     {
-        fail_loading(state, LoadingFailurePolicy::RetryNetworkShell, error);
+        fail_loading(
+            state,
+            LoadingFailure {
+                policy: LoadingFailurePolicy::RetryNetworkShell,
+                error,
+            },
+        );
     }
 }
 
-fn advance_loading(
-    state: &mut AppState,
-    show_progress: bool,
-    mut observer: Option<
-        crate::app::diagnostics::shell_capture::loading_host_loss::LoadingObserver<'_>,
-    >,
-) -> anyhow::Result<()> {
-    let policy = loading_failure_policy(state);
-    match pump_loading(state, show_progress, observer.as_mut())? {
+fn advance_loading(state: &mut AppState, show_progress: bool) -> anyhow::Result<()> {
+    let policy = loading_failure_policy(&state.loading);
+    match pump_loading(state, show_progress)? {
         LoadingPump::Pending => {
             if show_progress {
                 state.platform.window.request_redraw();
@@ -3387,25 +3472,44 @@ fn advance_loading(
                 &mut result,
                 &timed_out,
             );
-            if let Some(observer) = observer.as_mut()
-                && let Some(sim) = result.scenario.simulation.as_mut()
-            {
-                observer.removed(state, sim, &timed_out)?;
-            }
-            if let Some(observer) = observer.as_mut() {
-                observer.before_install()?;
-            }
             log::debug!(target: "vera20k::loading_attempt", "install_begin show_progress={show_progress}");
             super::transitions::finish_fresh_scenario_read(state, *result);
-            if let Some(observer) = observer.as_ref() {
-                observer.installed(state)?;
-            }
             for destroyed in disconnected {
-                crate::app::match_runtime::network_match::post_connection_line(state, destroyed);
+                let mut sounds = UiSounds::default();
+                let rules_source = crate::app::shell_rules::RulesSource::of(
+                    state.frontend.shell_route,
+                    &state.frontend.screen,
+                );
+                crate::app::match_runtime::network_match::post_connection_line(
+                    &state.platform,
+                    &state.renderer,
+                    &state.diag,
+                    &state.frontend,
+                    &mut state.match_state,
+                    rules_source,
+                    &state.shell_rules,
+                    &state.strings,
+                    &mut sounds,
+                    &state.settings,
+                    destroyed,
+                );
+                play_ui_sounds(
+                    crate::app::shell_rules::active_rules(
+                        crate::app::shell_rules::RulesSource::of(
+                            state.frontend.shell_route,
+                            &state.frontend.screen,
+                        ),
+                        &state.shell_rules,
+                        &state.match_state.sim_runtime,
+                    ),
+                    state.process_assets.audio_catalog(),
+                    &mut state.audio.sfx_player,
+                    sounds,
+                );
             }
             log::debug!(target: "vera20k::loading_attempt", "install_end screen={:?} assets_available={} accepted={}", state.frontend.screen, state.process_assets.is_available(), state.match_state.startup.accepted().is_some());
         }
-        LoadingPump::Failed(err) => fail_loading(state, policy, err),
+        LoadingPump::Failed(error) => fail_loading(state, LoadingFailure { policy, error }),
     }
     Ok(())
 }
@@ -3460,8 +3564,8 @@ fn failed_load_notice(policy: LoadingFailurePolicy, err: &anyhow::Error) -> Opti
     })
 }
 
-fn fail_loading(state: &mut AppState, policy: LoadingFailurePolicy, err: anyhow::Error) {
-    fail_loading_with(state, policy, err, true);
+pub(crate) fn fail_loading(state: &mut AppState, failure: LoadingFailure) {
+    fail_loading_with(state, failure.policy, failure.error, true);
 }
 
 fn fail_loading_with(
@@ -3471,15 +3575,53 @@ fn fail_loading_with(
     notify: bool,
 ) {
     log::warn!("Could not load map: {err:#}");
-    let policy = retire_failed_loading_attempt(
-        &mut state.frontend.loading_session,
+    let campaign_room = state.match_state.session.campaign_room().is_some();
+    let campaign_replay = state.loading.attempt().is_some_and(|loading| {
+        matches!(
+            loading.stage.startup(),
+            LoadingStartup::AuthoredCampaignReplay { .. }
+        )
+    });
+    let campaign_notice = if campaign_room {
+        Some("VERA:CampaignRoomUnavailable")
+    } else if campaign_replay {
+        Some("VERA:CampaignReplayUnavailable")
+    } else {
+        None
+    };
+    let policy = state.loading.retire_failed(
         &mut state.match_state.startup,
         &mut state.process_assets,
         policy,
     );
-    reset_loading_presentation(state);
-    if state.frontend.external_launch {
-        state.frontend.external_launch_error = Some(format!("CnCNet map loading failed: {err:#}"));
+    reset_loading_presentation(&mut state.renderer, &mut state.loading);
+    if state.frontend.replays.playing() {
+        crate::app::App::apply_step(
+            state,
+            crate::app::shell_main_menu::ClientStep::ReturnToReplays,
+        );
+        if notify {
+            crate::app::App::replay_error(
+                &state.platform,
+                &state.renderer,
+                &mut state.shell_art,
+                &mut state.frontend,
+                &mut state.dialogs,
+                &state.process_assets,
+                &state.strings,
+                &state.settings,
+                &err,
+            );
+        }
+        return;
+    }
+    if state.external_launch.is_external() {
+        state
+            .external_launch
+            .replace_failure(campaign_notice.map_or_else(
+                || format!("CnCNet map loading failed: {err:#}"),
+                crate::i18n::tr,
+            ));
         crate::app::App::return_to_main_menu(state);
         return;
     }
@@ -3492,13 +3634,27 @@ fn fail_loading_with(
         // network StartScenario call52E745 follows the same retry at52E75F;
         // GameMode3 re-enters LAN at52DAEF/52E356, so retain its lobby context.
         crate::app::App::return_to_main_menu(state);
-        if notify && let Some(text) = failed_load_notice(policy, &err) {
-            crate::app::App::open_shell_notice(state, text);
+        if notify
+            && let Some(text) = campaign_notice
+                .map(crate::i18n::tr)
+                .or_else(|| failed_load_notice(policy, &err))
+        {
+            crate::app::App::open_shell_notice(
+                &state.platform.window,
+                &state.renderer,
+                &mut state.shell_art,
+                &mut state.frontend,
+                &mut state.dialogs,
+                &state.process_assets,
+                &state.strings,
+                &state.settings,
+                text,
+            );
         }
     } else if policy == LoadingFailurePolicy::ReportNativeFailure {
         state.frontend.screen = GameScreen::MissionResult {
             title: crate::i18n::tr("VERA:LoadingFailed"),
-            detail: format!("{err:#}"),
+            detail: campaign_notice.map_or_else(|| format!("{err:#}"), crate::i18n::tr),
         };
     } else {
         super::transitions::apply_map_load_result(
@@ -3519,8 +3675,8 @@ pub(crate) enum NextLoadingFrame {
     Later,
 }
 
-pub(crate) fn next_native_loading_frame(state: &AppState) -> Option<NextLoadingFrame> {
-    let session = state.frontend.loading_session.as_ref()?;
+pub(crate) fn next_native_loading_frame(loading: &LoadingScreen) -> Option<NextLoadingFrame> {
+    let session = loading.attempt()?;
     session.native.as_ref()?;
     Some(session.next_frame)
 }
@@ -3531,12 +3687,28 @@ pub(crate) fn next_native_loading_frame(state: &AppState) -> Option<NextLoadingF
 /// The retained B7 browser is not painted or mutated, so failure can redraw it.
 /// The dialog paints no pointer; the window's own stays as the frame owner
 /// last set it, hidden wherever mouse.sha loaded.
-pub(crate) fn present_saved_game_loading(state: &mut AppState) -> anyhow::Result<bool> {
-    if !crate::app::App::ensure_skirmish_shell_chrome(state) {
+pub(crate) fn present_saved_game_loading(
+    platform: &mut crate::app::PlatformState,
+    renderer: &mut crate::app::renderer_state::RendererState,
+    shell_art: &mut ShellArt,
+    frontend: &mut crate::app::frontend::state::FrontendState,
+    movie_player: &MoviePlayer<MovieReturn>,
+    movies: &MoviesPage,
+    dialogs: &crate::ui::shell::controller::DialogController,
+    shell_layout: &crate::app::frontend::shell_layout::ShellLayout,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &crate::app::process_assets::ProcessAssets,
+    strings: &crate::app::strings::Strings,
+    settings: &crate::app::persistence::options_profile::RetailOptionsProfile,
+    saved_games: &mut crate::app::saved_games_page::SavedGamesPage,
+) -> anyhow::Result<bool> {
+    if !crate::app::App::ensure_skirmish_shell_chrome(renderer, shell_art, process_assets, settings)
+    {
         anyhow::bail!("Saved-game loading dialog has no shell chrome");
     }
-    let Some(output) = state
-        .renderer
+    let Some(output) = renderer
         .gpu
         .acquire_frame()
         .map_err(|error| anyhow::anyhow!("saved-game loading surface: {error}"))?
@@ -3544,75 +3716,83 @@ pub(crate) fn present_saved_game_loading(state: &mut AppState) -> anyhow::Result
         return Ok(false);
     };
     let mut encoder =
-        state
-            .renderer
+        renderer
             .gpu
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Saved Game Loading"),
             });
-    state.renderer.window_ui.begin_frame();
+    renderer.window_ui.begin_frame();
     crate::app::frontend::skirmish_shell_render::render_saved_game_loading(
-        state,
+        platform,
+        renderer,
+        shell_art,
+        frontend,
+        movie_player,
+        movies,
+        dialogs,
+        shell_layout,
+        match_state,
+        rules_source,
+        shell_rules,
+        strings,
+        settings,
+        saved_games,
         &mut encoder,
         &output.texture,
     )?;
-    state.renderer.performance_overlay.encode(
-        &state.renderer.gpu,
-        &state.renderer.batch_renderer,
+    renderer.performance_overlay.encode(
+        &renderer.gpu,
+        &renderer.batch_renderer,
         &mut encoder,
         &output.texture,
-        &state.renderer.bit_font,
+        &renderer.bit_font,
         None,
+        match_state.sim_runtime.simulation_thread_cpu(),
     );
-    state
-        .renderer
+    renderer
         .gpu
         .encode_color_vision(&mut encoder, &output.texture);
-    state
-        .renderer
+    let _ = renderer
         .gpu
-        .queue
+        .queue()
         .submit(std::iter::once(encoder.finish()));
-    output.present(&state.renderer.gpu.queue);
+    output.present(renderer.gpu.queue());
     Ok(true)
 }
 
 /// After the load gamemd switches to the game mode and shows black until
 /// the first game frame (`0x00683E07..0x00683E1C`, again at
 /// `0x0052EAA1..0x0052EAEB`); the tactical install runs under it.
-pub(crate) fn present_game_mode_blank(state: &AppState) {
-    if crate::app::App::online_start_runs_while_hidden(state) {
+pub(crate) fn present_game_mode_blank(
+    platform: &crate::app::PlatformState,
+    renderer: &crate::app::renderer_state::RendererState,
+    match_state: &crate::app::match_runtime::state::MatchState,
+) {
+    if crate::app::App::online_start_runs_while_hidden(platform, match_state) {
         return;
     }
     if let Err(err) = render::present_blank(
-        &state.renderer.gpu,
-        &state.renderer.shell_surface_presenter,
-        &state.renderer.batch_renderer,
-        &state.renderer.performance_overlay,
-        &state.renderer.bit_font,
+        &renderer.gpu,
+        &renderer.shell_surface_presenter,
+        &renderer.batch_renderer,
+        &renderer.performance_overlay,
+        &renderer.bit_font,
+        match_state.sim_runtime.simulation_thread_cpu(),
     ) {
         log::warn!("Game-mode blank frame failed: {err:#}");
     }
 }
 
-fn loading_screen_presented(state: &mut AppState) {
-    let Some(session) = state.frontend.loading_session.as_mut() else {
-        state.frontend.loading_progress.advance_progress(3);
-        return;
-    };
-    session.next_frame = NextLoadingFrame::Later;
-    log::debug!(target: "vera20k::loading_attempt", "frame_presented native_progress={:?}", session.native.as_ref().map(|n| n.progress.current_value()));
-}
-
-fn selected_loading_art_variant(state: &AppState) -> Option<LoadingArtVariant> {
-    if !matches!(state.frontend.screen, GameScreen::Loading) {
+fn selected_loading_art_variant(
+    screen: &GameScreen,
+    loading: &LoadingScreen,
+) -> Option<LoadingArtVariant> {
+    if !matches!(screen, GameScreen::Loading) {
         return None;
     }
-    state
-        .frontend
-        .loading_session
-        .as_ref()
+    loading
+        .attempt()
         .and_then(|session| session.native.as_ref())
         .and_then(|native| match native.variant {
             NativeLoadingArt::StockOffline(variant) => variant,
@@ -3666,15 +3846,40 @@ fn normalize_rgb(rgb: [u8; 3]) -> [f32; 3] {
     ]
 }
 
+/// VERA: the wide picture for the loading screen that draws `art`, in a window
+/// that shows it: the selected mod's, or else the player's own. A mod
+/// folder's own art is another picture than the player's.
+fn wide_loading_picture(
+    renderer: &crate::app::renderer_state::RendererState,
+    assets: &AssetManager,
+    art: &str,
+) -> Option<crate::render::movie_backdrop::MovieBackdrop> {
+    if !render::is_wide(loading_scale(&renderer.gpu)) {
+        return None;
+    }
+    let folder = match crate::render::movie_backdrop::mod_picture_folder() {
+        Some(folder) => folder,
+        None if assets.from_mod_folder(art) => return None,
+        None => {
+            let config = crate::util::config::GameConfig::load().ok()?;
+            config.paths.settings_dir().to_path_buf()
+        }
+    };
+    crate::render::movie_backdrop::MovieBackdrop::loading(
+        &renderer.gpu,
+        &renderer.batch_renderer,
+        &folder,
+        art,
+        crate::util::ra2_launch::enabled(),
+    )
+}
+
 /// The mapping the loading screen composes and paints in: gamemd's centered,
 /// 1:1 art viewport, or that same authored dialog scaled to fit the window.
-fn loading_scale(state: &AppState) -> ShellScale {
+fn loading_scale(gpu: &GpuContext) -> ShellScale {
     loading_screen_scale(
-        crate::app::frontend::shell_layout::fills_window(state),
-        [
-            state.renderer.gpu.config.width,
-            state.renderer.gpu.config.height,
-        ],
+        crate::app::frontend::shell_layout::fills_window(gpu),
+        [gpu.config().width, gpu.config().height],
     )
 }
 
@@ -3686,6 +3891,7 @@ fn advance_and_present_native_progress<'a>(
     batch: &'a BatchRenderer,
     font: &'a BitFont,
     performance_overlay: &'a crate::app::diagnostics::performance_overlay::PerformanceOverlay,
+    simulation_cpu: crate::util::time::Duration,
     native: &'a mut NativeLoadingScreenState,
     raw_percent: u32,
     render_size: [u32; 2],
@@ -3707,6 +3913,7 @@ fn advance_and_present_native_progress<'a>(
                 batch,
                 font,
                 performance_overlay,
+                simulation_cpu,
                 render_size,
                 scale,
             )
@@ -3726,6 +3933,10 @@ struct RenderingProgressSink<'a> {
     batch: &'a BatchRenderer,
     font: &'a BitFont,
     performance_overlay: &'a crate::app::diagnostics::performance_overlay::PerformanceOverlay,
+    /// For the performance panel (`PerformanceOverlay::encode`): the
+    /// simulation thread's CPU time as its host last heard it, which no
+    /// load changes.
+    simulation_cpu: crate::util::time::Duration,
     gate: GatedProgressSink<'a>,
     atlas: &'a LoadingScreenAtlas,
     composition: Option<&'a LoadingCompositionSnapshot>,
@@ -3746,6 +3957,7 @@ impl<'a> RenderingProgressSink<'a> {
         batch: &'a BatchRenderer,
         font: &'a BitFont,
         performance_overlay: &'a crate::app::diagnostics::performance_overlay::PerformanceOverlay,
+        simulation_cpu: crate::util::time::Duration,
         render_size: [u32; 2],
         scale: ShellScale,
     ) -> Self {
@@ -3756,6 +3968,7 @@ impl<'a> RenderingProgressSink<'a> {
             batch,
             font,
             performance_overlay,
+            simulation_cpu,
             gate: GatedProgressSink {
                 progress: &mut native.progress,
                 progress_row: &mut native.progress_row,
@@ -3788,6 +4001,7 @@ impl LoadingProgressSink for RenderingProgressSink<'_> {
                 self.batch,
                 self.font,
                 self.performance_overlay,
+                self.simulation_cpu,
                 self.atlas,
                 self.composition,
                 self.campaign_presentation,

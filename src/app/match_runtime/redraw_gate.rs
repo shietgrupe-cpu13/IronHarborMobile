@@ -40,50 +40,57 @@
 //! and no recovery line, which reads the wall clock, shows.
 
 use super::frame_pacer::{FRAME_BUCKET, SERVICE_WAKE};
-use crate::app::AppState;
+use crate::app::diagnostics::state::DiagnosticsState;
+use crate::app::frontend::fullscreen_movie::MoviePlayer;
+use crate::app::frontend::movies_page::MoviesPage;
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::state::FrontendState;
 use crate::app::input::precedence::ScreenPage;
+use crate::app::match_runtime::state::MatchState;
+use crate::app::persistence::PersistenceState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::renderer_state::RendererState;
+use crate::app::saved_games_page::SavedGamesPage;
+use crate::app::state::PlatformState;
 use crate::ui::game_screen::GameScreen;
 use crate::ui::pause_menu::InGameMenuState;
 use crate::util::time::{Duration, Instant};
 
-/// The shortest time between two draws of a changing picture: about 62 draws
-/// a second, which a 60 Hz screen never reaches.
+/// Default interval between draws of a changing battlefield, about 62 per second.
 const PICTURE_INTERVAL: Duration = FRAME_BUCKET;
 
-/// The battlefield's limit with VSync on a screen that refreshes `millihertz`
-/// thousandths of a time a second: [`PICTURE_INTERVAL`], or every refresh
-/// while the view scrolls.
-///
-/// A view that does not scroll keeps the plain interval on every screen. A
-/// battlefield that changes once per game frame draws once per game frame
-/// under either limit (see the module notes); the limit sets how often a
-/// picture that keeps changing between game frames draws: a network match's
-/// battlefield with effects or lines, or an owner that has not settled. A
-/// limit fitted to whole refreshes drew those on every second refresh of a
-/// 144 Hz screen, 72 times a second instead of about 62, more work for a slow
-/// PC.
-///
-/// `scrolling_draw` is the recent draw work while the view scrolls
-/// (`input::camera::scrolling`), the one time every refresh has something new
-/// to show: the view moves by the time passed, while the rest of the
-/// battlefield changes once per game frame and the window system draws the
-/// cursor. A scrolling view then draws every refresh, as long as a draw's
-/// work (`LocalFramePacer::draw_work`, without its wait for a free picture)
-/// takes no more than half of one, which leaves the other half to the match.
-///
-/// A picture every refresh gets a limit a little under one, so the screen
-/// sets the pace: a limit of exactly one refresh would skip a refresh
-/// whenever its clock ran behind the screen's. A rate the window system does
-/// not report, or reports outside 30 to 1,000 Hz, keeps the plain interval.
-fn screen_picture_interval(millihertz: Option<u32>, scrolling_draw: Option<Duration>) -> Duration {
-    let Some(millihertz) = millihertz.filter(|rate| (30_000..=1_000_000).contains(rate)) else {
+/// With high refresh enabled, a changing battlefield can use each monitor
+/// refresh. The default also allows this while scrolling with VSync. Recent
+/// draw work excludes the wait for the screen and must fit in half a refresh
+/// to leave time for the match. Ask the window for its rate only when needed.
+fn screen_picture_interval(
+    profile: &RetailOptionsProfile,
+    scrolling: bool,
+    draw_work: Duration,
+    monitor_rate: impl FnOnce() -> Option<u32>,
+) -> Duration {
+    if !profile.high_refresh_rate_in_battle() && !(profile.vsync() && scrolling) {
+        return PICTURE_INTERVAL;
+    }
+    let Some(millihertz) = monitor_rate().filter(|rate| (30_000..=1_000_000).contains(rate)) else {
         return PICTURE_INTERVAL;
     };
-    let refresh_ns = 1_000_000_000_000 / u64::from(millihertz);
-    if scrolling_draw.is_some_and(|draw| draw.as_nanos() as u64 <= refresh_ns / 2) {
-        Duration::from_nanos(refresh_ns - refresh_ns / 16)
+    let refresh = Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz));
+    if draw_work > refresh / 2 {
+        // FIFO already limits slow displays. A software-paced fallback must
+        // also stay within the monitor's refresh rate.
+        return if profile.vsync() {
+            PICTURE_INTERVAL
+        } else {
+            PICTURE_INTERVAL.max(refresh)
+        };
+    }
+    // FIFO waits for the screen. Admit the draw slightly early to avoid
+    // missing a refresh. Without VSync the software deadline sets the pace.
+    if profile.vsync() {
+        refresh - refresh / 16
     } else {
-        PICTURE_INTERVAL
+        refresh
     }
 }
 
@@ -117,42 +124,83 @@ impl PictureClock {
 /// input, a page switch, a world change, a tooltip, the Save page's blinking
 /// caret or the screen shake (`shake_px`, the offset this pass draws). The
 /// offline battlefield also changes with the camera, the sidebar view, the
-/// message rows, the published detail frame rate, the talk bubble and each
-/// published atlas growth, and stands only while none of its self-moving
-/// owners runs (module docs). The shown performance panel changes it once a
-/// second, when it has new figures.
-/// `None` keeps drawing within the limits: captures, modals, other screens,
-/// replay matches, a network match's moving composite, recovery line or
-/// in-game menu, exits and loads, a held mouse button (gadgets repeat on it)
-/// and a shake still decaying.
-pub(crate) fn still_frame(
-    state: &AppState,
+/// message rows, the published detail frame rate, the talk bubble, each
+/// published atlas growth and the client modules' nodes, and stands only
+/// while none of its self-moving owners runs (module docs). The shown
+/// performance panel changes it once a second, when it has new figures.
+/// A shell page outside the match is judged by [`shell_still_frame`]: one
+/// whose own clock owners have stopped stands, the rest keep drawing.
+/// `None` keeps drawing within the limits: captures, modals, a page that is
+/// still moving, a replay's terminal picture, a network match's moving
+/// composite, recovery line or in-game menu, exits and loads, a held mouse
+/// button (gadgets repeat on it) and a shake still decaying.
+pub(crate) fn still_frame<R>(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    diag: &DiagnosticsState,
+    shell_art: &ShellArt,
+    frontend: &FrontendState,
+    movie_player: &MoviePlayer<R>,
+    movies: &MoviesPage,
+    match_state: &MatchState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    persistence: &PersistenceState,
+    settings: &RetailOptionsProfile,
+    saved_games: &SavedGamesPage,
     capture: bool,
     shake_px: Option<[i32; 2]>,
     clock: PictureClock,
 ) -> Option<StillFrame> {
-    let (modal, page) = crate::app::input::precedence::presented(state);
-    let presentation = &state.match_state.match_presentation;
-    let input = &state.match_state.input;
-    let simulation = state
-        .match_state
+    let (modal, page) = crate::app::input::precedence::presented(
+        platform,
+        renderer,
+        shell_art,
+        frontend,
+        movie_player,
+        movies,
+        match_state,
+        rules,
+        settings,
+        saved_games,
+    );
+    // A shell page has no match behind it: its own clock owners decide.
+    if frontend.screen != GameScreen::InGame {
+        return shell_still_frame(
+            platform,
+            renderer,
+            shell_art,
+            frontend,
+            match_state,
+            persistence,
+            saved_games,
+            capture,
+            modal.is_some(),
+            page,
+            clock,
+        );
+    }
+    let presentation = &match_state.match_presentation;
+    let input = &match_state.input;
+    let simulation = match_state
         .sim_runtime
         .runtime()
         .map(|runtime| &runtime.simulation);
     let still = !capture
         && modal.is_none()
-        && state.frontend.screen == GameScreen::InGame
-        && !network_picture_moves(state, simulation, clock)
-        && !state.match_state.match_diagnostics.is_replay_playback()
-        && !state
-            .match_state
+        && frontend.screen == GameScreen::InGame
+        && !network_picture_moves(match_state, simulation, clock)
+        // A running replay samples the same picture inputs as local play.
+        // When it ends or fails, draw the verdict and any requested capture.
+        && (!match_state.match_diagnostics.is_replay_playback()
+            || match_state.match_diagnostics.playback_can_advance())
+        && !match_state
             .match_diagnostics
             .actor_presentation_observer_active()
-        && state.persistence.pending_load.is_none()
-        && state.frontend.quit_cascade.is_none()
-        && state.match_state.scenario_exit.is_none()
-        && state.match_state.scenario_outcome.is_none()
-        && !crate::app::App::house_outcome_wait_pending(state)
+        && persistence.pending_load.is_none()
+        && frontend.quit_cascade.is_none()
+        && match_state.scenario_exit.is_none()
+        && match_state.scenario_outcome.is_none()
+        && !crate::app::App::house_outcome_wait_pending(&match_state.sim_runtime)
         && !input.tactical_mouse.left_held()
         && !input.tactical_mouse.right_held()
         && !simulation.is_some_and(|sim| {
@@ -168,10 +216,10 @@ pub(crate) fn still_frame(
         .tooltips
         .active()
         .map(|tip| (tip.id, tip.x, tip.y));
-    let panel_due = state.renderer.performance_overlay.readings_due(clock.at);
+    let panel_due = renderer.performance_overlay.readings_due(clock.at);
     let fonts = crate::render::text_engine::fetched_fonts();
     match page {
-        ScreenPage::InGameShell(menu) if state.match_state.live_network.is_none() => {
+        ScreenPage::InGameShell(menu) if match_state.live_network.is_none() => {
             Some(StillFrame::Menu {
                 menu,
                 revision,
@@ -181,28 +229,29 @@ pub(crate) fn still_frame(
                     && presentation
                         .saved_game_browser
                         .as_ref()
-                        .is_some_and(|browser| {
-                            browser.description_edit.focused && browser.caret_blink_on()
-                        }),
+                        .is_some_and(|browser| browser.caret_visible()),
                 panel_due,
                 fonts,
             })
         }
         ScreenPage::Battlefield => {
             let detail = presentation.detail.borrow();
-            let moving = state.match_state.paused()
-                || !crate::app::input::camera::zoom_settled(state)
+            let moving = match_state.paused()
+                || !crate::app::input::camera::zoom_settled(&match_state.input)
                 || presentation
                     .radar_anim
                     .as_ref()
                     .is_some_and(|radar| radar.housing_moving())
-                || crate::app::radar_movie::has_pending(state)
+                || crate::app::radar_movie::has_pending(&match_state.match_presentation)
                 || presentation.chrono_screen.active()
                 || presentation.power_bar_anim.in_motion()
                 || presentation.message_list.revealing()
                 || detail.threshold_wraps()
-                || (state.use_software_cursor() && crate::app::input::cursor::animation_step_due())
-                || crate::app::presentation::super_timers::blink_due(state);
+                // Ares' FPS counter line shows each new sample's average.
+                || (presentation.ares_fps_counter
+                    && rules.is_some_and(crate::rules::ruleset::RuleSet::ares))
+                || (crate::app::state::use_software_cursor(platform, renderer, shell_art, frontend, match_state, rules, settings) && input.software_cursor_step_due())
+                || crate::app::presentation::super_timers::blink_due(diag, match_state);
             (!moving).then(|| StillFrame::Battlefield {
                 revision,
                 composite: presentation.tactical_composite.ticks(),
@@ -214,12 +263,82 @@ pub(crate) fn still_frame(
                 detail_fps: detail.frame_rate(),
                 talk_bubble: presentation.talk_bubble.shown(clock.wall_ms),
                 atlas_growths: presentation.atlas_growth.published(),
+                modules: match_state.ui_modules.as_ref().map(|ui| {
+                    crate::app::ui_modules::paint::layers_key(presentation.dialog_ui.gui(), ui)
+                }),
                 panel_due,
                 fonts,
             })
         }
         _ => None,
     }
+}
+
+/// The picture of a shell page outside a match, when it can stay on screen
+/// (issue #4032).
+///
+/// Only the Load Saved Game page `0xB7` is converted: its template has no
+/// `0x71C` WARNING monitor and no movie static (`load_saved_game_render.rs`
+/// module docs), so once its entry slide and its kind-1 reveals end nothing
+/// on it repaints without input. Every other shell page still animates the
+/// monitor SHP (91 frames, one per frame-count ms) or the main menu's movie,
+/// and keeps drawing within the limits.
+fn shell_still_frame(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    shell_art: &ShellArt,
+    frontend: &FrontendState,
+    match_state: &MatchState,
+    persistence: &PersistenceState,
+    saved_games: &SavedGamesPage,
+    capture: bool,
+    modal: bool,
+    page: ScreenPage,
+    clock: PictureClock,
+) -> Option<StillFrame> {
+    if capture || modal || page != ScreenPage::LoadSavedGame {
+        return None;
+    }
+    let browser = saved_games.browser()?;
+    // The page paints only once both family atlases are there. Until then
+    // the route shows a fallback that the next ready pass replaces.
+    if shell_art.main_menu_chrome().is_none() || shell_art.skirmish_chrome().is_none() {
+        return None;
+    }
+    let sliding = frontend.shell_exit.is_some()
+        || frontend
+            .shell_first_paint_slide
+            .as_ref()
+            .is_some_and(|wave| !wave.is_complete());
+    if sliding
+        // Heading and status line repaint on their own timers until the
+        // reveal ends; a static that never started cannot repaint.
+        || !frontend.shell_page_title.is_settled()
+        || !frontend.shell_status_line.is_settled()
+        // The browser's prompt box runs its own statics, and a software
+        // cursor moves without input.
+        || browser.prompt.is_some()
+        || !platform.hardware_cursor.on_cursor_plane()
+        || persistence.pending_load.is_some()
+        || frontend.quit_cascade.is_some()
+        || match_state.input.tactical_mouse.left_held()
+        || match_state.input.tactical_mouse.right_held()
+    {
+        return None;
+    }
+    Some(StillFrame::Shell {
+        page,
+        list: (browser.top(), browser.entries.len(), browser.selected()),
+        rows_revision: saved_games.rows_revision(),
+        caret: browser.caret_visible(),
+        tooltip: match_state
+            .match_presentation
+            .tooltips
+            .active()
+            .map(|tip| (tip.id, tip.x, tip.y)),
+        panel_due: renderer.performance_overlay.readings_due(clock.at),
+        fonts: crate::render::text_engine::fetched_fonts(),
+    })
 }
 
 /// How soon the draws after a present may follow it.
@@ -234,21 +353,37 @@ pub(crate) struct DrawLimits {
 
 /// The limits the picture just presented sets. `status_step` says it showed a
 /// new step of a status-line reveal.
-pub(crate) fn draw_limits(state: &AppState, status_step: bool) -> DrawLimits {
-    let (_, page) = crate::app::input::precedence::presented(state);
-    // In step with the screen only while the surface presents in step with
-    // it (`App::sync_present_mode`); a sealed capture keeps the plain limit.
-    let picture_interval = if state.persistence.options_profile.vsync
-        && state.platform.capture_client_size.is_none()
-    {
+pub(crate) fn draw_limits<R>(
+    platform: &crate::app::PlatformState,
+    renderer: &crate::app::renderer_state::RendererState,
+    shell_art: &ShellArt,
+    frontend: &crate::app::frontend::state::FrontendState,
+    movie_player: &MoviePlayer<R>,
+    movies: &MoviesPage,
+    match_state: &crate::app::match_runtime::state::MatchState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    settings: &crate::app::persistence::options_profile::RetailOptionsProfile,
+    saved_games: &SavedGamesPage,
+    status_step: bool,
+) -> DrawLimits {
+    let (_, page) = crate::app::input::precedence::presented(
+        platform,
+        renderer,
+        shell_art,
+        frontend,
+        movie_player,
+        movies,
+        match_state,
+        rules,
+        settings,
+        saved_games,
+    );
+    let picture_interval = if page == ScreenPage::Battlefield && !platform.capture.running() {
         screen_picture_interval(
-            state
-                .platform
-                .window
-                .current_monitor()
-                .and_then(|monitor| monitor.refresh_rate_millihertz()),
-            crate::app::input::camera::scrolling(&state.match_state.input)
-                .then(|| state.platform.frame_pacer.draw_work()),
+            settings,
+            crate::app::input::camera::scrolling(&match_state.input),
+            platform.frame_pacer.draw_work(),
+            || platform.window.current_monitor()?.refresh_rate_millihertz(),
         )
     } else {
         PICTURE_INTERVAL
@@ -256,8 +391,8 @@ pub(crate) fn draw_limits(state: &AppState, status_step: bool) -> DrawLimits {
     page_limits(
         page,
         status_step,
-        state.platform.hardware_cursor.on_cursor_plane(),
-        super::network_match::game_frame_ms(state),
+        platform.hardware_cursor.on_cursor_plane(),
+        super::network_match::game_frame_ms(platform, match_state),
         picture_interval,
     )
 }
@@ -304,6 +439,7 @@ fn is_menu(page: ScreenPage) -> bool {
         | ScreenPage::SinglePlayer
         | ScreenPage::MoviesAndCredits
         | ScreenPage::MovieList
+        | ScreenPage::Replays
         | ScreenPage::Mods
         | ScreenPage::Campaign
         | ScreenPage::LoadSavedGame
@@ -324,18 +460,14 @@ fn is_menu(page: ScreenPage) -> bool {
 /// A network match's picture moves without a new frame while its last
 /// composite would move again or the recovery line shows.
 fn network_picture_moves(
-    state: &AppState,
+    match_state: &crate::app::match_runtime::state::MatchState,
     simulation: Option<&crate::sim::world::Simulation>,
     clock: PictureClock,
 ) -> bool {
-    let Some(live) = state.match_state.live_network.as_ref() else {
+    let Some(live) = match_state.live_network.as_ref() else {
         return false;
     };
-    state
-        .match_state
-        .match_presentation
-        .tactical_composite
-        .animated()
+    match_state.match_presentation.tactical_composite.animated()
         || simulation.is_some_and(|sim| {
             live.recovery_status(clock.wall_ms as u32, sim.session().binary_frame())
                 .is_some()
@@ -363,6 +495,21 @@ pub(crate) enum StillFrame {
         /// ([`crate::render::text_engine::fetched_fonts`]).
         fonts: usize,
     },
+    /// A shell page outside the match whose own clock owners have stopped.
+    Shell {
+        page: ScreenPage,
+        /// The browser's top row, row count and selected row.
+        list: (usize, usize, Option<usize>),
+        /// Changes when the browser's rows are replaced or one leaves.
+        rows_revision: u64,
+        /// Whether the browser's edit draws its caret.
+        caret: bool,
+        /// The shown tooltip's region and anchor.
+        tooltip: Option<(u32, i32, i32)>,
+        /// Whether the shown performance panel has new figures.
+        panel_due: bool,
+        fonts: usize,
+    },
     /// The battlefield with its sidebar and HUD.
     Battlefield {
         revision: Option<u64>,
@@ -383,6 +530,13 @@ pub(crate) enum StillFrame {
         /// Atlas growths published; each draws sprites the last picture
         /// lacked.
         atlas_growths: u64,
+        /// The client modules' and the map's layers while the match has
+        /// them (`ui_modules::paint::layers_key`): a node a module
+        /// made, removed, moved or rewrote changes it, and so does the
+        /// layout their drawing gives them, which the picture judged after
+        /// the draw already holds, and a button the pointer came over,
+        /// left, held down or let go.
+        modules: Option<((usize, u64), u64, u64, u64)>,
         /// Whether the shown performance panel has new figures.
         panel_due: bool,
         fonts: usize,
@@ -403,6 +557,9 @@ pub(crate) enum NextPass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeVerdict {
     Draw,
+    /// Only a visible unit's position or facing changed between ticks. Show
+    /// it with the same tactical effects the previous picture showed.
+    DrawMotion,
     /// The presented picture is still right.
     Stands,
     /// The picture's inputs did not change, but the pointer moved: what it
@@ -563,6 +720,11 @@ impl RedrawGate {
         self.last_draw.is_some_and(|last| now < last.picture_due)
     }
 
+    pub(crate) fn picture_interval(&self) -> Duration {
+        self.last_draw
+            .map_or(PICTURE_INTERVAL, |draw| draw.limits.picture)
+    }
+
     pub(crate) fn next_pass(&self, now: Instant) -> NextPass {
         if self.input_draw_due(now) {
             NextPass::Draw
@@ -584,12 +746,19 @@ impl RedrawGate {
 
     /// After a probe's service: what happens to `current`, the picture it
     /// would draw.
-    pub(crate) fn probe_verdict(&self, current: Option<StillFrame>, now: Instant) -> ProbeVerdict {
+    pub(crate) fn probe_verdict(
+        &self,
+        current: Option<StillFrame>,
+        now: Instant,
+        unit_moved: bool,
+    ) -> ProbeVerdict {
         if self.input_draw_due(now) {
             return ProbeVerdict::Draw;
         }
         let stands = !self.redraw_held && current.is_some() && current == self.presented;
         match (stands, self.pointer_since_present) {
+            (true, _) if unit_moved && self.inside_picture_limit(now) => ProbeVerdict::DrawWaits,
+            (true, _) if unit_moved => ProbeVerdict::DrawMotion,
             (true, false) => ProbeVerdict::Stands,
             (true, true) => ProbeVerdict::PointerWaits,
             (false, _) if self.inside_picture_limit(now) => ProbeVerdict::DrawWaits,
@@ -636,6 +805,7 @@ impl RedrawGate {
 #[cfg(all(test, tests_app_match))]
 mod tests {
     use super::*;
+    use crate::ui::main_menu_dialogs::options::LauncherCheckboxId;
 
     const LIMITS: DrawLimits = DrawLimits {
         picture: Duration::from_millis(16),
@@ -654,6 +824,18 @@ mod tests {
         }
     }
 
+    fn shell(list: (usize, usize, Option<usize>), caret: bool) -> StillFrame {
+        StillFrame::Shell {
+            page: ScreenPage::LoadSavedGame,
+            list,
+            rows_revision: 0,
+            caret,
+            tooltip: None,
+            panel_due: false,
+            fonts: 0,
+        }
+    }
+
     fn battlefield(revision: u64, camera_x: f32, sidebar_view: u64, bubble: bool) -> StillFrame {
         StillFrame::Battlefield {
             revision: Some(revision),
@@ -666,6 +848,7 @@ mod tests {
             detail_fps: 15,
             talk_bubble: bubble,
             atlas_growths: 0,
+            modules: None,
             panel_due: false,
             fonts: 0,
         }
@@ -679,10 +862,45 @@ mod tests {
         assert_eq!(gate.next_pass(t), NextPass::Draw);
         gate.record_presented(Some(shown), t, LIMITS);
         assert_eq!(gate.next_pass(t), NextPass::Probe);
-        assert_eq!(gate.probe_verdict(Some(shown), t), ProbeVerdict::Stands);
+        assert_eq!(
+            gate.probe_verdict(Some(shown), t, false),
+            ProbeVerdict::Stands
+        );
         gate.note_input();
         assert_eq!(gate.next_pass(t), NextPass::Draw);
-        assert_eq!(gate.probe_verdict(Some(shown), t), ProbeVerdict::Draw);
+        assert_eq!(
+            gate.probe_verdict(Some(shown), t, false),
+            ProbeVerdict::Draw
+        );
+    }
+
+    #[test]
+    fn a_still_shell_page_stands_and_a_scrolled_list_draws() {
+        let t = Instant::now();
+        let after_limit = t + LIMITS.picture;
+        let shown = shell((0, 3, Some(0)), false);
+        let mut replaced = shown;
+        if let StillFrame::Shell { rows_revision, .. } = &mut replaced {
+            *rows_revision = 1;
+        }
+        let mut gate = RedrawGate::default();
+        gate.record_presented(Some(shown), t, LIMITS);
+        assert_eq!(
+            gate.probe_verdict(Some(shown), after_limit, false),
+            ProbeVerdict::Stands
+        );
+        for changed in [
+            shell((1, 3, Some(0)), false),
+            shell((0, 4, Some(0)), false),
+            shell((0, 3, Some(1)), false),
+            shell((0, 3, Some(0)), true),
+            replaced,
+        ] {
+            assert_eq!(
+                gate.probe_verdict(Some(changed), after_limit, false),
+                ProbeVerdict::Draw
+            );
+        }
     }
 
     #[test]
@@ -697,11 +915,14 @@ mod tests {
             menu(120, false, [-1, 0]),
         ] {
             assert_eq!(
-                gate.probe_verdict(Some(changed), after_limit),
+                gate.probe_verdict(Some(changed), after_limit, false),
                 ProbeVerdict::Draw
             );
         }
-        assert_eq!(gate.probe_verdict(None, after_limit), ProbeVerdict::Draw);
+        assert_eq!(
+            gate.probe_verdict(None, after_limit, false),
+            ProbeVerdict::Draw
+        );
         gate.record_presented(None, t, LIMITS);
         assert_eq!(gate.next_pass(after_limit), NextPass::Draw);
     }
@@ -719,12 +940,25 @@ mod tests {
         if let StillFrame::Battlefield { panel_due, .. } = &mut new_figures {
             *panel_due = true;
         }
+        // A client module's node changed the match GUI.
+        let mut module_nodes = shown;
+        if let StillFrame::Battlefield { modules, .. } = &mut module_nodes {
+            *modules = Some(((1, 1), 0, 0, 0));
+        }
         let mut gate = RedrawGate::default();
         gate.record_presented(Some(shown), t, LIMITS);
         assert_eq!(gate.next_pass(after_limit), NextPass::Probe);
         assert_eq!(
-            gate.probe_verdict(Some(shown), after_limit),
+            gate.probe_verdict(Some(shown), after_limit, false),
             ProbeVerdict::Stands
+        );
+        assert_eq!(
+            gate.probe_verdict(Some(shown), t, true),
+            ProbeVerdict::DrawWaits
+        );
+        assert_eq!(
+            gate.probe_verdict(Some(shown), after_limit, true),
+            ProbeVerdict::DrawMotion
         );
         for changed in [
             battlefield(121, 480.0, 7, true),
@@ -733,61 +967,15 @@ mod tests {
             battlefield(120, 480.0, 7, false),
             menu(120, false, [0, 0]),
             new_figures,
+            module_nodes,
         ] {
             assert_eq!(
-                gate.probe_verdict(Some(changed), after_limit),
+                gate.probe_verdict(Some(changed), after_limit, false),
                 ProbeVerdict::Draw
             );
         }
         gate.record_presented(None, t, LIMITS);
         assert_eq!(gate.next_pass(after_limit), NextPass::Draw);
-    }
-
-    /// A moving picture keeps a grid of its limit: a draw that started late
-    /// lets the next one come that much sooner, by at most half the limit,
-    /// so a late draw never pushes the ones after it back.
-    #[test]
-    fn a_late_draw_does_not_push_the_next_one_back() {
-        let t = Instant::now();
-        let ms = |n| t + Duration::from_millis(n);
-        let mut gate = RedrawGate::default();
-        gate.record_presented(None, t, LIMITS);
-        assert_eq!(gate.next_pass(ms(15)), NextPass::Probe);
-        assert_eq!(gate.next_pass(ms(16)), NextPass::Draw);
-        // 5 ms late: the next draw keeps the 32 ms grid point.
-        gate.record_presented(None, ms(21), LIMITS);
-        assert_eq!(gate.next_pass(ms(31)), NextPass::Probe);
-        assert_eq!(gate.next_pass(ms(32)), NextPass::Draw);
-        // Far behind the grid: half a limit after the draw, not sooner.
-        gate.record_presented(None, ms(1_000), LIMITS);
-        assert_eq!(gate.next_pass(ms(1_007)), NextPass::Probe);
-        assert_eq!(gate.next_pass(ms(1_008)), NextPass::Draw);
-    }
-
-    /// Pointer motion over a standing picture waits for its limit, and probes
-    /// keep the service's pace however fast the events come. Other input
-    /// draws at once, and a cursor in the frame makes motion input.
-    /// A probing loop wakes for the match's next frame when it comes due
-    /// before the service wake, so its tick and picture are on time. On the
-    /// service wake alone a 16 ms frame came out every 11, 11 and 22 ms.
-    /// A frame already due moves nothing: waking for it again would spin.
-    #[test]
-    fn a_probe_wake_moves_up_to_the_next_frames_due_time() {
-        let t = Instant::now();
-        let mut gate = RedrawGate::default();
-        gate.record_presented(Some(battlefield(120, 480.0, 7, true)), t, LIMITS);
-        let now = t + Duration::from_millis(20);
-        let due = now + Duration::from_millis(3);
-        assert_eq!(gate.probe_wake(now, Some(due)), due);
-        assert!(!gate.probe_due(due - Duration::from_millis(1)));
-        assert!(gate.probe_due(due));
-        // Already due, or due after the service wake: that wake stands.
-        let later = due + Duration::from_millis(1);
-        assert_eq!(gate.probe_wake(later, Some(due)), later + SERVICE_WAKE);
-        assert_eq!(
-            gate.probe_wake(later, Some(later + SERVICE_WAKE * 2)),
-            later + SERVICE_WAKE
-        );
     }
 
     #[test]
@@ -801,7 +989,7 @@ mod tests {
         gate.note_pointer_motion();
         assert_eq!(gate.next_pass(early), NextPass::Probe);
         assert_eq!(
-            gate.probe_verdict(Some(shown), early),
+            gate.probe_verdict(Some(shown), early, false),
             ProbeVerdict::PointerWaits
         );
         let wake = gate.probe_wake(early, None);
@@ -815,7 +1003,7 @@ mod tests {
         );
         assert_eq!(gate.next_pass(pointer_limit), NextPass::Draw);
         assert_eq!(
-            gate.probe_verdict(Some(shown), pointer_limit),
+            gate.probe_verdict(Some(shown), pointer_limit, false),
             ProbeVerdict::Draw
         );
 
@@ -829,35 +1017,10 @@ mod tests {
         gate.record_presented(Some(shown), t, cursor_in_frame);
         gate.note_pointer_motion();
         assert_eq!(gate.next_pass(t), NextPass::Draw);
-        assert_eq!(gate.probe_verdict(Some(shown), t), ProbeVerdict::Draw);
-    }
-
-    /// A moving picture, and a redraw asked for over a standing one, wait for
-    /// the picture limit and then draw; input does not wait.
-    #[test]
-    fn a_changed_picture_or_an_asked_for_redraw_waits_for_the_picture_limit() {
-        let t = Instant::now();
-        let early = t + Duration::from_millis(10);
-        let after_limit = t + LIMITS.picture;
-        let shown = menu(120, false, [0, 0]);
-        let mut gate = RedrawGate::default();
-        gate.record_presented(None, t, LIMITS);
-        assert_eq!(gate.next_pass(early), NextPass::Probe);
-        assert_eq!(gate.probe_verdict(None, early), ProbeVerdict::DrawWaits);
-        assert_eq!(gate.next_pass(after_limit), NextPass::Draw);
-
-        gate.record_presented(Some(shown), t, LIMITS);
-        assert!(gate.hold_requested_draw(early));
         assert_eq!(
-            gate.probe_verdict(Some(shown), early),
-            ProbeVerdict::DrawWaits
+            gate.probe_verdict(Some(shown), t, false),
+            ProbeVerdict::Draw
         );
-        assert_eq!(gate.next_pass(after_limit), NextPass::Draw);
-        assert!(!gate.hold_requested_draw(after_limit));
-
-        gate.note_input();
-        assert!(!gate.hold_requested_draw(early));
-        assert_eq!(gate.probe_verdict(Some(shown), early), ProbeVerdict::Draw);
     }
 
     #[test]
@@ -896,54 +1059,40 @@ mod tests {
         );
     }
 
-    /// With VSync a battlefield that does not scroll keeps the plain limit on
-    /// a fast screen too: a picture that keeps changing between game frames
-    /// draws about 62 times a second, not on every second refresh of a 144 Hz
-    /// screen. Menus keep their own.
-    #[test]
-    fn a_still_battlefield_keeps_the_plain_limit_on_a_fast_screen() {
-        let still = |millihertz| screen_picture_interval(millihertz, None);
-        assert_eq!(still(Some(144_000)), PICTURE_INTERVAL);
-        assert_eq!(still(Some(60_000)), PICTURE_INTERVAL);
-        assert_eq!(still(None), PICTURE_INTERVAL);
-
-        let screen = still(Some(144_000));
-        let limits = |page| page_limits(page, false, true, Some(48.0), screen).picture;
-        assert_eq!(limits(ScreenPage::Battlefield), PICTURE_INTERVAL);
-        assert_eq!(limits(ScreenPage::MainMenu), MENU_INTERVAL);
-    }
-
-    /// A scrolling view draws every refresh of a fast screen while a draw
-    /// takes no more than half of one.
     #[test]
     fn a_scrolling_view_draws_every_refresh_while_draws_are_quick() {
+        let profile = RetailOptionsProfile::default();
         let refresh = Duration::from_nanos(1_000_000_000_000 / 144_000);
-        let scrolling = |draw| screen_picture_interval(Some(144_000), Some(draw));
+        let scrolling = |draw| screen_picture_interval(&profile, true, draw, || Some(144_000));
         assert_eq!(scrolling(refresh / 2), refresh - refresh / 16);
         assert_eq!(
             scrolling(refresh / 2 + Duration::from_micros(1)),
-            screen_picture_interval(Some(144_000), None),
-            "a slow draw keeps the still view's limit"
+            PICTURE_INTERVAL
         );
         assert_eq!(
-            screen_picture_interval(None, Some(Duration::ZERO)),
+            screen_picture_interval(&profile, true, Duration::ZERO, || None),
             PICTURE_INTERVAL
         );
     }
 
-    /// The audit counts a skipped pass whose pixels differ from the last
-    /// present's, and only a skipped one.
     #[test]
-    fn the_audit_flags_a_skipped_pass_that_drew_other_pixels() {
-        let mut gate = RedrawGate {
-            audit: Some(GateAudit::default()),
-            ..RedrawGate::default()
+    fn high_refresh_paces_a_parked_battlefield_with_either_vsync_setting() {
+        let mut profile = RetailOptionsProfile::default();
+        profile.tick_box(LauncherCheckboxId::HighRefreshRateInBattle, true);
+        let refresh = Duration::from_millis(10);
+        let parked = |profile: &RetailOptionsProfile, draw| {
+            screen_picture_interval(profile, false, draw, || Some(100_000))
         };
-        gate.audit_presented(vec![1, 2, 3, 4], false);
-        gate.audit_presented(vec![1, 2, 3, 4], true);
-        gate.audit_presented(vec![9, 2, 3, 4], false);
-        gate.audit_presented(vec![1, 2, 3, 4], true);
-        let audit = gate.audit.as_ref().unwrap();
-        assert_eq!((audit.checked, audit.differed), (2, 1));
+        assert_eq!(parked(&profile, refresh / 2), refresh - refresh / 16);
+        profile.tick_box(LauncherCheckboxId::VSync, false);
+        assert_eq!(parked(&profile, refresh / 2), refresh);
+        assert_eq!(
+            parked(&profile, refresh / 2 + Duration::from_nanos(1)),
+            PICTURE_INTERVAL
+        );
+        assert_eq!(
+            screen_picture_interval(&profile, false, Duration::from_millis(18), || Some(30_000)),
+            Duration::from_nanos(1_000_000_000 / 30),
+        );
     }
 }

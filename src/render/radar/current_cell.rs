@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
-use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::runtime::SimRuntime;
@@ -24,38 +23,34 @@ use super::helpers::{
 /// components inside an installed authority fail absent instead of reviving
 /// stale presentation entries.
 #[derive(Clone, Copy)]
-pub(crate) struct CurrentRadarCellAuthority<'a> {
+pub struct CurrentRadarCellAuthority<'a> {
     resolved_terrain: Option<&'a ResolvedTerrainGrid>,
     overlay_grid: Option<&'a OverlayGrid>,
-    overlay_registry: Option<&'a OverlayTypeRegistry>,
     rules: Option<&'a RuleSet>,
 }
 
 impl<'a> CurrentRadarCellAuthority<'a> {
-    pub(crate) fn new(
+    pub fn new(
         resolved_terrain: Option<&'a ResolvedTerrainGrid>,
         overlay_grid: Option<&'a OverlayGrid>,
-        overlay_registry: Option<&'a OverlayTypeRegistry>,
         rules: Option<&'a RuleSet>,
     ) -> Self {
         Self {
             resolved_terrain,
             overlay_grid,
-            overlay_registry,
             rules,
         }
     }
 
-    pub(crate) fn resolved_terrain(&self) -> Option<&'a ResolvedTerrainGrid> {
+    pub fn resolved_terrain(&self) -> Option<&'a ResolvedTerrainGrid> {
         self.resolved_terrain
     }
 
     /// Production presentation wiring after the restored simulation commits.
-    pub(crate) fn from_runtime(runtime: &'a SimRuntime) -> Self {
+    pub fn from_runtime(runtime: &'a SimRuntime) -> Self {
         Self::new(
             runtime.simulation.resolved_terrain(),
             runtime.simulation.overlay_grid(),
-            Some(&runtime.resources.overlay_registry),
             Some(&runtime.resources.rules),
         )
     }
@@ -65,7 +60,7 @@ impl<'a> CurrentRadarCellAuthority<'a> {
     /// subimage advertised damaged data and the sibling entered the native
     /// variant chain. Both metadata triples remain retained even though this
     /// active function reads RadarLeft and duplicates it into the raw pair.
-    pub(crate) fn tile_radar_colors(
+    pub fn tile_radar_colors(
         self,
         rx: u16,
         ry: u16,
@@ -128,7 +123,14 @@ impl<'a> CurrentRadarCellAuthority<'a> {
             let cell = grid.cell(rx, ry);
             let data = if high_walker { 0 } else { cell.overlay_data };
             cell.overlay_id.map(|overlay_id| {
-                minimap_overlay_datum(rx, ry, overlay_id, data, self.overlay_registry, self.rules)
+                minimap_overlay_datum(
+                    rx,
+                    ry,
+                    overlay_id,
+                    data,
+                    self.rules.map(RuleSet::overlay_registry),
+                    self.rules,
+                )
             })
         });
         current_cell_radar_source(

@@ -29,7 +29,7 @@ use crate::sim::world::ObjectSubstrate;
 /// 2 (NE), 3 (SW), 4 (SE) — three corners of the isometric diamond. Sub-cells
 /// 0 (center) and 1 (NW) are never assigned to infantry by the placement function
 /// (FUN_00481180 explicitly skips them: `if (uVar11 != 0 && uVar11 != 1)`).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub const FUNCTIONAL_SUB_CELLS: [u8; 3] = [2, 3, 4];
 
 pub(crate) fn build_blocker_neighbor_counts_with_overlays(
@@ -166,7 +166,7 @@ pub(crate) fn blocker_plane_source(
     if entity.death.is_dying() || !entity.lifecycle.cell_marked() {
         return None;
     }
-    if entity.passenger_role.is_inside_transport()
+    if entity.passenger_role().is_inside_transport()
         || crate::sim::occupancy::cell_list_layer_for_entity(entity, terrain).is_none()
     {
         return None;
@@ -260,7 +260,7 @@ impl GroundGate<'_> {
 /// north-west quadrant (preference 0, `0x004811F5..0x00481212`), then draws
 /// its `RandomRanged(0, 3)` row rotation on the Scenario stream before
 /// scanning, even when every spot is taken; a NE, SW or SE request prefers
-/// its own spot and draws nothing.
+/// its own spot and draws nothing, and leaves the stream unwritten.
 ///
 /// `walk_head_occupation` compares all 176 original selection controls. Packed
 /// output XYZ remains with `walk_head::selected_head`; its caller samples ground
@@ -510,12 +510,16 @@ pub struct CrushTarget {
 
 impl CrushTarget {
     /// Read the crush inputs off a live entity at a known sim frame.
-    pub fn from_entity(entity: &GameEntity, current_frame: u32) -> Self {
+    pub(crate) fn from_entity(
+        entity: &GameEntity,
+        mover_facts: crate::sim::world::MoverFacts,
+        current_frame: u32,
+    ) -> Self {
         Self {
             category: entity.category(),
-            crushable: entity.crushable_facts.crushable(),
+            crushable: entity.seldom.crushable_facts.crushable(),
             deploy_crush_immune: deploy_crush_immune(entity),
-            omni_crush_resistant: entity.mover_facts.omni_crush_resistant(),
+            omni_crush_resistant: mover_facts.omni_crush_resistant(),
             iron_curtained: crate::sim::superweapon::invulnerability::is_invulnerable(
                 entity.invulnerability.as_ref(),
                 current_frame,
@@ -650,14 +654,15 @@ pub(crate) fn emit_crush_kill_sounds_at(
     }
 }
 
-/// The occupants a crusher fully inside the cell kills, in cell-list order:
-/// the `entering == 0` crush loop of `UnitClass::PerCellProcess`. The
-/// entering cell's unforced scatter is `Scatter_Objects`' dispatch walk
-/// ([`super::scatter::scatter_objects_admitted`]).
+/// Whether a crusher fully inside the cell kills occupant `victim_id`: the
+/// `entering == 0` crush loop of `UnitClass::PerCellProcess`, asked of each
+/// occupant in cell-list order. The entering cell's unforced scatter is
+/// `Scatter_Objects`' dispatch walk
+/// ([`super::scatter::retain_scatter_admitted`]).
 ///
 /// `current_frame` feeds the Iron Curtain gate of the crush predicate.
-pub fn select_crush_victims(
-    occ: &[u64],
+pub fn crushes(
+    victim_id: u64,
     entities: &EntityStore,
     crusher_id: u64,
     alliances: &crate::sim::house_diplomacy::HouseAlliances,
@@ -665,42 +670,38 @@ pub fn select_crush_victims(
     crusher_coord: (i32, i32),
     capability: CrushCapability,
     current_frame: u32,
-) -> Vec<u64> {
-    if !capability.can_crush_units() {
-        return Vec::new();
+) -> bool {
+    if !capability.can_crush_units() || victim_id == crusher_id {
+        return false;
     }
     let Some(crusher) = entities.get(crusher_id) else {
-        return Vec::new();
+        return false;
     };
     let crusher_owner = crusher.owner();
-    occ.iter()
-        .copied()
-        .filter(|&id| id != crusher_id)
-        .filter(|&id| {
-            entities.get(id).is_some_and(|victim| {
-                // The victim's GetCoords XY (vt+0x48, `0x007417FB`) that
-                // `TechnoClass::DistanceSquaredTo` (`0x005F6560`) measures in
-                // `UnitClass::Crush_Or_Prescatter_Cell` (`0x007416A0`).
-                let [x, y] = super::ground_pose::position_world_xy(&victim.position);
-                within_crush_distance_sq(crusher_coord, (x, y))
-                    && can_crush(
-                        capability,
-                        CrushTarget::from_entity(victim, current_frame),
-                        |owner| {
-                            crate::sim::combat::combat_weapon::is_ally_by_object(
-                                Some(alliances),
-                                interner,
-                                crusher_owner,
-                                owner,
-                            )
-                        },
+    entities
+        .get_in_hot_slot(victim_id)
+        .is_some_and(|(slot, victim)| {
+            // The victim's GetCoords XY (vt+0x48, `0x007417FB`) that
+            // `TechnoClass::DistanceSquaredTo` (`0x005F6560`) measures in
+            // `UnitClass::Crush_Or_Prescatter_Cell` (`0x007416A0`).
+            let [x, y] = super::ground_pose::position_world_xy(&victim.position);
+            within_crush_distance_sq(crusher_coord, (x, y))
+            && can_crush(
+                capability,
+                CrushTarget::from_entity(victim, entities.mover_facts_at(slot), current_frame),
+                |owner| {
+                    crate::sim::combat::combat_weapon::is_ally_by_object(
+                        Some(alliances),
+                        interner,
+                        crusher_owner,
+                        owner,
                     )
-                    // UnitCrush741811..741819 skips Object+8D only here;
-                    // the falling occupant remains crushable for cell entry.
-                    && !victim.is_falling_down()
-            })
+                },
+            )
+            // UnitCrush741811..741819 skips Object+8D only here;
+            // the falling occupant remains crushable for cell entry.
+            && !victim.is_falling_down()
         })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------

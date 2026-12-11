@@ -47,7 +47,7 @@ fn original_conversion_health_corpus() {
                 0,
                 0,
                 &rules,
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             )
             .unwrap();
         let destination = sim
@@ -59,7 +59,7 @@ fn original_conversion_health_corpus() {
                 0,
                 0,
                 &rules,
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             )
             .unwrap();
         damage(&mut sim, source, value("current"));
@@ -69,7 +69,7 @@ fn original_conversion_health_corpus() {
             rules.object("DST").unwrap(),
             kind,
         );
-        captured.apply(sim.substrate.entities.get_mut(destination).unwrap());
+        captured.apply_in_store(&mut sim.substrate.entities, destination);
         assert_health(&sim, destination, value("actual"));
     }
 }
@@ -101,13 +101,19 @@ fn with_buildup(mut rules: RuleSet) -> RuleSet {
 fn damage(sim: &mut Simulation, id: u64, actual: i32) {
     let entity = sim.substrate.entities.get_mut(id).unwrap();
     entity.health.set_for_test(actual);
-    entity.estimated_health = EstimatedHealth::from_raw(-73);
+    *sim.substrate
+        .entities
+        .estimated_health_mut_for_test(id)
+        .unwrap() = EstimatedHealth::from_raw(-73);
 }
 
 fn assert_health(sim: &Simulation, id: u64, actual: i32) {
     let entity = sim.substrate.entities.get(id).unwrap();
     assert_eq!(entity.health.current(), actual);
-    assert_eq!(entity.estimated_health.get(), actual);
+    assert_eq!(
+        sim.substrate.entities.estimated_health(id).unwrap().get(),
+        actual
+    );
 }
 
 #[test]
@@ -120,9 +126,10 @@ fn building_conversion_reads_health_when_animation_finishes() {
     damage(&mut sim, source, 750);
     assert!(sim.undeploy_building(
         source,
+        false,
         &rules,
         None,
-        crate::sim::world::FrameEffects::default()
+        &mut crate::sim::world::FrameEffects::default()
     ));
     damage(&mut sim, source, 250);
     sim.substrate
@@ -149,7 +156,7 @@ fn deploy(sim: &mut Simulation, rules: &RuleSet, source: u64, into: &str) -> u64
         source,
         rules,
         None,
-        crate::sim::world::FrameEffects::default()
+        &mut crate::sim::world::FrameEffects::default()
     ));
     sim.substrate
         .entities
@@ -167,14 +174,13 @@ fn deploy(sim: &mut Simulation, rules: &RuleSet, source: u64, into: &str) -> u64
 fn undeploy(sim: &mut Simulation, rules: &RuleSet, building: u64, into: &str) -> u64 {
     sim.substrate
         .entities
-        .get_mut(building)
-        .unwrap()
-        .finish_building_construction_for_test();
+        .finish_building_construction_for_test(building);
     assert!(sim.undeploy_building(
         building,
+        false,
         rules,
         None,
-        crate::sim::world::FrameEffects::default()
+        &mut crate::sim::world::FrameEffects::default()
     ));
     sim.substrate
         .entities
@@ -237,9 +243,8 @@ fn slave_conversions_reset_master_health_but_preserve_retained_slave_state() {
         .unwrap();
     let pool = |sim: &Simulation, master: u64| -> Vec<u64> {
         sim.substrate
-            .entities
+            .slave_managers
             .get(master)
-            .and_then(|entity| entity.slave_manager.as_ref())
             .map(|manager| manager.slaves().collect())
             .unwrap_or_default()
     };
@@ -258,7 +263,14 @@ fn slave_conversions_reset_master_health_but_preserve_retained_slave_state() {
     for slave in slaves {
         let child = sim.substrate.entities.get(slave).unwrap();
         assert_eq!(child.health.current(), 100);
-        assert_eq!(child.estimated_health.get(), -73);
+        assert_eq!(
+            sim.substrate
+                .entities
+                .estimated_health(slave)
+                .unwrap()
+                .get(),
+            -73
+        );
     }
 }
 
@@ -305,7 +317,7 @@ fn mcv_building_slots_wait_for_completion_and_use_converted_health() {
         source,
         &rules,
         None,
-        crate::sim::world::FrameEffects::default()
+        &mut crate::sim::world::FrameEffects::default()
     ));
     let destination = sim.entities().get(destination_id).unwrap();
     assert_eq!(destination.health.current(), 250);

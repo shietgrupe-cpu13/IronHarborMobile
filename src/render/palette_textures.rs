@@ -28,8 +28,8 @@ use crate::rules::house_colors::{
 
 /// Rows of the per-house ramp texture: row 0 is the no-remap fallback and
 /// row `hc + 1` holds `[Colors]` entry `hc`, so every `u8` entry below
-/// `NO_REMAP` has a row. Mental Omega lists 43 schemes; its Soviet
-/// `SovietLoad` is entry 41, which a 32-row texture dropped (black vehicles).
+/// `NO_REMAP` has a row. A mod may list more than 32 schemes; a 32-row
+/// texture dropped entry 41 and drew its vehicles black.
 pub const HOUSE_RAMP_ROWS: u32 = 256;
 
 /// Number of palette entries (RA2 standard: 256 colors).
@@ -73,8 +73,8 @@ impl PaletteSet {
         houses: &[HouseColorIndex],
     ) -> Self {
         Self::new_on_device(
-            &gpu.device,
-            &gpu.queue,
+            gpu.device(),
+            gpu.queue(),
             palette,
             global_palette,
             ramps,
@@ -82,7 +82,7 @@ impl PaletteSet {
         )
     }
 
-    pub(crate) fn new_on_device(
+    pub fn new_on_device(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         palette: &Palette,
@@ -93,6 +93,7 @@ impl PaletteSet {
         let mut palette_bytes = palette.to_rgba_bytes();
         palette_bytes.extend(global_palette.to_rgba_bytes());
         let palette_tex: wgpu::Texture = device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("voxel_palette_tex"),
             size: wgpu::Extent3d {
                 width: PALETTE_ENTRIES,
@@ -129,6 +130,7 @@ impl PaletteSet {
 
         let house_ramp_bytes: Vec<u8> = build_house_ramp_bytes(palette, ramps, houses);
         let house_ramp_tex: wgpu::Texture = device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("voxel_house_ramp_tex"),
             size: wgpu::Extent3d {
                 width: RAMP_SIZE,
@@ -377,7 +379,6 @@ mod tests {
 
     #[test]
     fn build_house_ramp_keeps_entries_past_the_thirty_second() {
-        // Mental Omega's SovietLoad is [Colors] entry 41.
         let pal: Palette = dummy_palette();
         let schemes: Vec<crate::rules::color_scheme::ColorSchemeEntry> = (0..255u8)
             .map(|i| crate::rules::color_scheme::ColorSchemeEntry {

@@ -33,11 +33,11 @@ impl TurretSelection {
 
 impl GameEntity {
     pub fn current_weapon_number(&self) -> i32 {
-        self.turret_selection.current_weapon_number
+        self.seldom.turret_selection.current_weapon_number
     }
 
     pub fn current_turret_index(&self) -> i32 {
-        self.turret_selection.current_turret_index
+        self.seldom.turret_selection.current_turret_index
     }
 
     /// Ares TechnoClass_Update (Ares.dll 1004B320, hook 0x6F9E50, `#1208`):
@@ -46,8 +46,8 @@ impl GameEntity {
     pub(crate) fn update_passenger_turret(&mut self, object: &ObjectType) {
         if object.techno_combat().movement().passenger_turret() {
             let passengers =
-                i32::try_from(self.passenger_role.passenger_count()).unwrap_or(i32::MAX);
-            self.turret_selection.current_turret_index =
+                i32::try_from(self.passenger_role().passenger_count()).unwrap_or(i32::MAX);
+            self.seldom.turret_selection.current_turret_index =
                 passengers.min(17).min(object.turret_count.wrapping_sub(1));
         }
     }
@@ -57,7 +57,7 @@ impl GameEntity {
     /// Charge types retain both words; out-of-range signed modes select mode0.
     /// This changes no timer, attachment or RNG state.
     /// `ares` is [`RuleSet::ares`](crate::rules::ruleset::RuleSet::ares).
-    pub(crate) fn set_gunner_weapon(&mut self, mode: i32, object: &ObjectType, ares: bool) {
+    pub fn set_gunner_weapon(&mut self, mode: i32, object: &ObjectType, ares: bool) {
         if object.gunner_turrets.is_charge_turret() {
             return;
         }
@@ -69,15 +69,16 @@ impl GameEntity {
             WEAPON_SLOT_COUNT as i32
         };
         let mode = if (0..limit).contains(&mode) { mode } else { 0 };
-        self.turret_selection.current_weapon_number = mode;
-        self.turret_selection.current_turret_index = object.gunner_turrets.turret_for_weapon(mode);
+        self.seldom.turret_selection.current_weapon_number = mode;
+        self.seldom.turret_selection.current_turret_index =
+            object.gunner_turrets.turret_for_weapon(mode);
     }
 
     /// FireAt6FE4A4/6FF29E retains GetROF's final duration in +2F8 as well
     /// as starting +2EC. Other rearm writers do not change this saved word.
     pub(crate) fn rearm_after_fire(&mut self, frame: i32, duration: i32) {
-        self.turret_selection.charge_turret_delay = duration;
-        self.rearm_timer.start(frame, duration);
+        self.seldom.turret_selection.charge_turret_delay = duration;
+        self.seldom.rearm_timer.start(frame, duration);
     }
 
     /// Whether [`Self::update_charge_turret`] runs for `object`'s type: a
@@ -93,26 +94,46 @@ impl GameEntity {
         if !Self::charges_turret(object) {
             return;
         }
-        let rearm_remaining = self.rearm_timer.remaining(frame);
-        let selection = &self.turret_selection;
-        let index = if selection.charge_turret_delay <= 0 {
+        let index = self.charge_turret_index(frame, object);
+        // An unchanged index writes nothing.
+        if self.seldom.turret_selection.current_turret_index != index {
+            self.seldom.turret_selection.current_turret_index = index;
+        }
+    }
+
+    /// The index [`Self::update_charge_turret`] computes at `frame`.
+    fn charge_turret_index(&self, frame: i32, object: &ObjectType) -> i32 {
+        let rearm_remaining = self.seldom.rearm_timer.remaining(frame);
+        let delay = self.seldom.turret_selection.charge_turret_delay;
+        if delay <= 0 {
             0
         } else {
-            (object.turret_count.wrapping_mul(rearm_remaining) / selection.charge_turret_delay)
+            (object.turret_count.wrapping_mul(rearm_remaining) / delay)
                 .clamp(0, object.turret_count - 1)
-        };
-        // An unchanged index writes nothing.
-        if selection.current_turret_index != index {
-            self.turret_selection.current_turret_index = index;
         }
+    }
+
+    /// Whether [`Self::update_charge_turret`] writes nothing at `frame` and
+    /// at every later frame while the object stays as it is: not a charge
+    /// turret, or its index already the one the step computes from a rearm
+    /// countdown that no longer runs (paused or out; a running one moves the
+    /// index as it falls).
+    pub(crate) fn charge_turret_rests(&self, frame: i32, object: &ObjectType) -> bool {
+        if !Self::charges_turret(object) {
+            return true;
+        }
+        let timer = self.seldom.rearm_timer.timer();
+        (timer.is_paused() || timer.expired(frame))
+            && self.seldom.turret_selection.current_turret_index
+                == self.charge_turret_index(frame, object)
     }
 
     /// Raw native state for component oracle inputs; production uses the
     /// constructor, SetGunnerWeapon and charge AI above.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_gunner_selection_for_test(&mut self, weapon: i32, turret: i32) {
-        self.turret_selection.current_weapon_number = weapon;
-        self.turret_selection.current_turret_index = turret;
+        self.seldom.turret_selection.current_weapon_number = weapon;
+        self.seldom.turret_selection.current_turret_index = turret;
     }
 }
 

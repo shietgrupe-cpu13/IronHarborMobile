@@ -10,7 +10,7 @@ use crate::util::native_x87::{NativeF32Bits, X87Chop53 as X};
 /// missing outer color means the native base outer RGB was entirely zero;
 /// a sampled Some([0; 3]) still selects the ordinary outer-line arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaserDrawColor {
+pub enum LaserDrawColor {
     House([u8; 3]),
     Explicit {
         inner: [u8; 3],
@@ -19,7 +19,7 @@ pub(crate) enum LaserDrawColor {
 }
 
 impl LaserDrawColor {
-    pub(crate) fn inner(self) -> [u8; 3] {
+    pub fn inner(self) -> [u8; 3] {
         match self {
             Self::House(rgb) | Self::Explicit { inner: rgb, .. } => rgb,
         }
@@ -27,7 +27,7 @@ impl LaserDrawColor {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LaserDraw {
+pub struct LaserDraw {
     pub from: ProjectileCoord,
     pub to: ProjectileCoord,
     pub z_adjust: i32,
@@ -43,10 +43,12 @@ pub(crate) struct LaserDraw {
 impl LaserDraw {
     /// The native f32 store precedes both downstream consumers. Reuse the
     /// existing finite numeric owner rather than an independent approximation.
-    pub(crate) fn intensity(self) -> NativeF32Bits {
+    pub fn intensity(self) -> NativeF32Bits {
         // Draw5505EF: (start - end) * (duration - age) / duration + end.
-        let start = X::load_f32(self.fade_start).expect("finite laser fade start");
-        let end = X::load_f32(self.fade_end).expect("finite laser fade endpoint");
+        // No INI value reaches these: sim::combat::laser::construct seeds 1.0,
+        // and its callers pass the constants 0.0 or 0.5 (railgun 0.5 start).
+        let start = X::load_f32(self.fade_start).expect("laser fade start is a code constant");
+        let end = X::load_f32(self.fade_end).expect("laser fade end is a code constant");
         X::div(
             X::mul(
                 X::sub(start, end),
@@ -59,12 +61,7 @@ impl LaserDraw {
         .unwrap_or(NativeF32Bits::POSITIVE_ZERO)
     }
 
-    pub(crate) fn lines(
-        self,
-        camera: [i32; 2],
-        high_detail: bool,
-        mut emit: impl FnMut(SurfaceLine),
-    ) {
+    pub fn lines(self, camera: [i32; 2], high_detail: bool, mut emit: impl FnMut(SurfaceLine)) {
         // Draw550268 skips nonpositive duration. Expiry belongs to Update;
         // a prepared age == duration object still reaches this draw leaf.
         if self.duration <= 0 {
@@ -82,7 +79,8 @@ impl LaserDraw {
                 .wrapping_sub(2),
             (-2i32).wrapping_sub(crate::util::native_x87::adjust_for_z_standard(self.to.z)),
         ];
-        let intensity = X::load_f32(self.intensity()).expect("finite laser fade");
+        let intensity =
+            X::load_f32(self.intensity()).expect("intensity() stores only finite binary32");
         // 550C21 multiplies the retained float by float[7E2220]=255.
         let toward_white = X::ftol_i32_low_masked(X::mul(intensity, X::load_i32(255))) as u8;
         let mut line = |from, to, rgb: [u8; 3]| {

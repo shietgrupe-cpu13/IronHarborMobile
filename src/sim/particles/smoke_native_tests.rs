@@ -10,6 +10,7 @@ use crate::rules::particle_type::ParticleTypeId;
 use crate::sim::combat::Health;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::native_identity::NativeUniqueIdCursor;
+use crate::sim::particles::spawn::spawn_particle_system;
 use crate::sim::snapshot::GameSnapshot;
 use serde_json::Value;
 
@@ -49,7 +50,7 @@ fn sim(bridge: bool) -> Simulation {
             })
         })
         .collect();
-    sim.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(64, 64, cells));
+    sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(64, 64, cells));
     sim
 }
 fn adopt_rng(sim: &mut Simulation, case: &Value) {
@@ -112,8 +113,12 @@ fn original_smoke_constructors_preserve_signed_delta_then_lifetime_rng() {
             id,
             coords(&case["particle"]["coords"]),
             IVec3::ZERO,
-            rules.particle_type(id),
-            &mut sim,
+            &rules,
+            &mut sim.substrate,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            sim.map.resolved_terrain.as_ref(),
+            &mut sim.alpha_shapes,
         );
         assert_particle(&p, &case["particle"]);
         assert_eq!(
@@ -161,7 +166,7 @@ fn original_smoke_move_uses_old_live_bridge_and_retains_move_death_coords() {
             &mut p,
             rules.particle_type(ty),
             rules.general.wind_direction(),
-            &sim,
+            sim.map.resolved_terrain.as_ref(),
         )
         .unwrap();
         assert_particle(&p, &case["after"]);
@@ -184,7 +189,13 @@ fn a_wind_direction_outside_the_table_moves_smoke_with_no_wind() {
         let mut p = declared_particle(&mut sim, &rules, &case["before"]);
         let before = p.coords;
         let ty = p.type_id;
-        move_smoke(&mut p, rules.particle_type(ty), wind, &sim).unwrap();
+        move_smoke(
+            &mut p,
+            rules.particle_type(ty),
+            wind,
+            sim.map.resolved_terrain.as_ref(),
+        )
+        .unwrap();
         assert_eq!(
             (p.coords.x - before.x, p.coords.y - before.y),
             (p.drift_x, p.drift_y)
@@ -232,7 +243,10 @@ fn install_system(
                     z: c.z,
                 });
             if category == EntityCategory::Structure {
-                entity.type_facts.set_foundation_for_test("2x2".into());
+                entity
+                    .seldom
+                    .type_facts
+                    .set_foundation_for_test("2x2".into());
             }
         }
         sim.substrate.entities.insert(entity);
@@ -243,17 +257,26 @@ fn install_system(
     let ty = rules
         .ps_type_id_by_name(input["system_type"].as_str().unwrap_or("SmallGreySSys"))
         .unwrap();
-    let id = sim
-        .spawn_particle_system(
-            ty,
-            coords(&before["coords"]),
-            None,
-            owner,
-            IVec3::ZERO,
-            None,
-            rules,
-        )
-        .unwrap();
+    let id = spawn_particle_system(
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.terrain_objects,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.projectiles,
+        &mut sim.waves,
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.smudge_grid.as_ref(),
+        &mut sim.alpha_shapes,
+        ty,
+        coords(&before["coords"]),
+        None,
+        owner,
+        IVec3::ZERO,
+        None,
+        rules,
+    )
+    .unwrap();
     let mut system = sim.substrate.particle_systems.take_for_tick(id).unwrap();
     system.native_unique_id = before["native_id"].as_i64().unwrap() as i32;
     system.spawn_timer = bits(&before["accumulator_bits"]);
@@ -276,6 +299,7 @@ fn install_system(
             .entities
             .get_mut(owner)
             .unwrap()
+            .seldom
             .damage_smoke_system_id
             .set_for_test(Some(id));
         if !input["moved_owner_coords"].is_null() {
@@ -329,14 +353,16 @@ fn original_smoke_follows_owner_offset_leaves_trail_and_suppresses_tube_births()
                     z: c.z,
                 });
             entity.low_bridge_tube_state = (step["tube"] == true).then(|| {
-                crate::sim::movement::tube_movement::LowBridgeTubeMovementState::for_test(
-                    crate::map::tube_facts::TubeId(0),
-                    0,
-                    crate::sim::components::DriveCoord {
-                        x: c.x,
-                        y: c.y,
-                        z: c.z,
-                    },
+                Box::new(
+                    crate::sim::movement::tube_movement::LowBridgeTubeMovementState::for_test(
+                        crate::map::tube_facts::TubeId(0),
+                        0,
+                        crate::sim::components::DriveCoord {
+                            x: c.x,
+                            y: c.y,
+                            z: c.z,
+                        },
+                    ),
                 )
             });
             sim.session.set_binary_frame_for_test(0);
@@ -344,7 +370,7 @@ fn original_smoke_follows_owner_offset_leaves_trail_and_suppresses_tube_births()
                 &mut sim,
                 &rules,
                 id,
-                crate::sim::world::UninitContext::with_rules(&rules)
+                crate::sim::world::UninitContext::new(&rules)
             ));
             assert_system(&sim, id, Some(owner), expected);
             assert_eq!(
@@ -388,6 +414,7 @@ fn assert_system(sim: &Simulation, id: u64, owner: Option<u64>, expected: &Value
                 .entities
                 .get(owner)
                 .unwrap()
+                .seldom
                 .damage_smoke_system_id
                 .system()
                 == Some(id),
@@ -411,7 +438,7 @@ fn original_smoke_system_birth_split_emission_cutoff_and_limbo() {
                 &mut sim,
                 &rules,
                 id,
-                crate::sim::world::UninitContext::with_rules(&rules)
+                crate::sim::world::UninitContext::new(&rules)
             ));
             assert_system(&sim, id, owner, &visit["state"]);
         }
@@ -440,17 +467,26 @@ fn original_stored_smoke_accumulator_preserves_long_run_rng_boundaries() {
         None
     );
     let mut sim = sim(false);
-    let id = sim
-        .spawn_particle_system(
-            ParticleSystemTypeId(0),
-            IVec3::new(11392, 12416, 0),
-            None,
-            None,
-            IVec3::ZERO,
-            None,
-            &rules,
-        )
-        .unwrap();
+    let id = spawn_particle_system(
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.terrain_objects,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.projectiles,
+        &mut sim.waves,
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.smudge_grid.as_ref(),
+        &mut sim.alpha_shapes,
+        ParticleSystemTypeId(0),
+        IVec3::new(11392, 12416, 0),
+        None,
+        None,
+        IVec3::ZERO,
+        None,
+        &rules,
+    )
+    .unwrap();
     adopt_rng(&mut sim, case);
     let points = case["checkpoints"].as_array().unwrap();
     for frame in 0..=points.last().unwrap()["frame"].as_u64().unwrap() as u32 {
@@ -459,7 +495,7 @@ fn original_stored_smoke_accumulator_preserves_long_run_rng_boundaries() {
             &mut sim,
             &rules,
             id,
-            crate::sim::world::UninitContext::with_rules(&rules),
+            crate::sim::world::UninitContext::new(&rules),
         );
         if let Some(point) = points.iter().find(|point| point["frame"] == frame) {
             assert_system(&sim, id, None, &point["state"]);
@@ -499,7 +535,7 @@ fn smoke_scalar_and_air_authorities_survive_existing_snapshot_roundtrip() {
         &mut sim,
         &rules,
         id,
-        crate::sim::world::UninitContext::with_rules(&rules),
+        crate::sim::world::UninitContext::new(&rules),
     );
     sim.session
         .set_map_name_for_test("damage-smoke-continuation".into());
@@ -535,13 +571,13 @@ fn smoke_scalar_and_air_authorities_survive_existing_snapshot_roundtrip() {
         &mut sim,
         &rules,
         id,
-        crate::sim::world::UninitContext::with_rules(&rules),
+        crate::sim::world::UninitContext::new(&rules),
     );
     super::super::system_ai::tick_particle_system(
         &mut restored,
         &rules,
         id,
-        crate::sim::world::UninitContext::with_rules(&rules),
+        crate::sim::world::UninitContext::new(&rules),
     );
     assert_system(&restored, id, owner, &case["visits"][1]);
     let a = sim.particle_systems().get(id).unwrap();

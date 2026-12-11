@@ -88,7 +88,7 @@ fn first_process_publishes_raw_head_and_matching_progress_for_drive_and_ship() {
             crate::sim::components::NavTargetRef::cell(11, 8),
             &rules,
             true,
-            crate::sim::world::FrameEffects::default(),
+            &mut crate::sim::world::FrameEffects::default(),
         ));
         assert!(committed_track_head(sim.substrate.entities.get(1).unwrap()).is_none());
         sim.substrate.occupancy =
@@ -312,7 +312,6 @@ fn production_process_admission_uses_valid_selector_independently_of_head() {
                     entity.lifecycle.set_in_limbo_for_test(false);
                     entity.lifecycle.set_cell_marked_for_test(true);
                     entity.locomotor = Some(LocomotorState::for_test_kind(kind));
-                    entity.mover_facts.set_drive_accelerates_for_test(false);
                     entity.foot_speed.set_speed_fraction(SimFixed::lit("0.25"));
                     let track = {
                         let mut value = TrackProgress::default();
@@ -353,6 +352,11 @@ fn production_process_admission_uses_valid_selector_independently_of_head() {
                     let mut sim = crate::sim::world::Simulation::new();
                     sim.interner = crate::sim::intern::test_interner();
                     sim.substrate.entities.insert(entity);
+                    sim.substrate
+                        .entities
+                        .mover_facts_mut_for_test(1)
+                        .unwrap()
+                        .set_drive_accelerates_for_test(false);
                     let grid = PathGrid::new(20, 20);
                     // A non-null head away from the owner is Is_Moving, so the
                     // fresh arm's Process_Movement runs and returns at its null

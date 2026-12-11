@@ -1,5 +1,5 @@
-//! Phase 2 judgments (e2e-plan §2.2) and CI smoke tests (§2.5) of the
-//! adaptive transport. Every expectation comes from the spec
+//! Judgments (spec §13.2) and short CI smoke tests of the adaptive
+//! transport. Every expectation comes from the spec
 //! (services/relay/adaptive-transport/spec.md), cited next to it; the
 //! implementation is reached only through its public interface: the
 //! production `ClientSession` drives every send (`adaptive_client.rs`), and
@@ -18,7 +18,7 @@ use crate::LinkState;
 
 pub(super) type Check = Result<(), String>;
 
-fn run(json: &str) -> (Report, Trace) {
+pub(super) fn run(json: &str) -> (Report, Trace) {
     Simulation::new(Scenario::from_json(json).expect("scenario")).run_traced()
 }
 
@@ -70,7 +70,7 @@ fn accepted_through(trace: &Trace, client: usize, at_us: u64, inclusive: bool) -
     accepted
 }
 
-fn ensure(condition: bool, message: impl FnOnce() -> String) -> Check {
+pub(super) fn ensure(condition: bool, message: impl FnOnce() -> String) -> Check {
     if condition { Ok(()) } else { Err(message()) }
 }
 
@@ -119,9 +119,9 @@ fn copies_since(trace: &Trace, client: usize, from_us: u64) -> u64 {
 // --- Judgment 1 (spec §1.2, §3) and the one-UPLINK-per-service rule (§6.3) ---
 
 /// Every datagram parses by spec §3 as the bandwidth compaction encodes it
-/// (the inspector applies the six UPLINK decoding rules of §3.2, ACK and
-/// STATUS with their feedback tail, §3.3 and §3.4); none of the removed
-/// requests or PushState appears (§1.2); every UPLINK has
+/// (the inspector applies UPLINK decoding rules 1-6 of §3.2, ACK and
+/// STATUS with their feedback tail, §3.3 and §3.4), and it refuses the
+/// removed requests and PushState (§1.2); every UPLINK has
 /// PUSH set (§3.2 flags bit0, "对局开始后始终置 1") unless the client left;
 /// a PROBE carries no batch and no checksum (§6.3 row 5, §6.6); and one
 /// service sends at most one UPLINK, heartbeat included (§6.3).
@@ -134,19 +134,6 @@ pub(super) fn check_wire(trace: &Trace) -> Check {
                 record.sent_ms()
             )
         })?;
-        ensure(
-            !matches!(
-                datagram.kind,
-                "SUBMIT" | "PUSH" | "PACE" | "CHECKSUM" | "PUSH_STATE"
-            ),
-            || {
-                format!(
-                    "removed message {} at {} ms (spec §1.2)",
-                    datagram.kind,
-                    record.sent_ms()
-                )
-            },
-        )?;
         match &datagram.detail {
             Detail::Uplink(uplink) => {
                 ensure(uplink.flags & FLAG_PUSH != 0, || {
@@ -376,6 +363,15 @@ fn check_copies(trace: &Trace, client: usize) -> Check {
                 continue;
             }
             if accepted_through(trace, client, due, true) >= id {
+                continue;
+            }
+            // Row 6 owes the copy to a lossy uplink only: none once the
+            // first fold (§5.4) has turned it good by the service that
+            // would send it.
+            if trace
+                .client_stats_at(client, due + 15_999)
+                .is_some_and(|stats| stats.uplink != LinkState::Lossy)
+            {
                 continue;
             }
             // One service later, give or take the client's 16 ms phase.
@@ -1346,8 +1342,11 @@ fn j11_a_lost_first_uplink_is_resent_after_one_rto() {
 
 #[test]
 fn j12_a_renewed_hop_sends_at_once_and_counts_from_zero() {
+    // 25 ms each way: the handshake's four trips bring the new hop's READY
+    // between two 16 ms services.
     let (_, trace) = run(r#"{ "name": "j12", "players": 2,
         "warmup_ms": 0, "duration_ms": 12000, "apm": 120,
+        "network": { "link": { "delay_ms": 25 } },
         "renewals": [ { "client": 1, "at_ms": 6000 } ] }"#);
     check_wire(&trace).unwrap();
     check_batch_segments(&trace).unwrap();
@@ -1361,9 +1360,11 @@ fn j12_a_renewed_hop_sends_at_once_and_counts_from_zero() {
         .into_iter()
         .find(|r| r.hop == 1)
         .expect("an UPLINK on the new hop");
-    // §4.7: in the service that switches hops, before any other condition.
-    assert!(
-        first.sent_us >= promoted && first.sent_us < promoted + 16_000,
+    // §4.7: as the READY that switches hops arrives (the transport's
+    // `drain_socket`), before any other condition.
+    assert_eq!(
+        first.sent_us,
+        promoted,
         "first new-hop UPLINK {} ms after promotion",
         ms(first.sent_us - promoted)
     );
@@ -1390,6 +1391,133 @@ fn j12_a_renewed_hop_sends_at_once_and_counts_from_zero() {
     assert!(reader.packets_by_kind.iter().sum::<u64>() <= new_hop_sent);
     assert_eq!(reader.downlink, LinkState::Good);
     assert_eq!(reader.down_loss_permille, 0);
+}
+
+#[test]
+fn j12b_dropped_renewal_ready_causes_no_blackout_or_unregistered() {
+    // Deterministic READY loss during renewal: the relay keeps the active hop
+    // alive and pushing (make-before-break), and the client retries CONFIRM
+    // after ~200 ms instead of sitting blackholed for a 992 ms handshake cycle.
+    let (report, trace) = run(r#"{ "name": "j12b", "players": 2,
+        "warmup_ms": 0, "duration_ms": 12000, "apm": 120,
+        "network": { "link": { "delay_ms": 20 } },
+        "renewals": [ { "client": 1, "at_ms": 6000 } ],
+        "drop_rules": [
+            { "direction": "down", "client": 1, "kind": "READY", "nth": 2 }
+        ] }"#);
+    check_wire(&trace).unwrap();
+    check_batch_segments(&trace).unwrap();
+    check_bitmaps(&trace, 2).unwrap();
+    check_consistency(&report, &trace, 12_000_000).unwrap();
+    let unregistered: u64 = report
+        .relay_rejects
+        .iter()
+        .filter(|(key, _)| key.starts_with("Unregistered"))
+        .map(|(_, count)| *count)
+        .sum();
+    assert_eq!(
+        unregistered, 0,
+        "make-before-break renewal must not reject old-hop traffic while READY is dropped: {:?}",
+        report.relay_rejects
+    );
+    let confirms: Vec<_> = trace
+        .of(1, Direction::Up)
+        .filter(|r| r.hop == 1 && r.kind() == "CONFIRM")
+        .collect();
+    assert_eq!(confirms.len(), 2, "expected one retried CONFIRM after dropped READY");
+    let retry_gap_ms = ms(confirms[1].sent_us - confirms[0].sent_us);
+    assert!(
+        retry_gap_ms < 300.0,
+        "retried CONFIRM should fire after ~200 ms, not 992 ms (got {retry_gap_ms:.1} ms)"
+    );
+    let hellos_hop1 = trace
+        .of(1, Direction::Up)
+        .filter(|r| r.hop == 1 && r.kind() == "HELLO")
+        .count();
+    assert_eq!(
+        hellos_hop1, 1,
+        "retried CONFIRM should reuse the cached cookie without resending HELLO"
+    );
+    assert_eq!(
+        report.clients[1].hitches, 0.0,
+        "dropped renewal READY must not hitch the active hop"
+    );
+}
+
+#[test]
+fn j12c_hop_renewal_under_packet_loss_completes_without_blackout() {
+    // 5% loss with multiple hop renewals across a 20 s run: make-before-break
+    // keeps the old hop pushing while READY is in flight or retried, so no
+    // renewal triggers Unregistered drops or client stalls.
+    let (report, trace) = run(r#"{ "name": "j12c", "players": 2,
+        "warmup_ms": 0, "duration_ms": 20000, "apm": 120, "seed": 7,
+        "network": { "link": { "delay_ms": 25, "loss": 0.05 } },
+        "renewals": [
+            { "client": 1, "at_ms": 4000 },
+            { "client": 1, "at_ms": 8000 },
+            { "client": 1, "at_ms": 12000 },
+            { "client": 1, "at_ms": 16000 }
+        ] }"#);
+    check_wire(&trace).unwrap();
+    check_batch_segments(&trace).unwrap();
+    check_bitmaps(&trace, 2).unwrap();
+    check_consistency(&report, &trace, 20_000_000).unwrap();
+    let max_hop = trace
+        .of(1, Direction::Up)
+        .map(|r| r.hop)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(max_hop, 4, "all four renewals must promote under 5% loss");
+    let unregistered: u64 = report
+        .relay_rejects
+        .iter()
+        .filter(|(key, _)| key.starts_with("Unregistered"))
+        .map(|(_, count)| *count)
+        .sum();
+    assert_eq!(
+        unregistered, 0,
+        "make-before-break renewal must not park the old hop before cutover: {:?}",
+        report.relay_rejects
+    );
+}
+
+#[test]
+fn j12d_high_rtt_renewal_completes_without_premature_retries_or_malformed_challenges() {
+    // Intercontinental link (~280 ms RTT): RTT-aware renewal retry must wait
+    // past the measured RTT instead of firing at 200 ms and rejecting the
+    // returning CHALLENGE or sending a redundant CONFIRM.
+    let (report, trace) = run(r#"{ "name": "j12d", "players": 2,
+        "warmup_ms": 2000, "duration_ms": 12000, "apm": 60,
+        "network": { "link": { "delay_ms": 140 } },
+        "renewals": [ { "client": 1, "at_ms": 6000 } ] }"#);
+    check_wire(&trace).unwrap();
+    check_batch_segments(&trace).unwrap();
+    check_bitmaps(&trace, 2).unwrap();
+    check_consistency(&report, &trace, 14_000_000).unwrap();
+    assert_eq!(report.malformed, 0, "no CHALLENGE may be rejected as malformed");
+    assert_eq!(
+        trace
+            .of(1, Direction::Up)
+            .filter(|r| r.hop == 1 && r.kind() == "HELLO")
+            .count(),
+        1,
+        "RTT-aware timer must not resend HELLO before 280 ms CHALLENGE returns"
+    );
+    assert_eq!(
+        trace
+            .of(1, Direction::Up)
+            .filter(|r| r.hop == 1 && r.kind() == "CONFIRM")
+            .count(),
+        1,
+        "RTT-aware timer must not resend CONFIRM before 280 ms READY returns"
+    );
+    // At 280 ms RTT (> 2 * 66.7 ms turns), the client's 1-RTT cutover from the
+    // old session to the new session's first push accounts for at most 1 hitch.
+    assert!(
+        report.clients[1].hitches <= 1.0,
+        "unexpected extra hitches during 280 ms RTT renewal: {}",
+        report.clients[1].hitches
+    );
 }
 
 // --- Judgment 13 (spec §3.2 flags bit3, §11 row 9) ---
@@ -1525,7 +1653,7 @@ fn j14_every_client_runs_the_relays_stream() {
     check_consistency(&report, &trace, 20_000_000).unwrap();
 }
 
-// --- CI smoke tests (e2e-plan §2.5): short runs, judgments and bounds ---
+// --- CI smoke tests: short runs, judgments and bounds ---
 
 fn group_down(report: &Report, kind: &str) -> f64 {
     report.groups[0]
@@ -1670,9 +1798,25 @@ fn j09_a_ping_ends_the_readers_offline_state() {
         .min_by_key(|r| r.arrived_us())
         .expect("a datagram after the outage");
     assert_eq!(first.kind(), "PING", "the scenario's first datagram back");
+    // As the relay's next pass, on a later whole millisecond, records it,
+    // with no other datagram of the client before it.
     let arrived = first.arrived_us().unwrap();
-    let reader = trace.reader_stats_at(1, arrived).expect("reader stats");
-    assert_ne!(reader.downlink, LinkState::Offline, "at {} ms", ms(arrived));
+    let pass = (arrived / 1000 + 1) * 1000;
+    let before_pass = trace
+        .of(1, Direction::Up)
+        .filter(|r| {
+            r.arrived_us()
+                .is_some_and(|at| (arrived..=pass).contains(&at))
+        })
+        .count();
+    assert_eq!(
+        before_pass,
+        1,
+        "only the PING reaches the relay by {} ms",
+        ms(pass)
+    );
+    let reader = trace.reader_stats_at(1, pass).expect("reader stats");
+    assert_ne!(reader.downlink, LinkState::Offline, "at {} ms", ms(pass));
 }
 
 // --- Downlink jitter (spec §4.8, §5.4, §7.2, §7.5, §13.2) ---
@@ -1815,9 +1959,14 @@ fn baseline_scenario(file: &str, name: &str, seed: u64) -> Scenario {
     scenario
 }
 
+/// RTT 200 ms ± 50 ms jitter, no loss (spec §13.2). §7.2: a reader with
+/// large jitter is either Good and JITTERY or, when reordering reads as
+/// loss (§7.2's note), Lossy; both get repeats and K >= 2. Judged from the
+/// first JITTERY UPLINK reaching the relay after the initial lossy state
+/// (§5.4), since JITTERY needs 16 samples (§4.8): every reader snapshot
+/// from then on is one of the two, and every second of it adds repeats.
 #[test]
-fn jt1_a_jittery_good_link_gets_repeats_and_two_deep_piggyback() {
-    // RTT 200 ms ± 50 ms jitter, no loss (spec §13.2).
+fn jt1_a_jittery_reader_gets_repeats_and_two_deep_piggyback() {
     let (_, trace) = run(r#"{ "name": "jt1", "players": 2,
         "warmup_ms": 0, "duration_ms": 30000, "apm": 60,
         "groups": [ { "label": "jittery", "first": 1, "last": 1,
@@ -1828,40 +1977,6 @@ fn jt1_a_jittery_good_link_gets_repeats_and_two_deep_piggyback() {
         !check_jitter(&trace, 0, 30).unwrap(),
         "the steady client was JITTERY"
     );
-    // §7.2: a Good and JITTERY reader gets K = 2. (That it stays Good is
-    // jt1b.)
-    let ups = uplinks(&trace, 1);
-    for (at, c, stats) in &trace.reader_stats {
-        if *c != 1 || !stats.subscribed {
-            continue;
-        }
-        let jittery = ups
-            .iter()
-            .filter(|r| r.arrived_us().is_some_and(|arrived| arrived <= *at))
-            .max_by_key(|r| r.arrived_us())
-            .is_some_and(|r| r.uplink().unwrap().link & 8 != 0);
-        if jittery && stats.downlink == LinkState::Good {
-            assert_eq!(stats.piggyback_depth, 2, "at {} ms", ms(*at));
-        }
-    }
-    // §7.5: repeats go to it, and only while lossy or jittery.
-    assert!(trace.reader_stats_at(1, u64::MAX).unwrap().packets_by_kind[2] > 0);
-    check_repeats_only_when_lossy(&trace, 0).unwrap();
-    check_repeats_only_when_lossy(&trace, 1).unwrap();
-}
-
-/// §7.2: a reader with large jitter is either Good and JITTERY or, when
-/// reordering reads as loss (§7.2's note), Lossy; both get repeats and
-/// K >= 2. Judged from the first JITTERY UPLINK reaching the relay after
-/// the initial lossy state (§5.4), since JITTERY needs 16 samples (§4.8):
-/// every reader snapshot from then on is one of the two, and every second
-/// of it adds repeats.
-#[test]
-fn jt1b_a_jittery_reader_is_jittery_good_or_lossy_with_repeats() {
-    let (_, trace) = run(r#"{ "name": "jt1", "players": 2,
-        "warmup_ms": 0, "duration_ms": 30000, "apm": 60,
-        "groups": [ { "label": "jittery", "first": 1, "last": 1,
-            "network": { "link": { "delay_ms": 100, "jitter_ms": 50 } } } ] }"#);
     let ups = uplinks(&trace, 1);
     let jittery_at = |at: u64| {
         ups.iter()
@@ -1869,6 +1984,12 @@ fn jt1b_a_jittery_reader_is_jittery_good_or_lossy_with_repeats() {
             .max_by_key(|r| r.arrived_us())
             .is_some_and(|r| r.uplink().unwrap().link & 8 != 0)
     };
+    // §7.2: a Good and JITTERY reader gets K = 2.
+    for (at, c, stats) in &trace.reader_stats {
+        if *c == 1 && stats.subscribed && jittery_at(*at) && stats.downlink == LinkState::Good {
+            assert_eq!(stats.piggyback_depth, 2, "at {} ms", ms(*at));
+        }
+    }
     let first_jittery = ups
         .iter()
         .filter(|r| r.uplink().unwrap().link & 8 != 0)
@@ -1897,13 +2018,16 @@ fn jt1b_a_jittery_reader_is_jittery_good_or_lossy_with_repeats() {
             other => panic!("{other:?} at {} ms", ms(*at)),
         }
     }
+    // §7.5: repeats go to it every second, and only while lossy or
+    // jittery.
+    let repeats = |t: u64| {
+        trace
+            .reader_stats_at(1, t)
+            .map_or(0, |s| s.packets_by_kind[2])
+    };
+    assert!(repeats(u64::MAX) > 0);
     let mut second = from;
     while second + 1_000_000 <= end {
-        let repeats = |t: u64| {
-            trace
-                .reader_stats_at(1, t)
-                .map_or(0, |s| s.packets_by_kind[2])
-        };
         assert!(
             repeats(second + 1_000_000) > repeats(second),
             "no repeat in the second from {} ms",
@@ -1911,6 +2035,8 @@ fn jt1b_a_jittery_reader_is_jittery_good_or_lossy_with_repeats() {
         );
         second += 1_000_000;
     }
+    check_repeats_only_when_lossy(&trace, 0).unwrap();
+    check_repeats_only_when_lossy(&trace, 1).unwrap();
 }
 
 #[test]

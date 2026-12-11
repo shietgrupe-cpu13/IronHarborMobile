@@ -5,6 +5,17 @@
 //! Theme catalog scan `7207F0` stores the resulting whole seconds. Its IMA rate
 //! is deliberately different from both the WAV average rate and playback length.
 
+// Outside data reaches this module: it refuses bad input, never panics.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable
+    )
+)]
+
 use std::ops::Range;
 
 use crate::assets::ima_adpcm::ImaBlockDecoder;
@@ -16,7 +27,7 @@ pub struct WavFile<'a> {
     pub sample_rate: u32,
     pub block_align: u16,
     pub bits_per_sample: u16,
-    pub(crate) declared_data_len: u32,
+    pub declared_data_len: u32,
     pub data: &'a [u8],
     /// File offset of `data`.
     data_start: usize,

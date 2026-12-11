@@ -16,7 +16,7 @@ use crate::app::types::{CursorFeedbackKind, CursorId};
 use crate::headless_scenario::HeadlessScenario;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::world::Simulation;
-use crate::sim::world::bridge_test_evidence;
+use crate::headless_scenario::bridge_test_evidence;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 
@@ -85,6 +85,7 @@ fn resolve_hut_orders(
         crate::app::input::context_order::OrderModifier::Normal,
         false,
         false,
+        &mut Default::default(),
     );
     // The executed caller proves identical action for self/allied/hostile.
     // Check every relation golden, avoiding an invented expected-action formula.

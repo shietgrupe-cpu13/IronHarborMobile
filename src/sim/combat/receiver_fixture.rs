@@ -6,6 +6,8 @@ use crate::map::houses::HouseAllianceMap;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::Simulation;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::set_next_stable_object_id_for_test;
 use std::collections::BTreeMap;
 
 thread_local! {
@@ -74,7 +76,7 @@ struct BuildingFireStub {
     calls: Vec<(u64, BuildingShot, i32)>,
 }
 
-pub(crate) fn with_building_fire_stub<T>(
+pub fn with_building_fire_stub<T>(
     rearm: Option<i32>,
     run: impl FnOnce() -> T,
 ) -> (T, Vec<(u64, BuildingShot, i32)>) {
@@ -119,6 +121,7 @@ pub(crate) fn substitute_building_fire(
                 .entities
                 .get_mut(id)
                 .unwrap()
+                .seldom
                 .rearm_timer
                 .start(session.binary_frame() as i32, rof);
         }
@@ -147,15 +150,29 @@ pub(crate) fn trace_fire_visits<T>(run: impl FnOnce() -> T) -> (T, Vec<serde_jso
     (result, trace)
 }
 
+/// Whether a test comparison currently has a fire-visit trace observer installed.
+pub(crate) fn is_observing_fire_visit() -> bool {
+    FIRE_VISIT_TRACE.with_borrow(|trace| trace.is_some())
+}
+
 /// Snapshot only when a comparison installed the observer. Ordinary tests and
 /// the production build pay no actor-serialization or RNG-copy cost.
 pub(crate) fn observe_fire_visit(world: &Simulation, id: u64, phase: &str) {
     FIRE_VISIT_TRACE.with_borrow_mut(|trace| {
         if let Some(observations) = trace {
+            let actor = world.substrate.entities.get(id).cloned().map(|mut entity| {
+                let owed = world.substrate.entities.owed_visits(id);
+                if owed != 0 {
+                    entity.settle_sleep(owed);
+                }
+                entity
+            });
             observations.push(serde_json::json!({
                 "phase": phase,
                 "id": id,
-                "actor": world.substrate.entities.get(id),
+                "actor": actor,
+                "passive_scan": world.substrate.entities.passive_scan(id),
+                "stage": world.substrate.entities.stage(id),
                 "rng_streams": {
                     "main": world.main_rng.native_state_hex(),
                     "scenario": world.scenario_rng.native_state_hex(),
@@ -172,7 +189,7 @@ pub(crate) fn observe_fire_visit(world: &Simulation, id: u64, phase: &str) {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct BaseDefenseResponseTraceEntry {
+pub struct BaseDefenseResponseTraceEntry {
     pub(crate) site: BaseDefenseResponseCallSite,
     pub(crate) victim_id: u64,
     pub(crate) health: i32,
@@ -180,7 +197,7 @@ pub(crate) struct BaseDefenseResponseTraceEntry {
 }
 
 #[derive(Default)]
-pub(crate) struct FixtureTrace {
+pub struct FixtureTrace {
     pub(crate) entries: Vec<BaseDefenseResponseTraceEntry>,
     pub(crate) constructed_anims: Vec<ConstructedAnimObservation>,
 }
@@ -206,7 +223,7 @@ fn constructed_anims(world: &Simulation) -> Vec<ConstructedAnimObservation> {
 }
 
 /// Fixture omissions, never serialized or installed on a returned world.
-pub(crate) struct FixturePolicy {
+pub struct FixturePolicy {
     pub(crate) current_tick: u64,
     pub(crate) require_playfield_membership: bool,
     pub(crate) fog_enabled: bool,
@@ -223,7 +240,7 @@ pub(crate) struct FixturePolicy {
     pub(crate) admitted_spawns: Vec<(u64, bool, crate::sim::projectile::ProjectileSpawn)>,
 }
 
-/// A world copy (the presentation frame, docs/sim-thread.md) never runs a
+/// A world copy (the presentation frame, docs/en/sim-thread.md) never runs a
 /// fixture frame: it keeps the policy and starts with no observations.
 impl Clone for FixturePolicy {
     fn clone(&self) -> Self {
@@ -287,17 +304,20 @@ fn with_world<R>(
         .last()
         .map_or(1, |&id| id + 1)
         .max(world.next_stable_object_id());
-    world.set_next_stable_object_id_for_test(next_stable_object_id);
+    set_next_stable_object_id_for_test(
+        &mut world.substrate.next_stable_object_id,
+        next_stable_object_id,
+    );
     world.interner = std::mem::take(interner);
     if let Some(houses) = houses.as_deref_mut() {
         world.houses = std::mem::take(houses);
     }
     if let Some(rng) = main_rng.as_deref() {
-        world.main_rng = rng.clone().into();
+        world.main_rng = rng.clone();
     }
     world.scenario_rng = scenario_rng.clone();
-    world.overlay_grid = overlay_grid.as_deref().cloned();
-    world.resolved_terrain = terrain.as_deref().cloned();
+    world.map.overlay_grid = overlay_grid.as_deref().cloned();
+    world.map.resolved_terrain = terrain.as_deref().cloned();
     if let Some(events) = sound_sink.as_deref_mut() {
         world.sound_events.emit_all(std::mem::take(events));
     }
@@ -361,14 +381,17 @@ fn with_world<R>(
         *houses = world.houses;
     }
     if let Some(rng) = main_rng {
-        *rng = world.main_rng.into_rng_for_test();
+        *rng = world.main_rng;
     }
     *scenario_rng = world.scenario_rng;
     if let Some(grid) = overlay_grid {
-        *grid = world.overlay_grid.expect("supplied overlay retained");
+        *grid = world.map.overlay_grid.expect("supplied overlay retained");
     }
     if let Some(grid) = terrain {
-        *grid = world.resolved_terrain.expect("supplied terrain retained");
+        *grid = world
+            .map
+            .resolved_terrain
+            .expect("supplied terrain retained");
     }
     if let Some(events) = sound_sink {
         *events = world.sound_events.take_for_test();
@@ -401,7 +424,7 @@ impl combat_aoe::AoECellPrelude for DeferredCellPrelude<'_> {
     }
 }
 
-pub(crate) fn tick_combat(
+pub fn tick_combat(
     entities: &mut EntityStore,
     occupancy: &mut OccupancyGrid,
     rules: &RuleSet,
@@ -433,7 +456,7 @@ pub(crate) fn tick_combat(
     )
 }
 
-pub(crate) fn tick_combat_with_fog(
+pub fn tick_combat_with_fog(
     entities: &mut EntityStore,
     occupancy: &mut OccupancyGrid,
     rules: &RuleSet,
@@ -483,7 +506,7 @@ pub(crate) fn tick_combat_with_fog(
     )
 }
 
-pub(crate) fn tick_combat_with_fog_and_main_rng(
+pub fn tick_combat_with_fog_and_main_rng(
     entities: &mut EntityStore,
     occupancy: &mut OccupancyGrid,
     rules: &RuleSet,
@@ -539,7 +562,7 @@ pub(crate) fn tick_combat_with_fog_and_main_rng(
     )
 }
 
-pub(crate) fn commit_damage_events(
+pub fn commit_damage_events(
     damage_events: &[EntityDamageEvent],
     entities: &mut EntityStore,
     occupancy: &mut OccupancyGrid,
@@ -578,19 +601,22 @@ pub(crate) fn commit_damage_events(
             *world.house_alliances_mut_for_test() = alliances.clone();
             world.receiver_fixture.as_mut().unwrap().current_tick = current_tick;
             world.session.set_binary_frame_for_test(current_tick as u32);
-            world_receiver::commit_entities(
+            let mut pings = Vec::new();
+            let effects = world_receiver::commit_entities(
                 world,
                 run,
                 damage_events,
                 None,
                 rules,
                 overlay_registry,
-            )
+                &mut pings,
+            );
+            (effects, pings)
         },
     )
 }
 
-pub(crate) fn commit_area_damage_receivers(
+pub fn commit_area_damage_receivers(
     receivers: &[combat_aoe::AreaDamageReceiver],
     entities: &mut EntityStore,
     occupancy: &mut OccupancyGrid,
@@ -630,12 +656,21 @@ pub(crate) fn commit_area_damage_receivers(
             *world.house_alliances_mut_for_test() = alliances.clone();
             world.receiver_fixture.as_mut().unwrap().current_tick = current_tick;
             world.session.set_binary_frame_for_test(current_tick as u32);
-            world_receiver::commit_area(world, run, receivers, rules, overlay_registry)
+            let mut pings = Vec::new();
+            let effects = world_receiver::commit_area(
+                world,
+                run,
+                receivers,
+                rules,
+                overlay_registry,
+                &mut pings,
+            );
+            (effects, pings)
         },
     )
 }
 
-pub(crate) fn handle_entity_deaths(
+pub fn handle_entity_deaths(
     entities: &mut EntityStore,
     occupancy: &mut OccupancyGrid,
     rules: &RuleSet,
@@ -689,7 +724,7 @@ pub(crate) fn handle_entity_deaths(
     )
 }
 
-pub(crate) fn emit_projectile_detonations(
+pub fn emit_projectile_detonations(
     detonations: &[ProjectileDetonation],
     entities: &mut EntityStore,
     occupancy: &OccupancyGrid,
@@ -731,7 +766,7 @@ pub(crate) fn emit_projectile_detonations(
                 world.terrain_objects = view.store.clone();
             }
             *world.house_alliances_mut_for_test() = house_alliances.clone();
-            world.bridge_state = bridge_state.cloned();
+            world.map.bridge_state = bridge_state.cloned();
             world_receiver::commit_projectile_detonations_inline(
                 world,
                 run,
@@ -745,7 +780,7 @@ pub(crate) fn emit_projectile_detonations(
     )
 }
 
-pub(crate) fn resolve_attacker_fire(
+pub fn resolve_attacker_fire(
     snap: &AttackerSnapshot,
     entities: &mut EntityStore,
     rules: &RuleSet,
@@ -803,7 +838,7 @@ pub(crate) fn resolve_attacker_fire(
                 binary_frame,
                 has_active_wave,
                 out,
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             );
         },
     )
@@ -859,7 +894,7 @@ pub(crate) fn tick_combat_with_fog_and_main_rng_with_terrain_area(
             world.session.set_no_damage_for_test(scenario_no_damage);
             world.session.set_binary_frame_for_test(binary_frame);
             *world.power_states.map_mut_for_test() = power_states.clone();
-            world.bridge_state = bridge_state.cloned();
+            world.map.bridge_state = bridge_state.cloned();
             if let Some(fog) = fog {
                 world.fog = fog.clone();
             }
@@ -871,7 +906,7 @@ pub(crate) fn tick_combat_with_fog_and_main_rng_with_terrain_area(
                 .unwrap()
                 .require_playfield_membership = require_playfield_membership;
             for &owner in active_wave_owners {
-                world.link_active_wave_for_test(owner, 0);
+                world.active_wave_links.link(owner, 0);
             }
             if let Some(radiation) = radiation.as_deref() {
                 world.radiation = radiation.clone();
@@ -925,7 +960,7 @@ pub(crate) fn tick_combat_with_fog_and_main_rng_with_terrain_area(
                 first_tail_id,
                 rules,
                 overlay_registry,
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             );
             for (mut effects, under_attack_events) in
                 std::mem::take(&mut world.receiver_fixture.as_mut().unwrap().tail_effects)
@@ -947,7 +982,7 @@ pub(crate) fn tick_combat_with_fog_and_main_rng_with_terrain_area(
                             binary_frame,
                             &world.session.theater(),
                             rules,
-                            world.resolved_terrain.as_ref(),
+                            world.map.resolved_terrain.as_ref(),
                             &mut world.lighting_sources,
                         );
                     }

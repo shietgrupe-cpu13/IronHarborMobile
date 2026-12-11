@@ -230,10 +230,11 @@ pub fn object_height_in_query(
     on_bridge: bool,
     cells: Option<&crate::map::resolved_terrain::NativeCellQuery<'_>>,
 ) -> i32 {
-    let ground = cells
-        .and_then(|cells| super::ground_pose::query_ground_height(cells, coord).ok())
-        .unwrap_or(0);
-    super::ground_pose::height_at_z(coord.z, ground, on_bridge)
+    match cells.and_then(|cells| super::ground_pose::query_surface_z(cells, coord, on_bridge).ok())
+    {
+        Some(surface) => coord.z.wrapping_sub(surface),
+        None => super::ground_pose::height_at_z(coord.z, 0, on_bridge),
+    }
 }
 
 /// Object virtual+50 /5F6B60. A marked grounded object is low; an unmarked
@@ -265,7 +266,7 @@ pub(crate) fn is_low_flying_in_query(
 /// missile aircraft ask their Rocket interface+80 instead of Mark/GetHeight.
 /// Existing native comparisons: tools/spatial_oracle/foot_neighbors and
 /// object_flight_height. Missing Rules context cannot dispatch named types.
-pub(crate) fn is_high_flying(
+pub fn is_high_flying(
     entity: &crate::sim::game_entity::GameEntity,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     rules_context: Option<(
@@ -300,14 +301,48 @@ fn query_flight_predicate(
     high: bool,
 ) -> bool {
     if let Some(moving) = missile_flight_override(entity, rules_context) {
+        return moving == high;
+    }
+    if !entity.lifecycle.cell_marked() {
+        return false;
+    }
+    // Fast path: when exact Z is in `[0, HIGH_FLIGHT_THRESHOLD_LEPTONS)`, off a
+    // bridge, on a grid whose signed cell levels are all non-negative (so any
+    // real cell's ground height is >= 0), and `find_world` confirms a real cell
+    // (so `lookup_world` would not stamp `SharedCellDummy`), `z - surface <= z
+    // < HIGH_FLIGHT_THRESHOLD_LEPTONS` holds without loading the cell array.
+    if let Some(z) = entity.position.exact_z_leptons()
+        && (0..crate::util::lepton::HIGH_FLIGHT_THRESHOLD_LEPTONS as i32).contains(&z)
+        && !entity.on_bridge()
+        && let Some(cells) = cells
+        && cells.terrain().level_span_min() >= 0
+    {
+        let xy = super::ground_pose::position_world_xy(&entity.position);
+        if cells.find_world(xy[0], xy[1]).is_some() {
+            return !high;
+        }
+    }
+    let height = queried_flight_height(entity, cells);
+    (height >= crate::util::lepton::HIGH_FLIGHT_THRESHOLD_LEPTONS as i32) == high
+}
+
+/// [`is_high_flying_in_query`] (`high`) or [`is_low_flying_in_query`] with
+/// the height [`queried_flight_height`] gives from `height`, which runs only
+/// when the predicate reads it: a caller asking again may keep the height.
+pub(crate) fn flight_predicate_with(
+    entity: &crate::sim::game_entity::GameEntity,
+    rules_context: Option<(
+        &crate::rules::ruleset::RuleSet,
+        &crate::sim::intern::StringInterner,
+    )>,
+    high: bool,
+    height: impl FnOnce() -> i32,
+) -> bool {
+    if let Some(moving) = missile_flight_override(entity, rules_context) {
         // Aircraft41B920 returns moving; Aircraft41B980 returns !moving.
         return moving == high;
     }
-    object_flight_predicate(
-        entity.lifecycle.cell_marked(),
-        || queried_flight_height(entity, cells),
-        high,
-    )
+    object_flight_predicate(entity.lifecycle.cell_marked(), height, high)
 }
 
 /// Shared Object virtual+50/+54 (5F6B60/5F6B90), after class overrides.
@@ -328,6 +363,10 @@ fn missile_flight_override(
 ) -> Option<bool> {
     if entity.category() == EntityCategory::Aircraft
         && rules_context.is_some_and(|(rules, interner)| {
+            // By name: the rules hold `V3RocketType=` and `DMislType=` as
+            // names, and `interner.get` would cost a hash probe each. A
+            // case-insensitive compare tests the lengths first, so for most
+            // aircraft this is two length compares.
             let name = interner.resolve(entity.type_ref());
             name.eq_ignore_ascii_case(&rules.missile_spawn.v3.type_name)
                 || name.eq_ignore_ascii_case(&rules.missile_spawn.dmisl.type_name)
@@ -380,16 +419,18 @@ pub(crate) fn update_fly_height(
 ) -> super::fly_height::HeightOutput {
     let xy = super::ground_pose::position_world_xy(&entity.position);
     let ground_z = super::ground_pose::ground_surface_z_at(xy, false, terrain, None).unwrap_or(0);
-    let structural_bridge = terrain.is_some_and(|grid| {
-        let cell = grid.native_cell_identity(((xy[0] / 256) as i16, (xy[1] / 256) as i16));
-        grid.native_cell_flags(cell) & 0x100 != 0
+    let bridge_deck_z = terrain.and_then(|grid| {
+        let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(grid);
+        let cell = cells.lookup_world(xy[0], xy[1]);
+        (cells.flags(cell) & crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL != 0)
+            .then(|| super::ground_pose::deck_surface_z(&cells, cell, ground_z))
     });
     let object =
         rules_context.and_then(|(rules, interner)| interner.object_type(entity.type_ref(), rules));
     let flight_level = type_flight_level(entity, rules_context);
     let has_passenger = entity.category() == crate::map::entities::EntityCategory::Aircraft
         && entity
-            .passenger_role
+            .passenger_role()
             .cargo()
             .is_some_and(|cargo| cargo.count() != 0);
     let world_z = super::ground_pose::object_world_z_leptons(entity, terrain);
@@ -405,7 +446,7 @@ pub(crate) fn update_fly_height(
             world_z,
             ground_z,
             on_bridge,
-            structural_bridge,
+            bridge_deck_z,
             health: entity.health.current(),
             has_passenger,
             is_dropship: object.is_some_and(|o| o.is_dropship),
@@ -422,6 +463,17 @@ pub(crate) fn update_fly_height(
     output
 }
 
+/// Fly `+0x34`: the Fly holds a move request. MoveTo sets it; only a
+/// landing at its destination (`0x004CEF5F`) and Stop clear it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fly_moving(entity: &crate::sim::game_entity::GameEntity) -> bool {
+    entity
+        .locomotor
+        .as_ref()
+        .and_then(|locomotor| locomotor.fly_runtime())
+        .is_some_and(crate::sim::movement::fly_height::FlyRuntime::moving)
+}
+
 #[cfg(all(test, any(tests_sim_movement, tests_sim_a_b)))]
 pub(crate) mod tests {
     use super::*;
@@ -430,14 +482,29 @@ pub(crate) mod tests {
     use crate::sim::movement::locomotor::{AirMovePhase, LocomotorState};
     use crate::util::fixed_math::SIM_ONE;
 
-    /// Fly `+0x34`: the Fly holds a move request. MoveTo sets it; only a
-    /// landing at its destination (`0x004CEF5F`) and Stop clear it.
-    pub(crate) fn fly_moving(entity: &GameEntity) -> bool {
-        entity
-            .locomotor
-            .as_ref()
-            .and_then(|locomotor| locomotor.fly_runtime())
-            .is_some_and(crate::sim::movement::fly_height::FlyRuntime::moving)
+    #[test]
+    fn unit_over_a_depressed_lane_is_grounded_on_the_bridge() {
+        use crate::map::bridge_facts::{BridgeFlagStamp, BridgeStampFamily};
+        use crate::map::resolved_terrain::{NativeCellQuery, test_flat_cell, test_grid};
+
+        let mut terrain = test_grid(12, 12, |x, y| {
+            let mut cell = test_flat_cell(x, y);
+            cell.level = if (x, y) == (6, 7) { 0 } else { 4 };
+            cell
+        });
+        terrain.apply_runtime_bridge_mark_stamp(
+            BridgeFlagStamp::new((6, 6), 0, true),
+            BridgeStampFamily::Nesw,
+        );
+        let cells = NativeCellQuery::canonical(&terrain);
+        let point = DriveCoord {
+            x: 6 * 256 + 128,
+            y: 7 * 256 + 128,
+            z: 832,
+        };
+        let height = || object_height_in_query(point, true, Some(&cells));
+        assert_eq!(height(), 0);
+        assert!(!object_flight_predicate(true, height, true));
     }
 
     #[test]
@@ -453,7 +520,7 @@ pub(crate) mod tests {
             &sim.session,
             &mut sim.substrate,
             &mut sim.sound_events,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             1,
             crate::sim::movement::target_cell_coord(20, 15, None),
             None,
@@ -476,7 +543,7 @@ pub(crate) mod tests {
         // Should trigger ascending.
         let loco = e.locomotor.as_ref().expect("has loco");
         assert_eq!(
-            loco.air_phase(current_fly_height(e, sim.resolved_terrain.as_ref())),
+            loco.air_phase(current_fly_height(e, sim.map.resolved_terrain.as_ref())),
             AirMovePhase::Ascending
         );
     }
@@ -507,8 +574,7 @@ pub(crate) mod tests {
             id,
             Some(crate::sim::components::NavTargetRef::cell(20, 15)),
             &rules,
-            None,
-            crate::sim::world::FrameEffects::default(),
+            &mut crate::sim::world::FrameEffects::default(),
         )
         .expect("the Unit setter takes the cell");
 
@@ -540,7 +606,7 @@ pub(crate) mod tests {
             e.locomotor
                 .as_ref()
                 .unwrap()
-                .air_phase(current_fly_height(e, sim.resolved_terrain.as_ref())),
+                .air_phase(current_fly_height(e, sim.map.resolved_terrain.as_ref())),
             AirMovePhase::Landed
         );
     }
@@ -558,7 +624,7 @@ pub(crate) mod tests {
             &sim.session,
             &mut sim.substrate,
             &mut sim.sound_events,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             1,
             crate::sim::movement::target_cell_coord(10, 10, None),
             None,

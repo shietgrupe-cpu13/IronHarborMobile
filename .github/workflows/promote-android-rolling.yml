@@ -1,0 +1,261 @@
+name: Promote Android testing to nightly
+
+# Dual rolling-release policy: `testing` receives every verified development
+# APK automatically; `nightly` is only ever the exact APK the owner validated
+# on a real Android device. This workflow promotes those bytes, it never
+# rebuilds them.
+#
+# Dispatch it with the APK SHA-256 and source revision shown on the testing
+# release. Promotion is the owner's approval act.
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved_apk_sha256:
+        description: "APK SHA-256 from the testing release that was validated on the device"
+        required: true
+        type: string
+      approved_source_sha:
+        description: "Fork revision (source_sha) in that testing build's manifest"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  # Shared with the testing publish job: testing and nightly never mutate at
+  # the same time.
+  group: rolling-publish-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote exactly the approved APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.ANDROID_RELEASE_GITHUB_TOKEN || github.token }}
+      APPROVED_APK_SHA256: ${{ inputs.approved_apk_sha256 }}
+      APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+    steps:
+      - name: Download and verify the testing release
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/testing"
+          mkdir -p "$dir"
+          gh release download testing --repo "$GITHUB_REPOSITORY" \
+            --pattern "IronHarborMobile.testing.apk" \
+            --pattern build-manifest.txt \
+            --pattern SHA256SUMS.txt --dir "$dir"
+          apk="$dir/IronHarborMobile.testing.apk"
+          test -s "$apk"
+          apk_sha="$(sha256sum "$apk" | cut -d ' ' -f1)"
+          manifest="$dir/build-manifest.txt"
+          manifest_sha="$(sed -n 's/^apk_sha256=//p' "$manifest")"
+          source_sha="$(sed -n 's/^source_sha=//p' "$manifest")"
+          version_code="$(sed -n 's/^version_code=//p' "$manifest")"
+          build_type="$(sed -n 's/^build_type=//p' "$manifest")"
+          if [[ "$build_type" == release ]]; then
+            echo "::error::A stable release is not promoted through the testing rolling release"
+            exit 1
+          fi
+          if [[ "$apk_sha" != "$APPROVED_APK_SHA256" ]]; then
+            echo "::error::The testing APK is $apk_sha, not the approved $APPROVED_APK_SHA256"
+            exit 1
+          fi
+          if [[ "$manifest_sha" != "$apk_sha" ]]; then
+            echo "::error::The testing manifest says '$manifest_sha', the APK is '$apk_sha'"
+            exit 1
+          fi
+          if [[ "$source_sha" != "$APPROVED_SOURCE_SHA" ]]; then
+            echo "::error::The testing manifest source is $source_sha, not the approved $APPROVED_SOURCE_SHA"
+            exit 1
+          fi
+          if ! [[ "$version_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::The testing manifest has no numeric version code"
+            exit 1
+          fi
+          if ! grep -Fq "$apk_sha" "$dir/SHA256SUMS.txt"; then
+            echo "::error::SHA256SUMS.txt does not name the testing APK digest"
+            exit 1
+          fi
+          # The testing APK must have come from a successful Android workflow
+          # for this source; a failed, cancelled or incomplete build is never
+          # promoted.
+          runs="$(gh run list --repo "$GITHUB_REPOSITORY" --commit "$source_sha" \
+            --workflow sync-upstream-android.yml --status success --limit 1 \
+            --json databaseId --jq 'length')"
+          if [[ "$runs" -lt 1 ]]; then
+            echo "::error::No successful Android workflow run exists for source $source_sha"
+            exit 1
+          fi
+          {
+            echo "apk_sha=$apk_sha"
+            echo "source_sha=$source_sha"
+            echo "version_code=$version_code"
+            echo "version_name=$(sed -n 's/^version_name=//p' "$manifest")"
+            echo "build_type=$build_type"
+            echo "build_label=$(sed -n 's/^build_label=//p' "$manifest")"
+            echo "upstream_sha=$(sed -n 's/^upstream_sha=//p' "$manifest")"
+          } >> "$GITHUB_ENV"
+
+      - name: Enforce the monotonic nightly guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view nightly --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "No nightly yet; the approved testing build may create it."
+            exit 0
+          fi
+          probe="$(mktemp -d)"
+          if ! gh release download nightly --repo "$GITHUB_REPOSITORY" \
+            --pattern build-manifest.txt --dir "$probe"; then
+            echo "::error::The nightly exists but its manifest cannot be read; refusing to promote"
+            exit 1
+          fi
+          current_code="$(sed -n 's/^version_code=//p' "$probe/build-manifest.txt" | tr -d '\r')"
+          current_sha="$(sed -n 's/^source_sha=//p' "$probe/build-manifest.txt" | tr -d '\r')"
+          rm -rf "$probe"
+          if ! [[ "$current_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::The nightly manifest has no numeric version code; refusing to promote"
+            exit 1
+          fi
+          if (( version_code < current_code )); then
+            echo "::error::Refusing to promote versionCode $version_code over the nightly's $current_code"
+            exit 1
+          fi
+          if (( version_code == current_code )) && [[ "$current_sha" != "$source_sha" ]]; then
+            published_date="$(gh api "repos/$GITHUB_REPOSITORY/commits/$current_sha" --jq .commit.committer.date 2>/dev/null || true)"
+            candidate_date="$(gh api "repos/$GITHUB_REPOSITORY/commits/$source_sha" --jq .commit.committer.date 2>/dev/null || true)"
+            if [[ -z "$published_date" || -z "$candidate_date" ]]; then
+              echo "::error::Cannot order sources $current_sha and $source_sha; refusing to promote"
+              exit 1
+            fi
+            if [[ "$candidate_date" < "$published_date" ]]; then
+              echo "::error::Refusing to promote older source $source_sha over the nightly's $current_sha"
+              exit 1
+            fi
+          fi
+
+      - name: Upload the exact approved APK to nightly
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$RUNNER_TEMP/testing/IronHarborMobile.testing.apk"
+          final_name="IronHarborMobile.nightly.apk"
+          apk_digest="sha256:$apk_sha"
+          title="IronHarbor Nightly (${build_label} ${build_type})"
+          notes="$RUNNER_TEMP/nightly-release-notes.md"
+          mkdir -p "$RUNNER_TEMP/promotion"
+          # Metadata keeps the testing build's source facts and records the
+          # promotion; the APK bytes are untouched.
+          cp "$RUNNER_TEMP/testing/build-manifest.txt" "$RUNNER_TEMP/promotion/build-manifest.txt"
+          {
+            echo "promoted_from=testing"
+            echo "promoted_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "promoted_by=${GITHUB_ACTOR}"
+          } >> "$RUNNER_TEMP/promotion/build-manifest.txt"
+          echo "$apk_sha  $final_name" > "$RUNNER_TEMP/promotion/SHA256SUMS.txt"
+
+          asset_digest() {
+            gh release view nightly --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq ".assets[] | select(.name == \"$1\") | .digest"
+          }
+          apk_assets() {
+            gh release view nightly --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[] | select(.name | endswith(".apk")) | [.name, .digest] | @tsv'
+          }
+          verify_manifest() {
+            local dir source code digest
+            dir="$(mktemp -d)"
+            gh release download nightly --repo "$GITHUB_REPOSITORY" \
+              --pattern build-manifest.txt --dir "$dir"
+            source="$(sed -n 's/^source_sha=//p' "$dir/build-manifest.txt" | tr -d '\r')"
+            code="$(sed -n 's/^version_code=//p' "$dir/build-manifest.txt" | tr -d '\r')"
+            digest="$(sed -n 's/^apk_sha256=//p' "$dir/build-manifest.txt" | tr -d '\r')"
+            rm -rf "$dir"
+            if [[ "$source" != "$source_sha" || "$code" != "$version_code" || "$digest" != "$apk_sha" ]]; then
+              echo "::error::The nightly manifest ($source, $code, $digest) does not match the promoted ($source_sha, $version_code, $apk_sha)"
+              exit 1
+            fi
+          }
+
+          cat > "$notes" <<EOF
+          ## Device-validated rolling release
+
+          Promoted from the \`testing\` release after owner approval. The APK is
+          byte-identical to the testing build that was validated on a real
+          Android device; it was not rebuilt.
+
+          ## Build metadata
+
+          - Version: \`${build_label}\` (\`versionCode: ${version_code}\`, \`${build_type}\`)
+          - Fork revision: \`${source_sha}\`
+          - Upstream revision: \`${upstream_sha}\`
+          - APK SHA-256: \`${apk_sha}\`
+          - Promoted by: \`${GITHUB_ACTOR}\` in run https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ## Permanent download
+
+          [IronHarborMobile.nightly.apk](https://github.com/${GITHUB_REPOSITORY}/releases/download/nightly/${final_name})
+          EOF
+
+          if gh release view nightly --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # 1. Safety copy under a unique name; never delete the current APK first.
+            pending_name="IronHarborMobile-nightly-${version_code}-${GITHUB_RUN_ID}.apk"
+            cp "$apk" "$RUNNER_TEMP/$pending_name"
+            gh release upload nightly "$RUNNER_TEMP/$pending_name" --repo "$GITHUB_REPOSITORY"
+            pending_digest="$(asset_digest "$pending_name")"
+            if [[ "$pending_digest" != "$apk_digest" ]]; then
+              echo "::error::The safety copy has digest '$pending_digest', expected '$apk_digest'"
+              exit 1
+            fi
+            # 2. Replace the fixed-name APK and metadata only now.
+            cp "$apk" "$RUNNER_TEMP/$final_name"
+            gh release upload nightly "$RUNNER_TEMP/$final_name" \
+              "$RUNNER_TEMP/promotion/SHA256SUMS.txt" "$RUNNER_TEMP/promotion/build-manifest.txt" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            final_digest="$(asset_digest "$final_name")"
+            if [[ "$final_digest" != "$apk_digest" ]]; then
+              echo "::error::The published nightly APK has digest '$final_digest', expected '$apk_digest'"
+              exit 1
+            fi
+            # 3. Metadata before pruning.
+            verify_manifest
+            # 4. One current APK per rolling release.
+            while IFS=$'\t' read -r asset digest; do
+              if [[ "$asset" != "$final_name" ]]; then
+                gh release delete-asset nightly "$asset" --repo "$GITHUB_REPOSITORY" --yes
+              fi
+            done < <(apk_assets)
+            gh release edit nightly --repo "$GITHUB_REPOSITORY" \
+              --title "$title" --notes-file "$notes" --prerelease --latest=false
+          else
+            cp "$apk" "$RUNNER_TEMP/$final_name"
+            gh release create nightly "$RUNNER_TEMP/$final_name" \
+              "$RUNNER_TEMP/promotion/SHA256SUMS.txt" "$RUNNER_TEMP/promotion/build-manifest.txt" \
+              --repo "$GITHUB_REPOSITORY" --target "$source_sha" \
+              --title "$title" --notes-file "$notes" --prerelease --latest=false
+            final_digest="$(asset_digest "$final_name")"
+            if [[ "$final_digest" != "$apk_digest" ]]; then
+              echo "::error::The created nightly APK has digest '$final_digest', expected '$apk_digest'"
+              exit 1
+            fi
+            verify_manifest
+          fi
+
+      - name: Point the nightly tag at the validated source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/nightly" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" \
+              -f sha="$source_sha" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/nightly" -f sha="$source_sha" >/dev/null
+          fi
+          echo "Promoted $apk_sha ($source_sha, versionCode $version_code) to nightly." >> "$GITHUB_STEP_SUMMARY"

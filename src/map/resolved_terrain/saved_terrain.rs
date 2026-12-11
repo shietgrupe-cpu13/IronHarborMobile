@@ -47,21 +47,6 @@ pub struct SavedCellLandValues {
     cells: Vec<Option<u8>>,
 }
 
-impl SavedCellLandValues {
-    pub(crate) fn allocated_cells(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
-        self.cells
-            .iter()
-            .enumerate()
-            .filter(|(_, cell)| cell.is_some())
-            .map(|(index, _)| {
-                (
-                    (index % usize::from(self.width)) as u16,
-                    (index / usize::from(self.width)) as u16,
-                )
-            })
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum SavedTerrainError {
     #[error("saved terrain has no captured live Cell Land values")]
@@ -185,6 +170,10 @@ impl SavedTerrainTemplate {
         (self.width, self.height)
     }
 
+    pub fn tube(&self, id: TubeId) -> Option<&TubeFact> {
+        self.tube_facts.get(id.as_usize())
+    }
+
     pub fn validate(&self) -> Result<(), SavedTerrainError> {
         // Resize565C10 owns the fixed512x512 cell table. A one-sided empty
         // rectangle is not a materialized grid produced by the map owner.
@@ -286,7 +275,7 @@ impl SavedTerrainTemplate {
     /// Restore values before the simulation reapplies dynamic Cell bodies.
     /// The caller supplies its detached Resize dummy. No IDs, RNG, native
     /// constructors, or resident selector decisions occur at this boundary.
-    pub(crate) fn restore_values(
+    pub fn restore_values(
         self,
         shared_cell_dummy: SharedCellDummy,
     ) -> Result<ResolvedTerrainGrid, SavedTerrainError> {
@@ -295,13 +284,15 @@ impl SavedTerrainTemplate {
         Ok(ResolvedTerrainGrid {
             width: self.width,
             height: self.height,
-            level_span: LevelSpan::of(self.cells.iter().map(|cell| cell.level)),
+            level_span: LevelSpan::of_terrain(&self.cells),
             cells: super::terrain_cells::TerrainCells::new(self.cells),
             land_speed_costs: land_speed_cost_profiles(None),
             overlay_passability: Default::default(),
             native_tmp_draw_heights: Default::default(),
             shared_cell_dummy,
             mutation_epoch: 0,
+            track_recalc_clean: super::TrackRecalcClean::default(),
+            zone_types_cleared_by_user_load: false,
             native_allocated: self.native_allocated.map(Into::into),
             radar_color_valid: self.radar_color_valid.into(),
             damaged_radar_metadata: damaged_radar_metadata.into(),
@@ -315,10 +306,12 @@ impl SavedTerrainTemplate {
             dummy_accepts_smudge: false,
             bridge_set_start: None,
             high_bridge_rim_tiles: None,
+            wood_bridge_rim_tiles: Default::default(),
             wood_bridge_set_start: None,
             tile_animations: self.tile_animations,
             destroyable_cliff_catalog: None,
             deformation_catalog: None,
+            ice_catalog: None,
             deformation_enabled: false,
             bridge_recalc_catalog: None,
             allocation_caches: Default::default(),
@@ -362,7 +355,7 @@ impl ResolvedTerrainGrid {
     /// Final Cell value publication for user file loads, after ordinary cache
     /// reconstruction. CellLoad483A12 clears+4C, and483BE0 erases crate fields
     /// without Recalc. Map+68's saved classes/IDs/rows remain a separate owner.
-    pub(crate) fn restore_user_loaded_land(
+    pub fn restore_user_loaded_land(
         &mut self,
         saved: &SavedCellLandValues,
     ) -> Result<(), SavedTerrainError> {
@@ -397,15 +390,21 @@ impl ResolvedTerrainGrid {
                 || cell.overlay_blocks;
             cell.zone_type = zone_class::GROUND;
         }
+        self.cells.refresh_hot();
+        self.zone_types_cleared_by_user_load = true;
         Ok(())
+    }
+
+    /// Whether [`Self::restore_user_loaded_land`] cleared `Cell+0x4C`
+    /// (`zone_type`) to `zone_class::GROUND`, leaving `ZoneGrid`'s retained
+    /// `Map+0x68` movement classes as the authoritative owner for untouched
+    /// cells.
+    pub fn zone_types_cleared_by_user_load(&self) -> bool {
+        self.zone_types_cleared_by_user_load
     }
 
     /// Derived asset/catalog binding shared by fresh construction and saved
     /// loading. It never materializes cells or enters the variant selector.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "theater, assets, both rules projections and the selector inputs"
-    )]
     pub(super) fn bind_asset_catalogs(
         &mut self,
         theater: Option<&TheaterData>,
@@ -439,6 +438,12 @@ impl ResolvedTerrainGrid {
         self.dummy_accepts_smudge =
             theater.is_some_and(|td| current_tile_permissions(&td.lookup, 0xffff).0);
         self.high_bridge_rim_tiles = theater.map(|td| td.high_bridge_rim_tiles);
+        self.wood_bridge_rim_tiles =
+            theater
+                .zip(assets)
+                .map_or_else(Default::default, |(td, assets)| {
+                    crate::map::bridge_rim_tiles::WoodBridgeRimTiles::from_theater(td, assets)
+                });
         self.bridge_set_start = theater.and_then(|td| {
             td.bridge_set
                 .and_then(|set| td.lookup.bounds().get(usize::from(set)))
@@ -453,13 +458,16 @@ impl ResolvedTerrainGrid {
             self.native_tmp_draw_heights.clear();
             self.destroyable_cliff_catalog = None;
             self.deformation_catalog = None;
+            self.ice_catalog = None;
             self.bridge_recalc_catalog = None;
+            self.track_recalc_clean.clear();
             return;
         }
         self.native_tmp_draw_heights = load_native_tmp_draw_heights(theater, assets).into();
         self.destroyable_cliff_catalog = build_destroyable_cliff_catalog(theater, assets, rules);
         self.deformation_catalog =
             super::deformation::build_deformation_catalog(theater, assets, rules);
+        self.ice_catalog = super::ice::build_ice_catalog(theater, assets, rules);
         self.bridge_recalc_catalog = match (theater, assets, rules) {
             (Some(theater), Some(assets), Some(rules)) => {
                 Some(Arc::new(BridgeRecalcCatalog::for_runtime_terrain(
@@ -473,6 +481,7 @@ impl ResolvedTerrainGrid {
             }
             _ => None,
         };
+        self.track_recalc_clean.clear();
     }
 
     /// Rebind a successfully adopted candidate to the retained process table.
@@ -486,10 +495,6 @@ impl ResolvedTerrainGrid {
     /// Bind the future-restore baseline after the actual loaded cells have
     /// visited the selector. A baseline is not itself a native loaded-cell pass
     /// and must never initialize a cold table or consume additional Main draws.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the existing map binder inputs plus the scenario's overlay types"
-    )]
     pub fn bind_saved_template_assets(
         &mut self,
         theater: &TheaterData,
@@ -519,10 +524,6 @@ impl ResolvedTerrainGrid {
     /// native iterator/variant scan. Run this after dynamic cells, before final
     /// publication. Later presentation reads use the same retained table; only
     /// presentation projections change, never Cell gameplay/Tube/Anim values.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the existing map binder inputs plus the saved Size and selector continuation"
-    )]
     pub fn finish_loaded_assets(
         &mut self,
         theater: &TheaterData,

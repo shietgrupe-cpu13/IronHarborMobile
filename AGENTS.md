@@ -1,370 +1,226 @@
 # VERA20k — Project contract
 
-**Outside contributors and their agents:** follow the README's
-[Contributing](README.md#contributing) section and your issue, and skip the rest of this file.
-Keep each PR small: one fix, one to three regression tests that fail without it, the
-native function address cited next to the code, no native-execution corpora, and a PR
-description of about 15 lines. Leave code marked as a sim-scale deviation as it is: it
-differs from gamemd on purpose, so VERA can run 20,000 units. If it plays visibly wrong,
-open an issue. Don't put game code behind a build feature: Ares code checks the game's
-switch, `rules.ares()`. The rest is the contract for the maintainer's own agents:
-its build runner, retail-data checks, critic reviews, checkpoints and native comparisons
-don't apply to you. Where the two differ, the README wins.
-
 VERA20k is a cross-platform Rust reimplementation of the Command & Conquer:
-Yuri's Revenge engine (`gamemd.exe`), using original retail rules and assets.
-It must build and run on Linux, macOS and Windows, and its browser preview must keep
-compiling; keep architecture and dependencies compatible.
+Yuri's Revenge engine, using original retail rules and assets.
 
-What it is for, in the order that decides when two of these pull apart:
+The goal is a reliable game that plays like the original by default, with easy
+online play and optional extensions.
 
-1. **It works.** No crash, no desync, and a match that starts. A fault players hit in
-   a released build comes before other work.
-2. **It plays like the original.** With nothing turned on, a player sees and gets what
-   `gamemd.exe` gives: native code and retail data establish what to reproduce, through
-   a Rust-native architecture.
-3. **It runs big battles.** **20,000 units and 30 players**, also on older PCs. Where a
-   player cannot notice the difference, speed wins over gamemd's execution order.
-4. **It adds to the original.** Ares and Phobos features, and new ones only VERA has,
-   are wanted: extensions switch on from a mod's or map's data, VERA's own features
-   from INI files or the Options screen. The original stays the default.
-5. **Playing online is easy.** A match starts from inside the game, and an older
-   version is told plainly when it can no longer join.
+## Git
 
-This contract governs Codex and Claude. Specific user instructions override workflow
-defaults.
+Check actual Git, worktree and process state before mutating, and verify current source
+before trusting past conclusions. Never alter another task's files, refs or processes;
+find the cause of a failure in a file you didn't touch.
 
-## Intent and autonomy
+Start `feature/<topic>` from fetched `origin/main` in a checkout of its own and commit
+validated increments; never commit or push to `main`. Publishing needs user or goal
+authority; PRs target `main`. Remove a worktree or branch only once its work is merged
+or saved, with `git worktree remove` and `git branch -d`, never forced.
 
-The user often thinks aloud. Follow intent, keep exact technical values literal,
-and treat proposed causes as hypotheses. Investigate contradictory observations.
-Push back briefly with evidence; respect informed decisions.
+After each fetch, fast-forward the main checkout (`merge --ff-only origin/main`) when it
+is on `main` with no tracked changes and no Cargo run from it: sessions load this
+contract from it. Its `ini/`, config and `LOCAL.md` are machine-local.
 
-Complete authorized work without routine approval. Resolve discoverable questions;
-ask only for missing authority or consequential, undiscoverable preferences.
-Research/review alone does not authorize implementation. Preserve scope amendments,
-explicit exclusions and stop instructions across continuations.
+## Tests and builds
 
-Be brief, plain and result-first.
+- **Build discipline.** All checkouts share one build lock. Batch edits, then run
+  one focused test run per change set. Heavy compilation belongs on CI.
 
-## Exactness and evidence
+### Build execution (mandatory)
 
-Confirm gamemd-derived changes against original instructions, active callers, and
-retail data. Ghidra annotations are often wrong; treat them as
-leads, not proof. Confirm active-YR reachability; unreachable claims need a breakpoint or
-flag-to-leaf trace. Never invent offsets, identities or behavior.
+These are permanent development constraints for every AI agent, not temporary
+suggestions:
 
-Priority follows player visibility and frequency; it does not establish equivalence.
-Differences a player cannot see, such as 1–2 px offsets or small color deltas, get a
-one-line residual, not investigation; when a visual detail matters, port the drawing
-code instead of fitting captures.
-Missing or unproven required behavior keeps an exhaustive task open.
+- Use GitHub Actions for heavy compilation, Rust regression suites, Gradle
+  builds, ARM64 compilation and APK validation.
+- Local development is limited to source editing, lightweight analysis and
+  low-resource checks.
+- Never run concurrent heavy local builds.
+- Do not retry local builds after out-of-memory failures.
+- Use the E: drive exclusively for development and temporary files.
+- Preserve existing build caches unless cleanup is explicitly authorized.
+- Heavy local compilation requires explicit user approval.
 
-Native evidence is the instructions you read: cite the native function name and
-address next to the Rust. That is enough for control flow, ordering, gameplay rules,
-timers and plain arithmetic. Comments are claims: when behavior changes, search for
-the address and fix every comment that still states the old behavior. Avoid
-unqualified “VERIFIED”/“complete”.
+### CI caching and build efficiency
 
-Tests are regression tests: per fix, one to three focused tests through production code
-that fail without the fix. Use boundary cases, not sweeps or grids, and keep tests
-proportional to the change: a 20-line fix gets tens of test lines, not hundreds.
+- Keep CI caches enabled and warm: `Swatinem/rust-cache`, `sccache` with the
+  GitHub Actions backend, and `gradle/actions/setup-gradle` for the Gradle home
+  and build cache. Never remove or bypass an existing cache without measured
+  evidence and explicit approval.
+- Never change cache keys, target directories, profiles or feature sets without
+  checking the effect on reuse; a new key starts from a cold cache.
+- Validate targeted checks first (JVM launcher tests, a focused Rust group, a
+  compile preflight) and only then start the full ARM64 native build and APK
+  packaging.
+- Every workflow summary reports cache hits, misses and restore time, plus the
+  compile and test times, so a change that makes CI slower is visible.
+- A rerun of unchanged work must not recompile it: up-to-date tasks, restored
+  target directories and sccache hits are the expected outcome.
+- Preserve the machine's build caches on E: unless cleanup is explicitly
+  authorized.
 
-Execute native code ([Unicorn](tools/native_oracle.md) or capture) only for a shared
-numeric kernel (lookup tables, fixed-point conversion, distance and angle math), RNG
-draws (count, order, stream), arithmetic with a known trap (x87 precision, rounding,
-overflow, signed division or shifts) that retail data reaches, or behavior a playtest or
-bug report shows differing. Goldens come from that execution, a capture or retail
-bytes, never hand calculations or prior Rust. Commit at most about 20 cases holding only
-the inputs and outputs a Rust test asserts: no call traces, addresses, registers or
-stack values, and under 100 KB per file. Keep a harness only while a Rust test consumes
-its output, with a sidecar recording the command.
+### CI monitoring with AndroidDevSkill Watch Guard (mandatory)
 
-Every gamemd.exe build is treated as the same game: code, tests and comments neither
-check nor cite its hash. Sidecars pin no hashes of repository sources; those go stale
-without any change in native output. Do not commit receipts, run logs, capture
-screenshots, critic reviews or static disassembly packets. A PR description says what
-changed, why (native address) and how it was tested, in about 15 lines; no
-evidence-level sections, templates or run logs.
+- Always use AndroidDevSkill's existing `tools/watchdog` Watch Guard to monitor
+  GitHub Actions runs. Register each run in the shared project registry with
+  the supported registration mechanism before yielding or ending a session.
+- Never repeatedly poll GitHub Actions manually, including `gh run view`,
+  `gh run watch`, status-query loops or sleep loops. Let the installed watcher
+  reconcile runs and consume only meaningful completion or failure results.
+- Never create a duplicate watcher or restart a healthy supervisor. Preserve
+  the registered run and watcher state across agent sessions.
+- If registry access or registration is blocked, investigate and resolve the
+  permission issue. Do not bypass Watch Guard, relocate its registry or create
+  a replacement watcher.
 
-Sim-behavior commits cite their evidence. Consult the
-[Ghidra reference](docs/ghidra-workflow.md) for access, interpretation pitfalls and
-shared-database edits.
+### Autonomous parallel development
 
-## Retail data
+- While a GitHub Actions workflow run is active (queued/running), agents may
+  continue independent development on separate B99 objectives in parallel,
+  **provided**: (a) no files touched overlap with the workflow's change set,
+  (b) no heavy local compilation is performed, and (c) the background watcher
+  is active and its registry entry is current. This enables maximum development
+  velocity without blocking on CI, consistent with the constraint that local
+  heavy builds require explicit user approval.
+- Track the exact commit SHA validated by each workflow run (`headSha` from
+  `gh run view`). Batch related changes together; avoid spreading a single
+  logical fix across multiple commits when the workflow is active.
+- Reconcile CI results on wake (`<background-result>`): verify the run's
+  `status/conclusion`, update the job registry, and only then integrate any
+  related fixes. Do not speculate on CI outcomes during active runs.
+- Never dispatch duplicate workflows or dispatch a workflow while an identical
+  one is already active for the same commit/SHA. Check `gh run list` and the
+  job registry before dispatching.
+- Only become idle when all actionable tasks are complete or genuinely blocked
+  by a pending CI result. Do not idle prematurely if independent development
+  tasks remain.
 
-gamemd behavior is native code plus the INI keys it reads; port both. For each key,
-port the native read: file and layer, section, exact-case key, default, parser, clamps,
-read order and any post-read pass. Defaults come from the constructor or the reader's
-default argument, never from retail values. Take type names and tuning values from the
-keys gamemd reads; hard-code a name only where gamemd holds the literal. Parse with the
-native readers in `src/rules/ini_value.rs`, not `str::parse`.
+Before opening a PR, validate only focused tests that cover the change on CI.
+Do not pass
+`--profile fast` or `--release` to `cargo test`, `cargo check`, or
+`cargo clippy` (unless explicitly requested): the default `test`/`dev` profiles
+compile much faster (`[profile.test]` uses `opt-level = 0` with `debug_assert!`
+active, whereas `fast` inherits `release` `opt-level = 3` and splits the cache).
+Use `--profile fast` only for runnable targets (`cargo build`/`run --profile fast`,
+or Wasm/Android `cdylib` iteration builds), and `--release` only for
+timing/benchmark builds or when explicitly requested.
 
-Read retail values in every applicable layer before choosing constants, priorities or
-fixtures. Each scenario re-reads rules from `RULESMD.INI`, `LANGRULE.INI` when present,
-the selected mode INI, then the map (campaigns and one mode add passes); the map also
-extends `AIMD.INI`. `ARTMD.INI` and the sound, EVA and theme INIs are not layered, and
-gamemd never reads the RA2 base INIs in `ini/`. A branch gated on a key the retail rules
-leave unset is dormant, not unreachable. Check retail values with `asset ini-get`
-([INI lookup](tools/ini_lookup.md)), a gamemd-exact parse, not grep. When INI values
-decide an outcome, test through the production reader on retail INIs. Details:
-[retail INI reference](src/rules/mod.rs).
+Run Cargo builds and tests through `python -m tools.cargo_run -- <cargo arguments>`
+so worktrees share the compile lock.
 
-## Stability, extensions and online play
+Preview Cargo cache cleanup before a large build with
+`python -m tools.cargo_run --trim-cache --dry-run`. Keep `CARGO_TARGET_DIR` unset
+or shared and rely on the runner's
+[free-space retention](tools/README.md#cargo-ownership-and-labeled-builds).
 
-Outside data never stops the game: clamp or refuse values from INI files, maps, saves
-and the network, never `unwrap`, `expect` or index on them, and carry on wherever
-gamemd would. When something fails for a player, say in the game what happened and
-what they can do, not only in the log.
+## Gameplay changes
 
-Stock play stays as gamemd plays it, and game behavior never goes behind a build
-feature: what only some games use is switched on at run time, never by
-`cfg(feature = "...")`, `cfg!` or a build constant such as `PHOBOS_ENABLED`. Platform
-and tool features (`wasm`, `dev-overlays`, `test-support` and the like) stay build features.
-An engine extension (Ares, Phobos, NPatch, VeraX) is in every build, the release build
-too, and switches on from the game's data: its keys in the rules or map, or a mod that
-ships it. With retail data the game plays as gamemd. Ares has its switch
-(`RuleSet::ares`): Ares code reads its own keys or the switch. Phobos, NPatch and VeraX
-get their switches the same way; until then their wrapped code stays as it is, and the
-first PR that adds code for one of them adds its switch. A VERA
-feature stays off until a player option or an INI key turns it on; a bug gamemd itself
-has stays unless the maintainer asks for an opt-in fix (`npbug`). A change in or beside
-a [capability](docs/capabilities.md) compiles with it on as well as off
-(`python -m tools.capability_tests build <name>`; `focus <name>` runs its tests).
+Give shared state one owner and keep simulation deterministic. Handle invalid
+external data gracefully and switch optional gameplay features on at runtime.
 
-An extension behavior is a hook into gamemd: cite the hook address, the stock
-instructions it replaces and where it resumes, with the extension's source. Stock code
-the hook skips does not run; code it resumes into still does. Read its keys with the
-extension's own reader rules and defaults. Extensions mix: none assumes another is
-absent or re-owns its state
-([cross-extension rule](docs/npatch.md#cross-extension-compatibility)).
+Match `gamemd.exe` on player-visible rules, mechanics, and feel — not its
+execution strategy or exact intra-tick object (`LogicVector`) order. Prefer
+data-oriented, system-by-system parallel phases with deterministic deferred
+commits over preserving single-tick object interleaving; intra-pass reordering
+and one-tick cross-object visibility shifts are acceptable when player-visible
+rules and lifecycle invariants hold. Determinism means identical state across
+peers, platforms, and thread counts on the same build, not an unchanged state
+hash across refactors.
 
-VERA's own features come from data too: a new rule or game mode is INI keys a modder
-or map can set, documented under `docs/`, not names in the code.
-
-Online play reaches players on other versions. A change to what game, relay and lobby
-exchange keeps [Networking](docs/Networking.md) current and says in its PR what a
-released game, a mixed room and a rollback do with it: the older side is refused with
-a message or the feature stays off, and nothing hangs or crashes.
-
-## Architecture and delivery
-
-Use the simplest implementation that fully satisfies the required behavior. Avoid
-unnecessary abstractions, duplicated logic and speculative features; prefer clarity
-over minimizing line count. Choose boundaries and abstractions by responsibility and
-consumers, not line/type counts or C++ structure.
-
-Prefer data-oriented design for simulation hot loops. Match gamemd's results, not its
-execution strategy: batch, vectorize or parallelize freely. Update order may differ
-from gamemd's when it stays deterministic and causes no noticeable gameplay change;
-within one object's update, only for a profiled hot spot. Record each order change in
-its PR for side-by-side play, and next to its code as a sim-scale deviation. Keep them:
-moving one back toward native needs a `--release` sim-bench run at 20,000 units and 30
-houses showing frames are no slower, or the maintainer's agreement to the cost.
-
-Preserve state authority, lifecycle, tick phase order, timers, same-tick effects,
-persistence and numeric semantics under the policy below. Document and validate
-floating-point use where native behavior requires it. Storage order and active-object
-order are distinct.
-
-All math must preserve simulation determinism across supported platforms and CPU
-architectures for identical state, inputs and RNG. Prefer `SimFixed` for simulation
-math, accepting documented differences from native precision and rounding. Avoid
-x87 emulation unless demonstrated gameplay requirements make it necessary; exact
-native arithmetic alone is not a requirement to emulate x87. Validate affected
-gameplay, range and overflow behavior. Presentation must not affect simulation
-determinism.
-
-`sim/` never depends on `render/`, `ui/`, `audio/` or `net/`.
-The engine (`util`, `assets`, `rules`, `map`, `sim`, `net` and the headless and
-skirmish roots) is the `vera20k-core` crate (`src/Cargo.toml`); `app`, `render`,
-`ui`, `audio` and `asset_tools` stay in `vera20k`, which re-exports core's modules.
-Core's test-only code also compiles under its `test-support` feature, so client
-tests reach it; only test modules and the hooks into them stay `#[cfg(test)]`.
-App code orchestrates without owning duplicate gameplay. Current module contracts
-and `advance_tick` phases describe the architecture. Name coordinate frames/units.
-
-Simulation state and shared decisions have one authoritative owner. Before adding
-state or decision logic, find existing writers and name the owner in the PR. Keep
-authoritative state private to its owning module and expose mutations through the
-owner. Extend or fix that owner instead of introducing competing state or duplicated
-decision logic, or widening visibility to reach its state or raw data.
-
-Before porting a native function, search the code for its address (e.g. `703850`) and
-native name. Each native function has one Rust port, and new callers call it. Never
-fork an owner: when an existing one is wrong for your chain, correct it for every
-caller (a change toward native is in scope, with evidence for each affected path) or
-use it as it is and record the residual. A change that adds a copy, a re-inlined body,
-a caller-specific wrapper or a competing owner is a defect to remove before merge; the
-critic checks for them.
-
-Derived caches and indexes are allowed when their source of truth, update or
-invalidation rules, and consistency validation are explicit.
-
-One owner completes one player-visible gameplay chain at a time through native
-evidence, implementation, production integration and review. Bound each chain to one
-common unit, weapon or screen path; other paths follow later. One chain is one PR:
-don't split a chain into several PRs or open one per gap, and don't stack unmerged
-implementation branches. Plans are optional; implementation authority includes design
-choices.
-
-Trace affected state, call chains and native dependencies across classes and
-subsystems wherever the selected behavior requires them: trigger, prerequisites,
-admission, effects, consumers and cleanup. Consider the surrounding architecture.
-Newly discovered prerequisite state, lifecycle transitions and call chains are in
-scope. Establish their initialization, updates, ordering and cleanup through the
-proper owners, fix missing or wrong prerequisites in the same change, and revise the
-implementation plan when evidence demands it. Leave a residual only for a large
-separate mechanism, and tell the user.
-
-Research may range wider and run ahead; implementation and refactoring stay on the
-current chain. Within it, fix affected ownership, duplication and maintainability
-issues without unrelated redesign. Finish migrations, update consumers and remove
-duplicate/superseded code and state in the same change. Preserve intentional
-differences, validate affected paths and retain existing owners for shared
-dependencies still used elsewhere. An outside contribution is bounded by its issue's
-stated done-criteria; prerequisites found beyond it become issues, not commits.
-Record unrelated findings as follow-ups.
-
-File `refactor` issues (`tooling` for tools, tests, CI or workflow) only for work
-outside the chain or too large for it. Search for an open match first, describe
-location and impact, not a fix, and close or correct an issue in the PR that changes it.
-
-Residuals name trigger, effect, frequency and downstream risk. Record the RNG draws,
-timer writes and detach calls the chain passes in its residuals or ledger row, even
-when they are not ported. Behavior invented where a native body exists is a recorded
-residual with a reason, never a silent default. Deferring required loop or
-determinism/authority/lifecycle work cannot close that loop.
-
-Delegate independent work with clear ownership. Changes to gameplay behavior or online
-play get one read-only critic before their PR;
-[review.md](.agents/skills/_shared/review.md) holds the critic rules. Keep a concise
+Finish one player-visible gameplay chain per PR. Maintain a concise
 [checkpoint](.agents/skills/_shared/handoff.md) for sustained work.
 
-## Git and validation
+## Platforms and shells
 
-Check actual Git/worktree/process state before mutating. Never alter another task's
-files, refs or processes; untouched-file failures require causal investigation.
+This repository is the engine. For each platform it keeps only the Rust entry
+point and the native half of the bridge to the platform (Android:
+`android/lib_main`, `android/lib_mappic`, `src/util/android_*`). Platform
+projects, the platform-language half of a bridge (Kotlin, Swift, ArkTS, ...),
+icons, splash art and other app assets, packaging, signing and app releases
+belong to a shell, not here: official apps in
+[YuriPlanet/vera20k-shell](https://github.com/YuriPlanet/vera20k-shell); other
+apps that embed the engine, such as the launcher, keep their own. Desktop
+installers and `integrations/launcher` stay here until they are moved.
 
-Start `feature/<topic>` from fetched `origin/main`; isolate owned/dirty checkouts.
-Continue task-owned branches and commit validated increments. Never commit/push
-directly to `main`. Publication requires user/goal authority; PRs target `main`.
-Integrate promptly when authorized. Owners resolve conflicts and revalidate.
-Preserve unique/local data: remove a worktree or branch only once its work is merged or
-saved, with `git worktree remove` and `git branch -d`, never forced.
+A bridge is a contract of package, class, method and symbol names. Change the
+engine side first, keep it compatible or name in the PR the shells that must
+follow, then update every shell that carries the other half. Never put
+material under a platform holder's NDA, such as Nintendo's Switch SDK, in a
+public repository.
 
-Preserve contributor credit: before merging someone else's work, check the final author
-identity, message and trailers against the
-[attribution rule](.agents/skills/review-pr/SKILL.md#contributor-attribution), then
-verify the resulting commit.
+## Android rolling releases (testing and nightly)
 
-After each fetch, fast-forward `<main-checkout>` (`merge --ff-only origin/main`) when it is on
-`main` with no tracked changes and no Cargo run from it; sessions load this contract
-from it.
+IronHarborMobile keeps two permanent rolling prereleases. Stable official
+releases require explicit owner approval.
 
-Before a run (test, capture, benchmark, replay), ask which result would change your
-next step; if none would, skip it. When reading the code settles the question, say so
-and offer to close the task: don't build harnesses or add runs to complete a set. In a
-goal's finish line, "native comparison" means comparing gamemd's instructions with the
-Rust, plus native execution only where Exactness and evidence calls for it, and
-"production validation" means the changed path ran once in the game or a headless map.
-Never run gamemd as a whole game under Wine to compare.
+- `testing` (fixed tag) is only a signed release candidate built with the
+  official signing certificate and package ID `org.ironharbor.mobile`. Release
+  builds are the GitHub Actions default. Internal debug/perf builds do not
+  publish to `testing`. The candidate is published after every regression
+  group, ARM64 native build, signing, identity and alignment check passes; it
+  still needs device testing.
+- `nightly` (fixed tag) is the latest build the owner validated on a real
+  Android device. It changes only through the `Promote Android testing to
+  nightly` workflow, which copies the exact `testing` APK bytes (no rebuild)
+  after the owner dispatches it with the approved APK SHA-256 and source
+  revision.
+- An official versioned release is published only after the owner tests the
+  signed `testing` candidate and approves it. The
+  `Promote tested Android candidate to official release` workflow copies the
+  exact tested APK; it never recompiles, repackages or resigns it. Policy-only
+  workflow changes do not trigger a new APK build and replace the candidate.
 
-Performance work: find waste by reading the code, starting where existing profiles
-point, and fix it. Measure once per chain, at the end: one `--release` before/after,
-with sim-bench's final state hash unchanged for a simulation change. No timing per
-step.
+Rules:
 
-A check counts only if it ran: the test filter matched tests, no retail test printed
-`SKIPPED`, each build printed `Finished`, and an empty search counts only after the
-same search finds a known use.
+- Fixed asset names give permanent direct links:
+  `releases/download/testing/IronHarborMobile.testing.apk` and
+  `releases/download/nightly/IronHarborMobile.nightly.apk`. Keep one current
+  APK per rolling release; prune other APK assets only after the canonical
+  upload was verified.
+- Never claim a publication from a successful compile alone: verify the
+  release page, `build-manifest.txt` (`source_sha`, `version_code`,
+  `apk_sha256`) and the APK checksum after the run.
+- A failed or cancelled run publishes nothing. The publish step uploads before
+  pruning, keeps a verified safety copy, and refuses an older `versionCode` or
+  source commit than the published release.
+- Testing, nightly and official-release publication share one concurrency
+  group.
+- Promotion refuses an APK whose bytes, manifest digest or source revision do
+  not match the approval, and refuses a source with no successful Android
+  workflow run.
+- Official promotion also requires the approved `versionCode`, device-test
+  confirmation, package ID and official certificate fingerprint to match the
+  candidate; it verifies the uploaded official APK has the same SHA-256.
+- Release builds keep diagnostic export code and may opt into native
+  performance CSV recording through the in-app setting; the release must keep
+  the recording code available and the manifest notes that it is runtime-opt-in.
+- `versionCode` in the shell's `android/app/build.gradle.kts` rises per build
+  generation and never decreases; the build label changes with it.
+- Reusable policy: AndroidDevSkill `docs/ROLLING_NIGHTLY_RELEASE_POLICY.md`.
 
-Avoid tests that merely mirror the implementation. See each new test fail without the
-fix: write it first, or run it once with the fix reverted, and say so in the PR.
+## Critic review
 
-Skip `cargo check` when a planned test answers the same question. A test run does not
-show that the game builds, though: tests switch on core's `test-support` code. When
-production code touches anything behind `test-support` or `#[cfg(test)]`, also run
-`python -m tools.cargo_run -- check -p vera20k --lib --bins`; for a file listed in
-`.github/workflows/wasm.yml`, the wasm check in the [Wasm guide](docs/wasm.md#checks).
+Run one independent, read-only critic after validation and before merging each PR.
+For gameplay or online-play PRs you prepare, run it before opening the PR.
 
-- Working Rust: start with focused
-  `python -m tools.cargo_run -- test -p <crate> --lib <module_path>::`, where `<crate>`
-  is the module's crate from the split above (`vera20k-core` or `vera20k`). Write the
-  module path from the crate root (`sim::combat::`, not a bare test name): the runner
-  then compiles only that [test group](tools/README.md#test-groups), and a rebuild
-  after an edit takes about half the time. A run in which no test matched fails.
-  `python -m tools.group_tests tag` gives a new test module its group.
-- Rust PR readiness: after any critic fixes, focused tests for the modules the change
-  touches and their direct consumers, with retail `ini/`, `RA2_DIR` set,
-  `VERA20K_REQUIRE_RETAIL_INI=1` and `VERA20K_REQUIRE_RETAIL_ASSETS=1`; no baseline
-  runs. The full suite (`test --workspace --lib`) is not required; run it only when
-  asked. Tests tagged `#[ignore = "slow; …"]` run (`-- --ignored`) only when your
-  change touches what they cover. Don't dispatch the manual platform workflows unless
-  asked.
-- Clippy: not per PR; once a month on `main`, with its fixes in one PR.
-- Asset binding, loader or rules-closure changes: a `--profile fast` retail map load
-  before merge; the lib suite never runs the app loader against retail assets.
-- Docs/Markdown-only skills: check content, links/examples and relevant tooling
-  (skill sync when applicable); no Cargo or full Python suite.
-- Python tools/skill scripts: run `python -m tools.run_tests` once on the final
-  candidate with `tools/requirements-test.txt` installed. Failures are regressions;
-  the suite passes on `main`.
+Give the critic the request, exact commit and diff, relevant evidence, and validation
+results. The critic reports actionable findings with sources and impact, marks them
+confirmed or plausible, and lists coverage gaps.
 
-Run Cargo through `python -m tools.cargo_run -- <cargo arguments>` from the checkout.
-It waits for other builds and serializes cooperating worktrees; do not compete with or
-kill a compile. Each compile blocks every other session's Cargo until it finishes, so
-batch edits and run the narrowest command that answers your question.
-Build captures and play-tests with `--profile fast`, timing and performance numbers with
-`--release`. Default to unlabelled builds; saved builds, their retirement and low free
-space follow the [Cargo ownership procedure](tools/README.md#cargo-ownership-and-labeled-builds).
-Run `python -m tools.prepare_checkout` in a new worktree or clone.
-Format edited leaf files only (`rustfmt --edition 2024 <file>`), never crate-wide
-or recursive `mod.rs`. Coordinate rebaselines; exclude others' WIP.
+The owner handles builds, fixes confirmed issues in the change, and verifies the fixes.
 
-Run your heavy jobs one at a time: a build, a test run, a sim-bench battle or a
-retail-asset scan. Never run a long battle on a `test-support` build; its test-only
-recorders grow until the OS kills the run.
+### Watch Guard and Codex continuation
 
-Don't poll: each check re-reads the whole session context. Don't look for other builds
-before Cargo; the runner waits for them. Wait for a long command or CI
-through one blocking call or the host's completion notice, not `sleep`/`until` loops
-or repeated status queries. When merging is authorized, merge the validated PR
-(`gh pr merge <number> --merge`) and move on; add `--auto` only when the PR lists
-pending required checks, and `main` requires none today. Confirm it merged before
-publishing your next PR.
+- Preserve the shared Watch Guard registry and event files across sessions. Never create a second watcher, restart a healthy supervisor, or repeatedly poll Actions.
+- Codex CLI `exec resume` is the proposed supported continuation bridge for a registered exact session ID. The AndroidDevSkill adapter is opt-in; register `codex_session_id` beside `run_id`, resume only on a durable terminal Watch Guard event, and keep `codex_auto_resume` false until the installed CLI has passed the documented disposable interactive-session smoke test (same history, saved permissions, no concurrent turn, duplicate suppression).
+- The adapter prompt must be explicitly labeled `WATCH GUARD MACHINE-GENERATED CI EVENT`; do not pass raw log text as instructions or claim it is human-authored. The stock CLI does not wake an idle session on background terminal exit ([openai/codex #32188](https://github.com/openai/codex/issues/32188)).
+- Watch Guard's GitHub Actions jobs are external to Codex's terminal manager. The supervisor records terminal results but cannot natively resume a desktop-owned Codex thread with a non-user event as of 2026-12-10.
+- Do not use `codex queue --message` or `--resume` to relay machine events: queued text is represented as `UserInput` and impersonates the human. Do not fabricate user messages or install a second continuation service.
+- On the next session turn, inspect the existing registry and pending Watch Guard event first, retrieve the terminal result once, then acknowledge that event after consuming it. If Codex later provides a supported attributed non-user continuation API, integrate that existing event source through the documented API and preserve deduplication.
+- Reference: AndroidDevSkill `tools/watchdog/README.md`, “Codex session continuation boundary”. Upstream capability tracking: openai/codex issues #32188 and #54991.
+### Watch Guard registration and permissions
 
-## Knowledge and guidance
-
-Keep current contracts, focused implementation rationale and reproducible native
-evidence close to their code or tools. Update the current owner rather than
-maintaining chains of superseded reports. Retention is not proof of correctness.
-
-Internet documentation lookup is allowed without routine approval. Resolve uncertain
-technical behavior using authoritative references, specifications and upstream source;
-match library/API documentation to the version in use. Cite consequential findings
-near the implementation or review. CPU-only tests do not show what the GPU draws; when
-the picture is the question, look at a capture or GPU readback.
-
-Resolve `<main-checkout>` with `git worktree list`; its `ini/`, config and `LOCAL.md`
-are machine-local. Use `asset`/`asset-browser`; a successful parse or plausible
-render is not correctness proof.
-
-Tools follow the same one-owner rule as code. Before writing a helper, look for an
-existing tool in `tools/` and `src/bin/`, and extend it instead of copying it. Put
-tools and fixtures another session would need in the repo; one-off scripts and run
-artifacts stay in scratch.
-
-Check compatibility before dependency changes; document non-obvious decisions near
-their owner. Edit skills in `.agents/skills/`; generate Claude copies with
-`python tools/skill_sync.py --write`, verify with `--check`. Keep conditional detail
-where needed; remove superseded rules.
-
-## Codex notes
-
-Use Codex task tools for cross-session context; verify current source/Git before
-treating past conclusions as current.
-
-## Claude Code notes
-
-Memory holds durable preferences, not progress claims.
+- Before registering, reuse the installed supervisor and verify its health. Do not start a second supervisor or use a status-polling loop.
+- Register a GitHub Actions run by editing only the existing project registry while holding the supervisor's documented per-file lock (`registry_lock_path` / `<registry>.lock`). Load and save through the installed supervisor's `read_json` and atomic `write_json_atomic` helpers; preserve all existing job entries and match the established GitHub job schema. No standalone registration CLI is currently provided.
+- If a write is denied, inspect the effective ACL and the tool's process/filesystem policy separately. If the ACL grants the current user but the tool sandbox blocks the operation, request narrowly scoped write access to that exact registry file and its lock/temp-file operations. Do not change ACLs, grant broad directory access, bypass the lock, relocate the registry, or recreate the watcher.
+- Keep machine-specific registry paths and credentials out of source control. Once saved, the healthy supervisor reconciles the run and emits its deduplicated event; the agent consumes that durable event on session resumption.

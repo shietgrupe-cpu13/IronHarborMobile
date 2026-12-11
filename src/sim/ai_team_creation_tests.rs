@@ -191,8 +191,15 @@ fn selector_fixture(row: &Value) -> SelectorFixture {
         teams.push(if team.get("formed").is_some_and(flag) {
             vm.create_team_from_type(team_owner, team_type, &[], created)
         } else {
-            vm.construct_team(team_type, team_owner, true, created, false, None)
-                .unwrap()
+            vm.construct_team(
+                team_type,
+                team_owner,
+                TeamLimitScope::PerHouse,
+                created,
+                false,
+                None,
+            )
+            .unwrap()
         });
     }
     let mut triggers = Vec::new();
@@ -251,7 +258,7 @@ fn the_selector_matches_the_original() {
                 answers[slot]
             },
             |_, low, high| draws.draw(low, high),
-            crate::sim::world::FrameEffects::default(),
+            &mut crate::sim::world::FrameEffects::default(),
         );
         let slot_of = |id: InternedId| team_types.iter().position(|&tt| tt == id).unwrap();
         let picked: Vec<usize> = picked.into_iter().map(slot_of).collect();
@@ -304,8 +311,11 @@ fn the_eligibility_arithmetic_matches_the_original() {
         let eligible = flag(&row["eligible"]);
         match row["name"].as_str().unwrap() {
             "defense" => {
-                let base_defense =
-                    flag(&row["base_defense"]) || row["second"].as_bool() == Some(true);
+                let base_defense = trigger_is_base_defense(
+                    flag(&row["base_defense"]),
+                    row["second"].as_bool(),
+                    false,
+                );
                 // The house plays Normal (index 1).
                 let admitted = defense_gate(
                     flag(&row["enemy"]),
@@ -336,6 +346,102 @@ fn the_eligibility_arithmetic_matches_the_original() {
     }
 }
 
+/// Original RA2 (`Is_Eligible @ 0x0041C990..0x0041C9C4`) counts a trigger
+/// as base defense only when its first TeamType is and its second, if any,
+/// is too; gamemd takes either (`the_eligibility_arithmetic_matches_the_original`).
+/// With no enemy only a base-defense trigger passes the defense gate, so
+/// the selector picks a trigger whose second TeamType is no base defense in
+/// gamemd and nothing in RA2.
+#[test]
+fn ra2_base_defense_needs_every_team_type() {
+    let row = serde_json::json!({
+        "cap": [30, 30, 30],
+        "max_defense": [2, 2, 2],
+        "difficulty": 1,
+        "ratio": 100,
+        "active": true,
+        "enemy": false,
+        "team_types": [true, false],
+        "teams": [],
+        "triggers": [[0, 1, "4049000000000000"]],
+    });
+    for ra2 in [false, true] {
+        let SelectorFixture {
+            mut sim,
+            mut rules,
+            owner,
+            team_types,
+            ..
+        } = selector_fixture(&row);
+        rules.set_ra2_for_test(ra2);
+        let admission = AiTriggerAdmission::resolve(&sim.session, &sim.houses[&owner]);
+        let picked = select_team_types(
+            &mut sim,
+            &rules,
+            owner,
+            admission,
+            &mut FrameEffects::default(),
+        );
+        let expected = if ra2 { Vec::new() } else { team_types };
+        assert_eq!(picked, expected, "ra2 {ra2}");
+    }
+}
+
+/// AI trigger condition 7 counts the trigger's type that a `Civilian`
+/// house holds: gamemd's (`0x0041EC90`) the first such house's, original
+/// RA2's (`0x0041CF13..0x0041CF3A`) the last's.
+#[test]
+fn ra2_condition_seven_asks_the_last_civilian_house() {
+    let mut rules = RuleSet::from_ini(&IniFile::from_str(
+        "[Countries]\n0=Country0\n1=Country1\n[Country0]\n[Country1]\n\
+         [Sides]\nGDI=Country0\nCivilian=Country1\n",
+    ))
+    .unwrap();
+    let mut interner = crate::sim::intern::StringInterner::new();
+    let mut houses = Houses::default();
+    let cleg = interner.intern("CLEG");
+    let ids: Vec<InternedId> = ["H0", "H1", "CIV0", "CIV1"]
+        .into_iter()
+        .zip([0, 0, 1, 1])
+        .map(|(name, side)| {
+            let id = interner.intern(name);
+            let country = interner.intern(&format!("Country{side}"));
+            houses.register(HouseState::new(id, side, Some(country), false, 0, 10));
+            id
+        })
+        .collect();
+    houses.reorder_for_test(&ids);
+    houses
+        .get_mut(&ids[2])
+        .unwrap()
+        .tracking_mut_for_test()
+        .set_active_for_test(EntityCategory::Infantry, cleg, 1);
+    let mut trigger = ai_trigger(ids[0], cleg, None, NativeF64Bits::from_bits(0));
+    trigger.condition = 7;
+    trigger.object_type = Some(TeamMemberTypeIdentity {
+        category: crate::rules::object_type::ObjectCategory::Infantry,
+        id: cleg,
+    });
+    // "Holds at least one."
+    trigger.comparison_mask[..4].copy_from_slice(&1i32.to_le_bytes());
+    trigger.comparison_mask[4..8].copy_from_slice(&3i32.to_le_bytes());
+    for (ra2, holds) in [(false, true), (true, false)] {
+        rules.set_ra2_for_test(ra2);
+        let asked = condition_holds(
+            &interner,
+            &houses,
+            &PowerStates::default(),
+            &crate::sim::superweapon::SuperWeapons::default(),
+            0,
+            &rules,
+            &trigger,
+            ids[0],
+            Some(ids[1]),
+        );
+        assert_eq!(asked, holds, "ra2 {ra2}");
+    }
+}
+
 #[test]
 fn the_super_weapon_readiness_matches_the_original() {
     for (number, row) in rows("charge").iter().enumerate() {
@@ -348,6 +454,23 @@ fn the_super_weapon_readiness_matches_the_original() {
             "charge row {number}"
         );
     }
+}
+
+/// `AIMinorSuperReadyPercent=1e999` reads as a binary32 infinity, so the
+/// threshold `1.0f - percent` is -inf and no finite charge ratio is below
+/// it; `-1e999` makes it +inf, which every finite ratio is below.
+#[test]
+fn an_infinite_ready_percent_loads_as_the_fpu_loads_it() {
+    let percent = |text: &str| {
+        RuleSet::from_ini(&IniFile::from_str(&format!(
+            "[General]\nAIMinorSuperReadyPercent={text}\n"
+        )))
+        .unwrap()
+        .general
+        .ai_minor_super_ready_percent
+    };
+    assert!(!charge_nearly_full(0, 100, percent("1e999")));
+    assert!(charge_nearly_full(100, 100, percent("-1e999")));
 }
 
 fn rng_digest(rng: &SimRng) -> u64 {
@@ -384,7 +507,7 @@ fn the_team_block_matches_the_original() {
             &mut sim,
             &rules,
             owner,
-            crate::sim::world::FrameEffects::default(),
+            &mut crate::sim::world::FrameEffects::default(),
         );
         let timer = sim.houses[&owner].team_creation().timer;
         assert_eq!(
@@ -403,41 +526,131 @@ fn the_team_block_matches_the_original() {
 
 #[test]
 fn ares_trigger_side_tokens_admit_any_registered_side() {
-    assert!(super::side_admits(0, 3, true), "token 0 is unrestricted");
     assert!(
-        super::side_admits(4, 3, true),
+        super::side_admits(0, 3, true, false),
+        "token 0 is unrestricted"
+    );
+    assert!(
+        super::side_admits(4, 3, true, false),
         "token 4 selects side index 3"
     );
-    assert!(!super::side_admits(4, 2, true));
-    assert!(!super::side_admits(1, 3, true));
-    assert!(super::side_admits(3, 2, true));
+    assert!(!super::side_admits(4, 2, true, false));
+    assert!(!super::side_admits(1, 3, true, false));
+    assert!(super::side_admits(3, 2, true, false));
 }
 
 #[test]
-fn a_command_driven_house_stands_down_from_team_creation() {
+fn npatch_uses_the_ares_side_mapping_without_ares() {
+    assert!(super::side_admits(4, 3, false, true));
+    assert!(!super::side_admits(4, 0, false, true));
+    assert!(!super::side_admits(4, 2, false, true));
+    assert!(super::side_admits(1, 0, false, true));
+    assert!(
+        super::side_admits(5, 4, false, true),
+        "NPatch uses the same token-to-side mapping for later sides"
+    );
+    assert!(!super::side_admits(5, 0, false, true));
+    assert!(
+        super::side_admits(4, 0, false, false),
+        "stock leaves the fourth token unrestricted"
+    );
+}
+
+/// A non-finite running weight, which only a damaged save can hold, counts
+/// as weight 0 (FISTP's indefinite low dword) instead of stopping the draw.
+#[test]
+fn a_non_finite_saved_weight_draws_as_zero() {
     let rules = RuleSet::from_ini(&IniFile::from_str("")).unwrap();
     let mut sim = Simulation::new();
-    sim.session.set_game_mode(
-        crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
-    );
-    sim.session.set_binary_frame_for_test(100);
     let owner = sim.interner.intern("H0");
-    let mut house = HouseState::new(owner, 0, None, false, 0, 10);
-    // Expired timer, an ordinary computer house: without the stand-down the
-    // selector's first act is its `RandomRanged(1, 100)` roll.
-    house.team_creation_mut().timer = CdTimer::from_raw(0, 1);
-    house.make_command_driven();
-    sim.houses.register(house);
-    let before = rng_digest(&sim.scenario_rng);
-    update_team_creation(
+    let [broken, kept, broken_team, kept_team] =
+        ["BROKEN", "KEPT", "BROKENTEAM", "KEPTTEAM"].map(|name| sim.interner.intern(name));
+    let nan = NativeF64Bits::from_bits(f64::NAN.to_bits());
+    sim.team_script_vm
+        .register_ai_trigger(ai_trigger(broken, broken_team, None, nan));
+    sim.team_script_vm.register_ai_trigger(ai_trigger(
+        kept,
+        kept_team,
+        None,
+        NativeF64Bits::from_bits(3.0f64.to_bits()),
+    ));
+    let mut asked = Vec::new();
+    let picked = draw_ai_trigger(
         &mut sim,
         &rules,
         owner,
-        crate::sim::world::FrameEffects::default(),
+        None,
+        false,
+        |_, _, _, _| true,
+        |_, low, high| {
+            asked.push((low, high));
+            high
+        },
     );
-    assert_eq!(
-        rng_digest(&sim.scenario_rng),
-        before,
-        "the selector never draws for a command-driven house"
-    );
+    assert_eq!((asked, picked), (vec![(1, 3)], vec![kept_team]));
+}
+
+/// A house that plays VERA AI restarts its team timer on VERA AI's own
+/// `TeamDelays=` (docs/en/vera-ai.md), and one on Original AI on the match's.
+#[test]
+fn a_vera_ai_house_restarts_on_its_own_team_delays() {
+    use crate::rules::vera_ai::AiProfile;
+    let mut rules = RuleSet::from_ini(&IniFile::from_str("")).unwrap();
+    rules.general.team_delays = vec![2000, 2500, 3500];
+    let vera = rules.ai_rules(AiProfile::Vera).team_delays()[0];
+    assert_ne!(vera, 2000, "VERA AI sets its own TeamDelays");
+    for (profile, delay) in [(AiProfile::Original, 2000), (AiProfile::Vera, vera)] {
+        let mut sim = Simulation::new();
+        sim.session.set_game_mode(
+            crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
+        );
+        sim.session.set_binary_frame_for_test(100);
+        let owner = sim.interner.intern("H0");
+        let mut house = HouseState::new(owner, 0, None, false, 0, 10);
+        house.set_difficulty_for_test(HouseDifficulty::Hard);
+        house.play_ai_profile(profile, &rules, 0, 0);
+        house.team_creation_mut().timer = CdTimer::from_raw(0, 1);
+        sim.houses.register(house);
+        update_team_creation(
+            &mut sim,
+            &rules,
+            owner,
+            &mut crate::sim::world::FrameEffects::default(),
+        );
+        let timer = sim.houses[&owner].team_creation().timer;
+        assert_eq!(timer.duration(), delay, "{profile:?}");
+    }
+}
+
+/// game.exe's conditions 5 and 6 (`0x0041D330`, `0x0041D3E0`) weigh the
+/// charge left against the type's `RechargeTime=`; gamemd asks the Super's
+/// own charge time first (`GetRechargeTime @ 0x006CC260`).
+#[test]
+fn ra2_super_readiness_reads_the_type_recharge_time() {
+    let mut rules = RuleSet::from_ini(&IniFile::from_str(
+        "[General]\nAIMinorSuperReadyPercent=0.5\n\
+         [SuperWeaponTypes]\n0=SW\n[SW]\nRechargeTime=1\n",
+    ))
+    .unwrap();
+    assert_eq!(rules.super_weapon("SW").unwrap().recharge_time_frames, 900);
+    let mut interner = crate::sim::intern::StringInterner::new();
+    let owner = interner.intern("House");
+    let sw = interner.intern("SW");
+    let mut instance = crate::sim::superweapon::SuperWeaponInstance::new(sw, owner, 0);
+    instance.set_is_active_for_test(true);
+    instance.set_charge_duration_for_test(900);
+    instance.set_recharge_time(100);
+    let mut supers = crate::sim::superweapon::SuperWeapons::default();
+    supers
+        .map_mut_for_test()
+        .entry(owner)
+        .or_default()
+        .insert(sw, instance);
+    let ready = |rules: &RuleSet| {
+        crate::sim::superweapon::super_nearly_ready(&interner, &supers, 800, rules, owner, "SW")
+    };
+    // 100 frames left: of the Super's 100 not ready, of the type's 900 ready.
+    assert!(!ready(&rules));
+    rules.set_ra2_for_test(true);
+    assert!(ready(&rules));
 }

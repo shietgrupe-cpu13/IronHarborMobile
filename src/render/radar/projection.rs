@@ -10,21 +10,20 @@ use super::geometry::NativeRadarSurfaceGeometry;
 use super::helpers::{
     COLOR_SHROUD, MINIMAP_HEIGHT, MINIMAP_WIDTH, OverlayPixel, TerrainPixel, TerrainPixels,
     compute_aspect_fit, overlay_radar_color, radar_color_for_cell, radar_colors_for_cell,
-    set_pixel, structural_bridge_radar_color, terrain_brightness_for_theater,
-    world_to_minimap_pixel,
+    set_pixel, structural_bridge_radar_color, world_to_minimap_pixel,
 };
 use super::minimap::{MinimapCellRadarSource, MinimapOverlayDatum};
 use super::terrain::{NativeRadarCellColors, NativeRadarTerrainSurface};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(in crate::render) struct PrimaryRadarCopyFrame {
+pub struct PrimaryRadarCopyFrame {
     pub offset: [f32; 2],
     pub size: [f32; 2],
     pub uv_origin: [f32; 2],
     pub uv_size: [f32; 2],
 }
 
-pub(in crate::render) fn generated_primary_copy_frame(
+pub fn generated_primary_copy_frame(
     surface: NativeRadarSurfaceGeometry,
     aperture_width: f32,
     aperture_height: f32,
@@ -47,7 +46,7 @@ pub(in crate::render) fn generated_primary_copy_frame(
     }
 }
 
-pub(super) fn aperture_pixel(
+pub fn aperture_pixel(
     surface: Option<NativeRadarSurfaceGeometry>,
     pixel: (u32, u32),
 ) -> Option<(u32, u32)> {
@@ -140,7 +139,7 @@ impl MinimapPlayfieldProjection {
                 map_pixel_h,
             ))
         };
-        let terrain_brightness = terrain_brightness_for_theater(theater_name);
+        let terrain_brightness = crate::map::theater::theater_radar_brightness(theater_name);
         let mut terrain_pixels =
             Vec::with_capacity(geometry.map_or(0, |geometry| geometry.valid_cell_count));
         let mut overlays_by_cell = BTreeMap::new();
@@ -329,7 +328,7 @@ impl MinimapPlayfieldProjection {
     }
 }
 
-pub(super) fn minimap_screen_point_to_camera_top_left(
+pub fn minimap_screen_point_to_camera_top_left(
     screen_x: f32,
     screen_y: f32,
     screen_w: f32,

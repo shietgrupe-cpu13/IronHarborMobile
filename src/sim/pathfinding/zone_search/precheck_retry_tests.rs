@@ -1,14 +1,14 @@
 //! Tests for the retries of `AStar_pathfind_search` (`0x0042C900`).
 
-use super::super::super::zone_hierarchy::ZoneEdgeRecord;
-use super::super::super::zone_map_tests::terrain_from_zone_classes;
+use super::super::super::zone_hierarchy::{ZONE_PRECHECK_LEVELS, ZoneEdgeRecord};
+use super::super::super::zone_map::terrain_from_zone_classes;
 use super::super::super::{
     BlockerNeighborCounts, LayeredPathStep, MoverSearchFacts, PathGrid, find_layered_path_marker,
 };
 use super::super::{CorridorPrecheck, find_layered_path_zoned_marker_detailed};
 use super::*;
 use crate::map::resolved_terrain::zone_class;
-use crate::sim::movement::locomotor::MovementLayer;
+use crate::sim::sim_geo::MovementLayer;
 use crate::util::native_x87::NativeF64Bits;
 
 /// Ground where `open` holds and rock elsewhere, with the zones and the
@@ -171,8 +171,9 @@ fn the_retry_excludes_the_edges_the_flood_could_not_cross() {
         goal_zone: map.zone(0, (14, 1)),
         movement_zone: MovementZone::Normal,
         threat_coefficient: NativeF64Bits::POSITIVE_ZERO,
+        threat_memo: None,
     };
-    let corridor = precheck
+    let mut corridor = precheck
         .run(&ZonePrecheckExclusions::default(), &foot, (1, 1))
         .expect("a precheck")
         .expect("the top pass is the precheck's route");
@@ -193,8 +194,11 @@ fn the_retry_excludes_the_edges_the_flood_could_not_cross() {
 
     // The furthest route zone the search reached is the last before the
     // refused cells, and it floods from the first cell it gave a node there.
-    let progress = corridor.progress.get();
-    assert_eq!(corridor.routes[0][progress.index], map.zone(0, (6, 0)));
+    let progress = corridor.progress;
+    assert_eq!(
+        corridor.routes.route(0)[progress.index],
+        map.zone(0, (6, 0))
+    );
     assert_eq!(map.zone(0, progress.cell), map.zone(0, (6, 0)));
 
     // At each level that flood stops at the refused cells and finds the zone
@@ -217,7 +221,7 @@ fn the_retry_excludes_the_edges_the_flood_could_not_cross() {
         .run(&exclusions, &foot, (1, 1))
         .expect("a precheck")
         .expect("the bottom pass is the next route");
-    assert!(retried.routes[0].contains(&map.zone(0, (6, 10))));
+    assert!(retried.routes.route(0).contains(&map.zone(0, (6, 10))));
 }
 
 #[test]
@@ -241,8 +245,9 @@ fn a_split_zone_on_a_one_zone_route_runs_the_plain_search() {
         goal_zone: map.zone(0, (6, 1)),
         movement_zone: MovementZone::Normal,
         threat_coefficient: NativeF64Bits::POSITIVE_ZERO,
+        threat_memo: None,
     };
-    let corridor = precheck
+    let mut corridor = precheck
         .run(&ZonePrecheckExclusions::default(), &foot, (1, 1))
         .expect("a precheck")
         .expect("a corridor");
@@ -263,7 +268,7 @@ fn a_split_zone_on_a_one_zone_route_runs_the_plain_search() {
     let usable = update_hierarchical_edges(
         &map.retry_inputs(&foot),
         &corridor.routes,
-        corridor.progress.get().cell,
+        corridor.progress.cell,
         &mut ZonePrecheckExclusions::default(),
     );
     assert_eq!(usable, Ok(false), "the split clears +0x38");

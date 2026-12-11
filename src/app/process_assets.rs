@@ -33,32 +33,88 @@ pub(crate) fn transfer_outgoing_simulation_rules(
     )
 }
 
+mod room_inis;
+pub(crate) use room_inis::RoomIniInputs;
+
+/// Gameplay settings the shell needs while the active native rules are leased.
+/// A room overlay and its restoration carry these settings with their rules owner.
+#[derive(Clone, Copy, Default)]
+struct StartupRuleSettings {
+    kratos: bool,
+    phobos: bool,
+    npatch: bool,
+    npatch_fixes: bool,
+    playable_countries: Option<u32>,
+    keep_ares_off: bool,
+}
+
+impl StartupRuleSettings {
+    fn from_rules(rules: Option<&crate::rules::ruleset::RuleSet>) -> Self {
+        let Some(rules) = rules else {
+            return Self::default();
+        };
+        Self {
+            kratos: rules.kratos(),
+            phobos: rules.phobos(),
+            npatch: rules.npatch(),
+            npatch_fixes: rules.npatch_fixes(),
+            playable_countries: rules.general.building_types.playable_countries,
+            keep_ares_off: rules.ares_kept_off(),
+        }
+    }
+}
+
 pub(crate) struct ProcessAssets {
+    active_room_inis: Option<room_inis::ActiveRoomInis>,
+    room_countries_changed: bool,
+    shareable_modes: Vec<String>,
+    host_ini_cache: std::sync::Mutex<
+        Option<(
+            String,
+            bool,
+            std::sync::Arc<crate::rules::room_inis::RoomIniPack>,
+        )>,
+    >,
     /// Selected at launch, retained even if initial archive loading fails.
     media_archive_mode: MediaArchiveMode,
-    /// The launch's mod folder (`app::mods`): a manager rebuilt after a lost
-    /// lease reads the same files.
-    mod_dir: Option<std::path::PathBuf>,
     /// The launch's Ares setting (`util::ares_launch::AresSetting`), kept as
     /// the mod folder is.
     ares_setting: crate::util::ares_launch::AresSetting,
-    /// That folder's files as one digest (`app::mod_files::files_digest`), taken
-    /// once: the pre-match check compares it.
-    mod_files: std::sync::Arc<std::sync::OnceLock<Result<[u8; 32], String>>>,
+    /// The launch's Kratos setting (`util::kratos_launch::KratosSetting`),
+    /// kept so a rebuilt manager selects the same games.
+    kratos_setting: crate::util::kratos_launch::KratosSetting,
+    /// The launch's NPatch setting (`util::npatch_launch::NpatchSetting`),
+    /// kept so a rebuilt manager selects the same games.
+    npatch_setting: crate::util::npatch_launch::NpatchSetting,
+    /// The launch's Phobos setting (`util::phobos_launch::PhobosSetting`),
+    /// kept so a rebuilt manager selects the same games.
+    phobos_setting: crate::util::phobos_launch::PhobosSetting,
+    /// Whether Auto mounts `ares.mix`, retained for [`Self::agreed_ares_setting`]
+    /// while the manager is away at a load.
+    auto_mounts_ares: bool,
+    startup_rules: StartupRuleSettings,
+    /// That folder's files, read once: the pre-match check compares their
+    /// digest.
+    mod_files: std::sync::Arc<std::sync::OnceLock<Result<ModFiles, String>>>,
     /// [`ProcessAssets::read_mod_files_ahead`] has started its thread.
-    mod_files_ahead: std::sync::atomic::AtomicBool,
+    mod_files_ahead: bool,
     /// That folder's map additions (`app::mod_additions`), read once: the
     /// matches play what the pre-match check compares.
     map_additions: std::sync::OnceLock<
         Result<Option<std::sync::Arc<crate::app::mod_additions::MapAdditions>>, String>,
     >,
-    /// Launch request and its first resolved names survive a lost asset lease.
-    ini_config: crate::util::ini_roots::IniRootConfig,
+    /// Frozen manifest and its first resolved names survive a lost asset lease.
+    resources: crate::assets::mod_definition::ResourceConfig,
+    /// The selected mod's folder name in `Mods` (`mods::ActiveMod::folder`):
+    /// the rules parts name the mod by it, whatever folder its files were
+    /// assembled in (`util::mod_package::ModFolder`).
+    mod_name: Option<String>,
     selected_ini_roots: Option<crate::util::ini_roots::IniRoots>,
     /// The player's own rule switches, read at startup with VERA.INI and
     /// changed by the skirmish Game Options ([`Self::set_terrain_deformation`],
-    /// [`Self::set_superweapon_limit`]). A network room plays its host's
-    /// instead ([`Self::use_personal_rules`]).
+    /// [`Self::set_superweapon_limit`]) and the Options page
+    /// ([`Self::set_building_production_queue`], [`Self::set_original_ai`]).
+    /// A network match plays its room's instead ([`Self::use_personal_rules`]).
     personal_rules: crate::rules::personal_rules::PersonalRules,
     manager: Option<AssetManager>,
     leased: bool,
@@ -77,9 +133,6 @@ pub(crate) struct ProcessAssets {
     /// MapClass's one process-global fallback CellClass (`0x00ABDC50`). Map
     /// reloads bind their resolved grid to this same live identity.
     pub(crate) shared_cell_dummy: crate::map::resolved_terrain::SharedCellDummy,
-    /// CSF string table — localized display names for units, buildings, UI
-    /// text. Loaded once at startup from the retail archives; process-wide.
-    pub(crate) csf: Option<crate::assets::csf_file::CsfFile>,
     /// Process-persistent terrain-load cache. Scenario teardown, failed
     /// loads, reseeds, and save transitions must not clear it.
     pub(crate) tile_variant_selector_cache:
@@ -90,17 +143,55 @@ pub(crate) struct ProcessAssets {
     /// Game-folder files that change those sources or the theater tiles from
     /// the retail copies, found with the hashes.
     changed_game_files: Vec<String>,
+    /// VERA: game-folder files that change a theater INI or the theater
+    /// tiles of the original game (no mod selected), found with the hashes.
+    /// They are no part of `changed_game_files`: a network match reads them
+    /// only when its map names a tile the original game lacks
+    /// (`map::theater::TerrainFiles`).
+    terrain_files: Vec<String>,
+    /// VERA: the original game's own files that keep this game out of the
+    /// original game's rooms (`Self::original_files`), found with the hashes.
+    original_files: crate::rules::retail_sources::OriginalFiles,
     /// VERA: the theater tiles the game folder changes, found once from the
     /// process sources by whichever needs them first: the startup hashes, or
     /// the rules digest of a process that never starts (the launch probe).
     changed_tiles: std::sync::OnceLock<crate::map::theater::ChangedTiles>,
 }
 
-fn mod_files_digest(dir: &std::path::Path) -> Result<[u8; 32], String> {
-    crate::app::mod_files::files_digest(dir).map_err(|error| {
-        log::warn!("Could not read the mod in {}: {error}", dir.display());
-        format!("the mod's files could not be read: {error}")
-    })
+/// A mod's files as the pre-match check reads them
+/// (`app::mod_files::read_for_match`).
+struct ModFiles {
+    /// `FileList::digest`, which the rules agreement compares.
+    digest: [u8; 32],
+    entries: crate::app::mod_files::FileList,
+    /// What the mod's own list says of them, for the rules parts.
+    against: crate::app::mod_files::Against,
+}
+
+fn read_mod_files(dir: &std::path::Path) -> Result<ModFiles, String> {
+    crate::app::mod_files::read_for_match(dir)
+        .map(|checked| ModFiles {
+            digest: checked.found.digest(),
+            entries: checked.found,
+            against: checked.against,
+        })
+        .map_err(|error| {
+            log::warn!("Could not read the mod in {}: {error}", dir.display());
+            format!("the mod's files could not be read: {error}")
+        })
+}
+
+/// One INI source the rules agreement digests
+/// ([`ProcessAssets::agreed_inis`]).
+#[derive(Clone)]
+struct AgreedIni {
+    /// Its `rules_parts` id (`app::rules_parts::RulesFile::id`).
+    id: String,
+    /// The name the game reads it by.
+    name: String,
+    digest: Option<String>,
+    /// LANGRULE and the mode INI: absent, they add no part.
+    optional: bool,
 }
 
 /// Immutable process sources; output players and match queues have separate
@@ -108,6 +199,37 @@ fn mod_files_digest(dir: &std::path::Path) -> Result<[u8; 32], String> {
 pub(crate) struct ProcessAudioCatalog {
     definitions: crate::rules::audio_sources::AudioDefinitions,
     index: Option<crate::assets::asset_manager::LoadedAudioIndex>,
+}
+
+/// Where a source (`AssetResolutionRef::source_archive`) the rules parts name
+/// comes from: `retail`, `mod`, `loose` or `mix:<archive>`.
+fn source_label(assets: &AssetManager, source: &str) -> String {
+    use crate::rules::retail_sources::{game_folder_file, shipped_source};
+    if shipped_source(source) {
+        return "retail".to_owned();
+    }
+    let file = game_folder_file(source);
+    if !source.starts_with("loose:") && !assets.from_mod_folder(&file) {
+        return mix_label(&file);
+    }
+    file_label(assets, &file)
+}
+
+/// [`source_label`] of a file in the game folder by name.
+fn file_label(assets: &AssetManager, file: &str) -> String {
+    if assets.from_mod_folder(file) {
+        "mod".to_owned()
+    } else if file.to_ascii_lowercase().ends_with(".mix") {
+        mix_label(file)
+    } else {
+        "loose".to_owned()
+    }
+}
+
+/// `mix:<archive>`, lowercased: file systems differ in the case they give a
+/// name, and two platforms reading the same archive must agree.
+fn mix_label(file: &str) -> String {
+    format!("mix:{}", file.to_ascii_lowercase())
 }
 
 impl ProcessAudioCatalog {
@@ -128,12 +250,17 @@ impl ProcessAssets {
     pub(crate) fn new(media_archive_mode: MediaArchiveMode, load_audio_index: bool) -> Self {
         Self {
             media_archive_mode,
-            mod_dir: None,
             ares_setting: Default::default(),
+            kratos_setting: Default::default(),
+            npatch_setting: Default::default(),
+            phobos_setting: Default::default(),
+            auto_mounts_ares: false,
+            startup_rules: StartupRuleSettings::default(),
             mod_files: Default::default(),
-            mod_files_ahead: Default::default(),
+            mod_files_ahead: false,
             map_additions: Default::default(),
-            ini_config: Default::default(),
+            resources: Default::default(),
+            mod_name: None,
             selected_ini_roots: None,
             personal_rules: Default::default(),
             manager: None,
@@ -141,24 +268,45 @@ impl ProcessAssets {
             load_audio_index,
             audio_catalog: None,
             native_rules: None,
+            active_room_inis: None,
+            room_countries_changed: false,
+            shareable_modes: Vec::new(),
+            host_ini_cache: Default::default(),
             campaigns: None,
             shared_cell_dummy: Default::default(),
-            csf: None,
             tile_variant_selector_cache: Default::default(),
             native_ini_hashes: None,
             changed_game_files: Vec::new(),
+            terrain_files: Vec::new(),
+            original_files: Default::default(),
             changed_tiles: Default::default(),
         }
     }
 
-    pub(crate) fn new_with_ini_config(
-        media: MediaArchiveMode,
-        audio: bool,
-        config: crate::util::ini_roots::IniRootConfig,
+    pub(crate) fn with_resources(
+        mut self,
+        resources: crate::assets::mod_definition::ResourceConfig,
     ) -> Self {
-        let mut process = Self::new(media, audio);
-        process.ini_config = config;
-        process
+        self.resources = resources;
+        self
+    }
+
+    /// The selected mod's folder name in `Mods`, which the rules parts show.
+    pub(crate) fn with_mod_name(mut self, name: Option<String>) -> Self {
+        self.mod_name = name;
+        self
+    }
+
+    /// Mission rows frozen when the player selected the client folder. Their
+    /// indices are the indices used for campaign launch, continuation and saves.
+    pub(crate) fn client_campaigns(
+        &self,
+    ) -> Option<&[crate::assets::client_install::ClientCampaign]> {
+        self.resources.client_install.as_ref()?.campaigns.as_deref()
+    }
+
+    pub(crate) fn uses_client_catalog(&self) -> bool {
+        self.resources.client_install.is_some()
     }
 
     pub(crate) fn with_personal_rules(
@@ -166,11 +314,6 @@ impl ProcessAssets {
         rules: crate::rules::personal_rules::PersonalRules,
     ) -> Self {
         self.personal_rules = rules;
-        self
-    }
-
-    pub(crate) fn with_mod_dir(mut self, mod_dir: Option<std::path::PathBuf>) -> Self {
-        self.mod_dir = mod_dir;
         self
     }
 
@@ -182,9 +325,54 @@ impl ProcessAssets {
         self
     }
 
-    /// The launch's Ares setting, which other players' games must share.
-    pub(crate) fn ares_setting(&self) -> crate::util::ares_launch::AresSetting {
-        self.ares_setting
+    pub(crate) fn with_kratos_setting(
+        mut self,
+        setting: crate::util::kratos_launch::KratosSetting,
+    ) -> Self {
+        self.kratos_setting = setting;
+        self
+    }
+
+    pub(crate) fn with_npatch_setting(
+        mut self,
+        setting: crate::util::npatch_launch::NpatchSetting,
+    ) -> Self {
+        self.npatch_setting = setting;
+        self
+    }
+
+    pub(crate) fn with_phobos_setting(
+        mut self,
+        setting: crate::util::phobos_launch::PhobosSetting,
+    ) -> Self {
+        self.phobos_setting = setting;
+        self
+    }
+
+    /// VERA: the launch's Ares setting where it decides which game this is,
+    /// else Auto (`AresSetting::where_it_decides`), which other players'
+    /// games must share: the rules digest counts it, the rules parts and the
+    /// rules-differ texts name it and Quick Match refuses it.
+    pub(crate) fn agreed_ares_setting(&self) -> crate::util::ares_launch::AresSetting {
+        self.agreed_ares(self.manager.as_ref())
+    }
+
+    /// [`Self::agreed_ares_setting`] by `assets`, the open manager, which
+    /// owns the setting; without one, by what startup kept of it.
+    fn agreed_ares(&self, assets: Option<&AssetManager>) -> crate::util::ares_launch::AresSetting {
+        let (setting, auto_mounts) = match assets {
+            Some(assets) => (assets.ares_setting(), assets.auto_mounts_ares()),
+            None => (self.ares_setting, self.auto_mounts_ares),
+        };
+        setting.where_it_decides(auto_mounts, self.startup_rules.keep_ares_off)
+    }
+
+    pub(crate) fn startup_kratos(&self) -> bool {
+        self.startup_rules.kratos
+    }
+
+    pub(crate) fn startup_phobos(&self) -> bool {
+        self.startup_rules.phobos
     }
 
     /// The player opened a multiplayer menu: start reading the mod's files
@@ -192,53 +380,43 @@ impl ProcessAssets {
     /// rarely waits. A mod's archives take a moment to read, and a run that
     /// never comes here (single player, a map picture) never reads them.
     /// Where no thread starts, that check reads them itself.
-    pub(crate) fn read_mod_files_ahead(&self) {
-        use std::sync::atomic::Ordering;
-        let Some(dir) = self.mod_dir.clone() else {
+    pub(crate) fn read_mod_files_ahead(&mut self) {
+        let Some(dir) = self.resources.mod_folder.clone() else {
             return;
         };
-        if self.mod_files_ahead.swap(true, Ordering::Relaxed) {
+        if std::mem::replace(&mut self.mod_files_ahead, true) {
             return;
         }
         let files = std::sync::Arc::clone(&self.mod_files);
         let _ = std::thread::Builder::new()
             .name("mod-files".into())
             .spawn(move || {
-                files.get_or_init(|| mod_files_digest(&dir));
+                files.get_or_init(|| read_mod_files(&dir));
             });
     }
 
-    /// The launch's mod folder as one digest, or why it could not be read;
+    /// The launch's mod folder's files, or why they could not be read;
     /// `None` without a mod.
-    fn mod_files(&self) -> Option<&Result<[u8; 32], String>> {
-        let dir = self.mod_dir.as_deref()?;
-        Some(self.mod_files.get_or_init(|| mod_files_digest(dir)))
+    fn mod_files(&self) -> Option<&Result<ModFiles, String>> {
+        let dir = self.resources.mod_folder.as_deref()?;
+        Some(self.mod_files.get_or_init(|| read_mod_files(dir)))
     }
 
     /// The launch mod's map additions, which the matches they reach
     /// (`mod_additions::reach`) add to their maps, or why they could not be
     /// read; `None` without a mod or when its folder holds other files the
-    /// game reads. `assets` name the Rules, Art, AI, sound and theater INIs
-    /// this game reads.
+    /// game reads. `assets` names the selected roots and catalogs, including
+    /// the theater INIs this game reads.
     pub(crate) fn map_additions(
         &self,
         assets: &AssetManager,
     ) -> Result<Option<std::sync::Arc<crate::app::mod_additions::MapAdditions>>, String> {
-        let Some(dir) = self.mod_dir.as_deref() else {
+        let Some(dir) = self.resources.mod_folder.as_deref() else {
             return Ok(None);
         };
         self.map_additions
             .get_or_init(|| {
-                let roots = assets.ini_roots();
-                let mut names: Vec<String> = [
-                    roots.rules(),
-                    roots.art(),
-                    roots.ai(),
-                    roots.sound(),
-                    roots.eva(),
-                ]
-                .map(str::to_owned)
-                .to_vec();
+                let mut names = Vec::from(assets.ini_roots().files().map(str::to_owned));
                 names.extend(crate::map::theater::theater_ini_names(assets));
                 crate::app::mod_additions::MapAdditions::read(dir, &names)
                     .map(|additions| additions.map(std::sync::Arc::new))
@@ -264,16 +442,34 @@ impl ProcessAssets {
         }
     }
 
+    /// The Options page's Building Production Queue: the next offline
+    /// scenario's rules read it.
+    pub(crate) fn set_building_production_queue(&mut self, on: bool) {
+        self.personal_rules.set_building_production_queue(on);
+        if let Some(rules) = self.native_rules.as_mut() {
+            rules.set_building_production_queue(on);
+        }
+    }
+
+    /// The Options page's Original AI (docs/en/vera-ai.md): the next offline
+    /// scenario's rules read it.
+    pub(crate) fn set_original_ai(&mut self, on: bool) {
+        self.personal_rules.set_original_ai(on);
+        if let Some(rules) = self.native_rules.as_mut() {
+            rules.set_original_ai(on);
+        }
+    }
+
     /// The player's own rule switches, which offline games play and a
     /// network room's host shares.
     pub(crate) fn personal_rules(&self) -> &crate::rules::personal_rules::PersonalRules {
         &self.personal_rules
     }
 
-    /// Play `rules` from the next scenario on, and agree on them in a network
-    /// room: the room's host's, or none in Quick Match
-    /// (`NativeRulesProcessOwner::use_personal_rules`). Before the rules load
-    /// the player's own apply when the sources select.
+    /// Play `rules` from the next scenario on, and digest them for a network
+    /// start (`NativeRulesProcessOwner::use_personal_rules`); a network match
+    /// plays the ones `MatchSession::network_personal_rules` picks. Before the
+    /// rules load the player's own apply when the sources select.
     pub(crate) fn use_personal_rules(
         &mut self,
         rules: crate::rules::personal_rules::PersonalRules,
@@ -285,32 +481,80 @@ impl ProcessAssets {
 
     /// Offline games play the player's own switches.
     pub(crate) fn use_own_personal_rules(&mut self) {
+        self.clear_room_inis();
         self.use_personal_rules(self.personal_rules.clone());
     }
 
-    /// The Rules, Art and AI roots and the theater INI suffix are the stock YR
-    /// ones; config.toml's `[ini]` profiles, names and `theater_suffix` can
-    /// pick others. Any other suffix counts, even one that picks a shipped
-    /// theater INI under another theater's name.
+    /// Whether every INI root the rules agreement compares
+    /// (`IniRoots::agreed_files`) and the theater suffix use stock YR names
+    /// (`IniRoots::is_stock`). Host configuration or a selected mod can
+    /// choose others; even a suffix aliasing a shipped theater INI counts as
+    /// a custom choice.
     pub(crate) fn stock_ini_roots(&self) -> bool {
-        let stock = crate::util::ini_roots::IniRoots::default();
-        self.selected_ini_roots.as_ref().is_none_or(|roots| {
-            [
-                (roots.rules(), stock.rules()),
-                (roots.art(), stock.art()),
-                (roots.ai(), stock.ai()),
-                (roots.theater_suffix(), stock.theater_suffix()),
-            ]
-            .iter()
-            .all(|(used, stock)| used.eq_ignore_ascii_case(stock))
-        })
+        self.selected_ini_roots
+            .as_ref()
+            .is_none_or(crate::util::ini_roots::IniRoots::is_stock)
+    }
+
+    pub(crate) fn official_online_replaces_loose_file(&self, file: &str) -> bool {
+        let defaults = crate::util::ini_roots::IniRoots::default();
+        let roots = self.selected_ini_roots.as_ref().unwrap_or(&defaults);
+        // Keep independently used catalogs and archives in the original-game check.
+        let other = [
+            roots.modes(),
+            roots.map_catalog(),
+            roots.battle(),
+            roots.mission(),
+            roots.mapsel(),
+            roots.sound(),
+            roots.eva(),
+            roots.theme(),
+            crate::app::frontend::skirmish_session::cooperative::COOPERATIVE_CAMPAIGN_INI,
+        ];
+        if other.iter().any(|name| file.eq_ignore_ascii_case(name)) {
+            return false;
+        }
+        let replaces_mode = if roots.profile() == crate::util::ini_roots::IniProfile::Ra2 {
+            (1..=8)
+                .filter_map(crate::skirmish_launch::SkirmishLaunchMode::stock_ra2)
+                .any(|mode| file.eq_ignore_ascii_case(&mode.override_file))
+        } else {
+            (1..=9)
+                .filter_map(crate::skirmish_launch::SkirmishLaunchMode::stock)
+                .any(|mode| file.eq_ignore_ascii_case(&mode.override_file))
+        };
+        [
+            roots.rules(),
+            roots.art(),
+            roots.ai(),
+            defaults.rules(),
+            defaults.art(),
+            defaults.ai(),
+        ]
+        .iter()
+        .any(|name| file.eq_ignore_ascii_case(name))
+            || replaces_mode
+    }
+
+    pub(crate) fn official_online_ini_roots_are_stock(&self) -> bool {
+        self.selected_ini_roots
+            .as_ref()
+            .is_none_or(|roots| roots.with_official_gameplay_files().is_stock())
     }
 
     /// Loose files or archives in the game folder that change the rules the
-    /// network compares or a theater's tiles from the retail copies, e.g.
-    /// `rulesmd.ini`, `clear01.sno` or `expandmd99.mix`; found at startup.
+    /// network compares from the retail copies, e.g. `rulesmd.ini` or
+    /// `expandmd99.mix`, and with a mod selected a theater's INI or tiles;
+    /// found at startup.
     pub(crate) fn changed_game_files(&self) -> &[String] {
         &self.changed_game_files
+    }
+
+    /// VERA: the original game's files that change a theater INI or tiles,
+    /// e.g. `clear01.sno` or `expandmd06.mix`; found at startup.
+    #[cfg(test)]
+    pub(crate) fn terrain_files(&self) -> &[String] {
+        &self.terrain_files
     }
 
     fn changed_tiles(&self, assets: &AssetManager) -> &crate::map::theater::ChangedTiles {
@@ -324,17 +568,25 @@ impl ProcessAssets {
         &self,
         root: &std::path::Path,
     ) -> anyhow::Result<AssetManager> {
-        let assets = AssetManager::with_mod_and_ares(
+        let mut assets = AssetManager::with_mod_and_ares(
             root,
-            self.mod_dir.as_deref(),
+            self.resources.mod_folder.as_deref(),
             self.media_archive_mode,
             self.ares_setting,
-            crate::assets::asset_manager::ArchiveFamily::for_ini_profile(self.ini_config.profile),
-        )?;
+            &self.resources.archives,
+        )?
+        .with_mod_sources(&self.resources);
+        assets.set_kratos_setting(self.kratos_setting);
+        assets.set_npatch_setting(self.npatch_setting);
+        assets.set_phobos_setting(self.phobos_setting);
+        assets.room_inis = self
+            .active_room_inis
+            .as_ref()
+            .map(|active| active.bound.clone());
         Ok(if let Some(roots) = &self.selected_ini_roots {
             assets.with_selected_ini_roots(roots.clone())
         } else {
-            assets.with_ini_roots(&self.ini_config)?
+            assets.with_ini_roots(&self.resources.ini)?
         })
     }
 
@@ -357,12 +609,12 @@ impl ProcessAssets {
         if self
             .selected_ini_roots
             .as_ref()
-            .is_some_and(|roots| roots != assets.ini_roots())
+            .is_some_and(|roots| roots != assets.installed_ini_roots())
         {
             return Err("process INI roots changed after source selection".into());
         }
         self.selected_ini_roots
-            .get_or_insert_with(|| assets.ini_roots().clone());
+            .get_or_insert_with(|| assets.installed_ini_roots().clone());
         if self.campaigns.is_none() {
             self.reload_campaigns(assets);
         }
@@ -410,6 +662,8 @@ impl ProcessAssets {
             .into_startup(sounds, eva)?;
         let (rules, projection, owner) = startup.into_parts();
         self.native_rules = Some(owner);
+        self.auto_mounts_ares = assets.auto_mounts_ares();
+        self.startup_rules = StartupRuleSettings::from_rules(rules.as_ref());
         Ok((rules, projection))
     }
 
@@ -422,10 +676,7 @@ impl ProcessAssets {
     /// INI roots name through the same archive/loose-file resolver as the
     /// other process sources.
     pub(crate) fn reload_campaigns(&mut self, assets: &AssetManager) {
-        self.apply_campaign_source(crate::rules::retail_sources::select_ini(
-            assets,
-            assets.ini_roots().battle(),
-        ));
+        Self::read_campaigns(assets, self.native_rules.as_ref(), &mut self.campaigns);
     }
 
     /// PrepareSession52DF25 retries Load_Campaigns when the retained array is empty.
@@ -443,31 +694,36 @@ impl ProcessAssets {
     /// ClearScene685609 re-reads the process-retained Campaign registry on
     /// saved loads too. It never infers campaign identity from a map name.
     pub(crate) fn refresh_campaigns_if_available(&mut self) {
-        let selected = self.manager.as_ref().map(|assets| {
-            crate::rules::retail_sources::select_ini(assets, assets.ini_roots().battle())
-        });
-        if let Some(selected) = selected {
-            self.apply_campaign_source(selected);
+        if let Some(assets) = self.manager.as_ref() {
+            Self::read_campaigns(assets, self.native_rules.as_ref(), &mut self.campaigns);
         }
     }
 
-    fn apply_campaign_source(
-        &mut self,
-        selected: Result<crate::rules::retail_sources::SelectedIni, String>,
+    fn read_campaigns(
+        assets: &AssetManager,
+        rules: Option<&crate::rules::process_owner::NativeRulesProcessOwner>,
+        campaigns: &mut Option<crate::rules::campaigns::CampaignRegistry>,
     ) {
-        let registry = self.campaigns.get_or_insert_with(Default::default);
-        let selected = match selected {
-            Ok(selected) => selected,
-            Err(error) => {
-                log::warn!("Campaign catalog unavailable: {error}");
-                return;
-            }
-        };
         let empty_movies = crate::rules::movies::MovieRegistry::default();
-        let movies = self
-            .native_rules
-            .as_ref()
-            .map_or(&empty_movies, |owner| owner.movies());
+        let movies = rules.map_or(&empty_movies, |rules| rules.movies());
+        if let Some(missions) = assets
+            .client_install()
+            .and_then(|client| client.campaigns.as_deref())
+        {
+            *campaigns = Some(crate::rules::campaigns::CampaignRegistry::from_client(
+                missions, movies,
+            ));
+            return;
+        }
+        let registry = campaigns.get_or_insert_with(Default::default);
+        let selected =
+            match crate::rules::retail_sources::select_ini(assets, assets.ini_roots().battle()) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    log::warn!("Campaign catalog unavailable: {error}");
+                    return;
+                }
+            };
         registry.apply_ini(&selected.ini, movies);
         log::info!(
             "Campaign catalog read: {}",
@@ -483,6 +739,16 @@ impl ProcessAssets {
     /// with it (`App::make_new_mod`).
     pub(crate) fn media_archive_mode(&self) -> MediaArchiveMode {
         self.media_archive_mode
+    }
+
+    /// The process's fixed art INI supplies PictureSize for the menu cursor.
+    pub(crate) fn shell_cursor_picture_sizes(
+        &self,
+    ) -> crate::render::interface_picture::PictureSizes<'_> {
+        use crate::render::interface_picture::PictureSizes;
+        self.native_rules().map_or(PictureSizes::None, |rules| {
+            PictureSizes::Ini(rules.fixed_art())
+        })
     }
 
     pub(crate) fn has_native_rules(&self) -> bool {
@@ -513,40 +779,57 @@ impl ProcessAssets {
         self.native_ini_hashes
     }
 
-    /// The VERA protocol compares the exact process-selected Rules/LANGRULE/ART
-    /// plus the selected mode and AIMD snapshots used by scenario loading,
-    /// each theater's INI as `map::theater::load_theater` reads it, and the
-    /// theater tiles the game folder changes.
+    /// The rules digest network players compare for `mode`; its components
+    /// are [`Self::multiplayer_rules_parts`] (docs/en/spawn.md "Rules parts").
+    /// VERA: the original game compares the theater INIs a retail install
+    /// ships and no tiles, and leaves its folder's terrain files to each
+    /// match (`Self::agreed_inis`, `Self::match_terrain_digest`).
     /// The legacy advertisement CRC remains a separate native UI value.
+    /// This is the digest of a game, with the AI INI its folder supplies: a
+    /// launcher compares it before it seats anyone (docs/en/spawn.md). A match's
+    /// is [`Self::multiplayer_match_rules_digest`].
     pub(crate) fn multiplayer_rules_digest(&self, mode: &str) -> Result<String, String> {
-        use crate::rules::ini_parser::IniFile;
-        use crate::rules::retail_sources::{select_ini, select_mode_ini};
-        let rules = self
-            .native_rules
-            .as_ref()
-            .ok_or("retail rules not loaded")?;
-        let assets = self.manager.as_ref().ok_or("retail sources are loading")?;
-        let ai = select_ini(assets, assets.ini_roots().ai())?;
-        let selected_mode = select_mode_ini(assets, Some(mode))?;
-        let mut digests = rules.multiplayer_source_digests().to_vec();
-        digests.push(Some(ai.ini.multiplayer_digest()));
-        digests.push(selected_mode.as_ref().map(IniFile::multiplayer_digest));
-        // VERA: a theater INI's tilesets decide every cell's land and height.
-        // One that is absent or does not parse fails that theater's load.
-        digests.extend(
-            crate::map::theater::theater_ini_names(assets)
-                .iter()
-                .map(|name| {
-                    let (bytes, _) = assets.get_with_source_ref(name)?;
-                    IniFile::from_bytes(bytes)
-                        .ok()
-                        .map(|ini| ini.multiplayer_digest())
-                }),
+        self.rules_digest_reading(mode, crate::rules::retail_sources::AiFile::GameFolder)
+    }
+
+    /// VERA: [`Self::multiplayer_rules_digest`] of a network match, with the
+    /// AI INI it reads (`retail_sources::match_ai_file`): the original one
+    /// when it seats no computer (`seats_computers`), so players whose game
+    /// folders hold other AI files agree until a computer is seated.
+    pub(crate) fn multiplayer_match_rules_digest(
+        &self,
+        mode: &str,
+        seats_computers: bool,
+    ) -> Result<String, String> {
+        let (_, assets) = self.rules_and_sources()?;
+        self.rules_digest_reading(
+            mode,
+            crate::rules::retail_sources::match_ai_file(assets, true, seats_computers),
+        )
+    }
+
+    fn rules_digest_reading(
+        &self,
+        mode: &str,
+        ai_file: crate::rules::retail_sources::AiFile,
+    ) -> Result<String, String> {
+        let (rules, assets) = self.rules_and_sources()?;
+        let mut digests: Vec<Option<String>> = self
+            .agreed_inis(rules, assets, &[mode], true, ai_file)?
+            .into_iter()
+            .flatten()
+            .map(|ini| ini.digest)
+            .collect();
+        // VERA: and, with a mod selected, the tiles the game folder changes;
+        // none add an absent digest, as the original game does.
+        digests.push(
+            assets
+                .mod_selected()
+                .then(|| self.changed_tiles(assets).digest.clone())
+                .flatten(),
         );
-        // VERA: and the tiles the game folder changes; none add an absent
-        // digest.
-        digests.push(self.changed_tiles(assets).digest.clone());
-        let mut bytes = b"VERA20k rules agreement v1\0".to_vec();
+        // v2 includes the independent high-bridge deck calculation.
+        let mut bytes = b"VERA20k rules agreement v2\0".to_vec();
         // VERA: the Options switches played, which the digested sources
         // leave out; none adds nothing.
         if let Some(crc) = rules.personal_rules_compatibility_crc() {
@@ -562,16 +845,21 @@ impl ProcessAssets {
         // Whether Ares plays (`rules::ares_switch`) follows these sources and
         // the map, which the map agreement covers, and whether the game is an
         // Ares game: the selected mod mounted `ares.mix`, or the player's Ares
-        // setting is On. Such a game adds the byte, so the same files read
+        // setting is On (including a selected mod requiring Ares). Such a game adds the byte, so the same files read
         // with and without Ares never agree; with no mod selected and the
         // setting on Auto the installed archive is ignored and adds nothing.
         if assets.ships_ares() {
             bytes.push(1);
         }
-        // VERA: the player's Ares setting. Off keeps Ares keys from turning
-        // Ares on, so such a game never agrees with one set to Auto; Auto
-        // adds nothing, as before the setting.
-        match assets.ares_setting() {
+        // VERA: the player's Ares setting where it decides which game this
+        // is (`Self::agreed_ares_setting`): On, unless Auto mounts `ares.mix`
+        // for it too, and Off only when Auto would or these Rules hold an
+        // Ares key. Auto, and a setting that opens the game Auto opens, adds
+        // nothing. Off also keeps a mode's or a map's Ares key from turning
+        // Ares on, which only a match that reads one notices: its start
+        // compares whether Ares plays
+        // (`shell_network_setup::agreement::start_rules`).
+        match self.agreed_ares(Some(assets)) {
             crate::util::ares_launch::AresSetting::Auto => {}
             // On without a mod can play with or without the installation's
             // `ares.mix`; which one is part of the game.
@@ -581,12 +869,60 @@ impl ProcessAssets {
             }
             crate::util::ares_launch::AresSetting::Off => bytes.extend_from_slice(b"ares off\0"),
         }
+        if self.startup_rules.kratos {
+            bytes.extend_from_slice(b"kratos on\0");
+        }
+        if self.startup_rules.phobos {
+            // VERA: the launch's Phobos answer, which the digested sources
+            // leave out; a peer that plays Phobos from the same files must not
+            // agree with one that does not.
+            bytes.extend_from_slice(b"phobos on\0");
+        }
+        // VERA: what the NPatch launch setting made the startup rules play,
+        // which the digested sources leave out: On adds both, Off disables
+        // both, and Auto follows the data. A peer whose same files play the
+        // other answer must not agree.
+        if self.startup_rules.npatch {
+            bytes.extend_from_slice(b"npatch features on\0");
+        }
+        if self.startup_rules.npatch_fixes {
+            bytes.extend_from_slice(b"npatch fixes on\0");
+        }
+        // VERA: RA2 mode (docs/en/ra2-mode.md) also plays RA2's rules in the
+        // simulation (`util::ra2_launch`), which its INI roots alone do not
+        // show: config.toml can name the same roots without it. Off adds
+        // nothing, so a game without it keeps its digest.
+        if crate::util::ra2_launch::enabled() {
+            bytes.extend_from_slice(b"ra2 mode\0");
+        }
+        // mod.ini's display metadata is deliberately absent from the mod-file
+        // digest. Its effective loading declarations still select what plays;
+        // compare the frozen choice, not the mutable manifest on disk.
+        if let Some(selection) = self.resource_selection(assets) {
+            bytes.extend_from_slice(b"resource selection\0");
+            bytes.push(u8::from(selection.requires_ares));
+            bytes.extend_from_slice(self.agreed_ares(Some(assets)).ini_value().as_bytes());
+            bytes.push(0);
+            for name in selection.roots.iter().chain(&selection.archives) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(0);
+            }
+        }
         // VERA: with a mod in use, its other files too (art, maps, archives),
         // so players whose copies of a mod differ never start a match. Without
         // a mod this adds nothing.
         if let Some(files) = self.mod_files() {
-            bytes.extend_from_slice(b"mod files\0");
-            bytes.extend_from_slice(files.as_ref().map_err(String::clone)?);
+            let files = files.as_ref().map_err(String::clone)?;
+            let digest = match &self.active_room_inis {
+                Some(room) => *room
+                    .other_mod_files
+                    .get_or_init(|| files.entries.outside_room_inis(&room.bound.shared_files)),
+                None => Some(files.digest),
+            };
+            if let Some(digest) = digest {
+                bytes.extend_from_slice(b"mod files\0");
+                bytes.extend_from_slice(&digest);
+            }
         }
         // VERA: and the map additions the matches play, as this process read
         // them. A game that does not add them, such as an older release with
@@ -598,16 +934,428 @@ impl ProcessAssets {
         Ok(crate::util::sha256::sha256_hex(&bytes))
     }
 
+    fn rules_and_sources(
+        &self,
+    ) -> Result<
+        (
+            &crate::rules::process_owner::NativeRulesProcessOwner,
+            &AssetManager,
+        ),
+        String,
+    > {
+        let rules = self
+            .native_rules
+            .as_ref()
+            .ok_or("retail rules not loaded")?;
+        let assets = self.manager.as_ref().ok_or("retail sources are loading")?;
+        Ok((rules, assets))
+    }
+
+    /// The selected mod's folder name in `Mods`: as the launch gave it
+    /// ([`Self::with_mod_name`]), else the folder its files are read from
+    /// unless that is one assembled from the mod's parts. Empty without one.
+    fn mod_folder_name(&self) -> String {
+        self.mod_name.clone().unwrap_or_else(|| {
+            self.resources
+                .mod_folder
+                .as_ref()
+                .filter(|dir| !dir.is_prepared())
+                .and_then(|dir| dir.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    /// The INI roots and archive names players' games compare, lowercased,
+    /// when a mod requires Ares or any of them is not YR's: the rules
+    /// agreement compares them and the rules parts name them. `None` for a
+    /// stock choice, which adds nothing.
+    /// VERA: the roots are `IniRoots::agreed_files`, which hold what a match
+    /// plays and the modes and maps a game offers. The sound, EVA, theme,
+    /// campaign, mission and map-selection roots name what a game plays
+    /// aloud or shows: two games that differ only in those names play
+    /// together. Every archive name stays: an archive mounts into the search
+    /// order whatever it is named for, so it can supply any file.
+    fn resource_selection(
+        &self,
+        assets: &AssetManager,
+    ) -> Option<crate::app::rules_parts::ResourceSelection> {
+        let roots = assets.ini_roots();
+        let archives = &self.resources.archives;
+        let stock_archives = crate::util::archive_names::ArchiveNames::default();
+        let archive_names = [
+            (
+                archives.expansion_prefix.as_str(),
+                stock_archives.expansion_prefix.as_str(),
+            ),
+            (
+                archives.map_prefix.as_str(),
+                stock_archives.map_prefix.as_str(),
+            ),
+            (
+                archives.multiplayer.as_str(),
+                stock_archives.multiplayer.as_str(),
+            ),
+            (archives.theme.as_str(), stock_archives.theme.as_str()),
+            (
+                archives.movie_prefix.as_str(),
+                stock_archives.movie_prefix.as_str(),
+            ),
+        ];
+        let chosen = self.resources.requires_ares
+            || !roots.agreed_files_are_stock()
+            || archive_names
+                .iter()
+                .any(|(name, stock)| !name.eq_ignore_ascii_case(stock));
+        chosen.then(|| crate::app::rules_parts::ResourceSelection {
+            requires_ares: self.resources.requires_ares,
+            roots: roots.agreed_files().map(str::to_ascii_lowercase).into(),
+            archives: archive_names
+                .iter()
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect(),
+        })
+    }
+
+    /// The INI sources the rules agreement digests, in its order: the
+    /// process Rules root (as scenarios read it, with the Options switches,
+    /// when `switches`; else as selected), LANGRULE, ART, AIMD, the mode's
+    /// INI, then each theater's INI: as `map::theater::load_theater` reads it
+    /// with a mod selected, else the copy a retail install ships.
+    /// One list per mode in `modes`; what no mode changes is read once.
+    /// AIMD is the copy `ai_file` names (`retail_sources::select_ai_ini`).
+    fn agreed_inis(
+        &self,
+        rules: &crate::rules::process_owner::NativeRulesProcessOwner,
+        assets: &AssetManager,
+        modes: &[&str],
+        switches: bool,
+        ai_file: crate::rules::retail_sources::AiFile,
+    ) -> Result<Vec<Vec<AgreedIni>>, String> {
+        use crate::rules::ini_parser::IniFile;
+        use crate::rules::retail_sources::{select_ai_ini, select_mode_ini};
+        let roots = assets.ini_roots();
+        let ai = select_ai_ini(assets, ai_file)?;
+        let [root, langrule, art] = rules.multiplayer_source_digests();
+        let root = if switches {
+            root
+        } else {
+            Some(rules.selected_rules_root().multiplayer_digest())
+        };
+        let ini = |id: &str, name: &str, digest, optional| AgreedIni {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            digest,
+            optional,
+        };
+        let before_mode = [
+            ini("rules", roots.rules(), root, false),
+            ini("langrule", "langrule.ini", langrule, true),
+            ini("art", roots.art(), art, false),
+            ini("ai", roots.ai(), Some(ai.multiplayer_digest()), false),
+        ];
+        // VERA: a theater INI's tilesets decide every cell's land and height.
+        // One that is absent or does not parse fails that theater's load.
+        // A mod's game agrees on the INIs it reads. The original game (no
+        // mod selected) agrees on the copies a retail install ships, whatever
+        // its folder supplies: a network match reads those and the original
+        // tiles when its map names no other tile
+        // (`loading::init::load_match_theater`), and one whose map does
+        // agrees on the folder's terrain at its start
+        // (`Self::match_terrain_digest`).
+        let shipped = (!assets.mod_selected())
+            .then(|| crate::rules::retail_sources::ShippedInis::new(assets));
+        let theaters: Vec<AgreedIni> = crate::map::theater::theater_ini_names(assets)
+            .into_iter()
+            .map(|name| {
+                let bytes = match &shipped {
+                    Some(shipped) => shipped.used(&name).and_then(|used| used.shipped_bytes()),
+                    None => assets.installed_file(&name).map(|(_, bytes)| bytes),
+                };
+                // VERA's tile-picture key does not count
+                // (`retail_sources::vera_drawing_keys`).
+                let digest = bytes.and_then(|bytes| {
+                    IniFile::from_bytes(bytes).ok().map(|ini| {
+                        ini.multiplayer_digest_without(crate::map::theater::VERA_THEATER_KEYS)
+                    })
+                });
+                AgreedIni {
+                    id: format!("theater:{}", name.to_ascii_lowercase()),
+                    name,
+                    digest,
+                    optional: false,
+                }
+            })
+            .collect();
+        modes
+            .iter()
+            .map(|mode| {
+                let selected_mode = select_mode_ini(assets, Some(*mode))?;
+                let mut inis = before_mode.to_vec();
+                inis.push(ini(
+                    "mode",
+                    *mode,
+                    selected_mode.as_ref().map(IniFile::multiplayer_digest),
+                    true,
+                ));
+                inis.extend(theaters.iter().cloned());
+                Ok(inis)
+            })
+            .collect()
+    }
+
+    /// VERA: [`Self::multiplayer_rules_digest`] of each mode in `modes`, in
+    /// parts (`app::rules_parts`): a part per component, in the digest's
+    /// order, where each comes from and how it differs from the retail copy,
+    /// and the settings the digest covers. The Rules part is the selected
+    /// root without the Options switches, which `settings` names.
+    pub(crate) fn multiplayer_rules_parts(
+        &self,
+        modes: &[&str],
+    ) -> Result<Vec<crate::app::rules_parts::RulesParts>, String> {
+        use crate::app::rules_parts::{
+            ModCheck, ModIdentity, RulesFile, RulesParts, RulesSettings, short_digest,
+        };
+        use crate::rules::ini_parser::IniFile;
+        use crate::rules::retail_sources::{ShippedCopy, ShippedInis};
+        let (rules, assets) = self.rules_and_sources()?;
+        let mod_files = self
+            .mod_files()
+            .map(|files| files.as_ref().map_err(String::clone))
+            .transpose()?;
+        let settings = RulesSettings {
+            terrain_deformation: rules.personal_rules().terrain_deformation(),
+            superweapon_limit: rules.personal_rules().superweapon_limit(),
+            building_production_queue: rules.personal_rules().building_production_queue(),
+            original_ai: rules.personal_rules().original_ai(),
+            wasm_budget: rules.personal_rules().wasm_budget(),
+            automation_allowed: rules.personal_rules().automation_allowed(),
+            // As the digest counts it.
+            ares: match self.agreed_ares(Some(assets)) {
+                crate::util::ares_launch::AresSetting::Auto => "auto",
+                crate::util::ares_launch::AresSetting::On => "on",
+                crate::util::ares_launch::AresSetting::Off => "off",
+            },
+            // Mounted only where the digest counts it: with the setting On
+            // (its byte) or with a mod that ships it (`ships_ares`); without
+            // a mod only On mounts it, and Off never does.
+            ares_mix: assets.ares_mix_mounted(),
+            kratos: self.startup_rules.kratos,
+            npatch: self.startup_rules.npatch,
+            npatch_fixes: self.startup_rules.npatch_fixes,
+            phobos: self.startup_rules.phobos,
+            ini_roots_stock: self.stock_ini_roots(),
+            // As the digest counts it.
+            ra2: crate::util::ra2_launch::enabled(),
+            resources: self.resource_selection(assets),
+            mod_in_use: self.resources.mod_folder.as_deref().map(|dir| {
+                let (title, version) =
+                    crate::app::mods::name_and_version(dir, &self.mod_folder_name());
+                ModIdentity { title, version }
+            }),
+            ini: crate::app::rules_parts::agreed_ini(
+                assets.ares_setting(),
+                self.kratos_setting,
+                self.npatch_setting,
+                self.phobos_setting,
+                crate::util::ra2_launch::enabled(),
+                rules.personal_rules(),
+            ),
+        };
+        let mod_check = mod_files.and_then(|files| match &files.against {
+            crate::app::mod_files::Against::Same => Some(ModCheck {
+                changed: Vec::new(),
+                missing: Vec::new(),
+                extra: Vec::new(),
+            }),
+            crate::app::mod_files::Against::Differs(differences) => Some(ModCheck {
+                changed: differences.changed.clone(),
+                missing: differences.missing.clone(),
+                extra: differences.extra.clone(),
+            }),
+            crate::app::mod_files::Against::NoList | crate::app::mod_files::Against::BadList => {
+                None
+            }
+        });
+        // Where each component comes from, read once for every mode.
+        let shipped = ShippedInis::new(assets);
+        // The original game's theater parts are the retail copies and it has
+        // no tiles part (`agreed_inis`, `multiplayer_rules_digest`).
+        let original = !assets.mod_selected();
+        let mut read: std::collections::HashMap<String, RulesFile> = Default::default();
+        let mut ini_part = |ini: AgreedIni| {
+            let mut part = read
+                .entry(ini.name.to_ascii_lowercase())
+                .or_insert_with(|| {
+                    let mut part = RulesFile {
+                        id: String::new(),
+                        name: ini.name.clone(),
+                        digest: String::new(),
+                        source: "unknown".to_owned(),
+                        changed: false,
+                        sections: None,
+                        sections_more: None,
+                    };
+                    if original && ini.id.starts_with("theater:") {
+                        part.source = "retail".to_owned();
+                    } else if let Some(used) = shipped.used(&ini.name) {
+                        part.source = source_label(assets, used.source);
+                        if let ShippedCopy::Changed(retail) = used.shipped {
+                            part.changed = true;
+                            if let Ok(used) = IniFile::from_bytes(used.bytes) {
+                                let retail = retail
+                                    .and_then(|bytes| IniFile::from_bytes(bytes).ok())
+                                    .unwrap_or_else(IniFile::empty);
+                                // VERA's drawing keys count neither here
+                                // nor in `ShippedCopy` (an INI that differs
+                                // only in them is `Same`), as the digests
+                                // leave them out.
+                                let dropped = crate::rules::retail_sources::vera_drawing_keys(
+                                    assets, &ini.name,
+                                );
+                                part.set_sections(
+                                    used.differing_sections_without(&retail, dropped),
+                                );
+                            }
+                        }
+                    }
+                    part
+                })
+                .clone();
+            part.id = ini.id;
+            part.digest = short_digest(ini.digest.as_deref());
+            part
+        };
+        let tiles = (!original).then(|| self.changed_tiles(assets));
+        let tiles_digest = tiles.and_then(|tiles| tiles.digest.as_deref());
+        let additions = self.map_additions(assets)?;
+        // The game's parts, as a launcher reads them: the folder's AI INI.
+        let ai_file = crate::rules::retail_sources::AiFile::GameFolder;
+        self.agreed_inis(rules, assets, modes, false, ai_file)?
+            .into_iter()
+            .map(|inis| {
+                let mut files: Vec<RulesFile> = inis
+                    .into_iter()
+                    .filter(|ini| !ini.optional || ini.digest.is_some())
+                    .map(&mut ini_part)
+                    .collect();
+                files.push(RulesFile {
+                    id: "tiles".to_owned(),
+                    name: "theater tiles".to_owned(),
+                    digest: short_digest(tiles_digest),
+                    source: tiles
+                        .and_then(|tiles| tiles.files.first())
+                        .map_or_else(|| "retail".to_owned(), |file| file_label(assets, file)),
+                    changed: tiles_digest.is_some(),
+                    sections: None,
+                    sections_more: None,
+                });
+                if let Some(files_read) = mod_files {
+                    files.push(RulesFile {
+                        id: "mod_files".to_owned(),
+                        name: self.mod_folder_name(),
+                        digest: short_digest(Some(&crate::util::sha256::digest_hex(
+                            files_read.digest,
+                        ))),
+                        source: "mod".to_owned(),
+                        changed: true,
+                        sections: None,
+                        sections_more: None,
+                    });
+                }
+                if let Some(additions) = additions.as_ref() {
+                    files.push(RulesFile {
+                        id: "map_additions".to_owned(),
+                        name: crate::app::shell_network_setup::agreement::changed_files_text(
+                            additions.names(),
+                        ),
+                        digest: short_digest(Some(&additions.digest())),
+                        source: "mod".to_owned(),
+                        changed: true,
+                        sections: None,
+                        sections_more: None,
+                    });
+                }
+                Ok(RulesParts::new(files, settings.clone(), mod_check.clone()))
+            })
+            .collect()
+    }
+
+    /// VERA: whether the loaded network match of the original game reads the
+    /// game folder's terrain files: its map names a tile the original game
+    /// lacks (`loading::init::load_match_theater`).
+    pub(crate) fn match_reads_folder_terrain(&self) -> bool {
+        self.manager
+            .as_ref()
+            .is_some_and(|assets| !assets.mod_selected() && !assets.names_pinned())
+    }
+
+    /// VERA: [`Self::terrain_files`] when the loaded match reads them, else
+    /// none.
+    pub(crate) fn match_terrain_files(&self) -> &[String] {
+        if self.match_reads_folder_terrain() {
+            &self.terrain_files
+        } else {
+            &[]
+        }
+    }
+
+    /// VERA: the terrain files a loaded network match of the original game
+    /// adds to its start agreement. `None` when the match reads the original
+    /// terrain (`AssetManager::names_pinned`, every player the same files),
+    /// when the game folder changes no theater INI or tile, and with a mod
+    /// selected, whose rules digest covers them. Otherwise the match's map
+    /// names a tile the original game lacks, and it reads the folder's
+    /// theater INIs and tiles: these and the changed tiles, as the rules
+    /// digest covered them before the original game left them out.
+    pub(crate) fn match_terrain_digest(&self) -> Result<Option<String>, String> {
+        use crate::rules::ini_parser::IniFile;
+        use crate::rules::retail_sources::{ShippedCopy, ShippedInis};
+        let (_, assets) = self.rules_and_sources()?;
+        if assets.mod_selected() || assets.names_pinned() {
+            return Ok(None);
+        }
+        let shipped = ShippedInis::new(assets);
+        let tiles = self.changed_tiles(assets).digest.as_deref();
+        let mut changed = tiles.is_some();
+        let mut hash = crate::util::sha256::Sha256::new();
+        hash.update(b"VERA20k game folder terrain v1\0");
+        for name in crate::map::theater::theater_ini_names(assets) {
+            let used = shipped.used(&name);
+            changed |= used
+                .as_ref()
+                .is_some_and(|used| used.shipped != ShippedCopy::Same);
+            let digest = used
+                .and_then(|used| IniFile::from_bytes(used.bytes).ok())
+                .map(|ini| ini.multiplayer_digest_without(crate::map::theater::VERA_THEATER_KEYS));
+            hash.update(&[u8::from(digest.is_some())]);
+            if let Some(digest) = digest {
+                hash.update(digest.as_bytes());
+            }
+        }
+        hash.update(&[u8::from(tiles.is_some())]);
+        if let Some(tiles) = tiles {
+            hash.update(tiles.as_bytes());
+        }
+        Ok(changed.then(|| crate::util::sha256::digest_hex(hash.finalize())))
+    }
+
     /// A seed regenerates its map after Start, so its rules agreement also
     /// covers the inputs selected by the ordinary generation preparation.
     pub(crate) fn multiplayer_generated_rules_digest(
         &mut self,
         mode: &str,
         options: &crate::map::rmg::RmgOptions,
+        seats_computers: bool,
     ) -> Result<String, String> {
-        let rules = self.multiplayer_rules_digest(mode)?;
+        let rules = self.multiplayer_match_rules_digest(mode, seats_computers)?;
         let assets = self.manager.as_mut().ok_or("retail sources are loading")?;
         let mode_rules = crate::rules::retail_sources::select_mode_ini(assets, Some(mode))?;
+        // VERA: the preparation loads a theater, which pins the terrain files
+        // it reads (`map::theater::load_theater_with`). A match that is
+        // loaded keeps the ones it read: its start agreement asks for them
+        // after this (`Self::match_terrain_digest`).
+        let pinned = assets.pin_names(None);
         let prepared = crate::app::shell_random_map::prepare_random_map_generation(
             assets,
             options,
@@ -615,8 +1363,9 @@ impl ProcessAssets {
                 self.native_rules.as_ref(),
             ),
             mode_rules.as_ref(),
-        )
-        .ok_or("generated map theater is unavailable")?;
+        );
+        assets.pin_names(pinned);
+        let prepared = prepared.ok_or("generated map theater is unavailable")?;
         let mut bytes = b"VERA20k generated rules agreement v1\0".to_vec();
         bytes.extend_from_slice(rules.as_bytes());
         bytes.extend_from_slice(prepared.multiplayer_digest().as_bytes());
@@ -626,10 +1375,11 @@ impl ProcessAssets {
     /// Hash the process sources once (`crate::rules::native_ini_hash`):
     /// the selected rules root and ART, AIMD, each mode's INI by id
     /// `1..=count` and CoopCampMD.
-    /// VERA: also finds the game-folder files that change those sources,
-    /// a selected mod's LANGRULE.INI, a theater INI or a theater's tiles
-    /// (VERA's own agreement compares these) from the retail copies
-    /// ([`Self::changed_game_files`]).
+    /// VERA: also finds the game-folder files that change those sources or
+    /// a selected mod's LANGRULE.INI from the retail copies
+    /// ([`Self::changed_game_files`]), and the ones that change a theater INI
+    /// or a theater's tiles: among those files with a mod selected, whose
+    /// agreement compares them, else kept apart ([`Self::terrain_files`]).
     pub(crate) fn install_native_ini_hashes(
         &mut self,
         assets: &AssetManager,
@@ -637,10 +1387,20 @@ impl ProcessAssets {
     ) {
         use crate::rules::ini_parser::IniFile;
         use crate::rules::retail_sources::{select_ini, select_mode_ini};
+        self.shareable_modes = modes
+            .iter()
+            .map(|mode| mode.override_file.to_ascii_lowercase())
+            .collect();
         let roots = assets.ini_roots();
         let theater_inis = crate::map::theater::theater_ini_names(assets);
-        // MPModesMD.ini is the mode roster: which mode INIs the hash adds.
-        let mut compared = vec![roots.rules(), roots.art(), roots.ai(), "MPModesMD.ini"];
+        // The selected roster decides which mode INIs the hash adds.
+        let mut compared = vec![
+            roots.rules(),
+            roots.art(),
+            roots.ai(),
+            roots.modes(),
+            roots.map_catalog(),
+        ];
         // Match RetailRulesSources' selection: Original mode never consumes
         // the installation's optional LANGRULE, so it changes no game files.
         if assets.mod_selected() {
@@ -649,7 +1409,20 @@ impl ProcessAssets {
         compared.extend(modes.iter().map(|mode| mode.override_file.as_str()));
         compared
             .push(crate::app::frontend::skirmish_session::cooperative::COOPERATIVE_CAMPAIGN_INI);
-        compared.extend(theater_inis.iter().map(String::as_str));
+        // VERA: a mod's theater INIs and tiles are its game. The original
+        // game's are kept apart (`terrain_files`): they change no match whose
+        // map names only tiles the original game has.
+        let theater_inis: Vec<&str> = theater_inis.iter().map(String::as_str).collect();
+        let mut terrain_files =
+            crate::rules::retail_sources::files_changing_shipped_inis(assets, &theater_inis);
+        for file in &self.changed_tiles(assets).files {
+            if !terrain_files.contains(file) {
+                terrain_files.push(file.clone());
+            }
+        }
+        if assets.mod_selected() {
+            compared.extend(&theater_inis);
+        }
         self.changed_game_files =
             crate::rules::retail_sources::files_changing_shipped_inis(assets, &compared);
         // A mounted `ares.mix` (a selected mod's, or the installation's with
@@ -661,10 +1434,20 @@ impl ProcessAssets {
         if assets.ares_mix_mounted() {
             self.changed_game_files.push("ares.mix".to_owned());
         }
-        for file in self.changed_tiles(assets).files.clone() {
-            if !self.changed_game_files.contains(&file) {
-                self.changed_game_files.push(file);
+        if assets.mod_selected() {
+            for file in self.changed_tiles(assets).files.clone() {
+                if !self.changed_game_files.contains(&file) {
+                    self.changed_game_files.push(file);
+                }
             }
+        } else {
+            if !terrain_files.is_empty() {
+                log::info!(
+                    "Game files that change terrain, read only by a map that needs them: {}",
+                    terrain_files.join(", ")
+                );
+            }
+            self.terrain_files = terrain_files;
         }
         log::info!(
             "Game files that change the original game: {}",
@@ -677,8 +1460,15 @@ impl ProcessAssets {
         let Some(rules) = self.native_rules.as_ref() else {
             return;
         };
-        let ai = match select_ini(assets, assets.ini_roots().ai()) {
-            Ok(selected) => selected.ini,
+        // VERA: a room is joined before it is known whether it seats a
+        // computer, so the join compares the AI INI a match without one
+        // reads: the original game's, whatever the folder supplies
+        // (`retail_sources::match_ai_file`). A room that seats a computer
+        // compares the folder's in its rules digest
+        // (`Self::multiplayer_match_rules_digest`).
+        let joined = crate::rules::retail_sources::match_ai_file(assets, true, false);
+        let ai = match crate::rules::retail_sources::select_ai_ini(assets, joined) {
+            Ok(ai) => ai,
             Err(error) => {
                 log::warn!("No INI hashes without the AI root: {error}");
                 return;
@@ -687,28 +1477,74 @@ impl ProcessAssets {
         // 0x00679D90 walks the ids 1..=count (0x005D5ED0) and finds each
         // mode by id (0x005D5F30); 0x005D67B0 gives an empty INI for a
         // missing file. Retail ids are 1..9 without a gap.
-        let mode_inis: Vec<IniFile> = (1..=modes.len() as i32)
+        let mode_files: Vec<&str> = (1..=modes.len() as i32)
             .filter_map(|id| crate::skirmish_modes::mode_by_id(modes, id))
-            .map(|mode| {
-                select_mode_ini(assets, Some(&mode.override_file))
+            .map(|mode| mode.override_file.as_str())
+            .collect();
+        let mode_inis: Vec<IniFile> = mode_files
+            .iter()
+            .map(|file| {
+                select_mode_ini(assets, Some(file))
                     .ok()
                     .flatten()
                     .unwrap_or_else(IniFile::empty)
             })
             .collect();
-        let cooperative = select_ini(
-            assets,
-            crate::app::frontend::skirmish_session::cooperative::COOPERATIVE_CAMPAIGN_INI,
-        )
-        .ok()
-        .map(|selected| selected.ini);
-        self.native_ini_hashes = Some(crate::rules::native_ini_hash::NativeIniHashes::compute(
+        use crate::app::frontend::skirmish_session::cooperative::COOPERATIVE_CAMPAIGN_INI;
+        let cooperative = select_ini(assets, COOPERATIVE_CAMPAIGN_INI)
+            .ok()
+            .map(|selected| selected.ini);
+        let crcs = crate::rules::native_ini_hash::NativeIniCrcs::compute(
             rules.selected_rules_root(),
             &mode_inis,
             cooperative.as_ref(),
             &ai,
             rules.fixed_art(),
-        ));
+        );
+        let ares_way = rules.reads_ares_way();
+        self.native_ini_hashes = Some(crcs.hashes());
+        // VERA: the original game's own files that keep this game out of the
+        // original game's rooms. A mod, RA2 Mode, other INI roots and Ares's
+        // reader change those hashes themselves, and each is named as such
+        // (`agreement::original_game_changes`).
+        self.original_files = if assets.mod_selected() || ares_way || !self.stock_ini_roots() {
+            crate::rules::retail_sources::OriginalFiles::default()
+        } else {
+            use crate::rules::native_ini_hash::NativeIni;
+            use crate::rules::retail_sources::{files_changing_shipped_inis, original_files};
+            let roots = assets.ini_roots();
+            let original_ai = joined == crate::rules::retail_sources::AiFile::Original;
+            // A mode roster the game folder changes names the mode INIs
+            // itself, and is a changed game file: its modes say nothing of
+            // the archives that hold them.
+            let roster_changed = !files_changing_shipped_inis(assets, &[roots.modes()]).is_empty();
+            let inis: Vec<(&str, bool)> = crcs
+                .not_original()
+                .into_iter()
+                .filter_map(|ini| match ini {
+                    NativeIni::RulesRoot => Some((roots.rules(), false)),
+                    NativeIni::ModeRoster => Some((roots.modes(), false)),
+                    NativeIni::Mode(_) if roster_changed => None,
+                    NativeIni::Mode(id) => usize::try_from(id - 1)
+                        .ok()
+                        .and_then(|index| mode_files.get(index))
+                        .map(|file| (*file, false)),
+                    NativeIni::Cooperative => Some((COOPERATIVE_CAMPAIGN_INI, false)),
+                    NativeIni::Ai => Some((roots.ai(), original_ai)),
+                    NativeIni::Art => Some((roots.art(), false)),
+                })
+                .collect();
+            original_files(assets, roots.rules(), &inis)
+        };
+    }
+
+    /// VERA: the original game's own files that keep this game out of the
+    /// original game's rooms, found with the hashes
+    /// (`retail_sources::original_files`): patch 1.001 missing, or an
+    /// archive the original game ships holding other INIs. Empty with a
+    /// mod, RA2 Mode, other INI roots or Ares's reader.
+    pub(crate) fn original_files(&self) -> &crate::rules::retail_sources::OriginalFiles {
+        &self.original_files
     }
 
     pub(crate) fn read_multiplayer_country(
@@ -733,11 +1569,28 @@ impl ProcessAssets {
             .flat_map(|rules| rules.multiplayer_countries())
     }
 
-    pub(crate) fn country_random_rows(&self) -> Vec<(&str, Option<&str>, bool, i32, i32)> {
+    pub(crate) fn country_random_rows(&self) -> Vec<(u32, &str, Option<&str>, bool, i32, i32)> {
         self.native_rules
             .as_ref()
             .map(|rules| rules.country_random_rows())
             .unwrap_or_default()
+    }
+
+    /// NPatch `[General] PlayableCountries=`: the highest Country index a
+    /// Random draw may reach. Absent data, or a launch that keeps NPatch off,
+    /// keeps the stock `9`.
+    pub(crate) fn playable_countries(&self) -> u32 {
+        if !self.startup_rules.npatch {
+            return 9;
+        }
+        self.startup_rules.playable_countries.unwrap_or(9)
+    }
+
+    /// Whether the resolved startup Rules play NPatch. The shell uses it to
+    /// decide whether its Ares weighted country draw also honors
+    /// `PlayableCountries=`.
+    pub(crate) fn npatch_plays(&self) -> bool {
+        self.startup_rules.npatch
     }
 
     /// The side's `DialogBackground.Image/.Palette` pair for the shell dialog
@@ -816,17 +1669,12 @@ impl ProcessAssets {
         self.manager.as_ref()
     }
 
-    /// Field-level split borrow for a scenario rescan: the scan registers loose
-    /// YRO archives, and its PKT titles resolve through the process CSF. Both
-    /// fields live on this owner, so the pair is borrowed together.
+    /// The resident manager for a scenario rescan, which registers loose YRO
+    /// archives; its PKT titles resolve through the string table
+    /// ([`crate::app::strings::Strings::table`]).
     #[cfg(feature = "verax")]
-    pub(crate) fn scenario_rescan_sources(
-        &mut self,
-    ) -> (
-        Option<&mut AssetManager>,
-        Option<&crate::assets::csf_file::CsfFile>,
-    ) {
-        (self.manager.as_mut(), self.csf.as_ref())
+    pub(crate) fn scenario_rescan_manager(&mut self) -> Option<&mut AssetManager> {
+        self.manager.as_mut()
     }
 
     /// Field-level split borrow: the resident manager and the terrain-variant
@@ -870,7 +1718,11 @@ impl ProcessAssets {
     /// `Loading -> Available`. Every loading outcome must come back through
     /// here so the sticky CRC cache and active theater identity survive the
     /// process. A double return keeps the resident manager and logs.
-    pub(crate) fn return_from_loading(&mut self, manager: AssetManager) {
+    pub(crate) fn return_from_loading(&mut self, mut manager: AssetManager) {
+        manager.room_inis = self
+            .active_room_inis
+            .as_ref()
+            .map(|active| active.bound.clone());
         self.leased = false;
         if self.manager.is_some() {
             log::error!(
@@ -894,6 +1746,548 @@ impl ProcessAssets {
 mod tests {
     use super::{MediaArchiveMode, ProcessAssets};
     use crate::assets::asset_manager::AssetManager;
+
+    #[test]
+    fn official_online_tank_price_overrides_both_personal_copies_but_maps_can_change_it() {
+        use crate::app::frontend::skirmish_session::{
+            MultiplayerShellRuntime, skirmish_global_defaults,
+        };
+        use crate::app::match_runtime::session::{MatchSession, NetworkReturnContext};
+        use crate::assets::asset_manager::test_support::audio_test_install;
+        use crate::rules::{
+            ini_parser::IniFile, process_owner::NativeScenarioRulesPrefix,
+            room_inis::OfficialRuleset,
+        };
+        let fixture: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
+            "tests/fixtures/lobby/official_ruleset.json",
+        ))
+        .unwrap();
+        let official: OfficialRuleset = serde_json::from_value(fixture["pin"].clone()).unwrap();
+        let downloaded = fixture["pack"].as_str().unwrap().as_bytes();
+        let original = concat!(
+            "[VehicleTypes]\n0=TESTTANK\n[TESTTANK]\nCost=900\n",
+            "[Countries]\n0=Americans\n1=French\n",
+            "[Americans]\nName=First official\n[French]\nName=Second official\n",
+        )
+        .as_bytes();
+        let inputs = [
+            ("rulesmd.ini", original),
+            ("artmd.ini", &b"[TESTTANK]\nVoxel=yes\n"[..]),
+            ("aimd.ini", &b"[AI]\nValue=1\n"[..]),
+            ("mpbattlemd.ini", &b"[General]\nMaximumCheerRate=12\n"[..]),
+        ];
+        let launch: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
+            "tools/map_observation.command-bar.example.json",
+        ))
+        .unwrap();
+        let mut digests = Vec::new();
+        for (host, personal_price, personal_countries) in [(true, 321, 13), (false, 777, 15)] {
+            let dir = audio_test_install(if host {
+                "official-price-host"
+            } else {
+                "official-price-guest"
+            });
+            let mut retail = inputs;
+            if !host {
+                retail[0].1 = b"[VehicleTypes]\n0=TESTTANK\n[TESTTANK]\nCost=444\n";
+            }
+            std::fs::write(
+                dir.path().join("expandmd01.mix"),
+                crate::map::source::test_support::make_new_format_mix_bytes(&retail),
+            )
+            .unwrap();
+            let personal = format!(
+                "[General]\nPlayableCountries={personal_countries}\n[Countries]\n0=PersonalOnly\n[VehicleTypes]\n0=TESTTANK\n[TESTTANK]\nCost={personal_price}\n"
+            );
+            let path = dir
+                .path()
+                .join(if host { "rulesmd.ini" } else { "my-rules.ini" });
+            std::fs::write(&path, &personal).unwrap();
+            std::fs::write(dir.path().join("my-art.ini"), "[TESTTANK]\nVoxel=no\n").unwrap();
+            std::fs::write(dir.path().join("my-ai.ini"), "[AI]\nValue=8\n").unwrap();
+            let assets =
+                AssetManager::with_mod(dir.path(), None, MediaArchiveMode::STOCK_DIGITAL).unwrap();
+            let mut assets = if host {
+                assets
+            } else {
+                assets
+                    .with_ini_roots(&crate::util::ini_roots::IniRootConfig {
+                        profile: crate::util::ini_roots::IniProfile::Custom,
+                        rules: Some("my-rules.ini".into()),
+                        art: Some("my-art.ini".into()),
+                        ai: Some("my-ai.ini".into()),
+                        ..Default::default()
+                    })
+                    .unwrap()
+            };
+            let npatch = crate::util::npatch_launch::NpatchSetting::On;
+            assets.set_npatch_setting(npatch);
+            let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false)
+                .with_npatch_setting(npatch);
+            let (startup_rules, _) = process.initialize_sources_if_needed(&assets).unwrap();
+            let mut shell = crate::app::shell_rules::ShellRules::new(startup_rules);
+            let mut skirmish = crate::ui::skirmish_shell::SkirmishShellState::default();
+            std::fs::write(
+                dir.path().join("VERA.INI"),
+                "[MultiPlayer]\nSide=PersonalOnly\n",
+            )
+            .unwrap();
+            let mut multiplayer = MultiplayerShellRuntime::initialize(
+                7,
+                &mut process,
+                Some(dir.path()),
+                None,
+                shell.rules(),
+                skirmish_global_defaults(&skirmish),
+            );
+            process.return_from_loading(assets);
+            assert_eq!(process.playable_countries(), personal_countries);
+            let mut setup: crate::skirmish_launch::SkirmishLaunchSession =
+                serde_json::from_value(launch["launch"].clone()).unwrap();
+            setup.humans[0].slot.country =
+                crate::skirmish_launch::LaunchCountry::from_country_index(1);
+            setup.mode.override_file = "MPBattleMD.ini".into();
+            let mut session = MatchSession::default();
+            session.enter_network(NetworkReturnContext::Wol);
+            session
+                .accept_network_setup(setup, host, None, false)
+                .unwrap();
+            assert!(session.select_lan_inis(Some(official.manifest())).is_err());
+            assert!(!process.official_start_inputs_active(session.room_ini_inputs()));
+            session.select_official_ruleset(official.clone()).unwrap();
+            assert!(!process.sync_room_inis(session.room_ini_inputs()).unwrap());
+            assert!(!process.official_start_inputs_active(session.room_ini_inputs()));
+            let local = official
+                .local_pack(process.manager().unwrap(), "MPBattleMD.ini")
+                .unwrap();
+            assert_eq!(local.is_some(), host);
+            let pack = local.unwrap_or_else(|| {
+                official
+                    .verify_download(downloaded, "MPBattleMD.ini")
+                    .unwrap()
+            });
+            let mut substituted = downloaded.to_vec();
+            substituted[12] ^= 1;
+            assert!(
+                official
+                    .verify_download(&substituted, "MPBattleMD.ini")
+                    .is_err()
+            );
+            session.accept_room_inis(std::sync::Arc::new(pack)).unwrap();
+            assert!(!process.official_start_inputs_active(session.room_ini_inputs()));
+            assert!(process.sync_room_inis(session.room_ini_inputs()).unwrap());
+            assert!(process.official_start_inputs_active(session.room_ini_inputs()));
+            // Start resolves against the allocated HouseTypes before scenario loading.
+            process.refresh_room_countries(true, &mut shell, &mut skirmish, &mut multiplayer);
+            let mut resolved = multiplayer
+                .resolve_network_assignments(session.network_setup().unwrap(), &[])
+                .unwrap();
+            resolved.humans[0].slot.country =
+                crate::skirmish_launch::LaunchCountry::from_country_index(2);
+            assert!(matches!(
+                multiplayer.validate_network_countries(&resolved),
+                Err(crate::app::frontend::skirmish_session::cooperative::CooperativeError::InvalidCountryIndex { index: 2, count: 2 })
+            ));
+            assert_eq!(
+                process.multiplayer_countries().collect::<Vec<_>>(),
+                [
+                    ("Americans", Some("First official")),
+                    ("French", Some("Second official"))
+                ]
+            );
+            digests.push(
+                process
+                    .multiplayer_match_rules_digest("MPBattleMD.ini", true)
+                    .unwrap(),
+            );
+            let price = |process: &mut ProcessAssets, map: &str| {
+                let owner = process.native_rules_mut_with_tile_cache().0.unwrap();
+                owner.reset_for_network_match().unwrap();
+                let rules = owner
+                    .load_scenario(
+                        NativeScenarioRulesPrefix::NonCampaign(None),
+                        &IniFile::from_str(map),
+                    )
+                    .unwrap();
+                let rules = rules.rules();
+                rules.cost_of(rules.object("TESTTANK").unwrap(), None)
+            };
+            assert_eq!(price(&mut process, ""), 900);
+            assert_eq!(process.playable_countries(), 9);
+            assert_eq!(price(&mut process, "[TESTTANK]\nCost=650\n"), 650);
+            let recorded = session.record_room_inis().unwrap().unwrap();
+            let saved = serde_json::to_vec(&recorded).unwrap();
+            session.leave_network();
+            assert!(process.sync_room_inis(session.room_ini_inputs()).unwrap());
+            process.refresh_room_countries(false, &mut shell, &mut skirmish, &mut multiplayer);
+            assert_eq!(
+                process
+                    .multiplayer_countries()
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>(),
+                ["PersonalOnly"]
+            );
+            assert_eq!(price(&mut process, ""), personal_price);
+            assert_eq!(process.playable_countries(), personal_countries);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), personal);
+            let reopened: crate::rules::room_inis::RecordedRoomRules =
+                serde_json::from_slice(&saved).unwrap();
+            let mut manager = process.lease_for_loading().unwrap();
+            let mut damaged = serde_json::to_value(&recorded).unwrap();
+            damaged["zlib_base64"] = serde_json::Value::String("YQ==".into());
+            let damaged = serde_json::from_value(damaged).unwrap();
+            assert!(process.restore_replay_inis(&mut manager, &damaged).is_err());
+            process
+                .restore_replay_inis(&mut manager, &reopened)
+                .unwrap();
+            process.return_from_loading(manager);
+            assert_eq!(price(&mut process, ""), 900);
+            assert_eq!(process.playable_countries(), 9);
+            assert_eq!(price(&mut process, "[TESTTANK]\nCost=650\n"), 650);
+            process.clear_room_inis();
+            assert_eq!(price(&mut process, ""), personal_price);
+            assert_eq!(process.playable_countries(), personal_countries);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), personal);
+            assert_eq!(
+                process.manager().unwrap().ini_roots().rules(),
+                if host { "rulesmd.ini" } else { "my-rules.ini" }
+            );
+        }
+        assert_eq!(digests[0], digests[1]);
+    }
+
+    #[test]
+    fn official_online_ra2_tank_price_overrides_both_personal_copies_and_rejects_yr_client() {
+        use crate::app::frontend::skirmish_session::{
+            MultiplayerShellRuntime, skirmish_global_defaults,
+        };
+        use crate::app::match_runtime::session::{MatchSession, NetworkReturnContext};
+        use crate::assets::asset_manager::test_support::audio_test_install;
+        use crate::rules::{
+            ini_parser::IniFile,
+            process_owner::NativeScenarioRulesPrefix,
+            room_inis::{BoundRoomInis, OfficialRuleset},
+        };
+        use crate::util::{
+            base64::base64_encode,
+            ini_roots::{IniProfile, IniRootConfig},
+            sha256::sha256_hex,
+        };
+
+        let original_rules = concat!(
+            "[VehicleTypes]\n0=TESTTANK\n[TESTTANK]\nCost=900\n",
+            "[Countries]\n0=Americans\n1=Russians\n",
+            "[Americans]\nName=Official RA2 Allies\n[Russians]\nName=Official RA2 Soviets\n",
+        )
+        .as_bytes();
+        let inputs = [
+            ("rules.ini", original_rules),
+            ("art.ini", &b"[TESTTANK]\nVoxel=yes\n"[..]),
+            ("ai.ini", &b"[AI]\nValue=1\n"[..]),
+            ("mpbattle.ini", &b"[MultiplayerDialogSettings]\nAlliesAllowed=yes\n"[..]),
+        ];
+        let mut files = Vec::new();
+        let mut roots = Vec::new();
+        for (name, bytes) in inputs {
+            files.push(serde_json::json!({
+                "name": name,
+                "source_sha256": sha256_hex(bytes),
+                "byte_length": bytes.len(),
+            }));
+            roots.push(serde_json::json!({ "file": base64_encode(bytes) }));
+        }
+        files.push(serde_json::Value::Null);
+        roots.push(serde_json::Value::Null);
+        let downloaded = format!(
+            "{{\"version\":1,\"names\":[\"rules.ini\",\"art.ini\",\"ai.ini\",\"mpbattle.ini\",\"langrule.ini\"],\"roots\":{},\"includes\":{{}},\"mod_rules\":false}}",
+            serde_json::to_string(&roots).unwrap()
+        )
+        .into_bytes();
+        let official: OfficialRuleset = serde_json::from_value(serde_json::json!({
+            "version": "ra2-1.006-v1",
+            "source_sha256": sha256_hex(&downloaded),
+            "byte_length": downloaded.len(),
+            "files": files,
+        }))
+        .unwrap();
+
+        let launch: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
+            "tools/map_observation.command-bar.example.json",
+        ))
+        .unwrap();
+        let mut digests = Vec::new();
+        for (host, personal_price) in [(true, 321), (false, 777)] {
+            let dir = audio_test_install(if host {
+                "official-ra2-host"
+            } else {
+                "official-ra2-guest"
+            });
+            let mut retail = inputs;
+            if !host {
+                retail[0].1 = b"[VehicleTypes]\n0=TESTTANK\n[TESTTANK]\nCost=444\n";
+            }
+            let local_mix =
+                crate::map::source::test_support::make_new_format_mix_bytes(&retail);
+            let ra2_mix = crate::map::source::test_support::make_new_format_mix_bytes(&[(
+                "local.mix",
+                local_mix.as_slice(),
+            )]);
+            let _ = std::fs::remove_file(dir.path().join("local.mix"));
+            std::fs::write(dir.path().join("ra2.mix"), ra2_mix).unwrap();
+            let personal = format!(
+                "[Countries]\n0=PersonalRa2\n[VehicleTypes]\n0=TESTTANK\n[TESTTANK]\nCost={personal_price}\n"
+            );
+            let personal_path = dir.path().join("rules.ini");
+            std::fs::write(&personal_path, &personal).unwrap();
+            let assets = AssetManager::with_mod(dir.path(), None, MediaArchiveMode::STOCK_DIGITAL)
+                .unwrap()
+                .with_ini_roots(&IniRootConfig {
+                    profile: IniProfile::Ra2,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false);
+            let (startup_rules, _) = process.initialize_sources_if_needed(&assets).unwrap();
+            let mut shell = crate::app::shell_rules::ShellRules::new(startup_rules);
+            let mut skirmish = crate::ui::skirmish_shell::SkirmishShellState::default();
+            let mut multiplayer = MultiplayerShellRuntime::initialize(
+                7,
+                &mut process,
+                Some(dir.path()),
+                None,
+                shell.rules(),
+                skirmish_global_defaults(&skirmish),
+            );
+            process.return_from_loading(assets);
+            assert!(process.official_online_replaces_loose_file("MPBattle.ini"));
+            assert!(process.official_online_replaces_loose_file("rules.ini"));
+            assert!(!process.official_online_replaces_loose_file("MPModes.ini"));
+            assert!(!process.official_online_replaces_loose_file("expand01.mix"));
+
+            let mut setup: crate::skirmish_launch::SkirmishLaunchSession =
+                serde_json::from_value(launch["launch"].clone()).unwrap();
+            setup.humans[0].slot.country =
+                crate::skirmish_launch::LaunchCountry::from_country_index(1);
+            setup.mode = crate::skirmish_launch::SkirmishLaunchMode::stock_ra2(1).unwrap();
+            let mut session = MatchSession::default();
+            session.enter_network(NetworkReturnContext::Wol);
+            session
+                .accept_network_setup(setup, host, None, false)
+                .unwrap();
+            session.select_official_ruleset(official.clone()).unwrap();
+            assert!(!process.sync_room_inis(session.room_ini_inputs()).unwrap());
+            let local = official
+                .local_pack(process.manager().unwrap(), "MPBattle.ini")
+                .unwrap();
+            assert_eq!(local.is_some(), host);
+            let pack = local.unwrap_or_else(|| {
+                official
+                    .verify_download(&downloaded, "MPBattle.ini")
+                    .unwrap()
+            });
+            let mut tampered = downloaded.clone();
+            tampered[12] ^= 1;
+            assert!(official.verify_download(&tampered, "MPBattle.ini").is_err());
+
+            session.accept_room_inis(std::sync::Arc::new(pack)).unwrap();
+            assert!(process.sync_room_inis(session.room_ini_inputs()).unwrap());
+            assert!(process.official_start_inputs_active(session.room_ini_inputs()));
+            process.refresh_room_countries(true, &mut shell, &mut skirmish, &mut multiplayer);
+            let resolved = multiplayer
+                .resolve_network_assignments(session.network_setup().unwrap(), &[])
+                .unwrap();
+            multiplayer.validate_network_countries(&resolved).unwrap();
+            assert_eq!(
+                process.multiplayer_countries().collect::<Vec<_>>(),
+                [
+                    ("Americans", Some("Official RA2 Allies")),
+                    ("Russians", Some("Official RA2 Soviets")),
+                ]
+            );
+            digests.push(
+                process
+                    .multiplayer_match_rules_digest("MPBattle.ini", true)
+                    .unwrap(),
+            );
+            let price = |process: &mut ProcessAssets, map: &str| {
+                let owner = process.native_rules_mut_with_tile_cache().0.unwrap();
+                owner.reset_for_network_match().unwrap();
+                let rules = owner
+                    .load_scenario(
+                        NativeScenarioRulesPrefix::NonCampaign(None),
+                        &IniFile::from_str(map),
+                    )
+                    .unwrap();
+                let rules = rules.rules();
+                rules.cost_of(rules.object("TESTTANK").unwrap(), None)
+            };
+            assert_eq!(price(&mut process, ""), 900);
+            assert_eq!(price(&mut process, "[TESTTANK]\nCost=650\n"), 650);
+
+            let recorded = session.record_room_inis().unwrap().unwrap();
+            session.leave_network();
+            assert!(process.sync_room_inis(session.room_ini_inputs()).unwrap());
+            process.refresh_room_countries(false, &mut shell, &mut skirmish, &mut multiplayer);
+            assert_eq!(price(&mut process, ""), personal_price);
+            assert_eq!(std::fs::read_to_string(&personal_path).unwrap(), personal);
+
+            let mut manager = process.lease_for_loading().unwrap();
+            process
+                .restore_replay_inis(&mut manager, &recorded)
+                .unwrap();
+            process.return_from_loading(manager);
+            assert_eq!(price(&mut process, ""), 900);
+            process.clear_room_inis();
+            assert_eq!(price(&mut process, ""), personal_price);
+            assert_eq!(process.manager().unwrap().ini_roots().rules(), "rules.ini");
+        }
+        assert_eq!(digests[0], digests[1]);
+
+        // A YR client must refuse binding an official RA2 ruleset.
+        let yr_dir = audio_test_install("official-ra2-yr-refusal");
+        let yr_assets =
+            AssetManager::with_mod(yr_dir.path(), None, MediaArchiveMode::STOCK_DIGITAL).unwrap();
+        assert!(
+            BoundRoomInis::bind_for_room(
+                &yr_assets,
+                &official.manifest(),
+                &downloaded,
+                "MPBattle.ini",
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn host_inis_two_installations_play_one_room_then_restore_their_own_rules() {
+        use crate::assets::asset_manager::test_support::audio_test_install;
+        use crate::rules::{
+            ini_parser::IniFile, process_owner::NativeScenarioRulesPrefix, retail_sources,
+        };
+        let build = |label: &str, value: i32| {
+            let installation = audio_test_install(label);
+            for (file, contents) in [
+                (
+                    "rulesmd.ini",
+                    format!(
+                        "[General]\nPlayableCountries={value}\n[AudioVisual]\nGravity={value}\n"
+                    ),
+                ),
+                ("artmd.ini", format!("[UNIT]\nFrames={value}\n")),
+                ("aimd.ini", format!("[AI]\nValue={value}\n")),
+                (
+                    "battle.ini",
+                    format!("[General]\nMaximumCheerRate={value}\n"),
+                ),
+            ] {
+                std::fs::write(installation.path().join(file), contents).unwrap();
+            }
+            let assets =
+                AssetManager::with_mod(installation.path(), None, MediaArchiveMode::STOCK_DIGITAL)
+                    .unwrap();
+            let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false);
+            process.initialize_sources_if_needed(&assets).unwrap();
+            process.return_from_loading(assets);
+            (installation, process)
+        };
+        let (_host_dir, mut host) = build("room-ini-host", 13);
+        let (guest_dir, mut guest) = build("room-ini-guest", 27);
+        assert_eq!(guest.playable_countries(), 27);
+        let local = guest
+            .multiplayer_match_rules_digest("battle.ini", true)
+            .unwrap();
+        let wanted = host
+            .multiplayer_match_rules_digest("battle.ini", true)
+            .unwrap();
+        assert_ne!(wanted, local);
+        let pack = host.host_ini_pack("battle.ini", true).unwrap();
+        use crate::app::match_runtime::session::{MatchSession, NetworkReturnContext};
+        let fixture: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
+            "tools/map_observation.command-bar.example.json",
+        ))
+        .unwrap();
+        let mut launch: crate::skirmish_launch::SkirmishLaunchSession =
+            serde_json::from_value(fixture["launch"].clone()).unwrap();
+        launch.mode.override_file = "battle.ini".into();
+        let mut session = MatchSession::default();
+        session.enter_network(NetworkReturnContext::LanLobby);
+        session
+            .accept_network_setup(launch, false, None, false)
+            .unwrap();
+        session
+            .select_lan_inis(Some(pack.manifest.clone()))
+            .unwrap();
+        assert!(!guest.sync_room_inis(session.room_ini_inputs()).unwrap());
+        session.accept_room_inis(pack.clone()).unwrap();
+        for process in [&mut host, &mut guest] {
+            assert!(process.sync_room_inis(session.room_ini_inputs()).unwrap());
+            assert_eq!(process.playable_countries(), 13);
+            let assets = process.manager().unwrap();
+            let ai =
+                retail_sources::select_ai_ini(assets, retail_sources::AiFile::GameFolder).unwrap();
+            assert_eq!(ai.section("AI").unwrap().get_for_test("Value"), Some("13"));
+            let mode = retail_sources::select_mode_ini(assets, Some("battle.ini"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                process
+                    .multiplayer_match_rules_digest("battle.ini", true)
+                    .unwrap(),
+                wanted
+            );
+            let owner = process.native_rules_mut_with_tile_cache().0.unwrap();
+            assert_eq!(
+                owner
+                    .fixed_art()
+                    .section("UNIT")
+                    .unwrap()
+                    .get_for_test("Frames"),
+                Some("13")
+            );
+            owner.reset_for_network_match().unwrap();
+            let result = owner
+                .load_scenario(
+                    NativeScenarioRulesPrefix::NonCampaign(Some(&mode)),
+                    &IniFile::empty(),
+                )
+                .unwrap();
+            assert_eq!(result.rules().general.gravity, 13);
+            assert_eq!(result.rules().general.maximum_cheer_rate(), 13);
+        }
+        let mut corrupt = pack.bytes.to_vec();
+        corrupt[0] ^= 1;
+        assert!(
+            guest
+                .install_room_inis(&pack.manifest, &corrupt, "battle.ini")
+                .is_err()
+        );
+        let mut different = pack.manifest.clone();
+        different.source_sha256 = "cd".repeat(32);
+        session.select_lan_inis(Some(different)).unwrap();
+        assert!(session.verified_room_inis().is_none());
+        assert!(session.accept_room_inis(pack.clone()).is_err());
+        assert!(!guest.sync_room_inis(session.room_ini_inputs()).unwrap());
+        session
+            .select_lan_inis(Some(pack.manifest.clone()))
+            .unwrap();
+        session.accept_room_inis(pack.clone()).unwrap();
+        assert!(guest.sync_room_inis(session.room_ini_inputs()).unwrap());
+        session.leave_network();
+        assert!(guest.sync_room_inis(session.room_ini_inputs()).unwrap());
+        assert_eq!(guest.playable_countries(), 27);
+        assert_eq!(
+            guest
+                .multiplayer_match_rules_digest("battle.ini", true)
+                .unwrap(),
+            local
+        );
+        assert!(
+            std::fs::read_to_string(guest_dir.path().join("rulesmd.ini"))
+                .unwrap()
+                .contains("Gravity=27")
+        );
+    }
 
     #[test]
     fn original_game_ignores_langrule_while_mods_keep_its_rules_and_digest() {
@@ -994,235 +2388,41 @@ mod tests {
     }
 
     #[test]
-    fn generated_rules_agreement_covers_rmg_settings_and_theater_inputs() {
-        let dir = crate::assets::asset_manager::test_support::audio_test_install("rmg-agreement");
-        for (name, bytes) in [
-            ("rulesmd.ini", "[General]\nBuildSpeed=.7\n"),
-            ("artmd.ini", "[UNIT]\nVoxel=yes\n"),
-            ("aimd.ini", "[AI]\nValue=1\n"),
-            ("rmgmd.ini", "[General]\nMaxTrees=500\n"),
-            (
-                "temperatmd.ini",
-                "[General]\n[TileSet0000]\nFileName=clear\nTilesInSet=1\nMorphable=yes\n",
-            ),
-        ] {
-            std::fs::write(dir.path().join(name), bytes).unwrap();
-        }
-        for name in ["unittem.pal", "isotem.pal", "temperat.pal"] {
-            std::fs::write(dir.path().join(name), [0_u8; 768]).unwrap();
-        }
-        let digest = || {
-            let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false);
-            let assets = AssetManager::new(dir.path(), MediaArchiveMode::STOCK_DIGITAL).unwrap();
-            process.initialize_sources_if_needed(&assets).unwrap();
-            process.return_from_loading(assets);
-            process
-                .multiplayer_generated_rules_digest("", &crate::map::rmg::RmgOptions::default())
-                .unwrap()
-        };
-        let original = digest();
-        std::fs::write(dir.path().join("rmgmd.ini"), "[General]\nMaxTrees=501\n").unwrap();
-        assert_ne!(original, digest(), "generator tuning must agree");
-        std::fs::write(dir.path().join("rmgmd.ini"), "[General]\nMaxTrees=500\n").unwrap();
-        std::fs::write(
-            dir.path().join("temperatmd.ini"),
-            "[General]\n[TileSet0000]\nFileName=clear\nTilesInSet=1\nMorphable=no\n",
-        )
-        .unwrap();
-        assert_ne!(original, digest(), "resolved theater inputs must agree");
-    }
+    fn the_phobos_launch_setting_changes_the_room_digest() {
+        use crate::assets::asset_manager::test_support::audio_test_install;
+        use crate::util::phobos_launch::PhobosSetting;
 
-    #[test]
-    fn multiplayer_agreement_covers_frozen_langrule_and_the_selected_mode() {
-        let dir =
-            crate::assets::asset_manager::test_support::audio_test_install("multiplayer-agreement");
-        for (name, bytes) in [
-            ("rulesmd.ini", "[General]\nBuildSpeed=.7\n"),
-            ("artmd.ini", "[UNIT]\nVoxel=yes\n"),
-            ("aimd.ini", "[AI]\nValue=1\n"),
-            (
-                "langrule.ini",
-                crate::rules::retail_ini_fixture::DIGESTED_LANGRULE_CONTROL,
-            ),
-            ("mode.ini", "[General]\nBuildSpeed=.6\n"),
-        ] {
-            std::fs::write(dir.path().join(name), bytes).unwrap();
-        }
-        let mod_dir = crate::assets::asset_manager::test_support::TestDirectory::new(
-            "langrule-agreement-mod",
-        );
-        let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false);
-        let assets = AssetManager::with_mod(
-            dir.path(),
-            Some(mod_dir.path()),
-            MediaArchiveMode::STOCK_DIGITAL,
-        )
-        .unwrap();
-        process.initialize_sources_if_needed(&assets).unwrap();
-        process.return_from_loading(assets);
-        let original = process.multiplayer_rules_digest("mode.ini").unwrap();
-        assert_ne!(original, process.multiplayer_rules_digest("").unwrap());
-        std::fs::remove_file(dir.path().join("langrule.ini")).unwrap();
-        assert_eq!(
-            original,
-            process.multiplayer_rules_digest("mode.ini").unwrap(),
-            "the live process retains its source snapshot"
-        );
-        let mut fresh = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false);
-        let assets = AssetManager::with_mod(
-            dir.path(),
-            Some(mod_dir.path()),
-            MediaArchiveMode::STOCK_DIGITAL,
-        )
-        .unwrap();
-        fresh.initialize_sources_if_needed(&assets).unwrap();
-        fresh.return_from_loading(assets);
-        assert_ne!(
-            original,
-            fresh.multiplayer_rules_digest("mode.ini").unwrap()
-        );
-    }
-
-    /// VERA: players whose copies of a mod differ in a file the rules do not
-    /// read never agree, nor a player with a mod and one without.
-    #[test]
-    fn a_mods_other_files_take_part_in_the_agreement() {
-        let dir = crate::assets::asset_manager::test_support::audio_test_install("mod-files");
-        for (name, bytes) in [
+        let install = audio_test_install("phobos-rules-agreement");
+        for (name, text) in [
             ("rulesmd.ini", "[General]\nBuildSpeed=.7\n"),
             ("artmd.ini", "[UNIT]\nVoxel=yes\n"),
             ("aimd.ini", "[AI]\nValue=1\n"),
         ] {
-            std::fs::write(dir.path().join(name), bytes).unwrap();
+            std::fs::write(install.path().join(name), text).unwrap();
         }
-        let mods = dir.path().join("mods-under-test");
-        for (folder, art) in [("one", "a"), ("same", "a"), ("other", "b")] {
-            std::fs::create_dir_all(mods.join(folder)).unwrap();
-            std::fs::write(mods.join(folder).join("tank.vxl"), art).unwrap();
-        }
-        let digest = |folder: Option<&str>| {
-            let mod_dir = folder.map(|folder| mods.join(folder));
+        let digest = |setting| {
+            let mut assets =
+                AssetManager::new(install.path(), MediaArchiveMode::STOCK_DIGITAL).unwrap();
+            assets.set_phobos_setting(setting);
             let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false)
-                .with_mod_dir(mod_dir.clone());
-            let assets = AssetManager::with_mod(
-                dir.path(),
-                mod_dir.as_deref(),
-                MediaArchiveMode::STOCK_DIGITAL,
-            )
-            .unwrap();
+                .with_phobos_setting(setting);
             process.initialize_sources_if_needed(&assets).unwrap();
             process.return_from_loading(assets);
             process.multiplayer_rules_digest("").unwrap()
         };
-        assert_eq!(digest(Some("one")), digest(Some("same")));
-        assert_ne!(digest(Some("one")), digest(Some("other")));
-        assert_ne!(digest(Some("one")), digest(None));
-    }
-
-    /// VERA: the matches play a mod's map additions as the game read them, so
-    /// a player whose file changed after their game read it never agrees with
-    /// one whose game reads the changed file.
-    #[test]
-    fn map_additions_take_part_in_the_agreement_as_they_were_read() {
-        let dir = crate::assets::asset_manager::test_support::audio_test_install("additions");
-        for (name, bytes) in [
-            ("rulesmd.ini", "[General]\nBuildSpeed=.7\n"),
-            ("artmd.ini", "[UNIT]\nVoxel=yes\n"),
-            ("aimd.ini", "[AI]\nValue=1\n"),
-        ] {
-            std::fs::write(dir.path().join(name), bytes).unwrap();
-        }
-        let hard = dir.path().join("mods-under-test").join("Stronger AI");
-        std::fs::create_dir_all(&hard).unwrap();
-        std::fs::write(hard.join("AI teams.ini"), "[AI]\nValue=2\n").unwrap();
-        let start = || {
-            let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false)
-                .with_mod_dir(Some(hard.clone()));
-            let assets =
-                AssetManager::with_mod(dir.path(), Some(&hard), MediaArchiveMode::STOCK_DIGITAL)
-                    .unwrap();
-            process.initialize_sources_if_needed(&assets).unwrap();
-            process.return_from_loading(assets);
-            process
-        };
-        let early = start();
-        let manager = early.manager().unwrap();
-        assert!(early.map_additions(manager).unwrap().is_some());
-        std::fs::write(hard.join("AI teams.ini"), "[AI]\nValue=3\n").unwrap();
-        assert_ne!(
-            early.multiplayer_rules_digest("").unwrap(),
-            start().multiplayer_rules_digest("").unwrap()
-        );
-    }
-
-    /// VERA: a theater INI's tilesets decide each cell's land and height, so
-    /// players whose theater INIs differ never agree, and Quick Match, which
-    /// pairs without the agreement, names the changed file. The agreement reads
-    /// the file a theater suffix selects, else the stock one, as the loader does.
-    #[test]
-    fn theater_inis_take_part_in_the_agreement() {
-        use crate::util::ini_roots::IniRootConfig;
-        let dir =
-            crate::assets::asset_manager::test_support::audio_test_install("theater-agreement");
-        for (name, bytes) in [
-            ("rulesmd.ini", "[General]\nBuildSpeed=.7\n"),
-            ("artmd.ini", "[UNIT]\nVoxel=yes\n"),
-            ("aimd.ini", "[AI]\nValue=1\n"),
-        ] {
-            std::fs::write(dir.path().join(name), bytes).unwrap();
-        }
-        let started = |theater_suffix: Option<&str>| {
-            let roots = IniRootConfig {
-                theater_suffix: theater_suffix.map(str::to_owned),
-                ..IniRootConfig::default()
-            };
-            let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false);
-            let assets = AssetManager::new(dir.path(), MediaArchiveMode::STOCK_DIGITAL)
-                .unwrap()
-                .with_ini_roots(&roots)
-                .unwrap();
-            process.initialize_sources_if_needed(&assets).unwrap();
-            process.install_native_ini_hashes(&assets, &[]);
-            process.return_from_loading(assets);
-            process
-        };
-        let digest = |theater_suffix| started(theater_suffix).multiplayer_rules_digest("");
-        let original = digest(None).unwrap();
-        std::fs::write(
-            dir.path().join("snowmd.ini"),
-            "[TileSet0000]\nFileName=clear\nTilesInSet=1\n",
-        )
-        .unwrap();
-        let changed = started(None);
-        let snow = changed.multiplayer_rules_digest("").unwrap();
-        assert_ne!(original, snow);
-        assert!(
-            changed
-                .changed_game_files()
-                .iter()
-                .any(|file| file == "snowmd.ini")
-        );
-        assert_eq!(
-            digest(Some("mo")).unwrap(),
-            snow,
-            "no snowmo.ini: snowmd.ini"
-        );
-        std::fs::write(dir.path().join("snowmo.ini"), "[General]\n").unwrap();
-        assert_ne!(digest(Some("mo")).unwrap(), snow);
-        // Quick Match refuses any other suffix, even one that picks a shipped
-        // file, as `nmd` picks New Urban's `urbannmd.ini` for Urban.
-        assert!(changed.stock_ini_roots());
-        assert!(!started(Some("nmd")).stock_ini_roots());
+        assert_ne!(digest(PhobosSetting::Auto), digest(PhobosSetting::On));
     }
 
     /// VERA: a theater's tiles decide its cells' land and height, and map
-    /// loading picks each cell's variant by how many files its tile has. A
-    /// game-folder tile that adds a variant, or a theater MIX that lacks one or
-    /// does not open, changes the agreement and is named for Quick Match; the
-    /// retail bytes change nothing. The launch probe, which never runs the
-    /// startup hashes, reports the same digest.
+    /// loading picks each cell's variant by how many files its tile has. The
+    /// original game leaves a game-folder tile that adds a variant, and a
+    /// theater MIX that lacks one or does not open, out of the agreement and
+    /// of Quick Match's files: it keeps them as terrain files, which join the
+    /// start of a match that reads them. The retail bytes change nothing. The
+    /// launch probe, which never runs the startup hashes, reports the same
+    /// digest.
     #[test]
-    fn changed_theater_tiles_take_part_in_the_agreement() {
+    fn the_original_game_keeps_changed_theater_tiles_for_the_match_that_reads_them() {
         use crate::map::source::test_support::make_new_format_mix_bytes;
         let dir = crate::assets::asset_manager::test_support::audio_test_install("theater-tiles");
         let local = make_new_format_mix_bytes(&[
@@ -1254,19 +2454,25 @@ mod tests {
         };
         let started = || started_with(true);
         let retail = started();
-        assert!(retail.changed_game_files().is_empty());
+        assert!(retail.changed_game_files().is_empty() && retail.terrain_files().is_empty());
+        assert_eq!(retail.match_terrain_digest().unwrap(), None);
         let digest = retail.multiplayer_rules_digest("").unwrap();
         std::fs::write(dir.path().join("clear01.sno"), b"tile").unwrap();
-        assert_eq!(started().multiplayer_rules_digest("").unwrap(), digest);
+        assert!(started().terrain_files().is_empty(), "the retail bytes");
         std::fs::write(dir.path().join("clear01b.sno"), b"next").unwrap();
         let added = started();
-        assert_eq!(added.changed_game_files(), ["clear01b.sno"]);
-        let changed = added.multiplayer_rules_digest("").unwrap();
-        assert_ne!(changed, digest);
+        assert!(added.changed_game_files().is_empty());
+        assert_eq!(added.terrain_files(), ["clear01b.sno"]);
+        assert_eq!(added.multiplayer_rules_digest("").unwrap(), digest);
+        let terrain = added.match_terrain_digest().unwrap();
+        assert!(terrain.is_some());
+        assert_eq!(started().match_terrain_digest().unwrap(), terrain);
+        std::fs::write(dir.path().join("clear01b.sno"), b"other").unwrap();
+        assert_ne!(started().match_terrain_digest().unwrap(), terrain);
         // `spawn_probe::probe` digests without the startup hashes.
         assert_eq!(
             started_with(false).multiplayer_rules_digest("").unwrap(),
-            changed
+            digest
         );
         std::fs::remove_file(dir.path().join("clear01b.sno")).unwrap();
         std::fs::write(
@@ -1274,132 +2480,9 @@ mod tests {
             make_new_format_mix_bytes(&[("clear01.sno", b"tile")]),
         )
         .unwrap();
-        assert_eq!(started().changed_game_files(), ["isosnomd.mix"]);
+        assert_eq!(started().terrain_files(), ["isosnomd.mix"]);
         std::fs::write(dir.path().join("isosnomd.mix"), b"not a MIX").unwrap();
-        assert_eq!(started().changed_game_files(), ["isosnomd.mix"]);
-    }
-
-    #[test]
-    fn rooms_compare_the_switches_they_play_not_the_players_own() {
-        use crate::map::source::test_support::TestDirectory;
-        use crate::rules::personal_rules::PersonalRules;
-
-        let dir = TestDirectory::new("personal-rules-network");
-        dir.write("rulesmd.ini", b"[General]\nBuildSpeed=.7\n");
-        dir.write("artmd.ini", b"[Test]\nVoxel=no\n");
-        dir.write("aimd.ini", b"[Test]\nValue=1\n");
-        let start = |rules: PersonalRules| {
-            let assets = AssetManager::from_loose_root_for_test(dir.path());
-            let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false)
-                .with_personal_rules(rules);
-            process.initialize_sources_if_needed(&assets).unwrap();
-            process.install_native_ini_hashes(&assets, &[]);
-            process.return_from_loading(assets);
-            process
-        };
-        let digest = |process: &ProcessAssets| process.multiplayer_rules_digest("").unwrap();
-        let mut deformation = PersonalRules::default();
-        deformation.set_terrain_deformation(true);
-        let mut stock = start(PersonalRules::default());
-        let mut own = start(deformation);
-        // The room's door leaves the switches to the room.
-        assert_eq!(stock.native_ini_hashes(), own.native_ini_hashes());
-        let original = digest(&stock);
-        assert_ne!(original, digest(&own));
-        // Quick Match plays none; a room its host's.
-        own.use_personal_rules(PersonalRules::default());
-        assert_eq!(original, digest(&own));
-        let mut host = PersonalRules::default();
-        host.set_superweapon_limit(5);
-        stock.use_personal_rules(host.clone());
-        own.use_personal_rules(host);
-        assert_eq!(digest(&stock), digest(&own));
-        assert_ne!(original, digest(&stock));
-    }
-
-    #[test]
-    fn ini_roots_process_recovery_keeps_auto_choice_and_refuses_a_foreign_triplet() {
-        use crate::util::ini_roots::{IniProfile, IniRootConfig};
-        let dir =
-            crate::assets::asset_manager::test_support::audio_test_install("ini-roots-process");
-        std::fs::write(
-            dir.path().join("rulesmo.ini"),
-            b"[General]\nBuildSpeed=.7\n",
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("artmo.ini"), b"[TEST]\nVoxel=yes\n").unwrap();
-        std::fs::write(dir.path().join("aimo.ini"), b"[Marker]\nValue=MO\n").unwrap();
-        let config = IniRootConfig {
-            profile: IniProfile::Auto,
-            ..Default::default()
-        };
-        let manager = AssetManager::new(dir.path(), MediaArchiveMode::STOCK_DIGITAL)
-            .unwrap()
-            .with_ini_roots(&config)
-            .unwrap();
-        let mut process = ProcessAssets::new_with_ini_config(
-            MediaArchiveMode::STOCK_DIGITAL,
-            false,
-            config.clone(),
-        );
-        process.initialize_sources_if_needed(&manager).unwrap();
-        process.return_from_loading(manager);
-        drop(process.lease_for_loading().unwrap());
-        process.note_lease_ended_without_return();
-        for name in ["rulesmd.ini", "artmd.ini", "aimd.ini"] {
-            std::fs::write(dir.path().join(name), b"[Late]\nValue=YR\n").unwrap();
-        }
-        let fresh = AssetManager::new(dir.path(), MediaArchiveMode::STOCK_DIGITAL).unwrap();
-        assert!(process.initialize_sources_if_needed(&fresh).is_err());
-        assert!(
-            fresh.with_ini_roots(&config).is_err(),
-            "new Auto choice would now be ambiguous"
-        );
-        let recovered = process.reconstruct_manager(dir.path()).unwrap();
-        assert_eq!(recovered.ini_roots().profile(), IniProfile::Mo);
-        process.initialize_sources_if_needed(&recovered).unwrap();
-        assert_eq!(
-            process
-                .native_rules()
-                .unwrap()
-                .fixed_art()
-                .section_or_empty("TEST")
-                .read_bool("Voxel", false),
-            true
-        );
-    }
-
-    /// MO's spawner renames BATTLEMD to BATTLEMO with the other MO roots.
-    #[test]
-    fn mo_profile_reads_the_mo_campaign_catalog() {
-        use crate::util::ini_roots::{IniProfile, IniRootConfig};
-        let dir = crate::assets::asset_manager::test_support::audio_test_install("mo-battle");
-        for name in ["rulesmo.ini", "artmo.ini", "aimo.ini"] {
-            std::fs::write(dir.path().join(name), b"[General]\n").unwrap();
-        }
-        std::fs::write(
-            dir.path().join("battlemd.ini"),
-            b"[Battles]\n1=YR\n[YR]\nScenario=YR.MAP\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("battlemo.ini"),
-            b"[Battles]\n1=MO\n[MO]\nScenario=ADEMON.MAP\n",
-        )
-        .unwrap();
-        let config = IniRootConfig {
-            profile: IniProfile::Mo,
-            ..Default::default()
-        };
-        let manager = AssetManager::new(dir.path(), MediaArchiveMode::STOCK_DIGITAL)
-            .unwrap()
-            .with_ini_roots(&config)
-            .unwrap();
-        let mut process =
-            ProcessAssets::new_with_ini_config(MediaArchiveMode::STOCK_DIGITAL, false, config);
-        process.reload_campaigns(&manager);
-        let campaigns = process.campaigns().unwrap();
-        assert_eq!(campaigns.get(0).unwrap().scenario(), "ADEMON.MAP");
+        assert_eq!(started().terrain_files(), ["isosnomd.mix"]);
     }
 
     /// The production install over the retail sources against the native
@@ -1410,11 +2493,7 @@ mod tests {
         let Some((_, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
             return;
         };
-        let mut process = ProcessAssets::new_with_ini_config(
-            MediaArchiveMode::STOCK_DIGITAL,
-            false,
-            Default::default(),
-        );
+        let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false);
         process.initialize_sources_if_needed(&assets).unwrap();
         let modes = crate::skirmish_modes::skirmish_modes_from_assets(&assets).unwrap();
         process.install_native_ini_hashes(&assets, &modes);

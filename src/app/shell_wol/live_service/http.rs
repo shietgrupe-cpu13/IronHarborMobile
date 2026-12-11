@@ -16,30 +16,39 @@ use std::sync::{
 };
 
 use super::wire::EventBatch;
-use super::wire::{ChannelList, Envelope, Match, MatchList, Session};
+use super::wire::{ChannelList, Envelope, MatchList, Session};
 use crate::ui::chat_translation::{ChatLanguage, ChatReply};
 use serde_json::Value;
 use serde_json::json;
 
-pub(super) enum Request {
+pub(super) enum MapIo {
+    OfficialRulesPack {
+        pin: Box<crate::rules::room_inis::OfficialRuleset>,
+        mode: String,
+        directory: Option<PathBuf>,
+        /// None looks up the cache. Some verifies a completed Cloudflare download.
+        downloaded: Option<Vec<u8>>,
+    },
     ReadMapUpload {
-        transfer: u64,
         source: crate::map::source::TransferMapSource,
         digest: String,
         total: usize,
     },
+    OfficialRulesChunk {
+        version: String,
+        digest: String,
+        offset: usize,
+    },
     MapChunk {
-        transfer: u64,
         resource: crate::map::source::TransferResource,
         seed_digest: String,
         digest: String,
         offset: usize,
         /// A watcher's download names the match it watches
-        /// (docs/lobby-protocol.md "Watching").
+        /// (docs/en/lobby-protocol.md "Watching").
         match_id: Option<String>,
     },
     UploadMapChunk {
-        transfer: u64,
         resource: crate::map::source::TransferResource,
         id: u64,
         digest: String,
@@ -48,24 +57,35 @@ pub(super) enum Request {
         bytes: Vec<u8>,
     },
     CachedMap {
-        transfer: u64,
         resource: crate::map::source::TransferResource,
         directory: PathBuf,
         digest: String,
         total: usize,
     },
     InstallMap {
-        transfer: u64,
         resource: crate::map::source::TransferResource,
         directory: PathBuf,
         digest: String,
         total: usize,
         bytes: Vec<u8>,
     },
+}
+
+pub(super) enum Request {
+    Map {
+        transfer: u64,
+        active: std::sync::Weak<()>,
+        io: MapIo,
+        completed: Sender<Request>,
+    },
+    MapFinished(map_io::Finished),
     OpenSession {
         attempt: u64,
         nickname: String,
         credential: Credential,
+        /// What this game changes from the original game, the `Vera-Changes`
+        /// sign-in header (`agreement::changes_header`).
+        changes: String,
     },
     /// An `/v1/accounts/` request, answered by [`Response::AccountAnswered`]
     /// with the same `attempt`.
@@ -85,14 +105,25 @@ pub(super) enum Request {
     /// The match the live service now holds (`LiveService::hold_match`), or
     /// none.
     HoldMatch(Option<String>),
-    /// An external launch's bearer for its match API (docs/spawn.md), in
+    /// An external launch's bearer for its match API (docs/en/spawn.md), in
     /// place of `/v1/sessions`. Polling starts with the first event.
     AdoptSession {
         token: String,
+        /// `[Relay] Cursor` (docs/en/spawn.md "Online rooms"): where the
+        /// launcher's reading of the session's events ended. A new launch
+        /// reads the events after it, so history the lobby dropped before the
+        /// launch never fails its reads.
+        cursor: u64,
         /// A returning player's match and the end of its event history; the
         /// `timing_confirmed` before it belongs to the process that left.
         resume: Option<(String, u64)>,
+        /// A watcher's bearer (docs/en/spawn.md "Watching"): it polls only on
+        /// `Request::PollEvents` and sends no command.
+        watch: bool,
     },
+    /// One `/v1/events` poll under a watcher's adopted bearer, which the
+    /// game service answers with `watch_renewed`.
+    PollEvents,
     Channels(u32),
     /// `GET /v1/matches`, answered by [`Response::Matches`].
     Matches {
@@ -111,11 +142,13 @@ pub(super) enum Request {
     },
 }
 
-/// How a sign-in proves its name (docs/lobby-protocol.md "Accounts"). It
+/// How a sign-in proves its name (docs/en/lobby-protocol.md "Accounts"). It
 /// holds a password or a remembered sign-in, so it has no Debug.
 pub(super) enum Credential {
     /// No password: a guest, or `name_claimed` for an account's name.
     Guest,
+    /// A name assigned by Play as Guest, which may be replaced on a collision.
+    GeneratedGuest,
     /// The typed password; `remember` asks for a `sign_in_token`.
     Password { password: String, remember: bool },
     /// The `sign_in_token` this computer remembers for the name.
@@ -126,7 +159,7 @@ pub(super) enum Credential {
 fn session_body(nickname: &str, credential: &Credential) -> Value {
     let mut body = json!({"nickname": nickname, "protocol": 4});
     match credential {
-        Credential::Guest => {}
+        Credential::Guest | Credential::GeneratedGuest => {}
         Credential::Password { password, remember } => {
             body["password"] = json!(password);
             body["remember"] = json!(remember);
@@ -160,18 +193,70 @@ fn account_call(request: &crate::ui::wol_account::AccountRequest) -> (&'static s
             "/v1/accounts/reset",
             json!({"name": name, "code": code, "password": password}),
         ),
-        AccountRequest::Delete { name, password } => (
-            "/v1/accounts/delete",
-            json!({"name": name, "password": password}),
-        ),
+        AccountRequest::Delete {
+            identifier,
+            password,
+        } => {
+            let key = if identifier.contains('@') {
+                "email"
+            } else {
+                "name"
+            };
+            (
+                "/v1/accounts/delete",
+                json!({(key): identifier, "password": password}),
+            )
+        }
     }
 }
 
+fn account_result(
+    request: &super::AccountRequest,
+    response: Result<Value, RequestFailure>,
+) -> Result<super::AccountSuccess, String> {
+    use crate::ui::wol_account::valid_name;
+    let super::AccountRequest::Delete { identifier, .. } = request else {
+        return response
+            .map(|_| super::AccountSuccess::Accepted)
+            .map_err(sign_in_refusal);
+    };
+    let by_name = valid_name(identifier);
+    let reply = response.map_err(|failure| match failure {
+        RequestFailure::Account {
+            status: 400,
+            invalid_request: true,
+            ..
+        } if !by_name => crate::i18n::tr("VERA:DeleteUseUsername"),
+        other => sign_in_refusal(other),
+    })?;
+    // Older lobbies accept only usernames and return {}. Never infer a username
+    // from an email, or clear another sign-in on a malformed reply.
+    let canonical = reply["name"]
+        .as_str()
+        .filter(|name| valid_name(name) && (!by_name || name.eq_ignore_ascii_case(identifier)))
+        .or_else(|| {
+            (by_name && reply.as_object().is_some_and(|o| o.is_empty())).then_some(identifier)
+        });
+    canonical
+        .map(|name| super::AccountSuccess::Deleted(name.to_owned()))
+        .ok_or_else(|| crate::i18n::tr("VERA:DeleteNameUnavailable"))
+}
+
 impl Request {
-    /// The periodic requests a waiting copy already covers: the host's 5 s
-    /// `ping` and the 10 s relay renewal retry.
+    /// The periodic requests a waiting copy already covers: the 10 s retry
+    /// of a player's `renew_relay` and a watcher's `renew_watch`, and the
+    /// lobby's lists, asked for every few seconds.
     fn repeats(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Channels(kind), Self::Channels(other)) => kind == other,
+            (
+                Self::Matches {
+                    refused_options: None,
+                },
+                Self::Matches {
+                    refused_options: None,
+                },
+            ) => true,
             (
                 Self::Command {
                     operation, payload, ..
@@ -182,7 +267,7 @@ impl Request {
                     ..
                 },
             ) => {
-                matches!(*operation, "ping" | "renew_relay")
+                matches!(*operation, "renew_relay" | "renew_watch")
                     && operation == other_operation
                     && payload == other_payload
             }
@@ -233,6 +318,12 @@ fn queue_arrivals(
 }
 
 pub(super) enum Response {
+    OfficialRulesPack {
+        transfer: u64,
+        pin: Box<crate::rules::room_inis::OfficialRuleset>,
+        mode: String,
+        pack: anyhow::Result<Option<crate::rules::room_inis::RoomIniPack>>,
+    },
     MapUploadPrepared {
         transfer: u64,
         bytes: Vec<u8>,
@@ -266,6 +357,7 @@ pub(super) enum Response {
     },
     Authenticated {
         attempt: u64,
+        generated_guest: bool,
         player_id: String,
         nickname: String,
         motd: Option<String>,
@@ -274,6 +366,9 @@ pub(super) enum Response {
         sign_in_token: Option<String>,
         /// The lobby offers `visit_lobby`.
         lobby_visits: bool,
+        /// The lobby offers `campaign_rooms`.
+        campaign_rooms: bool,
+        official_rulesets: bool,
     },
     LoginFailed {
         attempt: u64,
@@ -291,10 +386,10 @@ pub(super) enum Response {
         message: Option<String>,
     },
     Channels(ChannelList),
-    /// The matches the player can watch, or `None` from a lobby from before
-    /// watching, which answers 404.
+    /// The running matches, or `None` from a lobby from before watching,
+    /// which answers 404.
     Matches {
-        list: Option<Vec<Match>>,
+        list: Option<MatchList>,
         refused_options: Option<u64>,
     },
     Event(Envelope),
@@ -309,6 +404,8 @@ pub(super) enum Response {
     },
     /// A notice for the lobby's chat, by its `VERA:` label.
     Failure(&'static str),
+    /// An ordinary watch-list refresh failed; the shell retains its last rows.
+    WatchListFailed,
     Offline,
     /// The first event poll of an outage failed; polling keeps retrying.
     LobbyUnreachable,
@@ -328,7 +425,7 @@ pub(super) enum Response {
     /// The answer to a [`Request::Account`], or the message to show.
     AccountAnswered {
         attempt: u64,
-        answer: Result<(), String>,
+        answer: Result<super::AccountSuccess, String>,
     },
     StartRejected {
         id: u64,
@@ -350,7 +447,8 @@ pub(super) enum TranslateFailure {
 }
 
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
-const USER_AGENT: &str = concat!("VERA20k/", env!("CARGO_PKG_VERSION"), " multiplayer-client");
+pub(super) const USER_AGENT: &str =
+    concat!("VERA20k/", env!("CARGO_PKG_VERSION"), " multiplayer-client");
 // The server retains1024 events and returns at most256 at a time. Permit
 // concurrent arrivals too, but never release cleanup on a partial history.
 const MAX_CLEANUP_DRAIN_BATCHES: usize = 8;
@@ -363,9 +461,33 @@ const MAX_UPGRADE_MESSAGE_CHARS: usize = 160;
 // match is told the lobby connection was lost: about a minute.
 const LOBBY_LOST_POLLS: u8 = 6;
 
+/// What a game says about itself when it signs in, over either transport
+/// (docs/en/lobby-protocol.md "Sign-in headers"). It names its version here
+/// too, since a browser cannot set the User-Agent released games name it in.
+/// The browser's gateway forwards only the headers it lists
+/// (tools/wasm/gateway/server.mjs).
+fn sign_in_headers(changes: &str) -> [(&'static str, String); 7] {
+    [
+        ("Vera-Version", env!("CARGO_PKG_VERSION").to_owned()),
+        (
+            "Vera-Build",
+            crate::app::shell_network_setup::agreement::version(),
+        ),
+        ("Vera-Quick-Match", "1".to_owned()),
+        ("Vera-Host-Handover", "1".to_owned()),
+        ("Vera-Watch-AI", "1".to_owned()),
+        ("Vera-Language", crate::i18n::selected_language()),
+        ("Vera-Changes", changes.to_owned()),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RequestFailure {
     Status(u16),
+    /// A session nickname is in use (409), or belongs to an account
+    /// (403, with its localized message). Neither error created a session.
+    SessionNameInUse,
+    SessionNameClaimed(String),
     LostCursor,
     ChannelRejected {
         status: u16,
@@ -373,13 +495,13 @@ enum RequestFailure {
     },
     AlreadyFinished,
     /// 409 `match_active`: the lobby refuses a command this player's own
-    /// running match blocks (docs/lobby-protocol.md "Watching").
+    /// running match blocks (docs/en/lobby-protocol.md "Watching").
     MatchActive,
     /// 400 `invalid_options` ([`CommandFailure::InvalidOptions`]).
     InvalidOptions,
     /// 409 `stale_revision` ([`CommandFailure::StaleRevision`]).
     StaleRevision,
-    /// 426 `upgrade_required` (docs/lobby-protocol.md), with the lobby's
+    /// 426 `upgrade_required` (docs/en/lobby-protocol.md), with the lobby's
     /// message when it is one short line of plain text.
     UpgradeRequired(Option<String>),
     /// 503 `maintenance`: the operator closed sign-ins, with the same kind
@@ -388,7 +510,7 @@ enum RequestFailure {
     /// 503 `service_full` or `network_full`: the lobby has no room for this
     /// sign-in, with the same kind of message.
     Full(Option<String>),
-    /// A refusal about an account (docs/lobby-protocol.md "Accounts"): a
+    /// A refusal about an account (docs/en/lobby-protocol.md "Accounts"): a
     /// sign-in's `name_claimed`, `wrong_password`, `no_account` or
     /// `account_locked`, or any refusal of an `/v1/accounts/` request, with
     /// the message to show.
@@ -397,6 +519,7 @@ enum RequestFailure {
         /// `wrong_password` or `no_account`: the credential signs in to no
         /// account.
         bad_credential: bool,
+        invalid_request: bool,
         message: String,
     },
 }
@@ -406,12 +529,13 @@ enum RequestFailure {
 /// including a 401 or 403 without the lobby's code.
 fn sign_in_failure(attempt: u64, failure: RequestFailure) -> Response {
     match failure {
-        RequestFailure::Status(409) => Response::LoginFailed {
+        RequestFailure::SessionNameInUse | RequestFailure::Status(409) => Response::LoginFailed {
             attempt,
             code: 0x8004_0064,
         },
         RequestFailure::UpgradeRequired(message) => Response::UpgradeRequired { attempt, message },
-        error @ (RequestFailure::Maintenance(_)
+        error @ (RequestFailure::SessionNameClaimed(_)
+        | RequestFailure::Maintenance(_)
         | RequestFailure::Full(_)
         | RequestFailure::Account { .. }
         | RequestFailure::Status(429)) => {
@@ -442,7 +566,9 @@ fn sign_in_refusal(failure: RequestFailure) -> String {
         RequestFailure::Full(message) => {
             message.unwrap_or_else(|| crate::i18n::tr("VERA:OnlineFull"))
         }
-        RequestFailure::Account { message, .. } => message,
+        RequestFailure::SessionNameClaimed(message) | RequestFailure::Account { message, .. } => {
+            message
+        }
         _ => crate::i18n::tr("VERA:OnlineBusy"),
     }
 }
@@ -523,7 +649,7 @@ impl RequestFailure {
             Some("unknown_match") if status == 409 => Self::AlreadyFinished,
             Some("match_active") if status == 409 => Self::MatchActive,
             // A `watch` of a match with all its watchers
-            // (docs/lobby-protocol.md "Watching").
+            // (docs/en/lobby-protocol.md "Watching").
             Some("watchers_full") if status == 409 => Self::ChannelRejected {
                 status,
                 code: crate::app::shell_wol::lobby::WATCHERS_FULL,
@@ -554,15 +680,27 @@ impl RequestFailure {
     /// carry their message, since `name_unavailable` there names an account,
     /// and so do a sign-in's wrong passwords from one network and its
     /// accounts being unavailable. A sign-in's `name_unavailable` is a name
-    /// already online or reserved: the plain 409 that [`sign_in_failure`]
-    /// shows as the name in use, not a room's code.
+    /// already online or reserved, while `name_claimed` is an account's name.
+    /// Only these two replies let the game draw another guest name. A 401 on any path is the
+    /// bearer the lobby no longer knows (`session_failed`).
     fn answer(path: &str, status: u16, bytes: &[u8]) -> Self {
+        if status == 401 {
+            return Self::Status(401);
+        }
         let value = serde_json::from_slice::<Value>(bytes).ok();
         let code = value
             .as_ref()
             .and_then(|value| value["error"]["code"].as_str());
-        if path == "/v1/sessions" && status == 409 && code == Some("name_unavailable") {
-            return Self::Status(409);
+        if path == "/v1/sessions" {
+            match (status, code) {
+                (409, Some("name_unavailable")) => return Self::SessionNameInUse,
+                (403, Some("name_claimed")) => {
+                    let message = plain_message(value.as_ref())
+                        .unwrap_or_else(|| crate::i18n::tr("VERA:NameHasAccount"));
+                    return Self::SessionNameClaimed(message);
+                }
+                _ => {}
+            }
         }
         let sign_in = path == "/v1/sessions"
             && matches!(
@@ -592,6 +730,7 @@ impl RequestFailure {
         Self::Account {
             status,
             bad_credential: matches!(code, Some("wrong_password" | "no_account")),
+            invalid_request: code == Some("invalid_request"),
             message,
         }
     }
@@ -619,9 +758,12 @@ impl RequestFailure {
     fn status(&self) -> u16 {
         match self {
             Self::Status(status) | Self::ChannelRejected { status, .. } => *status,
-            Self::LostCursor | Self::AlreadyFinished | Self::MatchActive | Self::StaleRevision => {
-                409
-            }
+            Self::SessionNameClaimed(_) => 403,
+            Self::SessionNameInUse
+            | Self::LostCursor
+            | Self::AlreadyFinished
+            | Self::MatchActive
+            | Self::StaleRevision => 409,
             Self::InvalidOptions => 400,
             Self::UpgradeRequired(_) => 426,
             Self::Maintenance(_) | Self::Full(_) => 503,
@@ -640,6 +782,9 @@ struct Client {
     browser: u32,
     token: Option<String>,
     cursor: u64,
+    /// The `Vera-Changes` header its sign-ins send, from the last
+    /// `Request::OpenSession`.
+    changes: String,
     /// The match `/v1/match/resume` recovers after a lost event history and
     /// a held bearer's logout finishes first: the live service's, as
     /// `Request::HoldMatch` last named it, or a returning launcher's from
@@ -647,9 +792,52 @@ struct Client {
     active_match: Option<String>,
     /// The bearer came from an external launcher, not `/v1/sessions`.
     spawned: bool,
+    /// What starts this worker's command request IDs: empty for its own
+    /// session, else one this process drew ([`spawned_request_prefix`]).
+    request_prefix: String,
+    /// The adopted bearer is a watcher's: no polling of its own and no
+    /// commands, only `Request::PollEvents`.
+    watching: bool,
+    /// The match service refused a watcher's renewal for good (its match
+    /// ended, or the bearer is no longer valid): no more polls.
+    watch_refused: bool,
     /// The lobby stopped answering and the player was told the connection
     /// was lost: no more polls; the next sign-in logs this bearer out first.
     abandoned: bool,
+    /// The lobby dropped this session's relay probes (`relay_probes_cleared`,
+    /// docs/en/lobby-protocol.md "Relay probes"): its probe scheduler times
+    /// the relays again.
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    probes_cleared: bool,
+}
+
+/// A watcher's renewal poll the match service refused for good: its match
+/// ended (409 `unknown_match`), or its bearer acts no more (401, 403). A
+/// network failure (status 0), 408, 429 and 5xx are worth another try.
+fn watch_renewal_refused(error: &RequestFailure) -> bool {
+    let status = error.status();
+    (400..500).contains(&status) && !matches!(status, 408 | 429)
+}
+
+/// A spawned game's request ID prefix (docs/en/spawn.md "Online rooms"). It
+/// shares its launcher's session, whose lobby keeps the last 256 request IDs:
+/// one used again for the same command is answered without acting, and for
+/// another refused (409 `request_conflict`). Each game numbers its commands
+/// from 1, so each process draws its own prefix.
+fn spawned_request_prefix() -> String {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        // No system randomness: the clock still parts two games, which a
+        // launcher starts seconds apart at least.
+        use crate::util::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        bytes = (nanos as u64).to_le_bytes();
+    }
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("g{hex}-")
 }
 
 fn decode_session(value: Value, requested_nickname: &str) -> Result<Session, RequestFailure> {
@@ -670,13 +858,72 @@ fn decode_session(value: Value, requested_nickname: &str) -> Result<Session, Req
     Ok(session)
 }
 
+/// A translation job: its id, the bearer it runs under, the text and the
+/// target language.
+type TranslateJob = (u64, String, String, &'static str);
+
 impl Client {
-    fn adopt_session(&mut self, token: String, resume: Option<(String, u64)>) {
+    /// A client on its transport before any sign-in.
+    fn new(
+        stopping: Arc<AtomicBool>,
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        agent: ureq::Agent,
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        base: String,
+        #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
+        browser: u32,
+    ) -> Self {
+        Self {
+            stopping,
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            agent,
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            base,
+            #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
+            browser,
+            token: None,
+            cursor: 0,
+            changes: String::new(),
+            active_match: None,
+            spawned: false,
+            request_prefix: String::new(),
+            watching: false,
+            watch_refused: false,
+            abandoned: false,
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            probes_cleared: false,
+        }
+    }
+
+    /// A client on the same transport with no session of its own: a derived
+    /// `Clone` would copy the live bearer.
+    fn sibling(&self) -> Self {
+        Self::new(
+            Arc::clone(&self.stopping),
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            self.agent.clone(),
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            self.base.clone(),
+            #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
+            self.browser,
+        )
+    }
+
+    fn adopt_session(
+        &mut self,
+        token: String,
+        cursor: u64,
+        resume: Option<(String, u64)>,
+        watch: bool,
+    ) {
         self.token = Some(token);
-        let (active_match, cursor) = resume.map_or((None, 0), |(id, cursor)| (Some(id), cursor));
+        let (active_match, cursor) =
+            resume.map_or((None, cursor), |(id, cursor)| (Some(id), cursor));
         self.cursor = cursor;
         self.active_match = active_match;
         self.spawned = true;
+        self.request_prefix = spawned_request_prefix();
+        self.watching = watch;
     }
 
     fn accept_match_resume(
@@ -706,6 +953,22 @@ impl Client {
         Ok(())
     }
 
+    /// A stream frame or map upload reply can arrive after a newer batch.
+    /// Discard an overtaken cursor and deliver overlapping events once.
+    fn overlapping_batch(
+        &mut self,
+        frame: Value,
+        output: &Sender<Response>,
+    ) -> Result<(), RequestFailure> {
+        if frame["cursor"]
+            .as_u64()
+            .is_some_and(|cursor| cursor < self.cursor)
+        {
+            return Ok(());
+        }
+        self.batch(frame, output)
+    }
+
     fn batch(&mut self, value: Value, output: &Sender<Response>) -> Result<(), RequestFailure> {
         let mut batch: EventBatch =
             serde_json::from_value(value).map_err(|_| RequestFailure::Status(0))?;
@@ -723,6 +986,15 @@ impl Client {
         // Each event stays on the same FIFO until the UI may pump messages;
         // emitting one batch would force the consumer to duplicate its tail.
         for event in batch.events {
+            // The probe scheduler's alone (relay_probes.rs); a launcher's
+            // session the game adopted is the launcher's to probe again.
+            if event.kind == "relay_probes_cleared" {
+                #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+                {
+                    self.probes_cleared = true;
+                }
+                continue;
+            }
             output
                 .send(Response::Event(event))
                 .map_err(|_| RequestFailure::Status(0))?;
@@ -741,19 +1013,6 @@ impl Client {
             .filter(|_| !self.spawned && !self.abandoned)
     }
 
-    /// A stream frame starts at the stream's own cursor, which command
-    /// replies and polls may have passed: a stale frame is dropped, and
-    /// `batch` drops the events this worker already delivered.
-    fn streamed(&mut self, frame: Value, output: &Sender<Response>) -> Result<(), RequestFailure> {
-        if frame["cursor"]
-            .as_u64()
-            .is_some_and(|cursor| cursor < self.cursor)
-        {
-            return Ok(());
-        }
-        self.batch(frame, output)
-    }
-
     fn request(&self, path: &str, body: Option<&Value>) -> Result<Value, RequestFailure> {
         if self.stopping.load(Ordering::Acquire) {
             return Err(RequestFailure::Status(0));
@@ -762,18 +1021,13 @@ impl Client {
         let response = if let Some(body) = body {
             let mut request = self.agent.post(&url).header("User-Agent", USER_AGENT);
             if path == "/v1/sessions" {
-                // Its relay CONFIRM carries a federation roster, it plays
-                // Quick Match, it takes over a room its host left, and it
-                // watches a match where only AI play and plays one the lobby
-                // has the relay order alone; see docs/lobby-protocol.md. The
-                // operator's welcome, notice and maintenance message come in
-                // the player's language when the operator wrote it.
-                request = request
-                    .header("Vera-Relay-Federation", "1")
-                    .header("Vera-Quick-Match", "1")
-                    .header("Vera-Host-Handover", "1")
-                    .header("Vera-Watch-AI", "1")
-                    .header("Vera-Language", crate::i18n::selected_language());
+                // Its relay CONFIRM carries a federation roster. A browser
+                // game does not say so, and its gateway would not forward it
+                // (FORWARDED_HEADERS), so its matches stay on one relay.
+                request = request.header("Vera-Relay-Federation", "1");
+                for (name, value) in sign_in_headers(&self.changes) {
+                    request = request.header(name, value);
+                }
             }
             if let Some(token) = &self.token {
                 request = request.header("Authorization", format!("Bearer {token}"));
@@ -788,9 +1042,6 @@ impl Client {
         };
         let mut response = response.map_err(|_| RequestFailure::Status(0))?;
         let status = response.status().as_u16();
-        if status == 401 {
-            return Err(RequestFailure::Status(status));
-        }
         let mut bytes = Vec::new();
         response
             .body_mut()
@@ -825,32 +1076,17 @@ fn translation_result(
 }
 
 /// The model takes about a second, so translation has its own thread and
-/// polling and commands never wait for it. A job carries the current bearer.
+/// polling and commands never wait for it.
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-fn spawn_translator(
-    client: &Client,
-    output: &Sender<Response>,
-) -> Option<Sender<(u64, String, String, &'static str)>> {
-    let (jobs, input) = std::sync::mpsc::channel::<(u64, String, String, &'static str)>();
-    let mut translator = Client {
-        stopping: Arc::clone(&client.stopping),
-        agent: client.agent.clone(),
-        base: client.base.clone(),
-        token: None,
-        cursor: 0,
-        active_match: None,
-        spawned: false,
-        abandoned: false,
-    };
+fn spawn_translator(client: &Client, output: &Sender<Response>) -> Option<Sender<TranslateJob>> {
+    let (jobs, input) = std::sync::mpsc::channel::<TranslateJob>();
+    let mut translator = client.sibling();
     let output = output.clone();
     std::thread::Builder::new()
         .name("vera-translate".into())
         .spawn(move || {
-            for (id, token, text, target) in input {
-                translator.token = Some(token);
-                let body = json!({"text":text,"target":target});
-                let outcome = translation_result(translator.request("/v1/translate", Some(&body)));
-                if output.send(Response::Translated { id, outcome }).is_err() {
+            for job in input {
+                if output.send(translator.translate(job)).is_err() {
                     break;
                 }
             }
@@ -873,16 +1109,7 @@ pub(super) fn run(
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(12)))
         .build();
-    let client = Client {
-        stopping: Arc::clone(&stopping),
-        agent: config.into(),
-        base,
-        token: None,
-        cursor: 0,
-        active_match: None,
-        spawned: false,
-        abandoned: false,
-    };
+    let client = Client::new(stopping, config.into(), base);
     let translator = spawn_translator(&client, &output);
     run_loop(client, input, output, translator);
 }
@@ -903,9 +1130,45 @@ macro_rules! platform_await {
     };
 }
 
+mod map_io;
+
 macro_rules! serial_driver {
     ($($asynchronous:tt)?) => {
         impl Client {
+    /// Retry only explicit collisions for a name this game assigned. A network
+    /// failure could already have created a session under the first name.
+    $($asynchronous)? fn open_session(
+        &self, attempt: u64, mut nickname: String, credential: &Credential,
+        mut superseded: impl FnMut() -> bool,
+    ) -> Result<Session, Response> {
+        let mut retries_left = 3;
+        loop {
+            let body = session_body(&nickname, credential);
+            let answer = platform_await!(self.request("/v1/sessions", Some(&body)));
+            match answer {
+                Err(RequestFailure::SessionNameInUse | RequestFailure::SessionNameClaimed(_))
+                    if matches!(credential, Credential::GeneratedGuest) => {}
+                other => return other.and_then(|value| decode_session(value, &nickname))
+                    .map_err(|error| sign_in_failure(attempt, error)),
+            }
+            if retries_left == 0 || self.stopping.load(Ordering::Acquire) || superseded() {
+                return Err(Response::SignInRefused {
+                    attempt, message: crate::i18n::tr("VERA:GuestNameBusy"), bad_credential: false,
+                });
+            }
+            retries_left -= 1;
+            nickname = crate::ui::wol_account::guest_nickname();
+        }
+    }
+
+    /// One translation job, under the bearer it carries.
+    $($asynchronous)? fn translate(&mut self, (id, token, text, target): TranslateJob) -> Response {
+        self.token = Some(token);
+        let body = json!({"text":text,"target":target});
+        let outcome = translation_result(platform_await!(self.request("/v1/translate", Some(&body))));
+        Response::Translated { id, outcome }
+    }
+
     /// Log out a bearer this worker still holds (given up in an outage, or
     /// whose logout the shell stopped retrying), which still holds its name.
     /// The lobby refuses to log out a session in a match, so the match the
@@ -932,8 +1195,8 @@ macro_rules! serial_driver {
 
     $($asynchronous)? fn session_failed(&mut self, error: RequestFailure, output: &Sender<Response>) -> bool {
         if let RequestFailure::UpgradeRequired(message) = error {
-            // The lobby keeps serving an outdated session's events, finish,
-            // leave and logout (docs/lobby-protocol.md), so it stays.
+            // A 426 refuses this request alone: the session stays, and its
+            // player hears once per sign-in that an update is needed.
             let _ = output.send(Response::Outdated { message });
             return false;
         }
@@ -957,7 +1220,9 @@ macro_rules! serial_driver {
             error,
             RequestFailure::Status(401) | RequestFailure::LostCursor
         ) {
-            if error == RequestFailure::LostCursor && self.token.is_some() {
+            // A launcher's bearer is the launcher's to log out: its own reads
+            // may still hold the session.
+            if error == RequestFailure::LostCursor && self.token.is_some() && !self.spawned {
                 // The bearer still owns this guest name, even though its
                 // event history cannot be replayed. Ordinary logout accepts
                 // an expired cursor and retires only this session. If the
@@ -979,6 +1244,52 @@ macro_rules! serial_driver {
         } else {
             false
         }
+    }
+
+    /// A lobby list's answer. A failure that keeps the session says so once
+    /// until a list arrives again: the lobby asks every few seconds.
+    $($asynchronous)? fn list_finished(
+        &mut self,
+        result: Result<ChannelList, RequestFailure>,
+        refresh_failed: &mut bool,
+        output: &Sender<Response>,
+    ) {
+        match result {
+            Ok(channels) => {
+                *refresh_failed = false;
+                let _ = output.send(Response::Channels(channels));
+            }
+            Err(error) => {
+                if !platform_await!(self.session_failed(error, output))
+                    && !std::mem::replace(refresh_failed, true)
+                {
+                    let _ = output.send(Response::Failure("VERA:OnlineRefreshFailed"));
+                }
+            }
+        }
+    }
+
+    $($asynchronous)? fn matches_finished(
+        &mut self,
+        result: Result<MatchList, RequestFailure>,
+        refused_options: Option<u64>,
+        output: &Sender<Response>,
+    ) {
+        let list = match result {
+            Ok(list) => Some(list),
+            // A lobby from before watching has no watch list.
+            Err(RequestFailure::Status(404)) => None,
+            Err(error) => {
+                let outdated = matches!(error, RequestFailure::UpgradeRequired(_));
+                if !platform_await!(self.session_failed(error, output))
+                    && refused_options.is_none() && !outdated && self.token.is_some()
+                {
+                    let _ = output.send(Response::WatchListFailed);
+                }
+                return;
+            }
+        };
+        let _ = output.send(Response::Matches { list, refused_options });
     }
 
     $($asynchronous)? fn poll_finished(
@@ -1036,12 +1347,16 @@ macro_rules! serial_driver {
             mut client: Client,
             input: Receiver<Request>,
             output: Sender<Response>,
-            translator: Option<Sender<(u64, String, String, &'static str)>>,
+            translator: Option<Sender<TranslateJob>>,
         ) {
     let stopping = Arc::clone(&client.stopping);
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     let mut streams = stream::Streams::new(&client.base);
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    let mut probes = relay_probes::ProbeScheduler::new();
     let mut failed_polls = 0_u8;
+    let mut refresh_failed = false;
+    let mut maps: Option<map_io::Worker> = None;
     let mut next_poll = Instant::now();
     let mut queued = VecDeque::new();
     loop {
@@ -1059,159 +1374,38 @@ macro_rules! serial_driver {
         if stopping.load(Ordering::Acquire) {
             break;
         }
+        if maps.as_ref().is_some_and(|worker| !worker.belongs_to(&client)) {
+            maps = None;
+        }
+        if matches!(&request, Some(Request::Abandon | Request::OpenSession { .. } | Request::Command { operation: "logout", .. })) {
+            maps = None;
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            probes.reset();
+        }
         match request {
-            Some(Request::ReadMapUpload {
-                transfer,
-                source,
-                digest,
-                total,
-            }) => {
-                let response = match source.read(&digest, total) {
-                    Ok(bytes) => Response::MapUploadPrepared { transfer, bytes },
-                    Err(_) => Response::MapFailure {
-                        transfer,
-                        retryable: false,
-                    },
-                };
-                let _ = output.send(response);
-            }
-            Some(Request::CachedMap {
-                transfer,
-                resource,
-                directory,
-                digest,
-                total,
-            }) => {
-                let loaded =
-                    crate::map::source::load_received_asset(&directory, &digest, total, resource)
-                        .ok();
-                let _ = output.send(Response::CachedMap { transfer, loaded });
-            }
-            Some(Request::InstallMap {
-                transfer,
-                resource,
-                directory,
-                digest,
-                total,
-                bytes,
-            }) => {
-                let result = crate::map::source::install_received_asset(
-                    &directory, bytes, &digest, total, resource,
-                );
-                let response = match result {
-                    Ok(loaded) => Response::MapInstalled { transfer, loaded },
-                    Err(_) => Response::MapFailure {
-                        transfer,
-                        retryable: false,
-                    },
-                };
-                let _ = output.send(response);
-            }
-            Some(Request::MapChunk {
-                transfer,
-                resource,
-                seed_digest,
-                digest,
-                offset,
-                match_id,
-            }) => {
-                let result = if crate::map::source::valid_source_sha256(&digest) {
-                    let watched = match_id.map_or_else(String::new, |id| format!("&match_id={id}"));
-                    platform_await!(client.request(
-                        &format!(
-                            "/v1/maps/{seed_digest}?offset={offset}&resource={}{watched}",
-                            if resource == crate::map::source::TransferResource::Preview {
-                                "preview"
-                            } else {
-                                "map"
-                            }
-                        ),
-                        None,
-                    ))
-                } else {
-                    Err(RequestFailure::Status(400))
-                };
-                if let Err(error) = result.as_ref() {
-                    platform_await!(client.session_failed(error.clone(), &output));
-                }
-                let response = match result {
-                    Ok(value) => {
-                        #[derive(serde::Deserialize)]
-                        struct Chunk {
-                            digest: String,
-                            byte_length: usize,
-                            offset: usize,
-                            data: String,
-                            complete: bool,
-                        }
-                        // maps.rs's transfer checks the chunk's size and place.
-                        serde_json::from_value::<Chunk>(value)
-                            .ok()
-                            .and_then(|chunk| {
-                                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                                    .decode(&chunk.data)
-                                    .ok()?;
-                                Some(Response::MapChunk {
-                                    transfer,
-                                    digest: chunk.digest,
-                                    total: chunk.byte_length,
-                                    offset: chunk.offset,
-                                    bytes,
-                                    complete: chunk.complete,
-                                })
-                            })
-                            .unwrap_or(Response::MapFailure {
-                                transfer,
-                                retryable: false,
-                            })
+            Some(Request::Map { transfer, active, io, completed }) => {
+                if active.strong_count() != 0 {
+                    if maps.is_none() && client.token.is_some() && !client.abandoned {
+                        maps = map_io::Worker::start(&client);
                     }
-                    Err(RequestFailure::Status(409 | 429)) => Response::MapPending { transfer },
-                    Err(error) => Response::MapFailure {
-                        transfer,
-                        retryable: matches!(error.status(), 0 | 500..=599),
-                    },
-                };
-                let _ = output.send(response);
-            }
-            Some(Request::UploadMapChunk {
-                transfer,
-                resource,
-                id,
-                digest,
-                total,
-                offset,
-                bytes,
-            }) => {
-                let completed = offset + bytes.len();
-                let body = json!({"request_id":id.to_string(),"after":client.cursor,"operation":"map_upload",
-                    "payload":{"digest":digest,"byte_length":total,"offset":offset,"resource":if resource == crate::map::source::TransferResource::Preview { "preview" } else { "map" },
-                    "data":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)}});
-                let result = platform_await!(client
-                    .request("/v1/commands", Some(&body)))
-                    .and_then(|value| client.batch(value, &output));
-                if let Err(error) = result.as_ref() {
-                    platform_await!(client.session_failed(error.clone(), &output));
+                    let job = map_io::Job { transfer, active, after: client.cursor, io, completed };
+                    if !maps.as_ref().is_some_and(|worker| worker.send(job)) {
+                        let _ = output.send(Response::MapFailure { transfer, retryable: false });
+                    }
                 }
-                let response = match result {
-                    Ok(()) => Response::MapUploaded {
-                        transfer,
-                        completed,
-                    },
-                    Err(error) => Response::MapFailure {
-                        transfer,
-                        retryable: matches!(
-                            error,
-                            RequestFailure::Status(0 | 409 | 429 | 500..=599)
-                        ),
-                    },
-                };
-                let _ = output.send(response);
+            }
+            Some(Request::MapFinished(reply)) => {
+                if maps.as_ref().is_some_and(|worker| worker.owns(&reply)) {
+                    platform_await!(client.finish_map(reply, &output));
+                }
             }
             Some(Request::OpenSession {
                 attempt,
                 nickname,
                 credential,
+                changes,
             }) => {
+                client.changes = changes;
                 // A held bearer still holds its name: log it out first, and
                 // while the lobby is away, report that instead of the name.
                 if !platform_await!(client.release_held_session()) {
@@ -1219,20 +1413,27 @@ macro_rules! serial_driver {
                     continue;
                 }
                 client.cursor = 0;
-                let result = platform_await!(client
-                    .request("/v1/sessions", Some(&session_body(&nickname, &credential))))
-                    .and_then(|value| decode_session(value, &nickname));
+                let result = platform_await!(client.open_session(attempt, nickname, &credential, || {
+                    queue_arrivals(&input, None, &mut queued);
+                    queued.iter().any(|request| matches!(request,
+                        Request::Abandon | Request::OpenSession { .. } | Request::Command { operation: "logout", .. }))
+                }));
                 match result {
                     Ok(session) => {
                         client.token = Some(session.token);
                         failed_polls = 0;
+                        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+                        probes.on_sign_in(&client, &session.features);
                         if output
                             .send(Response::Authenticated {
                                 attempt,
+                                generated_guest: matches!(credential, Credential::GeneratedGuest),
                                 player_id: session.player_id,
                                 nickname: session.nickname,
                                 motd: session.motd,
                                 lobby_visits: session.features.iter().any(|feature| feature == "visit_lobby"),
+                                official_rulesets: session.features.iter().any(|feature| feature == "official_rulesets"),
+                                campaign_rooms: session.features.iter().any(|feature| feature == "campaign_rooms"),
                                 sign_in_token: session
                                     .sign_in_token
                                     .filter(|_| matches!(credential, Credential::Password { remember: true, .. })),
@@ -1242,16 +1443,14 @@ macro_rules! serial_driver {
                             break;
                         }
                     }
-                    Err(failure) => {
-                        let _ = output.send(sign_in_failure(attempt, failure));
+                    Err(refusal) => {
+                        let _ = output.send(refusal);
                     }
                 }
             }
             Some(Request::Account { attempt, request }) => {
                 let (path, body) = account_call(&request);
-                let answer = platform_await!(client.request(path, Some(&body)))
-                    .map(|_| ())
-                    .map_err(sign_in_refusal);
+                let answer = account_result(&request, platform_await!(client.request(path, Some(&body))));
                 let _ = output.send(Response::AccountAnswered { attempt, answer });
             }
             Some(Request::ForgetSignIn {
@@ -1264,53 +1463,66 @@ macro_rules! serial_driver {
                 }
             }
             Some(Request::Abandon) => client.abandoned = client.token.is_some(),
-            Some(Request::HoldMatch(match_id)) => client.active_match = match_id,
-            Some(Request::AdoptSession { token, resume }) => {
+            Some(Request::HoldMatch(match_id)) => {
+                #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+                probes.on_hold_match(match_id.is_some());
+                client.active_match = match_id;
+            }
+            Some(Request::AdoptSession { token, cursor, resume, watch }) => {
                 if client.token.is_none() {
-                    client.adopt_session(token, resume);
+                    // The launcher probes its own session (relay_probes.rs).
+                    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+                    probes.reset();
+                    client.adopt_session(token, cursor, resume, watch);
                     failed_polls = 0;
                 }
             }
-            Some(Request::Channels(kind)) => {
-                match platform_await!(client
-                    .request(&format!("/v1/channels?kind={kind}"), None))
-                    .and_then(|value| {
-                        serde_json::from_value(value).map_err(|_| RequestFailure::Status(0))
-                    }) {
-                    Ok(channels) => {
-                        let _ = output.send(Response::Channels(channels));
-                    }
-                    Err(error) => {
-                        if !platform_await!(client.session_failed(error, &output)) {
-                            let _ = output.send(Response::Failure("VERA:OnlineRefreshFailed"));
+            Some(Request::PollEvents) => {
+                if client.watching && !client.abandoned && !client.watch_refused {
+                    let result = platform_await!(client
+                        .request(&format!("/v1/events?after={}", client.cursor), None))
+                        .and_then(|value| client.batch(value, &output));
+                    // The live service asks again at its renewal retry,
+                    // unless the service said no for good.
+                    if let Err(error) = result {
+                        client.watch_refused = watch_renewal_refused(&error);
+                        if client.watch_refused {
+                            log::info!(
+                                "Watch renewal refused: status={}; renewal stops",
+                                error.status()
+                            );
+                        } else {
+                            log::warn!("Watch renewal poll failed: status={}", error.status());
                         }
                     }
                 }
             }
+            Some(Request::Channels(kind)) => {
+                let list = platform_await!(client
+                    .request(&format!("/v1/channels?kind={kind}"), None))
+                    .and_then(|value| {
+                        serde_json::from_value(value).map_err(|_| RequestFailure::Status(0))
+                    });
+                platform_await!(client.list_finished(list, &mut refresh_failed, &output));
+            }
             Some(Request::Matches { refused_options }) => {
-                match platform_await!(client.request("/v1/matches", None)).and_then(|value| {
+                let list = platform_await!(client.request("/v1/matches", None)).and_then(|value| {
                     serde_json::from_value::<MatchList>(value)
                         .map_err(|_| RequestFailure::Status(0))
-                }) {
-                    Ok(list) => {
-                        let _ = output.send(Response::Matches { list: Some(list.matches), refused_options });
-                    }
-                    // A lobby from before watching lists no match.
-                    Err(RequestFailure::Status(404)) => {
-                        let _ = output.send(Response::Matches { list: None, refused_options });
-                    }
-                    // The game list asked at the same time says when the
-                    // lobby could not be refreshed.
-                    Err(error) => {
-                        let _ = platform_await!(client.session_failed(error, &output));
-                    }
-                }
+                });
+                platform_await!(client.matches_finished(list, refused_options, &output));
             }
             Some(Request::Command {
                 id,
                 operation,
                 payload,
             }) => {
+                if client.watching {
+                    // A watcher's bearer acts as no player (docs/en/spawn.md
+                    // "Watching"): the live service sends it no command.
+                    let _ = output.send(Response::CommandCompleted { id, operation });
+                    continue;
+                }
                 if operation == "logout" && client.token.is_none() {
                     // This serial worker has either already acknowledged
                     // logout or never obtained a bearer. No old authority is
@@ -1318,7 +1530,7 @@ macro_rules! serial_driver {
                     let _ = output.send(Response::CommandCompleted { id, operation });
                     continue;
                 }
-                let body = json!({"request_id":id.to_string(),"after":client.cursor,"operation":operation,"payload":payload});
+                let body = json!({"request_id":format!("{}{id}", client.request_prefix),"after":client.cursor,"operation":operation,"payload":payload});
                 let mut response = platform_await!(client.request("/v1/commands", Some(&body)));
                 if response == Err(RequestFailure::Status(0)) {
                     response = platform_await!(client.request("/v1/commands", Some(&body)));
@@ -1391,28 +1603,44 @@ macro_rules! serial_driver {
             None => {}
         }
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        probes.poll(&mut client, &output);
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         let streaming = {
             while let Some(frame) = streams.next(client.stream_bearer()) {
                 // A bad frame ends the stream; the next poll asks again.
-                if client.streamed(frame, &output).is_err() {
+                if client.overlapping_batch(frame, &output).is_err() {
                     streams.close();
                 }
             }
             streams.open(client.stream_bearer(), client.cursor, &stopping);
             // A stream that is up is a lobby that answers.
             if streams.live() && failed_polls > 0 {
+                probes.on_poll_recovered();
                 client.poll_finished(Ok(()), &mut failed_polls, &output);
             }
             streams.live()
         };
         #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
         let streaming = false;
-        if client.token.is_some() && !client.abandoned && !streaming && Instant::now() >= next_poll {
+        if client.token.is_some()
+            && !client.watching
+            && !client.abandoned
+            && !streaming
+            && Instant::now() >= next_poll
+        {
             let result = platform_await!(client
                 .request(&format!("/v1/events?after={}", client.cursor), None))
                 .and_then(|value| client.batch(value, &output));
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            let had_poll_failure = failed_polls > 0;
             next_poll = Instant::now() + platform_await!(client.poll_finished(result, &mut failed_polls, &output));
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            if had_poll_failure && failed_polls == 0 {
+                probes.on_poll_recovered();
+            }
         }
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        probes.advance(&mut client, streaming, failed_polls);
     }
         }
     };
@@ -1425,7 +1653,7 @@ serial_driver!(async);
 // Stream frames arrive on their own channel, so the worker looks for them
 // every 50 ms, as the browser worker does for requests.
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-fn next_request(input: &Receiver<Request>) -> Result<Option<Request>, ()> {
+fn next_request<T>(input: &Receiver<T>) -> Result<Option<T>, ()> {
     match input.recv_timeout(Duration::from_millis(50)) {
         Ok(request) => Ok(Some(request)),
         Err(RecvTimeoutError::Timeout) => Ok(None),
@@ -1433,7 +1661,7 @@ fn next_request(input: &Receiver<Request>) -> Result<Option<Request>, ()> {
     }
 }
 #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
-async fn next_request(input: &Receiver<Request>) -> Result<Option<Request>, ()> {
+async fn next_request<T>(input: &Receiver<T>) -> Result<Option<T>, ()> {
     match input.try_recv() {
         Ok(request) => Ok(Some(request)),
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(()),
@@ -1447,13 +1675,53 @@ async fn next_request(input: &Receiver<Request>) -> Result<Option<Request>, ()> 
 #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
 mod browser;
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+mod relay_probes;
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 mod stream;
 #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
 pub(super) use browser::{RequestOwner, start as start_browser};
 
+#[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
+pub(in crate::app::shell_wol) use browser::browser_stats;
+
 #[cfg(all(test, tests_app))]
 mod tests {
     use super::*;
+
+    /// docs/en/spawn.md "Watching": an ended match or a dead bearer stops a
+    /// watcher's renewal; an outage or a busy service does not.
+    #[test]
+    fn a_watchers_renewal_stops_only_on_a_final_refusal() {
+        for status in [401, 403, 409] {
+            assert!(
+                watch_renewal_refused(&RequestFailure::Status(status)),
+                "{status}"
+            );
+        }
+        assert!(watch_renewal_refused(&RequestFailure::LostCursor));
+        for status in [0, 408, 429, 500, 503] {
+            assert!(
+                !watch_renewal_refused(&RequestFailure::Status(status)),
+                "{status}"
+            );
+        }
+    }
+
+    fn test_client() -> Client {
+        Client::new(
+            Arc::new(AtomicBool::new(false)),
+            ureq::Agent::new_with_defaults(),
+            String::new(),
+        )
+    }
+
+    /// A client holding a bearer, its events read up to `cursor`.
+    fn signed_in_client(cursor: u64) -> Client {
+        let mut client = test_client();
+        client.token = Some("synthetic-test-session".to_owned());
+        client.cursor = cursor;
+        client
+    }
 
     fn session_response() -> Value {
         json!({
@@ -1462,81 +1730,6 @@ mod tests {
             "token": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]),
             "expires_at": u64::MAX,
         })
-    }
-
-    #[test]
-    fn authentication_response_admits_only_the_requested_safe_nickname() {
-        let response = session_response();
-        let nickname = response["nickname"].as_str().unwrap().to_owned();
-        let accepted = decode_session(response.clone(), &nickname.to_ascii_lowercase()).unwrap();
-        assert_eq!(accepted.nickname, nickname);
-        assert_eq!(accepted.player_id, response["player_id"].as_str().unwrap());
-
-        let mut injected = response.clone();
-        injected["nickname"] = json!("a]\r\n[Ask]\r\nAutoLogin=no\r\n[b");
-        assert!(decode_session(injected.clone(), injected["nickname"].as_str().unwrap()).is_err());
-        let mut substituted = response;
-        substituted["nickname"] = json!("AnotherAccount");
-        assert!(decode_session(substituted, &nickname).is_err());
-    }
-
-    #[test]
-    fn authentication_response_carries_the_operators_welcome() {
-        let response = session_response();
-        let nickname = response["nickname"].as_str().unwrap().to_owned();
-        assert_eq!(
-            decode_session(response.clone(), &nickname).unwrap().motd,
-            None
-        );
-        let mut welcomed = response;
-        welcomed["motd"] = json!("Welcome to VERA20K Online!\nHave fun.");
-        let accepted = decode_session(welcomed, &nickname).unwrap();
-        assert_eq!(
-            accepted.motd.as_deref(),
-            Some("Welcome to VERA20K Online!\nHave fun.")
-        );
-    }
-
-    #[test]
-    fn authentication_response_rejects_malformed_player_and_bearer() {
-        let response = session_response();
-        let nickname = response["nickname"].as_str().unwrap();
-        let mut malformed_player = response.clone();
-        malformed_player["player_id"] = json!("not-a-player-uuid");
-        assert!(decode_session(malformed_player, nickname).is_err());
-        let mut malformed_bearer = response.clone();
-        malformed_bearer["token"] = json!("untrusted\r\nHeader: value");
-        assert!(decode_session(malformed_bearer, nickname).is_err());
-    }
-
-    /// The lobby owns a session's expiry: a game whose clock runs ahead of
-    /// the lobby's still signs in.
-    #[test]
-    fn a_session_signs_in_whatever_the_local_clock_says() {
-        let mut response = session_response();
-        response["expires_at"] = json!(1);
-        let nickname = response["nickname"].as_str().unwrap().to_owned();
-        assert!(decode_session(response, &nickname).is_ok());
-    }
-
-    /// A refused `watch` reaches the lobby's box with the lobby's reason; a
-    /// lobby that cannot answer gets the usual refusal.
-    #[test]
-    fn a_refused_watch_says_why() {
-        use crate::app::shell_wol::lobby::watch_refusal_key;
-        let refusal = |code: &str| {
-            let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
-            let failure = RequestFailure::response(409, body.as_bytes());
-            watch_refusal_key(failure.command_failure("watch").wol_code())
-        };
-        assert_eq!(refusal("unknown_match"), "VERA:WatchUnknownMatch");
-        assert_eq!(refusal("match_active"), "VERA:WatchMatchActive");
-        assert_eq!(refusal("watchers_full"), "VERA:WatchersFull");
-        let busy = RequestFailure::Status(503).command_failure("watch");
-        assert_eq!(
-            watch_refusal_key(busy.wol_code()),
-            "VERA:OnlineRequestRefused"
-        );
     }
 
     #[test]
@@ -1609,122 +1802,107 @@ mod tests {
         );
     }
 
-    /// A bearer the shell stopped logging out (Back in an outage, or a
-    /// sign-in that answered after its wait) is logged out before the next
-    /// sign-in instead of reporting the name in use; while the lobby is
-    /// away it stays held.
-    #[test]
-    fn a_held_bearer_is_logged_out_before_signing_in_again() {
-        use std::io::{Read, Write};
+    type LobbyRequests = Vec<(String, Value)>;
+
+    /// A lobby on a local port. It reads one request per connection (the
+    /// head, then a `Content-Length` JSON body), answers with the status and
+    /// body `answer` gives for them, and closes. A connection that sends
+    /// nothing ends it ([`close_lobby`]).
+    fn local_lobby(
+        mut answer: impl FnMut(&str, &Value) -> (u16, Value) + Send + 'static,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<LobbyRequests>) {
+        use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let lobby = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let (mut request, mut chunk) = (Vec::new(), [0; 1024]);
-            while !String::from_utf8_lossy(&request).contains("logout") {
-                let read = stream.read(&mut chunk).unwrap();
-                assert_ne!(read, 0, "the request ended without a logout");
-                request.extend_from_slice(&chunk[..read]);
-            }
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                .unwrap();
-        });
-        let mut client = Client {
-            stopping: Arc::new(AtomicBool::new(false)),
-            agent: ureq::Agent::new_with_defaults(),
-            base: "http://127.0.0.1:1".to_owned(),
-            token: Some("synthetic-test-session".to_owned()),
-            cursor: 4,
-            active_match: None,
-            spawned: false,
-            abandoned: false,
-        };
-        assert!(!client.release_held_session());
-        assert!(client.token.is_some());
-        client.base = format!("http://{address}");
-        assert!(client.release_held_session());
-        assert!(client.token.is_none());
-        lobby.join().unwrap();
-    }
-
-    /// Quick Match leaves its room as its match starts. The match the live
-    /// service holds still recovers a lost event history afterwards, and a
-    /// held bearer's logout still finishes it first.
-    #[test]
-    fn a_quick_match_leave_keeps_the_match_to_resume_and_to_finish() {
-        use std::io::{BufRead, Write};
-        const MATCH: &str = "11111111-1111-1111-1111-111111111111";
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let lobby = std::thread::spawn(move || {
-            let (mut seen, mut left, mut reads_after_leave, mut sessions) =
-                (Vec::new(), false, 0, 0);
+            let mut seen = Vec::new();
             for stream in listener.incoming() {
                 let mut reader = std::io::BufReader::new(stream.unwrap());
-                let (mut path, mut length, mut line) = (String::new(), 0, String::new());
+                let (mut head, mut length, mut line) = (String::new(), 0, String::new());
                 while reader.read_line(&mut line).unwrap_or(0) > 2 {
                     let lower = line.to_ascii_lowercase();
                     if let Some(value) = lower.strip_prefix("content-length:") {
                         length = value.trim().parse().unwrap();
-                    } else if path.is_empty() {
-                        path = line.split(' ').nth(1).unwrap().to_owned();
                     }
+                    head.push_str(&line);
                     line.clear();
                 }
+                if head.is_empty() {
+                    break;
+                }
                 let mut body = vec![0; length];
-                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                reader.read_exact(&mut body).unwrap();
                 let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-                let batch = json!({"cursor":1,"events":[]});
-                let (status, reply) = match path.as_str() {
-                    "/v1/sessions" => {
-                        sessions += 1;
-                        (200, session_response())
-                    }
-                    "/v1/events?after=0" => (
-                        200,
-                        json!({"cursor":1,"events":[{"sequence":1,"kind":"timing_confirmed",
-                            "payload":{"match_id":MATCH}}]}),
-                    ),
-                    "/v1/commands" => {
-                        left |= body["operation"] == "leave";
-                        (200, batch)
-                    }
-                    // The leave's own drain, then a poll after the lobby
-                    // lost this session's history.
-                    "/v1/events?after=1" if left => {
-                        reads_after_leave += 1;
-                        if reads_after_leave > 1 {
-                            (409, json!({"error":{"code":"history_expired"}}))
-                        } else {
-                            (200, batch)
-                        }
-                    }
-                    "/v1/events?after=1" => (200, batch),
-                    _ if path == format!("/v1/match/resume?match_id={MATCH}") => (
-                        200,
-                        json!({"match_id":MATCH,"cursor":30,"relay":{
-                            "address":"127.0.0.1:5000","ticket":"test","packet_key":"test",
-                            "payload_key":"test","source_index":1,"ordering_certificate":"test"}}),
-                    ),
-                    _ => (404, json!({})),
-                };
+                let (status, reply) = answer(&head, &body);
                 let reply = reply.to_string();
                 let _ = write!(
                     reader.into_inner(),
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 );
-                seen.push((path, body));
-                if sessions == 2 {
-                    return seen;
-                }
+                seen.push((head, body));
             }
-            unreachable!()
+            seen
         });
+        (address, lobby)
+    }
+
+    /// Ends a [`local_lobby`]; gives each request's head and body, in order.
+    fn close_lobby(
+        address: std::net::SocketAddr,
+        lobby: std::thread::JoinHandle<LobbyRequests>,
+    ) -> LobbyRequests {
+        drop(std::net::TcpStream::connect(address).unwrap());
+        lobby.join().unwrap()
+    }
+
+    /// The path a request's head asks for.
+    fn request_path(head: &str) -> &str {
+        head.split(' ').nth(1).unwrap_or_default()
+    }
+
+    /// Quick Match leaves its room as its match starts. The match the live
+    /// service holds still recovers a lost event history afterwards, and a
+    /// held bearer's logout still finishes it first.
+    #[test]
+    #[ignore = "slow; CI runs it"]
+    fn a_quick_match_leave_keeps_the_match_to_resume_and_to_finish() {
+        const MATCH: &str = "11111111-1111-1111-1111-111111111111";
+        let (mut left, mut reads_after_leave) = (false, 0);
+        let (address, lobby) = local_lobby(move |head, body| {
+            let batch = json!({"cursor":1,"events":[]});
+            match request_path(head) {
+                "/v1/sessions" => (200, session_response()),
+                "/v1/events?after=0" => (
+                    200,
+                    json!({"cursor":1,"events":[{"sequence":1,"kind":"timing_confirmed",
+                        "payload":{"match_id":MATCH}}]}),
+                ),
+                "/v1/commands" => {
+                    left |= body["operation"] == "leave";
+                    (200, batch)
+                }
+                // The leave's own drain, then a poll after the lobby
+                // lost this session's history.
+                "/v1/events?after=1" if left => {
+                    reads_after_leave += 1;
+                    if reads_after_leave > 1 {
+                        (409, json!({"error":{"code":"history_expired"}}))
+                    } else {
+                        (200, batch)
+                    }
+                }
+                "/v1/events?after=1" => (200, batch),
+                path if path == format!("/v1/match/resume?match_id={MATCH}") => (
+                    200,
+                    json!({"match_id":MATCH,"cursor":30,"relay":{
+                        "address":"127.0.0.1:5000","ticket":"test","packet_key":"test",
+                        "payload_key":"test","source_index":1,"ordering_certificate":"test"}}),
+                ),
+                _ => (404, json!({})),
+            }
+        });
+        let base = format!("http://{address}");
         let (requests, input) = std::sync::mpsc::channel();
         let (output, responses) = std::sync::mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -1737,6 +1915,7 @@ mod tests {
             attempt,
             nickname: "Player_01234567890123456".into(),
             credential: Credential::Guest,
+            changes: String::new(),
         };
         requests.send(sign_in(1)).unwrap();
         assert!(matches!(next(), Response::Authenticated { attempt: 1, .. }));
@@ -1770,7 +1949,7 @@ mod tests {
         stopping.store(true, Ordering::Release);
         drop(requests);
         worker.join().unwrap();
-        let seen = lobby.join().unwrap();
+        let seen = close_lobby(address, lobby);
         let held: Vec<_> = seen
             .iter()
             .filter_map(|(_, body)| body["request_id"].as_str().zip(Some(&body["payload"])))
@@ -1785,53 +1964,10 @@ mod tests {
         );
     }
 
-    /// From about a minute of failed polls on, each failed poll asks the
-    /// shell to give up, until it does; then the bearer stays for the next
-    /// sign-in and no stream reopens.
-    #[test]
-    fn a_lobby_lost_for_a_minute_asks_the_shell_until_it_gives_up() {
-        let (output, input) = std::sync::mpsc::channel();
-        let mut client = Client {
-            stopping: Arc::new(AtomicBool::new(false)),
-            agent: ureq::Agent::new_with_defaults(),
-            base: String::new(),
-            token: Some("synthetic-test-session".to_owned()),
-            cursor: 19,
-            active_match: None,
-            spawned: false,
-            abandoned: false,
-        };
-        let outage = |client: &mut Client, failures: &mut u8, polls| {
-            for _ in 0..polls {
-                client.poll_finished(Err(RequestFailure::Status(0)), failures, &output);
-            }
-            input
-                .try_iter()
-                .filter(|response| matches!(response, Response::LobbyLost))
-                .count()
-        };
-        let mut failures = 0;
-        assert_eq!(outage(&mut client, &mut failures, LOBBY_LOST_POLLS - 1), 0);
-        // A shell in a match ignores these, so they keep coming after it.
-        assert_eq!(outage(&mut client, &mut failures, 2), 2);
-        client.abandoned = true;
-        assert_eq!(outage(&mut client, &mut failures, 1), 0);
-        assert!(client.token.is_some() && client.stream_bearer().is_none());
-    }
-
     #[test]
     fn transient_poll_failure_preserves_session_and_cursor_until_definitive_unauthorized() {
         let (output, input) = std::sync::mpsc::channel();
-        let mut client = Client {
-            stopping: Arc::new(AtomicBool::new(false)),
-            agent: ureq::Agent::new_with_defaults(),
-            base: String::new(),
-            token: Some("synthetic-test-session".to_owned()),
-            cursor: 19,
-            active_match: None,
-            spawned: false,
-            abandoned: false,
-        };
+        let mut client = signed_in_client(19);
         let mut failures = 0;
         assert_eq!(
             client.poll_finished(Err(RequestFailure::Status(0)), &mut failures, &output),
@@ -1868,140 +2004,25 @@ mod tests {
     }
 
     #[test]
-    fn periodic_requests_do_not_pile_up_behind_a_timing_out_command() {
-        let (requests, input) = std::sync::mpsc::channel();
-        let command = |id, operation, payload| Request::Command {
-            id,
-            operation,
-            payload,
-        };
-        let renew = |id, match_id| command(id, "renew_relay", json!({"match_id":match_id}));
-        for request in [
-            command(2, "ready", json!({"ready":true})),
-            command(3, "ping", json!({})),
-            renew(4, "a"),
-            renew(5, "a"),
-            renew(6, "b"),
-            command(7, "chat", json!({"text":"gg"})),
-            command(8, "chat", json!({"text":"gg"})),
-        ] {
-            requests.send(request).unwrap();
-        }
-        let mut queued = VecDeque::new();
-        queue_arrivals(&input, Some(&command(1, "ping", json!({}))), &mut queued);
-        let ids: Vec<_> = queued
-            .iter()
-            .map(|request| match request {
-                Request::Command { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(ids, [Some(2), Some(4), Some(6), Some(7), Some(8)]);
-    }
-
-    #[test]
-    fn newer_room_settings_replace_waiting_ones() {
-        let (requests, input) = std::sync::mpsc::channel();
-        let command = |id, operation, revision| Request::Command {
-            id,
-            operation,
-            payload: json!({"revision":revision}),
-        };
-        for request in [
-            command(2, "options", 2),
-            command(3, "map_status", 1),
-            command(4, "ready", 1),
-            command(5, "chat", 0),
-            command(6, "options", 3),
-            command(7, "map_status", 2),
-            command(8, "ready", 2),
-        ] {
-            requests.send(request).unwrap();
-        }
-        let mut queued = VecDeque::new();
-        // The one being sent stays.
-        queue_arrivals(&input, Some(&command(1, "options", 1)), &mut queued);
-        let ids: Vec<_> = queued
-            .iter()
-            .map(|request| match request {
-                Request::Command { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(ids, [Some(5), Some(6), Some(7), Some(8)]);
-    }
-
-    #[test]
-    fn expired_cursor_ends_the_session_once_but_a_room_conflict_does_not() {
+    fn watch_list_failure_keeps_the_rows_and_legacy_probes_keep_their_revision() {
         let (output, input) = std::sync::mpsc::channel();
-        let mut client = Client {
-            stopping: Arc::new(AtomicBool::new(false)),
-            agent: ureq::Agent::new_with_defaults(),
-            base: String::new(),
-            token: Some("synthetic-test-session".to_owned()),
-            cursor: 19,
-            active_match: None,
-            spawned: false,
-            abandoned: false,
-        };
-        let conflict = RequestFailure::response(
-            409,
-            br#"{"error":{"code":"map_pending","message":"Wait for the map."}}"#,
-        );
-        assert!(!client.session_failed(conflict, &output));
-        assert!(client.token.is_some());
-        let expired = RequestFailure::response(
-            409,
-            br#"{"error":{"code":"history_expired","message":"Sign in again."}}"#,
-        );
-        client.poll_finished(Err(expired.clone()), &mut 0, &output);
-        assert!(client.token.is_none());
-        assert_eq!(client.cursor, 19);
-        assert!(matches!(input.try_recv(), Ok(Response::Offline)));
-        assert!(client.session_failed(expired, &output));
-        assert!(client.session_failed(RequestFailure::Status(401), &output));
-        assert!(input.try_recv().is_err());
-        assert_eq!(
-            RequestFailure::response(409, br#"{"error":{"code":"invalid_cursor"}}"#),
-            RequestFailure::LostCursor
-        );
-    }
-
-    /// A full or busy lobby refuses a sign-in in its own words, not as a
-    /// connection failure.
-    #[test]
-    fn a_full_or_busy_lobby_refuses_a_sign_in_in_its_own_words() {
-        let reason = "Too many players from your network are online.";
-        let full = RequestFailure::response(
-            503,
-            json!({"error":{"code":"network_full","message":reason}})
-                .to_string()
-                .as_bytes(),
-        );
-        assert_eq!(full, RequestFailure::Full(Some(reason.into())));
-        assert_eq!(sign_in_refusal(full), reason);
-        assert!(sign_in_refusal(RequestFailure::Full(None)).contains("full"));
-        assert!(sign_in_refusal(RequestFailure::Status(429)).contains("busy"));
-    }
-
-    /// A sign-in under a name that is already online or reserved (the
-    /// lobby's 409 `name_unavailable`) says the name is in use, not that the
-    /// lobby could not be reached; a room's `name_unavailable` keeps its code.
-    #[test]
-    fn a_sign_in_name_in_use_is_not_a_failed_connection() {
-        let taken = br#"{"error":{"code":"name_unavailable","message":"That player name is already in use. Choose another username."}}"#;
-        let failure = RequestFailure::answer("/v1/sessions", 409, taken);
+        let mut client = signed_in_client(1);
+        client.matches_finished(Err(RequestFailure::Status(503)), None, &output);
+        assert!(matches!(input.try_recv(), Ok(Response::WatchListFailed)));
+        // A failed option probe has no watch rows to refresh. A 404 still
+        // reaches the capability owner with the matching options revision.
+        client.matches_finished(Err(RequestFailure::Status(503)), Some(9), &output);
+        client.matches_finished(Err(RequestFailure::Status(404)), Some(9), &output);
         assert!(matches!(
-            sign_in_failure(7, failure),
-            Response::LoginFailed {
-                attempt: 7,
-                code: 0x8004_0064
-            }
+            input.try_recv(),
+            Ok(Response::Matches {
+                list: None,
+                refused_options: Some(9)
+            })
         ));
-        assert_eq!(
-            RequestFailure::answer("/v1/commands", 409, taken).command_failure("create"),
-            CommandFailure::Rejected(crate::app::shell_wol::lobby::ROOM_NAME_TAKEN)
-        );
+        client.matches_finished(Err(RequestFailure::Status(401)), None, &output);
+        assert!(matches!(input.try_recv(), Ok(Response::Offline)));
+        assert!(input.try_recv().is_err());
     }
 
     /// A sign-in refused without the lobby's code, as by something between
@@ -2019,280 +2040,12 @@ mod tests {
         }
     }
 
-    /// An account's refusals show the lobby's words; only `wrong_password`
-    /// and `no_account` say a remembered sign-in no longer works, and an
-    /// account request's `name_unavailable` is a message, not a room's join
-    /// code.
-    #[test]
-    fn account_refusals_carry_the_lobby_message() {
-        let refusal = |code: &str, message: &str| {
-            json!({"error":{"code":code,"message":message}}).to_string()
-        };
-        let wrong = RequestFailure::response(
-            403,
-            refusal("wrong_password", "Sign in again with your password.").as_bytes(),
-        );
-        assert_eq!(
-            wrong,
-            RequestFailure::Account {
-                status: 403,
-                bad_credential: true,
-                message: "Sign in again with your password.".into(),
-            }
-        );
-        let deleted = RequestFailure::response(404, br#"{"error":{"code":"no_account"}}"#);
-        assert!(matches!(
-            deleted,
-            RequestFailure::Account {
-                bad_credential: true,
-                ..
-            }
-        ));
-        let claimed = RequestFailure::response(403, br#"{"error":{"code":"name_claimed"}}"#);
-        assert!(!matches!(
-            claimed,
-            RequestFailure::Account {
-                bad_credential: true,
-                ..
-            }
-        ));
-        assert!(sign_in_refusal(claimed).contains("has an account"));
-        let taken = RequestFailure::answer(
-            "/v1/accounts/register",
-            409,
-            refusal("name_unavailable", "That name is taken.").as_bytes(),
-        );
-        assert_eq!(sign_in_refusal(taken), "That name is taken.");
-        let network = refusal(
-            "rate_limited",
-            "Too many wrong passwords from your network.",
-        );
-        assert_eq!(
-            sign_in_refusal(RequestFailure::answer(
-                "/v1/sessions",
-                429,
-                network.as_bytes()
-            )),
-            "Too many wrong passwords from your network."
-        );
-        assert_eq!(
-            RequestFailure::answer("/v1/maps", 429, network.as_bytes()),
-            RequestFailure::Status(429)
-        );
-    }
-
-    /// A sign-in sends the typed password or the remembered sign-in, never
-    /// both, and a guest sends neither.
-    #[test]
-    fn a_session_sends_a_password_or_a_remembered_sign_in() {
-        let token = "A".repeat(43);
-        let body = |credential| session_body("Tanya", &credential);
-        let guest = body(Credential::Guest);
-        assert_eq!(guest, json!({"nickname":"Tanya","protocol":4}));
-        let password = body(Credential::Password {
-            password: "s3cret-pw".into(),
-            remember: true,
-        });
-        assert_eq!(password["password"], "s3cret-pw");
-        assert_eq!(password["remember"], true);
-        assert!(password.get("sign_in_token").is_none());
-        let remembered = body(Credential::Remembered(token.clone()));
-        assert_eq!(remembered["sign_in_token"], token);
-        assert!(remembered.get("password").is_none() && remembered.get("remember").is_none());
-    }
-
-    #[test]
-    fn update_refusal_keeps_only_a_plain_lobby_reason_and_the_session() {
-        let reason = "Online play needs VERA20k 0.3.0 or newer.";
-        let refused = |message: &str| {
-            let body = json!({"error":{"code":"upgrade_required","message":message}});
-            RequestFailure::response(426, body.to_string().as_bytes())
-        };
-        let longest = "x".repeat(MAX_UPGRADE_MESSAGE_CHARS);
-        assert_eq!(
-            refused(&longest),
-            RequestFailure::UpgradeRequired(Some(longest.clone()))
-        );
-        let too_long = format!("{longest}x");
-        for unusable in [too_long.as_str(), "Update.\r\n[Ask]", "  "] {
-            assert_eq!(refused(unusable), RequestFailure::UpgradeRequired(None));
-        }
-        assert_eq!(
-            RequestFailure::response(426, b"not json"),
-            RequestFailure::UpgradeRequired(None)
-        );
-        assert_eq!(
-            RequestFailure::response(
-                503,
-                br#"{"error":{"code":"maintenance","message":"Back at 20:30 UTC."}}"#
-            ),
-            RequestFailure::Maintenance(Some("Back at 20:30 UTC.".into()))
-        );
-        assert_eq!(
-            RequestFailure::response(503, br#"{"error":{"code":"service_unavailable"}}"#),
-            RequestFailure::Status(503)
-        );
-
-        let (output, input) = std::sync::mpsc::channel();
-        let mut client = Client {
-            stopping: Arc::new(AtomicBool::new(false)),
-            agent: ureq::Agent::new_with_defaults(),
-            base: String::new(),
-            token: Some("synthetic-test-session".to_owned()),
-            cursor: 19,
-            active_match: None,
-            spawned: false,
-            abandoned: false,
-        };
-        assert!(!client.session_failed(refused(reason), &output));
-        assert!(client.token.is_some());
-        assert!(matches!(
-            input.try_recv(),
-            Ok(Response::Outdated { message: Some(message) }) if message == reason
-        ));
-    }
-
-    #[test]
-    fn replayed_http_response_does_not_redeliver_lobby_events() {
-        let (output, input) = std::sync::mpsc::channel();
-        let mut client = Client {
-            stopping: Arc::new(AtomicBool::new(false)),
-            agent: ureq::Agent::new_with_defaults(),
-            base: String::new(),
-            token: None,
-            cursor: 0,
-            active_match: None,
-            spawned: false,
-            abandoned: false,
-        };
-        let response = json!({"cursor":2,"events":[
-            {"sequence":1,"kind":"created","payload":{}},
-            {"sequence":2,"kind":"member_joined","payload":{"name":"A"}}
-        ]});
-        client.batch(response.clone(), &output).unwrap();
-        client.batch(response, &output).unwrap();
-        let Response::Event(first) = input.recv().unwrap() else {
-            panic!("missing first event")
-        };
-        assert_eq!((first.sequence, first.kind.as_str()), (1, "created"));
-        // Created can start a slide. Its following member event remains queued
-        // separately, with no replay required after setup opens.
-        let Response::Event(second) = input.recv().unwrap() else {
-            panic!("missing queued event tail")
-        };
-        assert_eq!(
-            (second.sequence, second.kind.as_str()),
-            (2, "member_joined")
-        );
-        assert!(
-            input.try_recv().is_err(),
-            "replayed batches must not enqueue duplicates"
-        );
-        assert_eq!(client.cursor, 2);
-    }
-
-    #[test]
-    fn stream_frames_behind_a_command_reply_deliver_only_newer_events() {
-        let (output, input) = std::sync::mpsc::channel();
-        let mut client = Client {
-            stopping: Arc::new(AtomicBool::new(false)),
-            agent: ureq::Agent::new_with_defaults(),
-            base: String::new(),
-            token: None,
-            cursor: 5,
-            active_match: None,
-            spawned: false,
-            abandoned: false,
-        };
-        let event = |sequence| json!({"sequence":sequence,"kind":"chat","payload":{}});
-        client
-            .streamed(json!({"cursor":4,"events":[event(4)]}), &output)
-            .unwrap();
-        assert_eq!(client.cursor, 5);
-        client
-            .streamed(
-                json!({"cursor":6,"events":[event(4), event(5), event(6)]}),
-                &output,
-            )
-            .unwrap();
-        let delivered: Vec<_> = input
-            .try_iter()
-            .map(|response| match response {
-                Response::Event(event) => event.sequence,
-                _ => panic!("only events"),
-            })
-            .collect();
-        assert_eq!((delivered, client.cursor), (vec![6], 6));
-    }
-
-    #[test]
-    fn a_spawned_match_polls_slowly_and_never_streams_once_its_match_is_held() {
-        let (output, _input) = std::sync::mpsc::channel();
-        // The live service holds the match `timing_confirmed` started.
-        let held = Some("11111111-1111-1111-1111-111111111111".to_owned());
-        let client = || Client {
-            stopping: Arc::new(AtomicBool::new(false)),
-            agent: ureq::Agent::new_with_defaults(),
-            base: String::new(),
-            token: None,
-            cursor: 0,
-            active_match: None,
-            spawned: false,
-            abandoned: false,
-        };
-        let mut failures = 0;
-
-        let mut spawned = client();
-        // A returning engine's start is history: it polls at its match's pace at once.
-        let mut returning = client();
-        returning.adopt_session(
-            "synthetic-test-session".to_owned(),
-            Some(("11111111-1111-1111-1111-111111111111".to_owned(), 2)),
-        );
-        assert_eq!(returning.cursor, 2);
-        assert_eq!(
-            returning.poll_finished(Ok(()), &mut failures, &output),
-            Duration::from_secs(60)
-        );
-
-        spawned.adopt_session("synthetic-test-session".to_owned(), None);
-        assert_eq!(spawned.stream_bearer(), None);
-        // The start barrier waits on the other players' events.
-        assert_eq!(
-            spawned.poll_finished(Ok(()), &mut failures, &output),
-            Duration::from_secs(1)
-        );
-        spawned.active_match = held.clone();
-        assert_eq!(
-            spawned.poll_finished(Ok(()), &mut failures, &output),
-            Duration::from_secs(60)
-        );
-
-        // A lobby session's match keeps its stream and its pace.
-        let mut lobby = client();
-        lobby.token = Some("synthetic-test-session".to_owned());
-        assert_eq!(lobby.stream_bearer(), Some("synthetic-test-session"));
-        lobby.active_match = held;
-        assert_eq!(
-            lobby.poll_finished(Ok(()), &mut failures, &output),
-            Duration::from_secs(1)
-        );
-    }
-
     #[test]
     fn active_match_resume_preserves_identity_and_rejects_another_match_or_old_cursor() {
         let (output, input) = std::sync::mpsc::channel();
         let id = "11111111-1111-1111-1111-111111111111";
-        let mut client = Client {
-            stopping: Arc::new(AtomicBool::new(false)),
-            agent: ureq::Agent::new_with_defaults(),
-            base: String::new(),
-            token: Some("synthetic-test-session".to_owned()),
-            cursor: 20,
-            active_match: Some(id.to_owned()),
-            spawned: false,
-            abandoned: false,
-        };
+        let mut client = signed_in_client(20);
+        client.active_match = Some(id.to_owned());
         // Grant cryptographic binding is tested at the app's existing decoder;
         // this worker test bounds shell cursor recovery and identity lifetime.
         let response = json!({"match_id":id,"cursor":30,"relay":{
@@ -2314,5 +2067,234 @@ mod tests {
         };
         assert_eq!(event.kind, "relay_renewed");
         assert_eq!(event.payload["match_id"], id);
+    }
+
+    /// docs/en/spawn.md "Online rooms": a game reads its launcher's session
+    /// on from the launcher's cursor, or from a resumed match's, and numbers
+    /// its commands apart from the launcher's and from every other game's.
+    #[test]
+    fn an_adopted_session_reads_on_from_the_launchers_cursor_with_its_own_request_ids() {
+        let mut client = test_client();
+        client.adopt_session("synthetic-test-session".into(), 4096, None, false);
+        assert_eq!(client.cursor, 4096);
+        assert!(client.active_match.is_none());
+        let prefix = client.request_prefix.clone();
+        assert!(
+            prefix.len() == 18
+                && prefix.starts_with('g')
+                && prefix.ends_with('-')
+                && prefix[1..17].bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{prefix}"
+        );
+        let mut resumed = test_client();
+        let resume = Some(("11111111-1111-1111-1111-111111111111".to_owned(), 30));
+        resumed.adopt_session("synthetic-test-session".into(), 4096, resume, false);
+        assert_eq!(resumed.cursor, 30);
+        assert_ne!(resumed.request_prefix, prefix);
+        // A session of its own keeps numbering its commands from 1.
+        assert!(test_client().request_prefix.is_empty());
+
+        let (address, lobby) = local_lobby(|head, _| match request_path(head) {
+            "/v1/commands" | "/v1/events?after=4096" => (200, json!({"cursor":4096,"events":[]})),
+            _ => (404, json!({})),
+        });
+        let (requests, input) = std::sync::mpsc::channel();
+        let (output, responses) = std::sync::mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let stopping = Arc::clone(&stopping);
+            let base = format!("http://{address}");
+            std::thread::spawn(move || run(base, input, output, stopping))
+        };
+        requests
+            .send(Request::AdoptSession {
+                token: "synthetic-test-session".into(),
+                cursor: 4096,
+                resume: None,
+                watch: false,
+            })
+            .unwrap();
+        requests
+            .send(Request::Command {
+                id: 1,
+                operation: "ready",
+                payload: json!({}),
+            })
+            .unwrap();
+        assert!(matches!(
+            responses.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Response::CommandCompleted {
+                id: 1,
+                operation: "ready"
+            }
+        ));
+        stopping.store(true, Ordering::Release);
+        drop(requests);
+        worker.join().unwrap();
+        let seen = close_lobby(address, lobby);
+        let paths: Vec<_> = seen.iter().map(|(head, _)| request_path(head)).collect();
+        assert!(
+            paths
+                .iter()
+                .all(|path| matches!(*path, "/v1/commands" | "/v1/events?after=4096")),
+            "{paths:?}"
+        );
+        let (_, command) = seen
+            .iter()
+            .find(|(head, _)| request_path(head) == "/v1/commands")
+            .unwrap();
+        assert_eq!(command["after"], 4096);
+        let id = command["request_id"].as_str().unwrap();
+        assert!(
+            id.len() == 19 && id.starts_with('g') && id.ends_with("-1"),
+            "{id}"
+        );
+    }
+
+    /// A launcher's bearer whose event history the lobby lost is the
+    /// launcher's to log out: the game only stops using it. A session of the
+    /// game's own is logged out as before.
+    #[test]
+    fn a_lost_history_leaves_a_launchers_session_to_the_launcher() {
+        let (address, lobby) = local_lobby(|_, _| (200, json!({})));
+        let client = || {
+            Client::new(
+                Arc::new(AtomicBool::new(false)),
+                ureq::Agent::new_with_defaults(),
+                format!("http://{address}"),
+            )
+        };
+        let (output, input) = std::sync::mpsc::channel();
+        let mut spawned = client();
+        spawned.adopt_session("synthetic-test-session".into(), 4096, None, false);
+        assert!(spawned.session_failed(RequestFailure::LostCursor, &output));
+        assert!(spawned.token.is_none());
+        assert!(matches!(input.try_recv(), Ok(Response::Offline)));
+        let mut own = client();
+        own.token = Some("synthetic-test-session".to_owned());
+        assert!(own.session_failed(RequestFailure::LostCursor, &output));
+        assert!(matches!(input.try_recv(), Ok(Response::Offline)));
+        let seen = close_lobby(address, lobby);
+        let operations: Vec<_> = seen
+            .iter()
+            .map(|(head, body)| (request_path(head), body["operation"].as_str()))
+            .collect();
+        assert_eq!(operations, [("/v1/commands", Some("logout"))]);
+    }
+
+    /// docs/en/lobby-protocol.md "Relay probes": `relay_probes_cleared` is
+    /// the probe scheduler's to act on; the live service never sees it.
+    #[test]
+    fn cleared_relay_probes_reach_the_probe_scheduler_alone() {
+        let (output, input) = std::sync::mpsc::channel();
+        let mut client = signed_in_client(1);
+        let batch = json!({"cursor":3,"events":[
+            {"sequence":2,"kind":"relay_probes_cleared","payload":{}},
+            {"sequence":3,"kind":"buddies","payload":{"names":[]}},
+        ]});
+        client.batch(batch, &output).unwrap();
+        assert!(client.probes_cleared);
+        assert_eq!(client.cursor, 3);
+        let Ok(Response::Event(event)) = input.try_recv() else {
+            panic!("the other event was not delivered");
+        };
+        assert_eq!(event.kind, "buddies");
+        assert!(input.try_recv().is_err());
+    }
+
+    /// docs/en/lobby-protocol.md "Relay probes": a game the lobby offers
+    /// probes to times every relay it lists, one it cannot reach too, and
+    /// reports them at sign-in; a match that starts during a pass drops it.
+    #[test]
+    #[ignore = "slow; CI runs it"]
+    fn a_signed_in_game_reports_its_relay_probes_and_a_match_drops_a_pass() {
+        use crate::net::relay_probes::test_support::{LoopbackRelay, probe_ticket};
+        // The relay's own code on loopback, on the live clock.
+        let secret = [0x42; 32];
+        let (ticket, packet_key) = probe_ticket(secret);
+        let relay = LoopbackRelay::start(secret, ticket, 1);
+        let relay_address = relay.address().to_string();
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_address = dead.local_addr().unwrap().to_string();
+        drop(dead);
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let grants = json!({"relays": [
+            {"address": relay_address, "ticket": encode(&ticket), "packet_key": encode(&packet_key)},
+            {"address": dead_address, "ticket": encode(&ticket), "packet_key": encode(&packet_key)},
+        ]});
+        let (reports, reported) = std::sync::mpsc::channel();
+        let (address, lobby) = local_lobby(move |head, body| match request_path(head) {
+            "/v1/sessions" => {
+                let mut session = session_response();
+                session["features"] = json!(["relay_probes"]);
+                (200, session)
+            }
+            "/v1/relay/probes" => (200, grants.clone()),
+            "/v1/commands" => {
+                if body["operation"] == "relay_probes" {
+                    let _ = reports.send(body.clone());
+                }
+                (200, json!({"cursor":0,"events":[]}))
+            }
+            "/v1/events?after=0" => (200, json!({"cursor":0,"events":[]})),
+            _ => (404, json!({})),
+        });
+        let (requests, input) = std::sync::mpsc::channel();
+        let (output, responses) = std::sync::mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let stopping = Arc::clone(&stopping);
+            let base = format!("http://{address}");
+            std::thread::spawn(move || run(base, input, output, stopping))
+        };
+        let signed_in = |attempt| loop {
+            match responses.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Response::Authenticated { attempt: got, .. } if got == attempt => break,
+                Response::Authenticated { .. } => panic!("another sign-in answered"),
+                _ => {}
+            }
+        };
+        let sign_in = |attempt| Request::OpenSession {
+            attempt,
+            nickname: "Player_01234567890123456".into(),
+            credential: Credential::Guest,
+            changes: String::new(),
+        };
+        requests.send(sign_in(1)).unwrap();
+        signed_in(1);
+        let report = reported.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(report["request_id"], "probe-1");
+        assert_eq!(report["after"], 0);
+        let relays = report["payload"]["relays"].as_array().unwrap();
+        assert_eq!(relays.len(), 2, "{relays:?}");
+        assert_eq!(relays[0]["address"], relay_address);
+        assert_eq!(relays[0]["sent"], 10);
+        assert_eq!(relays[0]["received"], 10);
+        assert!(relays[0]["rtt_ms"].is_u64() && relays[0]["jitter_ms"].is_u64());
+        assert_eq!(
+            relays[1],
+            json!({"address":dead_address,"rtt_ms":null,"jitter_ms":null,"sent":10,"received":0})
+        );
+
+        // The next session's first pass meets a match that starts during it:
+        // a pass takes about two seconds, the match's hold a moment.
+        requests.send(sign_in(2)).unwrap();
+        requests
+            .send(Request::HoldMatch(Some(
+                "11111111-1111-1111-1111-111111111111".into(),
+            )))
+            .unwrap();
+        signed_in(2);
+        assert!(reported.recv_timeout(Duration::from_secs(4)).is_err());
+        stopping.store(true, Ordering::Release);
+        drop(requests);
+        worker.join().unwrap();
+        assert_eq!(relay.stop().server.room_count(), 0);
+        let seen = close_lobby(address, lobby);
+        let lists = seen
+            .iter()
+            .filter(|(head, _)| request_path(head) == "/v1/relay/probes")
+            .count();
+        assert!((1..=2).contains(&lists), "{lists}");
     }
 }

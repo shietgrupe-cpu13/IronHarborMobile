@@ -124,7 +124,7 @@ impl MissionLeafState {
 
     /// Original Foot4D82D2 / FootAI4DA54E. The class idle tail still
     /// runs when the base receiver returns false for a nonzero latch.
-    pub(crate) fn set_foot_idle_entry_latch(&mut self, raw: u8) {
+    pub fn set_foot_idle_entry_latch(&mut self, raw: u8) {
         match self {
             Self::Unit(leaf) => leaf.idle_entry_latch = raw,
             Self::Infantry(leaf) => leaf.idle_entry_latch = raw,
@@ -135,7 +135,7 @@ impl MissionLeafState {
 
     /// Frame-zero constructor used by prepared test fixtures.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) const fn for_entity_category(category: EntityCategory) -> Self {
+    pub const fn for_entity_category(category: EntityCategory) -> Self {
         Self::constructed(category, 0)
     }
 
@@ -217,7 +217,7 @@ impl MissionLeafState {
     }
 
     /// Borrow the Building input without permitting mutation.
-    pub(crate) const fn as_building(&self) -> Option<&BuildingMissionLeaf> {
+    pub const fn as_building(&self) -> Option<&BuildingMissionLeaf> {
         match self {
             Self::Building(leaf) => Some(leaf),
             _ => None,
@@ -267,10 +267,11 @@ impl MissionLeafState {
         }
     }
 
-    /// Write only values accepted by the verified 42-entry Doing table.
+    /// Write only values accepted by the verified 42-entry Doing table, plus
+    /// Firestorm's Struggle that VERA appends as action 42.
     pub fn set_infantry_doing_verified(&mut self, doing: i32) -> Result<(), InvalidInfantryDoing> {
         let leaf = self.expect_infantry_mut();
-        if doing != -1 && !(0..=41).contains(&doing) {
+        if doing != -1 && !(0..=crate::rules::infantry_sequence::DO_STRUGGLE).contains(&doing) {
             return Err(InvalidInfantryDoing(doing));
         }
         leaf.doing = doing;
@@ -328,7 +329,7 @@ impl MissionLeafState {
     /// Building `+0x6DD`, written by Mission_Guard (`0x00449701`),
     /// Mission_Attack (`0x0044B008`), the first opening (`0x004467C9`) and
     /// cleared by Update's ready checks (`0x0043FE4D`, `0x0043FFAD`).
-    pub(crate) fn set_building_ready_latch(&mut self, raw: u8) {
+    pub fn set_building_ready_latch(&mut self, raw: u8) {
         self.expect_building_mut().ready_latch = raw;
     }
 
@@ -532,7 +533,7 @@ impl BuildingMissionLeaf {
         &self.repair_progress
     }
 
-    pub(crate) const fn ready_latch(&self) -> u8 {
+    pub const fn ready_latch(&self) -> u8 {
         self.ready_latch
     }
 
@@ -579,7 +580,7 @@ mod tests {
 
     #[test]
     fn mission_leaf_invalid_doing_does_not_mutate() {
-        for invalid in [i32::MIN, -2, 42, i32::MAX] {
+        for invalid in [i32::MIN, -2, 43, i32::MAX] {
             let mut leaf = MissionLeafState::infantry_raw_for_test(7, 5);
             let before = leaf;
             assert_eq!(

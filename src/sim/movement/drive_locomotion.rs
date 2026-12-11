@@ -113,19 +113,19 @@ impl Default for ShipLocomotionRuntime {
 
 impl DriveLocomotionRuntime {
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn destination(&self) -> Option<DriveCoord> {
+    pub fn destination(&self) -> Option<DriveCoord> {
         self.destination
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn head_to(&self) -> Option<DriveCoord> {
+    pub fn head_to(&self) -> Option<DriveCoord> {
         self.head_to
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn track(&self) -> TrackProgress {
+    pub fn track(&self) -> TrackProgress {
         self.track
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn track_valid(&self) -> bool {
+    pub fn track_valid(&self) -> bool {
         self.track_valid
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -133,7 +133,7 @@ impl DriveLocomotionRuntime {
         self.turn_latched
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn target_speed_fraction(&self) -> SimFixed {
+    pub fn target_speed_fraction(&self) -> SimFixed {
         SimFixed::from_num(f64::from_bits(self.target_speed_fraction.bits()))
     }
     pub(crate) fn end_permitted(&self) -> bool {
@@ -190,19 +190,19 @@ impl DriveLocomotionRuntime {
 
 impl ShipLocomotionRuntime {
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn destination(&self) -> Option<DriveCoord> {
+    pub fn destination(&self) -> Option<DriveCoord> {
         self.destination
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn head_to(&self) -> Option<DriveCoord> {
+    pub fn head_to(&self) -> Option<DriveCoord> {
         self.head_to
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn track(&self) -> TrackProgress {
+    pub fn track(&self) -> TrackProgress {
         self.track
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn track_valid(&self) -> bool {
+    pub fn track_valid(&self) -> bool {
         self.track_valid
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -210,7 +210,7 @@ impl ShipLocomotionRuntime {
         self.turn_latched
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn target_speed_fraction(&self) -> SimFixed {
+    pub fn target_speed_fraction(&self) -> SimFixed {
         SimFixed::from_num(f64::from_bits(self.target_speed_fraction.bits()))
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -263,7 +263,7 @@ impl DriveRuntime {
     pub(super) fn slope_mut(&mut self) -> &mut SlopeTransitionState {
         &mut self.slope
     }
-    pub(crate) fn retained(&self) -> Option<&DriveLocomotionRuntime> {
+    pub fn retained(&self) -> Option<&DriveLocomotionRuntime> {
         self.retained.as_ref()
     }
 }
@@ -291,7 +291,7 @@ impl ShipRuntime {
     pub(super) fn slope_mut(&mut self) -> &mut SlopeTransitionState {
         &mut self.slope
     }
-    pub(crate) fn retained(&self) -> Option<&ShipLocomotionRuntime> {
+    pub fn retained(&self) -> Option<&ShipLocomotionRuntime> {
         self.retained.as_ref()
     }
 }
@@ -464,14 +464,14 @@ impl LocomotorState {
 
     /// Selected immutable class view; this never dispatches suspended Process.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn selected_drive_runtime(&self) -> Option<&DriveRuntime> {
+    pub fn selected_drive_runtime(&self) -> Option<&DriveRuntime> {
         match self.selected_track_runtime(TrackFamily::Drive)? {
             TrackRuntimeRef::Drive(state) => Some(state),
             _ => None,
         }
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn selected_ship_runtime(&self) -> Option<&ShipRuntime> {
+    pub fn selected_ship_runtime(&self) -> Option<&ShipRuntime> {
         match self.selected_track_runtime(TrackFamily::Ship)? {
             TrackRuntimeRef::Ship(state) => Some(state),
             _ => None,
@@ -523,7 +523,7 @@ impl LocomotorState {
             TrackRetainedRef::Ship(_) => None,
         }
     }
-    pub(crate) fn track_target_fraction_native(
+    pub fn track_target_fraction_native(
         &self,
         family: TrackFamily,
     ) -> Option<NativeF64Bits> {
@@ -575,7 +575,7 @@ impl LocomotorState {
     ) -> bool {
         self.apply_track_state_mutation(family, TrackStateMutation::Destination(value))
     }
-    pub(crate) fn store_track_head(
+    pub fn store_track_head(
         &mut self,
         family: TrackFamily,
         value: Option<DriveCoord>,
@@ -589,7 +589,7 @@ impl LocomotorState {
     ) -> bool {
         self.apply_track_state_mutation(family, TrackStateMutation::Progress(value))
     }
-    pub(crate) fn store_track_valid(&mut self, family: TrackFamily, value: bool) -> bool {
+    pub fn store_track_valid(&mut self, family: TrackFamily, value: bool) -> bool {
         self.apply_track_state_mutation(family, TrackStateMutation::Valid(value))
     }
     pub(crate) fn store_track_turn_latched(&mut self, family: TrackFamily, value: bool) -> bool {
@@ -610,7 +610,7 @@ impl LocomotorState {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn store_track_target_fraction(
+    pub fn store_track_target_fraction(
         &mut self,
         family: TrackFamily,
         value: SimFixed,
@@ -711,6 +711,12 @@ pub(super) struct TrackSpeedPrefix {
     pub crush_slowdown: bool,
 }
 
+impl TrackSpeedPrefix {
+    pub(super) fn applies_acceleration(&self) -> bool {
+        self.accelerates && self.selector < 64 && !self.unit_passive
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TrackSpeedStep {
     /// Class+50: unchanged bit-for-bit except the crush arm's FLD/FSTP.
@@ -729,10 +735,8 @@ fn track_c0_set(order: MaskedX87Ordering) -> bool {
 
 /// Process_Drive_Track speed prefix: Drive4B0F74..4B1218 / Ship6A0644..6A08E0.
 /// Exact PC53/chop arithmetic feeds the same frame's movement budget.
-/// RESIDUAL: authored FOLLOWS chains (UnitReadINI 0x743270) now link Units,
-/// but an Accelerates head does not yet force its followers' speed fraction
-/// (Drive 0x4B1218..0x4B125D, Ship 0x6A08F0..0x6A091F), so a linked convoy
-/// can spread out; only FOLLOWS maps with an Accelerates head reach it.
+/// The track host hands the resulting applied fraction to linked Units on
+/// the accelerating path (Drive 0x4B1218, Ship 0x6A08E0).
 ///
 /// `distance` is called exactly once only after Accelerates/selector/Passive
 /// gates. The native distance owner is a pure ground/Cell query. Live mutable
@@ -756,7 +760,7 @@ pub(super) fn track_speed_prefix(
         return unchanged_target(Some(target));
     }
     // Signed selector comparison; negative values are not rejected here.
-    if input.selector >= 64 || input.unit_passive {
+    if !input.applies_acceleration() {
         return unchanged_target(None);
     }
 

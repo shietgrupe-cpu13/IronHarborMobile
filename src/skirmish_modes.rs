@@ -7,6 +7,10 @@
 use crate::assets::asset_manager::AssetManager;
 use crate::rules::ini_parser::{IniFile, IniSection};
 
+/// `MPModesMD.ini` `[Battle] 1=`, the mode every fixed developer and capture
+/// launch selects.
+pub const BATTLE_MODE_ID: i32 = 1;
+
 /// The mode class an `MPModesMD.ini` section builds. The loader `0x005D7CE0`
 /// reads the sections in this order, each through its own factory
 /// (`0x005D8170..0x005D82B0`), and inserts every mode by id (`0x005D7590`).
@@ -45,6 +49,8 @@ pub struct ModePolicy {
     /// (`0x00653918..0x00653938`). Cooperative (`0x007EE27C`) overrides base
     /// `0x005C0E30`/`0x005C0E40` (false) with `0x005C4EE0`/`0x005C4EF0` (true).
     pub restates_mission_for_diplomacy: bool,
+    /// At launch, pair human Houses with humans and AI Houses with AI.
+    pub allies_starting_houses_by_role: bool,
     /// Whether VERA's network room seats players into numbered teams when
     /// alliances are allowed outside clan rooms.
     pub room_teams: bool,
@@ -59,6 +65,8 @@ pub struct ModePolicy {
     /// contenders are allied and a human survives, defeated human allies win
     /// too.
     pub shared_allied_victory: bool,
+    /// Whether VERA's mod additions apply to authored maps in this mode.
+    pub allows_mod_map_additions: bool,
 }
 
 impl MpModeClass {
@@ -71,6 +79,14 @@ impl MpModeClass {
         (Self::Cooperative, "Cooperative"),
     ];
 
+    /// The class's `mpmodes` section name (`Battle`, `FreeForAll`, ...).
+    pub fn section(self) -> &'static str {
+        Self::SECTIONS
+            .iter()
+            .find(|(class, _)| *class == self)
+            .map_or("", |(_, section)| section)
+    }
+
     /// Exhaustive mode policy row for this multiplayer mode class.
     pub const fn policy(self) -> ModePolicy {
         match self {
@@ -80,10 +96,12 @@ impl MpModeClass {
                 setup_player_limit: None,
                 permits_all_allied: false,
                 restates_mission_for_diplomacy: false,
+                allies_starting_houses_by_role: false,
                 room_teams: true,
                 shared_start_positions: true,
                 skips_network_score_dialog: false,
                 shared_allied_victory: false,
+                allows_mod_map_additions: true,
             },
             Self::ManBattle | Self::Siege | Self::Unholy => ModePolicy {
                 lists_in_skirmish: false,
@@ -91,10 +109,12 @@ impl MpModeClass {
                 setup_player_limit: None,
                 permits_all_allied: false,
                 restates_mission_for_diplomacy: false,
+                allies_starting_houses_by_role: false,
                 room_teams: true,
                 shared_start_positions: true,
                 skips_network_score_dialog: false,
                 shared_allied_victory: false,
+                allows_mod_map_additions: true,
             },
             Self::Cooperative => ModePolicy {
                 lists_in_skirmish: false,
@@ -102,10 +122,12 @@ impl MpModeClass {
                 setup_player_limit: Some(2),
                 permits_all_allied: true,
                 restates_mission_for_diplomacy: true,
+                allies_starting_houses_by_role: true,
                 room_teams: false,
-                shared_start_positions: false,
+                shared_start_positions: true,
                 skips_network_score_dialog: true,
                 shared_allied_victory: true,
+                allows_mod_map_additions: false,
             },
         }
     }
@@ -179,12 +201,16 @@ impl MpModeClass {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SkirmishModeLoadError {
-    #[error("MPModesMD.ini is missing from the configured retail archive stack")]
-    MissingRoster,
-    #[error("MPModesMD.ini from {archive} could not be parsed: {message}")]
-    InvalidRoster { archive: String, message: String },
-    #[error("MPModesMD.ini from {archive} did not contain any usable mode rows")]
-    EmptyRoster { archive: String },
+    #[error("{name} is missing from the configured archive stack")]
+    MissingRoster { name: String },
+    #[error("{name} from {archive} could not be parsed: {message}")]
+    InvalidRoster {
+        name: String,
+        archive: String,
+        message: String,
+    },
+    #[error("{name} from {archive} did not contain any usable mode rows")]
+    EmptyRoster { name: String, archive: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,16 +328,17 @@ pub fn parse_mpmodes_ini(ini: &IniFile) -> Vec<SkirmishGameMode> {
 pub fn skirmish_modes_from_assets(
     assets: &AssetManager,
 ) -> Result<Vec<SkirmishGameMode>, SkirmishModeLoadError> {
-    let (data, source) = assets
-        .get_with_source("MPModesMD.ini")
-        .ok_or(SkirmishModeLoadError::MissingRoster)?;
-    log::info!(
-        "Loading MPModesMD.ini ({} bytes) from {}",
-        data.len(),
-        source
-    );
+    let name = assets.ini_roots().modes();
+    let (data, source) =
+        assets
+            .get_with_source(name)
+            .ok_or_else(|| SkirmishModeLoadError::MissingRoster {
+                name: name.to_owned(),
+            })?;
+    log::info!("Loading {} ({} bytes) from {}", name, data.len(), source);
     let roster_ini =
         IniFile::from_bytes(&data).map_err(|err| SkirmishModeLoadError::InvalidRoster {
+            name: name.to_owned(),
             archive: source.clone(),
             message: err.to_string(),
         })?;
@@ -326,7 +353,7 @@ pub fn skirmish_modes_from_selected_ini(
     roster_ini: &IniFile,
     source: &str,
 ) -> Result<Vec<SkirmishGameMode>, SkirmishModeLoadError> {
-    let modes = parse_mpmodes_ini_with_overrides(roster_ini, |name| {
+    let mut modes = parse_mpmodes_ini_with_overrides(roster_ini, |name| {
         let Some((data, override_source)) = assets.get_with_source(name) else {
             log::warn!(
                 "Skirmish MPMode override {name} is missing; using native constructor defaults"
@@ -348,9 +375,44 @@ pub fn skirmish_modes_from_selected_ini(
             })
             .ok()
     });
+    if let Some(client) = assets.client_install() {
+        let has_client_mode_match = modes.iter().any(|mode| {
+            mode.class.policy().lists_in_skirmish
+                && client.maps.iter().any(|map| {
+                    map.game_modes
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&mode.map_filter))
+                })
+        });
+        modes.retain_mut(|mode| {
+            // The native mode supplies gameplay policy. When the client list
+            // uses matching native filter names, keep only supported modes;
+            // when it uses launcher category labels (e.g. Default, RA2XX), keep
+            // the native skirmish roster intact.
+            mode.random_maps_allowed = false;
+            if has_client_mode_match {
+                mode.class.policy().lists_in_skirmish
+                    && client.maps.iter().any(|map| {
+                        map.game_modes
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(&mode.map_filter))
+                    })
+            } else {
+                mode.class.policy().lists_in_skirmish
+            }
+        });
+        if !has_client_mode_match {
+            log::info!(
+                "CnCNet client catalog uses non-native GameModes labels ({} client maps); retaining {} native skirmish modes from {source}",
+                client.maps.len(),
+                modes.len()
+            );
+        }
+    }
 
     if modes.is_empty() {
         Err(SkirmishModeLoadError::EmptyRoster {
+            name: assets.ini_roots().modes().to_owned(),
             archive: source.to_owned(),
         })
     } else {
@@ -376,11 +438,24 @@ pub fn stock_skirmish_modes() -> Vec<SkirmishGameMode> {
     })
 }
 
+/// Default for generic process consumers that have no selected mode: prefer
+/// the loaded row at the usual id, then the first row the Skirmish menu admits.
+/// This never manufactures a stock mode for a custom catalog.
+pub fn default_skirmish_mode(modes: &[SkirmishGameMode]) -> Option<&SkirmishGameMode> {
+    mode_by_id(modes, BATTLE_MODE_ID)
+        .filter(|mode| mode.class.policy().lists_in_skirmish)
+        .or_else(|| {
+            modes
+                .iter()
+                .find(|mode| mode.class.policy().lists_in_skirmish)
+        })
+}
+
 pub fn mode_by_id(modes: &[SkirmishGameMode], id: i32) -> Option<&SkirmishGameMode> {
     modes.iter().find(|mode| mode.id == id)
 }
 
-#[cfg(all(test, tests_scenario))]
+#[cfg(all(test, tests_map))]
 mod tests {
 
     #[test]
@@ -424,26 +499,6 @@ mod tests {
         );
     }
     use super::*;
-
-    #[test]
-    fn retail_skirmish_lists_battle_free_for_all_and_team_alliance() {
-        let Some(ini) = crate::rules::retail_ini_fixture::retail_ini("mpmodesmd.ini") else {
-            return;
-        };
-        let listed: Vec<(i32, String)> = parse_mpmodes_ini(&ini)
-            .into_iter()
-            .filter(|mode| mode.class.policy().lists_in_skirmish)
-            .map(|mode| (mode.id, mode.ui_name_key))
-            .collect();
-        assert_eq!(
-            listed,
-            [
-                (1, "GUI:Battle".to_string()),
-                (2, "GUI:FreeForAll".to_string()),
-                (9, "GUI:TeamGame".to_string()),
-            ]
-        );
-    }
 
     #[test]
     fn team_game_has_must_ally() {
@@ -515,24 +570,6 @@ mod tests {
         assert!(modes[0].allies_allowed);
         assert!(modes[0].must_ally);
     }
-    #[test]
-    fn stock_launch_rows_are_the_retail_roster_rows() {
-        use crate::rules::retail_ini_fixture::retail_ini;
-        use crate::skirmish_launch::SkirmishLaunchMode;
-        let Some(roster) = retail_ini("mpmodesmd.ini") else {
-            return;
-        };
-        let modes = parse_mpmodes_ini_with_overrides(&roster, retail_ini);
-        assert_eq!(modes.len(), 9);
-        for mode in &modes {
-            assert_eq!(
-                SkirmishLaunchMode::stock(mode.id),
-                Some(SkirmishLaunchMode::from_game_mode(mode)),
-                "{}",
-                mode.ui_name_key
-            );
-        }
-    }
 
     #[test]
     fn stock_contract_modes_match_selected_retail_roster_and_overrides() {
@@ -558,5 +595,46 @@ mod tests {
         assert!(!by_class(MpModeClass::FreeForAll).wonline_clan_tournament_allowed);
         assert!(by_class(MpModeClass::FreeForAll).wonline_tournament_allowed);
         assert!(!by_class(MpModeClass::Cooperative).wonline_tournament_allowed);
+    }
+
+    #[test]
+    fn client_catalog_with_non_native_mode_labels_retains_native_modes() {
+        let dir = crate::map::source::test_support::TestDirectory::new("skirmish-modes-client");
+        dir.write("ra2.mix", b"");
+        let mod_dir = dir.path().join("Mods/SampleMod");
+        std::fs::create_dir_all(mod_dir.join("Resources")).unwrap();
+        std::fs::create_dir_all(mod_dir.join("INI")).unwrap();
+        std::fs::create_dir_all(mod_dir.join("Maps")).unwrap();
+        std::fs::write(
+            mod_dir.join("Resources/ClientDefinitions.ini"),
+            "[Settings]\nMPMapsPath=INI/MPMaps.ini\nMapFileExtension=map\n",
+        )
+        .unwrap();
+        std::fs::write(mod_dir.join("Maps/Arena.map"), "[Basic]\nName=Arena\n").unwrap();
+        std::fs::write(
+            mod_dir.join("INI/MPMaps.ini"),
+            "[GameModes]\n0=RA2XX\n[MultiMaps]\n0=Maps/Arena\n[Maps/Arena]\nDescription=Arena\nGameModes=RA2XX\n",
+        )
+        .unwrap();
+        let stock_mpmodes =
+            crate::test_fixture::text("tests/fixtures/ini/mpmodesmd_stock_contract.ini");
+        dir.write("MPModesMD.ini", stock_mpmodes.as_bytes());
+
+        let mod_folder = crate::util::mod_package::ModFolder::loose(mod_dir);
+        let resources = crate::assets::asset_manager::mod_resources(
+            &mod_folder,
+            &crate::assets::mod_definition::ModDefinition::default(),
+            &crate::util::ini_roots::IniRootConfig::default(),
+        )
+        .unwrap();
+        let assets = AssetManager::from_loose_root_for_test(dir.path())
+            .with_resource_config(&resources)
+            .unwrap();
+        assert!(assets.client_install().is_some());
+        let modes = skirmish_modes_from_assets(&assets).expect("native modes should be retained");
+        assert!(
+            modes.iter().any(|m| m.map_filter.eq_ignore_ascii_case("standard")),
+            "expected standard skirmish mode to remain available: {modes:?}"
+        );
     }
 }

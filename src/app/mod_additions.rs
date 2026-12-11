@@ -4,7 +4,7 @@
 //! VERA-only. gamemd reads one map file; launchers merged such option files
 //! into the map they handed the game. Here a player puts the file, as its
 //! author ships it, in a folder of its own in `Mods` and picks that folder as
-//! the mod (docs/modding.md). The folder counts only while it holds nothing
+//! the mod (docs/en/modding.md). The folder counts only while it holds nothing
 //! else the game reads: besides INI files the game has no use for, only notes
 //! and pictures ([`NOTES`]), subfolders, VERA's own files
 //! ([`mod_files::uncompared`]) and what systems leave there
@@ -33,31 +33,16 @@ const FILE_LIMIT: u64 = 8 * 1024 * 1024;
 /// ([`is_addition`]): Yuri's Revenge's own files, such as `rulesmd.ini`, its
 /// mode and theater INIs, and a campaign mission's, such as `all04dmd.ini`
 /// (`select_campaign_named_ini_for_full_init`). Here are the rest: the files
-/// beside them, the Mental Omega names of the Rules, Art, AI, sound, theater,
-/// theme and campaign files (`util::ini_roots`), the files a launcher writes
-/// for a match, VERA's settings, and Red Alert 2's own.
-const GAME_INIS: [&str; 32] = [
+/// beside them, the files a launcher writes for a match, VERA's settings,
+/// and Red Alert 2's own. The selected mod's declared root and catalog names
+/// are supplied by the process asset owner rather than listed here.
+const GAME_INIS: [&str; 17] = [
     "langrule.ini",
     "tmcj4f.ini",
     "spawn.ini",
     "spawnmap.ini",
     "vera.ini",
     "verarules.ini",
-    "rulesmo.ini",
-    "artmo.ini",
-    "aimo.ini",
-    "soundmo.ini",
-    "evamo.ini",
-    "temperatmo.ini",
-    "snowmo.ini",
-    "urbanmo.ini",
-    "desertmo.ini",
-    "lunarmo.ini",
-    "urbannmo.ini",
-    "thememo.ini",
-    "battlemo.ini",
-    "missionmo.ini",
-    "mapselmo.ini",
     "rules.ini",
     "art.ini",
     "ai.ini",
@@ -82,11 +67,8 @@ const NOTES: [&str; 10] = [
 /// cooperative one too, or on a random map, which reads its rules while it is
 /// made.
 pub(crate) fn reach(startup: &crate::app::match_bootstrap::LoadingStartup) -> bool {
-    startup.session_mode().is_nonzero()
+    startup.match_spec().rules().mod_map_additions()
         && !crate::map::rmg::is_seed_selection(startup.physical_map_file())
-        && !startup.launch_session().is_some_and(|launch| {
-            launch.mode.class == crate::skirmish_modes::MpModeClass::Cooperative
-        })
 }
 
 /// What a mod's folder adds to each map, in the order the game lists the
@@ -98,6 +80,105 @@ pub(crate) struct MapAdditions {
 }
 
 impl MapAdditions {
+    /// Paste the selected client mode's code into the authored map through
+    /// the same merge as other additions. The client may also ask for map
+    /// object replacement or another mode-dependent INI. Those are not a
+    /// plain INI merge and must not be silently ignored.
+    pub(crate) fn client_mode(
+        assets: &crate::assets::asset_manager::AssetManager,
+        map: &str,
+        mode: &crate::skirmish_launch::SkirmishLaunchMode,
+    ) -> Result<Option<Self>, String> {
+        let Some(client) = assets.client_install() else {
+            return Ok(None);
+        };
+        let Some(map) = client
+            .maps
+            .iter()
+            .find(|entry| entry.file_name.eq_ignore_ascii_case(map))
+        else {
+            return Ok(None);
+        };
+        let supports_mode = |mode_name: &str| {
+            map.game_modes
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(mode_name))
+        };
+        // Blueprints retain the native mode identity, not its menu filter.
+        // Resolve its filter from the same roster to reproduce the map bytes.
+        let roster;
+        let mode_name = if mode.map_filter.is_empty() {
+            roster = crate::skirmish_modes::skirmish_modes_from_assets(assets)
+                .map_err(|error| error.to_string())?;
+            let mut matching = roster.iter().filter(|row| {
+                row.id == mode.id
+                    && row.class == mode.class
+                    && row.override_file.eq_ignore_ascii_case(&mode.override_file)
+                    && supports_mode(&row.map_filter)
+            });
+            let recorded = matching
+                .next()
+                .ok_or_else(|| format!("This mod does not have recorded mode {}.", mode.id))?;
+            if matching.any(|row| !row.map_filter.eq_ignore_ascii_case(&recorded.map_filter)) {
+                return Err(format!(
+                    "This replay does not identify which mode {} to use.",
+                    mode.id
+                ));
+            }
+            recorded.map_filter.as_str()
+        } else {
+            mode.map_filter.as_str()
+        };
+        if !supports_mode(mode_name) {
+            let uses_native_mode_filters = client.maps.iter().any(|entry| {
+                entry
+                    .game_modes
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(mode_name))
+            });
+            if !uses_native_mode_filters {
+                log::info!(
+                    "Client catalog for {} uses launcher GameModes {:?} rather than native filter {mode_name}; skipping client map-code injection",
+                    map.file_name,
+                    map.game_modes
+                );
+                return Ok(None);
+            }
+            return Err(format!(
+                "This map does not support the {mode_name} mode. Choose another map or mode."
+            ));
+        }
+        let Some(path) = client
+            .modes
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(mode_name))
+            .and_then(|entry| entry.map_code.as_deref())
+        else {
+            return Ok(None);
+        };
+        let file = read_file(path)
+            .map_err(|error| format!("Could not read map code from {}: {error}", path.display()))?;
+        if [
+            "GameModeIncludes",
+            "ReplaceMapAircraft",
+            "ReplaceMapInfantry",
+            "ReplaceMapUnits",
+            "ReplaceMapStructures",
+            "ReplaceMapTerrain",
+        ]
+        .iter()
+        .any(|section| file.section(section).is_some())
+        {
+            return Err(format!(
+                "The {mode_name} mode uses map code this build cannot apply. Choose another mode."
+            ));
+        }
+        Ok(Some(Self {
+            names: vec![path.display().to_string()],
+            files: vec![file],
+        }))
+    }
+
     /// The additions of the mod in `dir`; `None` when the folder holds none,
     /// holds another file the game reads (see the module), or cannot be
     /// listed. `roots` are the INI files this game reads under names
@@ -213,7 +294,91 @@ fn read_file(path: &Path) -> Result<IniFile, String> {
 #[cfg(all(test, tests_app))]
 mod tests {
     use super::*;
+    use crate::assets::asset_manager::test_support::audio_test_install;
     use crate::map::source::test_support::TestDirectory;
+    use crate::util::ares_launch::AresSetting;
+    use crate::util::ini_roots::IniRootConfig;
+
+    #[test]
+    fn an_extracted_client_folder_supplies_skirmish_maps_and_mode_code() {
+        let install = audio_test_install("asset-client-catalog");
+        let mod_dir = TestDirectory::new("extracted-client");
+        for dir in ["Resources", "INI/Map Code", "Maps/Standard"] {
+            std::fs::create_dir_all(mod_dir.path().join(dir)).unwrap();
+        }
+        for (file, data) in [
+            (
+                "Resources/ClientDefinitions.ini",
+                "[Settings]\nMPMapsPath=INI\\maps.ini\n",
+            ),
+            (
+                "INI/maps.ini",
+                "[GameModes]\n0=Standard\n1=ClientOnly\n[Standard]\nCustomIniPath=INI\\Standard.ini\n\
+                 [MultiMaps]\n0=Maps\\Standard\\other\n1=Maps\\Standard\\delta\n\
+                 [Maps\\Standard\\other]\nGameModes=ClientOnly\n\
+                 [Maps\\Standard\\delta]\nDescription=(2) River Delta\nGameModes=Standard\nMaxPlayers=2\n",
+            ),
+            ("INI/Map Code/Standard.ini", "[General]\nTeamRetaliate=no\n"),
+            (
+                "Maps/Standard/delta.map",
+                "[Map]\nSize=0,0,25,25\nLocalSize=1,4,23,18\nTheater=TEMPERATE\n\
+                 [Waypoints]\n0=10005\n1=20015\n2=15007\n",
+            ),
+            ("Maps/Standard/other.map", "[Waypoints]\n0=10005\n1=20015\n"),
+            (
+                "MPModesMD.ini",
+                "[Battle]\n1=GUI:Battle,STT:ModeBattle,MPBattleMD.ini,standard,true\n\
+                 [FreeForAll]\n2=GUI:FreeForAll,STT:ModeFreeForAll,MPFreeForAllMD.ini,freeforall,true\n",
+            ),
+            ("Ares.dll", ""),
+            ("Ares.dll.inj", ""),
+        ] {
+            mod_dir.write(file, data.as_bytes());
+        }
+        let mut assets = crate::asset_tools::root::open_mod_manager(
+            install.path(),
+            mod_dir.path(),
+            false,
+            Some(&IniRootConfig::default()),
+            AresSetting::Auto,
+        )
+        .unwrap();
+        let modes = crate::skirmish_modes::skirmish_modes_from_assets(&assets).unwrap();
+        let records = crate::map::scenario_sources::list_skirmish_scenario_records_with_assets(
+            install.path(),
+            &mut assets,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(assets.ares_setting(), AresSetting::On);
+        assert_eq!(modes.len(), 1);
+        let [map] = records.as_slice() else {
+            panic!(
+                "expected the single catalog map, got {}: {:?}",
+                records.len(),
+                records.iter().map(|record| &record.file_name).collect::<Vec<_>>()
+            );
+        };
+        assert_eq!(map.file_name, "Maps/Standard/delta.map");
+        assert_eq!(map.display_name, "(2) River Delta");
+        assert_eq!(map.player_capacity, 2);
+        assert!(crate::map::skirmish_scenarios::record_matches_mode(
+            map, &modes[0]
+        ));
+        let mut mode = crate::skirmish_launch::SkirmishLaunchMode::from_game_mode(&modes[0]);
+        mode.map_filter.clear(); // A replay blueprint only carries the native mode identity.
+        let code = MapAdditions::client_mode(&assets, &map.file_name, &mode)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !code.files()[0]
+                .section_or_empty("General")
+                .read_bool("TeamRetaliate", true)
+        );
+        mode.map_filter = "clientonly".to_string();
+        assert!(MapAdditions::client_mode(&assets, &map.file_name, &mode).is_err());
+    }
 
     #[test]
     fn a_folder_of_unread_ini_files_adds_them_and_a_game_file_makes_it_a_mod() {
@@ -221,7 +386,16 @@ mod tests {
         // As its author ships it: the last line has no line end.
         dir.write("AI teams.ini", b"[Basic]\nIgnoreGlobalAITriggers=yes");
         dir.write("AI bases.INI", b"[General]\nAIMinorSuperReadyPercent=1\n");
-        for other in ["README.md", "LICENSE", "mod.ini", "veraui.ini", ".DS_Store"] {
+        for other in [
+            "README.md",
+            "LICENSE",
+            "mod.ini",
+            "veraui.ini",
+            ".DS_Store",
+            // The mod's text (`i18n::is_mod_strings_file`).
+            "strings.ini",
+            "strings.th.ini",
+        ] {
             dir.write(other, b"[Mod]\nName=Hard\n");
         }
         std::fs::create_dir(dir.path().join("Screenshots")).unwrap();
@@ -238,5 +412,50 @@ mod tests {
             assert!(read.is_none(), "{game_file}");
             std::fs::remove_file(dir.path().join(game_file)).unwrap();
         }
+    }
+
+    #[test]
+    fn client_mode_skips_map_code_when_catalog_uses_launcher_mode_labels() {
+        let dir = TestDirectory::new("client-mode-non-native");
+        dir.write("ra2.mix", b"");
+        let mod_dir = dir.path().join("Mods/SampleMod");
+        std::fs::create_dir_all(mod_dir.join("Resources")).unwrap();
+        std::fs::create_dir_all(mod_dir.join("INI")).unwrap();
+        std::fs::create_dir_all(mod_dir.join("Maps")).unwrap();
+        std::fs::write(
+            mod_dir.join("Resources/ClientDefinitions.ini"),
+            "[Settings]\nMPMapsPath=INI/MPMaps.ini\nMapFileExtension=map\n",
+        )
+        .unwrap();
+        std::fs::write(mod_dir.join("Maps/Arena.map"), "[Basic]\nName=Arena\n").unwrap();
+        std::fs::write(
+            mod_dir.join("INI/MPMaps.ini"),
+            "[GameModes]\n0=RA2XX\n[MultiMaps]\n0=Maps/Arena\n[Maps/Arena]\nDescription=Arena\nGameModes=RA2XX\n",
+        )
+        .unwrap();
+        let mod_folder = crate::util::mod_package::ModFolder::loose(mod_dir.clone());
+        let resources = crate::assets::asset_manager::mod_resources(
+            &mod_folder,
+            &crate::assets::mod_definition::ModDefinition::default(),
+            &crate::util::ini_roots::IniRootConfig::default(),
+        )
+        .unwrap();
+        let assets = crate::assets::asset_manager::AssetManager::from_loose_root_for_test(dir.path())
+            .with_resource_config(&resources)
+            .unwrap();
+        let launch_mode = crate::skirmish_launch::SkirmishLaunchMode {
+            id: 0,
+            class: crate::skirmish_modes::MpModeClass::Battle,
+            ui_name_key: String::new(),
+            tooltip_key: String::new(),
+            override_file: String::new(),
+            map_filter: "standard".to_owned(),
+            random_maps_allowed: false,
+            allies_allowed: true,
+            must_ally: false,
+        };
+        let additions = MapAdditions::client_mode(&assets, "Maps/Arena.map", &launch_mode)
+            .expect("launcher category labels must not block native mode launch");
+        assert!(additions.is_none());
     }
 }

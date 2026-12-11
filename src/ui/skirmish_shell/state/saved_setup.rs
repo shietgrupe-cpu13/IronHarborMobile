@@ -22,6 +22,9 @@ use super::{
     SkirmishShellState, combo_items, selected_combo_item,
 };
 
+/// A seat team `apply` leaves as the page has it.
+const KEEP_TEAM: i32 = i32::MIN;
+
 /// One row's Side, Color, Start and Team picks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SkirmishSetupSeat {
@@ -55,6 +58,8 @@ pub struct SkirmishSavedSetup {
     pub build_off_ally: bool,
     pub crates: bool,
     pub mcv_redeploy: bool,
+    /// VERA's Game Options.
+    pub session: crate::skirmish_launch::SessionOptions,
 }
 
 impl SkirmishSavedSetup {
@@ -77,13 +82,24 @@ impl SkirmishSavedSetup {
             build_off_ally: state.build_off_ally,
             crates: state.crates,
             mcv_redeploy: state.mcv_redeploy,
+            session: state.session,
+        }
+    }
+
+    /// Leave every computer row's team as the page gives it when `apply`
+    /// opens the row.
+    pub fn keep_computer_teams_shown(&mut self) {
+        for computer in &mut self.computers {
+            computer.seat.team = KEEP_TEAM;
         }
     }
 
     /// Put the setup on the page.
     pub fn apply(&self, state: &mut SkirmishShellState, maps: &[MapMenuEntry]) {
-        // Close every computer row and free the player's colour and start
-        // first, so no claim left on the page blocks a saved one.
+        // Seat the player, close every computer row and free the player's
+        // colour and start first, so no claim left on the page blocks a
+        // saved one and the player's lists take their saved picks.
+        state.player_observer = false;
         for idx in 0..state.opponents.len() {
             apply_combo_selection(
                 state,
@@ -132,6 +148,13 @@ impl SkirmishSavedSetup {
         state.build_off_ally = self.build_off_ally;
         state.crates = self.crates;
         state.mcv_redeploy = self.mcv_redeploy;
+        state.session = crate::skirmish_launch::SessionOptions {
+            tech_level: crate::ui::skirmish_shell::game_options::admitted_tech_level(
+                self.session.tech_level,
+            )
+            .unwrap_or(state.session.tech_level),
+            ..self.session
+        };
     }
 }
 
@@ -142,8 +165,20 @@ fn computer_rows(state: &SkirmishShellState, maps: &[MapMenuEntry]) -> Range<usi
         .min(state.opponents.len())
 }
 
-/// What the row's Side, Color, Start and Team combos show.
+/// What the row's Side, Color, Start and Team combos show. An observing
+/// player's row shows none of the last three: it keeps the ones the player
+/// will have when they play again.
 fn seat_shown(state: &SkirmishShellState, row: usize) -> SkirmishSetupSeat {
+    if row == 0 && state.player_observer {
+        return SkirmishSetupSeat {
+            country: SkirmishCountryChoice::Observer,
+            color: state
+                .player_color_claimed
+                .then_some(state.player_color_index),
+            start: state.player_start_position,
+            team: state.player_team,
+        };
+    }
     let shown = |id| selected_combo_item(state, id);
     SkirmishSetupSeat {
         country: match shown(SkirmishComboId::Side(row)) {
@@ -175,11 +210,17 @@ fn pick_seat(
         SkirmishComboItem::ColorSentinel(-2),
         SkirmishComboItem::Color,
     );
+    // Observer closes the row's other lists, so the player's colour, start
+    // and team go on first, for when they play again.
+    let side = (
+        SkirmishComboId::Side(row),
+        SkirmishComboItem::Country(seat.country),
+    );
+    let observing = seat.country == SkirmishCountryChoice::Observer;
+    if !observing {
+        pick(state, maps, side.0, side.1);
+    }
     for (id, item) in [
-        (
-            SkirmishComboId::Side(row),
-            SkirmishComboItem::Country(seat.country),
-        ),
         (SkirmishComboId::Color(row), color),
         (
             SkirmishComboId::Start(row),
@@ -190,7 +231,13 @@ fn pick_seat(
             SkirmishComboItem::Team(seat.team),
         ),
     ] {
+        if item == SkirmishComboItem::Team(KEEP_TEAM) {
+            continue;
+        }
         pick(state, maps, id, item);
+    }
+    if observing {
+        pick(state, maps, side.0, side.1);
     }
 }
 

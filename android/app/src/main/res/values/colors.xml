@@ -2,5 +2,15 @@
 <resources>
     <!-- The hero image's own edge colour, so the launch window, the system
          splash and the art itself never flash three different shades. -->
-    <color name="splash_background">#FF201E3F</color>
+    <color name="splash_background">#FF101113</color>
+    <color name="launcher_background">#101113</color>
+    <color name="launcher_surface">#17191C</color>
+    <color name="launcher_surface_alt">#1E2125</color>
+    <color name="launcher_border">#30343A</color>
+    <color name="launcher_accent">#C93435</color>
+    <color name="launcher_accent_dark">#762126</color>
+    <color name="launcher_text">#F1F2F3</color>
+    <color name="launcher_muted">#969DA6</color>
+    <color name="launcher_warning">#E8C779</color>
+    <color name="launcher_error">#E28D7D</color>
 </resources>

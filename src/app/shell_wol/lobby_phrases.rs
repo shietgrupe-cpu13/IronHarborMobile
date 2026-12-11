@@ -2,7 +2,7 @@
 //!
 //! Chat the lobby writes itself, from its notice sender and the matchbot's
 //! `Info` lines, carries `phrases` beside its English `text`
-//! (`docs/lobby-protocol.md`): each sentence a key that VERA's language files
+//! (`docs/en/lobby-protocol.md`): each sentence a key that VERA's language files
 //! hold as `VERA:Lobby<key>`, with the values to fill in. VERA shows the
 //! sentences in the language in use, and the lobby's `text` when a language
 //! file lacks a key, as for a key added to the lobby after this release, or
@@ -181,6 +181,31 @@ mod tests {
         let unknown: Vec<Phrase> =
             serde_json::from_str(r#"[{"key":"OnlyPlayerOnline"},{"key":"NotYetKnown"}]"#).unwrap();
         assert_eq!(localized(&unknown), None, "the lobby's own text stands");
+    }
+
+    /// A room's line naming what only one game changes, as `service.js`
+    /// sends it, reads as the lobby's English, its files counted.
+    #[test]
+    fn a_rules_line_naming_changes_reads_as_the_lobby_wrote_it_in_english() {
+        let line: Vec<Phrase> = serde_json::from_str(
+            r#"[{"key":"RulesDifferFromHost","values":{"name":"Guest"}},
+               {"key":"OnlyHas","values":{"name":"Guest","changes":{"and":[
+                {"key":"ChangeAresOn"},
+                {"key":"ChangeFiles","values":{"count":9,"files":{"unit":[
+                 "expandmd10.mix","rulesmd.ini",{"key":"MoreFiles","values":{"count":7}}]}}}]}}},
+               {"key":"OnlyHostHas","values":{"changes":{"and":[
+                {"key":"ChangeFiles","values":{"count":1,"files":{"unit":["artmd.ini"]}}}]}}},
+               {"key":"SameRulesToStart"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            localized(&line).as_deref(),
+            Some(
+                "Guest has other rules than the host. Only Guest has Ares set to On in Options \
+                 and the changed files expandmd10.mix, rulesmd.ini, 7 more. Only the host has \
+                 the changed file artmd.ini. Everyone needs the same rules to start."
+            )
+        );
     }
 
     /// A ranked result, as `service.js` sends it, names its badge with the

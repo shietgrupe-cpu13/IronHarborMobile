@@ -4,7 +4,60 @@
 //! Linux hosts a name such as `RA2.ICO` or `KeyboardMD.ini` must match however the
 //! install spells it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Case-insensitive directory snapshots for a single metadata resolution pass.
+///
+/// The source of truth remains the filesystem. Callers scope an index to one
+/// operation so external edits are observed by the next pass without adding a
+/// process-global invalidation problem. Duplicate case spellings preserve
+/// [`find`] semantics: the lexicographically first path wins.
+#[derive(Default)]
+pub struct Index {
+    directories: HashMap<PathBuf, Option<HashMap<String, PathBuf>>>,
+    directory_reads: usize,
+}
+
+impl Index {
+    /// Find a file in a directory, enumerating each directory at most once for
+    /// this index's lifetime. Failed listings are cached as missing as well.
+    pub fn find(&mut self, directory: &Path, name: &str) -> Option<PathBuf> {
+        let key = directory.to_owned();
+        if !self.directories.contains_key(&key) {
+            self.directory_reads += 1;
+            let listing = crate::util::file_system::read_dir(directory)
+                .ok()
+                .map(|entries| {
+                    let mut names = HashMap::new();
+                    for entry in entries.filter_map(Result::ok) {
+                        let path = entry.path();
+                        let filename = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                        names
+                            .entry(filename)
+                            .and_modify(|current: &mut PathBuf| {
+                                if path < *current {
+                                    *current = path.clone();
+                                }
+                            })
+                            .or_insert(path);
+                    }
+                    names
+                });
+            self.directories.insert(key.clone(), listing);
+        }
+        self.directories
+            .get(&key)
+            .and_then(Option::as_ref)
+            .and_then(|names| names.get(&name.to_ascii_lowercase()))
+            .cloned()
+    }
+
+    /// Number of filesystem directory listings performed in this pass.
+    pub fn directory_read_count(&self) -> usize {
+        self.directory_reads
+    }
+}
 
 /// The entry in `directory` whose name equals `name`, ignoring ASCII case.
 /// A case-sensitive file system can hold several spellings: the first in byte
@@ -107,6 +160,28 @@ mod tests {
         if std::fs::read_dir(&dir).unwrap().count() == 3 {
             assert_eq!(find(&dir, "ra2.ico"), Some(dir.join("RA2.ICO")));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn indexed_lookups_reuse_one_directory_snapshot_and_keep_case_resolution() {
+        let dir = std::env::temp_dir().join(format!("vera20k-case-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Ra2.Ico"), b"icon").unwrap();
+        std::fs::write(dir.join("MapA.map"), b"a").unwrap();
+
+        let mut index = Index::default();
+        assert_eq!(index.find(&dir, "RA2.ICO"), Some(dir.join("Ra2.Ico")));
+        assert_eq!(index.find(&dir, "mapa.map"), Some(dir.join("MapA.map")));
+        assert_eq!(index.find(&dir, "missing.map"), None);
+        assert_eq!(index.directory_read_count(), 1);
+
+        let missing = dir.join("nope");
+        assert_eq!(index.find(&missing, "any"), None);
+        assert_eq!(index.find(&missing, "other"), None);
+        assert_eq!(index.directory_read_count(), 2);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -9,9 +9,11 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map;
+use std::sync::OnceLock;
 
 use crate::sim::house_state::HouseState;
 use crate::sim::intern::InternedId;
+use crate::rules::rule_policy::RulePolicy;
 
 /// The House array. Iteration through [`Self::iter`] and [`Self::values`] is
 /// in name-id order; [`Self::order`] and [`Self::in_order`] give the native
@@ -25,9 +27,66 @@ pub struct Houses {
     states: BTreeMap<InternedId, HouseState>,
     /// Registration order. Holds each key of `states` exactly once.
     order: Vec<InternedId>,
+    /// The Houses in which a Wasm module claims a domain (RFC 0001 6i
+    /// "seats"), in registration order: each keeps a sight map as a player's
+    /// (`shroud_refresh::fog_viewers`). Derived from the module claims
+    /// (`ext_modules::claims::sync_module_seats`, which every claim writer
+    /// and the load call), so it is not saved; a match without a claim
+    /// holds none.
+    #[serde(skip)]
+    module_seats: Vec<InternedId>,
+    /// Derived summary `(any_is_human, any_player_control)` built lazily on
+    /// first read and cleared on any mutable house access so AI-only skirmish
+    /// matches skip `BTreeMap` lookups in `owner_is_human` / `is_human`.
+    #[serde(skip)]
+    human_flags: OnceLock<(bool, bool)>,
+    /// Monotonic counter bumped on mutable House access (never saved or hashed).
+    #[serde(skip)]
+    writes: u64,
 }
 
 impl Houses {
+    #[inline]
+    fn note_write(&mut self) {
+        self.writes = self.writes.wrapping_add(1);
+        if self.human_flags.get().is_some() {
+            self.human_flags = OnceLock::new();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes
+    }
+
+    #[inline]
+    fn cached_human_flags(&self) -> (bool, bool) {
+        *self.human_flags.get_or_init(|| {
+            let mut any_human = false;
+            let mut any_player_control = false;
+            for house in self.states.values() {
+                any_human |= house.is_human();
+                any_player_control |= house.player_control();
+                if any_human && any_player_control {
+                    break;
+                }
+            }
+            (any_human, any_player_control)
+        })
+    }
+
+    /// Whether any registered House has `is_human() == true`.
+    #[inline]
+    pub(crate) fn any_human(&self) -> bool {
+        self.cached_human_flags().0
+    }
+
+    /// Whether any registered House satisfies `is_controlled_by_human(policy)`.
+    #[inline]
+    pub(crate) fn any_human_controlled(&self, policy: RulePolicy) -> bool {
+        let (any_human, any_player_control) = self.cached_human_flags();
+        any_human || (policy.counts_player_control_as_human() && any_player_control)
+    }
     pub(crate) fn configure_cell_grid(&mut self, grid: crate::map::cell_index::CellGrid) {
         self.cell_grid = grid;
         for house in self.states.values_mut() {
@@ -37,9 +96,11 @@ impl Houses {
     /// Append a constructed House to the array under its own name.
     ///
     /// Panics when a House of that name is already registered: scenario
-    /// construction admits distinct House names only.
+    /// construction admits distinct House names only (the map's `[Houses]`
+    /// reader, `parse_house_roster`, drops a repeated name).
     #[track_caller]
     pub fn register(&mut self, mut house: HouseState) -> &mut HouseState {
+        self.note_write();
         house.configure_spatial_threat_grid(self.cell_grid);
         let name = house.name();
         match self.states.entry(name) {
@@ -56,6 +117,7 @@ impl Houses {
     }
 
     pub fn get_mut(&mut self, name: &InternedId) -> Option<&mut HouseState> {
+        self.note_write();
         self.states.get_mut(name)
     }
 
@@ -78,6 +140,7 @@ impl Houses {
 
     /// Houses in name-id order.
     pub fn iter_mut(&mut self) -> btree_map::IterMut<'_, InternedId, HouseState> {
+        self.note_write();
         self.states.iter_mut()
     }
 
@@ -90,6 +153,7 @@ impl Houses {
     }
 
     pub fn values_mut(&mut self) -> btree_map::ValuesMut<'_, InternedId, HouseState> {
+        self.note_write();
         self.states.values_mut()
     }
 
@@ -104,19 +168,37 @@ impl Houses {
         self.order.iter().map(|name| &self.states[name])
     }
 
-    /// Houses in native registration order, mutably.
-    pub fn in_order_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut HouseState> {
-        let order = &self.order;
-        let mut slots: Vec<(usize, &mut HouseState)> = self
-            .states
-            .iter_mut()
-            .map(|(name, house)| {
-                let index = order.iter().position(|registered| registered == name);
-                (index.expect("every House is registered"), house)
-            })
-            .collect();
-        slots.sort_unstable_by_key(|&(index, _)| index);
-        slots.into_iter().map(|(_, house)| house)
+    /// A copy for the presentation world, which no simulation writes: the
+    /// House bodies clone on the worker pool, one House an item, and the
+    /// registration order and grid clone beside them. Every key keeps its
+    /// body, so lookups and [`Self::order`] answer as the source did.
+    pub(crate) fn presentation_copy(&self) -> Self {
+        let keys: Vec<_> = self.states.keys().copied().collect();
+        let bodies: Vec<_> = self.states.values().collect();
+        let cloned = crate::sim::parallel::map(&bodies, |house| (**house).clone());
+        Self {
+            cell_grid: self.cell_grid,
+            states: keys.into_iter().zip(cloned).collect(),
+            order: self.order.clone(),
+            module_seats: self.module_seats.clone(),
+            human_flags: OnceLock::new(),
+            writes: 0,
+        }
+    }
+
+    /// Request the House+0x1FC tech-tree recheck for a registered house.
+    pub(super) fn request_house_tech_tree_recheck(&mut self, owner: InternedId) {
+        if let Some(house) = self.get_mut(&owner) {
+            house.request_tech_recheck();
+        }
+    }
+
+    /// Execute106 (0x006DF64F..0x006DF661) marks every registered House,
+    /// from the last native House index to the first.
+    pub(super) fn request_tech_tree_recheck_for_all(&mut self) {
+        for index in (0..self.order.len()).rev() {
+            self.request_house_tech_tree_recheck(self.order[index]);
+        }
     }
 
     /// One House, mutably, beside the registration order.
@@ -124,8 +206,44 @@ impl Houses {
         &mut self,
         name: &InternedId,
     ) -> Option<(&mut HouseState, &[InternedId])> {
+        self.note_write();
         let house = self.states.get_mut(name)?;
         Some((house, &self.order))
+    }
+
+    /// The Houses a Wasm module plays a seat in ([`Self::module_seats`]
+    /// field docs), in registration order.
+    pub fn module_seats(&self) -> &[InternedId] {
+        &self.module_seats
+    }
+
+    /// Whether a Wasm module plays a seat in `name` ([`Self::module_seats`]).
+    pub fn is_module_seat(&self, name: InternedId) -> bool {
+        self.module_seats.contains(&name)
+    }
+
+    /// The Houses at registration indices `indices` (ascending) become the
+    /// module seats, in place of any other ([`Self::module_seats`] field
+    /// docs; `ext_modules::claims::sync_module_seats` passes the claimed
+    /// ones). Returns those that were not seats before, in House order.
+    pub fn seat_module_houses(
+        &mut self,
+        indices: impl IntoIterator<Item = usize>,
+    ) -> Vec<InternedId> {
+        let seats: Vec<InternedId> = indices
+            .into_iter()
+            .filter_map(|index| self.order.get(index).copied())
+            .collect();
+        if seats == self.module_seats {
+            return Vec::new();
+        }
+        let added = seats
+            .iter()
+            .copied()
+            .filter(|seat| !self.module_seats.contains(seat))
+            .collect();
+        self.module_seats = seats;
+        added
     }
 
     /// The native House id: the House's index in registration order.
@@ -150,6 +268,7 @@ impl Houses {
             );
             self.register(house);
         }
+        self.note_write();
         self.states.get_mut(&name).expect("registered House")
     }
 
@@ -157,6 +276,7 @@ impl Houses {
     /// place: a map insert's semantics, for fixtures that rebuild a House.
     #[cfg(any(test, feature = "test-support"))]
     pub fn insert_for_test(&mut self, house: HouseState) -> Option<HouseState> {
+        self.note_write();
         match self.states.get_mut(&house.name()) {
             Some(slot) => Some(std::mem::replace(slot, house)),
             None => {
@@ -169,6 +289,7 @@ impl Houses {
     /// Replace a registered House's whole state, keeping its array slot.
     #[cfg(any(test, feature = "test-support"))]
     pub fn replace_for_test(&mut self, house: HouseState) {
+        self.note_write();
         let slot = self
             .states
             .get_mut(&house.name())
@@ -179,6 +300,7 @@ impl Houses {
     /// Drop a House from the array, for fixtures of a missing House.
     #[cfg(any(test, feature = "test-support"))]
     pub fn remove_for_test(&mut self, name: &InternedId) -> Option<HouseState> {
+        self.note_write();
         self.order.retain(|registered| registered != name);
         self.states.remove(name)
     }
@@ -199,6 +321,7 @@ impl Houses {
     /// Empty the array, for fixtures that rebuild it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn clear_for_test(&mut self) {
+        self.note_write();
         self.states.clear();
         self.order.clear();
     }
@@ -243,6 +366,9 @@ impl TryFrom<SavedHouses> for Houses {
             states: saved.states,
             order: saved.order,
             cell_grid: Default::default(),
+            module_seats: Vec::new(),
+            human_flags: OnceLock::new(),
+            writes: 0,
         })
     }
 }
@@ -280,6 +406,7 @@ impl<'a> IntoIterator for &'a mut Houses {
     type IntoIter = btree_map::IterMut<'a, InternedId, HouseState>;
 
     fn into_iter(self) -> Self::IntoIter {
+        self.note_write();
         self.states.iter_mut()
     }
 }

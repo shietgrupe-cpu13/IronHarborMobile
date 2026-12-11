@@ -54,14 +54,17 @@ fn assert_selection(entity: &GameEntity, expected: &Value, context: &str) {
 }
 
 fn replay_selector_events(entity: &mut GameEntity, object: &ObjectType, events: &Value) {
-    let before_timer = entity.rearm_timer.timer();
-    let before_delay = entity.turret_selection.charge_turret_delay;
+    let before_timer = entity.seldom.rearm_timer.timer();
+    let before_delay = entity.seldom.turret_selection.charge_turret_delay;
     for event in events.as_array().unwrap() {
         assert_eq!(event["event"], "set_gunner", "unexpected native event");
         entity.set_gunner_weapon(int(event, "mode"), object, false);
     }
-    assert_eq!(entity.rearm_timer.timer(), before_timer);
-    assert_eq!(entity.turret_selection.charge_turret_delay, before_delay);
+    assert_eq!(entity.seldom.rearm_timer.timer(), before_timer);
+    assert_eq!(
+        entity.seldom.turret_selection.charge_turret_delay,
+        before_delay
+    );
 }
 
 // The installed Ares SwitchGunner hook uses WeaponCount instead of eighteen.
@@ -77,7 +80,7 @@ fn gunner_constructor_and_selector_match_original_components() {
             "Techno constructor",
         );
         assert_eq!(
-            entity.turret_selection.charge_turret_delay,
+            entity.seldom.turret_selection.charge_turret_delay,
             native["charge"]["constructor_delay"].as_i64().unwrap() as i32,
         );
         replay_selector_events(&mut entity, &object, &row["initialization"]["events"]);
@@ -136,23 +139,27 @@ fn charge_turret_ai_and_restored_owner_match_original_arithmetic() {
             input["gattling"].as_bool().unwrap(),
         );
         let mut entity = GameEntity::test_default(1, "FV", "Americans", 5, 5);
-        entity.turret_selection.current_weapon_number = int(input, "initial_weapon");
-        entity.turret_selection.current_turret_index = int(input, "initial_turret");
-        entity.turret_selection.charge_turret_delay = int(input, "charge_delay");
-        entity.rearm_timer.set_for_test(CdTimer::from_raw(
+        entity.seldom.turret_selection.current_weapon_number = int(input, "initial_weapon");
+        entity.seldom.turret_selection.current_turret_index = int(input, "initial_turret");
+        entity.seldom.turret_selection.charge_turret_delay = int(input, "charge_delay");
+        entity.seldom.rearm_timer.set_for_test(CdTimer::from_raw(
             int(input, "start"),
             int(input, "duration"),
         ));
-        let before_timer = entity.rearm_timer.timer();
-        let before_delay = entity.turret_selection.charge_turret_delay;
+        let before_timer = entity.seldom.rearm_timer.timer();
+        let before_delay = entity.seldom.turret_selection.charge_turret_delay;
         let encoded = save_codec::serialize(&entity).unwrap();
         let mut restored: GameEntity = save_codec::deserialize(&encoded).unwrap();
         for entity in [&mut entity, &mut restored] {
             entity.update_charge_turret(int(input, "frame"), &object);
             assert_selection(entity, &row["after"], context);
-            assert_eq!(entity.rearm_timer.timer(), before_timer, "timer: {context}");
             assert_eq!(
-                entity.turret_selection.charge_turret_delay, before_delay,
+                entity.seldom.rearm_timer.timer(),
+                before_timer,
+                "timer: {context}"
+            );
+            assert_eq!(
+                entity.seldom.turret_selection.charge_turret_delay, before_delay,
                 "delay: {context}"
             );
         }
@@ -182,17 +189,17 @@ fn fireat_rearm_copy_matches_original_normal_and_disk_writers() {
         };
         entity.rearm_after_fire(int(row, "frame"), duration);
         assert_eq!(
-            entity.turret_selection.charge_turret_delay,
+            entity.seldom.turret_selection.charge_turret_delay,
             int(row, "charge_delay"),
             "{row}"
         );
         assert_eq!(
-            entity.rearm_timer.start_frame(),
+            entity.seldom.rearm_timer.start_frame(),
             int(row, "timer_start"),
             "{row}"
         );
         assert_eq!(
-            entity.rearm_timer.duration(),
+            entity.seldom.rearm_timer.duration(),
             int(row, "timer_duration"),
             "{row}"
         );
@@ -220,11 +227,66 @@ fn ares_passenger_turret_follows_the_passenger_count() {
     let turret = |passengers: usize| {
         let mut entity = GameEntity::test_default(1, "IFV", "A", 1, 1);
         entity
-            .passenger_role
+            .passenger_role_mut_for_test()
             .ensure_hold()
             .set_passengers_for_test((10..10 + passengers as u64).collect());
         entity.update_passenger_turret(object);
         entity.current_turret_index()
     };
     assert_eq!((turret(0), turret(1), turret(4)), (0, 1, 2));
+}
+
+/// `charge_turret_rests` answers true only where the charge step writes
+/// nothing at that frame and at every later one: the stored index is the
+/// one a stopped (paused or run out) countdown computes. A running
+/// countdown, one anchored ahead of the frame and the constructor's -1
+/// index answer false, as do a running countdown's zero or negative delay
+/// and single turret, whose index would not move either.
+#[test]
+fn a_resting_charge_turret_index_holds_at_every_later_frame() {
+    use crate::sim::timer::PAUSED_START_FRAME;
+    let native = corpus();
+    // (case, IsChargeTurret, TurretCount, delay, countdown start and
+    // length, stored index, rests at frame 100)
+    #[rustfmt::skip]
+    let cases = [
+        ("not a charge turret", false, 4, 30, 90, 30, 2, true),
+        ("countdown out, index settled", true, 4, 30, 10, 30, 0, true),
+        ("countdown out, constructor index", true, 4, 30, 10, 30, -1, false),
+        ("countdown running", true, 4, 30, 90, 30, 2, false),
+        ("countdown anchored ahead", true, 4, 30, 150, 30, 3, false),
+        ("countdown paused, index settled", true, 4, 30, PAUSED_START_FRAME, 15, 2, true),
+        ("countdown paused, index stale", true, 4, 30, PAUSED_START_FRAME, 15, 3, false),
+        ("countdown paused below zero", true, 4, 30, PAUSED_START_FRAME, -15, 0, true),
+        ("no delay, countdown out", true, 4, 0, 10, 30, 0, true),
+        ("negative delay, countdown running", true, 4, -5, 90, 30, 0, false),
+        ("one turret, countdown running", true, 1, 30, 90, 30, 0, false),
+        ("one turret, countdown out", true, 1, 30, 10, 30, 0, true),
+    ];
+    for (case, charge, count, delay, start, length, index, rests) in cases {
+        let object = object(&native, charge, count, false, false);
+        let mut entity = GameEntity::test_default(1, "FV", "Americans", 5, 5);
+        entity.seldom.turret_selection.charge_turret_delay = delay;
+        entity.seldom.turret_selection.current_turret_index = index;
+        entity
+            .seldom
+            .rearm_timer
+            .set_for_test(CdTimer::from_raw(start, length));
+        assert_eq!(entity.charge_turret_rests(100, &object), rests, "{case}");
+        if !rests {
+            continue;
+        }
+        for frame in (100..=400).step_by(7) {
+            entity.update_charge_turret(frame, &object);
+            assert_eq!(
+                entity.current_turret_index(),
+                index,
+                "{case}: the index moved at frame {frame}"
+            );
+            assert!(
+                entity.charge_turret_rests(frame, &object),
+                "{case} at {frame}"
+            );
+        }
+    }
 }

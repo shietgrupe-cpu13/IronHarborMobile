@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use super::geometry::{RADAR_APERTURE_HEIGHT, RADAR_APERTURE_WIDTH};
 use super::minimap::{MinimapCellRadarSource, MinimapOverlayDatum};
 
-pub(super) const MINIMAP_WIDTH: u32 = RADAR_APERTURE_WIDTH;
-pub(super) const MINIMAP_HEIGHT: u32 = RADAR_APERTURE_HEIGHT;
+pub const MINIMAP_WIDTH: u32 = RADAR_APERTURE_WIDTH;
+pub const MINIMAP_HEIGHT: u32 = RADAR_APERTURE_HEIGHT;
 
 /// Margin from the screen edges in pixels.
 pub(super) const MINIMAP_MARGIN: f32 = 10.0;
@@ -27,10 +27,7 @@ pub(super) const MINIMAP_MARGIN: f32 = 10.0;
 pub(super) const MINIMAP_DEPTH: f32 = 0.0;
 
 /// Shrouded / unexplored area color (pure black, matches original PutPixel(0)).
-pub(super) const COLOR_SHROUD: [u8; 4] = [0, 0, 0, 255];
-
-const THEATER_BRIGHTNESS_DEFAULT: f32 = 1.0;
-const THEATER_BRIGHTNESS_SNOW: f32 = 0.8;
+pub const COLOR_SHROUD: [u8; 4] = [0, 0, 0, 255];
 
 /// Classification of an overlay for minimap coloring.
 ///
@@ -50,7 +47,7 @@ pub enum OverlayClassification {
 
 /// An overlay pixel to stamp on the minimap (pre-computed at init time).
 #[derive(Clone, Copy)]
-pub(super) struct OverlayPixel {
+pub struct OverlayPixel {
     pub rx: u16,
     pub ry: u16,
     pub px: u32,
@@ -61,7 +58,7 @@ pub(super) struct OverlayPixel {
 
 /// A terrain pixel with pre-computed minimap position and color.
 #[derive(Clone, Copy)]
-pub(super) struct TerrainPixel {
+pub struct TerrainPixel {
     pub rx: u16,
     pub ry: u16,
     pub px: u32,
@@ -103,7 +100,7 @@ impl RadarCellIndex {
 /// Immutable projection pixels and their derived cell lookup. Replacing a
 /// playfield projection replaces both together; dirty radar updates never
 /// mutate these source pixels.
-pub(super) struct TerrainPixels {
+pub struct TerrainPixels {
     pixels: Vec<TerrainPixel>,
     by_cell: RadarCellIndex,
 }
@@ -130,7 +127,7 @@ impl TerrainPixels {
 /// The kind of overlay `overlay_id` is, for the minimap and for VERA's map
 /// pictures' ore and gem marks (`app::map_picture`). Only Ore against Gem
 /// reads the stock three-character name family.
-pub(crate) fn overlay_classification(
+pub fn overlay_classification(
     overlay_id: u8,
     overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
 ) -> OverlayClassification {
@@ -156,7 +153,7 @@ pub(crate) fn overlay_classification(
     }
 }
 
-pub(crate) fn minimap_overlay_datum(
+pub fn minimap_overlay_datum(
     rx: u16,
     ry: u16,
     overlay_id: u8,
@@ -342,7 +339,7 @@ pub(super) fn compute_aspect_fit(world_w: f32, world_h: f32) -> (f32, f32, f32, 
 ///
 /// Uses the aspect-fit sub-region `(map_off_x, map_off_y, map_w, map_h)` so
 /// the fallback map is centered within the native aperture.
-pub(super) fn world_to_minimap_pixel(
+pub fn world_to_minimap_pixel(
     world_x: f32,
     world_y: f32,
     origin_x: f32,
@@ -364,7 +361,7 @@ pub(super) fn world_to_minimap_pixel(
 }
 
 /// Set a pixel in an RGBA buffer. Bounds-checked; out-of-range writes are ignored.
-pub(super) fn set_pixel(rgba: &mut [u8], width: u32, x: u32, y: u32, color: [u8; 4]) {
+pub fn set_pixel(rgba: &mut [u8], width: u32, x: u32, y: u32, color: [u8; 4]) {
     let height = (rgba.len() / 4) as u32 / width.max(1);
     if x >= width || y >= height {
         return;
@@ -384,7 +381,7 @@ pub(super) fn set_pixel(rgba: &mut [u8], width: u32, x: u32, y: u32, color: [u8;
 /// House+56F9's converted palette entry16. Radar655C50 reads this RGB at
 /// 655F86/655F96/655FB8; active updates reach it at657D77/6574C3/657520.
 /// Falls back to the default scheme for unknown owners.
-pub(super) fn owner_dot_color(
+pub fn owner_dot_color(
     owner: &str,
     house_colors: &HouseColorMap,
     ramps: &HouseColorRamps,
@@ -401,7 +398,7 @@ pub(super) fn owner_dot_color(
 ///
 /// Visible cells show at full brightness, revealed (previously seen) cells
 /// Standard YR (FogOfWar=false): explored cells at full brightness, shrouded = None.
-pub(super) fn cell_visibility_color(
+pub fn cell_visibility_color(
     local_owner: InternedId,
     fog: &FogState,
     pixel: &TerrainPixel,
@@ -430,21 +427,6 @@ pub(super) fn dim_color(color: [u8; 4], factor: f32) -> [u8; 4] {
     ]
 }
 
-/// Get the terrain brightness multiplier for a theater.
-///
-/// Live TheaterType table field read by `CellClass::GetRadarColor`.
-///
-/// The `TEMPERATE,SNOW,URBAN,DESERT,NEWURBAN,LUNAR` records at
-/// `0x007E1B78 + index*0x70` carry brightness at `+0x58`: Snow is 0.8 and
-/// every other retail theater is 1.0. The later unsigned `>>1` is separate.
-pub(super) fn terrain_brightness_for_theater(theater_name: &str) -> f32 {
-    if theater_name.eq_ignore_ascii_case("SNOW") {
-        THEATER_BRIGHTNESS_SNOW
-    } else {
-        THEATER_BRIGHTNESS_DEFAULT
-    }
-}
-
 /// Resolve a gamemd foundation name into minimap footprint dimensions.
 pub(super) fn parse_foundation_size(
     foundation: &crate::rules::foundation::Foundation,
@@ -454,8 +436,8 @@ pub(super) fn parse_foundation_size(
 }
 
 /// Check if an entity should be visible on the minimap (test helper).
-#[cfg(test)]
-pub(super) fn minimap_entity_visible(
+#[cfg(any(test, feature = "test-support"))]
+pub fn minimap_entity_visible(
     local_owner: InternedId,
     fog: &FogState,
     alliances: &crate::map::houses::HouseAllianceMap,
@@ -471,8 +453,8 @@ pub(super) fn minimap_entity_visible(
 }
 
 /// The live ally table of a world whose graph is `graph` (test helper).
-#[cfg(test)]
-pub(super) fn test_alliances(
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_alliances(
     graph: crate::map::houses::HouseAllianceMap,
 ) -> crate::sim::house_diplomacy::HouseAlliances {
     let mut sim = crate::sim::world::Simulation::new();
@@ -569,15 +551,23 @@ mod radar_color_tests {
     fn native_tmp_color_is_identical_truncated_shifted_and_has_explicit_absence() {
         let sample = cell([144, 151, 64], [3, 5, 7]);
         assert_eq!(
-            radar_colors_for_cell(&sample, true, terrain_brightness_for_theater("TEMPERATE")),
+            radar_colors_for_cell(
+                &sample,
+                true,
+                crate::map::theater::theater_radar_brightness("TEMPERATE")
+            ),
             ([72, 75, 32], [72, 75, 32]),
         );
         assert_eq!(
-            radar_colors_for_cell(&sample, true, terrain_brightness_for_theater("SNOW")),
+            radar_colors_for_cell(
+                &sample,
+                true,
+                crate::map::theater::theater_radar_brightness("SNOW")
+            ),
             ([57, 60, 25], [57, 60, 25]),
             "x87 144*.8 truncates to 115 before >>1",
         );
-        assert_eq!(terrain_brightness_for_theater("URBAN"), 1.0);
+        assert_eq!(crate::map::theater::theater_radar_brightness("URBAN"), 1.0);
         assert_eq!(
             radar_colors_for_cell(&cell([0; 3], [9; 3]), true, 1.0),
             ([0; 3], [0; 3]),
@@ -688,4 +678,14 @@ mod radar_color_tests {
             "the terminal overlay retains its current frame and valid black",
         );
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_radar_session(
+    mode: crate::sim::scenario_session::ScenarioGameMode,
+) -> crate::sim::scenario_session::ScenarioSession {
+    use crate::sim::scenario_session::{ScenarioDescriptor, ScenarioSession};
+    let mut session = ScenarioSession::from_descriptor(&ScenarioDescriptor::default());
+    session.set_game_mode(mode);
+    session
 }

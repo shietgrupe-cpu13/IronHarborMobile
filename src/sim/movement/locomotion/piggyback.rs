@@ -33,9 +33,9 @@ use super::super::drive_locomotion::{DriveRuntime, ShipRuntime, TrackStateMutati
 use super::super::locomotor::LocomotorState;
 use super::super::track_process::TrackFamily;
 
-/// Walk MoveTo75ACB0 / Stop75ADA0 retain destination independently of the
+/// Walk MoveTo75ACB0 / Stop75ADA0 and Mech MoveTo5B0080 / Stop5B0120 retain destination independently of the
 /// committed head. Both XYZ values belong to this complete locomotor instance.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WalkRuntime {
     head: Option<crate::sim::components::DriveCoord>,
     destination: Option<crate::sim::components::DriveCoord>,
@@ -50,6 +50,20 @@ pub struct WalkRuntime {
     /// it only with no paid head; Stop_Movement_Animation (75CBC0) always.
     /// It is distinct from IsMoving(+34).
     animation_moving: bool,
+    /// Walk75AC80 raises +35 while ProcessMovement and its callbacks run.
+    /// Only Is_Ok_To_End reads it, and only for a Walk with a stash.
+    #[serde(skip)]
+    in_process: bool,
+}
+
+// The Process call's transient bit is never persisted or hashed.
+impl std::hash::Hash for WalkRuntime {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.head.hash(state);
+        self.destination.hash(state);
+        self.moving.hash(state);
+        self.animation_moving.hash(state);
+    }
 }
 
 impl WalkRuntime {
@@ -66,6 +80,7 @@ impl WalkRuntime {
             destination,
             moving,
             animation_moving,
+            in_process: false,
         }
     }
 
@@ -95,6 +110,13 @@ impl WalkRuntime {
         } else if self.head.is_none() {
             self.moving = false;
         }
+    }
+
+    /// Mech Move_To 0x005B00CB..0x005B0111 sets IsMoving even for a null
+    /// coordinate. Stop_Moving 0x005B0120 clears it only with no paid head.
+    pub(crate) fn mech_move_to(&mut self, coord: crate::sim::components::DriveCoord) {
+        self.assign_destination(Some(coord));
+        self.moving = true;
     }
 
     /// Stop (`0x0075ADA0`): a null MoveTo, and with no head also clears
@@ -174,31 +196,31 @@ impl WalkRuntime {
 pub enum LocomotorRuntimePayload {
     Drive(DriveRuntime),
     Walk(WalkRuntime),
-    Teleport(super::super::teleport_movement::TeleportRuntime),
-    Rocket(super::super::rocket_movement::RocketRuntime),
-    Hover(super::super::hover::HoverRuntime),
+    Teleport(Box<super::super::teleport_movement::TeleportRuntime>),
+    Rocket(Box<super::super::rocket_movement::RocketRuntime>),
+    Hover(Box<super::super::hover::HoverRuntime>),
     Ship(ShipRuntime),
-    Fly(super::super::fly_height::FlyRuntime),
-    Jumpjet(super::super::jumpjet_movement::JumpjetRuntime),
-    Tunnel(super::super::tunnel_movement::TunnelRuntime),
+    Fly(Box<super::super::fly_height::FlyRuntime>),
+    Jumpjet(Box<super::super::jumpjet_movement::JumpjetRuntime>),
+    Tunnel(Box<super::super::tunnel_movement::TunnelRuntime>),
 }
 
 impl LocomotorRuntimePayload {
     pub(crate) fn for_kind(kind: LocomotorKind, binary_frame: u32) -> Self {
         match kind {
             LocomotorKind::Drive => Self::Drive(DriveRuntime::at_binary_frame(binary_frame)),
-            LocomotorKind::Walk => Self::Walk(WalkRuntime::default()),
-            LocomotorKind::Teleport => Self::Teleport(Default::default()),
-            LocomotorKind::Rocket => Self::Rocket(
+            LocomotorKind::Walk | LocomotorKind::Mech => Self::Walk(WalkRuntime::default()),
+            LocomotorKind::Teleport => Self::Teleport(Box::default()),
+            LocomotorKind::Rocket => Self::Rocket(Box::new(
                 super::super::rocket_movement::RocketRuntime::constructed(binary_frame),
-            ),
-            LocomotorKind::Hover => Self::Hover(Default::default()),
+            )),
+            LocomotorKind::Hover => Self::Hover(Box::default()),
             LocomotorKind::Ship => Self::Ship(ShipRuntime::at_binary_frame(binary_frame)),
-            LocomotorKind::Fly => Self::Fly(Default::default()),
-            LocomotorKind::Jumpjet => Self::Jumpjet(Default::default()),
-            LocomotorKind::Tunnel => Self::Tunnel(
+            LocomotorKind::Fly => Self::Fly(Box::default()),
+            LocomotorKind::Jumpjet => Self::Jumpjet(Box::default()),
+            LocomotorKind::Tunnel => Self::Tunnel(Box::new(
                 super::super::tunnel_movement::TunnelRuntime::constructed(binary_frame),
-            ),
+            )),
         }
     }
 }
@@ -237,13 +259,11 @@ impl StashedLocomotor {
 
     /// Rebind the Foot's derived type caches without resuming the suspended
     /// controller or exposing its private mutable state.
-    pub(in crate::sim::movement) fn change_type_binding(
+    pub(in crate::sim::movement) fn rebind_type_caches(
         &mut self,
-        old_type_kind: LocomotorKind,
         object: &crate::rules::object_type::ObjectType,
-        frame: u32,
     ) {
-        self.0.change_type_binding(old_type_kind, object, frame);
+        self.0.rebind_type_caches(object);
     }
 
     /// Forward typed private-storage operations without exposing the boxed
@@ -291,6 +311,34 @@ impl StashedLocomotor {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn suspended_mut_for_test(&mut self) -> &mut LocomotorState {
         &mut self.0
+    }
+}
+
+impl LocomotorState {
+    /// WalkLocomotionClass::Is_Ok_To_End @ 0x0075C8E0 reads the movement
+    /// and Process bytes, the stash and the Foot's lift latch.
+    pub(in crate::sim::movement) fn walk_can_end(&self) -> bool {
+        self.piggyback().is_some()
+            && matches!(self.runtime_payload(), LocomotorRuntimePayload::Walk(walk)
+                if !walk.moving && !walk.in_process)
+    }
+
+    pub(crate) fn set_walk_processing(&mut self, processing: bool) {
+        // END cannot remove this Walk during its Process. A new controller
+        // may have been put over it, so clear the original Walk in its stash.
+        let mut loco = self;
+        loop {
+            if let Some(walk) = loco.walk_runtime_mut()
+                && (processing || walk.in_process)
+            {
+                walk.in_process = processing;
+                return;
+            }
+            let Some(stashed) = loco.piggyback_mut() else {
+                return;
+            };
+            loco = &mut stashed.0;
+        }
     }
 }
 
@@ -428,7 +476,7 @@ mod tests {
         let mut hover = super::super::super::hover::HoverRuntime::default();
         hover.set_head(Some(crate::sim::components::DriveCoord::cell(4, 5, 0)));
         let mut state = LocomotorState::for_test_kind(LocomotorKind::Hover);
-        state.set_runtime_payload_for_test(LocomotorRuntimePayload::Hover(hover.clone()));
+        state.set_runtime_payload_for_test(LocomotorRuntimePayload::Hover(Box::new(hover.clone())));
 
         assert!(state.begin_piggyback(LocomotorKind::Drive, 0));
         assert_eq!(
@@ -440,13 +488,13 @@ mod tests {
                 .piggyback()
                 .as_deref()
                 .map(|stashed| stashed.runtime_payload()),
-            Some(&LocomotorRuntimePayload::Hover(hover.clone()))
+            Some(&LocomotorRuntimePayload::Hover(Box::new(hover.clone())))
         );
 
         assert!(state.end_piggyback().is_some());
         assert_eq!(
             *state.runtime_payload(),
-            LocomotorRuntimePayload::Hover(hover)
+            LocomotorRuntimePayload::Hover(Box::new(hover))
         );
     }
 
@@ -455,7 +503,7 @@ mod tests {
         let mut hover = super::super::super::hover::HoverRuntime::default();
         hover.set_head(Some(crate::sim::components::DriveCoord::cell(6, 7, 0)));
         let mut state = LocomotorState::for_test_kind(LocomotorKind::Hover);
-        state.set_runtime_payload_for_test(LocomotorRuntimePayload::Hover(hover.clone()));
+        state.set_runtime_payload_for_test(LocomotorRuntimePayload::Hover(Box::new(hover.clone())));
         assert!(state.begin_piggyback(LocomotorKind::Rocket, 0));
 
         let bytes = crate::util::save_codec::serialize(&state).expect("serialize locomotor");
@@ -464,16 +512,16 @@ mod tests {
 
         assert_eq!(
             *loaded.runtime_payload(),
-            LocomotorRuntimePayload::Rocket(
+            LocomotorRuntimePayload::Rocket(Box::new(
                 super::super::super::rocket_movement::RocketRuntime::constructed(0)
-            )
+            ))
         );
         assert_eq!(
             loaded
                 .piggyback()
                 .as_deref()
                 .map(|stashed| stashed.runtime_payload()),
-            Some(&LocomotorRuntimePayload::Hover(hover.clone()))
+            Some(&LocomotorRuntimePayload::Hover(Box::new(hover.clone())))
         );
     }
 }

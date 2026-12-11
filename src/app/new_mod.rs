@@ -2,7 +2,7 @@
 //! main INI files, for the player to change. VERA-only; gamemd has no Mods
 //! folder. Each copy is the file the game folder gives with no mod in use,
 //! from an archive or loose, so an unchanged New Mod plays as the original
-//! game, and deleting its folder takes it away again (docs/modding.md).
+//! game, and deleting its folder takes it away again (docs/en/modding.md).
 //!
 //! The Mods folder and its list are `app::mods`'; this only adds a folder.
 
@@ -23,7 +23,7 @@ pub(crate) const COPIED: [&str; 6] = [
 /// The files New Mod writes for the player to fill in, every key commented
 /// out so that each changes nothing until the player takes a `;` away.
 const STARTERS: [(&str, &str); 2] = [
-    // Every line `app::mods::ModInfo` reads, so the folder's name stays the
+    // Every metadata line `assets::mod_definition::ModDefinition` reads, so the folder's name stays the
     // mod's name until the player gives it one.
     (
         "mod.ini",
@@ -37,14 +37,14 @@ const STARTERS: [(&str, &str); 2] = [
          ;Terms=What others may do with your work.\r\n",
     ),
     // `ui::match_layout`: with no `[Layouts]` every side keeps the original
-    // interface. The example is docs/interface-layout.md's own.
+    // interface. The example is docs/en/interface-layout.md's own.
     (
         "veraui.ini",
         "; The match screen's layout for this mod. While every line here starts\r\n\
          ; with ; the game shows the original layout.\r\n\
          ;\r\n\
          ; The guide explains every part and key, and has a full sample:\r\n\
-         ; https://github.com/YuriPlanet/vera20k/blob/main/docs/interface-layout.md\r\n\
+         ; https://github.com/YuriPlanet/vera20k/blob/main/docs/en/interface-layout.md\r\n\
          ;\r\n\
          ; To try it, take away the ; at the start of the lines below. Every side\r\n\
          ; then gets the sidebar on the left and the command bar on top.\r\n\
@@ -143,7 +143,7 @@ pub(crate) fn make(
 
 /// `name` when it can be one folder's name on every system, else
 /// [`FALLBACK_NAME`].
-fn plain_name(name: &str) -> &str {
+pub(crate) fn plain_name(name: &str) -> &str {
     let name = name.trim();
     let plain = !name.is_empty()
         && !name.starts_with('.')
@@ -234,7 +234,7 @@ mod tests {
         use crate::ui::match_layout::MatchLayoutFile;
         let (_, text) = STARTERS[1];
         let as_written = MatchLayoutFile::from_bytes(text.as_bytes());
-        assert!(as_written.for_side(Some("GDI")).is_none());
+        assert!(as_written.for_side(Some("GDI"), true).is_none());
         assert!(as_written.problems().is_empty());
         let uncommented: String = text
             .lines()
@@ -245,7 +245,7 @@ mod tests {
             .flat_map(|line| [line, "\n"])
             .collect();
         let example = MatchLayoutFile::from_bytes(uncommented.as_bytes());
-        assert!(example.for_side(Some("GDI")).is_some());
+        assert!(example.for_side(Some("GDI"), true).is_some());
         assert!(example.problems().is_empty(), "{:?}", example.problems());
     }
 

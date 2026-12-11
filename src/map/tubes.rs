@@ -4,6 +4,12 @@
 //! path-step buffer. Automatic low-bridge shell tubes are constructed later in
 //! resolved terrain from final land type and theater tile identity.
 
+// Outside data reaches this module: it refuses bad input, never panics.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 use crate::map::tube_facts::TubeFact;
 use crate::rules::ini_parser::IniFile;
 use crate::rules::ini_value::{crt_atoi, strtok};
@@ -25,12 +31,12 @@ pub(crate) struct RawTubeRecord {
 
 /// Move-only raw section receipt, the map's only `[Tubes]` reader.
 #[derive(Debug, Default)]
-pub(crate) struct RawTubeSection {
+pub struct RawTubeSection {
     records: Vec<RawTubeRecord>,
 }
 
 impl RawTubeSection {
-    pub(crate) fn from_ini(ini: &IniFile) -> Self {
+    pub fn from_ini(ini: &IniFile) -> Self {
         let Some(section) = ini.section("Tubes") else {
             return Self::default();
         };
@@ -71,7 +77,7 @@ pub struct NativeMapTubeReceipt {
 /// Consumed-once ownership of the raw `[Tubes]` boundary: a fresh map read
 /// installs one receipt, and terrain binding takes it once.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct NativeMapTubes {
+pub struct NativeMapTubes {
     state: NativeMapTubesState,
 }
 
@@ -85,18 +91,18 @@ enum NativeMapTubesState {
 
 /// Why the `[Tubes]` receipt cannot be taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NativeMapTubesTakeError {
+pub enum NativeMapTubesTakeError {
     NotConstructed,
     AlreadyBound,
 }
 
 impl NativeMapTubes {
-    pub(crate) fn is_unconstructed(&self) -> bool {
+    pub fn is_unconstructed(&self) -> bool {
         matches!(self.state, NativeMapTubesState::Unconstructed)
     }
 
     /// Install the map read's empty receipt for construction to fill.
-    pub(crate) fn install_receipt(&mut self) -> &mut NativeMapTubeReceipt {
+    pub fn install_receipt(&mut self) -> &mut NativeMapTubeReceipt {
         assert!(self.is_unconstructed(), "one [Tubes] receipt per map read");
         self.state = NativeMapTubesState::Pending(NativeMapTubeReceipt::default());
         let NativeMapTubesState::Pending(receipt) = &mut self.state else {
@@ -106,23 +112,19 @@ impl NativeMapTubes {
     }
 
     /// Terrain binding's one take of the constructed receipt.
-    pub(crate) fn take_receipt(&mut self) -> Result<NativeMapTubeReceipt, NativeMapTubesTakeError> {
-        match &self.state {
-            NativeMapTubesState::Unconstructed => Err(NativeMapTubesTakeError::NotConstructed),
+    pub fn take_receipt(&mut self) -> Result<NativeMapTubeReceipt, NativeMapTubesTakeError> {
+        match std::mem::replace(&mut self.state, NativeMapTubesState::Bound) {
+            NativeMapTubesState::Pending(receipt) => Ok(receipt),
             NativeMapTubesState::Bound => Err(NativeMapTubesTakeError::AlreadyBound),
-            NativeMapTubesState::Pending(_) => {
-                let NativeMapTubesState::Pending(receipt) =
-                    std::mem::replace(&mut self.state, NativeMapTubesState::Bound)
-                else {
-                    unreachable!("matched Pending above")
-                };
-                Ok(receipt)
+            NativeMapTubesState::Unconstructed => {
+                self.state = NativeMapTubesState::Unconstructed;
+                Err(NativeMapTubesTakeError::NotConstructed)
             }
         }
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn as_ref(&self) -> Option<&NativeMapTubeReceipt> {
+    pub fn as_ref(&self) -> Option<&NativeMapTubeReceipt> {
         match &self.state {
             NativeMapTubesState::Pending(receipt) => Some(receipt),
             NativeMapTubesState::Unconstructed | NativeMapTubesState::Bound => None,
@@ -155,7 +157,7 @@ pub enum TubeConstructionError {
 /// Allocation is checked first, `Create_ID` is invoked second, and only
 /// then is the row tokenized. Returning an error stops the section immediately;
 /// there is no reject-and-continue arm in active-retail `gamemd.exe`.
-pub(crate) fn construct_raw_tube_section(
+pub fn construct_raw_tube_section(
     section: RawTubeSection,
     receipt: &mut NativeMapTubeReceipt,
     allocate: &mut dyn FnMut(usize) -> bool,

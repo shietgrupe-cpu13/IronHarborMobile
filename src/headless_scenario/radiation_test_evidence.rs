@@ -47,12 +47,12 @@ pub fn visit_paid_deso_light_lifecycle(
     // deliberately not used: the accepted capture advances ordinary22ms.
     scene.runtime.simulation.batch_path_searches();
     scene.runtime.simulation.batch_target_scans();
-    let owner = scene.sim().session.current_house().unwrap();
+    let owner = scene.sim().session().current_house().unwrap();
     assert_eq!(scene.sim().resolve(owner), local_name);
     assert_eq!(
         scene
             .sim()
-            .resolve(scene.sim().houses[&owner].house_type_id()),
+            .resolve(scene.sim().houses()[&owner].house_type_id()),
         "Arabs"
     );
     let mut orders: Vec<_> = profile["commands"]
@@ -129,7 +129,7 @@ pub fn visit_paid_deso_light_lifecycle(
         ));
     }
     orders.sort_by_key(|order| order.execute_tick);
-    assert!(scene.sim().radiation.sites().next().is_none());
+    assert!(scene.sim().radiation().sites().next().is_none());
     visit(Some("loaded"), &mut scene, None);
 
     let mut dispatched = 0;
@@ -184,7 +184,7 @@ pub fn visit_paid_deso_light_lifecycle(
                     );
                 }
                 paid_start = Some((
-                    scene.sim().houses[&owner].economy().spent_credits(),
+                    scene.sim().houses()[&owner].economy().spent_credits(),
                     option.cost,
                 ));
                 assert!(!held && !delivered);
@@ -200,7 +200,7 @@ pub fn visit_paid_deso_light_lifecycle(
                 .get(deso)
                 .expect("actual paid DESO before Deploy");
             assert!(delivered && actor.is_object_alive() && !actor.lifecycle.in_limbo());
-            assert!(actor.lifecycle.cell_marked() && actor.in_logic_vector.is_member());
+            assert!(actor.lifecycle.cell_marked() && actor.seldom.in_logic_vector.is_member());
             assert_eq!(
                 (actor.position.rx(), actor.position.ry()),
                 center,
@@ -216,10 +216,10 @@ pub fn visit_paid_deso_light_lifecycle(
             .production()
             .factories()
             .strip_visits_for_test(owner);
-        let effects = FrameEffects::default().with_production_strip(&visits, &|_| {});
+        let mut effects = FrameEffects::default().with_production_strip(&visits);
         let output = scene
             .runtime
-            .advance_frame(&due, 22, TickLane::Ordinary, effects)
+            .advance_frame(&due, 22, TickLane::Ordinary, &mut effects)
             .expect("ordinary paid DESO frame");
         assert!(output.tick.frame_committed);
         if !bound_deso
@@ -272,7 +272,7 @@ pub fn visit_paid_deso_light_lifecycle(
                 );
                 let (spent, cost) = paid_start.expect("ordinary DESO production was requested");
                 assert!(
-                    scene.sim().houses[&owner].economy().spent_credits() >= spent + cost,
+                    scene.sim().houses()[&owner].economy().spent_credits() >= spent + cost,
                     "paid head must finish charging before world delivery"
                 );
                 delivered = true;
@@ -312,12 +312,17 @@ pub fn visit_paid_deso_light_lifecycle(
         }
         let mut phase = None;
         for event in &output.lighting_events {
-            if let LightingEvent::Radiation { center: at, source } = event {
+            if let LightingEvent::Radiation {
+                site: _,
+                center: at,
+                source,
+            } = event
+            {
                 assert_eq!(*at, center, "one ordinary local radiation site");
                 if let Some(source) = source {
                     let site = scene
                         .sim()
-                        .radiation
+                        .radiation()
                         .site_at(center)
                         .expect("published live site");
                     assert_eq!(site.spread(), spread);
@@ -343,7 +348,7 @@ pub fn visit_paid_deso_light_lifecycle(
                         "real fade/undeploy precedes expiry"
                     );
                     assert!(
-                        scene.sim().radiation.site_at(center).is_none(),
+                        scene.sim().radiation().site_at(center).is_none(),
                         "actual site retirement"
                     );
                     assert!(
@@ -356,7 +361,7 @@ pub fn visit_paid_deso_light_lifecycle(
             }
         }
         if let Some(expired) = expired_at {
-            assert!(scene.sim().radiation.site_at(center).is_none());
+            assert!(scene.sim().radiation().site_at(center).is_none());
             assert_eq!(
                 shots, 1,
                 "undeployed source cannot refresh/recreate the field"
@@ -406,7 +411,11 @@ fn assert_paid_deso_lifecycle(profile_path: &'static str) {
         if let Some(output) = output {
             frames += 1;
             assert!(output.tick.frame_committed);
-            assert_eq!(scene.sim().session.total_sim_ms(), frames * 22);
+            assert_eq!(
+                scene.sim().session().total_sim_ms(),
+                frames * 1000 / u64::from(crate::util::fixed_math::RA2_LOGIC_FRAMES_PER_SECOND),
+                "frame {frames}"
+            );
         }
         if let Some(phase) = phase {
             phases.push(phase.to_owned());

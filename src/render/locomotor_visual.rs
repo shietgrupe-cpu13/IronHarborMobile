@@ -26,10 +26,12 @@
 //! `0x3FC25E5374344960`; the shared native-x87 substrate owns that value and
 //! the 53-bit, truncate-toward-zero operation order.
 //!
-//! Buildings on VERA's extended terrain keep that native conversion for
-//! relative height, but align their ground baseline to the terrain's 15px
-//! levels. [`building_terrain_correction`] is shared by their live, attached
-//! animation, placement and fogged drawing paths.
+//! Buildings take that native conversion on every terrain level, as gamemd
+//! draws them. The `[graphics] high_terrain_building_lift` option aligns them
+//! to the terrain's 15px levels from level 15 up instead; one switch,
+//! [`building_terrain_correction`], serves their live, attached animation,
+//! placement, bracket and fogged drawing paths. Each caller passes the
+//! player's choice ([`HighTerrainLift`]) it got from its own caller.
 //!
 //! ### What this replaced
 //!
@@ -80,12 +82,36 @@ impl Placed for crate::sim::game_entity::GameEntity {
     }
 }
 
-/// Presentation-only extension of Tactical::AdjustForZ @ 0x006D20E0 for
-/// buildings on high terrain. Its native scale agrees with 15px terrain
-/// levels through level 14, but gives 538px instead of 540px at level 36.
-/// Shift the ground baseline, keeping exact-Z offsets and simulation intact;
-/// otherwise the TMP depth surface hides flat parts of the building.
-pub(crate) fn building_terrain_correction(level: i32) -> i32 {
+/// `[graphics] high_terrain_building_lift`: where a building on terrain level
+/// 15 and up is drawn and picked. The app reads it from the loaded config
+/// (`Config::high_terrain_building_lift`) and every draw and pick takes it
+/// from its caller. Presentation only: the simulation never reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighTerrainLift {
+    /// As gamemd draws it: lifted by `AdjustForZ` alone.
+    Native,
+    /// On its tile row: [`vera_building_terrain_lift`] higher.
+    TileRow,
+}
+
+/// Extra upward shift of a building on terrain `level`, in pixels: 0 as
+/// gamemd draws it, or [`vera_building_terrain_lift`] when the player turns
+/// on `high_terrain_building_lift` ([`HighTerrainLift::TileRow`]).
+pub fn building_terrain_correction(level: i32, high_terrain: HighTerrainLift) -> i32 {
+    match high_terrain {
+        HighTerrainLift::Native => 0,
+        HighTerrainLift::TileRow => vera_building_terrain_lift(level),
+    }
+}
+
+/// VERA-only: how far a building on terrain `level` sits below its tile row.
+/// gamemd lifts a building by Tactical::AdjustForZ @ 0x006D20E0 alone
+/// (BuildingClass draw `0x0043D83E`, `0x0043E900`; FoggedObject `0x004D1E5B`).
+/// Its scale agrees with 15px terrain levels through level 14 but gives 538px
+/// instead of 540px at level 36, so from level 15 up the body sits 1-2 px
+/// lower and the tiles' depth hides that sliver. Exact-Z offsets and the
+/// simulation are unchanged either way.
+fn vera_building_terrain_lift(level: i32) -> i32 {
     if !(15..=i32::from(i8::MAX)).contains(&level) {
         return 0;
     }
@@ -95,9 +121,12 @@ pub(crate) fn building_terrain_correction(level: i32) -> i32 {
         )
 }
 
-fn entity_terrain_correction(entity: &(impl Placed + ?Sized)) -> i32 {
+fn entity_terrain_correction(
+    entity: &(impl Placed + ?Sized),
+    high_terrain: HighTerrainLift,
+) -> i32 {
     if entity.placed_category() == EntityCategory::Structure {
-        building_terrain_correction(i32::from(entity.placed_position().z() as i8))
+        building_terrain_correction(i32::from(entity.placed_position().z() as i8), high_terrain)
     } else {
         0
     }
@@ -108,8 +137,8 @@ fn entity_terrain_correction(entity: &(impl Placed + ?Sized)) -> i32 {
 /// Positive lifts the entity toward the top of the screen (screen Y decreases).
 ///
 /// The exact Z is total world Z, the terrain level included. An object
-/// without one already projects its stored level; only the high-terrain
-/// building correction is added here.
+/// without one already projects its stored level; only the optional
+/// high-terrain building correction (`high_terrain`) is added here.
 ///
 /// The native height term reproduces gamemd's `AdjustForZ` exactly, quantisation
 /// included: the startup scale, the 728-lepton correction, and the `+ 0.5`
@@ -121,7 +150,7 @@ fn entity_terrain_correction(entity: &(impl Placed + ?Sized)) -> i32 {
 /// delegates to virtual `GetCoords`; the InfantryClass receiver reaches
 /// `ObjectClass__GetCoords` at `0x005F65A0`, which copies exact XYZ and adds no
 /// walking sine bob. Grounded objects therefore have zero additional lift.
-pub fn height_lift_px(entity: &(impl Placed + ?Sized)) -> f32 {
+pub fn height_lift_px(entity: &(impl Placed + ?Sized), high_terrain: HighTerrainLift) -> f32 {
     let z = entity.placed_position().exact_z_leptons().unwrap_or(0);
     // Standard AdjustForZ(0) is exactly 0, including its +0.5/chop. This
     // common ground-level case need not enter the x87 evaluator.
@@ -130,7 +159,7 @@ pub fn height_lift_px(entity: &(impl Placed + ?Sized)) -> f32 {
     } else {
         crate::util::native_x87::adjust_for_z_standard(z)
     };
-    (lift + entity_terrain_correction(entity)) as f32
+    (lift + entity_terrain_correction(entity, high_terrain)) as f32
 }
 
 /// Where this entity is drawn, in world-space screen pixels.
@@ -141,13 +170,16 @@ pub fn height_lift_px(entity: &(impl Placed + ?Sized)) -> f32 {
 ///
 /// A building's *art* is the single exception, and it is a strict addition on
 /// top of this answer rather than a second one: see [`building_art_anchor`].
-pub fn screen_position(entity: &(impl Placed + ?Sized)) -> (f32, f32) {
+pub fn screen_position(
+    entity: &(impl Placed + ?Sized),
+    high_terrain: HighTerrainLift,
+) -> (f32, f32) {
     let (sx, sy) = if entity.placed_position().exact_z_leptons().is_some() {
         z_free_screen_position(entity.placed_position())
     } else {
         ground_screen_position(entity.placed_position())
     };
-    (sx, sy - height_lift_px(entity))
+    (sx, sy - height_lift_px(entity, high_terrain))
 }
 
 /// [`screen_position`] of `entity`'s coordinate moved `distance` leptons along
@@ -158,6 +190,7 @@ pub fn facing_step_screen_position(
     entity: &(impl Placed + ?Sized),
     facing: u16,
     distance: i32,
+    high_terrain: HighTerrainLift,
 ) -> (f32, f32) {
     let location = crate::sim::movement::ground_pose::position_world_xy(entity.placed_position());
     let [x, y] = crate::util::native_trig::facing_step_world_xy(location, facing, distance);
@@ -169,7 +202,10 @@ pub fn facing_step_screen_position(
                 * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
         });
     let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(x, y, z);
-    (sx, sy - entity_terrain_correction(entity) as f32)
+    (
+        sx,
+        sy - entity_terrain_correction(entity, high_terrain) as f32,
+    )
 }
 
 /// Fly Draw_Point4CF830 returns X0 and this screen-row delta. It is separate
@@ -178,7 +214,7 @@ pub fn facing_step_screen_position(
 /// `no_wobbles` is the value original 4CF8B1 branches on. Retail reads
 /// `TechnoType+C95` (`IsDropship`) there; a Phobos build feeds the resolved
 /// `FlyNoWobbles` value instead, so the flag and not the type field decides.
-pub(crate) fn fly_draw_point_y(
+pub fn fly_draw_point_y(
     frame: u32,
     no_wobbles: bool,
     taking_off: bool,
@@ -209,7 +245,7 @@ pub(crate) fn fly_draw_point_y(
 /// cancels its lift for depth or per-pixel Z
 /// cancels this, including the high-terrain correction, as the building
 /// draw's `NormalZAdjust - AdjustForZ(Z)` seed does (`BuildingClass_DrawBody`).
-pub fn screen_lift_px(entity: &(impl Placed + ?Sized)) -> i32 {
+pub fn screen_lift_px(entity: &(impl Placed + ?Sized), high_terrain: HighTerrainLift) -> i32 {
     let native = match entity.placed_position().exact_z_leptons() {
         Some(z) => crate::util::native_x87::adjust_for_z_standard(z),
         None => crate::util::native_x87::adjust_for_z_standard(
@@ -217,7 +253,7 @@ pub fn screen_lift_px(entity: &(impl Placed + ?Sized)) -> i32 {
                 * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS,
         ),
     };
-    native + entity_terrain_correction(entity)
+    native + entity_terrain_correction(entity, high_terrain)
 }
 
 /// How far up a building's art sits from the entity anchor, in screen pixels.
@@ -290,8 +326,11 @@ mod tests {
     use crate::map::entities::EntityCategory;
     use crate::sim::game_entity::GameEntity;
 
+    /// gamemd lifts a building by AdjustForZ alone on every terrain level
+    /// (`0x0043D83E`), which from level 15 up leaves its art below its tile
+    /// row; `high_terrain_building_lift` closes that gap.
     #[test]
-    fn high_terrain_building_anchor_matches_its_tile_and_depth_lift() {
+    fn high_terrain_building_takes_the_native_lift_unless_lifted() {
         let mut building = GameEntity::test_default_of_category(
             1,
             "GASPYSAT",
@@ -303,31 +342,22 @@ mod tests {
         for (level, exact_z) in [(14, Some(1456)), (36, Some(3744)), (36, None)] {
             building.position.set_z_for_test(level);
             building.position.set_exact_z_leptons_for_test(exact_z);
-            let (x, y) = screen_position(&building);
-            let lift = screen_lift_px(&building);
-            let (tile_x, tile_y) = crate::map::terrain::iso_to_screen(189, 258, level);
-            assert_eq!(building_art_anchor(x, y), (tile_x + 30.0, tile_y));
+            let (x, y) = screen_position(&building, HighTerrainLift::Native);
+            let lift = screen_lift_px(&building, HighTerrainLift::Native);
+            assert_eq!(
+                lift,
+                crate::util::native_x87::adjust_for_z_standard(
+                    i32::from(level) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+                )
+            );
             assert_eq!(
                 y + lift as f32,
                 z_free_screen_position(&building.position).1
             );
+            let lifted = y - vera_building_terrain_lift(i32::from(level)) as f32;
+            let (tile_x, tile_y) = crate::map::terrain::iso_to_screen(189, 258, level);
+            assert_eq!(building_art_anchor(x, lifted), (tile_x + 30.0, tile_y));
         }
-        building.position.set_exact_z_leptons_for_test(Some(3796));
-        assert_eq!(
-            screen_lift_px(&building) - 540,
-            crate::util::native_x87::adjust_for_z_standard(3796)
-                - crate::util::native_x87::adjust_for_z_standard(3744),
-            "retain the native relative lift above the high plateau"
-        );
-        let mut aircraft =
-            GameEntity::test_default_of_category(2, "ZEP", "A", 189, 258, EntityCategory::Aircraft);
-        aircraft.position.set_z_for_test(36);
-        aircraft.position.set_exact_z_leptons_for_test(Some(3744));
-        assert_eq!(
-            screen_lift_px(&aircraft),
-            crate::util::native_x87::adjust_for_z_standard(3744),
-            "aircraft retain their native lift"
-        );
     }
 
     #[test]
@@ -394,12 +424,15 @@ mod tests {
             entity
         };
         for entity in [building(Some(52), 0), building(None, 2)] {
-            let (_, drawn) = screen_position(&entity);
+            let (_, drawn) = screen_position(&entity, HighTerrainLift::Native);
             let (_, z_free) = z_free_screen_position(&entity.position);
-            assert_eq!(drawn + screen_lift_px(&entity) as f32, z_free);
+            assert_eq!(
+                drawn + screen_lift_px(&entity, HighTerrainLift::Native) as f32,
+                z_free
+            );
         }
         assert_eq!(
-            screen_lift_px(&building(Some(52), 0)),
+            screen_lift_px(&building(Some(52), 0), HighTerrainLift::Native),
             crate::util::native_x87::adjust_for_z_standard(52)
         );
     }

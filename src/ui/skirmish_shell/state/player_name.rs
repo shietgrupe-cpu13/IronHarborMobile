@@ -3,241 +3,38 @@
 use crate::map::scenario_menu::MapMenuEntry;
 use crate::sim::game_options::GameOptions;
 use crate::skirmish_launch::{
-    LaunchCountry, LaunchStartPosition, NETWORK_PLAYER_SLOT_COUNT, SKIRMISH_PLAYER_SLOT_COUNT,
+    LaunchCountry, LaunchStartPosition, SKIRMISH_MAX_SLOT_COUNT, SKIRMISH_PLAYER_SLOT_COUNT,
     SkirmishLaunchOptions,
 };
 use crate::skirmish_modes::{SkirmishGameMode, mode_by_id};
-use crate::ui::shell::list::ListScrollInteraction;
-use crate::ui::shell::trackbar::TrackbarHold;
 
 use super::super::SkirmishStatics;
-use super::super::layout::{SkirmishShellLayout, SkirmishTrackbarId, shown_player_rows};
+use super::super::layout::{SKIRMISH_ROW_COUNT, shown_player_rows};
 use super::trackbars::SkirmishTrackbarBounds;
 use super::{
-    ChooseMapModalState, DropdownScrollDragState, DropdownScrollbarPressState, OpenComboDropdown,
-    OwnerDrawButton, RandomMapSetupModalState, SkirmishModeSelection, SkirmishShellOpponent,
-    SkirmishShellUiSound, SkirmishValidationModalState, default_opponents,
+    ChooseMapModalState, RandomMapSetupModalState, SkirmishModeSelection, SkirmishShellOpponent,
+    default_opponents,
 };
 
 pub const PLAYER_NAME_DEFAULT: &str = "Player";
+/// The status line over the player's Observer: VERA's, as gamemd's page
+/// has no observer.
+pub const OBSERVER_HELP: &str = "VERA:SkirmishObserverHelp";
+/// The name box `0x6A0`'s `EM_LIMITTEXT`: bytes in the ANSI code page.
 pub const PLAYER_NAME_EDIT_LIMIT_BYTES: usize = 19;
-pub const PLAYER_NAME_CARET_MARGIN_PX: i32 = 5;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlayerNameEditState {
-    pub text: String,
-    pub focused: bool,
-    pub selection: Option<(usize, usize)>,
-    pub caret: usize,
-    pub scroll_x: i32,
-}
-
-impl Default for PlayerNameEditState {
-    fn default() -> Self {
-        Self::with_name(PLAYER_NAME_DEFAULT)
-    }
-}
-
-impl PlayerNameEditState {
-    /// Seed the ANSI edit from the persistent player profile. `WM_SETTEXT` is
-    /// programmatic and is not truncated by the edit's later `EM_LIMITTEXT`.
-    pub fn with_name(name: &str) -> Self {
-        let text: String = crate::util::native_string::acp_round_trip(name)
-            .chars()
-            .filter(|ch| !matches!(*ch, '\r' | '\n'))
-            .collect();
-        let caret = text.chars().count();
-        Self {
-            text,
-            focused: false,
-            selection: None,
-            caret,
-            scroll_x: 0,
-        }
-    }
-}
-
-impl PlayerNameEditState {
-    fn char_len(&self) -> usize {
-        self.text.chars().count()
-    }
-
-    fn clamp_position(&self, position: usize) -> usize {
-        position.min(self.char_len())
-    }
-
-    fn byte_index(&self, char_index: usize) -> usize {
-        if char_index == 0 {
-            return 0;
-        }
-        self.text
-            .char_indices()
-            .nth(char_index)
-            .map(|(idx, _)| idx)
-            .unwrap_or(self.text.len())
-    }
-
-    fn normalized_selection(&self) -> Option<(usize, usize)> {
-        let (start, end) = self.selection?;
-        let start = self.clamp_position(start);
-        let end = self.clamp_position(end);
-        if start == end {
-            None
-        } else if start < end {
-            Some((start, end))
-        } else {
-            Some((end, start))
-        }
-    }
-
-    fn delete_range(&mut self, start: usize, end: usize) {
-        let start_byte = self.byte_index(start);
-        let end_byte = self.byte_index(end);
-        self.text.replace_range(start_byte..end_byte, "");
-        self.caret = start;
-        self.selection = None;
-    }
-
-    fn delete_selection(&mut self) -> bool {
-        let Some((start, end)) = self.normalized_selection() else {
-            return false;
-        };
-        self.delete_range(start, end);
-        true
-    }
-
-    fn clamp_state(&mut self) {
-        let len = self.char_len();
-        self.caret = self.caret.min(len);
-        self.selection = self.selection.and_then(|(start, end)| {
-            let start = start.min(len);
-            let end = end.min(len);
-            (start != end).then_some((start, end))
-        });
-        self.scroll_x = self.scroll_x.max(0);
-    }
-
-    pub fn focus_select_all(&mut self) -> bool {
-        let changed = !self.focused
-            || self.selection != Some((0, self.char_len()))
-            || self.caret != self.char_len();
-        self.focused = true;
-        let len = self.char_len();
-        self.selection = (len > 0).then_some((0, len));
-        self.caret = len;
-        self.scroll_x = 0;
-        changed
-    }
-
-    pub fn blur(&mut self) -> bool {
-        let changed = self.focused || self.selection.is_some();
-        self.focused = false;
-        self.selection = None;
-        self.clamp_state();
-        changed
-    }
-
-    pub fn insert_text(&mut self, text: &str) -> bool {
-        let filtered: String = crate::util::native_string::acp_round_trip(text)
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .collect();
-        if filtered.is_empty() {
-            return false;
-        }
-
-        let deleted_selection = self.delete_selection();
-        let capacity = PLAYER_NAME_EDIT_LIMIT_BYTES
-            .saturating_sub(crate::util::native_string::acp_encode(&self.text).len());
-        if capacity == 0 {
-            return deleted_selection;
-        }
-        let mut remaining = capacity;
-        let mut inserted = String::new();
-        for character in filtered.chars() {
-            let encoded_len = crate::util::native_string::acp_encode(&character.to_string()).len();
-            if encoded_len > remaining {
-                break;
-            }
-            remaining -= encoded_len;
-            inserted.push(character);
-        }
-        if inserted.is_empty() {
-            return deleted_selection;
-        }
-
-        let byte = self.byte_index(self.caret);
-        self.text.insert_str(byte, &inserted);
-        self.caret += inserted.chars().count();
-        self.selection = None;
-        self.clamp_state();
-        true
-    }
-
-    pub fn backspace(&mut self) -> bool {
-        if self.delete_selection() {
-            self.clamp_state();
-            return true;
-        }
-        if self.caret == 0 {
-            return false;
-        }
-        let end = self.caret;
-        self.delete_range(end - 1, end);
-        self.clamp_state();
-        true
-    }
-
-    pub fn delete(&mut self) -> bool {
-        if self.delete_selection() {
-            self.clamp_state();
-            return true;
-        }
-        let len = self.char_len();
-        if self.caret >= len {
-            return false;
-        }
-        self.delete_range(self.caret, self.caret + 1);
-        self.clamp_state();
-        true
-    }
-
-    pub fn move_left(&mut self) -> bool {
-        let old = (self.caret, self.selection);
-        self.selection = None;
-        self.caret = self.caret.saturating_sub(1);
-        old != (self.caret, self.selection)
-    }
-
-    pub fn move_right(&mut self) -> bool {
-        let old = (self.caret, self.selection);
-        self.selection = None;
-        self.caret = (self.caret + 1).min(self.char_len());
-        old != (self.caret, self.selection)
-    }
-
-    pub fn move_home(&mut self) -> bool {
-        let old = (self.caret, self.selection);
-        self.selection = None;
-        self.caret = 0;
-        old != (self.caret, self.selection)
-    }
-
-    pub fn move_end(&mut self) -> bool {
-        let old = (self.caret, self.selection);
-        self.selection = None;
-        self.caret = self.char_len();
-        old != (self.caret, self.selection)
-    }
-
-    pub fn caret_prefix(&self) -> &str {
-        &self.text[..self.byte_index(self.caret)]
-    }
+/// The name the ANSI edit shows for the profile's: `WM_SETTEXT` is
+/// programmatic, so the later `EM_LIMITTEXT` does not cut it.
+pub fn player_name_from_profile(name: &str) -> String {
+    crate::util::native_string::acp_round_trip(name)
+        .chars()
+        .filter(|ch| !matches!(*ch, '\r' | '\n'))
+        .collect()
 }
 
 /// One visible country row's Ares presentation.
 #[derive(Debug, Clone)]
-pub(crate) struct CountryMenuEntry {
+pub struct CountryMenuEntry {
     country: Option<LaunchCountry>,
     /// `Game_GetFlagSurface @ 0x1001DCE0` answer for this row; `None` keeps the
     /// stock static country table.
@@ -248,7 +45,7 @@ pub(crate) struct CountryMenuEntry {
 /// Derived country-menu projection, refreshed from the canonical Rules
 /// registry at shell entry. It never owns a participant's selected Country.
 #[derive(Debug, Clone)]
-pub(crate) struct CountryMenuCatalog {
+pub struct CountryMenuCatalog {
     items: Vec<super::SkirmishComboItem>,
     entries: Vec<CountryMenuEntry>,
 }
@@ -302,12 +99,12 @@ impl CountryMenuCatalog {
         Self { items, entries }
     }
 
-    pub(super) fn items(&self) -> &[super::SkirmishComboItem] {
+    pub fn items(&self) -> &[super::SkirmishComboItem] {
         &self.items
     }
 
     /// Flag file this row draws. `None` keeps the stock static fallback.
-    pub(crate) fn flag_for_choice(&self, random: bool, country: LaunchCountry) -> Option<&str> {
+    pub fn flag_for_choice(&self, random: bool, country: LaunchCountry) -> Option<&str> {
         if random {
             return Some("rani.pcx");
         }
@@ -319,12 +116,10 @@ impl CountryMenuCatalog {
     }
 
     /// Status-help CSF key for a row; `None` keeps the stock static fallback.
-    pub(crate) fn status_key_for_choice(
-        &self,
-        choice: super::SkirmishCountryChoice,
-    ) -> Option<&str> {
+    pub fn status_key_for_choice(&self, choice: super::SkirmishCountryChoice) -> Option<&str> {
         match choice {
             super::SkirmishCountryChoice::Random => Some("STT:PlayerSideRandom"),
+            super::SkirmishCountryChoice::Observer => Some(OBSERVER_HELP),
             super::SkirmishCountryChoice::Country(country) => self
                 .entries
                 .iter()
@@ -335,17 +130,23 @@ impl CountryMenuCatalog {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SkirmishShellState {
-    pub(crate) country_catalog: CountryMenuCatalog,
+    pub country_catalog: CountryMenuCatalog,
     /// The colours the loaded rules list for a lobby: every colour combo,
     /// claim and random draw of the shell reads this copy.
-    pub(crate) lobby_colors: crate::rules::skirmish_colors::SkirmishColorMode,
+    pub lobby_colors: crate::rules::skirmish_colors::SkirmishColorMode,
     pub selected_map_idx: usize,
     pub selected_mode: SkirmishModeSelection,
-    pub player_name_edit: PlayerNameEditState,
+    /// The name box `0x6A0`'s text; the page's edit types into it.
+    pub player_name: String,
     pub player_country: LaunchCountry,
     pub player_country_random: bool,
+    /// VERA: the player picked Observer in their Side list
+    /// ([`super::SkirmishCountryChoice::Observer`]). The country above stays
+    /// what it was, for when they play again; their row claims no colour,
+    /// start or team, and the map seats one more computer row.
+    pub player_observer: bool,
     pub player_color_index: usize,
     pub player_color_claimed: bool,
     pub player_start_position: LaunchStartPosition,
@@ -366,23 +167,29 @@ pub struct SkirmishShellState {
     pub build_off_ally: bool,
     pub crates: bool,
     pub mcv_redeploy: bool,
+    /// The session options VERA's Game Options box shows, which override
+    /// [`Self::launch_options_base`]'s at Start: the rules' Tech Level and
+    /// Bases, and Fog of War, Multi-Engineer and Harvester Truce off, as
+    /// SkirmishDialog's Start forces them ([`skirmish_session_options`]).
+    pub session: crate::skirmish_launch::SessionOptions,
     /// Player rows 1.. : the retail seven, then VERA's rows up to thirty
     /// players for maps with more starts.
     pub opponents: Vec<SkirmishShellOpponent>,
     /// VERA: the index in [`Self::opponents`] of the first computer row the
     /// page shows. A map with more than eight starts scrolls its computer
     /// rows under the player's own row; 0 on a retail map.
-    pub(crate) first_opponent: usize,
-    /// VERA: the capture and arrow repeat of the scrollbar beside those rows.
-    pub(crate) opponent_scroll: ListScrollInteraction,
+    pub first_opponent: usize,
+    /// VERA's wide page is in use ([`Self::set_wide`]): it has room for the
+    /// retail eight rows only, so more players scroll.
+    pub wide: bool,
+    /// `[VERA] SkirmishPanelMap=`: the wide page has its map preview in the
+    /// right panel, not large under the player rows.
+    pub panel_map: bool,
     pub selected_mode_allies_allowed: bool,
     pub selected_mode_must_ally: bool,
-    pub pressed_owner_draw_button: Option<OwnerDrawButton>,
-    /// The trackbar holding the mouse since a press on its window.
-    pub trackbar_hold: Option<TrackbarHold<SkirmishTrackbarId>>,
-    pub dropdown_scroll_drag: Option<DropdownScrollDragState>,
-    pub dropdown_scroll_press: Option<DropdownScrollbarPressState>,
-    pub open_combo_dropdown: Option<OpenComboDropdown>,
+    /// The selected mode's class admits observers (vtable `+0xBC`), so the
+    /// player's Side list offers Observer.
+    pub selected_mode_observers_allowed: bool,
     pub choose_map_modal: Option<ChooseMapModalState>,
     /// The Create Random Map dialog, opened over the choose-map modal.
     pub random_map_setup_modal: Option<RandomMapSetupModalState>,
@@ -390,13 +197,19 @@ pub struct SkirmishShellState {
     /// Sits beside the setup modal rather than inside it because it replaces
     /// the setup dialog on screen while that dialog keeps its working options.
     pub saved_seed_browser: Option<super::SavedSeedBrowserState>,
-    pub validation_modal: Option<SkirmishValidationModalState>,
+    /// VERA's Setups page over the Skirmish page, its rows named by setup.
+    pub setups_browser: Option<super::SavedSeedBrowserState<String>>,
+    /// The item last picked from Quick Team Setup or Bulk Seat Actions,
+    /// which the app carries out ([`super::MenuPick`]).
+    pub menu_pick: Option<super::MenuPick>,
+    pub validation_modal: Option<crate::ui::shell::modal::ShellBox>,
     /// VERA's Game Options box, open over the page: it takes every press
     /// and key until OK, Enter or Esc closes it.
     pub game_options: Option<crate::ui::skirmish_shell::game_options::GameOptionsBox>,
-    pub pending_ui_sounds: Vec<SkirmishShellUiSound>,
     /// The kind-1 statics; the status line holds the hover help.
-    pub(crate) statics: SkirmishStatics,
+    pub statics: SkirmishStatics,
+    /// VERA: the bot modules a computer row may pick (RFC 0001 6j).
+    pub bots: BotChoices,
 }
 
 /// A family dialog of the Skirmish stack. Choose Map `0x6B` hides `0x102`
@@ -409,13 +222,54 @@ pub enum SkirmishShellDialog {
     ChooseMap,
     RandomMap,
     SeedBrowser,
+    /// VERA's Setups page, which covers `0x102` while it is open.
+    Setups,
+}
+
+/// VERA: the bot modules in the Bots folder (RFC 0001 6j) as the Skirmish
+/// page lists them, read when the page opens; each is a choice of every
+/// computer row's list.
+#[derive(Debug, Default)]
+pub struct BotChoices(Vec<crate::bot_files::BotFile>);
+
+impl BotChoices {
+    /// The Bots folder's bots, by name.
+    pub fn read() -> Self {
+        Self(crate::bot_files::list())
+    }
+
+    /// The bot a row's [`super::SkirmishAiRowType::Bot`] `n` names.
+    pub fn get(&self, n: u8) -> Option<&crate::bot_files::BotFile> {
+        self.0.get(usize::from(n))
+    }
+
+    /// A row type for each bot, as many as a row type can name.
+    pub fn row_types(&self) -> impl Iterator<Item = super::SkirmishAiRowType> + '_ {
+        (0..self.0.len().min(usize::from(u8::MAX) + 1))
+            .map(|n| super::SkirmishAiRowType::Bot(n as u8))
+    }
 }
 
 impl SkirmishShellState {
     pub fn refresh_country_catalog(&mut self, rules: &crate::rules::ruleset::RuleSet) {
         self.country_catalog = CountryMenuCatalog::from_rules(rules);
         self.lobby_colors = rules.skirmish_colors();
-        self.open_combo_dropdown = None;
+    }
+
+    /// VERA's shared profile can remember a country from another mod. Keep
+    /// each restored row on a choice the current rules actually offer.
+    pub fn repair_country_selections(&mut self) {
+        let available = |country| {
+            self.country_catalog
+                .items()
+                .contains(&super::SkirmishComboItem::Country(
+                    super::SkirmishCountryChoice::Country(country),
+                ))
+        };
+        self.player_country_random |= !available(self.player_country);
+        for opponent in &mut self.opponents {
+            opponent.country_random |= !available(opponent.country);
+        }
     }
 
     /// The colours this shell's lobbies list.
@@ -429,7 +283,11 @@ impl SkirmishShellState {
     /// eject box.
     pub fn top_dialog(&self) -> Option<SkirmishShellDialog> {
         let Some(chooser) = self.choose_map_modal.as_ref() else {
-            return Some(SkirmishShellDialog::Skirmish);
+            return Some(if self.setups_browser.is_some() {
+                SkirmishShellDialog::Setups
+            } else {
+                SkirmishShellDialog::Skirmish
+            });
         };
         if self.saved_seed_browser.is_some() {
             Some(SkirmishShellDialog::SeedBrowser)
@@ -443,6 +301,22 @@ impl SkirmishShellState {
     }
 }
 
+/// The session options a Skirmish game gets with nothing turned on: the
+/// rules' Tech Level and Bases, and the three SkirmishDialog's Start/Back
+/// packing (`0x006AD88F..0x006AD8A4`) forces off whatever the rules default:
+/// Fog of War (`0x00A8B31F`), Harvester Truce (`0x00A8B31D`) and
+/// MultiEngineer (`0x00A8B26C`).
+pub fn skirmish_session_options(
+    base: &SkirmishLaunchOptions,
+) -> crate::skirmish_launch::SessionOptions {
+    crate::skirmish_launch::SessionOptions {
+        fog_of_war: false,
+        multi_engineer: false,
+        harvester_truce: false,
+        ..base.session_options()
+    }
+}
+
 impl Default for SkirmishShellState {
     fn default() -> Self {
         let options = SkirmishLaunchOptions::default();
@@ -451,9 +325,10 @@ impl Default for SkirmishShellState {
             lobby_colors: Default::default(),
             selected_map_idx: 0,
             selected_mode: 1.into(),
-            player_name_edit: PlayerNameEditState::default(),
+            player_name: PLAYER_NAME_DEFAULT.to_owned(),
             player_country: LaunchCountry::default(),
             player_country_random: false,
+            player_observer: false,
             player_color_index: 0,
             player_color_claimed: true,
             // Native population selects Random when the local row owns no
@@ -470,23 +345,23 @@ impl Default for SkirmishShellState {
             build_off_ally: options.build_off_ally,
             crates: options.crates,
             mcv_redeploy: options.mcv_redeploy,
+            session: skirmish_session_options(&options),
             opponents: default_opponents(LaunchCountry::Russia),
             first_opponent: 0,
-            opponent_scroll: ListScrollInteraction::default(),
+            wide: false,
+            panel_map: false,
             selected_mode_allies_allowed: true,
             selected_mode_must_ally: false,
-            pressed_owner_draw_button: None,
-            trackbar_hold: None,
-            dropdown_scroll_drag: None,
-            dropdown_scroll_press: None,
-            open_combo_dropdown: None,
+            selected_mode_observers_allowed: true,
             choose_map_modal: None,
             random_map_setup_modal: None,
             saved_seed_browser: None,
+            setups_browser: None,
+            menu_pick: None,
             validation_modal: None,
             game_options: None,
-            pending_ui_sounds: Vec::new(),
             statics: SkirmishStatics::default(),
+            bots: BotChoices::default(),
         }
     }
 }
@@ -508,18 +383,35 @@ impl SkirmishShellState {
         self.crates = options.crates;
         self.mcv_redeploy = options.mcv_redeploy;
         self.launch_options_base = SkirmishLaunchOptions::from_game_options(options);
+        self.session = skirmish_session_options(&self.launch_options_base);
     }
 
-    pub(super) fn push_ui_sound(&mut self, sound: SkirmishShellUiSound) {
-        self.pending_ui_sounds.push(sound);
+    /// Whether the window shows VERA's wide page. The rows on show and the
+    /// first computer row follow it, for the map's `rows` admitted rows.
+    pub fn set_wide(&mut self, wide: bool, rows: usize) {
+        self.wide = wide;
+        self.first_opponent = self.first_opponent.min(self.last_first_opponent(rows));
     }
 
-    pub fn pending_ui_sounds(&self) -> &[SkirmishShellUiSound] {
-        &self.pending_ui_sounds
+    pub fn is_wide(&self) -> bool {
+        self.wide
     }
 
-    pub fn drain_pending_ui_sounds(&mut self) -> Vec<SkirmishShellUiSound> {
-        std::mem::take(&mut self.pending_ui_sounds)
+    /// The player rows the page shows for a map admitting `rows`: eight over
+    /// the wide page's large map preview, or [`shown_player_rows`]. The layout and the scrolling
+    /// both read it, so they cannot disagree.
+    pub fn shown_rows(&self, rows: usize) -> usize {
+        if self.wide && !self.panel_map {
+            SKIRMISH_ROW_COUNT
+        } else {
+            shown_player_rows(rows)
+        }
+    }
+
+    /// The last [`Self::first_opponent`] for `rows` admitted player rows,
+    /// which shows the map's last computer rows; 0 while every row shows.
+    fn last_first_opponent(&self, rows: usize) -> usize {
+        rows.saturating_sub(self.shown_rows(rows))
     }
 
     /// The row slot (`0..shown`, [`SkirmishShellLayout::shown_rows`])
@@ -558,33 +450,25 @@ impl SkirmishShellState {
     }
 }
 
-/// A hover message to the status line ([`SkirmishStatics::hover`]). Returns
-/// whether the help changed.
-pub fn set_status_help_text(state: &mut SkirmishShellState, text: impl Into<String>) -> bool {
-    state
-        .statics
-        .hover(&text.into(), crate::util::time::Instant::now())
-}
-
-pub fn clear_status_help_text(state: &mut SkirmishShellState) -> bool {
-    set_status_help_text(state, String::new())
-}
-
-pub fn dismiss_validation_modal(state: &mut SkirmishShellState) -> bool {
-    state.validation_modal.take().is_some()
-}
-
-pub fn drain_pending_ui_sounds(state: &mut SkirmishShellState) -> Vec<SkirmishShellUiSound> {
-    state.drain_pending_ui_sounds()
-}
-
+/// The Team a computer row takes from the mode: gamemd's mode default
+/// (`0x005D5DD0`: Team D where `AlliesAllowed=`), else none. RA2 Mode's rows
+/// start on none: game.exe's lobby has no Team lists, so its computers turn
+/// on the human together (`house_diplomacy::computer_paranoid`). VERA: while
+/// the player observes there is no human for the computers to side against,
+/// so they start on none and play each other, where the mode lets them.
 pub(super) fn inactive_ai_team_default(state: &SkirmishShellState) -> i32 {
-    if state.selected_mode_allies_allowed {
-        3
+    if state.selected_mode_allies_allowed
+        && !crate::util::ra2_launch::enabled()
+        && (!state.player_observer || state.selected_mode_must_ally)
+    {
+        COMPUTER_TEAM
     } else {
         -2
     }
 }
+
+/// Team D, the mode's computer team (`0x005D5DD0`).
+pub(super) const COMPUTER_TEAM: i32 = 3;
 
 /// Whether a complete player-row control group is visible for the selected map.
 /// Slot zero is the local row and never hides; opponent rows are bounded by the
@@ -595,58 +479,69 @@ pub fn player_row_visible(state: &SkirmishShellState, maps: &[MapMenuEntry], row
         return true;
     }
     let rows = selected_player_rows(state, maps);
-    row < rows && state.row_slot(row, shown_player_rows(rows)).is_some()
+    row < rows && state.row_slot(row, state.shown_rows(rows)).is_some()
 }
 
 /// The player rows the selected map admits: the retail eight with no map.
+/// VERA: an observing player takes no start, so the map seats a computer in
+/// every start and the page shows one more computer row.
 pub fn selected_player_rows(state: &SkirmishShellState, maps: &[MapMenuEntry]) -> usize {
+    let capacity = maps
+        .get(state.selected_map_idx)
+        .map_or(SKIRMISH_PLAYER_SLOT_COUNT as i32, |map| map.player_capacity);
+    rows_for_capacity(state, capacity)
+}
+
+/// The player rows a map of `capacity` starts admits on this page: one more
+/// while the player observes.
+fn rows_for_capacity(state: &SkirmishShellState, capacity: i32) -> usize {
+    let rows = admitted_player_rows(capacity);
+    if state.player_observer && rows > 0 {
+        (rows + 1).min(SKIRMISH_MAX_SLOT_COUNT)
+    } else {
+        rows
+    }
+}
+
+/// The starts the selected map has, as rows, whoever plays: the Team list
+/// reads it, which an observer leaves unchanged.
+pub(super) fn selected_map_start_rows(state: &SkirmishShellState, maps: &[MapMenuEntry]) -> usize {
     maps.get(state.selected_map_idx)
         .map_or(SKIRMISH_PLAYER_SLOT_COUNT, |map| {
             admitted_player_rows(map.player_capacity)
         })
 }
 
-/// A map's player capacity as rows: VERA seats up to thirty players, as its
-/// rooms do; a retail map declares eight or fewer.
+/// A map's player capacity as rows: offline Skirmish seats up to
+/// [`SKIRMISH_MAX_SLOT_COUNT`] players; a retail map declares eight or fewer.
 fn admitted_player_rows(capacity: i32) -> usize {
-    capacity.clamp(0, NETWORK_PLAYER_SLOT_COUNT as i32) as usize
+    capacity.clamp(0, SKIRMISH_MAX_SLOT_COUNT as i32) as usize
 }
 
-/// The last [`SkirmishShellState::first_opponent`] for `rows` admitted player
-/// rows, which shows the map's last computer rows; 0 while every row shows
-/// ([`shown_player_rows`]).
-pub(super) fn last_first_opponent(rows: usize) -> usize {
-    rows.saturating_sub(shown_player_rows(rows))
+/// Close the computer rows past what the selected map admits now, as an
+/// accepted map does: after the player stops observing, the computer row
+/// the observer's extra row held closes on a map with no start for it.
+pub fn fit_rows_to_selected_map(state: &mut SkirmishShellState, maps: &[MapMenuEntry]) {
+    if let Some(map) = maps.get(state.selected_map_idx) {
+        reset_rows_hidden_by_capacity(state, map.player_capacity);
+    }
 }
 
 fn reset_rows_hidden_by_capacity(state: &mut SkirmishShellState, capacity: i32) {
-    let capacity = admitted_player_rows(capacity);
-    state.first_opponent = state.first_opponent.min(last_first_opponent(capacity));
-    state.opponent_scroll.cancel();
+    let capacity = rows_for_capacity(state, capacity);
+    state.first_opponent = state
+        .first_opponent
+        .min(state.last_first_opponent(capacity));
     let visible_opponents = capacity.saturating_sub(1);
     let team_default = inactive_ai_team_default(state);
     for opponent in state.opponents.iter_mut().skip(visible_opponents) {
         opponent.row_type = super::SkirmishAiRowType::None;
         opponent.apply_inactive_combo_defaults(team_default);
     }
-
-    let open_row = state.open_combo_dropdown.map(|open| match open.id {
-        super::SkirmishComboId::AiType(idx) => idx + 1,
-        super::SkirmishComboId::Side(row)
-        | super::SkirmishComboId::Color(row)
-        | super::SkirmishComboId::Start(row)
-        | super::SkirmishComboId::Team(row) => row,
-    });
-    if open_row.is_some_and(|row| row != 0 && row >= capacity) {
-        state.open_combo_dropdown = None;
-        state.dropdown_scroll_drag = None;
-        state.dropdown_scroll_press = None;
-    }
 }
 
-/// Apply the accepted Choose Map selection as one row-lifecycle transaction.
-/// A shrink resets every now-hidden opponent row before the selected map becomes
-/// observable; growth only reveals rows, whose prior hide reset remains intact.
+/// Apply the accepted map's capacity to the opponent rows. SkirmishDialog
+/// (`0x006ADDF0`) refreshes the rows even when both maps are `RandMap.Sed`.
 pub fn accept_selected_map(
     state: &mut SkirmishShellState,
     maps: &[MapMenuEntry],
@@ -655,13 +550,9 @@ pub fn accept_selected_map(
     let Some(new_map) = maps.get(map_idx) else {
         return false;
     };
-    let old_capacity = maps
-        .get(state.selected_map_idx)
-        .map(|map| map.player_capacity)
-        .unwrap_or(SKIRMISH_PLAYER_SLOT_COUNT as i32);
-    if new_map.player_capacity < old_capacity {
-        reset_rows_hidden_by_capacity(state, new_map.player_capacity);
-    }
+    // Generating another random map replaces the selected entry in place, so
+    // reading its old index here would already give the new capacity.
+    reset_rows_hidden_by_capacity(state, new_map.player_capacity);
     state.selected_map_idx = map_idx;
     true
 }
@@ -737,6 +628,12 @@ pub fn repair_teams_for_selected_mode(state: &mut SkirmishShellState, modes: &[S
     if let Some(mode) = mode {
         state.selected_mode_allies_allowed = mode.allies_allowed;
         state.selected_mode_must_ally = mode.must_ally;
+        state.selected_mode_observers_allowed = mode.class.policy().observers_allowed;
+    }
+    // A mode without observers seats the player again. Its rows are the
+    // map's own, so a computer row the observer's extra row held closes.
+    if state.player_observer && !state.selected_mode_observers_allowed {
+        state.player_observer = false;
     }
 
     let inactive_default = inactive_ai_team_default(state);
@@ -749,109 +646,4 @@ pub fn repair_teams_for_selected_mode(state: &mut SkirmishShellState, modes: &[S
         // control. This is a refresh event, not a per-frame repair.
         opponent.team = inactive_default;
     }
-}
-
-pub fn combo_dropdown_open(state: &SkirmishShellState) -> bool {
-    state.open_combo_dropdown.is_some()
-}
-
-/// VERA: Esc closes a list that a Skirmish or random map control has open.
-/// True when one was open.
-pub fn close_combo_dropdown(state: &mut SkirmishShellState) -> bool {
-    let random_map = state
-        .random_map_setup_modal
-        .as_mut()
-        .is_some_and(|modal| modal.open_combo.take().is_some());
-    let combo = state.open_combo_dropdown.take().is_some();
-    if combo {
-        state.dropdown_scroll_drag = None;
-        state.dropdown_scroll_press = None;
-    }
-    random_map || combo
-}
-
-pub fn player_name_edit_rect_hit(layout: &SkirmishShellLayout, x: i32, y: i32) -> bool {
-    layout.player_name.contains(x, y)
-}
-
-pub fn focus_player_name_edit(state: &mut SkirmishShellState) -> bool {
-    state.open_combo_dropdown = None;
-    state.dropdown_scroll_drag = None;
-    state.dropdown_scroll_press = None;
-    state.trackbar_hold = None;
-    state.pressed_owner_draw_button = None;
-    state.player_name_edit.focus_select_all()
-}
-
-pub fn blur_player_name_edit(state: &mut SkirmishShellState) -> bool {
-    state.player_name_edit.blur()
-}
-
-pub fn insert_player_name_text(state: &mut SkirmishShellState, text: &str) -> bool {
-    state.player_name_edit.insert_text(text)
-}
-
-pub fn handle_player_name_backspace(state: &mut SkirmishShellState) -> bool {
-    state.player_name_edit.backspace()
-}
-
-pub fn handle_player_name_delete(state: &mut SkirmishShellState) -> bool {
-    state.player_name_edit.delete()
-}
-
-pub fn handle_player_name_left(state: &mut SkirmishShellState) -> bool {
-    state.player_name_edit.move_left()
-}
-
-pub fn handle_player_name_right(state: &mut SkirmishShellState) -> bool {
-    state.player_name_edit.move_right()
-}
-
-pub fn handle_player_name_home(state: &mut SkirmishShellState) -> bool {
-    state.player_name_edit.move_home()
-}
-
-pub fn handle_player_name_end(state: &mut SkirmishShellState) -> bool {
-    state.player_name_edit.move_end()
-}
-
-pub fn player_name_caret_prefix(state: &SkirmishShellState) -> &str {
-    state.player_name_edit.caret_prefix()
-}
-
-pub fn update_player_name_scroll_for_caret(
-    state: &mut SkirmishShellState,
-    visible_width: i32,
-    caret_prefix_width: u32,
-) -> bool {
-    let visible_width = visible_width.max(0);
-    let caret_x = caret_prefix_width as i32;
-    let old = state.player_name_edit.scroll_x;
-    let mut scroll = old.max(0);
-
-    if visible_width <= PLAYER_NAME_CARET_MARGIN_PX * 2 {
-        scroll = caret_x;
-    } else {
-        let right_limit = scroll + visible_width - PLAYER_NAME_CARET_MARGIN_PX;
-        if caret_x > right_limit {
-            scroll = caret_x - visible_width + PLAYER_NAME_CARET_MARGIN_PX;
-        }
-        let left_limit = scroll + PLAYER_NAME_CARET_MARGIN_PX;
-        if caret_x < left_limit {
-            scroll = (caret_x - PLAYER_NAME_CARET_MARGIN_PX).max(0);
-        }
-    }
-
-    state.player_name_edit.scroll_x = scroll.max(0);
-    state.player_name_edit.scroll_x != old
-}
-
-/// Handle Tab while the player-name edit has focus. The original moves keyboard
-/// focus to the next dialog tab-stop control; the skirmish shell currently
-/// models keyboard focus only for this edit, so the observable effect we can
-/// reproduce is that focus leaves the edit (its caret/selection clear). Full
-/// focus advancement to a specific next control awaits a shell-wide keyboard
-/// focus/tab-order model. Returns true when focus state changed.
-pub fn handle_player_name_tab(state: &mut SkirmishShellState) -> bool {
-    blur_player_name_edit(state)
 }

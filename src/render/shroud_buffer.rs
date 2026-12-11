@@ -44,7 +44,7 @@ const FOG_STRENGTH_MILLI: u32 = 1000;
 /// Lift one A value toward [`NEUTRAL`] by `strength_milli` (0 = no shading,
 /// 1000 = native). Every A reader's WGSL (`fog_lifted_a`) applies the same
 /// integer expression; this one serves readbacks.
-pub(crate) fn fog_lifted_a(a: u8, strength_milli: u32) -> u8 {
+pub fn fog_lifted_a(a: u8, strength_milli: u32) -> u8 {
     let delta = i32::from(a) - i32::from(NEUTRAL);
     (i32::from(NEUTRAL) + delta * strength_milli as i32 / 1000).clamp(0, 255) as u8
 }
@@ -76,7 +76,7 @@ struct CellBlits {
 
 /// What a composed A plane showed, for [`ShroudBuffer::shows_kept`].
 #[derive(Default)]
-pub(crate) struct KeptPlane {
+pub struct KeptPlane {
     /// The plane's world origin, which `blits` are relative to.
     origin: [i32; 2],
     blits: Vec<CellBlits>,
@@ -86,7 +86,7 @@ pub(crate) struct KeptPlane {
 }
 
 impl KeptPlane {
-    pub(crate) fn origin(&self) -> [i32; 2] {
+    pub fn origin(&self) -> [i32; 2] {
         self.origin
     }
 }
@@ -112,20 +112,26 @@ fn blits_over(
 }
 
 const NO_FRAME: u16 = u16::MAX;
+/// The frame of a cell nobody has seen (`-2`, [`native_frame_index`]).
+const FULL_SHROUD_FRAME: u16 = 15;
 
 /// One AlphaShapeClass glow (`sim::world::alpha_shape`): its origin in
-/// absolute world pixels and its type's AlphaImage.
+/// absolute world pixels, its type's AlphaImage and the frame it draws
+/// (0 in stock; Ares' facing frame for a Techno).
 #[derive(Debug, Clone)]
 pub struct AlphaShapeDraw {
     pub origin: [i32; 2],
     pub image: Arc<AlphaImage>,
+    pub frame: u16,
 }
 
 /// Images are immutable rules resources, so the same allocation is the same
 /// image and a frame's list compares without reading pixels.
 impl PartialEq for AlphaShapeDraw {
     fn eq(&self, other: &Self) -> bool {
-        self.origin == other.origin && Arc::ptr_eq(&self.image, &other.image)
+        self.origin == other.origin
+            && self.frame == other.frame
+            && Arc::ptr_eq(&self.image, &other.image)
     }
 }
 
@@ -133,7 +139,7 @@ impl PartialEq for AlphaShapeDraw {
 ///
 /// Split out of the rebuild loop so the decision can be tested without a GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CellFill {
+pub enum CellFill {
     /// Leave the neutral value — nothing to darken here.
     None,
     /// Blit this SHROUD.SHP frame.
@@ -146,13 +152,7 @@ pub(crate) enum CellFill {
 /// native578100 consumes pending departure conceal at the120-frame Logic boundary.
 /// FogState publishes that selected-cell result here. This CPU decision comparison
 /// does not certify the complete native edge cache or GPU pixel composition.
-pub(crate) fn cell_fill(
-    fog: &FogState,
-    owner: InternedId,
-    rx: u16,
-    ry: u16,
-    lut: &[u8; 256],
-) -> CellFill {
+pub fn cell_fill(fog: &FogState, owner: InternedId, rx: u16, ry: u16, lut: &[u8; 256]) -> CellFill {
     // Original6D8700 ->4801F0 ->47EFE0 selects the actual SHROUD frame15.
     // Stock frame15 stores A2, not zero: this also decides native rally pass
     // admission. The archive bytes belong to the existing frame-data owner.
@@ -197,16 +197,17 @@ impl FrameAtlas {
         let area = canvas[0] as usize * canvas[1] as usize;
         assert!(frames.iter().all(|frame| frame.len() == area));
         let limit = device.limits().max_texture_dimension_2d;
-        let per_column = (limit / canvas[1].max(1)).max(1);
-        let count = u32::try_from(frames.len()).expect("frame count");
-        let size = [
-            (count.div_ceil(per_column) * canvas[0]).max(1),
-            (count.min(per_column) * canvas[1]).max(1),
-        ];
-        assert!(
-            size[0] <= limit && size[1] <= limit,
-            "frame atlas exceeds the GPU limit"
-        );
+        let count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+        let Some((size, per_column)) = frame_atlas_size(count, canvas, limit) else {
+            // A mod's SHROUD.SHP or FOG.SHP past the device's textures: the
+            // shroud draws without its frames rather than not at all.
+            log::error!(
+                "Shroud frame atlas: {count} frames of {}x{} px do not fit this GPU's {limit} px textures; the frames are left out",
+                canvas[0],
+                canvas[1]
+            );
+            return Self::new(device, queue, Vec::new(), canvas);
+        };
         let mut texels = vec![TRANSPARENT; size[0] as usize * size[1] as usize];
         if area != 0 {
             for (index, frame) in frames.iter().enumerate() {
@@ -218,6 +219,7 @@ impl FrameAtlas {
             }
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("Shroud frame atlas"),
             size: wgpu::Extent3d {
                 width: size[0],
@@ -245,6 +247,17 @@ impl FrameAtlas {
     fn has(&self, frame: u16) -> bool {
         frame != NO_FRAME && usize::from(frame) < self.count
     }
+}
+
+/// The frame atlas for `count` frames of `canvas` px within a `limit` px
+/// texture, with its frames per column, or `None` when no column layout fits.
+fn frame_atlas_size(count: u32, canvas: [u32; 2], limit: u32) -> Option<([u32; 2], u32)> {
+    let per_column = (limit / canvas[1].max(1)).max(1);
+    let size = [
+        (count.div_ceil(per_column).saturating_mul(canvas[0])).max(1),
+        (count.min(per_column).saturating_mul(canvas[1])).max(1),
+    ];
+    (size[0] <= limit && size[1] <= limit).then_some((size, per_column))
 }
 
 fn atlas_origin(index: usize, per_column: u32, canvas: [u32; 2]) -> [u32; 2] {
@@ -327,17 +340,17 @@ struct CellRun {
 
 /// A vertex buffer that grows to the largest upload.
 #[derive(Default)]
-pub(crate) struct InstanceUpload {
+pub struct InstanceUpload {
     buffer: Option<wgpu::Buffer>,
 }
 
 impl InstanceUpload {
     /// The buffer of the last write, if any.
-    pub(crate) fn buffer(&self) -> Option<&wgpu::Buffer> {
+    pub fn buffer(&self) -> Option<&wgpu::Buffer> {
         self.buffer.as_ref()
     }
 
-    pub(crate) fn write(
+    pub fn write(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -380,8 +393,8 @@ struct Compositor {
     glow_binding: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     /// Glow results before their copy back; grows to the largest group.
     scratch: Option<wgpu::Texture>,
-    /// One binding per distinct glow image, holding its allocation.
-    images: Vec<(Arc<AlphaImage>, wgpu::BindGroup)>,
+    /// One binding per distinct glow image frame, holding its allocation.
+    images: Vec<(Arc<AlphaImage>, u16, wgpu::BindGroup)>,
     cells: Vec<CellInstance>,
     runs: Vec<CellRun>,
     glows: Vec<GlowInstance>,
@@ -392,7 +405,7 @@ struct Compositor {
 const CELL_STRIDE: u64 = std::mem::size_of::<CellInstance>() as u64;
 const GLOW_STRIDE: u64 = std::mem::size_of::<GlowInstance>() as u64;
 
-pub(crate) fn layout_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+pub fn layout_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -401,7 +414,7 @@ pub(crate) fn layout_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGro
     }
 }
 
-pub(crate) fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     layout_entry(
         binding,
         wgpu::BindingType::Buffer {
@@ -412,7 +425,7 @@ pub(crate) fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     )
 }
 
-pub(crate) fn texture_entry(
+pub fn texture_entry(
     binding: u32,
     sample_type: wgpu::TextureSampleType,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -435,7 +448,7 @@ fn params_buffer(device: &wgpu::Device, label: &'static str) -> wgpu::Buffer {
     })
 }
 
-pub(crate) fn compose_shader_source() -> &'static str {
+pub fn compose_shader_source() -> &'static str {
     include_str!("shroud_compose.wgsl")
 }
 
@@ -575,7 +588,6 @@ impl Compositor {
     /// cells cannot meet draws all its copies, then all its blends; that is
     /// the whole list when the frames tile, else one diagonal's run of
     /// canvases that lie apart.
-    #[allow(clippy::too_many_arguments)]
     fn encode_cells(
         &mut self,
         device: &wgpu::Device,
@@ -705,7 +717,6 @@ impl Compositor {
     /// the plane through its own scratch result and copies it back. Glows in
     /// one group never overlap, so they share a pass; an overlap starts the
     /// next group, which reads the earlier group's copies.
-    #[allow(clippy::too_many_arguments)]
     fn encode_glows(
         &mut self,
         device: &wgpu::Device,
@@ -726,7 +737,7 @@ impl Compositor {
         let mut extent = [1, 1];
         for shape in shapes {
             let origin = [shape.origin[0] - camera[0], shape.origin[1] - camera[1]];
-            let Some(rect) = glow_rect(&shape.image, origin, plane_size) else {
+            let Some(rect) = glow_rect(&shape.image, shape.frame, origin, plane_size) else {
                 continue;
             };
             let size = [rect[2] - rect[0], rect[3] - rect[1]];
@@ -741,14 +752,14 @@ impl Compositor {
                 group = self.glows.len();
                 x = 0;
             }
-            let [frame_x, frame_y, _, _] = shape.image.frame_bounds();
+            let [frame_x, frame_y, _, _] = shape.image.frame_bounds(shape.frame);
             self.glows.push(GlowInstance {
                 scratch: [x, 0],
                 size,
                 plane: [rect[0], rect[1]],
                 image: [origin[0] + frame_x, origin[1] + frame_y],
             });
-            let image = self.image_binding(device, queue, &shape.image);
+            let image = self.image_binding(device, queue, &shape.image, shape.frame);
             self.glow_images.push(image);
             x += size[0];
             extent = [extent[0].max(x), extent[1].max(size[1])];
@@ -832,7 +843,7 @@ impl Compositor {
                 pass.set_pipeline(&self.glow);
                 pass.set_bind_group(0, binding, &[]);
                 for index in group.clone() {
-                    pass.set_bind_group(1, &self.images[self.glow_images[index]].1, &[]);
+                    pass.set_bind_group(1, &self.images[self.glow_images[index]].2, &[]);
                     let offset = index as u64 * GLOW_STRIDE;
                     pass.set_vertex_buffer(0, instances.slice(offset..offset + GLOW_STRIDE));
                     pass.draw(0..4, 0..1);
@@ -870,22 +881,33 @@ impl Compositor {
         }
     }
 
-    /// The binding of one glow image, uploaded with its first use.
+    /// The binding of one glow image frame, uploaded with its first use.
     fn image_binding(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         image: &Arc<AlphaImage>,
+        frame: u16,
     ) -> usize {
         if let Some(index) = self
             .images
             .iter()
-            .position(|(known, _)| Arc::ptr_eq(known, image))
+            .position(|(known, known_frame, _)| *known_frame == frame && Arc::ptr_eq(known, image))
         {
             return index;
         }
-        let [_, _, width, height] = image.frame_bounds().map(|v| v.max(1) as u32);
+        let [_, _, width, height] = image.frame_bounds(frame).map(|v| v.max(1) as u32);
+        // A mod's AlphaImage past the device's textures: the glow draws blank
+        // (its texels are not written below) rather than failing validation.
+        let limit = device.limits().max_texture_dimension_2d;
+        if width > limit || height > limit {
+            log::warn!(
+                "Glow AlphaImage of {width}x{height} px does not fit this GPU's {limit} px textures; it draws blank"
+            );
+        }
+        let (width, height) = (width.min(limit), height.min(limit));
         let texture = device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("Glow AlphaImage frame"),
             size: wgpu::Extent3d {
                 width,
@@ -899,14 +921,14 @@ impl Compositor {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        if image.pixels().len() == (width * height) as usize {
+        if image.pixels(frame).len() == (width * height) as usize {
             crate::render::atlas_growth::write_texels(
                 queue,
                 &texture,
                 [0, 0],
                 [width, height],
                 1,
-                image.pixels(),
+                image.pixels(frame),
             );
         }
         let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -919,19 +941,21 @@ impl Compositor {
                 ),
             }],
         });
-        self.images.push((image.clone(), binding));
+        self.images.push((image.clone(), frame, binding));
         self.images.len() - 1
     }
 }
 
 /// The plane rectangle one glow rescales, `origin` in plane pixels. Nothing
 /// is drawn unless the canvas meets the plane (`Rect_Intersect` at
-/// `0x004213FA`, tested at `0x00421411..0x0042141E`). Frame 0 then starts at
-/// its own offset: the left and top edges clip to the canvas and plane, the
-/// right and bottom to the plane alone (`0x00421480..0x004214F4`). Every
-/// frame byte, 0 included, rescales the A beneath it.
+/// `0x004213FA`, tested at `0x00421411..0x0042141E`). The frame (0, or the
+/// one Ares' `0x0042146E` hook passes) then starts at its own offset: the
+/// left and top edges clip to the canvas and plane, the right and bottom to
+/// the plane alone (`0x00421480..0x004214F4`). Every frame byte, 0 included,
+/// rescales the A beneath it.
 fn glow_rect(
     image: &AlphaImage,
+    frame: u16,
     [x, y]: [i32; 2],
     [plane_w, plane_h]: [i32; 2],
 ) -> Option<[i32; 4]> {
@@ -940,7 +964,7 @@ fn glow_rect(
     if (x + canvas_w).min(plane_w) <= left || (y + canvas_h).min(plane_h) <= top {
         return None;
     }
-    let [frame_x, frame_y, frame_w, frame_h] = image.frame_bounds();
+    let [frame_x, frame_y, frame_w, frame_h] = image.frame_bounds(frame);
     let left = left.max(x + frame_x);
     let top = top.max(y + frame_y);
     let right = (x + frame_x + frame_w).min(plane_w);
@@ -957,6 +981,7 @@ fn create_plane_texture(
     usage: wgpu::TextureUsages,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
+        texture_binding_view_dimension: None,
         label: Some(label),
         size: wgpu::Extent3d {
             width: width.max(1),
@@ -1052,18 +1077,81 @@ fn virtual_dimensions(screen: [u32; 2], zoom: f32) -> [u32; 2] {
     screen.map(|value| ((value as f32 / zoom).ceil() as u32).max(1))
 }
 
-fn clamp_cell_range(min_v: i32, max_v: i32, limit: u16) -> Option<(u16, u16)> {
-    if limit == 0 {
-        return None;
-    }
-    let upper = i32::from(limit) - 1;
-    let start = min_v.clamp(0, upper);
-    let end = max_v.clamp(0, upper);
-    if start > end {
-        return None;
-    }
-    Some((start as u16, end as u16))
+/// [`iso_to_screen`] at Z 0 for any cell, on the map or past its edge.
+fn cell_screen_origin(rx: i32, ry: i32) -> (i32, i32) {
+    use crate::map::terrain::{TILE_HEIGHT, TILE_WIDTH};
+    const HALF_W: i64 = TILE_WIDTH as i64 / 2;
+    const HALF_H: i64 = TILE_HEIGHT as i64 / 2;
+    let sx = (i64::from(rx) - i64::from(ry)) * HALF_W - HALF_W;
+    let sy = (i64::from(rx) + i64::from(ry)) * HALF_H + HALF_H;
+    (sx as i32, sy as i32)
 }
+
+/// Largest cell coordinate magnitude accepted for shroud bounds so diagonal
+/// sums and pixel offsets stay well inside `i32` without overflow.
+const MAX_SHROUD_CELL_COORD: f32 = 1_000_000.0;
+
+/// The cells `min_v..=max_v` may name, map or not: `None` for an empty range
+/// or a map without cells.
+fn cell_range(min_v: i32, max_v: i32, limit: u16) -> Option<(i32, i32)> {
+    (limit != 0 && min_v <= max_v).then_some((min_v, max_v))
+}
+
+fn visible_cell_bounds_for(
+    cam_x: f32,
+    cam_y: f32,
+    vp_w: i32,
+    vp_h: i32,
+    pad: [u32; 2],
+    map_size: [u16; 2],
+) -> Option<((i32, i32), (i32, i32))> {
+    if !cam_x.is_finite() || !cam_y.is_finite() {
+        return None;
+    }
+    let pad_x = pad[0] as f32;
+    let pad_y = pad[1] as f32;
+    let left = cam_x - pad_x;
+    let right = cam_x + vp_w as f32 + pad_x;
+    let top = cam_y - pad_y;
+    let bottom = cam_y + vp_h as f32 + pad_y;
+    let corners = [
+        screen_to_iso(left, top),
+        screen_to_iso(right, top),
+        screen_to_iso(left, bottom),
+        screen_to_iso(right, bottom),
+    ];
+
+    let mut min_rx = f32::INFINITY;
+    let mut max_rx = f32::NEG_INFINITY;
+    let mut min_ry = f32::INFINITY;
+    let mut max_ry = f32::NEG_INFINITY;
+    for (rx, ry) in corners {
+        if !rx.is_finite()
+            || !ry.is_finite()
+            || rx.abs() > MAX_SHROUD_CELL_COORD
+            || ry.abs() > MAX_SHROUD_CELL_COORD
+        {
+            return None;
+        }
+        min_rx = min_rx.min(rx);
+        max_rx = max_rx.max(rx);
+        min_ry = min_ry.min(ry);
+        max_ry = max_ry.max(ry);
+    }
+
+    let rx_range = cell_range(
+        min_rx.floor() as i32 - SHROUD_CELL_PAD,
+        max_rx.ceil() as i32 + SHROUD_CELL_PAD,
+        map_size[0],
+    )?;
+    let ry_range = cell_range(
+        min_ry.floor() as i32 - SHROUD_CELL_PAD,
+        max_ry.ceil() as i32 + SHROUD_CELL_PAD,
+        map_size[1],
+    )?;
+    Some((rx_range, ry_range))
+}
+
 impl ShroudBuffer {
     fn visible_cell_bounds(
         &self,
@@ -1071,42 +1159,19 @@ impl ShroudBuffer {
         cam_y: f32,
         vp_w: i32,
         vp_h: i32,
-    ) -> Option<((u16, u16), (u16, u16))> {
-        let pad_x = self.frames.canvas[0].max(self.fog_frames.canvas[0]) as f32;
-        let pad_y = self.frames.canvas[1].max(self.fog_frames.canvas[1]) as f32;
-        let left = cam_x - pad_x;
-        let right = cam_x + vp_w as f32 + pad_x;
-        let top = cam_y - pad_y;
-        let bottom = cam_y + vp_h as f32 + pad_y;
-        let corners = [
-            screen_to_iso(left, top),
-            screen_to_iso(right, top),
-            screen_to_iso(left, bottom),
-            screen_to_iso(right, bottom),
+    ) -> Option<((i32, i32), (i32, i32))> {
+        let pad = [
+            self.frames.canvas[0].max(self.fog_frames.canvas[0]),
+            self.frames.canvas[1].max(self.fog_frames.canvas[1]),
         ];
-
-        let mut min_rx = f32::INFINITY;
-        let mut max_rx = f32::NEG_INFINITY;
-        let mut min_ry = f32::INFINITY;
-        let mut max_ry = f32::NEG_INFINITY;
-        for (rx, ry) in corners {
-            min_rx = min_rx.min(rx);
-            max_rx = max_rx.max(rx);
-            min_ry = min_ry.min(ry);
-            max_ry = max_ry.max(ry);
-        }
-
-        let rx_range = clamp_cell_range(
-            min_rx.floor() as i32 - SHROUD_CELL_PAD,
-            max_rx.ceil() as i32 + SHROUD_CELL_PAD,
-            self.map_width,
-        )?;
-        let ry_range = clamp_cell_range(
-            min_ry.floor() as i32 - SHROUD_CELL_PAD,
-            max_ry.ceil() as i32 + SHROUD_CELL_PAD,
-            self.map_height,
-        )?;
-        Some((rx_range, ry_range))
+        visible_cell_bounds_for(
+            cam_x,
+            cam_y,
+            vp_w,
+            vp_h,
+            pad,
+            [self.map_width, self.map_height],
+        )
     }
 
     /// Create a new shroud buffer for the given screen and map dimensions.
@@ -1170,7 +1235,7 @@ impl ShroudBuffer {
 
     /// Apply the local graphics preference through this A source's uniform.
     /// Every reader's WGSL lifts the stored bytes with the same strength.
-    pub(crate) fn set_translucent_fog(&mut self, queue: &wgpu::Queue, enabled: bool) {
+    pub fn set_translucent_fog(&mut self, queue: &wgpu::Queue, enabled: bool) {
         let strength = if enabled { 500 } else { FOG_STRENGTH_MILLI };
         if self.fog_strength_milli != strength {
             self.fog_strength_milli = strength;
@@ -1181,7 +1246,7 @@ impl ShroudBuffer {
 
     /// Cell47EFE0/47F250 load the literal FOG.SHP at81CE10. Keep its raw
     /// brightness bytes with the existing A-buffer source owner.
-    pub(crate) fn install_fog_frames(
+    pub fn install_fog_frames(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1217,7 +1282,6 @@ impl ShroudBuffer {
     /// Native per-cell ordering is retained. A new fog generation that
     /// selects the same frames for every cell in view keeps the plane as
     /// drawn. Returns whether the plane was recomposed.
-    #[allow(clippy::too_many_arguments)]
     pub fn rebuild_if_needed(
         &mut self,
         device: &wgpu::Device,
@@ -1293,7 +1357,7 @@ impl ShroudBuffer {
         if let Some(path) = std::env::var_os("RA2_DUMP_SHROUD") {
             let mut own = device.create_command_encoder(&Default::default());
             self.compose(device, queue, &mut own, fog_options);
-            queue.submit([own.finish()]);
+            let _ = queue.submit([own.finish()]);
             match self.read_plane(device, queue, [0, 0], [self.width, self.height]) {
                 Ok(plane) => {
                     if let Err(e) = image::save_buffer(
@@ -1360,14 +1424,20 @@ impl ShroudBuffer {
         // Native6D7312..6D7532 visits increasing screen diagonals, then
         // increasing X/decreasing Y within each diagonal. Each cell copies
         // its ground source before blending fog (4801F0); preserve that order.
-        for diagonal in
-            u32::from(rx_start) + u32::from(ry_start)..=u32::from(rx_end) + u32::from(ry_end)
-        {
-            let start = u32::from(rx_start).max(diagonal.saturating_sub(u32::from(ry_end)));
-            let end = u32::from(rx_end).min(diagonal - u32::from(ry_start));
+        //
+        // VERA: the view can reach past the map's cells (for example a small map
+        // zoomed out or a touch inset). Those cells take the full shroud frame
+        // like gamemd's Dummy cell: left out, they would keep the neutral A, and
+        // smoke drifting there would draw fully lit.
+        let in_map = |rx: i32, ry: i32| {
+            (0..i32::from(self.map_width)).contains(&rx)
+                && (0..i32::from(self.map_height)).contains(&ry)
+        };
+        for diagonal in rx_start + ry_start..=rx_end + ry_end {
+            let start = rx_start.max(diagonal - ry_end);
+            let end = rx_end.min(diagonal - ry_start);
             for x in start..=end {
-                let rx = x as u16;
-                let ry = (diagonal - x) as u16;
+                let y = diagonal - x;
                 // The shroud lattice is FLAT: gamemd's per-cell edge blit
                 // (`Tactical_layer_shroud_edges @ 0x006D3660`) takes
                 // `CellClass::Get_Center_Coords`, forces the coord's Z to 0,
@@ -1376,13 +1446,28 @@ impl ShroudBuffer {
                 // with no gaps at cliffs, ramps, or bridge ends. Blitting at
                 // cell height instead left an undarkened tear at every height
                 // discontinuity.
-                let (sx, sy) = iso_to_screen(rx, ry, 0);
-                let vx = sx as i32 - cam_xi;
-                let vy = sy as i32 - cam_yi;
+                let (sx, sy) = cell_screen_origin(x, y);
+                let vx = sx - cam_xi;
+                let vy = sy - cam_yi;
 
                 if vx + canvas[0] <= 0 || vx >= vp_w || vy + canvas[1] <= 0 || vy >= vp_h {
                     continue;
                 }
+                if !in_map(x, y) {
+                    // As an unseen cell's: -2 on both channels under fog.
+                    let fog_edge = fog_options.fog_of_war && !fog_options.current_house_defeated;
+                    let edge = if fog_edge {
+                        FULL_SHROUD_FRAME
+                    } else {
+                        NO_FRAME
+                    };
+                    blits.push(CellBlits {
+                        origin: [vx, vy],
+                        frames: [FULL_SHROUD_FRAME, edge],
+                    });
+                    continue;
+                }
+                let (rx, ry) = (x as u16, y as u16);
 
                 let frames = if fog_options.fog_of_war {
                     //47F018..47F038 selects FOG.SHP for the ground copy too.
@@ -1477,21 +1562,21 @@ impl ShroudBuffer {
     /// Read-only GPU source. The view stays stable until a resize; the uniform
     /// holds the floored world origin from the last rebuild.
     /// A number that changes whenever what the plane shows may change.
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    pub(crate) fn gpu_source(&self) -> (&wgpu::TextureView, &wgpu::Buffer) {
+    pub fn gpu_source(&self) -> (&wgpu::TextureView, &wgpu::Buffer) {
         (&self.view, &self.source_uniform)
     }
 
     /// The plane's world origin: the floored camera of its last rebuild.
-    pub(crate) fn world_origin(&self) -> [i32; 2] {
+    pub fn world_origin(&self) -> [i32; 2] {
         [self.last_cam_x as i32, self.last_cam_y as i32]
     }
 
     /// Record what the plane shows, for [`Self::shows_kept`].
-    pub(crate) fn keep(&self, kept: &mut KeptPlane) {
+    pub fn keep(&self, kept: &mut KeptPlane) {
         kept.origin = self.world_origin();
         kept.blits.clone_from(&self.drawn_blits);
         kept.options = self.last_fog_options;
@@ -1503,7 +1588,7 @@ impl ShroudBuffer {
     /// bottom) reads the A it read when `kept` was recorded. A pixel's A is a
     /// pure function of the blits over it, the frames they select and what
     /// `epoch` counts.
-    pub(crate) fn shows_kept(&self, kept: &KeptPlane, area: [i32; 4]) -> bool {
+    pub fn shows_kept(&self, kept: &KeptPlane, area: [i32; 4]) -> bool {
         let frames = if self.last_fog_options.fog_of_war {
             &self.fog_frames
         } else {
@@ -1524,8 +1609,8 @@ impl ShroudBuffer {
 
     /// Synthetic native A input for GPU leaf tests, through the production
     /// source allocation and uniform owner. Pixels are row-major, without padding.
-    #[cfg(test)]
-    pub(crate) fn fixture(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         size: [u32; 2],
@@ -1549,7 +1634,7 @@ impl ShroudBuffer {
     }
 
     /// Replace the plane's bytes (row-major, unpadded) ahead of later work.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn write_plane(&self, queue: &wgpu::Queue, pixels: &[u8]) {
         assert_eq!(pixels.len(), (self.width * self.height) as usize);
         crate::render::atlas_growth::write_texels(
@@ -1563,9 +1648,8 @@ impl ShroudBuffer {
     }
 
     /// Rebuild through a submission of its own, as a frame would.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn rebuild_submitted(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn rebuild_submitted(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1594,13 +1678,13 @@ impl ShroudBuffer {
             native_cells,
             fog_options,
         );
-        queue.submit([encoder.finish()]);
+        let _ = queue.submit([encoder.finish()]);
         rebuilt
     }
 
     /// The plane's raw bytes over a rectangle, after every submitted
     /// composition: a synchronous readback for diagnostics and tests.
-    pub(crate) fn read_plane(
+    pub fn read_plane(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1622,7 +1706,7 @@ impl ShroudBuffer {
     /// The A a world pixel holds as the world blitters read it, after every
     /// submitted composition; `None` outside the plane. A synchronous
     /// readback for diagnostics and tests.
-    pub(crate) fn read_world(
+    pub fn read_world(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1661,6 +1745,16 @@ mod tests {
     use crate::sim::intern;
     use crate::sim::vision::apply_gap_generators;
 
+    /// Frames stack in columns of as many as the limit holds; a canvas or a
+    /// column count past the limit is refused rather than asserted.
+    #[test]
+    fn a_frame_atlas_past_the_device_limit_is_refused_not_asserted() {
+        assert_eq!(frame_atlas_size(10, [64, 64], 256), Some(([192, 256], 4)));
+        assert_eq!(frame_atlas_size(0, [64, 64], 256), Some(([1, 1], 4)));
+        assert_eq!(frame_atlas_size(1, [9000, 1], 8192), None);
+        assert_eq!(frame_atlas_size(200, [64, 64], 256), None);
+    }
+
     /// A scrolled plane holds the same cells at other lattice origins, and
     /// only the cells over the compared world pixels matter.
     #[test]
@@ -1690,8 +1784,10 @@ mod tests {
 
     #[test]
     fn virtual_source_covers_the_supported_zoomed_out_view() {
-        assert_eq!(virtual_dimensions([1280, 720], 0.25), [5120, 2880]);
-        assert_eq!(virtual_dimensions([3840, 2160], 0.25), [15360, 8640]);
+        // The wheel's closest-out zoom (`camera::MIN_ZOOM`) and a continuous one.
+        assert_eq!(virtual_dimensions([1280, 720], 0.5), [2560, 1440]);
+        assert_eq!(virtual_dimensions([3840, 2160], 0.5), [7680, 4320]);
+        assert_eq!(virtual_dimensions([1920, 1080], 0.840_896_4), [2284, 1285]);
         assert_eq!(virtual_dimensions([19, 11], 0.75), [26, 15]);
     }
 
@@ -1739,36 +1835,6 @@ mod tests {
         FogState::new(16, 16)
     }
 
-    /// The generator's own ground stays at full brightness.
-    ///
-    /// VERA painted a flat half-bright field over it — a constant with no
-    /// counterpart anywhere in the retail shroud path, which dimmed the
-    /// owner's own base by roughly half over a radius-11 circle for the rest
-    /// of the match.
-    #[test]
-    fn a_friendly_gap_generator_does_not_darken_its_owners_ground() {
-        let owner = intern::test_intern("Americans");
-        let interner = intern::test_interner();
-        let mut fog = fog_16();
-        explored_block(&mut fog, owner);
-        apply_gap_generators(
-            &mut fog,
-            &Default::default(),
-            &[(owner, 6, 6, 2)],
-            &interner,
-        );
-
-        assert!(
-            fog.is_cell_gap_fog(owner, 6, 6),
-            "the sim still records friendly gap coverage for other consumers"
-        );
-        assert_eq!(
-            cell_fill(&fog, owner, 6, 6, &SHROUD_EDGE_LUT),
-            CellFill::None,
-            "the shroud buffer must leave the generator's own ground alone"
-        );
-    }
-
     /// Past mapping without a sustained sight contribution is concealed.
     #[test]
     fn a_hostile_gap_generator_still_blacks_the_cell_out() {
@@ -1808,10 +1874,7 @@ mod tests {
 
         sim.reveal_entire_map(
             Some(local),
-            crate::sim::world::UninitContext::new(
-                crate::rules::ruleset::RuleSet::empty_for_test(),
-                None,
-            ),
+            crate::sim::world::UninitContext::new(crate::rules::ruleset::RuleSet::empty_for_test()),
         );
 
         assert_eq!(
@@ -1822,40 +1885,6 @@ mod tests {
             cell_fill(sim.fog(), other, 3, 2, &SHROUD_EDGE_LUT),
             CellFill::Frame(15)
         );
-    }
-
-    #[test]
-    fn shroud_current_sight_keeps_tactical_cell_bright_until_pending_boundary() {
-        let views = crate::sim::world::gap_generator_tests::sustained_source_gap_limbo_views();
-        assert_eq!(views.len(), 5);
-        for (fog, owner, bright) in views {
-            assert_eq!(
-                cell_fill(&fog, owner, 16, 16, &SHROUD_EDGE_LUT),
-                if bright {
-                    CellFill::None
-                } else {
-                    CellFill::Frame(15)
-                },
-                "the production source/gap/Limbo/120-frame sweep reaches the A selector"
-            );
-        }
-    }
-
-    #[test]
-    fn shroud_current_sight_nontransitive_allied_view_stays_dark() {
-        let views = crate::sim::world::gap_generator_tests::nontransitive_source_gap_views();
-        assert_eq!(views.len(), 4);
-        for (fog, direct_ally, indirect_ally) in views {
-            assert_eq!(
-                cell_fill(&fog, direct_ally, 16, 16, &SHROUD_EDGE_LUT),
-                CellFill::None
-            );
-            assert_eq!(
-                cell_fill(&fog, indirect_ally, 16, 16, &SHROUD_EDGE_LUT),
-                CellFill::Frame(15)
-            );
-            assert!(!fog.is_cell_visible(indirect_ally, 16, 16));
-        }
     }
 
     #[test]
@@ -1875,141 +1904,6 @@ mod tests {
             CellFill::Frame(idx) => assert!(idx < 48, "frame {idx} is outside SHROUD.SHP"),
             other => panic!("a shroud boundary cell must take a frame, got {other:?}"),
         }
-    }
-
-    /// The sim bumps the view generation every committed tick. One that
-    /// changes no cell in view keeps the drawn plane and records no work; a
-    /// change in view redraws exactly what a fresh buffer draws.
-    #[test]
-    #[ignore = "requires GPU; the A plane's composition"]
-    fn a_fog_generation_that_changes_no_cell_in_view_keeps_the_drawn_plane() {
-        let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-        let owner = intern::test_intern("Americans");
-        // Distinct frames, so a wrong selection changes bytes.
-        let frames: Vec<Vec<u8>> = (0..48u8).map(|frame| vec![frame; 60 * 30]).collect();
-        let size = [320, 200];
-        let new_source = || {
-            ShroudBuffer::new(
-                &gpu.device,
-                &gpu.queue,
-                size,
-                [32, 32],
-                frames.clone(),
-                [60, 30],
-                SHROUD_EDGE_LUT,
-            )
-        };
-        // The view's centre is cell (16, 16).
-        let rebuild = |source: &mut ShroudBuffer, fog: &FogState| {
-            source.rebuild_submitted(
-                &gpu.device,
-                &gpu.queue,
-                fog,
-                owner,
-                -190.0,
-                410.0,
-                size[0],
-                size[1],
-                1.0,
-                None,
-                FogDrawOptions::default(),
-            )
-        };
-        let mut fog = FogState::new(32, 32);
-        for ry in 14..=18 {
-            for rx in 14..=18 {
-                fog.mark_visible_for_owner(owner, rx, ry);
-            }
-        }
-        let plane = |source: &ShroudBuffer| {
-            source
-                .read_plane(&gpu.device, &gpu.queue, [0, 0], size)
-                .unwrap()
-        };
-        let mut source = new_source();
-        assert!(rebuild(&mut source, &fog));
-        let drawn = plane(&source);
-
-        fog.mark_visible_for_owner(owner, 31, 0);
-        fog.bump_view_generation();
-        assert!(!rebuild(&mut source, &fog), "the change is out of view");
-        assert_eq!(plane(&source), drawn);
-
-        fog.mark_visible_for_owner(owner, 19, 16);
-        fog.bump_view_generation();
-        assert!(rebuild(&mut source, &fog));
-        assert_ne!(plane(&source), drawn);
-        let mut fresh = new_source();
-        assert!(rebuild(&mut fresh, &fog));
-        assert_eq!(plane(&source), plane(&fresh));
-    }
-
-    /// `AlphaShapeClass::DrawAll_NoMask @ 0x00421350` after the cells: frame
-    /// 0 from its own offset and past its canvas's right edge (only the plane
-    /// clips right and bottom), the plane's left and bottom edges clipping it,
-    /// each byte rescaling A (254 doubles, 0 zeroes). A changed glow list
-    /// redraws a plane whose fog is unchanged; an equal one does not.
-    #[test]
-    #[ignore = "requires GPU; glow A rescaling and its redraw"]
-    fn a_glow_rescales_a_under_frame_zero_and_redraws_when_it_changes() {
-        let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-        let owner = intern::test_intern("Americans");
-        let size = [64, 32];
-        let mut source = ShroudBuffer::new(
-            &gpu.device,
-            &gpu.queue,
-            size,
-            [32, 32],
-            Vec::new(),
-            [60, 30],
-            SHROUD_EDGE_LUT,
-        );
-        let fog = FogState::new(32, 32);
-        let rebuild = |source: &mut ShroudBuffer| {
-            source.rebuild_submitted(
-                &gpu.device,
-                &gpu.queue,
-                &fog,
-                owner,
-                100.0,
-                50.0,
-                size[0],
-                size[1],
-                1.0,
-                None,
-                FogDrawOptions::default(),
-            )
-        };
-        assert!(rebuild(&mut source));
-        let image = std::sync::Arc::new(crate::rules::alpha_image_assets::AlphaImage::for_test(
-            [3, 4],
-            [1, 1, 3, 2],
-            vec![255, 254, 0, 9, 9, 9],
-        ));
-        // Plane origin (-2,30): the canvas ends at x 1, and frame 0 covers
-        // x -1..2 and y 31..33.
-        let glow = || AlphaShapeDraw {
-            origin: [98, 80],
-            image: image.clone(),
-        };
-        source.set_alpha_shapes([glow()]);
-        assert!(rebuild(&mut source));
-        let a = |x: f32, y: f32| {
-            source.read_world(&gpu.device, &gpu.queue, 100.0 + x, 50.0 + y, 100.0, 50.0)
-        };
-        assert_eq!(
-            [a(0.0, 31.0), a(1.0, 31.0), a(2.0, 31.0), a(0.0, 30.0)],
-            [Some(254), Some(0), Some(NEUTRAL), Some(NEUTRAL)]
-        );
-
-        source.set_alpha_shapes([glow()]);
-        assert!(!rebuild(&mut source));
-        source.set_alpha_shapes([]);
-        assert!(rebuild(&mut source));
-        assert_eq!(
-            source.read_world(&gpu.device, &gpu.queue, 100.0, 81.0, 100.0, 50.0),
-            Some(NEUTRAL)
-        );
     }
 }
 
@@ -2081,7 +1975,7 @@ fn source_uniform(
 /// A disabled source for operation classes that do not read native A (surface
 /// stores and screen UI), and for an absent/sandbox world. This constant is not
 /// a second live A plane. Keeping it with the source owner also shares its ABI.
-pub(crate) fn neutral_gpu_source(
+pub fn neutral_gpu_source(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> (wgpu::TextureView, wgpu::Buffer) {

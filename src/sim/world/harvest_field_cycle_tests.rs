@@ -10,6 +10,10 @@ use super::harvest_field_oracle_tests::{registry, row_scene};
 use super::refinery_dock_oracle_tests::Scene;
 use crate::sim::miner::MinerState;
 use crate::sim::ore_growth::OreGrowthConfig;
+use crate::sim::world::sim_navigation_rebuild::path_grid_snapshot;
+use crate::sim::world::world_commands::area_guard_key_command;
+use crate::sim::world::world_commands::decode_native_command_record;
+use crate::sim::world::world_commands::encode_megamission_record;
 
 /// One miner's observable state after a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -22,14 +26,14 @@ struct Sample {
 }
 
 fn frame(s: &mut Scene) -> Sample {
-    let grid = s.sim.path_grid_snapshot();
+    let grid = path_grid_snapshot(&s.sim.map.path_grid);
     s.sim
         .advance_tick(&[], Some(&s.rules), grid.as_deref(), Some(registry()), 67);
     let miner = s.sim.substrate.entities.get(s.miner).unwrap();
-    let state = miner.miner.as_ref().unwrap();
+    let state = s.sim.miner_of(miner).unwrap();
     Sample {
         cell: (miner.position.rx(), miner.position.ry()),
-        state: miner.miner_state(),
+        state: miner.miner_state(s.sim.miner_of(miner)),
         bales: state.cargo().len(),
         harvesting: state.harvesting(),
         driving: miner.navigation.nav_com().is_some(),
@@ -53,7 +57,13 @@ fn field(at: (u16, u16), ore: serde_json::Value) -> Scene {
 }
 
 fn bales_at(s: &Scene, cell: (u16, u16)) -> Option<u8> {
-    let overlay = s.sim.overlay_grid.as_ref().unwrap().cell(cell.0, cell.1);
+    let overlay = s
+        .sim
+        .map
+        .overlay_grid
+        .as_ref()
+        .unwrap()
+        .cell(cell.0, cell.1);
     overlay.overlay_id.map(|_| overlay.overlay_data)
 }
 
@@ -138,13 +148,17 @@ fn until_first_bale(s: &mut Scene) {
 }
 
 fn order(s: &mut Scene, command: crate::sim::command::Command) {
-    assert!(s.sim.apply_command_with_overlays(
-        "Americans",
-        &command,
-        &s.rules,
-        Some(registry()),
-        crate::sim::world::FrameEffects::default(),
-    ));
+    assert!(
+        (s.sim.apply_command_with_overlays(
+            crate::sim::command::CommandSender::Player(None),
+            "Americans",
+            &command,
+            &s.rules,
+            Some(registry()),
+            &mut crate::sim::world::FrameEffects::default(),
+        ))
+        .is_ok()
+    );
 }
 
 /// A player refinery order on a cutting miner: its mission becomes the
@@ -198,32 +212,68 @@ fn retail_war_miner_area_guard_returns_to_harvesting() {
         s.sim.houses.reorder_for_test(&[owner]);
         let ore_cell = if on_ore { (15, 15) } else { (16, 15) };
         let ore = registry.id_for_name("TIB01").unwrap();
-        let grid = s.sim.overlay_grid.as_mut().unwrap();
+        let grid = s.sim.map.overlay_grid.as_mut().unwrap();
         grid.place_overlay(ore_cell.0, ore_cell.1, ore, 10);
         grid.recalculate_runtime_cell(
-            s.sim.resolved_terrain.as_mut().unwrap(),
+            s.sim.map.resolved_terrain.as_mut().unwrap(),
             &registry,
             ore_cell,
         );
         // G's existing selection producer, exact event codec and receiver;
         // no test assigns AreaGuard or Harvest directly.
-        let command = s.sim.area_guard_key_command(s.miner, &s.rules).unwrap();
-        let record = s.sim.encode_megamission_record(owner, &command).unwrap();
-        let command = s.sim.decode_native_command_record(&record, 0).unwrap();
-        assert!(s.sim.apply_command_with_overlays(
-            "Americans",
-            &command.payload,
+        let command = area_guard_key_command(
+            s.sim.playfield_bounds(),
+            s.sim.playfield_size_height(),
+            &s.sim.substrate.occupancy,
+            &s.sim.substrate.entities,
+            &s.sim.substrate.miners,
+            &s.sim.substrate.slave_managers,
+            &s.sim.bombs,
+            &s.sim.substrate.voxel_anims,
+            &s.sim.interner,
+            &s.sim.terrain_objects,
+            &s.sim.session,
+            &s.sim.houses,
+            s.sim.map.resolved_terrain.as_ref(),
+            s.sim.map.overlay_grid.as_ref(),
+            s.miner,
             &s.rules,
-            Some(&registry),
-            Default::default(),
-        ));
+        )
+        .unwrap();
+        let record = encode_megamission_record(
+            &s.sim.substrate.entities,
+            &s.sim.session,
+            &s.sim.houses,
+            owner,
+            &command,
+        )
+        .unwrap();
+        let command = decode_native_command_record(
+            &s.sim.substrate.entities,
+            &s.sim.session,
+            &s.sim.houses,
+            &record,
+            0,
+        )
+        .unwrap();
+        assert!(
+            (s.sim.apply_command_with_overlays(
+                crate::sim::command::CommandSender::Player(None),
+                "Americans",
+                &command.payload,
+                &s.rules,
+                Some(&registry),
+                &mut Default::default(),
+            ))
+            .is_ok()
+        );
         let mut harvested = false;
         for _ in 0..180 {
-            let grid = s.sim.path_grid_snapshot();
+            let grid = path_grid_snapshot(&s.sim.map.path_grid);
             s.sim
                 .advance_tick(&[], Some(&s.rules), grid.as_deref(), Some(&registry), 67);
             let miner = s.sim.entities().get(s.miner).unwrap();
-            if !miner.miner.as_ref().unwrap().cargo().is_empty() {
+            if !s.sim.miner_of(miner).unwrap().cargo().is_empty() {
                 assert_eq!(miner.mission.current().known(), Some(MissionType::Harvest));
                 assert_eq!((miner.position.rx(), miner.position.ry()), ore_cell);
                 harvested = true;
@@ -268,20 +318,24 @@ fn retail_war_miner_attacks_without_cutting_ore_and_resumes_its_idle_mission() {
         );
         s.sim.ore_growth_config = OreGrowthConfig::disabled();
         let retail_order = |s: &mut Scene, command: Command| {
-            assert!(s.sim.apply_command_with_overlays(
-                "Americans",
-                &command,
-                &s.rules,
-                Some(&registry),
-                crate::sim::world::FrameEffects::default(),
-            ));
+            assert!(
+                (s.sim.apply_command_with_overlays(
+                    crate::sim::command::CommandSender::Player(None),
+                    "Americans",
+                    &command,
+                    &s.rules,
+                    Some(&registry),
+                    &mut crate::sim::world::FrameEffects::default(),
+                ))
+                .is_ok()
+            );
         };
         if on_ore {
             let ore = registry.id_for_name("TIB01").unwrap();
-            let grid = s.sim.overlay_grid.as_mut().unwrap();
+            let grid = s.sim.map.overlay_grid.as_mut().unwrap();
             grid.place_overlay(15, 15, ore, 10);
             grid.recalculate_runtime_cell(
-                s.sim.resolved_terrain.as_mut().unwrap(),
+                s.sim.map.resolved_terrain.as_mut().unwrap(),
                 &registry,
                 (15, 15),
             );
@@ -295,39 +349,17 @@ fn retail_war_miner_attacks_without_cutting_ore_and_resumes_its_idle_mission() {
             );
         }
         let step = |s: &mut Scene| {
-            let grid = s.sim.path_grid_snapshot();
+            let grid = path_grid_snapshot(&s.sim.map.path_grid);
             s.sim
                 .advance_tick(&[], Some(&s.rules), grid.as_deref(), Some(&registry), 67);
         };
         for _ in 0..60 {
             step(&mut s);
-            if !on_ore
-                || !s
-                    .sim
-                    .substrate
-                    .entities
-                    .get(s.miner)
-                    .unwrap()
-                    .miner
-                    .as_ref()
-                    .unwrap()
-                    .cargo()
-                    .is_empty()
-            {
+            if !on_ore || !s.sim.miner(s.miner).unwrap().cargo().is_empty() {
                 break;
             }
         }
-        let bales = s
-            .sim
-            .substrate
-            .entities
-            .get(s.miner)
-            .unwrap()
-            .miner
-            .as_ref()
-            .unwrap()
-            .cargo()
-            .len();
+        let bales = s.sim.miner(s.miner).unwrap().cargo().len();
         assert_eq!(bales, usize::from(on_ore), "initial field gate");
         let ore_before = bales_at(&s, (15, 15));
         let enemy = s.sim.interner.intern("Russians");
@@ -373,7 +405,7 @@ fn retail_war_miner_attacks_without_cutting_ore_and_resumes_its_idle_mission() {
             let miner = s.sim.substrate.entities.get(s.miner).unwrap();
             if miner.mission.current().known() == Some(MissionType::Attack) {
                 assert_eq!(
-                    miner.miner.as_ref().unwrap().cargo().len(),
+                    s.sim.miner_of(miner).unwrap().cargo().len(),
                     bales,
                     "Attack does not harvest"
                 );
@@ -383,7 +415,7 @@ fn retail_war_miner_attacks_without_cutting_ore_and_resumes_its_idle_mission() {
                     "Attack leaves the field alone"
                 );
                 assert!(
-                    !miner.miner.as_ref().unwrap().harvesting(),
+                    !s.sim.miner_of(miner).unwrap().harvesting(),
                     "Unit AI clears OREGATH before fire"
                 );
             } else if !s.sim.substrate.entities.contains(victim) {
@@ -409,25 +441,14 @@ fn retail_war_miner_attacks_without_cutting_ore_and_resumes_its_idle_mission() {
                 e.health.current(),
                 e.death.is_dying(),
                 e.is_object_alive(),
-                e.infantry_sprite_pose(),
+                s.sim.substrate.entities.infantry_sprite_pose(victim),
             )),
         );
         if on_ore {
             let mut resumed = false;
             for _ in 0..60 {
                 step(&mut s);
-                if s.sim
-                    .substrate
-                    .entities
-                    .get(s.miner)
-                    .unwrap()
-                    .miner
-                    .as_ref()
-                    .unwrap()
-                    .cargo()
-                    .len()
-                    > bales
-                {
+                if s.sim.miner(s.miner).unwrap().cargo().len() > bales {
                     resumed = true;
                     break;
                 }

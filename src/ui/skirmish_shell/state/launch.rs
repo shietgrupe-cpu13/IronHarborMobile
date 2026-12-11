@@ -2,13 +2,12 @@
 
 use crate::map::scenario_menu::MapMenuEntry;
 use crate::skirmish_launch::{
-    LaunchStartPosition, LaunchTeam, LaunchValidationError, NETWORK_PLAYER_SLOT_COUNT,
-    PreFillHouseRoster, SkirmishAiSlot, SkirmishLaunchMode, SkirmishLaunchSession,
-    SkirmishLocalSlot,
+    LaunchCountry, LaunchStartPosition, LaunchTeam, LaunchValidationError, SkirmishAiSlot,
+    SkirmishLaunchMode, SkirmishLaunchSession, SkirmishLocalSlot,
 };
 use crate::skirmish_modes::SkirmishGameMode;
 
-use super::SkirmishShellState;
+use super::{SkirmishAiRowType, SkirmishShellState};
 
 fn launch_start_position(
     slot: usize,
@@ -16,14 +15,21 @@ fn launch_start_position(
 ) -> Result<LaunchStartPosition, LaunchValidationError> {
     match start_position {
         LaunchStartPosition::Auto => Ok(LaunchStartPosition::Auto),
-        // VERA's maps with more than eight starts list them up to thirty.
-        LaunchStartPosition::Position(position) if position < NETWORK_PLAYER_SLOT_COUNT as u8 => {
-            Ok(LaunchStartPosition::Position(position))
-        }
+        // VERA's maps with more than eight starts list them up to
+        // SKIRMISH_MAX_SLOT_COUNT, the domain the start reader owns.
         LaunchStartPosition::Position(position) => {
-            Err(LaunchValidationError::InvalidStartPosition { slot, position })
+            LaunchStartPosition::from_shell_value(i32::from(position))
+                .ok_or(LaunchValidationError::InvalidStartPosition { slot, position })
         }
     }
+}
+
+/// The shell's own Team list offers -2 (no team) and the native teams
+/// (0..=[`NATIVE_TEAMS`](crate::skirmish_launch::NATIVE_TEAMS)-1), so every
+/// team the shell holds is inside the team domain; a value outside it is no
+/// team.
+pub(super) fn shell_team(value: i32) -> LaunchTeam {
+    LaunchTeam::from_shell_value(value).unwrap_or(LaunchTeam::None)
 }
 
 /// A picked colour has to be one the lobby lists. A Random row's stored
@@ -45,13 +51,32 @@ fn launch_color_index(
     }
 }
 
+/// Whether Start skips the "at least two players" and "more than one team"
+/// gates ([`launch_session`]'s `allow_single_team`): `[VERA] SoloSkirmish=`,
+/// or a front end Ares plays in. Ares_AllowSinglePlay (hook `0x006AD0ED`,
+/// Ares.dll `10003AD0`) jumps from after the capacity check over both
+/// (`TXT_NEED_AT_LEAST_TWO_PLAYERS`, `TXT_CANNOT_ALLY`) to `0x006AD2BA`.
+/// `frontend_rules` are the shell's Rules, whose
+/// [`ares`](crate::rules::ruleset::RuleSet::ares) answers for the front end.
+pub fn start_skips_side_gates(
+    solo_skirmish: bool,
+    frontend_rules: Option<&crate::rules::ruleset::RuleSet>,
+) -> bool {
+    solo_skirmish || frontend_rules.is_some_and(crate::rules::ruleset::RuleSet::ares)
+}
+
 /// Pack the current controls into a Start session, or refuse a match that has
 /// fewer than two sides.
 ///
-/// `allow_single_team` is `[VERA] SoloSkirmish=`: it accepts an undisturbed
-/// test match, both with no opponent at all and with every active AI on the
-/// local player's own explicit team. Retail keeps both the "at least two
-/// players" and the "more than one team" gates.
+/// `allow_single_team` ([`start_skips_side_gates`]) accepts a match with no
+/// opponent at all and one with every active AI on the local player's own
+/// explicit team. Retail keeps both the "at least two players" and the "more
+/// than one team" gates.
+///
+/// VERA: a player who picked Observer watches the computers play each
+/// other, so the match needs two computer players or more, not all on one
+/// team, whatever `allow_single_team` says; the map needs a start for each
+/// of them and none for the observer.
 pub fn launch_session(
     state: &SkirmishShellState,
     maps: &[MapMenuEntry],
@@ -67,13 +92,29 @@ pub fn launch_session(
         .iter()
         .filter(|opponent| opponent.is_active())
         .count();
-    let requested_players = active_count + 1;
+    let requested_players = active_count + usize::from(!state.player_observer);
     let capacity = selected_map.player_capacity;
     if capacity < i32::try_from(requested_players).unwrap_or(i32::MAX) {
         return Err(LaunchValidationError::MapCapacityExceeded {
             capacity,
             requested_players,
         });
+    }
+    if state.player_observer {
+        if active_count < 2 {
+            return Err(LaunchValidationError::NoEnabledOpponent);
+        }
+        let mut teams = state
+            .opponents
+            .iter()
+            .filter(|opponent| opponent.is_active())
+            .map(|opponent| shell_team(opponent.team));
+        if let Some(LaunchTeam::Team(team)) = teams.next()
+            && teams.all(|other| other == LaunchTeam::Team(team))
+        {
+            return Err(LaunchValidationError::SameExplicitTeam { team });
+        }
+        return pack_launch_session_without_start_validation(state, maps, modes);
     }
     // Retail keeps its "at least two players" gate.
     if active_count == 0 && !allow_single_team {
@@ -86,9 +127,7 @@ pub fn launch_session(
             .opponents
             .iter()
             .filter(|opponent| opponent.is_active())
-            .all(|opponent| {
-                LaunchTeam::from_shell_value(opponent.team) == LaunchTeam::Team(local_team)
-            });
+            .all(|opponent| shell_team(opponent.team) == LaunchTeam::Team(local_team));
         if all_active_ai_same_team {
             return Err(LaunchValidationError::SameExplicitTeam { team: local_team });
         }
@@ -120,26 +159,52 @@ pub fn pack_launch_session_without_start_validation(
                 mode_id: state.selected_mode.id,
             })?;
 
-    let local = SkirmishLocalSlot {
-        country: state.player_country,
-        country_random: state.player_country_random,
-        color_index: launch_color_index(
-            state,
-            0,
-            state.player_color_index,
-            state.player_color_claimed,
-        )?,
-        color_random: !state.player_color_claimed,
-        start_position: launch_start_position(0, state.player_start_position)?,
-        team: LaunchTeam::from_shell_value(state.player_team),
+    // An observer takes the slot a network room's does
+    // (`ShellRandomAssignmentState::resolve_humans`): no draw, no start and
+    // no team, in the observer's colour.
+    let local = if state.player_observer {
+        SkirmishLocalSlot {
+            country: LaunchCountry::America,
+            country_random: false,
+            color_index: crate::rules::skirmish_colors::OBSERVER_PRIORITY,
+            color_random: false,
+            start_position: LaunchStartPosition::Auto,
+            team: LaunchTeam::None,
+        }
+    } else {
+        SkirmishLocalSlot {
+            country: state.player_country,
+            country_random: state.player_country_random,
+            color_index: launch_color_index(
+                state,
+                0,
+                state.player_color_index,
+                state.player_color_claimed,
+            )?,
+            color_random: !state.player_color_claimed,
+            start_position: launch_start_position(0, state.player_start_position)?,
+            team: shell_team(state.player_team),
+        }
     };
 
     let mut opponents = Vec::new();
+    let mut bots = Vec::new();
     for (idx, opponent) in state.opponents.iter().enumerate() {
         let Some(difficulty) = opponent.row_type.difficulty() else {
             continue;
         };
         let slot = idx + 1;
+        // VERA: a bot row's module (RFC 0001 6j), as the page listed it.
+        if let SkirmishAiRowType::Bot(n) = opponent.row_type {
+            let bot = state.bots.get(n).ok_or_else(|| {
+                LaunchValidationError::InvalidBotSeat(format!("row {slot}: no such bot"))
+            })?;
+            bots.push(crate::skirmish_launch::BotSeat {
+                raw_slot_index: slot as u8,
+                file: bot.file.clone(),
+                sha256: bot.sha256.clone(),
+            });
+        }
         opponents.push(SkirmishAiSlot {
             raw_slot_index: (idx + 1) as u8,
             country: opponent.country,
@@ -152,7 +217,7 @@ pub fn pack_launch_session_without_start_validation(
             )?,
             color_random: !opponent.color_claimed,
             start_position: launch_start_position(slot, opponent.start_position)?,
-            team: LaunchTeam::from_shell_value(opponent.team),
+            team: shell_team(opponent.team),
             difficulty,
         });
     }
@@ -171,30 +236,28 @@ pub fn pack_launch_session_without_start_validation(
     options.crates = state.crates;
     options.mcv_redeploy = state.mcv_redeploy;
     // Then SkirmishDialog's Start/Back packing (`0x006AD88F..0x006AD8A4`)
-    // forces four session bytes whatever the rules default: Fog of War
-    // (`0x00A8B31F`) off, Bridge Destruction (`0x00A8B260`) on, Harvester
-    // Truce (`0x00A8B31D`) off and MultiEngineer (`0x00A8B26C`) off. Only the
-    // network setup dialogs offer the last three.
-    options.fog_of_war = false;
+    // forces Bridge Destruction (`0x00A8B260`) on, and Fog of War, Harvester
+    // Truce and MultiEngineer off. VERA's Game Options can turn those three
+    // on and set Tech Level and Bases; with nothing turned on the session
+    // holds the forced values ([`super::skirmish_session_options`]).
     options.bridges_destroyable = true;
-    options.harvester_truce = false;
-    options.multi_engineer = false;
+    options.set_session_options(state.session);
 
-    let mut session = SkirmishLaunchSession {
-        mode: SkirmishLaunchMode::from_game_mode(selected_mode),
-        selected_map_file: Some(selected_map.file_name.clone()),
-        humans: vec![crate::skirmish_launch::SkirmishHumanSlot {
+    let mut session = SkirmishLaunchSession::from_rows(
+        SkirmishLaunchMode::from_game_mode(selected_mode),
+        Some(selected_map.file_name.clone()),
+        vec![crate::skirmish_launch::SkirmishHumanSlot {
             raw_slot_index: Some(0),
-            name: state.player_name_edit.text.clone(),
+            name: state.player_name.clone(),
             slot: local,
-            role: crate::skirmish_launch::LaunchHumanRole::from_observer(false),
+            role: crate::skirmish_launch::LaunchHumanRole::from_observer(state.player_observer),
         }],
-        local_player_index: 0,
-        ai_player_count: opponents.len() as i32,
+        0,
         opponents,
-        pre_fill_house_roster: PreFillHouseRoster::from_compact_skirmish(0),
         options,
-    };
-    session.rebuild_house_roster();
+    );
+    session
+        .set_bot_seats(bots)
+        .map_err(LaunchValidationError::InvalidBotSeat)?;
     Ok(session)
 }

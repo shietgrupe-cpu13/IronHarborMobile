@@ -7,11 +7,12 @@
 //! temporary-edge ordering differ.
 
 use super::{
-    BaseZoneTopology, HierarchyBlock, HierarchyEdgeBuckets, HierarchyTempEdge, base_record_index,
-    level_gap, native_zone_grid_position,
+    BaseZoneTopology, HierarchyBlock, HierarchyEdgeBuckets, HierarchyTempEdge,
+    native_zone_grid_position,
 };
 use crate::map::resolved_terrain::{ResolvedTerrainGrid, zone_class};
-use crate::sim::bridge_state::BridgeEndpointRecord;
+use crate::map::zone_build::{base_record_index, level_gap};
+use crate::sim::sim_geo::BridgeEndpointRecord;
 use crate::sim::pathfinding::zone_hierarchy::{ZoneHierarchy, ZoneLevelGraph, ZoneRecord};
 use crate::sim::pathfinding::zone_map::ZoneId;
 
@@ -53,14 +54,15 @@ struct HierarchyCell {
     class: u8,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-pub(super) struct HierarchyCells<'a> {
-    pub(super) base: &'a BaseZoneTopology,
-    pub(super) width: u16,
-    pub(super) height: u16,
-    pub(super) native_scan_offset: Option<i32>,
+pub struct HierarchyCells<'a> {
+    pub base: &'a BaseZoneTopology,
+    pub width: u16,
+    pub height: u16,
+    pub native_scan_offset: Option<i32>,
     /// Read Levels signed: terrain deformation is on ([`level_gap`]).
-    pub(super) signed_levels: bool,
+    pub signed_levels: bool,
 }
 
 impl<'a> HierarchyCells<'a> {
@@ -171,7 +173,7 @@ impl HierarchyCells<'_> {
 
 /// Existing construction without a live MapClass bounds owner. Live-world
 /// query threading remains required; the explicit query implementation is shared.
-pub(crate) fn build_zone_hierarchy(
+pub fn build_zone_hierarchy(
     base: &BaseZoneTopology,
     terrain: Option<&ResolvedTerrainGrid>,
     records: &[BridgeEndpointRecord],
@@ -184,7 +186,7 @@ pub(crate) fn build_zone_hierarchy(
     })
 }
 
-pub(crate) fn build_zone_hierarchy_with_query(
+pub fn build_zone_hierarchy_with_query(
     base: &BaseZoneTopology,
     terrain: Option<&ResolvedTerrainGrid>,
     records: &[BridgeEndpointRecord],
@@ -200,7 +202,7 @@ pub(crate) fn build_zone_hierarchy_with_query(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LocalHierarchyPatchResult {
+pub enum LocalHierarchyPatchResult {
     Outside,
     Patched,
     NeedsFullRebuild,
@@ -209,7 +211,7 @@ pub(crate) enum LocalHierarchyPatchResult {
 /// Existing callers without live bounds retain cached-class admission here.
 /// Their live mode1 wiring is a separate required delivery step.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn incremental_rebuild_zone_hierarchy_around_cell(
+pub fn incremental_rebuild_zone_hierarchy_around_cell(
     hierarchy: &mut ZoneHierarchy,
     base: &BaseZoneTopology,
     terrain: &ResolvedTerrainGrid,
@@ -232,7 +234,7 @@ pub(crate) fn incremental_rebuild_zone_hierarchy_around_cell(
 }
 
 /// Original584550; never changes the retained base topology or13 movement rows.
-pub(crate) fn patch_zone_hierarchy_with_query(
+pub fn patch_zone_hierarchy_with_query(
     hierarchy: &mut ZoneHierarchy,
     base: &BaseZoneTopology,
     terrain: &ResolvedTerrainGrid,
@@ -310,10 +312,11 @@ fn patch_hierarchy_level(
         }
     }
     for &old in old_ids.iter().rev() {
-        for edge in graph.edges(old).to_vec().iter().rev() {
+        // Taken out first: a self-edge's removal would find nothing left in
+        // `old`'s own list, which ends empty either way.
+        for edge in graph.take_edges(old).iter().rev() {
             graph.remove_last_edge_to(edge.neighbor, old);
         }
-        graph.clear_edges(old);
     }
     for y in block.y_min..=block.y_max {
         for x in block.x_min..=block.x_max {
@@ -452,38 +455,13 @@ fn build_hierarchy_level(
     graph
 }
 
-pub(crate) const HIGH_BRIDGE_HIERARCHY_DIRECTIONS: [i8; 16] =
+pub const HIGH_BRIDGE_HIERARCHY_DIRECTIONS: [i8; 16] =
     [0, 0, -1, 2, 2, -1, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2];
 // Original gamemd582D70, full581F90 / local584550 callers, path walk429780.
 // Evidence: PHASE3_TUBE_HIERARCHY_20260910.md and spatial_oracle/tube_hierarchy.
 
 #[cfg(any(test, feature = "test-support"))]
-pub(super) fn register_high_bridge_hierarchy_edges(
-    edge_buckets: &mut HierarchyEdgeBuckets,
-    zone_ids: &[ZoneId],
-    terrain: &ResolvedTerrainGrid,
-    bridge_records: &[BridgeEndpointRecord],
-    width: u16,
-    height: u16,
-    source_size: Option<(i32, i32)>,
-) {
-    // Full581F90 uses forward order; local584550's reverse gated loop lives
-    // at its caller and reaches the same per-record helper below.
-    for record in bridge_records.iter().filter(|record| record.active) {
-        register_bridge_hierarchy_edges_for_record(
-            edge_buckets,
-            zone_ids,
-            terrain,
-            record,
-            width,
-            height,
-            source_size,
-        );
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub(super) fn register_bridge_hierarchy_edges_for_record(
+pub fn register_bridge_hierarchy_edges_for_record(
     edge_buckets: &mut HierarchyEdgeBuckets,
     zone_ids: &[ZoneId],
     terrain: &ResolvedTerrainGrid,
@@ -504,7 +482,7 @@ pub(super) fn register_bridge_hierarchy_edges_with_lookup(
     record: &BridgeEndpointRecord,
     zone_at: &mut impl FnMut((u16, u16)) -> ZoneId,
 ) {
-    use crate::sim::cell_rect::{CellRef, get_cellclass_fallback};
+    use crate::sim::sim_geo::{CellRef, get_cellclass_fallback};
     let a = record.endpoint_a;
     let b = record.endpoint_b;
     let cell = get_cellclass_fallback(Some(terrain), i32::from(a.0 as i16), i32::from(a.1 as i16));
@@ -535,9 +513,11 @@ pub(super) fn register_bridge_hierarchy_edges_with_lookup(
         let (Some(side_tube), Some(opposite_tube)) = (side_tube, opposite_tube) else {
             return;
         };
-        let far =
-            hierarchy_walk_tube_path(terrain, side, &side_tube.path_steps).and_then(|far_side| {
-                hierarchy_walk_tube_path(terrain, opposite, &opposite_tube.path_steps)
+        let far = terrain
+            .walk_native_path(side, &side_tube.path_steps)
+            .and_then(|far_side| {
+                terrain
+                    .walk_native_path(opposite, &opposite_tube.path_steps)
                     .map(|far_opposite| (far_side, far_opposite))
             });
         let (far_side, far_opposite) = match far {
@@ -566,62 +546,8 @@ fn hierarchy_side_coord(coord: (u16, u16), direction: i32) -> (u16, u16) {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HierarchyPathReadError {
-    DirectionData { raw_token: i32, native_address: u32 },
-    TubeIndex(i16),
-}
-
-pub(super) fn hierarchy_walk_tube_path(
-    terrain: &ResolvedTerrainGrid,
-    mut coord: (u16, u16),
-    steps: &[i32],
-) -> Result<(u16, u16), HierarchyPathReadError> {
-    for &step in steps {
-        if step == 8 {
-            let index = terrain.raw_tube_index_at_native_coord(coord);
-            coord = if index == -1 {
-                (0, 0)
-            } else {
-                terrain
-                    .tube(crate::map::tube_facts::TubeId(index as u16))
-                    .filter(|_| index >= 0)
-                    .ok_or(HierarchyPathReadError::TubeIndex(index))?
-                    .exit
-            };
-        } else {
-            // x86 effective address89F688 + step*4 wraps in32 bits. Exact8
-            // above is special; address aliases of slot8 are ordinary reads.
-            let slot = step as u32 & 0x3fff_ffff;
-            let (dx, dy) = match slot {
-                0..=7 => crate::util::direction::DIRECTION_DELTAS[slot as usize],
-                // Original49F2D0/49F280 initialize slots8..12 to0; slot13
-                // is zero BSS with no direct xrefs in the examined image.
-                8..=13 => (0, 0),
-                // Original startup49F0E0/49F190 at captured FPCW0xE7F.
-                // Their initialized bytes match the unpatched process capture
-                // (tube_startup_capture.json); arbitrary neighboring data stays open.
-                14 => (0, 0x6000),
-                15 => (-24418, 16502),
-                0x3fff_fffe => (11544, 21572),
-                0x3fff_ffff => (8699, 16377),
-                _ => {
-                    return Err(HierarchyPathReadError::DirectionData {
-                        raw_token: step,
-                        native_address: 0x0089_f688u32.wrapping_add((step as u32).wrapping_mul(4)),
-                    });
-                }
-            };
-            coord = (
-                coord.0.wrapping_add(dx as u16),
-                coord.1.wrapping_add(dy as u16),
-            );
-        }
-    }
-    Ok(coord)
-}
-
-pub(super) fn register_native_hierarchy_pair(
+#[doc(hidden)]
+pub fn register_native_hierarchy_pair(
     buckets: &mut HierarchyEdgeBuckets,
     a: ZoneId,
     b: ZoneId,
@@ -648,7 +574,8 @@ pub(super) fn register_native_hierarchy_pair(
     buckets.push_new(bucket, edge);
 }
 
-pub(super) fn flood_fill_hierarchy_scanline(
+#[doc(hidden)]
+pub fn flood_fill_hierarchy_scanline(
     seed: (i32, i32),
     zone: ZoneId,
     base_id: ZoneId,

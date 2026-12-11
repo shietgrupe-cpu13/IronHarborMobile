@@ -21,7 +21,9 @@ fn view<'a>(sim: &'a Simulation, rules: &'a RuleSet) -> PresentedWorld<'a> {
     PresentedWorld {
         sim,
         rules: Some(rules),
+        unit_motion: None,
         translucent_viewer: None,
+        high_terrain: HighTerrainLift::Native,
     }
 }
 
@@ -66,6 +68,7 @@ fn own_invisible_object_and_nonselectable_visible_object_still_answer_hover() {
         sim.entities()
             .get(own)
             .unwrap()
+            .seldom
             .discovery
             .owned_by_current_house()
     );

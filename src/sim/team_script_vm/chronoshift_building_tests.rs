@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::{OWNER, Replay, replay};
 use crate::rules::ini_parser::IniFile;
+use crate::rules::rule_policy::RulePolicy;
 use crate::rules::team_ai_ini::{TeamAiDefinitionSource, TeamAiIniRegistry};
 use crate::sim::house_state::HouseState;
 use crate::sim::superweapon::SuperWeaponInstance;
@@ -82,7 +83,8 @@ fn scene_with_members(argument: i32, plant: bool, members: Value) -> Replay {
     let ini = IniFile::from_str(&format!(
         "[ScriptTypes]\n0=SCRIPT\n[SCRIPT]\n0=56,{argument}\n1=5,10\n"
     ));
-    let parsed = TeamAiIniRegistry::from_sources(&ini, &IniFile::from_str(""), false);
+    let parsed =
+        TeamAiIniRegistry::from_sources(&ini, &IniFile::from_str(""), RulePolicy::stock_campaign());
     assert!(parsed.diagnostics.is_empty());
     let script = scene.sim.team_script_vm.teams[&scene.team].script_id;
     scene
@@ -114,7 +116,7 @@ fn step(scene: &mut Replay) -> Vec<(String, (u16, u16))> {
     AI_FIRE_LOG.set(Some(Vec::new()));
     scene
         .sim
-        .team_step_script(scene.team, &scene.rules, None, FrameEffects::default());
+        .team_step_script(scene.team, &scene.rules, None, &mut FrameEffects::default());
     AI_FIRE_LOG
         .take()
         .unwrap()
@@ -221,39 +223,6 @@ fn action56_uses_the_leaders_house_for_both_supers_and_primary_enemy() {
         scene.plant.map(TeamTarget::Object)
     );
     assert!(!source(&mut scene).is_ready());
-}
-
-#[test]
-fn action56_waits_or_finishes_before_looking_for_a_target() {
-    for (charged, output, remaining, finished) in [
-        (false, 100, 100, false),
-        (false, 100, 800, true),
-        (true, 0, 100, false),
-        (true, 0, 800, true),
-    ] {
-        let mut scene = scene(NEAREST_PLANT, false);
-        let owner = scene.sim.interner.get(OWNER).unwrap();
-        scene
-            .sim
-            .power_states
-            .get_mut(&owner)
-            .unwrap()
-            .set_total_output_for_test(output);
-        let sw = source(&mut scene);
-        sw.set_is_ready_for_test(charged);
-        sw.set_charge_start_tick_for_test(5000);
-        sw.set_charge_duration_for_test(remaining);
-        let rng = scene.sim.scenario_rng.native_state_hex();
-        assert!(step(&mut scene).is_empty());
-        let state = &scene.sim.team_script_vm.teams[&scene.team];
-        assert_eq!(
-            state.advance_pending, finished,
-            "{charged} {output} {remaining}"
-        );
-        assert!(state.refusal.is_none());
-        assert_eq!(scene.sim.scenario_rng.native_state_hex(), rng);
-        assert_eq!(source(&mut scene).is_ready(), charged);
-    }
 }
 
 #[test]

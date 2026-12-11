@@ -10,6 +10,9 @@
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+/// The texts named so far, with `VERA20K_TEXT_AUDIT` set. Process-wide, like
+/// the log it writes to: every text engine reports here, and none owns the
+/// audit; a `static` must be `Sync`, hence the lock.
 static SEEN: LazyLock<Option<Mutex<HashSet<(Kind, String)>>>> =
     LazyLock::new(|| std::env::var_os("VERA20K_TEXT_AUDIT").map(|_| Mutex::default()));
 
@@ -20,13 +23,13 @@ enum Kind {
 }
 
 /// `text` was shaped for drawing or measuring.
-pub(crate) fn laid_out(text: &str) {
+pub fn laid_out(text: &str) {
     note(Kind::LaidOut, text);
 }
 
 /// `text` is wider than `width` native pixels, or needs more lines than its
 /// box holds, at every squeeze.
-pub(crate) fn cut_off(text: &str, width: u32) {
+pub fn cut_off(text: &str, width: u32) {
     note(Kind::CutOff, &format!("{text} (box {width} px)"));
 }
 

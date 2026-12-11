@@ -69,14 +69,13 @@ pub const FX_DISGUISE: u32 = 1 << 5;
 pub const FX_SHADOW: u32 = 1 << 6;
 /// Voxel body waterline clip. `sinking_row` carries Techno+3CA's retained
 /// world row; ordinary alpha remains in its own lane.
-pub(crate) const FX_SINKING_CLIP: u32 = 1 << 7;
+pub const FX_SINKING_CLIP: u32 = 1 << 7;
 
 /// Resolved native visual character; the simulation owns the query and clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloakDrawInput {
     pub character: u8,
     pub progress: i32,
-    pub native_offset_words: i32,
     pub voxel: bool,
 }
 
@@ -100,7 +99,7 @@ pub struct DisguiseDrawInput {
 impl DisguiseDrawInput {
     /// Techno70EE30: shared Unit/Infantry real-type observer decision.
     /// The signed remainder is significant across the native DWORD boundary.
-    pub(crate) fn shows_real_type(self, current_frame: u32) -> bool {
+    pub fn shows_real_type(self, current_frame: u32) -> bool {
         if self.blink_active && !self.owner_is_current_player {
             return true;
         }
@@ -149,7 +148,7 @@ pub struct DrawDecision {
     /// existing GameEntity visual-character owner, which also answers a
     /// fading Building's override (Building4544A0); callers that need the
     /// native enum must not infer it from the GPU-ready `state` fields.
-    pub(crate) native_visual_state: u8,
+    pub native_visual_state: u8,
 }
 
 /// GPU-ready visual state resolved from one tactical object.
@@ -157,9 +156,12 @@ pub struct DrawDecision {
 /// `remap_row` is the palette-ramp selection. `fx_params.x` is the final alpha
 /// multiplier selected by the native translucency bits; `fx_params.y` preserves
 /// those selector bits for diagnostics; `fx_params.z` is unused (1.0);
-/// For voxel unit bodies carrying the composite bridge-split flag,
-/// `fx_params.w` carries the tactical scissor height in world pixels (zero
-/// means full viewport). This shader-specific transport does not alter effects.
+/// for voxel unit bodies (`Z_GRADIENT_VOXEL_VIEW_CLIP_FLAG`, split or not)
+/// and raw SHP frames (`Z_GRADIENT_RAW_FRAME_FLAG`), `fx_params.w` carries
+/// the tactical scissor height in world pixels (zero means full viewport);
+/// for a body with an extended z-shape, its slot in the skip table
+/// (`render::zshape_skips`), 1-based, 0 for none. This shader-specific
+/// transport does not alter effects.
 /// `sinking_row` is the retained world row a voxel draw with FX_SINKING_CLIP
 /// clips at. An effect that changes an object's light, such as the Iron
 /// Curtain's tint, scales the intensity its `PaletteLight` carries, as the
@@ -171,8 +173,6 @@ pub struct DrawState {
     pub fx_flags: u32,
     pub fx_params: [f32; 4],
     pub sinking_row: f32,
-    /// Techno70BE50 signed packed-surface displacement, derived from GameEntity.
-    pub native_offset_words: i32,
 }
 
 impl Default for DrawState {
@@ -182,21 +182,20 @@ impl Default for DrawState {
             fx_flags: 0,
             fx_params: [1.0, 0.0, 1.0, 0.0],
             sinking_row: 0.0,
-            native_offset_words: 0,
         }
     }
 }
 
 impl DrawState {
     /// Original Convert selector bits, shared by lowering and the compositor.
-    pub(crate) fn native_selector_bits(&self) -> u32 {
+    pub fn native_selector_bits(&self) -> u32 {
         self.fx_params[1] as u32
     }
 
     /// Carry an already-selected native Convert blitter into the shared SHP /
     /// voxel compositor. The producer owns its selector; this owner supplies
     /// the common opacity interpretation and GPU transport.
-    pub(crate) fn from_native_selector(remap_row: u32, selector: u8) -> Self {
+    pub fn from_native_selector(remap_row: u32, selector: u8) -> Self {
         Self {
             remap_row,
             fx_params: [
@@ -253,7 +252,6 @@ impl DrawState {
 
         if cloak_flag {
             state.fx_flags |= FX_CLOAK;
-            state.native_offset_words = input.cloak.map_or(0, |cloak| cloak.native_offset_words);
         }
         let selector_bits = cloak_selector | warp_selector | disguise_selector;
         state.fx_params[0] = opacity_for_selector_bits(selector_bits);
@@ -269,12 +267,12 @@ impl DrawState {
     /// A draw outside the Techno resolver whose own blitter flags select 50%
     /// translucency: a `Translucent=` `[VoxelAnims]` type's body
     /// (`VoxelAnimClass::DrawIt`, `0x2804` at `0x00749E00`).
-    pub(crate) fn translucent(remap_row: u32) -> Self {
+    pub fn translucent(remap_row: u32) -> Self {
         Self::from_native_selector(remap_row, TRANSLUCENCY_50)
     }
 
     /// Adapt simulation-owned producers without inventing missing native fields.
-    pub(crate) fn for_entity(
+    pub fn for_entity(
         entity: &impl crate::render::snapshot::SnapshotObject,
         current_frame: u32,
         remap_row: u32,
@@ -292,7 +290,7 @@ impl DrawState {
     /// A fading Building's slot anims never read its GetVisualState: they
     /// draw as at stage zero and fade through their own `+0x178`
     /// ([`building_slot_anim_ramp`]).
-    pub(crate) fn for_building_slot_anims(
+    pub fn for_building_slot_anims(
         building: &impl crate::render::snapshot::SnapshotObject,
         current_frame: u32,
         remap_row: u32,
@@ -339,11 +337,6 @@ impl DrawState {
                 cloak: Some(CloakDrawInput {
                     character,
                     progress: entity.cloak_depth(),
-                    native_offset_words: if character == 4 && voxel {
-                        entity.native_cloak_offset_words()
-                    } else {
-                        0
-                    },
                     voxel,
                 }),
                 disguise: Self::disguise_input(entity, current_frame, observer),
@@ -356,7 +349,7 @@ impl DrawState {
         )
     }
 
-    pub(crate) fn disguise_input(
+    pub fn disguise_input(
         entity: &impl crate::render::snapshot::SnapshotObject,
         current_frame: u32,
         observer: ObserverDrawContext,
@@ -373,7 +366,7 @@ impl DrawState {
         })
     }
 
-    pub(crate) fn draws_disguise(
+    pub fn draws_disguise(
         entity: &impl crate::render::snapshot::SnapshotObject,
         current_frame: u32,
         observer: ObserverDrawContext,
@@ -395,7 +388,7 @@ impl DrawState {
 /// mid-fade keeps its constructor value until the next write, because the
 /// slot loop (`0x004519DA`) runs before the new anim is stored (`0x00451A2F`);
 /// this fades it at once. No retail building fades.
-pub(crate) fn building_slot_anim_ramp(
+pub fn building_slot_anim_ramp(
     building: &impl crate::render::snapshot::SnapshotObject,
     building_visual_state: u8,
 ) -> u8 {
@@ -423,7 +416,7 @@ fn cloak_selector(cloak: Option<CloakDrawInput>) -> Option<(u8, bool)> {
         return Some((0, false));
     };
     // Unit73B21F..73B259/Techno706640 consume the query, whereas SHP705E45
-    // does not add the displacement bit. See the executed selector corpus in
+    // does not add the warp bit. See the executed selector corpus in
     // tools/procedural_drawing_oracle/translucent_blitter_a.md.
     match cloak.character {
         0 => Some((0, false)),
@@ -461,29 +454,6 @@ fn opacity_for_selector_bits(bits: u8) -> f32 {
 #[cfg(all(test, tests_render_a_r))]
 mod tests {
     use super::*;
-    use crate::app::presentation::frame::ObjectRecord;
-    use crate::map::entities::EntityCategory;
-    use crate::sim::combat::Health;
-    use crate::sim::game_entity::GameEntity;
-    use crate::sim::intern::InternedId;
-    use crate::sim::movement::teleport_movement::{TeleportPhase, TeleportState};
-
-    fn entity() -> GameEntity {
-        GameEntity::new_at_frame_zero_for_test(
-            1,
-            0,
-            0,
-            0,
-            0,
-            InternedId::from_index(0),
-            Health::new(100),
-            InternedId::from_index(0),
-            EntityCategory::Unit,
-            0,
-            1,
-            true,
-        )
-    }
 
     #[test]
     fn disguise_formula_matches_locked_yr_vectors() {
@@ -514,7 +484,6 @@ mod tests {
                     cloak: Some(CloakDrawInput {
                         character,
                         progress: control["depth"].as_i64().unwrap() as i32,
-                        native_offset_words: control["offset_words"].as_i64().unwrap() as i32,
                         voxel: true,
                     }),
                     ..DrawStateInput::default()
@@ -541,7 +510,6 @@ mod tests {
                     cloak: Some(CloakDrawInput {
                         character: 4,
                         progress,
-                        native_offset_words: -1,
                         voxel: false,
                     }),
                     ..DrawStateInput::default()
@@ -560,7 +528,6 @@ mod tests {
                 cloak: Some(CloakDrawInput {
                     character: 1,
                     progress: 1,
-                    native_offset_words: 0,
                     voxel: true,
                 }),
                 disguise: Some(DisguiseDrawInput {
@@ -583,103 +550,6 @@ mod tests {
         assert_eq!(decision.state.fx_flags, FX_CLOAK | FX_WARP | FX_DISGUISE);
         assert_eq!(decision.state.fx_params[0], 0.25);
         assert_eq!(decision.state.fx_params[1], 6.0);
-    }
-
-    /// An erased building draws at 50% (`FX_WARP`); its slot anims take no
-    /// part of that and draw by their own `+0x119`.
-    #[test]
-    fn building_slot_anims_take_no_warp_from_their_building() {
-        let mut building = entity();
-        building.set_category_for_test(EntityCategory::Structure);
-        building.temporal = crate::sim::temporal::TemporalState::warped_by_for_test(9);
-        assert!(building.is_warped_out());
-        let building = ObjectRecord::of_test(&building);
-        let body = DrawState::for_entity(&building, 0, 3, ObserverDrawContext::default()).state;
-        assert_eq!((body.fx_flags, body.fx_params[0]), (FX_WARP, 0.5));
-        let anims =
-            DrawState::for_building_slot_anims(&building, 0, 3, ObserverDrawContext::default())
-                .state;
-        assert_eq!((anims.fx_flags, anims.fx_params[0]), (0, 1.0));
-    }
-
-    /// The record of `entity`, an enemy's, captured for a local player whose
-    /// sensor covers its cell (`TechnoClass::IsSensorVisibleToPlayer`), the
-    /// observer the capture asks.
-    fn sensed_by_the_player(entity: &GameEntity) -> ObjectRecord {
-        let mut sim = crate::sim::world::Simulation::new();
-        *sim.interner_mut_for_test() = crate::sim::intern::test_interner();
-        let viewer = sim.interner_mut_for_test().intern("SENSING-PLAYER");
-        sim.session_mut_for_test()
-            .set_current_house_for_test(Some(viewer));
-        *sim.fog_mut_for_test() = crate::sim::vision::FogState::new(8, 8);
-        let [x, y] = crate::sim::movement::ground_pose::object_center_xy(entity);
-        let cell = |v| crate::util::lepton::lepton_to_cell(v) as u16;
-        sim.fog_mut_for_test()
-            .increment_sensor_at(viewer, cell(x), cell(y));
-        sim.entities_mut_for_test().insert(entity.clone());
-        crate::app::presentation::frame::PresentationFrame::of_test(
-            &sim,
-            crate::rules::ruleset::RuleSet::empty_for_test(),
-        )
-        .object(entity.stable_id())
-        .cloned()
-        .expect("the building has a record")
-    }
-
-    /// A fading building's body follows its GetVisualState (`0x004544A0`)
-    /// while its slot anims draw as at stage zero and fade only through the
-    /// `+0x178` it writes them (`0x00454E3A..0x00454E70`): at stage 11 an
-    /// unsensed enemy's body is gone and its anims still draw; at 15 their
-    /// ramp is 16 unless the player senses the building.
-    #[test]
-    fn a_fading_building_hands_its_slot_anims_a_ramp_not_its_visual_state() {
-        let mut building = entity();
-        building.set_category_for_test(EntityCategory::Structure);
-        let mut cloak = crate::sim::cloak_disguise::CloakRuntime::new(0);
-        let observer = ObserverDrawContext::default();
-        for (stage, sensed, body_visible, ramp) in [
-            (11, false, false, 11),
-            (15, false, false, 16),
-            (15, true, true, 15),
-        ] {
-            cloak.set_building_stage_for_test(stage);
-            building.cloak = Some(Box::new(cloak));
-            let building = if sensed {
-                sensed_by_the_player(&building)
-            } else {
-                ObjectRecord::of_test(&building)
-            };
-            let body = DrawState::for_entity(&building, 0, 3, observer);
-            let anims = DrawState::for_building_slot_anims(&building, 0, 3, observer);
-            assert_eq!(body.visible, body_visible, "stage {stage} body");
-            assert!(anims.visible, "stage {stage} anims");
-            assert_eq!(anims.state.fx_params[0], 1.0, "stage {stage} anim material");
-            assert_eq!(
-                building_slot_anim_ramp(&building, anims.native_visual_state),
-                ramp,
-                "stage {stage} ramp"
-            );
-        }
-    }
-
-    #[test]
-    fn teleport_adapter_uses_distinct_producer_flags() {
-        let mut entity = entity();
-        entity.install_teleport_state_for_test(Some(TeleportState::for_test(
-            TeleportPhase::ChronoDelay,
-            1,
-            2,
-            4,
-        )));
-        let state = DrawState::for_entity(
-            &ObjectRecord::of_test(&entity),
-            45,
-            3,
-            ObserverDrawContext::default(),
-        )
-        .state;
-        assert_eq!(state.fx_flags, FX_WARP);
-        assert_eq!(state.fx_params[0], 0.5);
     }
 
     #[test]

@@ -56,8 +56,9 @@ impl Health {
     /// ObjectClass::GetHealthRatio (gamemd.exe 0x005F5C60..0x005F5C7F).
     /// Signed loads and PC53/chop division; zero Strength keeps the native
     /// masked infinity/NaN result for the caller's actual comparison/conversion.
+    #[inline]
     pub fn ratio(self, strength: i32) -> crate::util::native_x87::MaskedX87Value {
-        X87::div(X87::load_i32(self.current), X87::load_i32(strength))
+        crate::sim::sim_geo::health_ratio(self.current, strength)
     }
 
     /// ObjectClass::SetHealthFraction5F5C80..5F5CC5, called by installed
@@ -179,6 +180,11 @@ pub(super) enum HealthCallback {
 /// Short object borrows let the same Object5F5390 body invoke synchronous world
 /// callbacks. The host owns access, not a second health or event algorithm.
 pub(super) trait ObjectHealthHost {
+    /// [`RuleSet::npatch_fixes`](crate::rules::ruleset::RuleSet::npatch_fixes);
+    /// the observation-only harness keeps stock.
+    fn npatch_fixes(&self) -> bool {
+        false
+    }
     fn object(&self) -> Option<&GameEntity>;
     fn object_mut(&mut self) -> Option<&mut GameEntity>;
     fn current_strength(&self) -> Option<i32>;
@@ -187,6 +193,16 @@ pub(super) trait ObjectHealthHost {
     /// packet culls the object (CanCull 10052590, which may draw).
     fn culls(&mut self) -> bool {
         false
+    }
+    /// VERA: the positive `damage` just written to Strength, before the
+    /// stock damage events. Wasm module `TakeDamage` triggers (RFC 0001
+    /// appendix 4.3) are raised here; gamemd has no such call.
+    fn committed(&mut self, _damage: i32) {}
+    /// VERA: the final positive `damage` before Strength is written; a Wasm
+    /// module `TakeDamage` decision (RFC 0001 6f) may replace it. gamemd has
+    /// no such call.
+    fn decide_damage(&mut self, damage: i32) -> i32 {
+        damage
     }
     fn invoke(&mut self, callback: HealthCallback);
 }
@@ -221,6 +237,15 @@ pub(super) fn commit(
         *packet = previous;
         host.write_damage(*packet);
     }
+    // VERA: Wasm module `TakeDamage` decision, after the cull and before
+    // the sign dispatch (5F546A); see `sim::ext_modules::decide`.
+    if *packet > 0 {
+        let decided = host.decide_damage(*packet);
+        if decided != *packet {
+            *packet = decided;
+            host.write_damage(*packet);
+        }
+    }
     if *packet == 0 {
         return DamageState::Unaffected;
     }
@@ -245,7 +270,19 @@ pub(super) fn commit(
     let post = previous.wrapping_sub(*packet);
     let mut result = DamageState::Damaged;
     let yellow = strength >> 1;
-    if yellow <= previous && post < yellow {
+    // NPatch (NPExt bug-fix changelog item 65, issue #2968): native
+    // Object5F5390 answers Yellow only for `yellow <= previous && post <
+    // yellow`, so a hit landing exactly on `strength >> 1` classifies as
+    // merely Damaged and the BuildingClass receiver's result table
+    // (`0x00442476`, requested through `0x00442706`) never reaches its
+    // damaged-building arm. Under npatch the exact boundary is on the yellow
+    // side of both compares, so that hit crosses and the next one does not.
+    let yellow_crossed = if host.npatch_fixes() {
+        yellow < previous && post <= yellow
+    } else {
+        yellow <= previous && post < yellow
+    };
+    if yellow_crossed {
         result = DamageState::Yellow;
     }
     let red = X87::mul(
@@ -261,6 +298,7 @@ pub(super) fn commit(
         .expect("represented receive target")
         .health
         .current = post;
+    host.committed(*packet);
     //5F55F5..5643: Yellow's combat visit comes before its first Alive gate.
     if result == DamageState::Yellow {
         if source_present {

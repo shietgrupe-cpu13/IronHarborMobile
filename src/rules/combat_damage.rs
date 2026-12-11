@@ -17,7 +17,9 @@
 
 use crate::rules::ini_parser::IniSection;
 
-/// VERA's `DeformLowestLevel=` default.
+/// VERA's `DeformLowestLevel=` default. Firestorm's floor is Level 0
+/// (Firestorm 2.0 0x5F9AB0 keeps corners within `0..=0x90`), where most YR
+/// ground lies, so VERA's default lets a dent sink below it.
 const DEFORM_LOWEST_LEVEL: i32 = -4;
 
 /// Default particle-system fallbacks read from `[CombatDamage]`.
@@ -43,7 +45,7 @@ pub struct CombatDamageDefaults {
     /// Scenario RandomRanged(0,99) draw. Native constructor default is 100.
     pub collapse_chance: i32,
     /// VERA's `TerrainDeformation=`: warheads with `Deform=` may lower the
-    /// ground they explode on (see `docs/terrain-deformation.md`). gamemd
+    /// ground they explode on (see `docs/en/terrain-deformation.md`). gamemd
     /// still reads `Deform=` and `DeformThreshhold=` but nothing uses them,
     /// so retail warheads that set them stay inert unless this is on.
     /// Default no; the skirmish Game Options' Terrain Deformation box switches it on
@@ -51,8 +53,20 @@ pub struct CombatDamageDefaults {
     pub terrain_deformation: bool,
     /// VERA's `DeformLowestLevel=`: the lowest Level deformation lowers a
     /// corner to, a signed int clamped to a cell Level's `-128..=127`.
-    /// Default -4.
+    /// Default -4; 0 is Firestorm's floor.
     pub deform_lowest_level: i32,
+    /// Phobos `[CombatDamage] AutoDeath.AllowLimboed=`, constructor `yes`
+    /// (`Ext/Rules/Body.h:1027`): the type-level fallback.
+    pub auto_death_allow_limboed: bool,
+    /// Phobos `[CombatDamage] AutoDeath.TechnosExist.AllowLimboed=`, default
+    /// `no` (`Ext/Rules/Body.cpp:632`).
+    pub auto_death_technos_exist_allow_limboed: bool,
+    /// Phobos `[CombatDamage] AutoDeath.TechnosDontExist.AllowLimboed=`,
+    /// default `no` (`Ext/Rules/Body.cpp:631`).
+    pub auto_death_technos_dont_exist_allow_limboed: bool,
+    /// Phobos `[CombatDamage] AutoDeath.OnOwnerChange.IgnoreRevertOnExit=`,
+    /// default `no` (`Ext/Rules/Body.cpp:630`).
+    pub auto_death_on_owner_change_ignore_revert_on_exit: bool,
     /// `RailgunDamageRadius=`: the most a Techno may sit from a railgun line
     /// and still be hit. `RulesClass::Constructor` writes 0x80
     /// (`0x00665CDE`); `ReadCombatDamage` (`0x0066BC18..0x0066BC31`) reads a
@@ -173,7 +187,7 @@ impl CombatDamageDefaults {
         self.flame_damage = name;
     }
 
-    pub(crate) fn flame_damage(&self) -> Option<&str> {
+    pub fn flame_damage(&self) -> Option<&str> {
         self.flame_damage.as_deref()
     }
 
@@ -181,23 +195,37 @@ impl CombatDamageDefaults {
         self.flame_damage2 = name;
     }
 
-    pub(crate) fn flame_damage2(&self) -> Option<&str> {
+    pub fn flame_damage2(&self) -> Option<&str> {
         self.flame_damage2.as_deref()
     }
 
     /// Parse the scalars from a `[CombatDamage]` `IniSection`. The Type
-    /// references keep the constructor's nulls: only the ordered Process
-    /// owner reads them.
+    /// references and the two crate/resource explosion damages keep the
+    /// constructor's values: only the ordered Process owner reads them.
     pub fn from_ini_section(section: &IniSection) -> Self {
         Self {
-            ammo_crate_damage: section.read_int("AmmoCrateDamage", 100),
-            tiberium_explosion_damage: section.read_int("TiberiumExplosionDamage", 100),
+            ammo_crate_damage: 100,
+            tiberium_explosion_damage: 100,
             max_damage: section.read_int("MaxDamage", 1000),
             collapse_chance: section.read_int("CollapseChance", 100),
             terrain_deformation: section.read_bool("TerrainDeformation", false),
             deform_lowest_level: section
                 .read_int("DeformLowestLevel", DEFORM_LOWEST_LEVEL)
                 .clamp(i32::from(i8::MIN), i32::from(i8::MAX)),
+            auto_death_allow_limboed: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_bool("AutoDeath.AllowLimboed", true)
+            }),
+            auto_death_technos_exist_allow_limboed: crate::rules::phobos_switch::phobos_read(
+                || section.read_bool("AutoDeath.TechnosExist.AllowLimboed", false),
+            ),
+            auto_death_technos_dont_exist_allow_limboed:
+                crate::rules::phobos_switch::phobos_read(|| {
+                    section.read_bool("AutoDeath.TechnosDontExist.AllowLimboed", false)
+                }),
+            auto_death_on_owner_change_ignore_revert_on_exit:
+                crate::rules::phobos_switch::phobos_read(|| {
+                    section.read_bool("AutoDeath.OnOwnerChange.IgnoreRevertOnExit", false)
+                }),
             railgun_damage_radius: section.read_int("RailgunDamageRadius", 0x80),
             ballistic_scatter: section.read_range("BallisticScatter", 0x100),
             crush: section.read_range("Crush", 0x180),
@@ -241,6 +269,10 @@ impl Default for CombatDamageDefaults {
             collapse_chance: 100,
             terrain_deformation: false,
             deform_lowest_level: DEFORM_LOWEST_LEVEL,
+            auto_death_allow_limboed: true,
+            auto_death_technos_exist_allow_limboed: false,
+            auto_death_technos_dont_exist_allow_limboed: false,
+            auto_death_on_owner_change_ignore_revert_on_exit: false,
             railgun_damage_radius: 0x80,
             ballistic_scatter: 0x100,
             crush: 0x180,

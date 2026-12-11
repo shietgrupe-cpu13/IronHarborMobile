@@ -1,6 +1,6 @@
 //! Original locomotor Is_At_Coord projection, shared by live and snapshot callers.
 //!
-//! Drive4B4920 / Ship6A3F50 / Walk75CA80 / Hover517210. The caller supplies the
+//! Drive4B4920 / Ship6A3F50 / Walk75CA80 / Mech5B1AA0 / Hover517210. The caller supplies the
 //! active instance's retained state in raw world leptons; this query never
 //! reconstructs a committed head from a path or newly changed terrain.
 //! Native comparisons: tools/spatial_oracle/locomotor_at_coord.{py,json}.
@@ -34,7 +34,7 @@ impl Default for AtCoordTrack {
 /// A value projection can be retained by a snapshot consumer. A live callback
 /// instead constructs a fresh projection from the currently active instance.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AtCoordQuery {
+pub struct AtCoordQuery {
     head: DriveCoord,
     handoff: Option<DriveCoord>,
     reject_null_head: bool,
@@ -43,7 +43,7 @@ pub(crate) struct AtCoordQuery {
 impl AtCoordQuery {
     /// Fresh projection after a synchronous callback. Both the active instance
     /// and its retained head are reread; a path is not a substitute for either.
-    pub(crate) fn from_entity(entity: &crate::sim::game_entity::GameEntity) -> Option<Self> {
+    pub fn from_entity(entity: &crate::sim::game_entity::GameEntity) -> Option<Self> {
         let locomotor = entity.locomotor.as_ref()?;
         let track = super::track_process::TrackFamily::from_kind(locomotor.active_kind())
             .and_then(|family| locomotor.track_progress(family))
@@ -74,7 +74,12 @@ impl AtCoordQuery {
         track: AtCoordTrack,
     ) -> Option<Self> {
         let track_family = matches!(kind, LocomotorKind::Drive | LocomotorKind::Ship);
-        if !track_family && !matches!(kind, LocomotorKind::Walk | LocomotorKind::Hover) {
+        if !track_family
+            && !matches!(
+                kind,
+                LocomotorKind::Walk | LocomotorKind::Mech | LocomotorKind::Hover
+            )
+        {
             // Active Fly/Jumpjet/Rocket/Teleport share the false leaf4B6630.
             // Dormant TS classes are deliberately not implemented here.
             return None;
@@ -113,7 +118,7 @@ impl AtCoordQuery {
         })
     }
 
-    pub(crate) fn matches(self, probe: DriveCoord) -> bool {
+    pub fn matches(self, probe: DriveCoord) -> bool {
         if self.reject_null_head && self.head == NULL_COORD {
             return false;
         }
@@ -124,7 +129,7 @@ impl AtCoordQuery {
 
     /// The native signed cell words of the handoff and the head.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn cells(self) -> (Option<(i16, i16)>, (i16, i16)) {
+    pub fn cells(self) -> (Option<(i16, i16)>, (i16, i16)) {
         let cell = |point: DriveCoord| ((point.x / 256) as i16, (point.y / 256) as i16);
         (self.handoff.map(cell), cell(self.head))
     }

@@ -41,12 +41,12 @@ pub(crate) fn destination(entity: &GameEntity) -> Option<crate::sim::components:
             //7180CC returns the linked object's Location when stopped.
             super::foot_coordinate::current_coordinate(entity)
         }
-        LocomotorKind::Walk | LocomotorKind::Fly | LocomotorKind::Jumpjet
+        LocomotorKind::Walk | LocomotorKind::Mech | LocomotorKind::Fly | LocomotorKind::Jumpjet
             if !is_moving(entity)? =>
         {
             null
         }
-        LocomotorKind::Walk => loco.walk_destination().unwrap_or(null),
+        LocomotorKind::Walk | LocomotorKind::Mech => loco.walk_destination().unwrap_or(null),
         LocomotorKind::Fly => loco.fly_runtime()?.destination(),
         LocomotorKind::Jumpjet => loco.jumpjet_runtime()?.destination(),
         LocomotorKind::Teleport => loco.teleport_runtime()?.armed_destination().unwrap_or(null),
@@ -64,12 +64,25 @@ pub(crate) fn destination(entity: &GameEntity) -> Option<crate::sim::components:
 /// jumpjet_infantry_actions --default-motion native corpora; Teleport's
 /// ordinary move/stop controls (infantry_teleport_destination) establish the
 /// Cell setter/Stop boundaries; full Process/Chronosphere lifetime stays bounded.
+#[inline]
 pub fn is_moving(entity: &GameEntity) -> Option<bool> {
     let locomotor = entity.locomotor.as_ref()?;
+    is_moving_with_loco(entity, locomotor)
+}
+
+#[inline]
+fn is_moving_with_loco(
+    entity: &GameEntity,
+    locomotor: &super::locomotor::LocomotorState,
+) -> Option<bool> {
     match locomotor.active_kind() {
-        LocomotorKind::Drive => Some(super::track_head::motion_state(entity, TrackFamily::Drive).0),
-        LocomotorKind::Ship => Some(super::track_head::motion_state(entity, TrackFamily::Ship).0),
-        LocomotorKind::Walk => locomotor.walk_is_moving(),
+        LocomotorKind::Drive => Some(
+            super::track_head::motion_state_with_loco(entity, Some(locomotor), TrackFamily::Drive).0,
+        ),
+        LocomotorKind::Ship => Some(
+            super::track_head::motion_state_with_loco(entity, Some(locomotor), TrackFamily::Ship).0,
+        ),
+        LocomotorKind::Walk | LocomotorKind::Mech => locomotor.walk_is_moving(),
         LocomotorKind::Fly => locomotor
             .fly_runtime()
             .map(|state| state.moving() || entity.flight_attitude.blocks_landing()),
@@ -86,6 +99,82 @@ pub fn is_moving(entity: &GameEntity) -> Option<bool> {
         LocomotorKind::Tunnel => locomotor
             .tunnel_runtime()
             .map(super::tunnel_movement::TunnelRuntime::is_moving),
+    }
+}
+
+/// Fused `(is_moving, occupant_slot_a4_answers_true)` for [`BlockerFacts::of`],
+/// dereferencing `entity.locomotor` once instead of three times.
+#[inline]
+pub(crate) fn blocker_motion_and_slot_a4(entity: &GameEntity) -> (Option<bool>, bool) {
+    let Some(locomotor) = entity.locomotor.as_ref() else {
+        return (None, false);
+    };
+    let kind = locomotor.active_kind();
+    let moving = match kind {
+        LocomotorKind::Drive => Some(
+            super::track_head::motion_state_with_loco(entity, Some(locomotor), TrackFamily::Drive).0,
+        ),
+        LocomotorKind::Ship => Some(
+            super::track_head::motion_state_with_loco(entity, Some(locomotor), TrackFamily::Ship).0,
+        ),
+        LocomotorKind::Walk | LocomotorKind::Mech => locomotor.walk_is_moving(),
+        _ => is_moving_with_loco(entity, locomotor),
+    };
+    let slot_a4 = TrackFamily::from_kind(kind)
+        .and_then(|family| locomotor.track_progress(family))
+        .is_some_and(|track| {
+            let path_head = entity
+                .navigation
+                .path_replay()
+                .remaining_directions()
+                .first()
+                .copied();
+            super::drive_track::occupant_can_use_track(&track, path_head)
+        });
+    (moving, slot_a4)
+}
+
+/// Whether a quiet ground unit's next native Process has no movement writes.
+///
+/// Drive `0x004B066C..0x004B0A69` and Ship `0x0069FD13..0x006A0131` then take
+/// their common tail; Walk `0x0075AEC0..0x0075AF10` takes `0x0075BCE3`.
+/// The caller still performs Drive/Ship's slope sample (`0x004B050B` /
+/// `0x0069FC1B`). No head, destination, queue, turn latch or owed setter may
+/// remain, and the idle speed/scold writes must already be settled.
+pub(crate) fn ground_process_rests(entity: &GameEntity, binary_frame: u32) -> bool {
+    let Some(locomotor) = entity.locomotor.as_ref() else {
+        return false;
+    };
+    if locomotor.piggyback().is_some()
+        || entity.lift.swap_active()
+        || entity.lift.may_end()
+        || entity.navigation.nav_com().is_some()
+        || entity.navigation.destination_setter_owed()
+        || !entity
+            .navigation
+            .path_replay()
+            .remaining_directions()
+            .is_empty()
+        || entity.foot_speed.speed_fraction_is_positive()
+        || entity.navigation.path_runtime().scold_latch_raw() != 0
+        || entity.body_facing.is_rotating(binary_frame)
+    {
+        return false;
+    }
+    match locomotor.active_kind() {
+        LocomotorKind::Drive | LocomotorKind::Ship => {
+            let Some(family) = TrackFamily::from_kind(locomotor.active_kind()) else {
+                return false;
+            };
+            super::track_head::active_track_family(entity).is_none()
+                && locomotor.track_turn_latched(family) == Some(false)
+                && locomotor.track_destination(family).is_none()
+                && locomotor.track_head(family).is_none()
+        }
+        LocomotorKind::Walk | LocomotorKind::Mech => {
+            locomotor.step_head().is_none() && locomotor.walk_destination().is_none()
+        }
+        _ => false,
     }
 }
 

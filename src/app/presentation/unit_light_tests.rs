@@ -1,6 +1,7 @@
 //! Original Unit73CF70 body-light controls through the production selector.
 
 use super::*;
+use crate::app::presentation::frame::{ObjectRecord, PresentationFrame};
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::{test_grid, test_smudge_cell};
 use crate::rules::ini_parser::IniFile;
@@ -81,7 +82,8 @@ fn unit_body_light_matches_original_bridge_side_and_weather_controls() {
         let hash = sim.state_hash();
         let dummy = terrain.shared_cell_dummy().snapshot();
         let cells = crate::map::resolved_terrain::NativeCellQuery::isolated(&terrain);
-        let extra = body_extra_light(&unit, &rules, &sim, Some(&cells));
+        let record = ObjectRecord::of_test_in(&unit, Some(&terrain), &rules);
+        let extra = body_extra_light(&record, &rules, &sim, Some(&cells));
         assert_eq!(
             int("word").wrapping_add(extra),
             row["light"].as_i64().unwrap() as i32,
@@ -96,6 +98,144 @@ fn unit_body_light_matches_original_bridge_side_and_weather_controls() {
         assert_eq!(row["unit_unchanged"], true);
         assert_eq!(row["rng_unchanged"], true);
     }
+}
+
+/// A smoothed body's side-cell arm (`0x0073D078..0x0073D0BB`) reads the
+/// cell the body is drawn in: a tank drawn over a flagged side cell a cell
+/// east of its Location loses 500 there, and keeps its light at its own cell.
+#[test]
+fn a_smoothed_tank_reads_its_side_cell_where_it_is_drawn() {
+    use crate::map::bridge_facts::BRIDGE_FLAG_EXTRA_SIDE;
+    let terrain = test_grid(8, 8, |x, y| {
+        let mut cell = test_smudge_cell(x, y);
+        if (x, y) == (3, 2) {
+            cell.bridge_facts.raw_flags = BRIDGE_FLAG_EXTRA_SIDE;
+        }
+        cell
+    });
+    let mut rules = RuleSet::from_ini(&IniFile::from_str("[VehicleTypes]\n0=TANK\n")).unwrap();
+    rules.general.extra_unit_light = 200;
+    let mut sim = Simulation::new();
+    let owner = sim.intern("OWNER");
+    let kind = sim.intern("TANK");
+    let mut unit = GameEntity::new_at_frame_zero_for_test(
+        1,
+        2,
+        2,
+        0,
+        0,
+        owner,
+        Health::new(100),
+        kind,
+        EntityCategory::Unit,
+        0,
+        5,
+        true,
+    );
+    unit.position.put_location(DriveCoord {
+        x: 2 * 256 + 128,
+        y: 2 * 256 + 128,
+        z: 0,
+    });
+    let cells = NativeCellQuery::isolated(&terrain);
+    let record = ObjectRecord::of_test_in(&unit, Some(&terrain), &rules);
+    let drawn_in_side_cell = DriveCoord {
+        x: 3 * 256 + 16,
+        y: 2 * 256 + 128,
+        z: 0,
+    };
+    assert_eq!(body_extra_light(&record, &rules, &sim, Some(&cells)), 200);
+    assert_eq!(
+        body_extra_light_at(&record, None, &rules, &sim, Some(&cells)),
+        200
+    );
+    assert_eq!(
+        body_extra_light_at(
+            &record,
+            Some(drawn_in_side_cell),
+            &rules,
+            &sim,
+            Some(&cells)
+        ),
+        -300
+    );
+    assert_eq!(body_light_cell((2, 2), Some(drawn_in_side_cell)), (3, 2));
+    assert_eq!(body_light_cell((2, 2), None), (2, 2));
+}
+
+/// A smoothed aircraft's height term reads where it is drawn, as its cell
+/// does: AircraftClass::Draw_It takes both at its Location (GetHeight at
+/// `0x004148F9`, the cell at `0x00414919`). Its tick has it 1000 leptons
+/// over flat ground; drawn still over the four-level cliff top it left, it
+/// is lit by its height over that cliff top.
+#[test]
+fn a_smoothed_aircraft_reads_its_height_where_it_is_drawn() {
+    let terrain = test_grid(8, 8, |x, y| {
+        let mut cell = test_smudge_cell(x, y);
+        if (x, y) == (3, 2) {
+            cell.level = 4;
+        }
+        cell
+    });
+    let mut rules = RuleSet::from_ini(&IniFile::from_str("[AircraftTypes]\n0=PLANE\n")).unwrap();
+    rules.general.extra_aircraft_light = 50;
+    let mut sim = Simulation::new();
+    let mut normal = ScenarioLightProfileUnits::normal_default();
+    normal.level_units = 10;
+    *sim.session_mut_for_test().lighting_mut() = ScenarioLightingState::new(
+        normal,
+        ScenarioLightProfileUnits::ion_default(),
+        ScenarioLightProfileUnits::dominator_default(),
+        1,
+        1,
+    );
+    let owner = sim.intern("OWNER");
+    let kind = sim.intern("PLANE");
+    let mut plane = GameEntity::new_at_frame_zero_for_test(
+        1,
+        2,
+        2,
+        0,
+        0,
+        owner,
+        Health::new(100),
+        kind,
+        EntityCategory::Aircraft,
+        0,
+        5,
+        true,
+    );
+    plane.position.put_location(DriveCoord {
+        x: 2 * 256 + 128,
+        y: 2 * 256 + 128,
+        z: 1000,
+    });
+    let cells = NativeCellQuery::isolated(&terrain);
+    let record = ObjectRecord::of_test_in(&plane, Some(&terrain), &rules);
+    assert_eq!(record.place.flight_height, 1000);
+    let over_the_cliff_top = DriveCoord {
+        x: 3 * 256 + 16,
+        y: 2 * 256 + 128,
+        z: 1000,
+    };
+    // A level for each two levels of height: 1000 is four, 584 two.
+    let lit = |height| aircraft_extra_light(50, height, false, &sim.session().lighting());
+    assert_eq!(lit(1000), 90);
+    assert_eq!(lit(1000 - 4 * 104), 70);
+    assert_eq!(
+        body_extra_light_at(&record, None, &rules, &sim, Some(&cells)),
+        90
+    );
+    assert_eq!(
+        body_extra_light_at(
+            &record,
+            Some(over_the_cliff_top),
+            &rules,
+            &sim,
+            Some(&cells)
+        ),
+        70
+    );
 }
 
 #[test]
@@ -151,7 +291,13 @@ fn retail_mtnk_body_light_follows_bridge_arrival_and_ground_side_cell() {
             );
             let hash = sim.state_hash();
             let dummy = terrain.shared_cell_dummy().snapshot();
-            let extra = body_extra_light(entity, &scene.runtime.resources.rules, sim, Some(&cells));
+            let frame = PresentationFrame::capture(&scene.runtime, &Default::default(), false);
+            let extra = body_extra_light(
+                frame.object(id).unwrap(),
+                &scene.runtime.resources.rules,
+                sim,
+                Some(&cells),
+            );
             let expected = native["light"].as_i64().unwrap() as i32
                 - native["input"]["word"].as_i64().unwrap() as i32;
             assert_eq!(extra, expected, "retail cell {coord:?}");
@@ -165,15 +311,7 @@ fn retail_mtnk_body_light_follows_bridge_arrival_and_ground_side_cell() {
     let id = {
         let rt = &mut scene.runtime;
         rt.simulation
-            .spawn_object_with_overlay_registry(
-                "MTNK",
-                &owner_name,
-                75,
-                75,
-                0,
-                &rt.resources.rules,
-                &rt.resources.overlay_registry,
-            )
+            .spawn_object_with_map_overlays("MTNK", &owner_name, 75, 75, 0, &rt.resources.rules)
             .unwrap()
     };
     sample(&scene, id, &cases[0]);
@@ -204,15 +342,7 @@ fn retail_mtnk_body_light_follows_bridge_arrival_and_ground_side_cell() {
     let side = {
         let rt = &mut scene.runtime;
         rt.simulation
-            .spawn_object_with_overlay_registry(
-                "MTNK",
-                &owner_name,
-                78,
-                76,
-                0,
-                &rt.resources.rules,
-                &rt.resources.overlay_registry,
-            )
+            .spawn_object_with_map_overlays("MTNK", &owner_name, 78, 76, 0, &rt.resources.rules)
             .unwrap()
     };
     sample(&scene, side, &cases[2]);
@@ -257,16 +387,14 @@ fn ares_deactivate_dims_replace_the_stock_unit_halving() {
     };
     assert_eq!(level(&sim, 1), 1000);
     for id in [1, 2] {
-        sim.entities_mut_for_test()
-            .get_mut(id)
+        sim.entity_mut_for_test(id)
             .unwrap()
             .deactivated
             .set_for_test(true);
     }
     assert_eq!(level(&sim, 1), 250, "DeactivateDimPowered, not 500");
     assert_eq!(level(&sim, 2), 650, "an empty Operator hull uses 0.65");
-    sim.entities_mut_for_test()
-        .get_mut(1)
+    sim.entity_mut_for_test(1)
         .unwrap()
         .set_emp_remaining_for_test(3);
     assert_eq!(level(&sim, 1), 800, "EMP's 0.8 takes precedence");
