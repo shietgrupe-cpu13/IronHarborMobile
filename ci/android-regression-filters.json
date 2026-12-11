@@ -135,9 +135,9 @@
     "filter": "app::input::camera::"
   },
   {
-    "package": "vera20k-app-input",
-    "features": "test-support,tests-app-input-d-z",
-    "filter": "app::input::dispatch::android_hud_group_tests::"
+    "package": "vera20k",
+    "features": "tests-app-input-d-z",
+    "filter": "app::input_driver::android_hud_group_tests::"
   },
   {
     "package": "vera20k-render",
@@ -310,9 +310,9 @@
     "filter": "app::diagnostics::perf_recorder::tests::"
   },
   {
-    "package": "vera20k-app-presentation",
-    "features": "test-support,tests-app-presentation-render",
-    "filter": "app::presentation::render::terrain_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom"
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
+    "filter": "app::map_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom"
   },
   {
     "package": "vera20k-sim",

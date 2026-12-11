@@ -255,7 +255,11 @@ impl App {
         {
             return None;
         }
-        let (game_speed, network_fps) = sim_tick::local_pacing_inputs(match_state);
+        let (game_speed, network_fps) = sim_tick::local_pacing_inputs(
+            &match_state.sim_runtime,
+            match_state.live_network.as_ref(),
+            match_state.match_presentation.in_game_options().game_speed as i32,
+        );
         frame_pacer
             .until_next_frame(
                 crate::app::match_runtime::frame_pacer::wall_clock_ms(),
@@ -358,7 +362,8 @@ impl App {
                     state
                         .match_state
                         .match_presentation
-                        .screen_shake
+                        .effects_mut()
+                        .screen_shake_mut()
                         .service_offset_snapshot(None, false)
                 }),
                 ..RuntimeServiceResult::default()
@@ -452,7 +457,11 @@ impl App {
                 // waiting for a refresh: run every frame already due, so an
                 // interval shorter than one refresh keeps its native rate.
                 let (game_speed, network_fps) =
-                    crate::app::match_runtime::sim_tick::local_pacing_inputs(&state.match_state);
+                    crate::app::match_runtime::sim_tick::local_pacing_inputs(
+                        &state.match_state.sim_runtime,
+                        state.match_state.live_network.as_ref(),
+                        state.match_state.match_presentation.in_game_options().game_speed as i32,
+                    );
                 if state.platform.frame_pacer.should_admit(
                     crate::app::match_runtime::frame_pacer::wall_clock_ms(),
                     game_speed,
@@ -532,7 +541,8 @@ impl App {
                 state
                     .match_state
                     .match_presentation
-                    .screen_shake
+                    .effects_mut()
+                    .screen_shake_mut()
                     .service_offset_snapshot(input_frame.flatten(), paused_render_path),
             )
         } else {
@@ -3180,12 +3190,10 @@ impl App {
                 .commit_presented();
             if state.external_launch.progress().frame_cost.is_some() {
                 let population = || {
-                    let runtime = state.match_state.sim_runtime.runtime()?;
+                    let frame = state.match_state.sim_runtime.frame()?;
                     Some(
-                        runtime
-                            .simulation
-                            .entities()
-                            .values()
+                        frame
+                            .objects()
                             .filter(|object| {
                                 object.category() != crate::map::entities::EntityCategory::Structure
                                     && object.is_object_alive()
@@ -3281,7 +3289,8 @@ impl App {
         state
             .match_state
             .match_presentation
-            .screen_shake
+            .effects_mut()
+            .screen_shake_mut()
             .record_presented(if state.frontend.screen == GameScreen::InGame {
                 runtime_pass.screen_shake_offset.unwrap_or([0, 0])
             } else {

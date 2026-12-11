@@ -93,6 +93,12 @@ def main() -> int:
         if result.returncode:
             failures.append(filter_text)
     complete = "".join(log)
+    if unmatched:
+        complete += "\n=== Test discovery diagnostics ===\n"
+        complete += f"TEST_DISCOVERY_COUNT {len(test_names)}\n"
+        for filter_text in unmatched:
+            closest = get_close_matches(filter_text, test_names, n=3, cutoff=0.18)
+            complete += f"UNMATCHED_FILTER {filter_text}; nearest discovered tests: {closest or 'none'}\n"
     log_path.write_text(complete, encoding="utf-8")
     results = re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored", complete)
     if len(results) != len(filters):

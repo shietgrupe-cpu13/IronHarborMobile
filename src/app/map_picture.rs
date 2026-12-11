@@ -521,9 +521,9 @@ mod tests {
         assert!(!corrupt.exists(), "removed, so not read again");
 
         let good = root.path().join("good.png");
-        write_png(&good, 1, 1, &[10, 20, 30]).unwrap();
+        write_png(&good, 2, 1, &[10, 20, 30, 40, 50, 60]).unwrap();
         let picture = read_kept_png(&good).expect("a whole picture reads");
-        assert_eq!((picture.width, picture.height), (1, 1));
+        assert_eq!((picture.width, picture.height), (2, 1));
         assert!(good.exists());
 
         assert!(read_kept_png(&root.path().join("missing.png")).is_none());

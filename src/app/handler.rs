@@ -882,7 +882,7 @@ impl App {
                         );
                     }
                     Input::Button(button, edge) => {
-                        dispatch::handle_mouse_input(state, button, edge)
+                        crate::app::input_driver::handle_mouse_input(state, button, edge)
                     }
                     Input::Wheel(_) => {}
                 }
@@ -1644,6 +1644,7 @@ impl App {
                 text: None,
             },
             state.match_state.paused(),
+            state.match_state.paused(),
         );
     }
 
@@ -2165,6 +2166,7 @@ impl App {
                 text: event.text.as_deref(),
             },
             paused_at_event,
+            paused_at_event,
         );
     }
 
@@ -2316,9 +2318,7 @@ impl App {
                     )
                 {
                     crate::app::input::camera::wheel_zoom(&mut state.match_state.input, lines);
-                } else if let Some(action) =
-                    crate::app::presentation::sidebar_actions::wheel_notch(lines)
-                {
+                } else if let Some(action) = crate::app::presentation::sidebar_actions::wheel_notch(lines) {
                     let frontend_view =
                         state.frontend.presentation_view(state.match_state.session_mode());
                     if !crate::app::presentation::sidebar_actions::sidebar_cameo_wheel(
@@ -3181,6 +3181,7 @@ impl ApplicationHandler for App {
                                 &mut state.match_state,
                                 rules_source,
                                 &state.shell_rules,
+                                &mut state.audio.sfx_player,
                                 &mut state.audio.sfx_player,
                                 code,
                                 pressed,
