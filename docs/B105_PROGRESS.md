@@ -111,3 +111,27 @@ Updated: 2026-12-12
   `testing`; keep official and nightly releases unchanged. Physical-device
   validation of swipe, two-finger cancel, mod map load, and diagnostic export
   remains outstanding.
+
+## Focused touch regression correction
+
+- Run `48823078211` failed three touch tests because an immediate first
+  movement was classified as a camera pan before UI/select dragging could begin.
+  The same run confirmed the map discovery tests and the remaining input tests
+  passed.
+- Commit `db7457e059ea96e70413cac0acf9c4cc70d18a3c` gives a threshold-crossing
+  movement the normal drag behavior immediately, while preserving the existing
+  short one-finger swipe pan after 50 ms and before the held-drag timeout. It
+  also preserves the original two-finger gesture origin if one finger lifts
+  before the survivor moves. A stationary two-finger tap still synthesizes a
+  right-click for the game's cancel/context action.
+- Focused validation run `48825013900` passed at the exact commit above:
+  Android launcher JVM tests, both app-input regression groups, and host/ARM64
+  standard and performance native preflights. The map regression passed on the
+  preceding run `48823078211`; it is unchanged by the follow-up touch-only
+  commit.
+- Watch Guard emitted the completion event but left its authoritative status
+  at `queued`. GitHub's terminal result was queried once, confirmed successful,
+  then reconciled into the locked registry and acknowledged.
+- `adb devices -l` reports no connected device. The 315 candidate has not yet
+  been built or published; the next build must be the full signed release
+  candidate workflow, published to `testing` only.
