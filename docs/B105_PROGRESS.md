@@ -12,8 +12,8 @@ Updated: 2026-12-11
   merge commit `c98a5f93e65a165eed28e6e079e04b816ad7e6ef`.
 - The current branch includes the extracted app workspace crates. Recent
   Android compatibility fixes preserve the existing touch HUD, control-group
-  actions and touch chat. The compile gate is still running against commit
-  `3b67eb5dc037e9467e0d8e75b0a434b30f5cb8d5`.
+  actions and touch chat. The current targeted validation is registered against commit
+  `cc427dee5e` and covers the Android input bridge plus the corrected CI inventory.
 - IronHarborMobile PR #6 is open and currently reported mergeable; no merge
   conflict is reported. B104 is already the latest official release. No B105
   artifact has been published.
@@ -50,21 +50,23 @@ Updated: 2026-12-11
   stale app-layer APIs and Android input integration errors (`E0502`, `E0277`,
   `E0308`). The corresponding fixes are in commits `1bb38fbef0049ae64f59410c98e07d4ccbab6282`
   and `3b67eb5dc037e9467e0d8e75b0a434b30f5cb8d5`.
-- Targeted run 48800878764 is registered with the existing AndroidDevSkill
-  Watch Guard. Its registry entry is the durable monitoring record; no manual
-  Actions polling is in progress.
+- Run 48800878764 failed on private input-module access from Android JNI and stale
+  test filters after upstream crate moves. Commit `cc427dee5e` adds the public
+  Android touch HUD facade and registers run 48805020384 with Watch Guard.
 - Lightweight checks passed before the current run:
-  `python -m tools.group_tests check` (77 unique filters, 33 configurations),
+  `python -m tools.group_tests check`,
   `python -m tools.android_ci_matrix validate`, and `git diff --check`.
 - Current lightweight CI checks pass for the inventory expansion:
   `python -m unittest tools.test_android_ci_regression` (3 tests),
   `python -m tools.group_tests check`, and
-  `python -m tools.android_ci_matrix validate` (78 filters + 1 exact ignored
-  test across 34 configurations). Run 48800878764 was dispatched before this
-  workflow change and does not cover the GPU test.
-- Next: consume the Watch Guard result for 48800878764; if clean, run targeted
+  `python -m tools.android_ci_matrix validate` (78 unique filters + 1 exact
+  ignored test across 34 configurations). Exact app-leaf and frontend filters
+  were reassigned to their owning upstream workspace crates; this inventory
+  correction is pending the next targeted run.
+- Next: consume the Watch Guard result for 48805020384. Then validate the
+  corrected app-leaf and frontend configurations, followed by targeted
   `vera20k-app-presentation` validation to execute the ignored GPU test on
-  GitHub Actions, then dispatch one signed B105 release
+  GitHub Actions. Dispatch one signed B105 release
   candidate workflow. Publish to `testing` only; verify APK identity,
   certificate, versionCode 314, source SHA, ABI and SHA-256 independently.
   Install that exact APK on the Poco for launch, existing-file access, HUD,

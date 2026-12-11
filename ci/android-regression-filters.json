@@ -366,5 +366,30 @@
     "ignored_filters": [
       "app::presentation::render::merge_passes::packed_material_gpu_tests::retained_mobile_translucency_matches_original_packed_words"
     ]
+  },
+  {
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
+    "filter": "app::persistence::options_profile::tests::"
+  },
+  {
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
+    "filter": "app::persistence::options_profile::tests::launcher_graphics_api_update_preserves_unrelated_profile_values"
+  },
+  {
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
+    "filter": "app::persistence::options_profile::tests::save_compression_defaults_off_and_round_trips_from_the_profile"
+  },
+  {
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
+    "filter": "app::persistence::startup_backend::tests::"
+  },
+  {
+    "package": "vera20k-app-frontend",
+    "features": "test-support,tests-app-frontend-render",
+    "filter": "app::frontend::startup_splash::tests::"
   }
 ]
