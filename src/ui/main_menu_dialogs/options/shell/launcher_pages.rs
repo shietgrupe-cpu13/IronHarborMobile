@@ -361,6 +361,18 @@ pub(super) fn experimental_controls(include_android: bool, row: &mut impl FnMut(
     check_with_width(&mut track, Check::SidebarSixTabs, x, 276, 420);
     #[cfg(target_os = "android")]
     check_with_width(&mut track, Check::TouchHudCompactDrawers, x, 302, 420);
+    let left_support_y = if cfg!(target_os = "android") { 328 } else { 302 };
+    check_with_width(&mut track, Check::LeftSupportPowerBar, x, left_support_y, 420);
+    let power_options_y = left_support_y + 24;
+    combo(&mut track, Combo::LeftSupportPowerLayout, x, power_options_y);
+    combo(&mut track, Combo::LeftSupportPowerScale, right, power_options_y);
+    check_with_width(
+        &mut track,
+        Check::LeftSupportPowerNumbers,
+        x,
+        power_options_y + 61,
+        420,
+    );
     if include_android {
         track(
             Control::Button(LauncherButton::IronHarborSettings),

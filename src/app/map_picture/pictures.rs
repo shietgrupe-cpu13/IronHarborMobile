@@ -30,7 +30,7 @@ const EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// What the menus know about map pictures during this run of the game.
 #[derive(Default)]
-pub(crate) struct MapPictures {
+pub struct MapPictures {
     /// Each shown map's SHA-256, by its name in lower case.
     identities: HashMap<String, Identity>,
     /// Maps whose picture could not be drawn, by SHA-256: not tried again
@@ -423,7 +423,7 @@ fn end(mut child: std::process::Child) {
 /// picture of its bytes as [`MapPictures::picture_for_map`] last read them,
 /// which a copy under another name shares. The menus' preview box shows
 /// black while it is, not the map's own smaller preview.
-pub(crate) fn drawing_map(pictures: &MapPictures, file_name: &str) -> bool {
+pub fn drawing_map(pictures: &MapPictures, file_name: &str) -> bool {
     let Some(identity) = pictures.identities.get(&file_name.to_ascii_lowercase()) else {
         return false;
     };
@@ -437,7 +437,7 @@ pub(crate) fn drawing_map(pictures: &MapPictures, file_name: &str) -> bool {
 
 /// Stop the run as the game quits; dropping it would leave it running. An
 /// Android helper finishes its picture and ends its own process.
-pub(crate) fn stop_for_exit(pictures: &mut MapPictures) {
+pub fn stop_for_exit(pictures: &mut MapPictures) {
     pictures.wanted = None;
     #[cfg(target_os = "android")]
     {
@@ -456,7 +456,7 @@ pub(crate) fn stop_for_exit(pictures: &mut MapPictures) {
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 

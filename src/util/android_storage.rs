@@ -152,7 +152,7 @@ pub fn discover_installation(data_dir: &Path, internal_dir: &Path) -> Option<Pat
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_util))]
 mod tests {
     use super::*;
 

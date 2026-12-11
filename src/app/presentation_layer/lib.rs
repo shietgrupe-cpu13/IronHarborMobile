@@ -75,7 +75,7 @@ pub mod app {
         pub use vera20k_app_leaf::app::diagnostics::map_view;
         #[cfg(feature = "perf")]
         pub use vera20k_app_leaf::app::diagnostics::perf_recorder;
-        pub use vera20k_app_leaf::app::diagnostics::{performance_overlay, state};
+        pub use vera20k_app_leaf::app::diagnostics::state;
 
         pub mod debug_overlays;
     }

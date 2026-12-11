@@ -651,7 +651,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod degenerate_picture_tests {
     use super::{is_degenerate_rgb, is_degenerate_rgba};
 

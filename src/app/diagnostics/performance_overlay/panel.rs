@@ -385,7 +385,7 @@ fn thousands(value: usize) -> String {
     grouped
 }
 
-#[cfg(all(test, tests_app_leaf))]
+#[cfg(all(test, tests_app))]
 mod tests {
     use super::*;
 
