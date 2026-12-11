@@ -1,35 +1,64 @@
-﻿# B105 Progress
+# B105 development checkpoint
 
-## Baseline and branch
+Updated: 2026-12-11
 
-- Active B105 branch: `feature/b105-upstream-cloak-diagnostics` in `E:\Temp\IH-B105`.
-- Verified B104 baseline: source `e6521445160994feb419f72b435024da2c05dd4f`, CI run 48725308113, version 0.4.8 / versionCode 313, official tag `android-b104-storage-diagnostics-313`.
-- Kept a verified B104 APK copy at `E:\Temp\IH-B105-progress\baseline-B104\IronHarborMobile-B104-STORAGE-DIAGNOSTICS.apk`; SHA-256 `edf805293519cef8c4d40a75b06dd6e66db18d93c75ae44d239bf70d58b96a0a`.
-- B104 remains latest official at goal start. Do not replace testing until B105 verification succeeds. Nightly remains unchanged.
-- The active development worktree `E:\VERA20K-ANDROID` remains on `feature/android-upstream-native` at `e846dfce7f9bbad265151b0fd891532715caf0b5`; its untracked `aomee_fixture.ppm` is preserved. That file is a 256x256 color gradient, not the cloak screenshot.
-- IronHarborMobile PR #6 merge conflicts were resolved in commit `e57cf3a13266dba7a2dcd2298c4309e601955e6c`: retained the product README at root, preserved the upstream VERA20K README separately, and restored translated READMEs from the base branch. GitHub reports the PR mergeable; do not merge the 4,830-file PR without review.
-- B105 baseline also incorporates the 13 unique commits from the active Android upstream-native branch via merge commit `5ddf1c3599`.
+## Release and source baseline
 
-## Upstream target
+- Working branch: `feature/b105-upstream-cloak-diagnostics`.
+- B104 recovery baseline: official tag `android-b104-storage-diagnostics-313`,
+  source `e6521445160994feb419f72b435024da2c05dd4f`, APK SHA-256
+  `edf805293519cef8c4d40a75b06dd6e66db18d93c75ae44d239bf70d58b96a0a`.
+- Integrated upstream main: `51d785d0c14c85cabe0ea613a2fd5dbe03efab8f`, via
+  merge commit `c98a5f93e65a165eed28e6e079e04b816ad7e6ef`.
+- The current branch includes the extracted app workspace crates. Recent
+  Android compatibility fixes preserve the existing touch HUD, control-group
+  actions and touch chat. The compile gate is still running against commit
+  `3b67eb5dc037e9467e0d8e75b0a434b30f5cb8d5`.
+- IronHarborMobile PR #6 is open and currently reported mergeable; no merge
+  conflict is reported. B104 is already the latest official release. No B105
+  artifact has been published.
+- No B105 upstream commits have been intentionally omitted yet. The newest
+  stable release tag audit and an explicit commit-by-commit omission list still
+  need to be recorded before candidate publication.
 
-- Latest stable upstream release: `v0.4.8`.
-- Latest fetched upstream main: `55e2272b4c5990e6027d9a3bf515f8e7d912ff4d` (2026-12-11).
-- B104 manifest records `upstream_sha=ed5df40ea7eae9464f229995efb8ecd150ad942c`; this is a manifest sync target and must be checked against actual ancestry before reuse.
-- Relevant upstream leads #6056, #5823 and #5747 are merged; audit their current equivalents and all post-target commits.
+## Current implementation and evidence
 
-## Current status
+- User data remains rooted at `Documents/RA2Harbor`; game assets remain
+  zero-copy under the separately selected GameRoot.
+- Diagnostic export has separate share and Save ZIP flows, retained shared
+  archives, and coverage for logs, startup evidence, crash-recovery reports and
+  opt-in performance CSVs. B105 still needs complete candidate CI and device
+  verification of both export paths.
+- Android keeps the separate packed-sprite snapshot pass. Cloak, palette,
+  packed-material, depth and GPU readback coverage exists in the renderer and
+  original-game oracle tree. This does not yet prove the reported Ghost Miner,
+  Shadow Tank or submarine pixels on device; no comparison screenshot has been
+  supplied in this worktree.
+- The ignored GPU replay test
+  `retained_mobile_translucency_matches_original_packed_words` is not covered
+  by ordinary grouped Android regression filters. It must be explicitly run
+  on GitHub Actions with a suitable Vulkan/software GPU environment before the
+  B105 candidate gate is considered complete.
+- The connected test device is a Poco X7 Pro (`2412DPC0AG`, Android 17). It
+  currently has the B104 APK installed and has not yet been used to validate a
+  B105 build.
 
-- No B105 CI run is active or dispatched.
-- B105 version target: versionCode 314, unless already used.
-- Next: integrate `origin/main` at `55e2272b4c...`, resolve architecture conflicts without losing B104 Android functionality, then audit rendering and diagnostics pipelines.
-- Watch Guard source now reconciles queued/running jobs and its instructions require a direct GitHub status query when registry evidence is stale. Use the existing watcher; no duplicate service.
+## CI and Watch Guard
 
-## Completion ledger
-
-- [ ] Latest upstream integration and omissions documented.
-- [ ] Cloak/submerged rendering behavior traced and compared to original.
-- [ ] Diagnostics sharing repaired; persistent ZIP export added.
-- [ ] Focused Kotlin/Rust/GPU regression tests pass.
-- [ ] Performance comparison against B104 documented.
-- [ ] Signed B105 candidate (versionCode 314) published to testing and independently verified.
-- [ ] Official promotion remains byte-identical and waits for user/device approval.
+- Failed targeted runs 48792999635 and 48799258881 exposed, respectively,
+  stale app-layer APIs and Android input integration errors (`E0502`, `E0277`,
+  `E0308`). The corresponding fixes are in commits `1bb38fbef0049ae64f59410c98e07d4ccbab6282`
+  and `3b67eb5dc037e9467e0d8e75b0a434b30f5cb8d5`.
+- Targeted run 48800878764 is registered with the existing AndroidDevSkill
+  Watch Guard. Its registry entry is the durable monitoring record; no manual
+  Actions polling is in progress.
+- Lightweight checks passed before the current run:
+  `python -m tools.group_tests check` (77 unique filters, 33 configurations),
+  `python -m tools.android_ci_matrix validate`, and `git diff --check`.
+- Next: consume the Watch Guard terminal result; if clean, run the focused
+  ignored Vulkan GPU regression, then dispatch one signed B105 release
+  candidate workflow. Publish to `testing` only; verify APK identity,
+  certificate, versionCode 314, source SHA, ABI and SHA-256 independently.
+  Install that exact APK on the Poco for launch, existing-file access, HUD,
+  renderer and diagnostics share/save checks. Leave nightly and official
+  releases unchanged pending physical-device approval.
