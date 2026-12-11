@@ -7,6 +7,31 @@ use std::collections::{HashMap, VecDeque};
 /// The JSON's `v`: raised when a field or a command changes meaning.
 pub const PROTOCOL: u32 = 1;
 
+/// Match a floating HUD's special-power shortcut to the active sidebar entry.
+/// The `psi` shortcut is deliberately specific so it cannot select Psychic
+/// Dominator or Psychic Reveal by matching the broader word "psychic".
+pub fn super_keyword_matches(section: &str, name: &str, keyword: &str) -> bool {
+    let normalize = |value: &str| {
+        value
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let section = normalize(section);
+    let name = normalize(name);
+    let keyword = normalize(keyword);
+    if keyword == "psi" {
+        return [section.as_str(), name.as_str()]
+            .into_iter()
+            .any(|value| value.contains("psiwave") || value.contains("psychicwave"));
+    }
+    !keyword.is_empty()
+        && [section.as_str(), name.as_str()]
+            .into_iter()
+            .any(|value| value.contains(keyword.as_str()))
+}
+
 type Rgba = (u32, u32, Vec<u8>);
 
 #[derive(Default)]
@@ -156,6 +181,32 @@ pub fn clear_match_pictures() {
 #[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_hud_special_power_shortcuts_match_the_active_sidebar_entry() {
+        assert!(super_keyword_matches("PsiWaveSpecial", "Psi Wave", "psi"));
+        assert!(!super_keyword_matches(
+            "PsychicDominatorSpecial",
+            "Psychic Dominator",
+            "psi"
+        ));
+        assert!(super_keyword_matches(
+            "PsychicDominatorSpecial",
+            "Psychic Dominator",
+            "dominator"
+        ));
+        assert!(super_keyword_matches(
+            "GeneticMutatorSpecial",
+            "Genetic Mutator",
+            "mutator"
+        ));
+        assert!(super_keyword_matches(
+            "PsychicRevealSpecial",
+            "Psychic Reveal",
+            "reveal"
+        ));
+        assert!(!super_keyword_matches("SomeOtherPower", "Some Power", "reveal"));
+    }
 
     #[test]
     fn commands_only_queue_for_the_active_overlay_and_keep_order() {

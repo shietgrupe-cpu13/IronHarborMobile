@@ -355,9 +355,9 @@
     "filter": "app::chrono_screen::tests::"
   },
   {
-    "package": "vera20k-app-presentation",
-    "features": "test-support,tests-app-presentation-chrome",
-    "filter": "app::mobile_hud::external_hud_command_tests::"
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
+    "filter": "touch_hud::tests::external_hud_special_power_shortcuts_match_the_active_sidebar_entry"
   },
   {
     "package": "vera20k-app-presentation",

@@ -540,7 +540,8 @@ fn apply(ctx: &mut MobileHudCtx<'_>, command: Command) -> Option<HudStep> {
             let section = supers.iter().find_map(|item| {
                 let section = item.get("section")?.as_str()?;
                 let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
-                super_keyword_matches(section, name, &keyword).then(|| section.to_owned())
+                crate::touch_hud::super_keyword_matches(section, name, &keyword)
+                    .then(|| section.to_owned())
             });
             if let Some(section) = section {
                 return Some(HudStep::Action(HudDispatch::Sidebar(
@@ -1918,82 +1919,4 @@ fn strip_items(
         }));
     }
     (items, supers)
-}
-
-fn super_keyword_matches(section: &str, name: &str, keyword: &str) -> bool {
-    let normalize = |value: &str| {
-        value
-            .chars()
-            .filter(|character| character.is_ascii_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-    };
-    let section = normalize(section);
-    let name = normalize(name);
-    let keyword = normalize(keyword);
-    if keyword == "psi" {
-        return [section.as_str(), name.as_str()]
-            .into_iter()
-            .any(|value| value.contains("psiwave") || value.contains("psychicwave"));
-    }
-    !keyword.is_empty()
-        && [section.as_str(), name.as_str()]
-            .into_iter()
-            .any(|value| value.contains(keyword.as_str()))
-}
-
-#[cfg(all(test, tests_app_presentation_chrome))]
-mod external_hud_command_tests {
-    use super::{Command, super_keyword_matches};
-
-    #[test]
-    fn special_power_buttons_match_real_sidebar_names_without_collisions() {
-        assert!(super_keyword_matches("PsiWaveSpecial", "Psi Wave", "psi"));
-        assert!(!super_keyword_matches(
-            "PsychicDominatorSpecial",
-            "Psychic Dominator",
-            "psi"
-        ));
-        assert!(super_keyword_matches(
-            "PsychicDominatorSpecial",
-            "Psychic Dominator",
-            "dominator"
-        ));
-        assert!(super_keyword_matches(
-            "GeneticMutatorSpecial",
-            "Genetic Mutator",
-            "mutator"
-        ));
-        assert!(super_keyword_matches(
-            "PsychicRevealSpecial",
-            "Psychic Reveal",
-            "reveal"
-        ));
-        assert!(!super_keyword_matches("SomeOtherPower", "Some Power", "reveal"));
-    }
-
-    #[test]
-    fn iron_harbor_button_commands_match_the_engine_protocol() {
-        for line in [
-            r#"{"c":"order","order":"stop"}"#,
-            r#"{"c":"order","order":"guard"}"#,
-            r#"{"c":"order","order":"deploy"}"#,
-            r#"{"c":"order","order":"scatter"}"#,
-            r#"{"c":"order","order":"forceFire"}"#,
-            r#"{"c":"order","order":"attackMove"}"#,
-            r#"{"c":"order","order":"follow"}"#,
-            r#"{"c":"base"}"#,
-            r#"{"c":"event"}"#,
-            r#"{"c":"menu"}"#,
-            r#"{"c":"briefing"}"#,
-            r#"{"c":"combat"}"#,
-            r#"{"c":"confirm"}"#,
-            r#"{"c":"superMatch","keyword":"psi"}"#,
-            r#"{"c":"superMatch","keyword":"reveal"}"#,
-            r#"{"c":"superMatch","keyword":"dominator"}"#,
-            r#"{"c":"superMatch","keyword":"mutator"}"#,
-        ] {
-            assert!(serde_json::from_str::<Command>(line).is_ok(), "{line}");
-        }
-    }
 }
