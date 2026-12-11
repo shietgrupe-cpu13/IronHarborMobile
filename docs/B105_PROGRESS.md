@@ -29,8 +29,9 @@ Updated: 2026-12-11
   zero-copy under the separately selected GameRoot.
 - Diagnostic export has separate share and Save ZIP flows, retained shared
   archives, and coverage for logs, startup evidence, crash-recovery reports and
-  opt-in performance CSVs. B105 still needs complete candidate CI and device
-  verification of both export paths.
+  opt-in performance CSVs. The chooser now carries the read grant and ClipData
+  both on the payload and chooser; targeted JVM validation and device verification
+  of share and Save ZIP remain outstanding.
 - Android keeps the separate packed-sprite snapshot pass. Cloak, palette,
   packed-material, depth and GPU readback coverage exists in the renderer and
   original-game oracle tree. This does not yet prove the reported Ghost Miner,
@@ -77,3 +78,6 @@ Updated: 2026-12-11
   Install that exact APK on the Poco for launch, existing-file access, HUD,
   renderer and diagnostics share/save checks. Leave nightly and official
   releases unchanged pending physical-device approval.
+- Focused Android JVM run 48810335316 validates the chooser URI, MIME type,
+  ClipData and read grants for the diagnostics share flow; it is registered with
+  Watch Guard against commit `4ec6697a54`.
