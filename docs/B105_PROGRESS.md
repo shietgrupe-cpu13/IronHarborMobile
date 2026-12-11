@@ -1,6 +1,6 @@
 # B105 development checkpoint
 
-Updated: 2026-12-11
+Updated: 2026-12-12
 
 ## Release and source baseline
 
@@ -85,3 +85,29 @@ Updated: 2026-12-11
 - Focused Android JVM run 48810335316 validates the chooser URI, MIME type,
   ClipData and read grants for the diagnostics share flow; it is registered with
   Watch Guard against commit `4ec6697a54`.
+
+## Device feedback and corrective candidate
+
+- Signed candidate 314 was published to the `testing` prerelease from source
+  `32e5fe5c5a29caa8eeaeee18a4db730e929c8ebb` by run `48813264175`. Its
+  downloaded APK was independently checked against the manifest, including
+  package `org.ironharbor.mobile`, version `0.4.9` / code 314, official signing
+  certificate and SHA-256 `91e7fd90a2bb65e29b040816dae1e20277bfa968d129f00bfa315a85377ba775`.
+  It was installed on the Poco X7 Pro. The map rendered and the floating `EDIT`
+  / `HUD` controls were visible; this does not establish that the older swipe
+  and two-finger cancel gestures remained intact.
+- Source comparison against the pre-upstream B104 branch found the regression:
+  upstream touch refactoring removed the quick in-game one-finger swipe pan and
+  the stationary two-finger right-click action. Those gestures are restored in
+  the current working changes, with pinch zoom retained and focused mapper tests
+  added.
+- Loose map discovery only scanned top-level files from each game folder. It
+  now also scans each folder's `Maps/` directory, preserves relative map paths,
+  and lets a selected mod's same-path map override the game-folder copy. A
+  focused scenario discovery regression test covers this case.
+- Corrective candidate is set to versionCode 315 (`B105-TOUCH-MAP-RESTORE`).
+  Focused GitHub Actions validation for `vera20k-app-input` and `vera20k-map`
+  must pass before the signed candidate workflow is dispatched. Publish only to
+  `testing`; keep official and nightly releases unchanged. Physical-device
+  validation of swipe, two-finger cancel, mod map load, and diagnostic export
+  remains outstanding.

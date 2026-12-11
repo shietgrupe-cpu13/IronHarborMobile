@@ -30,8 +30,8 @@ val veraVersionName: String = rootProject.file("../Cargo.toml")
     .first { it.trimStart().startsWith("version = ") }
     .substringAfter('"')
     .substringBefore('"')
-val veraVersionCode = 314
-val veraBuildLabel = "B105-CLOAK-RENDER-DIAGNOSTICS"
+val veraVersionCode = 315
+val veraBuildLabel = "B105-TOUCH-MAP-RESTORE"
 val ironHarborPerf = providers.gradleProperty("ironHarborPerf").orNull == "true"
 
 android {

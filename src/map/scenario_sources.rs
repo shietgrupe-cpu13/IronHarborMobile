@@ -384,7 +384,10 @@ fn append_loose_map_records(
     let folder_rank = |path: &Path| {
         game_folders
             .iter()
-            .position(|dir| Some(*dir) == path.parent())
+            .enumerate()
+            .filter(|(_, dir)| path.starts_with(dir))
+            .max_by_key(|(_, dir)| dir.components().count())
+            .map(|(rank, _)| rank)
     };
     let mut installed_names = HashMap::new();
     for path in installed
@@ -404,6 +407,44 @@ fn append_loose_map_records(
     // Retail ScanMultiplayerMapFiles (0x00699980) lists *.YRM. VERA also
     // allows the original Red Alert 2 multiplayer extension in these folders.
     let mut files = loose_files_with_extensions(installed, &["yrm", "mpr"]);
+    // Mods and game folders commonly keep loose maps under Maps/. Scan that
+    // conventional subdirectory too, retaining its relative path so the row
+    // resolves to the same bytes during preview and match loading.
+    let map_directories: Vec<_> = game_folders
+        .iter()
+        .filter_map(|root| {
+            crate::util::case_insensitive_path::find(root, "Maps")
+                .filter(|path| crate::util::file_system::is_dir(path))
+        })
+        .collect();
+    if !map_directories.is_empty() {
+        for path in native_listing_over(&map_directories)? {
+            if !crate::util::file_system::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                continue;
+            }
+            let Some(root) = game_folders
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+            else {
+                continue;
+            };
+            let Some(name) = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|relative| relative.to_str())
+                .map(|relative| relative.replace('\\', "/"))
+            else {
+                continue;
+            };
+            if crate::map::source::CUSTOM_MAP_EXTENSIONS.iter().any(|extension| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+            }) {
+                files.push((path, name));
+            }
+        }
+    }
     if let Some(downloaded) = maps_folder
         && crate::util::file_system::exists(downloaded)
     {
@@ -459,10 +500,8 @@ pub fn loose_map_record(
     }
     Some(SkirmishScenarioRecord::concrete_from_ini(
         ordinal,
-        SkirmishScenarioSource::LooseMap(file_name),
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default(),
+        SkirmishScenarioSource::LooseMap(file_name.clone()),
+        &file_name,
         &ini,
     ))
 }
@@ -995,6 +1034,43 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].display_name, "Mod Arena");
         assert_eq!(records[0].game_modes, vec!["standard"]);
+    }
+
+    #[test]
+    fn loose_maps_in_a_mod_maps_folder_are_discovered_and_shadow_game_maps() {
+        let dir = crate::map::source::test_support::TestDirectory::new("scenario-mod-maps-folder");
+        dir.write("ra2.mix", b"");
+        let game_maps = dir.path().join("Maps");
+        let mod_dir = dir.path().join("Mods/SampleMod");
+        let mod_maps = mod_dir.join("Maps");
+        std::fs::create_dir_all(&game_maps).unwrap();
+        std::fs::create_dir_all(&mod_maps).unwrap();
+        std::fs::write(
+            game_maps.join("ModArena.yrm"),
+            "[Basic]\nName=Game Copy\nGameMode=standard\n[Map]\nSize=0,0,25,25\n[Waypoints]\n0=10005\n1=20015\n",
+        )
+        .unwrap();
+        let mod_map = mod_maps.join("ModArena.yrm");
+        std::fs::write(
+            &mod_map,
+            "[Basic]\nName=Mod Copy\nGameMode=standard\n[Map]\nSize=0,0,25,25\n[Waypoints]\n0=10005\n1=20015\n",
+        )
+        .unwrap();
+
+        let mut assets = AssetManager::from_loose_roots_with_mod_for_test(dir.path(), &mod_dir);
+        let records = skirmish_scenario_records_in(dir.path(), &mut assets, None, None).unwrap();
+        let [record] = records.as_slice() else {
+            panic!(
+                "expected the mod's one overlaid map, got {:?}",
+                records.iter().map(|r| &r.file_name).collect::<Vec<_>>()
+            );
+        };
+        assert_eq!(record.file_name, "Maps/ModArena.yrm");
+        assert_eq!(record.display_name, "Mod Copy");
+        assert_eq!(
+            game_folder_file_in(dir.path(), Some(&mod_dir), &record.file_name),
+            mod_map,
+        );
     }
 
     #[test]
