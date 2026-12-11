@@ -2030,12 +2030,12 @@ impl App {
                 .frontend
                 .multiplayer_shell_runtime
                 .scroll_text(state.match_state.session_mode());
+            let match_state = &mut state.match_state;
             let rules = crate::app::shell_rules::active_rules(
                 rules_source,
                 &state.shell_rules,
-                state.match_state.sim_runtime.rules(),
+                match_state.sim_runtime.rules(),
             );
-            let match_state = &mut state.match_state;
             let mut ctx = crate::app::input::messages::MessageCtx::from_parts(
                 &state.platform,
                 &state.renderer,

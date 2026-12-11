@@ -28,7 +28,7 @@ pub(crate) fn external_hud_active() -> bool {
 
 pub(crate) fn gestures(state: &crate::app::AppState) -> bool {
     external_hud_active()
-        && state.frontend.chrome.screen() == crate::ui::game_screen::GameScreen::InGame
+        && *state.frontend.chrome.screen() == crate::ui::game_screen::GameScreen::InGame
         && !state.match_state.menus.in_game_menu().is_open()
 }
 

@@ -103,7 +103,7 @@ pub(crate) fn handle_android_hud_control_group(
                 let (input, world) = state.match_state.camera_mut();
                 crate::app::input::camera::center_view_on_selection(
                     &state.platform,
-                    &state.renderer,
+                    &mut state.renderer,
                     state.frontend.chrome.screen(),
                     input,
                     world,
