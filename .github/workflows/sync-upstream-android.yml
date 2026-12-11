@@ -198,10 +198,10 @@ jobs:
 
   engine-tests:
     name: Regression ${{ matrix.name }}
-    needs: prepare
+    needs: [prepare, engine-history]
     if: >-
-      needs.prepare.outputs.validate == 'true' &&
-      inputs.regression_resume_run_id == '' &&
+      always() && needs.prepare.outputs.validate == 'true' &&
+      (inputs.regression_resume_run_id == '' || needs.engine-history.outputs.reuse != 'true') &&
       (inputs.package_while_validating != true || needs.prepare.outputs.build_type == 'release') &&
       (needs.prepare.outputs.remainder_only != 'true' || needs.prepare.outputs.build_type == 'release')
     runs-on: ubuntu-24.04
@@ -372,6 +372,8 @@ jobs:
   engine-history:
     name: Audit prior regression results and all filters
     needs: prepare
+    outputs:
+      reuse: ${{ steps.prior-audit.outputs.reuse }}
     if: >-
       needs.prepare.outputs.validate == 'true' &&
       (inputs.regression_resume_run_id != '' || (github.event_name == 'push' && needs.prepare.outputs.remainder_only == 'true'))
