@@ -172,6 +172,28 @@ mod android_hud_group_tests {
     use super::{AndroidHudGroupAction, android_hud_group_action, android_hud_group_slot};
 
     #[test]
+    fn external_command_queue_is_bounded_to_the_external_hud_lifecycle() {
+        use crate::app::input::android_hud::{
+            push_hud_command, set_external_hud, take_hud_command,
+        };
+
+        set_external_hud(false);
+        assert_eq!(push_hud_command("ignored".into()), None);
+
+        set_external_hud(true);
+        assert_eq!(push_hud_command("{\"c\":\"base\"}".into()), Some(true));
+        assert_eq!(push_hud_command("{\"c\":\"event\"}".into()), Some(false));
+        assert_eq!(take_hud_command().as_deref(), Some("{\"c\":\"base\"}"));
+        assert_eq!(take_hud_command().as_deref(), Some("{\"c\":\"event\"}"));
+        assert_eq!(take_hud_command(), None);
+
+        set_external_hud(true);
+        assert_eq!(push_hud_command("queued".into()), Some(true));
+        set_external_hud(false);
+        assert_eq!(take_hud_command(), None);
+    }
+
+    #[test]
     fn tap_assigns_or_recalls_and_hold_merges_or_clears() {
         assert_eq!(
             android_hud_group_action(&[], &[4, 7], false),

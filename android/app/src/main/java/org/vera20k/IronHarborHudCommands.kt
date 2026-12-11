@@ -1,38 +1,31 @@
 package org.vera20k
 
-import org.json.JSONObject
-
 /** Maps IronHarbor's compact buttons onto VERA's existing touch HUD protocol. */
 internal object IronHarborHudCommands {
     fun direct(actionId: String): String? {
-        val command = when (actionId) {
+        return when (actionId) {
             "STOP" -> order("stop")
             "GUARD" -> order("guard")
             "DEPLOY" -> order("deploy")
             "SCATTER" -> order("scatter")
             "FIRE" -> order("forceFire")
             "ATTACK" -> order("attackMove")
-            "HOME" -> JSONObject().put("c", "base")
-            "EVENT" -> JSONObject().put("c", "event")
+            "HOME" -> "{\"c\":\"base\"}"
+            "EVENT" -> "{\"c\":\"event\"}"
             "FOLLOW" -> order("follow")
-            "MORE" -> JSONObject().put("c", "menu")
-            "BRIEF" -> JSONObject().put("c", "briefing")
-            "BOX" -> JSONObject().put("c", "combat")
+            "MORE" -> "{\"c\":\"menu\"}"
+            "BRIEF" -> "{\"c\":\"briefing\"}"
+            "BOX" -> "{\"c\":\"combat\"}"
             "PSI" -> superMatch("psi")
             "REVEAL" -> superMatch("reveal")
             "DOMINATOR" -> superMatch("dominator")
             "MUTATOR" -> superMatch("mutator")
-            "BUILD" -> JSONObject().put("c", "confirm")
+            "BUILD" -> "{\"c\":\"confirm\"}"
             else -> return null
         }
-        return command.toString()
     }
 
-    private fun order(value: String) = JSONObject()
-        .put("c", "order")
-        .put("order", value)
+    private fun order(value: String) = "{\"c\":\"order\",\"order\":\"$value\"}"
 
-    private fun superMatch(keyword: String) = JSONObject()
-        .put("c", "superMatch")
-        .put("keyword", keyword)
+    private fun superMatch(keyword: String) = "{\"c\":\"superMatch\",\"keyword\":\"$keyword\"}"
 }

@@ -42,6 +42,7 @@ use vera20k_render::render;
 use vera20k_ui::ui;
 
 #[cfg(any(
+    test,
     target_os = "android",
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
@@ -92,6 +93,7 @@ pub mod app {
     pub mod chrono_screen;
     pub mod commander_feedback;
     #[cfg(any(
+        test,
         target_os = "android",
         all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
     ))]

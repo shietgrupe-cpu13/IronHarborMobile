@@ -6,7 +6,7 @@
 //! and are re-exported here; `Presentation`, `Menus`, `Pages` and `Entry`
 //! input modules stay in the root crate until their layers extract.
 
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 pub mod android_hud;
 
 #[cfg(target_os = "android")]

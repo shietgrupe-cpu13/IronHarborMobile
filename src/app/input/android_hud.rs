@@ -54,29 +54,6 @@ pub(crate) fn take_hud_command() -> Option<String> {
     }
 }
 
-#[cfg(all(test, tests_app_input_a_c))]
-mod external_hud_queue_tests {
-    use super::{push_hud_command, set_external_hud, take_hud_command};
-
-    #[test]
-    fn external_command_queue_is_bounded_to_the_external_hud_lifecycle() {
-        set_external_hud(false);
-        assert_eq!(push_hud_command("ignored".into()), None);
-
-        set_external_hud(true);
-        assert_eq!(push_hud_command("{\"c\":\"base\"}".into()), Some(true));
-        assert_eq!(push_hud_command("{\"c\":\"event\"}".into()), Some(false));
-        assert_eq!(take_hud_command().as_deref(), Some("{\"c\":\"base\"}"));
-        assert_eq!(take_hud_command().as_deref(), Some("{\"c\":\"event\"}"));
-        assert_eq!(take_hud_command(), None);
-
-        set_external_hud(true);
-        assert_eq!(push_hud_command("queued".into()), Some(true));
-        set_external_hud(false);
-        assert_eq!(take_hud_command(), None);
-    }
-}
-
 pub(crate) fn gestures(state: &crate::app::AppState) -> bool {
     external_hud_active()
         && *state.frontend.chrome.screen() == crate::ui::game_screen::GameScreen::InGame
