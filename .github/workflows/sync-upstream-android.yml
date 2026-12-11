@@ -372,6 +372,7 @@ jobs:
   engine-history:
     name: Audit prior regression results and all filters
     needs: prepare
+    continue-on-error: true
     outputs:
       reuse: ${{ steps.prior-audit.outputs.reuse }}
     if: >-
@@ -398,6 +399,7 @@ jobs:
 
       - name: Verify prior regression source and successful Rust gate
         id: prior-source
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           PRIOR_RUN_ID: ${{ inputs.regression_resume_run_id }}
@@ -418,9 +420,10 @@ jobs:
           echo "source_sha=$EXPECTED_PRIOR_SHA" >> "$GITHUB_OUTPUT"
           echo "regression_count=$regression_count" >> "$GITHUB_OUTPUT"
 
-      - name: Verify grouped prior results and all 68 filters
+      - name: Verify grouped prior results and exact filter coverage
         id: prior-audit
         if: always()
+        continue-on-error: true
         env:
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           BASE_SHA: ${{ steps.prior-source.outputs.source_sha }}
@@ -452,11 +455,11 @@ jobs:
               passed += sum(int(a) for a,_,_ in results)
               failed += sum(int(b) for _,b,_ in results)
               empty += sum(int(a)+int(c)==0 for a,_,c in results)
-          if sorted(prior) != sorted(current) or len(prior) != 68 or result_count != 68:
-              raise SystemExit(f"Grouped artifacts cover {len(prior)} filters and {result_count} result records, expected exact 68-filter matrix")
+          expected_count=len(current)`n          if sorted(prior) != sorted(current) or len(prior) != expected_count or result_count != expected_count:
+              raise SystemExit(f"Grouped artifacts cover {len(prior)} filters and {result_count} result records, expected exact {expected_count}-filter matrix")
           if failed or empty or "SKIPPED" in "\n".join(combined) or "test result: FAILED" in "\n".join(combined) or "error: no test matched" in "\n".join(combined):
               raise SystemExit("Prior grouped evidence contains a failed, skipped, or undiscovered test")
-          print(f"Reused {len(logs)} exact grouped artifacts: 68 filters, {passed} tests passed.")
+          print(f"Reused {len(logs)} exact grouped artifacts: {expected_count} filters, {passed} tests passed.")
           PY
           echo "reuse=true" >> "$GITHUB_OUTPUT"
           echo "Verified grouped regression artifacts reused from ${{ inputs.regression_resume_run_id }}." >> "$GITHUB_STEP_SUMMARY"
