@@ -1142,6 +1142,11 @@ jobs:
           set -euo pipefail
           build_label="$(sed -n 's/^val veraBuildLabel = "\([^"]*\)"$/\1/p' android/app/build.gradle.kts)"
           version_code="$(sed -n 's/^val veraVersionCode = \([0-9][0-9]*\)$/\1/p' android/app/build.gradle.kts)"
+          release_notes=".github/release/notes/${build_label%%-*}.md"
+          if [[ ! -s "$release_notes" ]]; then
+            echo "::error::Missing release notes for $build_label at $release_notes"
+            exit 1
+          fi
           apk="dist/IronHarborMobile ${build_label}.apk"
           test -s "$apk"
           apk_sha="$(sha256sum "$apk" | cut -d ' ' -f1)"
@@ -1194,11 +1199,11 @@ jobs:
           cat > "$notes" <<EOF
           ## Signed release candidate
 
-          This B104 APK is published for owner testing. It is signed with the official
+          This ${build_label} APK is published for owner testing. It is signed with the official
           IronHarbor release certificate and is not an official release until the
           owner approves the no-rebuild promotion workflow.
 
-          $(cat .github/release/notes/B104.md)
+          $(cat "$release_notes")
 
           ## Candidate metadata
 
