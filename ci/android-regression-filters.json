@@ -312,7 +312,7 @@
   {
     "package": "vera20k-app-leaf",
     "features": "test-support,tests-app-leaf",
-    "filter": "app::map_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom"
+    "filter": "app::terrain_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom"
   },
   {
     "package": "vera20k-sim",
@@ -350,8 +350,8 @@
     "filter": "util::android_ime::tests::"
   },
   {
-    "package": "vera20k-app-leaf",
-    "features": "test-support,tests-app-leaf",
+    "package": "vera20k",
+    "features": "tests-app",
     "filter": "app::diagnostics::android_startup_trace::tests::"
   },
   {
