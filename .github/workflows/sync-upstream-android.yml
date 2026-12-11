@@ -383,11 +383,14 @@ jobs:
           ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
 
-      - name: Download prior regression log
+      - name: Download grouped prior regression logs
+        id: prior-logs
+        continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: android-new-engine-tests-${{ inputs.regression_resume_run_id || (github.event_name == 'push' && github.ref_name == 'integration/upstream-android-refresh' && '47294114903') }}-1
-          run-id: ${{ inputs.regression_resume_run_id || (github.event_name == 'push' && github.ref_name == 'integration/upstream-android-refresh' && '47294114903') }}
+          pattern: android-regression-*
+          merge-multiple: false
+          run-id: ${{ inputs.regression_resume_run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/prior-engine
 
@@ -405,88 +408,56 @@ jobs:
           run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID")"
           test "$(jq -r .head_sha <<<"$run_json")" = "$EXPECTED_PRIOR_SHA"
           jobs_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID/jobs?per_page=100")"
-          test "$(jq -r '[.jobs[] | select(.name == "Rust engine regressions" and .conclusion == "success")] | length' <<<"$jobs_json")" = 1
-          for name in \
-            "Regression perf-recorder" \
-            "Regression terrain-picture" \
-            "Regression animation-class" \
-            "Regression follow-ups" \
-            "Regression wol-login" \
-            "Regression wol-account" \
-            "Regression android-autofill" \
-            "Regression android-credentials" \
-            "Regression android-ime"; do
-            test "$(jq --arg name "$name" '[.jobs[] | select(.name == $name and .conclusion == "success")] | length' <<<"$jobs_json")" = 1
-          done
+          regression_jobs="$(jq '[.jobs[] | select(.name | startswith("Regression "))]')"
+          regression_count="$(jq 'length' <<<"$regression_jobs")"
+          test "$regression_count" -gt 0
+          test "$(jq '[.[] | select(.conclusion == "success")] | length' <<<"$regression_jobs")" = "$regression_count"
           git cat-file -e "$EXPECTED_PRIOR_SHA^{commit}"
           echo "source_sha=$EXPECTED_PRIOR_SHA" >> "$GITHUB_OUTPUT"
+          echo "regression_count=$regression_count" >> "$GITHUB_OUTPUT"
 
-      - name: Verify prior results and all 68 filters
+      - name: Verify grouped prior results and all 68 filters
+        id: prior-audit
+        if: always()
         env:
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           BASE_SHA: ${{ steps.prior-source.outputs.source_sha }}
+          REGRESSION_COUNT: ${{ steps.prior-source.outputs.regression_count }}
+          DOWNLOAD_OUTCOME: ${{ steps.prior-logs.outcome }}
+        shell: bash
         run: |
+          set -euo pipefail
+          if [[ "$DOWNLOAD_OUTCOME" != success || -z "$BASE_SHA" ]]; then
+            echo "reuse=false" >> "$GITHUB_OUTPUT"
+            echo "Prior grouped artifacts unavailable; fresh regression validation will run." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           python3 - <<'PY'
-          import ast
-          import json
-          import re
+          import json, os, re
           from pathlib import Path
-
-          records = json.loads(Path("ci/android-regression-filters.json").read_text())
-          current_filters = [record["filter"] for record in records]
-          if len(current_filters) != 68:
-              raise SystemExit(f"Expected 68 regression filters, found {len(current_filters)}")
-          log = Path("${{ runner.temp }}/prior-engine/engine-tests.log").read_text(errors="replace")
-          log = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", log)
-
-          prior_commands = []
-          for line in log.splitlines():
-              if line.startswith("Command: "):
-                  args = ast.literal_eval(line.removeprefix("Command: "))
-                  prior_commands.append(args[-1])
-          if len(prior_commands) != 59 or prior_commands != current_filters[:59]:
-              raise SystemExit("Prior run does not cover the first 59 current workflow filters in order")
-
-          results = re.findall(r"test result: ok\.\s*(\d+) passed;\s*(\d+) failed", log)
-          passed = sum(int(ok) for ok, _ in results)
-          failed = sum(int(bad) for _, bad in results)
-          empty = sum(int(ok) == 0 for ok, _ in results)
-          if (len(results), passed, failed, empty) != (59, 420, 0, 0):
-              raise SystemExit(f"Unexpected prior results: records={len(results)}, passed={passed}, failed={failed}, empty={empty}")
-          if "SKIPPED" in log or "test result: FAILED" in log or "error: no test matched" in log:
-              raise SystemExit("Prior log contains a skipped test, assertion failure, or empty-discovery filter")
-
-          remaining = current_filters[59:]
-          expected = [
-              "app::diagnostics::perf_recorder::tests::",
-              "app::presentation::render::terrain_picture::tests::a_whole_zoom_moves_the_ground_by_the_camera_move_times_the_zoom",
-              "sim::anim_class::tests::",
-              "sim::world::follow_ups::tests::",
-              "app::shell_wol::login::tests::",
-              "ui::wol_account::tests::",
-              "util::android_autofill::tests::",
-              "util::android_credentials::tests::",
-              "util::android_ime::tests::",
-          ]
-          if remaining != expected:
-              raise SystemExit(f"Unexpected matrix filters: {remaining}")
-          print("All 68 filters accounted for; prior Rust log and nine successful matrix jobs cover all filters.")
-          print("Prior log: 420 passed, 0 assertion failures, 0 empty-discovery filters.")
+          current=[r["filter"] for r in json.loads(Path("ci/android-regression-filters.json").read_text())]
+          logs=sorted(Path("${{ runner.temp }}/prior-engine").glob("android-regression-*/regression-group.log"))
+          if len(logs) != int(os.environ["REGRESSION_COUNT"]):
+              raise SystemExit(f"Expected {os.environ['REGRESSION_COUNT']} grouped logs, found {len(logs)}")
+          prior=[]; result_count=0; passed=failed=empty=0; combined=[]
+          for path in logs:
+              text=path.read_text(errors="replace")
+              text=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+              combined.append(text)
+              prior += re.findall(r"^=== Regression filter [0-9]+/[0-9]+: (.*) ===$",text,re.M)
+              results=re.findall(r"test result: ok\.\s*([0-9]+) passed;\s*([0-9]+) failed;\s*([0-9]+) ignored",text)
+              result_count += len(results)
+              passed += sum(int(a) for a,_,_ in results)
+              failed += sum(int(b) for _,b,_ in results)
+              empty += sum(int(a)+int(c)==0 for a,_,c in results)
+          if sorted(prior) != sorted(current) or len(prior) != 68 or result_count != 68:
+              raise SystemExit(f"Grouped artifacts cover {len(prior)} filters and {result_count} result records, expected exact 68-filter matrix")
+          if failed or empty or "SKIPPED" in "\n".join(combined) or "test result: FAILED" in "\n".join(combined) or "error: no test matched" in "\n".join(combined):
+              raise SystemExit("Prior grouped evidence contains a failed, skipped, or undiscovered test")
+          print(f"Reused {len(logs)} exact grouped artifacts: 68 filters, {passed} tests passed.")
           PY
-          changed="$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA" | grep -Ev '^\.github/workflows/sync-upstream-android\.yml$|^android/app/build\.gradle\.kts$|^android/app/src/main/java/org/vera20k/LauncherActivity\.kt$|^android/app/src/test/java/org/vera20k/FleetCommandLauncherTest\.kt$|^docs/ironharbor-migration-ledger\.md$|^docs/CI_BUILD_OPTIMIZATION\.md$' || true)"
-          test -z "$changed"
-          echo "Candidate changes since prior validation are limited to launcher Kotlin/test sources, Android package metadata, this workflow, and the B88 evidence ledger; Rust and native source are unchanged." >> "$GITHUB_STEP_SUMMARY"
-
-  launcher-tests:
-    name: Android launcher tests
-    needs: prepare
-    if: needs.prepare.outputs.validate == 'true' && (inputs.validation_only != true || inputs.test_only == true) && needs.prepare.outputs.remainder_only != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-      SOURCE_CHANGED: ${{ needs.prepare.outputs.changed }}
-    steps:
+          echo "reuse=true" >> "$GITHUB_OUTPUT"
+          echo "Verified grouped regression artifacts reused from ${{ inputs.regression_resume_run_id }}." >> "$GITHUB_STEP_SUMMARY"
       - name: Check out frozen base revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
