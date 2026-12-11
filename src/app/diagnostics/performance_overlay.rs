@@ -213,7 +213,7 @@ impl PerformanceOverlay {
     }
 
     /// One finished in-game render's phase spans, for the Most CPU row.
-    pub(crate) fn record_render_phases(
+    pub fn record_render_phases(
         &self,
         phases: RenderPhases,
     ) {
@@ -237,17 +237,17 @@ impl PerformanceOverlay {
     }
 
     /// Whether the shown panel has new figures for the next draw.
-    pub(crate) fn readings_due(&self, now: Instant) -> bool {
+    pub fn readings_due(&self, now: Instant) -> bool {
         self.visible && self.frame.borrow_mut().stats.due(now)
     }
 
     /// The Options page's Performance Stats box.
-    pub(crate) fn set_visible(&mut self, visible: bool) {
+    pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
     }
 
     /// Ctrl+Alt+F: show or hide the panel; returns whether it is now shown.
-    pub(crate) fn toggle(&mut self) -> bool {
+    pub fn toggle(&mut self) -> bool {
         self.visible = !self.visible;
         self.visible
     }
@@ -255,7 +255,7 @@ impl PerformanceOverlay {
     /// Ctrl+Alt+G: show or hide the panel's Threads and Ticks rows; returns
     /// whether they are now shown. They draw with the panel, and like it
     /// start hidden at every launch.
-    pub(crate) fn toggle_thread_rows(&mut self) -> bool {
+    pub fn toggle_thread_rows(&mut self) -> bool {
         self.thread_rows = !self.thread_rows;
         self.thread_rows
     }

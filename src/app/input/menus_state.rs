@@ -18,7 +18,7 @@ use crate::ui::shell::pause_menu::PauseMenuTemplate;
 use crate::ui::shell::sound::SoundState;
 use crate::ui::skirmish_shell::SavedSeedBrowserState;
 
-pub(crate) struct MatchMenusState {
+pub struct MatchMenusState {
     /// In-scenario modal state owning the in-game menu, abort-mission
     /// confirmation, and child dialogs (Sound, Keyboard, Surrender, Diplomacy).
     in_game_menu: InGameMenuState,
@@ -74,7 +74,7 @@ impl Default for MatchMenusState {
 }
 
 impl MatchMenusState {
-    pub(crate) fn in_game_menu(&self) -> InGameMenuState {
+    pub fn in_game_menu(&self) -> InGameMenuState {
         self.in_game_menu
     }
 
@@ -149,7 +149,7 @@ impl MatchMenusState {
         self.options_page.as_ref()
     }
 
-    pub(crate) fn options_page_mut(&mut self) -> Option<&mut InGameOptionsPage> {
+    pub fn options_page_mut(&mut self) -> Option<&mut InGameOptionsPage> {
         self.options_page.as_mut()
     }
 
@@ -181,7 +181,7 @@ impl MatchMenusState {
         self.sound_dialog.as_ref()
     }
 
-    pub(crate) fn sound_dialog_mut(&mut self) -> Option<&mut SoundState> {
+    pub fn sound_dialog_mut(&mut self) -> Option<&mut SoundState> {
         self.sound_dialog.as_mut()
     }
 
@@ -201,7 +201,7 @@ impl MatchMenusState {
         &mut self.diplomacy_page
     }
 
-    pub(crate) fn reset_diplomacy_page(&mut self) {
+    pub fn reset_diplomacy_page(&mut self) {
         self.diplomacy_page = RowPage::default();
     }
 
@@ -221,7 +221,7 @@ impl MatchMenusState {
         self.saved_game_browser.as_ref()
     }
 
-    pub(crate) fn saved_game_browser_mut(&mut self) -> Option<&mut SavedSeedBrowserState<PathBuf>> {
+    pub fn saved_game_browser_mut(&mut self) -> Option<&mut SavedSeedBrowserState<PathBuf>> {
         self.saved_game_browser.as_mut()
     }
 
