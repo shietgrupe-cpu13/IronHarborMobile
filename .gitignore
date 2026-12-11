@@ -56,8 +56,16 @@ Thumbs.db
 !/docs/_config.yml
 !/docs/index.md
 !/docs/atlas/
-# The Atlas's old address, now a redirect to atlas/.
-!/docs/docs-atlas.html
+# The Atlas is built by .github/workflows/docs-pages.yml. Keep its two input
+# files; every other output is generated.
+/docs/atlas/*
+!/docs/atlas/review-state.json
+!/docs/atlas/translation-baseline.json
+!/docs/stats/
+# Engine Stats & Rust Health is built by .github/workflows/docs-pages.yml from
+# its hash-pinned ledger; HTML, JSON payload and SVG badges are generated.
+/docs/stats/*
+!/docs/stats/rust-grades.json
 !/docs/examples/
 !/docs/readme/
 !/docs/ar/

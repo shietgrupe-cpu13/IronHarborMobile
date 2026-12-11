@@ -26,8 +26,10 @@ use lobby_v4::{
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
-use updater::{DownloadState, InstallerDownloadResult, UpdateCheckResult};
+use updater::{DownloadState, InstallApplyResult, InstallerDownloadResult, UpdateCheckResult};
 use vera_cli::{
     build_campaign_spawn_ini, build_skirmish_spawn_ini, query_version, run_generate_map,
     run_probe_with_lang, spawn_engine_managed, stop_running_process, CampaignLaunchRequest,
@@ -559,6 +561,7 @@ async fn lobby_watch_match(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn lobby_create_room(
     app: AppHandle,
     lobby: State<'_, LobbyManager>,
@@ -930,9 +933,40 @@ async fn download_engine_installer(
 }
 
 #[tauri::command]
+async fn download_launcher_installer(
+    app: AppHandle,
+    dl_state: State<'_, DownloadState>,
+) -> Result<InstallerDownloadResult, String> {
+    updater::download_verified_launcher_installer(&app, dl_state.inner()).await
+}
+
+#[tauri::command]
 fn cancel_engine_download(dl_state: State<'_, DownloadState>) -> Result<(), String> {
     dl_state.request_cancel();
     Ok(())
+}
+
+#[tauri::command]
+async fn install_engine_installer(
+    path: String,
+    vera_bin: Option<String>,
+    ra2_dir: Option<String>,
+) -> Result<InstallApplyResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::install_downloaded_engine(&path, vera_bin.as_deref(), ra2_dir.as_deref())
+    })
+    .await
+    .map_err(|e| format!("install_engine_installer worker failed: {e}"))?
+}
+
+#[tauri::command]
+async fn install_launcher_installer(
+    app: AppHandle,
+    path: String,
+) -> Result<InstallApplyResult, String> {
+    tauri::async_runtime::spawn_blocking(move || updater::install_downloaded_launcher(&app, &path))
+        .await
+        .map_err(|e| format!("install_launcher_installer worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -992,6 +1026,37 @@ fn request_window_attention(app: AppHandle, critical: Option<bool>) -> Result<bo
     Ok(true)
 }
 
+/// The main window starts hidden (tauri.conf.json), so the page can draw its first full frame
+/// before anyone sees it. The page shows it with `reveal_main_window`. On a slow start (a first
+/// launch, a busy machine) startup shows it after `MAIN_WINDOW_REVEAL_FALLBACK` anyway: the page
+/// is still under its cover then, which has the window's own background colour, and fades in when
+/// it is ready.
+#[derive(Default)]
+struct MainWindowReveal(AtomicBool);
+
+const MAIN_WINDOW_REVEAL_FALLBACK: Duration = Duration::from_secs(3);
+
+impl MainWindowReveal {
+    /// True for the first caller only, so the startup reveal never shows a window that something
+    /// later hid on purpose, such as hiding the launcher while a match runs.
+    fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+}
+
+fn reveal_main_window_once(app: &AppHandle) {
+    if app.state::<MainWindowReveal>().claim() {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.show();
+        }
+    }
+}
+
+#[tauri::command]
+fn reveal_main_window(app: AppHandle) {
+    reveal_main_window_once(&app);
+}
+
 fn dispatch_deep_link(app: &AppHandle, action: DeepLinkAction) {
     if app
         .state::<PendingDeepLinks>()
@@ -1021,8 +1086,22 @@ fn set_macos_dock_icon() {
     }
 }
 
+fn cli_version_output<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .any(|arg| matches!(arg.as_ref(), "--version" | "-V"))
+        .then(|| format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if let Some(banner) = cli_version_output(std::env::args().skip(1)) {
+        println!("{banner}");
+        return;
+    }
     let initial_cfg = config::load_config();
     vera_cli::recover_orphaned_bundle_config(initial_cfg.vera_bin.as_deref());
     let initial_bounds = initial_cfg.window_bounds.clone();
@@ -1036,6 +1115,7 @@ pub fn run() {
             initial_cfg.discord_app_id.clone(),
         ))
         .manage(PendingDeepLinks::default())
+        .manage(MainWindowReveal::default())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let links = deep_link::extract_deep_links_from_args(argv.into_iter().skip(1));
             if links.is_empty() {
@@ -1073,6 +1153,11 @@ pub fn run() {
                     }
                 }
             }
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(MAIN_WINDOW_REVEAL_FALLBACK);
+                reveal_main_window_once(&handle);
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1130,7 +1215,10 @@ pub fn run() {
             delete_replay,
             check_updates,
             download_engine_installer,
+            download_launcher_installer,
             cancel_engine_download,
+            install_engine_installer,
+            install_launcher_installer,
             open_downloaded_installer,
             open_external_url,
             configure_discord_rpc,
@@ -1138,6 +1226,7 @@ pub fn run() {
             get_discord_rpc_status,
             take_pending_deep_links,
             request_window_attention,
+            reveal_main_window,
             lobby_stats,
             lobby_status,
             lobby_remembered,
@@ -1174,7 +1263,7 @@ pub fn run() {
             lobby_resume_online_match,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building VERA 20 000 LAUNCHER")
+        .expect("error while building VERA 20000 LAUNCHER")
         .run(|app_handle, event| {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
@@ -1202,6 +1291,35 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_version_flag_prints_package_name_and_version() {
+        assert_eq!(
+            cli_version_output(["--version"]),
+            Some(format!(
+                "vera20k-desktop-launcher {}",
+                env!("CARGO_PKG_VERSION")
+            ))
+        );
+        assert_eq!(
+            cli_version_output(["-V"]),
+            Some(format!(
+                "vera20k-desktop-launcher {}",
+                env!("CARGO_PKG_VERSION")
+            ))
+        );
+        assert_eq!(cli_version_output(["vera20k://join/room1"]), None);
+    }
+
+    #[test]
+    fn main_window_reveal_is_claimed_only_once() {
+        // The page's reveal and the startup fallback both try to show the window; only the first
+        // shows it, so a window hidden later on purpose stays hidden.
+        let reveal = MainWindowReveal::default();
+        assert!(reveal.claim());
+        assert!(!reveal.claim());
+        assert!(!reveal.claim());
+    }
 
     #[test]
     fn clamp_window_bounds_enforces_titlebar_and_monitor_size() {
@@ -1381,6 +1499,28 @@ mod tests {
         for icon_rel in &cfg.bundle.icon {
             let abs = manifest_dir.join(icon_rel);
             assert!(abs.is_file(), "bundled icon missing on disk: {}", abs.display());
+        }
+
+        let nsis = cfg
+            .bundle
+            .windows
+            .nsis
+            .as_ref()
+            .expect("Windows NSIS localization and installMode must be configured");
+        assert_eq!(
+            nsis.install_mode,
+            tauri::utils::config::NSISInstallerMode::CurrentUser,
+            "Windows NSIS installer must default to per-user install without UAC prompt"
+        );
+        let langs = nsis
+            .languages
+            .as_ref()
+            .expect("Windows NSIS languages must be configured");
+        for expected_lang in ["English", "SimpChinese", "German"] {
+            assert!(
+                langs.iter().any(|l| l == expected_lang),
+                "NSIS languages missing {expected_lang}: {langs:?}"
+            );
         }
     }
 }

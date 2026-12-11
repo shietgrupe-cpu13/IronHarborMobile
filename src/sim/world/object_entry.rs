@@ -37,8 +37,7 @@ use crate::sim::occupancy::OccupancyGrid;
 use crate::sim::occupancy::RawCellOccupationGrid;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
-use crate::sim::team_script_vm::member_team_is_moving_outside_playfield;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::vision::FogState;
 use crate::sim::world::cell_content::cell_overlay;
@@ -76,7 +75,7 @@ struct EntryReadContext<'a> {
     debug_tools: &'a DebugTools,
     fog: &'a FogState,
     alliances: &'a HouseAlliances,
-    teams: &'a TeamScriptVm,
+    teams: &'a dyn TeamRoster,
     houses: &'a Houses,
     terrain: Option<&'a crate::map::resolved_terrain::ResolvedTerrainGrid>,
     overlays: Option<&'a OverlayGrid>,
@@ -652,7 +651,7 @@ pub(crate) fn infantry_can_enter(
     debug_tools: &DebugTools,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     overlays: Option<&OverlayGrid>,
@@ -713,7 +712,7 @@ pub fn foot_can_enter(
     debug_tools: &DebugTools,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     overlays: Option<&OverlayGrid>,
@@ -763,7 +762,7 @@ pub(crate) fn foot_can_enter_with_facts(
     debug_tools: &DebugTools,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     overlays: Option<&OverlayGrid>,
@@ -847,7 +846,7 @@ pub(crate) fn aircraft_can_enter(
     entities: &EntityStore,
     session: &ScenarioSession,
     fog: &FogState,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     id: u64,
     cell: (i16, i16),
@@ -875,7 +874,7 @@ pub(crate) fn aircraft_can_enter_cell(
     entities: &EntityStore,
     session: &ScenarioSession,
     fog: &FogState,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     id: u64,
     cell: Cell,
@@ -889,10 +888,9 @@ pub(crate) fn aircraft_can_enter_cell(
     // checks the candidate retained Cell with
     // MapClass::Is_Cell_In_Playfield_CellClass @ 0x00578540 (mode 1).
     // Only an outside cell returns before the owner checks.
-    if member_team_is_moving_outside_playfield(
+    if teams.member_team_is_moving_outside_playfield(
         playfield_bounds,
         session,
-        teams,
         resolved_terrain,
         id,
     ) {
@@ -935,7 +933,7 @@ pub(crate) fn building_can_enter(
     debug_tools: &DebugTools,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     overlays: Option<&OverlayGrid>,
@@ -1002,7 +1000,6 @@ impl Simulation {
     /// (`0x006EAEE0`), Jumpjet State 4 (`0x0054C66D`) and Teleport's Unit arm
     /// (`0x0071911D`). Each decides what an answer VERA cannot read (`Err`)
     /// means for it; native has no such state. Teleport refuses the request.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn mover_can_enter(
         &self,
         id: u64,
@@ -1024,7 +1021,7 @@ impl Simulation {
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
             self.map.overlay_grid.as_ref(),
@@ -1061,7 +1058,7 @@ impl Simulation {
 /// (`0x006EAEE0`), Jumpjet State 4 (`0x0054C66D`) and Teleport's Unit arm
 /// (`0x0071911D`). Each decides what an answer VERA cannot read (`Err`)
 /// means for it; native has no such state. Teleport refuses the request.
-pub(crate) fn mover_can_enter(
+pub fn mover_can_enter(
     playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
     object_placement_scope_depth: u32,
     occupancy: &OccupancyGrid,
@@ -1074,7 +1071,7 @@ pub(crate) fn mover_can_enter(
     debug_tools: &DebugTools,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     overlays: Option<&OverlayGrid>,
@@ -1158,7 +1155,7 @@ pub(super) fn classify_object(
     debug_tools: &DebugTools,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     overlays: Option<&OverlayGrid>,
@@ -1459,7 +1456,7 @@ pub fn foot_entry_receiver<'a>(
     debug_tools: &'a DebugTools,
     fog: &'a FogState,
     alliances: &'a HouseAlliances,
-    teams: &'a TeamScriptVm,
+    teams: &'a dyn TeamRoster,
     houses: &'a Houses,
     terrain: Option<&'a crate::map::resolved_terrain::ResolvedTerrainGrid>,
     overlays: Option<&'a OverlayGrid>,
@@ -2826,162 +2823,6 @@ mod tests {
     }
 
     #[test]
-    fn aircraft_entry_answers_as_the_owner_after_the_team_arm() {
-        for kind in [
-            LocomotorKind::Fly,
-            LocomotorKind::Jumpjet,
-            LocomotorKind::Rocket,
-            LocomotorKind::Teleport,
-        ] {
-            let (mut sim, rules, _) = crate::sim::world::entry_test_fixture::fixture();
-            let id = sim
-                .spawn_object("HORNET", "Americans", 17, 15, 0, &rules)
-                .unwrap();
-            let mut entity = sim.substrate.entities.get(id).unwrap().clone();
-            let mut object = rules.object("HORNET").unwrap().clone();
-            object.locomotor = kind;
-            entity.locomotor =
-                Some(crate::sim::movement::locomotor::LocomotorState::from_object_type(&object, 0));
-            // The answer is the one Aircraft owner's; canonical lookups
-            // reproduce the shared-dummy stamps, so both real and dummy cells
-            // use the production retained-cell path.
-            let probe = |sim: &Simulation, cell| {
-                aircraft_entry(
-                    &EntryReadContext {
-                        playfield_bounds: sim.playfield_bounds(),
-                        object_placement_scope_depth: sim.object_placement_scope_depth(),
-                        occupancy: &sim.substrate.occupancy,
-                        raw_occupation: &sim.substrate.raw_cell_occupation,
-                        entities: &sim.substrate.entities,
-                        slave_managers: &sim.substrate.slave_managers,
-                        interner: &sim.interner,
-                        terrain_objects: &sim.terrain_objects,
-                        session: &sim.session,
-                        debug_tools: &sim.debug_tools,
-                        fog: &sim.fog,
-                        alliances: &sim.house_alliances,
-                        teams: &sim.team_script_vm,
-                        houses: &sim.houses,
-                        terrain: sim.map.resolved_terrain.as_ref(),
-                        overlays: sim.map.overlay_grid.as_ref(),
-                        ares_firestorm: &sim.ares_firestorm,
-                        rules: &rules,
-                        facts: None,
-                    },
-                    &entity,
-                    cell,
-                )
-            };
-            sim.session.set_game_mode(
-                crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(false),
-            );
-            assert_eq!(
-                probe(&sim, Cell::Dummy),
-                Ok(aircraft_can_enter_cell(
-                    sim.playfield_bounds(),
-                    &sim.substrate.entities,
-                    &sim.session,
-                    &sim.fog,
-                    &sim.team_script_vm,
-                    sim.map.resolved_terrain.as_ref(),
-                    id,
-                    Cell::Dummy
-                ))
-            );
-            sim.session.set_game_mode(
-                crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
-            );
-            assert_eq!(probe(&sim, Cell::Dummy), Ok(0));
-            let script_id = sim.intern("REPAIR_WAYPOINT_EFFECT");
-            sim.team_script_vm
-                .register_script(crate::sim::team_script_vm::TeamScriptDefinition {
-                    id: script_id,
-                    actions: vec![crate::sim::team_script_vm::TeamScriptAction {
-                        action_id: 3,
-                        argument: 0,
-                    }],
-                    source: crate::rules::team_ai_ini::TeamAiDefinitionSource::FixedAimd,
-                });
-            sim.team_script_vm.create_team(
-                entity.owner(),
-                script_id,
-                vec![id],
-                sim.session.binary_frame() as i32,
-            );
-            assert!(
-                crate::sim::team_script_vm::member_team_is_moving_outside_playfield(
-                    sim.playfield_bounds(),
-                    &sim.session,
-                    &sim.team_script_vm,
-                    sim.map.resolved_terrain.as_ref(),
-                    id
-                )
-            );
-            sim.substrate
-                .entities
-                .get_mut(id)
-                .unwrap()
-                .seldom
-                .discovery
-                .set_owned_by_current_house_for_test(true);
-            sim.session.set_game_mode(
-                crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(false),
-            );
-
-            let terrain = sim.map.resolved_terrain.as_ref().unwrap();
-            let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-            let valid = cells.lookup((15, 15));
-            assert!(crate::sim::cell_rect::retained_cell_is_in_playfield(
-                valid,
-                sim.playfield_bounds,
-                &cells,
-            ));
-            assert!(crate::sim::vision::cell_is_shrouded(
-                &sim.fog,
-                &cells,
-                entity.owner(),
-                (15, 15),
-            ));
-            assert_eq!(
-                probe(&sim, valid),
-                Ok(7),
-                "mode 0 refuses a valid shrouded cell after the Team outside-playfield test"
-            );
-            use crate::sim::scenario_session::ScenarioGameMode;
-            sim.session
-                .set_game_mode(ScenarioGameMode::from_game_mode(5));
-            assert_eq!(
-                probe(&sim, valid),
-                Ok(0),
-                "mode 5 also executes locally and admits the shrouded cell"
-            );
-            sim.session.set_game_mode(ScenarioGameMode::Lan);
-            assert_eq!(
-                probe(&sim, valid),
-                Ok(0),
-                "lockstep ignores the local shroud"
-            );
-            sim.session
-                .set_game_mode(ScenarioGameMode::from_game_mode(0));
-            let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(
-                sim.map.resolved_terrain.as_ref().unwrap(),
-            );
-
-            let outside = cells.lookup((0, 0));
-            assert!(!crate::sim::cell_rect::retained_cell_is_in_playfield(
-                outside,
-                sim.playfield_bounds,
-                &cells,
-            ));
-            assert_eq!(
-                probe(&sim, outside),
-                Ok(0),
-                "only a cell outside the playfield is rejected by the Team branch"
-            );
-        }
-    }
-
-    #[test]
     fn live_crate_entry_combines_vehicle_policy_with_infantry_and_house_checks() {
         use crate::rules::rule_policy::AuthoredCratePolicy;
         use crate::sim::{house_state::HouseState, scenario_session::ScenarioGameMode};
@@ -3023,7 +2864,7 @@ mod tests {
                 &sim.debug_tools,
                 &sim.fog,
                 &sim.house_alliances,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 sim.map.overlay_grid.as_ref(),
@@ -3086,7 +2927,7 @@ mod tests {
                 &sim.debug_tools,
                 &sim.fog,
                 &sim.house_alliances,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 sim.map.overlay_grid.as_ref(),
@@ -3176,7 +3017,7 @@ mod tests {
                 debug_tools: &sim.debug_tools,
                 fog: &sim.fog,
                 alliances: &sim.house_alliances,
-                teams: &sim.team_script_vm,
+                teams: &*sim.team_script_vm,
                 houses: &sim.houses,
                 terrain: sim.map.resolved_terrain.as_ref(),
                 overlays: sim.map.overlay_grid.as_ref(),
@@ -3335,7 +3176,7 @@ mod tests {
                 debug_tools: &sim.debug_tools,
                 fog: &sim.fog,
                 alliances: &sim.house_alliances,
-                teams: &sim.team_script_vm,
+                teams: &*sim.team_script_vm,
                 houses: &sim.houses,
                 terrain: sim.map.resolved_terrain.as_ref(),
                 overlays: sim.map.overlay_grid.as_ref(),
@@ -3433,7 +3274,7 @@ mod tests {
                 &sim.debug_tools,
                 &sim.fog,
                 &sim.house_alliances,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 sim.map.overlay_grid.as_ref(),
@@ -3519,3 +3360,79 @@ mod tests {
         assert_eq!(probe(&sim, convoy, (17, 15)), 7);
     }
 }
+
+/// Entry answers read from a whole world, for tests above this crate.
+#[cfg(any(test, feature = "test-support"))]
+impl Simulation {
+    fn entry_read_context_for_test<'a>(
+        &'a self,
+        rules: &'a RuleSet,
+        facts: Option<&'a EntryFacts>,
+    ) -> EntryReadContext<'a> {
+        EntryReadContext {
+            playfield_bounds: self.playfield_bounds(),
+            object_placement_scope_depth: self.object_placement_scope_depth(),
+            occupancy: self.occupancy(),
+            raw_occupation: self.raw_cell_occupation(),
+            entities: self.entities(),
+            slave_managers: self.slave_managers(),
+            interner: self.interner(),
+            terrain_objects: self.terrain_objects(),
+            session: self.session(),
+            debug_tools: self.debug_tools(),
+            fog: self.fog(),
+            alliances: self.house_alliances(),
+            teams: self.team_script_vm(),
+            houses: self.houses(),
+            terrain: self.resolved_terrain(),
+            overlays: self.overlay_grid(),
+            ares_firestorm: self.ares_firestorm(),
+            rules,
+            facts,
+        }
+    }
+
+    /// [`aircraft_entry`] for `entity`, which need not be in the world.
+    pub fn aircraft_entry_for_test(
+        &self,
+        entity: &GameEntity,
+        cell: Cell,
+        rules: &RuleSet,
+    ) -> Result<u8, String> {
+        aircraft_entry(&self.entry_read_context_for_test(rules, None), entity, cell)
+    }
+
+    /// [`aircraft_can_enter_cell`] for object `id`.
+    pub fn aircraft_can_enter_cell_for_test(&self, id: u64, cell: Cell) -> u8 {
+        aircraft_can_enter_cell(
+            self.playfield_bounds(),
+            self.entities(),
+            self.session(),
+            self.fog(),
+            self.team_script_vm(),
+            self.resolved_terrain(),
+            id,
+            cell,
+        )
+    }
+
+    /// [`classify_entry`] asked of the world, or with `kept_facts` through a
+    /// path search's kept facts ([`EntryFacts::fitted`]) read from it.
+    pub fn classify_entry_for_test(
+        &self,
+        object: CellObjectMember,
+        cell: Cell,
+        args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+        rules: &RuleSet,
+        kept_facts: bool,
+    ) -> Result<u8, String> {
+        let kept = kept_facts.then(|| EntryFacts::fitted(self.entities(), self.resolved_terrain()));
+        classify_entry(
+            &self.entry_read_context_for_test(rules, kept.as_ref()),
+            object,
+            cell,
+            args,
+        )
+    }
+}
+

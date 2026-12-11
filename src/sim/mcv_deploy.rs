@@ -112,7 +112,7 @@ const TRY_TO_DEPLOY_SITES: [(i16, i16); 36] = [
 ];
 
 /// UnitType+0x404 `DeploysInto`, the BuildingType it resolved to.
-pub(crate) fn deploys_into<'r>(
+pub fn deploys_into<'r>(
     interner: &StringInterner,
     entity: &GameEntity,
     rules: &'r RuleSet,
@@ -149,7 +149,7 @@ fn owner_builds_its_own_base(
         houses,
         ext_modules,
         entity.owner(),
-        vera20k_wasm_ext::DOMAIN_PRODUCTION,
+        vera20k_wasm_ext_abi::DOMAIN_PRODUCTION,
     )
 }
 
@@ -450,6 +450,17 @@ pub(crate) fn guard_queues_unload(
     entities.get(id).is_some_and(|entity| {
         deploys_into_build_const(interner, entity, rules)
             && owner_builds_its_own_base(session, houses, ext_modules, entity)
+            // Phobos `UnitClass_Mission_Guard_AIAutoDeployMCV @ 0x740A11`:
+            // `AIAutoDeployMCV=no` skips the Unload request at `0x740A50`
+            // while the owner already has a Construction Yard.
+            && (!rules.phobos()
+                || rules.general.ai_auto_deploy_mcv
+                || !crate::sim::ai_base_building::owner_has_con_yard(
+                    entities,
+                    interner,
+                    rules,
+                    entity.owner(),
+                ))
     })
 }
 
@@ -695,7 +706,7 @@ pub(crate) fn finish_initial_attempt(
                     houses,
                     ext_modules,
                     e.owner(),
-                    vera20k_wasm_ext::DOMAIN_PRODUCTION,
+                    vera20k_wasm_ext_abi::DOMAIN_PRODUCTION,
                 );
             queue(
                 occupancy,
@@ -754,4 +765,3 @@ pub(crate) fn per_cell_process(
 #[cfg(all(test, tests_sim_h_o))]
 #[path = "mcv_deploy_tests.rs"]
 mod tests;
-

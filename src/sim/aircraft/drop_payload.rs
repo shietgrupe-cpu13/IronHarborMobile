@@ -94,7 +94,7 @@ use crate::sim::passenger::PassengerRole;
 use crate::sim::passenger::{DepartureFailure, DepartureRoute, depart_cargo_head};
 use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::vision::FogState;
 use crate::sim::world::CallFollowUp;
@@ -208,7 +208,7 @@ pub(crate) fn drop_payload(
                 &mut sim.scenario_rng,
                 &sim.fog,
                 &sim.house_alliances,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 &sim.map,
                 &sim.ares_firestorm,
@@ -221,7 +221,7 @@ pub(crate) fn drop_payload(
             land_tail(
                 &mut sim.substrate,
                 &mut sim.sound_events,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.map.resolved_terrain,
                 rules,
                 id,
@@ -278,7 +278,7 @@ fn drop_passenger(
     rng: &mut SimRng,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     map: &WorldMap,
     ares_firestorm: &FirestormHouses,
@@ -489,7 +489,7 @@ pub(crate) fn spawn_parachuted(
         &sim.house_alliances,
         &mut sim.lifecycle_test_events,
         &mut sim.sound_events,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &sim.houses,
         sim.map.zone_grid.as_ref(),
         &sim.map.path_grid,
@@ -657,7 +657,7 @@ fn paradrop(
 fn land_tail(
     substrate: &mut ObjectSubstrate,
     sounds: &mut crate::sim::world::FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     resolved_terrain: &Option<crate::map::resolved_terrain::ResolvedTerrainGrid>,
     rules: &RuleSet,
     plane: u64,
@@ -808,7 +808,7 @@ mod tests {
             false,
         );
         passenger.set_is_voxel_for_test(false);
-        passenger.set_sub_cell(Some(2));
+        passenger.set_sub_cell_for_test(Some(2));
         passenger.set_passenger_role_for_test(PassengerRole::inside_for_test(aircraft_id, false));
         sim.substrate.entities.insert(passenger);
     }
@@ -857,7 +857,7 @@ mod tests {
             blocker.set_type_ref_for_test(sim.interner.intern("E1"));
             blocker.set_category_for_test(EntityCategory::Infantry);
             blocker.set_is_voxel_for_test(false);
-            blocker.set_sub_cell(Some(subcell));
+            blocker.set_sub_cell_for_test(Some(subcell));
             {
                 let (sub_x, sub_y) = lepton::subcell_lepton_offset(Some(subcell));
                 blocker.position.set_sub_x_for_test(sub_x);

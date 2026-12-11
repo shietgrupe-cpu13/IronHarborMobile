@@ -49,7 +49,9 @@ VERA20K делают игроки для игроков, и последнее �
 Мейнтейнеры помогут с ревью, интеграцией и слиянием. Авторство вклада полностью остаётся
 за тобой. Условия участия см. в [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
-Администраторы: [Halvor Nikolai Rusten](https://github.com/hrusten), [风雨声](https://github.com/996666925), [Kironix](https://github.com/EncoreAlpha), [Randerion(HaoJun0823)](https://github.com/HaoJun0823), [libi](https://github.com/libi), [zzzzzzh123](https://github.com/zzzzzzh123), [八音盒](https://github.com/1372704087)
+Администраторы: [Halvor Nikolai Rusten](https://github.com/hrusten), [Randerion(HaoJun0823)](https://github.com/HaoJun0823), [libi](https://github.com/libi), [Norrapat Nimmanee](https://github.com/icharge)
+
+Мейнтейнеры: [风雨声](https://github.com/996666925), [Kironix](https://github.com/EncoreAlpha), [zzzzzzzh321](https://github.com/zzzzzzzh321), [八音盒](https://github.com/1372704087), [hathlife](https://github.com/hathlife), [IronShock](https://github.com/IronShock)
 
 Обсуждение идёт в [Discord](https://discord.gg/kmjRUn5m5F) и в QQ-группе (1097193563).
 
@@ -214,6 +216,7 @@ This product includes software developed by the [Kratos Authors](../en/kratos.md
 ## Документация
 
 - [Атлас документации](https://yuriplanet.github.io/vera20k/atlas/): просматривайте всю документацию в браузере по темам: геймплей, расширения, сборка, правила, интерфейс и сетевая игра.
+- [Статистика репозитория](https://yuriplanet.github.io/vera20k/stats/): строки кода Rust за 150 дней, число тестов, использование unsafe и цели рефакторинга по подсистемам.
 - [Предварительная версия на WebAssembly](../en/wasm.md): необязательная однопользовательская сборка, которая работает в браузере.
 - [Руководство по созданию модов](../en/modding.md): что моды могут и чего не могут и чем VERA20K отличается от оригинальной игры.
 - [Профили INI](../en/ini-roots.md): выбор файлов правил, графики и ИИ.
@@ -224,3 +227,5 @@ This product includes software developed by the [Kratos Authors](../en/kratos.md
 - [Сравнение с оригиналом](../../tools/native_oracle.md): сравнение поведения с оригинальной игрой.
 
 Перевод [README.md](../../README.md); поддерживайте его в соответствии с английской версией.
+
+<a href="https://yuriplanet.github.io/vera20k/stats/"><img src="https://yuriplanet.github.io/vera20k/stats/repo-stats.svg" alt="Статистика репозитория VERA20K: строки кода Rust за 150 дней, автоматические тесты, крейты, безопасный Rust и счётчики технического долга" width="100%"></a>

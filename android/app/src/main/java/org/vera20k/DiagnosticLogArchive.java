@@ -106,6 +106,11 @@ final class DiagnosticLogArchive {
                 appVersionLabel(context));
     }
 
+    /** One completed archive for a system document picker or another export route. */
+    static File createZipFile(Context context, File dataDir) throws IOException {
+        return createZip(context, dataDir).file;
+    }
+
     /** The installed version and session, used in the export file name; never fails an export. */
     private static String appVersionLabel(Context context) {
         try {

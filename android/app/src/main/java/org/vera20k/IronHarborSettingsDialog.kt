@@ -407,9 +407,9 @@ object IronHarborSettingsDialog {
         val pkgInfo = runCatching { activity.packageManager.getPackageInfo(activity.packageName, 0) }.getOrNull()
         val labelId = activity.resources.getIdentifier("app_build_label", "string", activity.packageName)
         val shaId = activity.resources.getIdentifier("app_source_sha", "string", activity.packageName)
-        val buildLabel = if (labelId != 0) activity.getString(labelId) else "B96-UPSTREAM-NATIVE"
+        val buildLabel = if (labelId != 0) activity.getString(labelId) else "B105-CLOAK-RENDER-DIAGNOSTICS"
         val sourceSha = if (shaId != 0) activity.getString(shaId) else "unknown"
-        body("IronHarborMobile ${pkgInfo?.versionName ?: "0.4.8"} (code ${pkgInfo?.longVersionCode ?: 303}) · $buildLabel\nCommit: $sourceSha")
+        body("IronHarborMobile ${pkgInfo?.versionName ?: "0.4.9"} (code ${pkgInfo?.longVersionCode ?: 314}) · $buildLabel\nCommit: $sourceSha")
 
         val scroll = ScrollView(activity).apply {
             addView(root)
@@ -424,11 +424,18 @@ object IronHarborSettingsDialog {
     @JvmStatic
     fun saveDiagnosticsZip(activity: android.app.Activity, sharedRoot: File) {
         Thread {
-            val result = runCatching { DiagnosticLogArchive.createZipAndSave(activity, sharedRoot) }
+            val result = runCatching { DiagnosticLogArchive.createZipFile(activity, sharedRoot) }
             activity.runOnUiThread {
                 result.fold(
-                    onSuccess = { saved ->
-                        Toast.makeText(activity, "Saved diagnostics ZIP: ${saved.absolutePath}", Toast.LENGTH_LONG).show()
+                    onSuccess = { archive ->
+                        val picker = activity as? VeraActivity
+                        if (picker == null || !picker.saveDiagnosticsArchive(archive)) {
+                            Toast.makeText(
+                                activity,
+                                "The diagnostics ZIP remains available in the export cache; Android could not open the save picker.",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
                     },
                     onFailure = { err ->
                         Toast.makeText(activity, "Diagnostics ZIP failed: ${err.message}", Toast.LENGTH_LONG).show()
@@ -444,7 +451,7 @@ object IronHarborSettingsDialog {
             // Share the same persisted copy the history lists; stage it for the
             // content provider only after the archive is safely written.
             val result = runCatching {
-                val saved = DiagnosticLogArchive.createZipAndSave(activity, sharedRoot)
+                val saved = DiagnosticLogArchive.createZipFile(activity, sharedRoot)
                 DiagnosticLogArchive.stageForSharing(activity, saved)
             }
             activity.runOnUiThread {

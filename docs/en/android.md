@@ -190,12 +190,12 @@ activity tells the two answers apart by their URI
 
 ## HD map previews
 
-Until a sharper picture of the selected map arrives, the preview box shows black
-where the map's own thumbnail would, as on the desktop. On Android the hidden
-`--map-picture` run cannot be started the desktop way: `current_exe()` is
-`/system/bin/app_process64`, and a bare app_process aborts with
-`Error changing dalvik-cache ownership`. The run therefore lives in a process of
-its own.
+Until a sharper picture of the selected map arrives, the preview box shows the
+map's own thumbnail, or black where the picture will go for a map without one,
+as on the desktop. On Android the hidden `--map-picture` run cannot be started
+the desktop way: `current_exe()` is `/system/bin/app_process64`, and a bare
+app_process aborts with `Error changing dalvik-cache ownership`. The run
+therefore lives in a process of its own.
 
 1. The menus write `files/tmp/mappic-request`: the arguments a desktop run
    gets, one to a line, so the map, its SHA-256, the PNG path, the game's mod
@@ -219,9 +219,9 @@ its own.
    window, and the process is killed when it finishes so the next picture starts
    from a clean map.
 4. The menus poll for the PNG (`app::map_picture::pictures::poll_helper`), and
-   the picture replaces the black when it lands. The helper deletes the request
-   once it holds its lock (`map_picture::take_request_file`), so one that ends
-   without a picture is noticed on the next poll
+   the picture replaces the thumbnail or the black when it lands. The helper
+   deletes the request once it holds its lock (`map_picture::take_request_file`),
+   so one that ends without a picture is noticed on the next poll
    (`map_picture::helper_done_with_request`), and one that hangs is timed out
    like a desktop run; either way the map is remembered as failed. A helper
    still drawing when a match starts or HD Map Previews is unticked finishes in
@@ -1006,6 +1006,18 @@ options profile immediately (`persist_options_profile`) while shell titles,
 cached Options labels, language choices and in-game Game Speed/Sound captions
 refresh live (with Back/Escape closing an open Launcher Options dropdown
 first).
+
+Two fingers pan the battlefield with Touch Controls on or off, and pinch it
+with Touch Controls or Mouse Wheel Zoom on
+(`app::input::camera::apply_touch_pinch`): the map points under both fingers
+stay under them, also at an Options zoom above 100%, until a zoom limit or the
+map's edge stops the view. A pan keeps its zoom until the fingers' spread has
+changed by more than 6% since they landed, or since they first moved far
+enough apart to measure. Fingers that start over the sidebar, on a black bar
+beside the frame or under an open menu leave the map alone. With Touch
+Controls and Mouse Wheel Zoom both off the view keeps the stock scale, as with
+a mouse, so two fingers only pan. Other touchscreens (the browser) keep the
+plain two-finger pan.
 
 Residuals:
 

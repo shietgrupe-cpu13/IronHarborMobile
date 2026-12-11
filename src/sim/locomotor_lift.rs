@@ -80,7 +80,6 @@ use crate::sim::movement::locomotor_owner::locomotor_mark_all_occupation_bits;
 use crate::sim::movement::navcom::locomotor_stop_moving;
 use crate::sim::occupancy::CellObjectMember;
 use crate::sim::production::unit_in_contact_war_factory;
-use crate::sim::team_script_vm::leave_team;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::world::CallFollowUps;
 use crate::sim::world::begin_living_ship_sinking;
@@ -498,7 +497,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -588,7 +587,7 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             &self.map,
             &self.ares_firestorm,
@@ -624,11 +623,11 @@ impl Simulation {
         // self-propelled, so it flies on its ordinary `Speed=` rather than the
         // Jumpjet block's much higher `JumpjetSpeed=`. Native copies the
         // victim's type block at `0x54AD5C`; VERA now substitutes the type's
-        // ground/air `Speed` when NPatch plays. Phobos's warhead override still
+        // ground/air `Speed` under `RuleSet::lifts_magnetron_victim_unpowered`. Phobos's warhead override still
         // applies afterwards, so an explicit `JumpjetSpeed=` override wins.
         let jumpjet_params = (kind == LocomotorKind::Jumpjet).then(|| {
             let mut params = object.jumpjet_params.clone();
-            if rules.npatch_fixes() {
+            if rules.lifts_magnetron_victim_unpowered() {
                 params.speed = crate::util::fixed_math::SimFixed::saturating_from_num(object.speed);
             }
             jumpjet_override.apply_to(&mut params);
@@ -665,12 +664,13 @@ impl Simulation {
             &mut self.lifecycle_outputs,
             target,
         );
-        leave_team(
-            self.object_placement_scope_depth(),
+        let placement_scope_depth = self.object_placement_scope_depth();
+        crate::sim::teams::leave_team(
+            placement_scope_depth,
             &mut self.substrate.entities,
             &mut self.substrate.call_follow_ups,
             &self.session,
-            &mut self.team_script_vm,
+            &mut *self.team_script_vm,
             &self.houses,
             &mut self.trigger_runtime,
             target,
@@ -817,7 +817,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -847,7 +847,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -878,7 +878,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,

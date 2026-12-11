@@ -16,6 +16,32 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* Startup cover: index.html starts as <html class="app-booting">, and revealApp in main.ts lifts the
+   cover once the first full frame is ready, so the page appears whole instead of piece by piece. Its
+   colour is the page and window background (tauri.conf.json backgroundColor), so nothing flashes. */
+html.app-booting body::after,
+html.app-revealing body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  background: #02050c;
+}
+html.app-revealing body::after {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 220ms ease-out;
+}
+/* Behind the cover the globe appears at once, so it is fully there when the page is revealed. */
+html.app-booting #earth-canvas {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  html.app-revealing body::after {
+    transition: none;
+  }
+}
+
 /* Sleek cobalt scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
@@ -284,8 +310,82 @@ html.atmo-violet-active .brand-logo-aurora {
 
 .vera-online-cover-scrim {
   background:
-    linear-gradient(180deg, rgba(4, 11, 24, 0.14) 0%, transparent 22%, transparent 66%, rgba(4, 10, 22, 0.9) 100%),
-    linear-gradient(90deg, transparent 84%, rgba(6, 15, 32, 0.52) 100%);
+    linear-gradient(
+      180deg,
+      rgba(4, 11, 24, 0.14) 0%,
+      transparent 18%,
+      transparent 76%,
+      rgba(4, 9, 18, 0.45) 100%
+    ),
+    linear-gradient(90deg, transparent 86%, rgba(6, 15, 32, 0.48) 100%);
+}
+
+.vera-online-cover-caption-bar {
+  padding: 28px 14px 22px 26px;
+  gap: 5px;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(4, 9, 18, 0.56) 24%,
+    rgba(4, 9, 18, 0.88) 62%,
+    rgba(4, 9, 18, 0.94) 100%
+  );
+}
+
+.vera-online-cover-logo {
+  width: clamp(88px, 32%, 127px);
+  height: auto;
+  display: block;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.85));
+}
+
+.vera-online-cover-legal {
+  font-size: 9.5px;
+  line-height: 1.32;
+  color: rgba(206, 218, 232, 0.88);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+  max-width: 100%;
+}
+
+.vera-online-cover-legal-primary {
+  color: rgba(242, 246, 252, 0.96);
+}
+
+.vera-online-cover-caption {
+  font-size: 10.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+html[lang="th"] .vera-online-cover-legal {
+  line-height: 1.42;
+}
+
+html[lang="th"] .vera-online-cover-caption {
+  line-height: 1.4;
+}
+
+@media (max-width: 1180px), (max-height: 760px) {
+  .vera-online-cover-caption-bar {
+    padding: 20px 10px 18px 20px;
+    gap: 4px;
+  }
+
+  .vera-online-cover-logo {
+    width: clamp(80px, 31%, 108px);
+  }
+
+  .vera-online-cover-legal {
+    font-size: 8.5px;
+    line-height: 1.28;
+  }
+
+  .vera-online-cover-caption {
+    font-size: 9.5px;
+  }
 }
 
 .chat-drawer-panel {
@@ -631,6 +731,31 @@ select.sc-input[data-dropdown-open="true"],
   color: #ffffff;
   background-color: rgba(28, 72, 138, 0.44);
   border-color: rgba(128, 198, 255, 0.55);
+}
+
+/* A list that always shows its name (the team bar's Quick Team Setup and Bulk Seat Actions) is
+   as wide as that name, not its longest action: an invisible copy of the name sets the width. */
+.name-sized-select {
+  display: inline-grid;
+  flex-shrink: 0;
+}
+.name-sized-select > * {
+  grid-area: 1 / 1;
+}
+/* 1px, not 0: WebKit ignores a zero width and sizes a select to its longest item. */
+.name-sized-select > select {
+  width: 1px;
+  min-width: 100%;
+}
+.name-sized-select-name {
+  visibility: hidden;
+  height: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  /* The select's own sides (pl-2, .inline-select's chevron padding and border), plus 2px so a
+     rounding difference never clips the name. */
+  padding: 0 calc(1.15rem + 2px) 0 0.5rem;
+  border-inline: 1px solid transparent;
 }
 
 /* Quiet borderless command-bar & team-header action buttons */

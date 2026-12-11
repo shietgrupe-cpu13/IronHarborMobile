@@ -201,6 +201,7 @@ const mocks = vi.hoisted(() => ({
   onLobbySnapshot: vi.fn(async () => () => {}),
   onLobbyUpgradeRequired: vi.fn(async () => () => {}),
   onLobbyMaintenance: vi.fn(async () => () => {}),
+  revealMainWindow: vi.fn(async () => {}),
 }));
 
 const mockEarthCtrl = {
@@ -208,6 +209,7 @@ const mockEarthCtrl = {
   setMode: vi.fn(),
   isPaused: vi.fn(() => false),
   getMode: vi.fn(() => 'full' as const),
+  whenFirstFrame: vi.fn(() => Promise.resolve()),
 };
 
 vi.mock('../backend/tauriBridge', () => mocks);
@@ -278,6 +280,10 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.clearAllMocks();
   mountFreshDom();
+  // The startup reveal runs once per page; tests start from a launcher that has shown itself.
+  app.setAppRevealState('revealed');
+  document.documentElement.classList.remove('app-booting', 'app-revealing');
+  app.menuMusicController.setPaused('booting', false);
   app.closeModal();
   app.state.lang = 'en';
   app.state.topSection = 'multiplayer';
@@ -924,11 +930,12 @@ describe('Frontend regression suite', () => {
 
     document.querySelector<HTMLButtonElement>('[data-ui-scale="110"]')!.click();
     expect(app.state.engine.uiScale).toBe(110);
-    expect(document.documentElement.style.fontSize).toBe(`${(110 / 100) * 16}px`);
+    expect(document.documentElement.style.fontSize).toBe('22.88px');
 
-    // Restore 100% scale so other tests stay clean
+    // Restore 100% scale so other tests stay clean; 100% is 1.3 × the 16px browser default
     document.querySelector<HTMLButtonElement>('[data-ui-scale="100"]')!.click();
     expect(app.state.engine.uiScale).toBe(100);
+    expect(document.documentElement.style.fontSize).toBe('20.8px');
   });
 
   it('omits top-bar engine version pill clutter and tracks preflight status cleanly via stage banners and running bar', () => {
@@ -1560,6 +1567,20 @@ describe('Frontend regression suite', () => {
     // Bulk Seat Actions: Fill with Brutal AI fills up to the map's 12-player capacity
     const seatMenu = document.querySelector<HTMLSelectElement>('#sk-seat-menu')!;
     expect(seatMenu).not.toBeNull();
+    // Both lists show their full names, as VERA's own Skirmish page does
+    expect(seatMenu.options[0].textContent).toBe('Bulk Seat Actions');
+    expect(document.querySelector<HTMLSelectElement>('#sk-team-menu')!.options[0].textContent).toBe('Quick Team Setup');
+    // and the bar wraps onto a second row rather than hide them past its right edge
+    const skBar = document.getElementById('sk-team-bar')!;
+    expect(skBar.contains(seatMenu)).toBe(true);
+    expect(skBar.classList.contains('flex-wrap')).toBe(true);
+    expect(skBar.classList.contains('overflow-x-auto')).toBe(false);
+    // Each list is as wide as its name, not its longest action, so the bar keeps its size as seats change
+    for (const [id, name] of [['sk-team-menu', 'Quick Team Setup'], ['sk-seat-menu', 'Bulk Seat Actions']]) {
+      const sizer = document.getElementById(id)!.parentElement!;
+      expect(sizer.classList.contains('name-sized-select')).toBe(true);
+      expect(sizer.querySelector('.name-sized-select-name')!.textContent).toBe(name);
+    }
     seatMenu.value = 'fill-hard';
     seatMenu.dispatchEvent(new Event('change'));
     expect(app.state.skirmish.seats.length).toBe(12);
@@ -1694,6 +1715,20 @@ describe('Frontend regression suite', () => {
 
     // Close All Open Seats
     const roomSeatMenu = document.querySelector<HTMLSelectElement>('#room-seat-menu')!;
+    // Both lists show their full names, as VERA's own rooms do
+    expect(roomSeatMenu.options[0].textContent).toBe('Bulk Seat Actions');
+    expect(document.querySelector<HTMLSelectElement>('#room-team-menu')!.options[0].textContent).toBe('Quick Team Setup');
+    // and the bar wraps onto a second row rather than hide them past its right edge
+    const roomBar = document.getElementById('room-team-bar')!;
+    expect(roomBar.contains(roomSeatMenu)).toBe(true);
+    expect(roomBar.classList.contains('flex-wrap')).toBe(true);
+    expect(roomBar.classList.contains('overflow-x-auto')).toBe(false);
+    // Each list is as wide as its name, not its longest action, so the bar keeps its size as seats change
+    for (const [id, name] of [['room-team-menu', 'Quick Team Setup'], ['room-seat-menu', 'Bulk Seat Actions']]) {
+      const sizer = document.getElementById(id)!.parentElement!;
+      expect(sizer.classList.contains('name-sized-select')).toBe(true);
+      expect(sizer.querySelector('.name-sized-select-name')!.textContent).toBe(name);
+    }
     roomSeatMenu.value = 'close-all';
     roomSeatMenu.dispatchEvent(new Event('change'));
     expect(app.state.activeRoom.closedSeats).toBe(app.state.activeRoom.maxUsers - initialHumans);
@@ -2153,22 +2188,63 @@ describe('Frontend regression suite', () => {
     mocks.isTauriRuntime.mockReturnValue(false);
   });
 
-  it('bundles all 14 commander avatars and updates header, leaderboard, and persisted config via the Settings portrait picker', async () => {
+  it('bundles all 21 commander avatars and updates header, leaderboard, and persisted config via the Profile portrait picker', async () => {
+    const readJpegDimensions = (filePath: string): { width: number; height: number } => {
+      const buf = fs.readFileSync(filePath);
+      expect(buf[0], `${filePath} JPEG SOI byte 0`).toBe(0xff);
+      expect(buf[1], `${filePath} JPEG SOI byte 1`).toBe(0xd8);
+      let offset = 2;
+      while (offset + 4 < buf.length) {
+        if (buf[offset] !== 0xff) break;
+        const marker = buf[offset + 1];
+        if (marker === 0xd9 || marker === 0xda) break;
+        const len = buf.readUInt16BE(offset + 2);
+        if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+          return {
+            height: buf.readUInt16BE(offset + 5),
+            width: buf.readUInt16BE(offset + 7),
+          };
+        }
+        offset += 2 + len;
+      }
+      throw new Error(`No JPEG SOF marker found in ${filePath}`);
+    };
+
     const publicDir = path.resolve(process.cwd(), 'public');
     const seenIds = new Set<string>();
-    expect(COMMANDER_AVATARS.length).toBe(14);
+    const referencedFiles = new Set<string>();
+    expect(COMMANDER_AVATARS.length).toBe(21);
     for (const av of COMMANDER_AVATARS) {
+      expect(av.id).toMatch(/^[a-z0-9-]{1,32}$/);
       expect(seenIds.has(av.id)).toBe(false);
       seenIds.add(av.id);
       const diskPath = path.join(publicDir, av.src.replace(/^\/+/, ''));
       expect(fs.existsSync(diskPath), `Missing avatar asset ${diskPath}`).toBe(true);
+      const dims = readJpegDimensions(diskPath);
+      expect(dims.width, `${av.id} must be square`).toBe(dims.height);
+      if (av.src.startsWith('/assets/avatars/')) {
+        expect(dims.width, `${av.id} must be 256x256`).toBe(256);
+        referencedFiles.add(path.basename(diskPath));
+      } else {
+        expect(dims.width, `${av.id} default portrait size`).toBeGreaterThanOrEqual(128);
+      }
     }
+    const diskAvatarFiles = fs
+      .readdirSync(path.join(publicDir, 'assets/avatars'))
+      .filter((f) => !f.startsWith('.'))
+      .sort();
+    expect(diskAvatarFiles).toEqual([...referencedFiles].sort());
 
     expect(normalizeAvatarId('WAR-BEAR')).toBe('war-bear');
     expect(normalizeAvatarId('  sonar-dolphin  ')).toBe('sonar-dolphin');
+    expect(normalizeAvatarId('  YURI-PRIME  ')).toBe('yuri-prime');
     expect(normalizeAvatarId('unknown-id')).toBe(DEFAULT_AVATAR_ID);
     expect(normalizeAvatarId(null)).toBe(DEFAULT_AVATAR_ID);
     expect(resolveAvatarUrl('tesla-coil')).toBe('/assets/avatars/tesla-coil.jpg');
+    expect(resolveAvatarUrl('tanya')).toBe('/assets/avatars/tanya.jpg');
+    expect(resolveAvatarUrl('red-commissar')).toBe('/assets/avatars/red-commissar.jpg');
+    expect(resolveAvatarUrl('desolator')).toBe('/assets/avatars/desolator.jpg');
+    expect(resolveAvatarUrl('yuri-prime')).toBe('/assets/avatars/yuri-prime.jpg');
     expect(resolveAvatarUrl('invalid')).toBe('/assets/avatar.jpg');
 
     app.state.user.avatarId = DEFAULT_AVATAR_ID;
@@ -2185,7 +2261,7 @@ describe('Frontend regression suite', () => {
     expect(app.state.subTab).toBe('profile');
 
     const tiles = document.querySelectorAll<HTMLButtonElement>('#prof-avatar-picker [data-profile-avatar]');
-    expect(tiles.length).toBe(14);
+    expect(tiles.length).toBe(21);
     assertNoDuplicateIds('profile avatar picker');
 
     const warBearBtn = document.querySelector<HTMLButtonElement>('#prof-avatar-picker [data-profile-avatar="war-bear"]')!;
@@ -2210,6 +2286,28 @@ describe('Frontend regression suite', () => {
     );
     expect(mocks.saveConfig).toHaveBeenCalledWith(
       expect.objectContaining({ avatarId: 'war-bear' })
+    );
+
+    // Selecting one of the new RA2/YR character portraits updates UI and persists cleanly
+    document.getElementById('lb-self-avatar-btn')!.click();
+    const yuriPrimeBtn = document.querySelector<HTMLButtonElement>('#prof-avatar-picker [data-profile-avatar="yuri-prime"]')!;
+    expect(yuriPrimeBtn).not.toBeNull();
+    yuriPrimeBtn.click();
+    await flushAsync();
+    expect(app.state.user.avatarId).toBe('yuri-prime');
+    expect(document.querySelector<HTMLImageElement>('#prof-avatar-toggle img')!.getAttribute('src')).toBe(
+      '/assets/avatars/yuri-prime.jpg'
+    );
+    expect(document.getElementById('prof-avatar-name')!.textContent).toBe('Yuri Prime');
+    expect(document.getElementById('account-top-avatar')!.getAttribute('src')).toBe(
+      '/assets/avatars/yuri-prime.jpg'
+    );
+    app.setTopSection('multiplayer', 'leaderboard');
+    expect(document.querySelector<HTMLImageElement>('#lb-self-avatar-btn img')!.getAttribute('src')).toBe(
+      '/assets/avatars/yuri-prime.jpg'
+    );
+    expect(mocks.saveConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ avatarId: 'yuri-prime' })
     );
 
     app.state.online.profileAvatarPickerOpen = false;
@@ -2260,16 +2358,17 @@ describe('Frontend regression suite', () => {
     const updatedSeat = app.state.skirmish.seats.find((s) => s.id === seatId)!;
     expect(updatedSeat.start).toBe(2);
 
-    // Action menus (Setup) hide the empty disabled placeholder title and close cleanly on Escape
+    // Action menus (Quick Team Setup) hide the empty disabled placeholder title and close cleanly on Escape
     const setupSel = document.getElementById('sk-team-menu') as HTMLSelectElement;
     expect(setupSel).not.toBeNull();
+    expect(setupSel.options[0].textContent).toBe('Quick Team Setup');
     setupSel.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true }));
     expect(menu.classList.contains('hidden')).toBe(false);
     const setupTexts = Array.from(menu.querySelectorAll<HTMLButtonElement>('[data-select-opt-idx]')).map(
       (b) => b.textContent?.trim() || ''
     );
     expect(setupTexts.length).toBeGreaterThan(0);
-    expect(setupTexts).not.toContain('Setup');
+    expect(setupTexts).not.toContain('Quick Team Setup');
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     expect(menu.classList.contains('hidden')).toBe(true);
@@ -4512,7 +4611,8 @@ describe('Frontend regression suite', () => {
     const menuItems = Array.from(document.querySelectorAll<HTMLButtonElement>('#vera-select-menu [data-select-opt-idx]')).map(
       (b) => b.textContent?.trim()
     );
-    expect(menuItems).not.toContain('Presets');
+    expect(menuItems.length).toBeGreaterThan(0);
+    expect(menuItems).not.toContain('Quick Team Setup');
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
 
     const creditsSel = document.getElementById('room-credits-sel') as HTMLSelectElement;
@@ -4631,7 +4731,7 @@ describe('Frontend regression suite', () => {
     );
 
     // A game that cannot play the room leaves its player unready.
-    const tooOld = 'This VERA20k build cannot play VERA 20 000 Online rooms: update the game.';
+    const tooOld = 'This VERA20k build cannot play VERA 20000 Online rooms: update the game.';
     mocks.probeRoomMap.mockRejectedValueOnce(new Error(tooOld));
     mocks.sendLobbyCommand.mockClear();
     const richer = { ...options, launch: { ...launch, options: { starting_credits: 5000 } } };
@@ -5181,7 +5281,9 @@ describe('Frontend regression suite', () => {
     expect(document.getElementById('prof-badge-inspector')).toBeNull();
     expect(document.querySelector('#main-stage .rank-badge-hero')).toBeNull();
     document.getElementById('prof-signin-btn')!.click();
-    expect(document.querySelector('#modal-root #auth-cover-art')).not.toBeNull();
+    expect(document.querySelector('#modal-root #auth-signin-form')).not.toBeNull();
+    expect(document.querySelector('#modal-root #auth-cover-art')).toBeNull();
+    expect(document.querySelector('#modal-root img[src*="vera-online-cover"]')).toBeNull();
     app.closeModal();
     app.setTopSection('multiplayer', 'quickmatch');
     expect(document.getElementById('main-stage')!.querySelector('[data-rank-badge]')).toBeNull();
@@ -5975,21 +6077,29 @@ describe('Frontend regression suite', () => {
     app.closeModal();
     app.openOnlineAuthModal('signin');
     expect(document.getElementById('modal-root')!.textContent).toContain('Protokoll v4');
-    const authCoverDe = document.getElementById('auth-cover-art') as HTMLImageElement | null;
-    expect(authCoverDe).not.toBeNull();
-    expect(authCoverDe?.getAttribute('src')).toBe('/assets/vera-online-cover.webp');
-    expect(authCoverDe?.getAttribute('draggable')).toBe('false');
-    expect(authCoverDe?.getAttribute('alt')).toBe('Spezialagentin Tanya — Titelbild für VERA 20 000 Online');
-    expect(document.getElementById('auth-cover-caption')?.textContent?.trim()).toBe(
-      'Rangliste · Globale Lobbys · Live-Relay'
-    );
-    expect(document.getElementById('auth-cover-status-dot')).toBeNull();
+    expect(document.getElementById('auth-cover-art')).toBeNull();
+    expect(document.getElementById('auth-cover-caption')).toBeNull();
+    expect(document.querySelector('#modal-root img[src*="vera-online-cover"]')).toBeNull();
+    expect(document.getElementById('auth-pass')).not.toBeNull();
     expect(document.getElementById('modal-root')?.textContent).not.toContain('VERA ONLINE');
-    document.querySelector<HTMLButtonElement>('[data-auth-tab="manage"]')?.click();
-    expect(document.querySelectorAll('#auth-cover-art')).toHaveLength(1);
+    for (const [authTab, expectedFormId] of [
+      ['register', 'auth-reg-form'],
+      ['forgot', 'auth-forgot-form'],
+      ['manage', 'auth-rename-form'],
+    ] as const) {
+      const tabBtn = document.querySelector<HTMLButtonElement>(`[data-auth-tab="${authTab}"]`);
+      expect(tabBtn, `auth tab ${authTab} should exist`).not.toBeNull();
+      tabBtn!.click();
+      expect(document.getElementById(expectedFormId), `${expectedFormId} should render on ${authTab}`).not.toBeNull();
+      expect(document.getElementById('auth-cover-art')).toBeNull();
+      expect(document.querySelector('#modal-root img[src*="vera-online-cover"]')).toBeNull();
+      expect(document.querySelector('#modal-root img[src*="vera-online-logo"]')).toBeNull();
+    }
     app.state.online.connected = true;
     app.openOnlineAuthModal('signin');
-    expect(document.getElementById('auth-cover-status-dot')).toBeNull();
+    expect(document.getElementById('auth-cover-art')).toBeNull();
+    expect(document.querySelector('#modal-root img[src*="vera-online-cover"]')).toBeNull();
+    expect(document.querySelector('#modal-root img[src*="vera-online-logo"]')).toBeNull();
     app.state.online.connected = false;
     app.closeModal();
 
@@ -7683,7 +7793,7 @@ describe('Frontend regression suite', () => {
     mocks.isTauriRuntime.mockReturnValue(false);
   });
 
-  it('uses VERA 20 000 LAUNCHER across window config, HTML title, document.title, and Updates Center while preserving bundle identifier', () => {
+  it('uses VERA 20000 LAUNCHER across window config, HTML title, document.title, and Updates Center while preserving bundle identifier', () => {
     const tauriConf = JSON.parse(
       fs.readFileSync(path.join(repoRoot, 'src-tauri/tauri.conf.json'), 'utf8')
     ) as {
@@ -7692,20 +7802,20 @@ describe('Frontend regression suite', () => {
       app: { windows: Array<{ title: string }> };
       plugins?: { 'deep-link'?: { desktop?: { schemes?: string[] } } };
     };
-    expect(tauriConf.productName).toBe('VERA 20 000 LAUNCHER');
-    expect(tauriConf.app.windows[0]?.title).toBe('VERA 20 000 LAUNCHER');
+    expect(tauriConf.productName).toBe('VERA 20000 LAUNCHER');
+    expect(tauriConf.app.windows[0]?.title).toBe('VERA 20000 LAUNCHER');
     expect(tauriConf.identifier).toBe('org.yuriplanet.vera20k.desktop-launcher');
     expect(tauriConf.plugins?.['deep-link']?.desktop?.schemes).toEqual(['vera20k']);
 
     const titleMatch = indexHtml.match(/<title>([^<]+)<\/title>/i);
-    expect(titleMatch?.[1]).toBe('VERA 20 000 LAUNCHER');
+    expect(titleMatch?.[1]).toBe('VERA 20000 LAUNCHER');
 
     for (const lang of ['en', 'de'] as const) {
       app.setUiLang(lang);
-      expect(document.title).toBe('VERA 20 000 LAUNCHER');
+      expect(document.title).toBe('VERA 20000 LAUNCHER');
       app.openUpdatesCenter();
       const modalText = document.getElementById('modal-root')?.textContent ?? '';
-      expect(modalText).toContain('VERA 20 000 LAUNCHER');
+      expect(modalText).toContain('VERA 20000 LAUNCHER');
       app.closeModal();
     }
     app.setUiLang('en');
@@ -8128,7 +8238,7 @@ describe('Frontend regression suite', () => {
     app.closeModal();
   });
 
-  it('renders clean VERA 20 000 Online signed-out login screen with Tanya cover art and hides it once signed in', () => {
+  it('renders clean VERA 20000 Online signed-out login screen with Tanya cover art and hides it once signed in', () => {
     const prevTauri = mocks.isTauriRuntime();
     try {
       mocks.isTauriRuntime.mockReturnValue(true);
@@ -8157,11 +8267,24 @@ describe('Frontend regression suite', () => {
       expect(loginCoverEn).not.toBeNull();
       expect(loginCoverEn?.getAttribute('src')).toBe('/assets/vera-online-cover.webp');
       expect(loginCoverEn?.getAttribute('draggable')).toBe('false');
-      expect(loginCoverEn?.getAttribute('alt')).toBe('Special Agent Tanya — VERA 20 000 Online cover art');
-      expect(document.getElementById('online-login-cover-caption')?.textContent?.trim()).toBe(
+      expect(loginCoverEn?.getAttribute('alt')).toBe('Special Agent Tanya — VERA 20000 Online cover art');
+      const loginLogoEn = document.getElementById('online-login-cover-logo') as HTMLImageElement | null;
+      expect(loginLogoEn).not.toBeNull();
+      expect(loginLogoEn?.getAttribute('src')).toBe('/assets/vera-online-logo.png');
+      expect(loginLogoEn?.getAttribute('draggable')).toBe('false');
+      const loginLegalEn = document.getElementById('online-login-cover-legal');
+      expect(loginLegalEn?.textContent).toContain('VERA20K © 2026 VERA20K contributors. All Rights Reserved.');
+      expect(loginLegalEn?.textContent).toContain('You may share it under the GNU GPL v3. It has no warranty.');
+      expect(loginLegalEn?.textContent).toContain('License and source: github.com/YuriPlanet/vera20k');
+      expect(loginLegalEn?.classList.contains('vera-online-cover-legal')).toBe(true);
+      expect(loginLegalEn?.classList.contains('text-[11px]')).toBe(false);
+      const loginCaptionEn = document.getElementById('online-login-cover-caption');
+      expect(loginCaptionEn?.textContent?.trim()).toBe(
         'Ranked Ladder · Global Lobbies · Live Relay'
       );
-      expect(loginScreen?.querySelector('h2')?.textContent?.trim()).toBe('VERA 20 000 Online');
+      expect(loginCaptionEn?.classList.contains('vera-online-cover-caption')).toBe(true);
+      expect(loginCaptionEn?.classList.contains('text-[11px]')).toBe(false);
+      expect(loginScreen?.querySelector('h2')?.textContent?.trim()).toBe('VERA 20000 Online');
       expect(document.getElementById('online-login-cover-status-dot')).toBeNull();
       expect(loginScreen?.textContent).not.toContain('VERA ONLINE');
       expect(document.getElementById('empty-lobby-refresh')).toBeNull();
@@ -8170,11 +8293,14 @@ describe('Frontend regression suite', () => {
       expect(document.getElementById('empty-lobby-signin')).not.toBeNull();
       expect(document.getElementById('empty-lobby-guest')).not.toBeNull();
 
-      // Opening the Sign In modal on top keeps all cover DOM IDs unique
+      // Opening the Sign In / password modal keeps the cover art only on the signed-out login prompt (omitted from the password dialog)
       document.getElementById('empty-lobby-signin')!.click();
       expect(document.querySelectorAll('#online-login-cover-art')).toHaveLength(1);
-      expect(document.querySelectorAll('#auth-cover-art')).toHaveLength(1);
-      expect(document.getElementById('modal-root')?.textContent).toContain('VERA 20 000 Online');
+      expect(document.getElementById('auth-cover-art')).toBeNull();
+      expect(document.querySelector('#modal-root img[src*="vera-online-cover"]')).toBeNull();
+      expect(document.querySelector('#modal-root img[src*="vera-online-logo"]')).toBeNull();
+      expect(document.getElementById('auth-pass')).not.toBeNull();
+      expect(document.getElementById('modal-root')?.textContent).toContain('VERA 20000 Online');
       app.closeModal();
 
       // Connecting state (no public stats yet) renders maintenance alert cleanly,
@@ -8199,27 +8325,51 @@ describe('Frontend regression suite', () => {
       app.state.online.liveChannels = [];
       app.state.online.liveMatches = [];
 
-      // Localizes cover alt cleanly across de, zh-CN, th, vi while keeping "VERA 20 000 Online" heading without "Join"
+      // Localizes cover alt cleanly across de, zh-CN, th, vi while keeping "VERA 20000 Online" heading without "Join"
       app.setUiLang('de');
       expect(document.getElementById('online-login-cover-art')?.getAttribute('alt')).toBe(
-        'Spezialagentin Tanya — Titelbild für VERA 20 000 Online'
+        'Spezialagentin Tanya — Titelbild für VERA 20000 Online'
       );
-      expect(document.querySelector('#vera-online-login-screen h2')?.textContent?.trim()).toBe('VERA 20 000 Online');
+      expect(document.getElementById('online-login-cover-legal')?.textContent).toContain(
+        'VERA20K © 2026 die Mitwirkenden an VERA20K. Alle Rechte vorbehalten.'
+      );
+      expect(document.getElementById('online-login-cover-legal')?.textContent).toContain(
+        'Lizenz und Quellcode: github.com/YuriPlanet/vera20k'
+      );
+      expect(document.querySelector('#vera-online-login-screen h2')?.textContent?.trim()).toBe('VERA 20000 Online');
       app.setUiLang('zh-CN');
       expect(document.getElementById('online-login-cover-art')?.getAttribute('alt')).toBe(
-        '谭雅特工 — VERA 20 000 Online 封面插画'
+        '谭雅特工 — VERA 20000 Online 封面插画'
       );
-      expect(document.querySelector('#vera-online-login-screen h2')?.textContent?.trim()).toBe('VERA 20 000 Online');
+      expect(document.getElementById('online-login-cover-legal')?.textContent).toContain(
+        'VERA20K © 2026 VERA20K 贡献者。保留所有权利。'
+      );
+      expect(document.getElementById('online-login-cover-legal')?.textContent).toContain(
+        '许可证和源代码：github.com/YuriPlanet/vera20k'
+      );
+      expect(document.querySelector('#vera-online-login-screen h2')?.textContent?.trim()).toBe('VERA 20000 Online');
       app.setUiLang('th');
       expect(document.getElementById('online-login-cover-art')?.getAttribute('alt')).toBe(
-        'สายลับพิเศษทันย่า — ภาพปก VERA 20 000 Online'
+        'สายลับพิเศษทันย่า — ภาพปก VERA 20000 Online'
       );
-      expect(document.querySelector('#vera-online-login-screen h2')?.textContent?.trim()).toBe('VERA 20 000 Online');
+      expect(document.getElementById('online-login-cover-legal')?.textContent).toContain(
+        'VERA20K © 2026 ผู้ร่วมพัฒนา VERA20K สงวนลิขสิทธิ์'
+      );
+      expect(document.getElementById('online-login-cover-legal')?.textContent).toContain(
+        'สัญญาอนุญาตและซอร์สโค้ด: github.com/YuriPlanet/vera20k'
+      );
+      expect(document.querySelector('#vera-online-login-screen h2')?.textContent?.trim()).toBe('VERA 20000 Online');
       app.setUiLang('vi');
       expect(document.getElementById('online-login-cover-art')?.getAttribute('alt')).toBe(
-        'Đặc vụ Tanya — Ảnh bìa VERA 20 000 Online'
+        'Đặc vụ Tanya — Ảnh bìa VERA 20000 Online'
       );
-      expect(document.querySelector('#vera-online-login-screen h2')?.textContent?.trim()).toBe('VERA 20 000 Online');
+      expect(document.getElementById('online-login-cover-legal')?.textContent).toContain(
+        'VERA20K © 2026 Các cộng tác viên VERA20K. Bảo lưu mọi quyền.'
+      );
+      expect(document.getElementById('online-login-cover-legal')?.textContent).toContain(
+        'Giấy phép và mã nguồn: github.com/YuriPlanet/vera20k'
+      );
+      expect(document.querySelector('#vera-online-login-screen h2')?.textContent?.trim()).toBe('VERA 20000 Online');
       app.setUiLang('en');
 
       // Once signed in with 0 real open lobbies, the signed-out login cover disappears and 1 standing VeraBOT lobby appears
@@ -10139,6 +10289,242 @@ describe('Frontend regression suite', () => {
       app.state.campaign.medals = prevCampaignMedals;
       mocks.isTauriRuntime.mockReturnValue(prevTauri);
       app.setTopSection('multiplayer', 'profile');
+    }
+  });
+});
+
+describe('Startup reveal', () => {
+  beforeAll(async () => {
+    // Boot creates the globe controller (the mock here) that the reveal waits for. It boots as an
+    // already revealed launcher, so no reveal of its own runs on into the tests.
+    app.setAppRevealState('revealed');
+    mocks.isTauriRuntime.mockReturnValue(false);
+    await app.boot();
+  });
+
+  /** Puts the page back in its startup state, once any reveal an earlier boot started has ended. */
+  async function startCovered(): Promise<HTMLElement> {
+    await vi.waitFor(() => expect(app.appRevealState()).not.toBe('revealing'), { timeout: 2000 });
+    app.setAppRevealState('booting');
+    const root = document.documentElement;
+    root.classList.remove('app-revealing');
+    root.classList.add('app-booting');
+    return root;
+  }
+
+  it('shows the window and lifts the cover only once the globe and the pictures in view are ready', async () => {
+    const root = await startCovered();
+    const art = document.createElement('img');
+    art.setAttribute('src', '/assets/art/lobby.webp');
+    art.getBoundingClientRect = () => ({ top: 10, left: 10, bottom: 210, right: 310, width: 300, height: 200 }) as DOMRect;
+    let artDecoded!: () => void;
+    art.decode = () => new Promise<void>((resolve) => (artDecoded = resolve));
+    document.body.appendChild(art);
+    let globeDrawn!: () => void;
+    mockEarthCtrl.whenFirstFrame.mockReturnValueOnce(new Promise<void>((resolve) => (globeDrawn = resolve)));
+    vi.useFakeTimers();
+    try {
+      const reveal = app.revealWhenReady();
+      await vi.advanceTimersByTimeAsync(200);
+      globeDrawn();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(mocks.revealMainWindow, 'still waiting for the picture').not.toHaveBeenCalled();
+      expect(root.classList.contains('app-booting')).toBe(true);
+
+      artDecoded();
+      await vi.advanceTimersByTimeAsync(200);
+      await reveal;
+      expect(mocks.revealMainWindow).toHaveBeenCalledTimes(1);
+      expect(root.classList.contains('app-booting')).toBe(false);
+      expect(root.classList.contains('app-revealing')).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(root.classList.contains('app-revealing')).toBe(false);
+      expect(app.appRevealState()).toBe('revealed');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows the launcher after a short cap when the globe never finishes', async () => {
+    const root = await startCovered();
+    mockEarthCtrl.whenFirstFrame.mockReturnValueOnce(new Promise<void>(() => {}));
+    vi.useFakeTimers();
+    try {
+      void app.revealWhenReady();
+      await vi.advanceTimersByTimeAsync(1400);
+      expect(mocks.revealMainWindow).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(800);
+      expect(mocks.revealMainWindow).toHaveBeenCalledTimes(1);
+      expect(root.classList.contains('app-booting')).toBe(false);
+      expect(app.appRevealState()).toBe('revealed');
+
+      // Only the first reveal does anything.
+      await app.revealApp();
+      await app.revealWhenReady();
+      expect(mocks.revealMainWindow).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reveals the launcher once, after the saved settings have rendered', async () => {
+    const root = await startCovered();
+    mocks.isTauriRuntime.mockReturnValue(true);
+    app.state.lang = 'zh-CN';
+    let langAtReveal = '';
+    mocks.revealMainWindow.mockImplementationOnce(async () => {
+      langAtReveal = document.documentElement.lang;
+    });
+    mocks.loadConfig.mockResolvedValue({
+      veraBin: '/Applications/VERA20k.app/Contents/MacOS/VERA20K',
+      ra2Dir: '/games/ra2',
+      playerName: 'Halvor',
+      uiLang: 'en',
+      translateLang: 'EN',
+      activeMod: null,
+      customMapsDir: null,
+      hideOnLaunch: false,
+    });
+    mocks.detectInstall.mockResolvedValue({
+      veraBin: '/Applications/VERA20k.app/Contents/MacOS/VERA20K',
+      ra2Dir: '/games/ra2',
+      ra2Valid: true,
+      platform: 'macos',
+      isAppBundle: true,
+      veraDataDir: '/opt/vera20k',
+    });
+
+    await app.boot();
+    await vi.waitFor(() => expect(app.appRevealState()).toBe('revealed'), { timeout: 2000 });
+    expect(mocks.revealMainWindow).toHaveBeenCalledTimes(1);
+    expect(langAtReveal).toBe('en');
+    expect(root.classList.contains('app-booting')).toBe(false);
+  });
+
+  it('waits only briefly for a picture whose decode never finishes', async () => {
+    const root = await startCovered();
+    const art = document.createElement('img');
+    art.setAttribute('src', '/assets/art/lobby.webp');
+    art.getBoundingClientRect = () => ({ top: 10, left: 10, bottom: 210, right: 310, width: 300, height: 200 }) as DOMRect;
+    art.decode = () => new Promise<void>(() => {});
+    document.body.appendChild(art);
+    vi.useFakeTimers();
+    try {
+      void app.revealWhenReady();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(mocks.revealMainWindow).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(mocks.revealMainWindow).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(root.classList.contains('app-booting')).toBe(false);
+      expect(app.appRevealState()).toBe('revealed');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('lifts the cover even if the window call never answers', async () => {
+    const root = await startCovered();
+    mocks.revealMainWindow.mockReturnValueOnce(new Promise<void>(() => {}));
+    vi.useFakeTimers();
+    try {
+      void app.revealApp();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(root.classList.contains('app-booting')).toBe(true);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(root.classList.contains('app-booting')).toBe(false);
+      expect(app.appRevealState()).toBe('revealed');
+      expect(app.menuMusicController.shouldPlay() || !app.state.engine.menuMusicEnabled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows the launcher with the saved settings while a slow game folder search runs', async () => {
+    const root = await startCovered();
+    mocks.isTauriRuntime.mockReturnValue(true);
+    app.state.lang = 'zh-CN';
+    app.state.engine.ra2Valid = false;
+    let langAtReveal = '';
+    mocks.revealMainWindow.mockImplementationOnce(async () => {
+      langAtReveal = document.documentElement.lang;
+    });
+    mocks.loadConfig.mockResolvedValue({
+      veraBin: null,
+      ra2Dir: null,
+      playerName: 'Halvor',
+      uiLang: 'en',
+      translateLang: 'EN',
+      activeMod: null,
+      customMapsDir: null,
+      hideOnLaunch: false,
+    });
+    let finishSearch!: (found: unknown) => void;
+    mocks.detectInstall.mockReturnValueOnce(new Promise((resolve) => (finishSearch = resolve)));
+    vi.useFakeTimers();
+    try {
+      const booting = app.boot();
+      await vi.advanceTimersByTimeAsync(700);
+      expect(mocks.revealMainWindow, 'still within the short wait for the search').not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(600);
+      expect(mocks.revealMainWindow).toHaveBeenCalledTimes(1);
+      expect(langAtReveal).toBe('en');
+      expect(app.state.engine.ra2Valid).toBe(false);
+
+      finishSearch({
+        veraBin: '/Applications/VERA20k.app/Contents/MacOS/VERA20K',
+        ra2Dir: '/games/ra2',
+        ra2Valid: true,
+        platform: 'macos',
+        isAppBundle: true,
+        veraDataDir: '/opt/vera20k',
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      await booting;
+      expect(app.state.engine.ra2Dir).toBe('/games/ra2');
+      expect(app.state.engine.ra2Valid).toBe(true);
+      expect(mocks.revealMainWindow).toHaveBeenCalledTimes(1);
+      expect(root.classList.contains('app-booting')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('still shows the launcher when boot fails or stalls', async () => {
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let root = await startCovered();
+      mocks.isTauriRuntime.mockReturnValue(true);
+      mocks.onEngineStarted.mockRejectedValueOnce(new Error('bridge down'));
+      vi.useFakeTimers();
+      try {
+        app.startLauncher();
+        await vi.advanceTimersByTimeAsync(600);
+        expect(mocks.revealMainWindow).toHaveBeenCalledTimes(1);
+        expect(root.classList.contains('app-booting')).toBe(false);
+        expect(app.appRevealState()).toBe('revealed');
+      } finally {
+        vi.useRealTimers();
+      }
+
+      root = await startCovered();
+      mocks.revealMainWindow.mockClear();
+      mocks.onEngineStarted.mockReturnValueOnce(new Promise<() => void>(() => {}));
+      vi.useFakeTimers();
+      try {
+        app.startLauncher();
+        await vi.advanceTimersByTimeAsync(9000);
+        expect(mocks.revealMainWindow).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1600);
+        expect(mocks.revealMainWindow).toHaveBeenCalledTimes(1);
+        expect(root.classList.contains('app-booting')).toBe(false);
+        expect(app.appRevealState()).toBe('revealed');
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      quiet.mockRestore();
     }
   });
 });

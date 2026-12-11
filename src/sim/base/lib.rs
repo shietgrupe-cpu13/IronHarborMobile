@@ -42,6 +42,8 @@ pub mod sim {
     pub mod ai_buildable;
     pub mod base_plan;
     pub mod cell_map;
+    #[path = "base/commander_state.rs"]
+    pub mod commander_state;
     pub mod dirty_cells;
     pub mod door;
     pub mod estimated_health;
@@ -69,6 +71,5 @@ pub mod sim {
     pub mod touch_log;
     pub use touch_log::{Touched, live_read_check_enabled};
     pub mod type_handle_table;
-    #[cfg(feature = "phobos")]
     pub mod warhead_anim;
 }

@@ -64,7 +64,7 @@ pub(crate) fn render_coop_score<R>(
     let Some(view) = crate::app::cooperative_round::view(
         frontend,
         match_state,
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         strings,
     ) else {
         return Ok(false);
@@ -75,14 +75,14 @@ pub(crate) fn render_coop_score<R>(
         dialogs,
         shell_layout,
         match_state,
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         strings,
     );
     let layout = crate::app::input::coop_score::layout(&renderer.gpu, shell_layout.wide());
     let scale = layout.page.scale;
     let (width, height) = (
-        renderer.render_width(&frontend.screen),
-        renderer.render_height(&frontend.screen),
+        renderer.window_chrome_width(&frontend.screen),
+        renderer.window_chrome_height(&frontend.screen),
     );
     let fills = crate::app::frontend::shell_layout::fills_window(&renderer.gpu);
     let (can_continue, map_index) = {
@@ -277,7 +277,7 @@ pub(crate) fn render_coop_score<R>(
             crate::app::shell_rules::active_rules(
                 rules_source,
                 shell_rules,
-                &match_state.sim_runtime,
+                match_state.sim_runtime.rules(),
             ),
             strings,
             atlas,
@@ -322,7 +322,7 @@ pub(crate) fn render_coop_score<R>(
             crate::app::shell_rules::active_rules(
                 rules_source,
                 shell_rules,
-                &match_state.sim_runtime,
+                match_state.sim_runtime.rules(),
             ),
             strings,
             controller.gui(),

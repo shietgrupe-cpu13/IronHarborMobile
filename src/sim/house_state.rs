@@ -264,7 +264,7 @@ impl HouseStrategyEmergencyState {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) const fn last_attacker_house_index(&self) -> i32 {
+    pub const fn last_attacker_house_index_for_test(&self) -> i32 {
         self.last_attacker_house_index
     }
 
@@ -327,14 +327,29 @@ impl HouseStrategyEmergencyState {
         self.mode = 4;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_all_to_hunt_bias_for_test(&mut self) {
+        self.set_all_to_hunt_bias()
+    }
+
     /// Called only after the exact All-To-Hunt reverse scan completes.
     pub(crate) fn set_all_to_hunt_bias(&mut self) {
         self.all_to_hunt_bias = true;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn note_building_attack_for_test(&mut self, current_frame: i32) {
+        self.note_building_attack(current_frame)
+    }
+
     /// Native Building damage admission writes the current signed frame.
     pub(crate) fn note_building_attack(&mut self, current_frame: i32) {
         self.last_building_attack_frame = current_frame;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn note_building_attacker_for_test(&mut self, attacker_house_index: i32) {
+        self.note_building_attacker(attacker_house_index)
     }
 
     /// Native Building damage admission stores the attacker's raw House-array
@@ -635,7 +650,7 @@ pub struct HouseState {
     /// (`Brain=`, docs/en/vera-ai.md); default for every other house.
     /// An older save has no commander and continues with its original teams.
     #[serde(default)]
-    vera_commander: Option<Box<crate::sim::vera_commander::CommanderState>>,
+    vera_commander: Option<Box<crate::sim::commander_state::CommanderState>>,
     /// VERA improvement, test only: what sim-bench takes from a computer
     /// house in VERA AI's head-to-head runs ([`BenchHandicap`]). Default,
     /// so it changes nothing, in every game a player starts.
@@ -954,10 +969,10 @@ pub struct HouseState {
     #[serde(default = "enemy_search_timer_at_construction")]
     enemy_search_timer: CdTimer,
     /// The team timer and `RatioAITriggerTeam=` (`HouseClass+0x5798`/`+0x57A0`,
-    /// `+0x565C`), owned by `sim::ai_team_creation`. Persisted and hashed
-    /// (schema v238).
+    /// `+0x565C`), owned by the computer's team creation (`ai_team_creation`
+    /// in `vera20k-sim-teams`). Persisted and hashed (schema v238).
     #[serde(default)]
-    team_creation: crate::sim::ai_team_creation::HouseTeamCreation,
+    team_creation: crate::sim::teams::HouseTeamCreation,
     /// Native House bytes `+0x1EE`, `+0x1EF`, `+0x1F2`, and `+0x1F3`. All four
     /// persist, while Production, AutocreateAllowed, and AITriggersActive
     /// directly enter House CRC.
@@ -1270,7 +1285,7 @@ impl HouseState {
     /// Harness Houses that sit the match out (the benchmark and synthetic
     /// digest worlds) take `MultiplayPassive`, which the defeat gate and the
     /// game-over alive scan skip. A native House takes it only from its
-    /// country at construction ([`Self::resolve_multiplay_passive`]); no
+    /// country at construction (`Self::resolve_multiplay_passive`); no
     /// native write changes it later.
     pub fn make_multiplay_passive(&mut self) {
         self.multiplay_passive = true;
@@ -1308,6 +1323,11 @@ impl HouseState {
     /// `0x00450759`: the latch timer for a House no human controls.
     pub(crate) fn arm_repair_latch(&mut self, now: i32, duration: i32) {
         self.repair_latch_timer.start(now, duration);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn restart_strategy_timer_for_test(&mut self, frame: i32, delay: i32) {
+        self.restart_strategy_timer(frame, delay)
     }
 
     /// `HouseClass::Update @ 0x004F8FBE..0x004F9032`: the Strategy timer
@@ -1403,9 +1423,7 @@ impl HouseState {
         &mut self.economy
     }
 
-    pub(crate) fn team_creation_mut(
-        &mut self,
-    ) -> &mut crate::sim::ai_team_creation::HouseTeamCreation {
+    pub(crate) fn team_creation_mut(&mut self) -> &mut crate::sim::teams::HouseTeamCreation {
         &mut self.team_creation
     }
 
@@ -1421,12 +1439,18 @@ impl HouseState {
         &mut self.ai_unit_choices
     }
 
+    /// The house's base plan, whose order VERA AI's commander changes.
     pub(crate) fn base_plan_mut(&mut self) -> &mut crate::sim::base_plan::BasePlanState {
         &mut self.base_plan
     }
 
     pub(crate) fn base_reservation_mut(&mut self) -> &mut BaseReservationState {
         &mut self.base_reservation
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn strategy_emergency_mut_for_test(&mut self) -> &mut HouseStrategyEmergencyState {
+        self.strategy_emergency_mut()
     }
 
     pub(crate) fn strategy_emergency_mut(&mut self) -> &mut HouseStrategyEmergencyState {
@@ -1667,8 +1691,9 @@ impl HouseState {
     /// `RatioAITriggerTeam=` (read after the launch houses are built) and
     /// trigger op 76 still overwrite it. `TeamDelayPercent=` re-paces the first
     /// team timer here; every later one is scaled at its restart
-    /// (`ai_team_creation::update_team_creation`), which keeps the personality
-    /// in rules instead of duplicating it into the house's saved state.
+    /// (`ai_team_creation::update_team_creation` in `vera20k-sim-teams`),
+    /// which keeps the personality in rules instead of duplicating it into the
+    /// house's saved state.
     pub(crate) fn apply_commander_strategy(
         &mut self,
         definition: &crate::rules::personality::PersonalityDef,
@@ -1740,7 +1765,7 @@ impl HouseState {
     /// (`Brain=` at its difficulty, docs/en/vera-ai.md): it chooses what the
     /// house's factories build and leads its army, and the house draws none
     /// of the match's global AI triggers.
-    pub(crate) fn plays_commander(&self) -> bool {
+    pub fn plays_commander(&self) -> bool {
         !self.is_human && self.vera_commander.is_some()
     }
 
@@ -1776,7 +1801,7 @@ impl HouseState {
     /// ([`CommanderState::delay_first_think`]). One already seated keeps its
     /// time.
     ///
-    /// [`CommanderState::delay_first_think`]: crate::sim::vera_commander::CommanderState::delay_first_think
+    /// [`CommanderState::delay_first_think`]: crate::sim::commander_state::CommanderState::delay_first_think
     fn seat_vera_commander(
         &mut self,
         rules: &crate::rules::ruleset::RuleSet,
@@ -1833,19 +1858,20 @@ impl HouseState {
     }
 
     /// VERA AI's commander state (docs/en/vera-ai.md).
-    pub fn vera_commander(&self) -> Option<&crate::sim::vera_commander::CommanderState> {
+    pub fn vera_commander(&self) -> Option<&crate::sim::commander_state::CommanderState> {
         self.vera_commander.as_deref()
     }
 
-    pub(crate) fn vera_commander_mut(
+    /// VERA AI's commander state, which the commander updates after a think.
+    pub fn vera_commander_mut(
         &mut self,
-    ) -> Option<&mut crate::sim::vera_commander::CommanderState> {
+    ) -> Option<&mut crate::sim::commander_state::CommanderState> {
         self.vera_commander.as_deref_mut()
     }
 
     /// The AI values this house reads: VERA AI's own where it plays VERA AI,
     /// else the match's rules.
-    pub(crate) fn ai_rules<'r>(
+    pub fn ai_rules<'r>(
         &self,
         rules: &'r crate::rules::ruleset::RuleSet,
     ) -> crate::rules::vera_ai::AiRules<'r> {
@@ -1868,7 +1894,7 @@ impl HouseState {
     /// thinks `array_index` frames on, wrapping at its `ThinkFrames=`
     /// ([`CommanderState::delay_first_think`]).
     ///
-    /// [`CommanderState::delay_first_think`]: crate::sim::vera_commander::CommanderState::delay_first_think
+    /// [`CommanderState::delay_first_think`]: crate::sim::commander_state::CommanderState::delay_first_think
     pub fn play_ai_profile(
         &mut self,
         profile: crate::rules::vera_ai::AiProfile,
@@ -1912,6 +1938,11 @@ impl HouseState {
 
     pub const fn civilians_evacuated(&self) -> bool {
         self.civilians_evacuated
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_civilians_evacuated_for_test(&mut self) {
+        self.mark_civilians_evacuated()
     }
 
     /// Fly::PlayfieldLatch4CD589..4CD58F only sets the passenger House's
@@ -2029,7 +2060,7 @@ impl HouseState {
         &self.enemy_search_timer
     }
 
-    pub const fn team_creation(&self) -> &crate::sim::ai_team_creation::HouseTeamCreation {
+    pub const fn team_creation(&self) -> &crate::sim::teams::HouseTeamCreation {
         &self.team_creation
     }
 
@@ -2464,11 +2495,21 @@ impl HouseState {
         self.super_weapon_targets.preferred_target
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_preferred_super_weapon_target_for_test(&mut self, cell: (u16, u16)) {
+        self.set_preferred_super_weapon_target(cell)
+    }
+
     /// House50DA00, reached by TAction1356E43E0. The action rejects an
     /// empty waypoint; this owner stores its packed cell without map clamps.
     /// Identity/controls: tools/spatial_oracle/trigger_superweapon_state.meta.json.
     pub(crate) fn set_preferred_super_weapon_target(&mut self, cell: (u16, u16)) {
         self.super_weapon_targets.preferred_target = cell;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_preferred_super_weapon_target_for_test(&mut self) {
+        self.clear_preferred_super_weapon_target()
     }
 
     /// House50DA10, reached by TAction1366E4440, copies the initialized
@@ -2891,6 +2932,11 @@ impl HouseState {
         self.spatial_threat_generation = self.spatial_threat_generation.wrapping_add(1);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spatial_threat_values_for_test(&self) -> &[i32] {
+        self.spatial_threat_values()
+    }
+
     pub(crate) fn spatial_threat_values(&self) -> &[i32] {
         self.spatial_threat.values()
     }
@@ -2985,6 +3031,20 @@ impl HouseState {
             .difficulty_value(&general.team_delays)
             .wrapping_add(Self::team_phase(general, array_index));
         self.team_creation.restart(frame, team_delay);
+    }
+
+    /// [`Self::set_difficulty`], as the scenario's House creation calls it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_difficulty_from_rules_for_test(
+        &mut self,
+        difficulty: HouseDifficulty,
+        general: &crate::rules::ruleset::GeneralRules,
+        country: crate::rules::ruleset::CountryDifficultyBiases,
+        policy: RulePolicy,
+        array_index: i32,
+        frame: i32,
+    ) {
+        self.set_difficulty(difficulty, general, country, policy, array_index, frame);
     }
 
     /// The seven gameplay multipliers. AI decision timers use the selected
@@ -4113,6 +4173,56 @@ mod difficulty_tests {
     use super::{HouseDifficulty, HouseState, NativeF64Bits};
 
     #[test]
+    fn the_bench_income_cut_keeps_the_rest_of_the_income() {
+        use crate::sim::house_state::BenchHandicap;
+        use crate::util::native_x87::NativeF32Bits;
+        let mult = NativeF32Bits::from_bits(1.0f32.to_bits());
+        let kept = |cut| {
+            f32::from_bits(
+                BenchHandicap {
+                    income_cut: cut,
+                    ..Default::default()
+                }
+                .income(mult)
+                .bits(),
+            )
+        };
+        assert_eq!(kept(0), 1.0);
+        assert!((kept(10) - 0.9).abs() < 1e-6);
+        assert_eq!(kept(100), 0.0);
+        assert_eq!(kept(250), 0.0, "a cut past 100 takes all");
+    }
+
+    #[test]
+    fn commander_expands_bases_is_gated_by_profile_and_ini() {
+        use crate::rules::vera_ai::AiProfile;
+        use crate::sim::arena_fixture::{clear_ground_ini, rival_arena};
+        use crate::sim::house_state::HouseDifficulty;
+
+        let rules_on = crate::rules::ruleset::RuleSet::from_ini(&clear_ground_ini(
+            "[Countries]\n0=Americans\n1=Russians\n[Americans]\nSide=GDI\n[Russians]\nSide=Nod\n",
+        ))
+        .unwrap();
+        let mut sim = rival_arena(&rules_on, 4);
+        let owner = sim.interner.get("Russians").unwrap();
+        {
+            let house = sim.houses.get_mut(&owner).unwrap();
+            house.set_difficulty_for_test(HouseDifficulty::Hard);
+            house.play_ai_profile(AiProfile::Vera, &rules_on, 0, 0);
+        }
+        assert!(sim.houses[&owner].commander_expands_bases(&rules_on));
+
+        sim.houses
+            .get_mut(&owner)
+            .unwrap()
+            .play_ai_profile(AiProfile::Original, &rules_on, 0, 0);
+        assert!(
+            !sim.houses[&owner].commander_expands_bases(&rules_on),
+            "Original AI must never enable commander_expands_bases"
+        );
+    }
+
+    #[test]
     fn campaign_can_admit_country_difficulty_biases() {
         use crate::rules::ruleset::{CountryDifficultyBiases, GeneralRules};
         use crate::sim::scenario_session::ScenarioGameMode;
@@ -4434,5 +4544,28 @@ mod produced_total_tests {
             house.produced_total(&rules, ObjectCategory::Vehicle, true),
             2
         );
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl HouseState {
+    /// [`Self::initialize_scenario_parameters`] for a fixture's house.
+    pub fn initialize_scenario_parameters_for_test(
+        &mut self,
+        read: crate::map::houses::ScenarioHouseParameters,
+        campaign_player_difficulty: Option<HouseDifficulty>,
+        general: Option<&crate::rules::ruleset::GeneralRules>,
+    ) {
+        self.initialize_scenario_parameters(read, campaign_player_difficulty, general)
+    }
+
+    /// The house's team-creation state for a fixture to stage.
+    pub fn team_creation_mut_for_test(&mut self) -> &mut crate::sim::teams::HouseTeamCreation {
+        self.team_creation_mut()
+    }
+
+    /// [`Self::set_ai_triggers_active`] for a fixture's house.
+    pub fn set_ai_triggers_active_for_test(&mut self, active: bool) {
+        self.set_ai_triggers_active(active)
     }
 }

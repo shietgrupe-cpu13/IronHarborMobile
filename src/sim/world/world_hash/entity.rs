@@ -243,11 +243,13 @@ pub(super) fn hash_entity_owed(
             b"phobos-shield-v1".hash(hasher);
             shield.hash(hasher);
         }
-        entity
-            .seldom
-            .wh_anim_remaining_creation_interval
-            .hash_state(hasher);
     }
+    // The Techno's shared animation interval decides a later detonation, so
+    // it is live state in every build even when no Phobos feature is compiled.
+    entity
+        .seldom
+        .wh_anim_remaining_creation_interval
+        .hash_state(hasher);
     // Phobos AutoDeath's countdown, owner-change latch and the
     // PassengerDeletion countdown all decide future deaths or damage.
     // Default timers and a clear latch add no bytes, as earlier streams.
@@ -1152,12 +1154,14 @@ pub(super) fn hash_entity_owed(
         || entity.fall_rate() != 0
         || entity.is_parachuted()
         || entity.was_dropped_as_bomb()
+        || entity.on_parachuted()
     {
         1u8.hash(hasher);
         entity.is_falling_down().hash(hasher);
         entity.fall_rate().hash(hasher);
         entity.is_parachuted().hash(hasher);
         entity.was_dropped_as_bomb().hash(hasher);
+        entity.on_parachuted().hash(hasher);
     } else {
         0u8.hash(hasher);
     }

@@ -7,9 +7,14 @@
 
 mod authored_health;
 mod construction;
+mod constructed_reveal;
+mod create_at;
+mod mcv_deploy;
 mod wall_unlimbo;
 pub(in crate::sim) use construction::TypeProjectionWrite;
 pub(crate) use construction::{CrushableFacts, MoverFacts, TypeFacts};
+pub(crate) use mcv_deploy::deploy_origin_from_unit_cell;
+use mcv_deploy::undeploy_unit_cell;
 
 use crate::sim::house_tracking::HouseTracking;
 use crate::sim::miner::{Miner, MinerConfig, miner_kind_for_object};
@@ -69,7 +74,7 @@ use crate::sim::power_system::PowerStates;
 use crate::sim::production;
 use crate::sim::projectile::ProjectileStore;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::trigger_runtime::attach_object_trigger_tag;
@@ -99,7 +104,7 @@ use crate::sim::world::world_spawn::construction::construct_resolved_runtime_tec
 use crate::sim::world::world_spawn::construction::construct_runtime_techno;
 use crate::util::fixed_math::SimFixed;
 pub use construction::entity_object_type;
-pub(crate) use construction::is_evacuation_civilian;
+pub(crate) use construction::{is_evacuation_civilian, structure_start_facing_applies};
 
 #[derive(Clone, Copy)]
 enum MapEntityOwner {
@@ -1100,7 +1105,7 @@ fn constructed_upgrade_host(
     object_placement_scope: &ObjectPlacementScope,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     map: &WorldMap,
     ares_firestorm: &FirestormHouses,
@@ -1938,7 +1943,7 @@ pub fn construct_object_limbo_at_height<'k>(
 impl Simulation {
     /// Retain the already selected Type::CreateInstance pointer through the
     /// same constructor/store/children/tracking transaction (Factory4C9C70).
-    pub(crate) fn construct_resolved_object_limbo_at_height<'k>(
+    pub fn construct_resolved_object_limbo_at_height<'k>(
         &mut self,
         obj: &ObjectType,
         owner: impl Into<InternKey<'k>>,
@@ -2048,7 +2053,7 @@ impl Simulation {
     /// Both coordinate and height-level callers use the same Unlimbo body.
     /// `ObjectClass::Unlimbo @ 0x005F4EC0`'s coordinate, put over Location `+0x9C` as the
     /// request its SetLocation (vt+0x1B4 at `0x005F4FA8`) stores.
-    pub(crate) fn reveal_constructed_object_at_coord_with_overlay_context(
+    pub fn reveal_constructed_object_at_coord_with_overlay_context(
         &mut self,
         stable_id: u64,
         coord: crate::sim::components::DriveCoord,
@@ -2170,160 +2175,6 @@ impl Simulation {
         Some(result)
     }
 
-    /// Infantry51DFF0 places its requested floor coordinate before the common
-    /// Object5F4F1B class query. Rejection retains the constructor-held pose
-    /// and facing; a successful Techno snaps facing before its idle callback.
-    fn reveal_constructed_object(
-        &mut self,
-        stable_id: u64,
-        requested_position: RevealPosition,
-        facing: u8,
-        placement: PlacementEvidence,
-        rules: &RuleSet,
-        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-        frame_effects: &mut FrameEffects<'_>,
-    ) -> Option<u64> {
-        if let Some(host) = constructed_upgrade_host(
-            self.playfield_bounds(),
-            &self.substrate.occupancy,
-            &self.substrate.raw_cell_occupation,
-            &self.substrate.entities,
-            &self.substrate.slave_managers,
-            &self.interner,
-            &self.terrain_objects,
-            &self.session,
-            &self.debug_tools,
-            &self.object_placement_scope,
-            &self.fog,
-            &self.house_alliances,
-            &self.team_script_vm,
-            &self.houses,
-            &self.map,
-            &self.ares_firestorm,
-            stable_id,
-            requested_position,
-            rules,
-            true,
-        ) {
-            let installed = host.is_some_and(|host| {
-                try_install_building_upgrade(
-                    &mut self.substrate,
-                    &mut self.interner,
-                    &mut self.building_upgrade_art_names,
-                    &mut self.terrain_objects,
-                    &self.ore_growth_config,
-                    &mut self.ore_growth_state,
-                    &self.session,
-                    &self.object_placement_scope,
-                    &mut self.scenario_rng,
-                    &mut self.native_unique_ids,
-                    &mut self.fog,
-                    &mut self.lifecycle_test_events,
-                    &mut self.sound_events,
-                    &mut self.projectiles,
-                    &mut self.waves,
-                    &mut self.houses,
-                    &mut self.expiry_listeners,
-                    &mut self.map,
-                    &mut self.dirty_cells,
-                    &mut self.power_states,
-                    &mut self.super_weapons,
-                    &mut self.alpha_shapes,
-                    stable_id,
-                    host,
-                    rules,
-                )
-            });
-            if installed {
-                self.uninit_with_context(
-                    stable_id,
-                    super::lifecycle::UninitContext::new(rules).with_effects(frame_effects),
-                );
-            }
-            return installed.then_some(stable_id);
-        }
-        if let Some(outcome) = self.unlimbo_constructed_wall(
-            stable_id,
-            requested_position,
-            rules,
-            overlay_registry,
-            frame_effects,
-            true,
-        ) {
-            return (outcome == RevealOutcome::Consumed).then_some(stable_id);
-        }
-        let is_infantry = self
-            .substrate
-            .entities
-            .get(stable_id)
-            .is_some_and(|entity| entity.category() == EntityCategory::Infantry);
-        let (requested_position, placement) = unlimbo_class_entry(
-            self.playfield_bounds(),
-            self.object_placement_scope_depth(),
-            &self.substrate.occupancy,
-            &self.substrate.raw_cell_occupation,
-            &mut self.substrate.entities,
-            &mut self.substrate.slave_managers,
-            &self.interner,
-            &self.terrain_objects,
-            &self.session,
-            &self.debug_tools,
-            &mut self.scenario_rng,
-            &self.fog,
-            &self.house_alliances,
-            &self.team_script_vm,
-            &self.houses,
-            self.map.path_grid.as_deref(),
-            self.map.resolved_terrain.as_ref(),
-            self.map.overlay_grid.as_ref(),
-            &self.ares_firestorm,
-            stable_id,
-            requested_position,
-            placement,
-            rules,
-        )?;
-        if placement == PlacementEvidence::RejectedEarly {
-            let _ = self.try_reveal_entity_with_context(
-                stable_id,
-                RevealRequest {
-                    position: requested_position,
-                    placement,
-                    logic_eligible: true,
-                },
-                super::lifecycle::UninitContext::new(rules).with_effects(frame_effects),
-            );
-            return None;
-        }
-
-        let outcome = self.try_reveal_entity_with_context(
-            stable_id,
-            RevealRequest {
-                position: requested_position,
-                placement,
-                logic_eligible: true,
-            },
-            super::lifecycle::UninitContext::new(rules)
-                .with_effects(frame_effects)
-                .with_unlimbo_facing(Some(facing)),
-        );
-        if !matches!(outcome, RevealOutcome::Revealed { .. }) {
-            return None;
-        }
-        if let Some(entity) = self.substrate.entities.get_mut(stable_id)
-            && is_infantry
-        {
-            // Infantry51E114 restores its class water sentinel after Foot.
-            entity.mission_leaf.reset_infantry_water_state();
-        }
-        Self::initialize_cloak_after_unlimbo(
-            &self.interner,
-            &self.session,
-            &mut self.substrate,
-            stable_id,
-            rules,
-        );
-        Some(stable_id)
-    }
 
     /// Building458A80 (virtual+490), shared by trigger creation/restoration.
     /// This is a clear-site transaction, not ordinary Unlimbo440580: it
@@ -2791,7 +2642,7 @@ impl Simulation {
     /// limbo. The stable ID and constructor RNG draw stay spent, while the
     /// transient store and its tracking are undone exactly once (the
     /// destructor's Remove_Tracking).
-    pub(crate) fn discard_constructed_limbo(
+    pub fn discard_constructed_limbo(
         &mut self,
         stable_id: u64,
         rules: &RuleSet,
@@ -2982,7 +2833,7 @@ impl Simulation {
             &self.object_placement_scope,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             &self.map,
             &self.ares_firestorm,
@@ -3057,7 +2908,7 @@ impl Simulation {
             &mut self.scenario_rng,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.path_grid.as_deref(),
             self.map.resolved_terrain.as_ref(),
@@ -3143,7 +2994,7 @@ pub(crate) fn unlimbo_class_entry(
     rng: &mut crate::sim::rng::SimRng,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     path_grid: Option<&PathGrid>,
     terrain: Option<&ResolvedTerrainGrid>,
@@ -3226,7 +3077,7 @@ fn constructor_unlimbo_placement(
     debug_tools: &DebugTools,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     resolved_terrain: Option<&ResolvedTerrainGrid>,
     overlays: Option<&OverlayGrid>,
@@ -3563,7 +3414,7 @@ impl Simulation {
             &mut self.house_alliances,
             &mut self.sound_events,
             &self.projectiles,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &mut self.houses,
             &mut self.reveal_viewers,
             &self.map,
@@ -3604,7 +3455,7 @@ pub(crate) fn refresh_ai_base_after_deploy(
     alliances: &mut HouseAlliances,
     sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
     projectiles: &ProjectileStore,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &mut Houses,
     reveal_viewers: &mut RevealViewers,
     map: &WorldMap,
@@ -4005,6 +3856,12 @@ impl Simulation {
         // ConstructionYard in a nonzero game mode. VERA preflights only the
         // directly indexed Recalc vectors before the destructive MCV removal.
         let policy = self.session.rule_policy();
+        let pre_deploy_con_yards = crate::sim::ai_base_building::con_yard_count(
+            &self.substrate.entities,
+            &self.interner,
+            rules,
+            owner_id,
+        );
         let recalc_context = self.houses.get(&owner_id).and_then(|house| {
             (is_construction_yard
                 && policy.uses_managed_ai_base()
@@ -4334,7 +4191,17 @@ impl Simulation {
             rules,
         );
         self.mission_spawned_entities = true;
-        if recalc_context.is_some() {
+        // Phobos `AISetBaseCenter=no` skips `0x7398D9..0x73992B` once the
+        // deploy leaves the owner with more than one Construction Yard:
+        // `NumConYards > 1` already counts the new yard, so one yard before
+        // the deploy is enough. The primary center,
+        // RefreshBuildOptionsAfterDeploy and the GatherWhenMCVDeploy hook at
+        // `0x739920` all stay unwritten.
+        let skip_base_center = rules.phobos()
+            && recalc_context.is_some()
+            && !rules.general.ai_set_base_center
+            && pre_deploy_con_yards > 0;
+        if recalc_context.is_some() && !skip_base_center {
             // The new Building's committed north-west anchor is the native
             // `+0x9C/+0xA0` source. This bounded write order is load-bearing:
             // primary center, then the shared AI half (Computer_Paranoid,
@@ -4360,7 +4227,7 @@ impl Simulation {
                 &mut self.house_alliances,
                 &mut self.sound_events,
                 &self.projectiles,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &mut self.houses,
                 &mut self.reveal_viewers,
                 &self.map,
@@ -4383,7 +4250,7 @@ impl Simulation {
                     &self.houses,
                     &self.ext_modules,
                     owner_id,
-                    vera20k_wasm_ext::DOMAIN_FORCES,
+                    vera20k_wasm_ext_abi::DOMAIN_FORCES,
                 )
             {
                 move_ground_forces_to_base(
@@ -4438,6 +4305,14 @@ impl Simulation {
         self.raise_module_event(rules, frame_effects, deployed);
         let birth = ModuleEvent::birth(new_sid, Some(stable_id));
         self.raise_module_event(rules, frame_effects, birth);
+        // Phobos `ShieldClass::SyncShieldToAnother` moves the MCV's shield
+        // onto the yard before the source unit is uninitialized.
+        self.sync_shield_to_another(
+            self.session.binary_frame() as i32,
+            stable_id,
+            new_sid,
+            rules,
+        );
         self.uninit_with_context(
             stable_id,
             super::UninitContext::new(rules).with_effects(frame_effects),
@@ -4642,6 +4517,9 @@ impl Simulation {
             })
             .map(|(id, _)| id)
             .collect();
+        // Phobos `ShieldClass::SyncShieldToAnother` moves the yard's shield
+        // onto the unit before the building is limbod.
+        self.sync_shield_to_another(self.session.binary_frame() as i32, sid, new_sid, rules);
         let _ = self.techno_limbo_with_context(
             sid,
             super::UninitContext::new(rules).with_effects(frame_effects),
@@ -4688,8 +4566,10 @@ impl Simulation {
             // (`0x004FF700`) feeds ShortGame's BaseUnit sum, so the defeat
             // gate (`HouseClass::Update` `0x004F8E92..0x004F8F77`) keeps the
             // empty house alive forever. Delete the phantom with the
-            // building. Native retains the limbo identity.
-            if rules.npatch_fixes() {
+            // building. Native retains the limbo identity. Fix Original
+            // Gameplay Bugs plays this half only: Ares's forced Put and lost
+            // refund above stay Ares's own (docs/en/original-bug-fixes.md).
+            if rules.deletes_refused_repack_unit() {
                 self.uninit_with_context(
                     new_sid,
                     super::UninitContext::new(rules).with_effects(frame_effects),
@@ -4917,64 +4797,6 @@ impl crate::sim::world::ObjectSubstrate {
         {
             entity.mission_leaf.set_building_ready_latch(1);
         }
-    }
-}
-
-/// Where a deploying unit's building lands, given the cell the unit is standing on.
-///
-/// gamemd takes a single step north-west, gated on the foundation being larger
-/// than 2 in either axis — the dimensions are read separately but only feed one
-/// OR, so a 3x3, a 4x4 and a 6x4 all get the same one-cell step and nothing is
-/// ever halved. The unit's cell is therefore NOT the footprint's centre for an
-/// even-sized building: a 4x4 Construction Yard puts it at local index (1,1),
-/// the north-west one of the four middle cells, leaving one cell of yard to the
-/// north-west and two to the south-east. That lopsidedness is authentic — it is
-/// what a 4x4 with a one-cell step has to look like.
-///
-/// Verified against gamemd 2026-08-05. See [`undeploy_unit_cell`] for the
-/// mirror; the two must stay inverses. Deploy adds the `(-1, -1)` step in
-/// wrapping 16-bit words (`0x00739460..0x007394BA`), so a unit on row or
-/// column 0 tests an origin off the map.
-pub(super) fn deploy_origin_from_unit_cell(
-    unit_rx: u16,
-    unit_ry: u16,
-    foundation: &crate::rules::foundation::Foundation,
-) -> (i16, i16) {
-    let (width, height) = foundation.dimensions();
-    let (x, y) = (unit_rx as i16, unit_ry as i16);
-    if width > 2 || height > 2 {
-        (x.wrapping_sub(1), y.wrapping_sub(1))
-    } else {
-        (x, y)
-    }
-}
-
-/// Where the unit reappears when a building undeploys, given the building's
-/// north-west footprint cell.
-///
-/// The exact mirror of [`deploy_origin_from_unit_cell`]: gamemd steps one cell
-/// south-east behind the same `> 2` foundation gate, so deploy-then-undeploy
-/// returns the vehicle to the cell it started on, for every foundation size.
-///
-/// This used to add `width / 2`, which is `+2` on the 4x4 Construction Yard
-/// against gamemd's `+1`. The two halves were not inverses, so every
-/// deploy/undeploy cycle walked the MCV one cell east and one cell south, and
-/// the error compounded across cycles until a redeploy could fail on terrain
-/// gamemd would never have put the vehicle on. The old name asserted the
-/// footprint had a centre cell; a 4x4 does not, and believing it did is what
-/// produced the wrong inverse.
-///
-/// Verified against gamemd 2026-08-05.
-fn undeploy_unit_cell(
-    origin_rx: u16,
-    origin_ry: u16,
-    foundation: &crate::rules::foundation::Foundation,
-) -> (u16, u16) {
-    let (width, height) = foundation.dimensions();
-    if width > 2 || height > 2 {
-        (origin_rx.saturating_add(1), origin_ry.saturating_add(1))
-    } else {
-        (origin_rx, origin_ry)
     }
 }
 

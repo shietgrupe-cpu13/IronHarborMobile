@@ -256,7 +256,10 @@ impl MapPictures {
             // timeout.
             let ended = super::helper_done_with_request()
                 || (started.elapsed() >= STARTUP_GRACE && super::helper_ended());
-            let drawn = request.output.exists();
+            // Decode it: a corrupt picture that could not be removed
+            // (`read_png`) is not a result and must not keep the map from
+            // being drawn again.
+            let drawn = super::read_png(&request.output).is_some();
             if !drawn && !ended && started.elapsed() < RUN_TIMEOUT {
                 return (Some(Instant::now() + POLL_INTERVAL), false);
             }
@@ -266,7 +269,7 @@ impl MapPictures {
             // A file that is not a usable picture is a failure, not a success:
             // otherwise the blank output would be requested again and again and
             // the preview box would stay black forever.
-            let picture_ok = drawn && super::read_png(&request.output).is_some();
+            let picture_ok = drawn;
             if picture_ok {
                 log::info!("The helper drew the picture of {}", request.map);
             } else {

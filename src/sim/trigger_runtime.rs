@@ -192,6 +192,12 @@ impl RuntimeAction {
         &self.entry
     }
 
+    /// Sets the authored entry's waypoint.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_waypoint_index_for_test(&mut self, waypoint: Option<u32>) {
+        self.entry.waypoint_index = waypoint;
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn reference_for_test(&self) -> Option<DefinitionReference> {
         self.reference
@@ -274,6 +280,11 @@ impl RuntimeEvent {
     #[cfg(any(test, feature = "test-support"))]
     pub fn condition_for_test(&self) -> &EventCondition {
         &self.condition
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retained_house_for_test(&self) -> Option<crate::sim::intern::InternedId> {
+        self.retained_house
     }
 }
 impl From<EventCondition> for RuntimeEvent {
@@ -375,15 +386,16 @@ mod module_triggers;
 mod trace;
 mod untriggered;
 
-pub(crate) use untriggered::{StockActionCall, StockReference, StockReferenceKind};
+pub use untriggered::{StockActionCall, StockReference, StockReferenceKind};
 
-pub(crate) use module_events::{
-    StockClass, StockInput, StockReading, stock_class, stock_poll_due, value_filters_actor_house,
-    value_names_house,
+pub use module_events::StockInput;
+pub use module_events::value_names_house;
+pub use module_events::{
+    StockClass, StockReading, stock_class, stock_poll_due, value_filters_actor_house,
 };
 pub use module_triggers::{
-    DeferredFiring, MAX_BACKLOG_RECORDS, MAX_QUEUED_RECORDS, MAX_RECORDS_PER_FRAME, ModuleTrigger,
-    ModuleTriggers, TriggerScope,
+    DeferredFiring, MAX_BACKLOG_RECORDS, MAX_DEFERRED, MAX_QUEUED_RECORDS, MAX_RECORDS_PER_FRAME,
+    ModuleTrigger, ModuleTriggers, ProductionAnswers, TriggerScope,
 };
 
 use crate::sim::entity_store::EntityStore;
@@ -406,7 +418,7 @@ pub use dispatch::tag_dispatch_trace_for_test;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use dispatch::trigger_local_is_set_for_test;
 pub(crate) use lifecycle::attach_object_trigger_tag;
-pub(crate) use lifecycle::attach_team_trigger_tag;
+pub use lifecycle::attach_team_trigger_tag;
 pub use lifecycle::classify_map_triggers;
 pub(crate) use lifecycle::delete_live_tag;
 #[cfg(test)]
@@ -419,17 +431,29 @@ pub use lifecycle::object_has_trigger_tag;
 #[cfg(test)]
 pub(crate) use lifecycle::retain_local_variables_for_fresh_load;
 pub(crate) use lifecycle::trigger_definitions_prepared;
-pub(crate) use lifecycle::trigger_difficulty;
+pub use lifecycle::trigger_difficulty;
 pub(crate) use lifecycle::validate_restored_trigger_runtime;
-pub(crate) use module_events::module_stock_event_holds;
+pub use module_events::module_stock_event_holds;
 #[cfg(any(test, feature = "dev-overlays"))]
 use trace::TriggerTrace;
 #[cfg(any(test, feature = "dev-overlays"))]
-pub(crate) use trace::trace_placement_refused;
-#[cfg(any(test, feature = "dev-overlays"))]
 pub use trace::{TraceTag, TriggerSpringRecord, TriggerTraceEvent};
-pub(crate) use untriggered::stock_definition;
-pub(crate) use untriggered::stock_team_type_name;
+
+pub use untriggered::stock_definition;
+pub use untriggered::stock_team_type_name;
+
+/// Record a reinforcement member the placement could not place; nothing
+/// where the trigger trace is not built.
+pub(crate) fn trace_placement_refused(
+    triggers: &mut TriggerRuntime,
+    binary_frame: u32,
+    cell: (i16, i16),
+) {
+    #[cfg(any(test, feature = "dev-overlays"))]
+    trace::trace_placement_refused(triggers, binary_frame, cell);
+    #[cfg(not(any(test, feature = "dev-overlays")))]
+    let _ = (triggers, binary_frame, cell);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct LiveTrigger {
@@ -457,6 +481,11 @@ impl LiveTrigger {
     pub fn enabled_for_test(&self) -> bool {
         self.enabled
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retained_house_for_test(&self) -> Option<crate::sim::intern::InternedId> {
+        self.retained_house
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -482,6 +511,11 @@ impl LiveTag {
     #[cfg(any(test, feature = "test-support"))]
     pub fn triggers_for_test(&self) -> &[usize] {
         &self.triggers
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refs_for_test(&self) -> i32 {
+        self.refs
     }
 }
 // The derived fold, but with the trigger list as 64-bit words on every
@@ -626,7 +660,7 @@ impl TriggerRuntime {
 
     /// `TeamTypeClass::Array[index]` (`0x00A8ECA4`) by ID, in constructor
     /// order. None past its end, where native reads out of bounds.
-    pub(crate) fn team_type_at(&self, index: usize) -> Option<&str> {
+    pub fn team_type_at(&self, index: usize) -> Option<&str> {
         self.definitions.team_types.get(index).map(String::as_str)
     }
 
@@ -763,7 +797,7 @@ impl TriggerRuntime {
     /// With client forwarding on it is also true for the kinds client
     /// modules receive as `SimEvent`.
     #[inline]
-    pub(crate) fn module_listens(&self, kind: i32) -> bool {
+    pub fn module_listens(&self, kind: i32) -> bool {
         self.module.listens(kind) || self.forwards_to_clients(kind)
     }
 
@@ -779,11 +813,13 @@ impl TriggerRuntime {
 
     /// Whether an event of `kind` goes to the client outbox.
     #[inline]
-    pub(crate) fn forwards_to_clients(&self, kind: i32) -> bool {
+    pub fn forwards_to_clients(&self, kind: i32) -> bool {
         self.client_forward && crate::sim::ext_modules::CLIENT_FORWARDED_EVENTS.contains(&kind)
     }
 
-    pub(crate) fn set_client_forwarding(&mut self, on: bool) {
+    /// Whether events of the forwarded kinds go to the client outbox: on
+    /// while client modules run.
+    pub fn set_client_forwarding(&mut self, on: bool) {
         self.client_forward = on;
     }
 
@@ -824,7 +860,8 @@ impl TriggerRuntime {
             checksum.fold_value(tag.type_index as u32);
             checksum.fold_value(u32::from(tag.pending));
         }
-        self.module.fold_match_checksum(checksum);
+        self.module
+            .fold_match_checksum(|value| checksum.fold_value(value));
     }
     pub fn tag(&self, index: usize) -> Option<&LiveTag> {
         self.tags.get(index)?.as_ref()
@@ -867,6 +904,66 @@ impl TriggerRuntime {
     #[cfg(any(test, feature = "test-support"))]
     pub fn dispatch_trace_mut_for_test(&mut self) -> &mut Vec<(usize, i32)> {
         &mut self.dispatch_trace
+    }
+
+    /// The TeamType ids the trigger definitions name, in registry order.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn team_types_for_test(&self) -> &[String] {
+        &self.definitions.team_types
+    }
+    /// The definitions' TeamType ids and the Tag each TeamType carries.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_team_types_for_test(&mut self, ids: Vec<String>, tags: Vec<Option<usize>>) {
+        self.definitions.team_types = ids;
+        self.definitions.team_tags = tags;
+    }
+    /// Empty trigger definitions, as before a scenario reads its own.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_definitions_for_test(&mut self) {
+        self.definitions = RuntimeDefinitions::default();
+    }
+    /// TeamType `id` in the definitions, registered when missing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn team_type_for_test(&mut self, id: &str) -> Option<usize> {
+        self.definitions.team_type(id)
+    }
+    /// TriggerType `id` in the definitions, registered when missing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trigger_type_for_test(&mut self, id: &str) -> Option<usize> {
+        self.definitions.trigger_type(id)
+    }
+    /// TagType `id` in the definitions, registered when missing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn tag_type_for_test(&mut self, id: &str) -> Option<usize> {
+        self.definitions.tag_type(id)
+    }
+    /// An authored action as the definitions read it, without EVA, sound or
+    /// theme tables.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn resolve_action_for_test(&mut self, entry: ActionEntry) -> RuntimeAction {
+        self.definitions.resolve_action_for_test(entry)
+    }
+    /// The house event `event` of TriggerType `trigger_type` retains.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_event_retained_house_for_test(
+        &mut self,
+        trigger_type: usize,
+        event: usize,
+        house: Option<crate::sim::intern::InternedId>,
+    ) {
+        self.definitions.trigger_types[trigger_type].events[event].retained_house = house;
+    }
+    /// The house live trigger `live` retains.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_trigger_retained_house_for_test(
+        &mut self,
+        live: usize,
+        house: Option<crate::sim::intern::InternedId>,
+    ) {
+        self.triggers[live]
+            .as_mut()
+            .expect("a live trigger")
+            .retained_house = house;
     }
     fn evaluate_event(
         &self,
@@ -1016,7 +1113,7 @@ pub(crate) enum AresEventSource {
 
 /// The two native TeamClass event23 broadcasts use opposite array walks.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TeamTagOrder {
+pub enum TeamTagOrder {
     Forward,
     Reverse,
 }
@@ -1029,6 +1126,52 @@ pub(crate) struct TriggerActionContext {
     live_index: Option<usize>,
     incoming_house: Option<crate::sim::intern::InternedId>,
     input: TagEventInput,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TriggerActionContext {
+    /// An action of live trigger `live_index` (none for an action no live
+    /// instance runs) on behalf of `incoming_house`, with no event input.
+    pub(crate) fn for_test(
+        live_index: Option<usize>,
+        incoming_house: Option<crate::sim::intern::InternedId>,
+    ) -> Self {
+        Self {
+            live_index,
+            incoming_house,
+            input: TagEventInput::default(),
+        }
+    }
+
+    /// The context a dispatch gives TriggerType `type_index`'s actions:
+    /// its owner as the incoming House, with no event input.
+    pub(crate) fn of_trigger_type_for_test(
+        world: &crate::sim::world::Simulation,
+        type_index: usize,
+        live_index: Option<usize>,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) -> Self {
+        dispatch::trigger_action_context(
+            world.interner(),
+            world.houses(),
+            world.trigger_runtime(),
+            type_index,
+            live_index,
+            TagEventInput::default(),
+            rules,
+        )
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TagEventInput {
+    /// An event of `kind` with no actor, source or cell.
+    pub(crate) fn of_kind_for_test(kind: i32) -> Self {
+        Self {
+            kind,
+            ..Self::default()
+        }
+    }
 }
 
 /// Scenario global variables: SetGlobal689670 rejects indices from 0x32.
@@ -1061,6 +1204,15 @@ impl TriggerRuntime {
             self.trace_refs(tag);
         }
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replace_trigger_tag_attachment_for_test(
+        &mut self,
+        attachment: TagAttachment,
+        tag: Option<usize>,
+    ) -> bool {
+        self.replace_trigger_tag_attachment(attachment, tag)
+    }
+
     fn replace_trigger_tag_attachment(
         &mut self,
         attachment: TagAttachment,
@@ -1097,7 +1249,7 @@ impl TriggerRuntime {
         // A module trigger binding goes with its object (RFC 0001 section 7).
         self.module.forget_object(object);
     }
-    pub(crate) fn attach_team_member_trigger_tag(&mut self, team: u64, object: u64) {
+    pub fn attach_team_member_trigger_tag(&mut self, team: u64, object: u64) {
         // AddMember6EA582..6EA587 skips attachment when Team+70 is NULL,
         // retaining an authored Object Tag. The B3/Passengers admission gate
         // belongs to the shared Team caller; Object5F5B50 owns references.
@@ -1420,12 +1572,12 @@ impl TriggerRuntime {
     }
 
     /// The tag attached to a cell, as its tag-storage index.
-    pub(crate) fn cell_tag(&self, cell: NativeCellIdentity) -> Option<usize> {
+    pub fn cell_tag(&self, cell: NativeCellIdentity) -> Option<usize> {
         self.cell_tags.get(&cell).copied()
     }
 
     /// The tag attached to an object, as its tag-storage index.
-    pub(crate) fn object_tag(&self, object: u64) -> Option<usize> {
+    pub fn object_tag(&self, object: u64) -> Option<usize> {
         self.attachments
             .get(&TagAttachment::Object(object))
             .copied()
@@ -1452,6 +1604,9 @@ mod ares;
 #[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_ares_tests.rs"]
 mod ares_tests;
+
+#[cfg(any(test, feature = "test-support"))] // shared with the crates above
+pub mod ingress_fixture;
 
 #[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_tests.rs"]
@@ -1492,10 +1647,6 @@ mod defense_target_tests;
 mod type_tech_level_tests;
 
 #[cfg(all(test, tests_sim_trigger))]
-#[path = "trigger_runtime_all_to_hunt_tests.rs"]
-mod all_to_hunt_tests;
-
-#[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_no_factories_tests.rs"]
 mod no_factories_tests;
 
@@ -1533,10 +1684,6 @@ mod group_wakeup_tests;
 #[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_wakeup_tests.rs"]
 mod wakeup_tests;
-
-#[cfg(all(test, tests_sim_trigger))]
-#[path = "trigger_runtime_chrono_reinforcement_tests.rs"]
-mod chrono_reinforcement_tests;
 
 #[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_lightning_tests.rs"]

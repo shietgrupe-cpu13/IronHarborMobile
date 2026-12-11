@@ -90,7 +90,7 @@ pub(crate) type LocalLooks = std::collections::BTreeMap<u64, LocalLook>;
 
 /// One object's draw record: its state under [`GameEntity`]'s names.
 #[derive(Clone, Debug)]
-pub(crate) struct ObjectRecord {
+pub struct ObjectRecord {
     id: u64,
     category: EntityCategory,
     type_ref: InternedId,
@@ -169,7 +169,7 @@ pub(crate) struct ObjectRecord {
     /// What placing it reads of the world.
     pub(crate) place: Place,
     /// What the local player sees of it.
-    pub(crate) seen: Seen,
+    pub seen: Seen,
     /// What its status strip reads (`ui_overlays`).
     pub(crate) hud: crate::app::presentation::ui_overlays::HudFacts,
     /// What modules change of its look and what their status
@@ -189,10 +189,18 @@ struct ModuleFacts {
     local_look: LocalLook,
     /// Captured only while the match has status templates.
     status: Option<StatusFacts>,
+    /// The live weapon slot an insignia's `WeaponN` selection reads.
+    current_weapon_number: i32,
+    /// A transport's cargo, which the passenger insignia and PipScale draw.
+    cargo: Option<Cargo>,
 }
 
 impl ModuleFacts {
     fn capture(entity: &GameEntity, at: &Capture<'_>, seen: Seen) -> Option<Box<Self>> {
+        let cargo = entity.passenger_role().cargo().map(|cargo| Cargo {
+            count: cargo.count(),
+            total_size: cargo.total_size(),
+        });
         let facts = Self {
             tint: entity.module_tint(),
             image: at
@@ -215,11 +223,15 @@ impl ModuleFacts {
                 .copied()
                 .unwrap_or_default(),
             status: at.status_amounts.then(|| StatusFacts::capture(entity, at)),
+            current_weapon_number: entity.current_weapon_number(),
+            cargo,
         };
         let plain = facts.tint.is_none()
             && facts.image.is_none()
             && facts.local_look == LocalLook::default()
-            && facts.status.is_none();
+            && facts.status.is_none()
+            && facts.current_weapon_number == 0
+            && facts.cargo.is_none();
         (!plain).then(|| Box::new(facts))
     }
 }
@@ -270,8 +282,6 @@ struct Answers {
     is_fully_deployed: bool,
     unit_deploying: bool,
     current_turret_index: i32,
-    #[cfg(feature = "phobos")]
-    current_weapon_number: i32,
     is_falling_down: bool,
     is_warped_out: bool,
     is_warping_in: bool,
@@ -285,7 +295,6 @@ struct Answers {
     building_online: bool,
     building_cloak_stage: u8,
     driver_killed: bool,
-    #[cfg(feature = "phobos")]
     is_power_plant_enhancer_active: bool,
     emp_remaining: i32,
     is_under_emp: bool,
@@ -310,8 +319,6 @@ impl Answers {
             is_fully_deployed: entity.is_fully_deployed(),
             unit_deploying: entity.unit_deploying(),
             current_turret_index: entity.current_turret_index(),
-            #[cfg(feature = "phobos")]
-            current_weapon_number: entity.current_weapon_number(),
             is_falling_down: entity.is_falling_down(),
             is_warped_out: entity.is_warped_out(),
             is_warping_in: entity.is_warping_in(),
@@ -324,7 +331,6 @@ impl Answers {
             building_online: entity.building_online(),
             building_cloak_stage: entity.building_cloak_stage(),
             driver_killed: entity.driver_killed(),
-            #[cfg(feature = "phobos")]
             is_power_plant_enhancer_active: entity.is_power_plant_enhancer_active(),
             emp_remaining: entity.emp_remaining(),
             is_under_emp: entity.is_under_emp(unit_death_counter),
@@ -695,9 +701,9 @@ impl Place {
 
 /// What the local player sees of an object.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Seen {
+pub struct Seen {
     /// `instances::observer_draw_context` for the local player.
-    pub(crate) observer: ObserverDrawContext,
+    pub observer: ObserverDrawContext,
     /// `GameEntity::visual_character`'s screen answer for that context.
     pub(crate) visual_character: u8,
     /// `GameEntity::is_disguised_to` the local player.
@@ -895,7 +901,7 @@ impl ObjectRecord {
         self.id
     }
 
-    pub(crate) fn category(&self) -> EntityCategory {
+    pub fn category(&self) -> EntityCategory {
         self.category
     }
 
@@ -923,11 +929,29 @@ impl ObjectRecord {
         self.body_facing.current(frame)
     }
 
-    pub(crate) fn is_object_alive(&self) -> bool {
+    /// Project a presentation object record into a diagnostic motion observation.
+    pub(crate) fn actor_motion_observation(
+        &self,
+        sim: &Simulation,
+    ) -> crate::app::match_diagnostics::ActorMotionObservation {
+        crate::app::match_diagnostics::ActorMotionObservation::from_parts(
+            sim.interner().resolve(self.type_ref()),
+            self.locomotor.as_ref().map(LocomotorView::active_kind),
+            self.locomotor.as_ref().and_then(LocomotorView::drive_track),
+            self.applied_fraction.bits(),
+            self.place.moving,
+            (
+                self.mission.current().raw(),
+                self.mission.queued().raw(),
+            ),
+        )
+    }
+
+    pub fn is_object_alive(&self) -> bool {
         self.lifecycle.object_alive()
     }
 
-    pub(crate) fn in_limbo(&self) -> bool {
+    pub fn in_limbo(&self) -> bool {
         self.lifecycle.in_limbo()
     }
 
@@ -943,9 +967,14 @@ impl ObjectRecord {
         self.answers.current_turret_index
     }
 
-    #[cfg(feature = "phobos")]
     pub(crate) fn current_weapon_number(&self) -> i32 {
-        self.answers.current_weapon_number
+        self.module
+            .as_ref()
+            .map_or(0, |facts| facts.current_weapon_number)
+    }
+
+    pub(crate) fn cargo(&self) -> Option<&Cargo> {
+        self.module.as_ref().and_then(|facts| facts.cargo.as_ref())
     }
 
     pub(crate) fn is_falling_down(&self) -> bool {
@@ -996,7 +1025,6 @@ impl ObjectRecord {
         self.answers.driver_killed
     }
 
-    #[cfg(feature = "phobos")]
     pub(crate) fn is_power_plant_enhancer_active(&self) -> bool {
         self.answers.is_power_plant_enhancer_active
     }
@@ -1252,41 +1280,27 @@ impl Tether {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PassengerRole {
     inside_transport: bool,
-    #[cfg(feature = "phobos")]
-    cargo: Option<Cargo>,
 }
 
 impl PassengerRole {
     fn of(role: &crate::sim::passenger::PassengerRole) -> Self {
         Self {
             inside_transport: role.is_inside_transport(),
-            #[cfg(feature = "phobos")]
-            cargo: role.cargo().map(|cargo| Cargo {
-                count: cargo.count(),
-                total_size: cargo.total_size(),
-            }),
         }
     }
 
     pub(crate) fn is_inside_transport(&self) -> bool {
         self.inside_transport
     }
-
-    #[cfg(feature = "phobos")]
-    pub(crate) fn cargo(&self) -> Option<&Cargo> {
-        self.cargo.as_ref()
-    }
 }
 
 /// A transport's `PassengerCargo` as drawing reads it.
-#[cfg(feature = "phobos")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cargo {
     count: u32,
     total_size: i32,
 }
 
-#[cfg(feature = "phobos")]
 impl Cargo {
     pub(crate) fn count(&self) -> u32 {
         self.count
@@ -1459,7 +1473,7 @@ impl Listed {
             listed.ids.push(object.id);
             listed
                 .spans
-                .push(crate::app::presentation::display_members::ScreenSpan::of(
+                .push(crate::app::presentation::display_members::screen_span_of(
                     object,
                 ));
             if object.category() == EntityCategory::Structure {
@@ -1476,7 +1490,7 @@ impl Listed {
 
 /// Every stored object's record, for one world state and local player.
 #[derive(Debug)]
-pub(crate) struct PresentationFrame {
+pub struct PresentationFrame {
     /// In ascending stable-id order.
     objects: Vec<ObjectRecord>,
     /// Each record's stable id, in the same order: what [`Self::object`]
@@ -1526,14 +1540,17 @@ pub(crate) struct PresentationFrame {
 impl PresentationFrame {
     /// Free the frame's 20,000 object records on the pool. The frame holds
     /// none of the match's resources, so a Rules write need not wait for it.
-    pub(crate) fn retire(self: Box<Self>) {
-        crate::sim::parallel::drop_on_pool(self);
+    /// Drop this frame on the worker pool when this is the last strong reference.
+    pub(crate) fn retire(self: std::sync::Arc<Self>) {
+        if let Ok(frame) = std::sync::Arc::try_unwrap(self) {
+            crate::sim::parallel::drop_on_pool(frame);
+        }
     }
 
     /// The records of `runtime`'s objects, as its local player (the
     /// scenario's current house) sees them, with the sidebar's answers for
     /// `sidebar_types`, placing buildings as gamemd draws them.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn capture(
         runtime: &SimRuntime,
         sidebar_types: &crate::app::sidebar_projection::SidebarTypes,
@@ -1656,7 +1673,7 @@ impl PresentationFrame {
         }
     }
 
-    pub(crate) fn object(&self, id: u64) -> Option<&ObjectRecord> {
+    pub fn object(&self, id: u64) -> Option<&ObjectRecord> {
         self.index
             .slot(&self.ids, id)
             .and_then(|slot| self.record_at(slot))
@@ -1678,7 +1695,7 @@ impl PresentationFrame {
 
     /// The Display members of `sim`, filed once for this frame's draws.
     /// `sim` is the world the frame was captured from.
-    pub(crate) fn display_members(
+    pub fn display_members(
         &self,
         sim: &Simulation,
     ) -> &crate::app::presentation::display_members::DisplayMembers {
@@ -1731,13 +1748,13 @@ impl PresentationFrame {
     }
 
     /// Every record, in stable-id order.
-    pub(crate) fn objects(&self) -> impl ExactSizeIterator<Item = &ObjectRecord> {
+    pub fn objects(&self) -> impl ExactSizeIterator<Item = &ObjectRecord> {
         self.objects.iter()
     }
 
     /// Every building's record, in stable-id order: the [`Self::objects`]
     /// whose category is Structure, found without reading the others.
-    pub(crate) fn structures(&self) -> impl ExactSizeIterator<Item = &ObjectRecord> {
+    pub fn structures(&self) -> impl ExactSizeIterator<Item = &ObjectRecord> {
         self.structures.iter().map(|&slot| &self.objects[slot])
     }
 
@@ -1765,17 +1782,17 @@ impl ObjectRecord {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl PresentationFrame {
     /// The frame of `sim` under `rules`, for a test that draws a world it
     /// built without a `SimHost`.
-    pub(crate) fn of_test(sim: &Simulation, rules: &crate::rules::ruleset::RuleSet) -> Self {
+    pub fn of_test(sim: &Simulation, rules: &crate::rules::ruleset::RuleSet) -> Self {
         Self::of_test_with_status_rows(sim, rules, false)
     }
 
     /// [`Self::of_test`], capturing VERA's Convenience Help rows when
     /// `status_rows`.
-    pub(crate) fn of_test_with_status_rows(
+    pub fn of_test_with_status_rows(
         sim: &Simulation,
         rules: &crate::rules::ruleset::RuleSet,
         status_rows: bool,

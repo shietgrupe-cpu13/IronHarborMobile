@@ -16,7 +16,7 @@ use super::{
     SHELL_DROPDOWN_DEPTH, SHELL_DROPDOWN_TEXT_DEPTH, SHELL_MODAL_PANEL_RGB,
 };
 use crate::app::frontend::shell_art::ShellArt;
-use crate::app::input::ime::ImeState;
+use crate::app::types::ImeState;
 use crate::app::maps::Maps;
 use crate::app::renderer_state::RendererState;
 use crate::app::strings::Strings;
@@ -322,8 +322,8 @@ pub(crate) fn push_skirmish_box(
 /// The window a Skirmish-family box centres in: the render size.
 pub(crate) fn render_size(renderer: &RendererState, screen: &GameScreen) -> (i32, i32) {
     (
-        renderer.render_width(screen) as i32,
-        renderer.render_height(screen) as i32,
+        renderer.window_chrome_width(screen) as i32,
+        renderer.window_chrome_height(screen) as i32,
     )
 }
 

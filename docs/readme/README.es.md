@@ -49,7 +49,9 @@ cambios que hagan avanzar VERA20K.
 Los mantenedores te ayudarán con la revisión, la integración y la fusión. Conservarás todo el
 mérito de tu contribución. Consulta [CONTRIBUTING.md](../../CONTRIBUTING.md) para los términos de contribución.
 
-Administradores: [Halvor Nikolai Rusten](https://github.com/hrusten), [风雨声](https://github.com/996666925), [Kironix](https://github.com/EncoreAlpha), [Randerion(HaoJun0823)](https://github.com/HaoJun0823), [libi](https://github.com/libi), [zzzzzzh123](https://github.com/zzzzzzh123), [八音盒](https://github.com/1372704087)
+Administradores: [Halvor Nikolai Rusten](https://github.com/hrusten), [Randerion(HaoJun0823)](https://github.com/HaoJun0823), [libi](https://github.com/libi), [Norrapat Nimmanee](https://github.com/icharge)
+
+Mantenedores: [风雨声](https://github.com/996666925), [Kironix](https://github.com/EncoreAlpha), [zzzzzzzh321](https://github.com/zzzzzzzh321), [八音盒](https://github.com/1372704087), [hathlife](https://github.com/hathlife), [IronShock](https://github.com/IronShock)
 
 Hablamos en [Discord](https://discord.gg/kmjRUn5m5F) y en el grupo de QQ (1097193563).
 
@@ -216,6 +218,7 @@ This product includes software developed by the [Kratos Authors](../en/kratos.md
 ## Documentación
 
 - [Atlas de documentación](https://yuriplanet.github.io/vera20k/atlas/): explora toda la documentación en el navegador por tema: jugabilidad, extensiones, compilación, reglas, interfaz y multijugador.
+- [Estadísticas del repositorio](https://yuriplanet.github.io/vera20k/stats/): líneas de Rust en 150 días, número de pruebas, uso de unsafe y objetivos de refactorización por subsistema.
 - [Vista previa en WebAssembly](../en/wasm.md): una compilación opcional para un jugador que se ejecuta en el navegador.
 - [Guía de modding](../en/modding.md): qué pueden hacer los mods y qué no, y en qué se diferencia VERA20K del juego original.
 - [Perfiles INI](../en/ini-roots.md): elegir los archivos de reglas, arte e IA.
@@ -226,3 +229,5 @@ This product includes software developed by the [Kratos Authors](../en/kratos.md
 - [Comparaciones con el original](../../tools/native_oracle.md): comparar el comportamiento con el juego original.
 
 Traducción de [README.md](../../README.md); mantenla al día con la versión en inglés.
+
+<a href="https://yuriplanet.github.io/vera20k/stats/"><img src="https://yuriplanet.github.io/vera20k/stats/repo-stats.svg" alt="Estadísticas del repositorio VERA20K: líneas de Rust en 150 días, pruebas automatizadas, crates, Rust seguro y deuda técnica" width="100%"></a>

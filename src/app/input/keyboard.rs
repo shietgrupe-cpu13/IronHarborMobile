@@ -22,270 +22,13 @@ use crate::ui::shell::keyboard::*;
 use crate::ui::shell::page::PageEvent;
 use crate::util::time::Instant;
 use vera20k_gui::{Prop, Value};
-use winit::event::{ElementState, KeyEvent, MouseButton};
-use winit::keyboard::{Key, KeyCode, KeyLocation, NamedKey};
+use winit::event::{KeyEvent, MouseButton};
+use winit::keyboard::{Key, NamedKey};
 #[cfg(not(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
     target_os = "android"
 )))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-
-/// A keyboard edge after the front-end/dialog admission gates. Both a window
-/// event and a literal-key production capture enter this same binding owner.
-pub(crate) struct InGameKeyEdge<'a> {
-    pub physical: KeyCode,
-    pub logical: &'a Key,
-    pub unmodified: &'a Key,
-    pub location: KeyLocation,
-    pub state: ElementState,
-    pub repeat: bool,
-    /// The characters the press types (WM_CHAR), for the chat edit.
-    pub text: Option<&'a str>,
-}
-
-/// VERA improvement (`[General] ClearHeldScrollKeysOnPause=`, default true)
-/// and NPatch (NPExt item 95, #2941): whether a key release clears held scroll
-/// key state even when the pause gate refuses the edge. Defaults to `true` when
-/// no rules are loaded yet; setting `ClearHeldScrollKeysOnPause=no` runs
-/// gamemd's path unchanged (unless `NPatch=yes`).
-fn should_clear_held_scroll_keys_on_pause(rules: Option<&crate::rules::ruleset::RuleSet>) -> bool {
-    rules.is_none_or(|rules| rules.npatch_fixes() || rules.general.clear_held_scroll_keys_on_pause)
-}
-
-pub(crate) fn in_game_key_edge(
-    state: &mut AppState,
-    edge: InGameKeyEdge<'_>,
-    paused_at_event: bool,
-) {
-    // Releases must clear custom scroll state even when chat or a pause owns
-    // the key. Forget its old direction before resolving a new press as well.
-    if state
-        .match_state
-        .input
-        .camera_scroll_keys
-        .release(edge.physical)
-    {
-        state.match_state.input.keys_held.remove(&edge.physical);
-    }
-    // The Formation Line key comes up whoever owns the edge, as above; so
-    // does the ferry's waypoint key.
-    if !edge.state.is_pressed() {
-        let rules_source = crate::app::shell_rules::RulesSource::of(
-            state.frontend.shell_route,
-            &state.frontend.screen,
-        );
-        crate::app::input::ferry::via_key_edge(
-            &mut state.match_state,
-            rules_source,
-            &state.shell_rules,
-            edge.physical,
-            false,
-        );
-        state
-            .match_state
-            .input
-            .formation_line
-            .release_key(edge.physical);
-    }
-    // VERA improvement (`[General] ClearHeldScrollKeysOnPause=`, default true)
-    // and NPatch (NPExt item 95, #2941): a release clears the held key even
-    // when the pause gate below refuses the edge, so a key held when the match
-    // is paused or detached cannot leave camera scroll running afterwards.
-    if should_clear_held_scroll_keys_on_pause(crate::app::shell_rules::active_rules(
-        crate::app::shell_rules::RulesSource::of(
-            state.frontend.shell_route,
-            &state.frontend.screen,
-        ),
-        &state.shell_rules,
-        &state.match_state.sim_runtime,
-    )) && !edge.state.is_pressed()
-    {
-        state.match_state.input.keys_held.remove(&edge.physical);
-        if let Some(scroll_key) = hotkeys::physical_scroll_key(edge.physical) {
-            state.match_state.input.keys_held.remove(&scroll_key);
-        }
-    }
-    // Native chat owns its edit keys before game-local chords or hotkeys.
-    if crate::app::input::chat::key_edge(state, &edge) {
-        if !edge.state.is_pressed() {
-            state.match_state.input.keys_held.remove(&edge.physical);
-            if let Some(scroll_key) = hotkeys::physical_scroll_key(edge.physical) {
-                state.match_state.input.keys_held.remove(&scroll_key);
-            }
-        }
-        return;
-    }
-    // Shared pause keeps network chat usable without admitting gameplay keys.
-    // Local modal/capture filtering has already happened in the window owner.
-    if !hotkeys::input_admitted_while_paused(paused_at_event, edge.logical) {
-        return;
-    }
-    let is_escape = matches!(edge.logical, Key::Named(NamedKey::Escape));
-    let locked = crate::app::input::campaign_input::is_locked(&state.match_state);
-    // Esc dismisses a client module's node before the game's own Escape
-    // (RFC 0001 section 10, `Dismiss`).
-    if is_escape
-        && edge.state.is_pressed()
-        && !edge.repeat
-        && !locked
-        && !paused_at_event
-        && crate::app::ui_modules::key_escape(state)
-    {
-        return;
-    }
-    let binding_key = hotkeys::binding_logical_key(edge.logical, edge.unmodified, edge.location);
-    let mut resolution = state.match_state.input.hotkey_bindings.resolve_event(
-        binding_key,
-        edge.location,
-        state.match_state.input.hotkey_modifiers,
-    );
-    // EncodeAndEnqueue54F200 admits Escape while A8ED9C is set and refuses
-    // other buffered keys. ProcessCommand55DF80 then falls back to Options
-    // for the Escape base key even if its ordinary binding cannot execute.
-    if locked && is_escape {
-        resolution = hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::Options);
-    }
-    // VERA ferry: while its drop click is armed, the Planning Mode key marks
-    // the clicks that add waypoints and does not open Planning Mode.
-    if state.match_state.input.ferry.armed()
-        && !locked
-        && !paused_at_event
-        && resolution == hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::PlanningMode)
-    {
-        if edge.state.is_pressed() {
-            let rules_source = crate::app::shell_rules::RulesSource::of(
-                state.frontend.shell_route,
-                &state.frontend.screen,
-            );
-            crate::app::input::ferry::via_key_edge(
-                &mut state.match_state,
-                rules_source,
-                &state.shell_rules,
-                edge.physical,
-                true,
-            );
-        }
-        return;
-    }
-    let owned_planning_release =
-        !edge.state.is_pressed() && state.match_state.input.planning.owns_key(edge.physical);
-    if owned_planning_release || !locked || is_escape {
-        let rules_source = crate::app::shell_rules::RulesSource::of(
-            state.frontend.shell_route,
-            &state.frontend.screen,
-        );
-        let planning_consumed = crate::app::input::planning_mode::key_edge(
-            &state.platform,
-            &state.renderer,
-            &state.diag,
-            &state.frontend,
-            &mut state.match_state,
-            rules_source,
-            &state.shell_rules,
-            &state.strings,
-            &state.settings,
-            resolution,
-            edge.physical,
-            edge.state,
-            edge.repeat,
-        );
-        let consumed = planning_consumed || {
-            let mut sounds = UiSounds::default();
-            let rules_source = crate::app::shell_rules::RulesSource::of(
-                state.frontend.shell_route,
-                &state.frontend.screen,
-            );
-            let consumed = crate::app::input::dispatch::handle_type_select_key_edge(
-                &state.platform,
-                &state.renderer,
-                &state.diag,
-                &state.frontend,
-                &mut state.match_state,
-                rules_source,
-                &state.shell_rules,
-                &state.strings,
-                &mut sounds,
-                &state.settings,
-                resolution,
-                edge.physical,
-                edge.state,
-                edge.repeat,
-            );
-            play_ui_sounds(
-                crate::app::shell_rules::active_rules(
-                    crate::app::shell_rules::RulesSource::of(
-                        state.frontend.shell_route,
-                        &state.frontend.screen,
-                    ),
-                    &state.shell_rules,
-                    &state.match_state.sim_runtime,
-                ),
-                state.process_assets.audio_catalog(),
-                &mut state.audio.sfx_player,
-                sounds,
-            );
-            consumed
-        };
-        // VERA formation line: its key is held, not run.
-        if edge.state.is_pressed()
-            && !consumed
-            && !locked
-            && !paused_at_event
-            && resolution
-                == hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::FormationLine)
-        {
-            state
-                .match_state
-                .input
-                .formation_line
-                .press_key(edge.physical);
-        }
-        if edge.state.is_pressed() && !edge.repeat && !consumed {
-            crate::app::input::dispatch::handle_hotkey_pressed(state, resolution, edge.physical);
-        }
-    }
-    // A key no game hotkey holds goes to the client modules' hotkeys: game
-    // hotkeys win (RFC 0001 section 10).
-    if edge.state.is_pressed()
-        && !edge.repeat
-        && !locked
-        && !paused_at_event
-        && resolution == hotkeys::HotkeyResolution::Unhandled
-    {
-        let modifiers = state.match_state.input.hotkey_modifiers;
-        crate::app::ui_modules::key_unused(state, binding_key, edge.location, modifiers);
-    }
-    // Paused capture changes no held-key state, even on the closing Escape.
-    if paused_at_event {
-        return;
-    }
-    if edge.state.is_pressed() {
-        if let Some(scroll_key) = hotkeys::camera_command_key(resolution)
-            && !locked
-        {
-            state
-                .match_state
-                .input
-                .camera_scroll_keys
-                .press(edge.physical, scroll_key);
-            state.match_state.input.keys_held.insert(edge.physical);
-        } else if let Some(scroll_key) = hotkeys::fallback_scroll_key(resolution)
-            && !locked
-        {
-            state.match_state.input.keys_held.insert(scroll_key);
-        } else if hotkeys::physical_scroll_key(edge.physical).is_none() {
-            state.match_state.input.keys_held.insert(edge.physical);
-        }
-    } else {
-        // Release clears an admitted scroll flag even after a binding/NumLock change.
-        state.match_state.input.keys_held.remove(&edge.physical);
-        if let Some(scroll_key) = hotkeys::fallback_scroll_key(resolution)
-            .or_else(|| hotkeys::physical_scroll_key(edge.physical))
-        {
-            state.match_state.input.keys_held.remove(&scroll_key);
-        }
-    }
-}
 
 pub(crate) fn layout(
     platform: &PlatformState,
@@ -511,13 +254,13 @@ pub(crate) fn open(
     // Phobos registers `FireTacticalSW1..10` and `ToggleSWSidebar` only when
     // their rules switches are on, so the page does not list them otherwise.
     let sw_sidebar_globals =
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime)
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules())
             .filter(|rules| rules.phobos())
             .map(|rules| rules.sw_sidebar);
     // Ares registers its commands at startup (hook 0x533058); VERA lists them
     // for a game Ares plays.
     let ares =
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime)
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules())
             .is_some_and(crate::rules::ruleset::RuleSet::ares);
     let commands = registered_commands()
         .iter()
@@ -574,7 +317,7 @@ fn reload(
     } else {
         crate::app::persistence::keyboard::reload(config.paths.settings_dir(), archive)
     };
-    crate::app::ui_modules::rebind_game_keys(match_state);
+    crate::app::ui_modules::rebind_game_keys(&mut match_state.ui_modules, &match_state.input);
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyboardExit {
@@ -787,7 +530,10 @@ fn activate(state: &mut AppState, id: KeyboardButton) {
             dialog.captured = 0;
             dialog.current_owner_visible = false;
             // Module hotkeys yield to the new binding (RFC 0001 section 10).
-            crate::app::ui_modules::rebind_game_keys(&mut state.match_state);
+            crate::app::ui_modules::rebind_game_keys(
+                &mut state.match_state.ui_modules,
+                &state.match_state.input,
+            );
         }
     }
 }
@@ -803,7 +549,7 @@ fn apply(state: &mut AppState, events: Vec<PageEvent>) {
                 &state.frontend.screen,
             ),
             &state.shell_rules,
-            &state.match_state.sim_runtime,
+            state.match_state.sim_runtime.rules(),
         ),
         state.process_assets.audio_catalog(),
         &mut state.audio.sfx_player,
@@ -854,7 +600,7 @@ fn pointer(state: &mut AppState, down: Option<bool>) {
             &state.frontend.screen,
         ),
         &state.shell_rules,
-        &state.match_state.sim_runtime,
+        state.match_state.sim_runtime.rules(),
     );
     let Some((layout, (x, y))) = layout_and_pointer(
         &state.platform,
@@ -906,7 +652,7 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) {
             &state.frontend.screen,
         ),
         &state.shell_rules,
-        &state.match_state.sim_runtime,
+        state.match_state.sim_runtime.rules(),
     );
     let Some((layout, (x, y))) = layout_and_pointer(
         &state.platform,
@@ -1037,60 +783,7 @@ fn capture_key(before: u16, vk: u16, modifiers: u16, pressed: bool, extended: bo
     }
 }
 
-#[cfg(windows)]
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
-    fn GetKeyNameTextW(parameter: i32, buffer: *mut u16, size: i32) -> i32;
-}
-fn virtual_key_name(vk: u16) -> String {
-    #[cfg(windows)]
-    {
-        let mut buffer = [0u16; 32];
-        // SAFETY: read-only platform lookup, valid fixed UTF16 buffer and size.
-        let length = unsafe {
-            let scan = MapVirtualKeyW(u32::from(vk), 0);
-            GetKeyNameTextW(((scan << 16) | 0x02000001) as i32, buffer.as_mut_ptr(), 32)
-        };
-        String::from_utf16_lossy(&buffer[..length.max(0) as usize])
-    }
-    // VERA: Windows names its keys in its own language; elsewhere VERA's
-    // language files name them.
-    #[cfg(not(windows))]
-    {
-        use crate::i18n::tr;
-        match vk {
-            0 => String::new(),
-            0x0d => tr("VERA:KeyEnter"),
-            16 => tr("VERA:KeyShift"),
-            17 => tr("VERA:KeyCtrl"),
-            18 => tr("VERA:KeyAlt"),
-            0x13 => tr("VERA:KeyPause"),
-            0x14 => tr("VERA:KeyCapsLock"),
-            0x1b => tr("VERA:KeyEsc"),
-            0x20 => tr("VERA:KeySpace"),
-            0x2c => tr("VERA:KeyPrintScreen"),
-            0x90 => tr("VERA:KeyNumLock"),
-            0x30..=0x5a => char::from_u32(u32::from(vk)).unwrap().to_string(),
-            0x70..=0x87 => format!("F{}", vk - 0x6f),
-            _ => hotkeys::portable_oem_key_name(vk)
-                .map_or_else(|| format!("{vk}"), |text| text.to_string()),
-        }
-    }
-}
-/// Original61EF70: Alt,Ctrl,Shift names joined by literal '+', then low-byteVK.
-/// No CSF 'None' placeholder; an empty native key name produces an empty caption.
-pub(crate) fn key_name(encoded: u16) -> String {
-    let mut output = String::new();
-    for (mask, vk) in [(0x400, 18), (0x200, 17), (0x100, 16)] {
-        if encoded & mask != 0 {
-            output.push_str(&virtual_key_name(vk));
-            output.push('+');
-        }
-    }
-    output.push_str(&virtual_key_name(encoded & 0xff));
-    output
-}
+pub(crate) use hotkeys::key_name;
 
 #[cfg(all(test, tests_app_input_d_z))]
 mod tests {
@@ -1176,26 +869,5 @@ mod tests {
                 "up VK{vk}"
             );
         }
-    }
-
-    #[test]
-    fn clear_held_scroll_keys_on_pause_switch_honors_default_no_and_npatch() {
-        use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
-
-        assert!(
-            should_clear_held_scroll_keys_on_pause(None),
-            "no active rules defaults to clearing held scroll keys on pause"
-        );
-        let default_rules = RuleSet::from_ini(&IniFile::from_str("[General]\n")).unwrap();
-        assert!(should_clear_held_scroll_keys_on_pause(Some(&default_rules)));
-
-        let mut stock_rules = RuleSet::from_ini(&IniFile::from_str(
-            "[General]\nClearHeldScrollKeysOnPause=no\n",
-        ))
-        .unwrap();
-        assert!(!should_clear_held_scroll_keys_on_pause(Some(&stock_rules)));
-
-        stock_rules.set_npatch_fixes_for_test(true);
-        assert!(should_clear_held_scroll_keys_on_pause(Some(&stock_rules)));
     }
 }

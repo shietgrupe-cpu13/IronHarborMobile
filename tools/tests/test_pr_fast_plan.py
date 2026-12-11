@@ -396,9 +396,38 @@ class TestPrFastPlan(unittest.TestCase):
         )
         self.assertEqual(
             {run.package: run.groups for run in plan.crate_runs},
-            {'vera20k-rules': ('rules-o-z',), 'vera20k-headless': ('rules-in-core',)},
+            {
+                'vera20k-rules': ('rules-o-z',),
+                'vera20k-headless': ('rules-in-core',),
+                'vera20k-app-input': ('app-input-a-c',),
+            },
         )
         self.assertEqual(plan.client_groups, ('app-input-a-c',))
+
+    def test_real_repo_input_and_presentation_edit_keeps_focused_client_groups(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT,
+            ['src/app/input/camera.rs', 'src/app/presentation/unit_motion.rs'],
+        )
+        self.assertEqual(
+            {run.package: run.groups for run in plan.crate_runs},
+            {
+                'vera20k-app-input': ('app-input-a-c',),
+                'vera20k-app-presentation': ('app-presentation',),
+            },
+        )
+        self.assertEqual(plan.client_groups, ('app-input-a-c', 'app-input-d-z'))
+
+    def test_real_repo_presentation_only_edit_runs_root_host_integration_groups(self):
+        plan = pr_fast_plan.plan_for_files(
+            REPO_ROOT,
+            ['src/app/sidebar_projection.rs', 'src/app/input/chrome_input.rs'],
+        )
+        self.assertEqual(
+            {run.package: run.groups for run in plan.crate_runs},
+            {'vera20k-app-presentation': ('app-presentation-chrome',)},
+        )
+        self.assertEqual(plan.client_groups, ('app', 'app-input-d-z'))
 
     def test_real_repo_rules_change_also_runs_the_rules_tests_that_need_the_engine(self):
         plan = pr_fast_plan.plan_for_files(REPO_ROOT, ['src/rules/process_owner.rs'])
@@ -446,8 +475,11 @@ class TestPrFastPlan(unittest.TestCase):
             ('src/net/lockstep.rs', {'vera20k-net': ('net',)}),
             ('src/skirmish_launch/mod.rs', {'vera20k-skirmish-launch': ('skirmish-launch',)}),
             ('src/play_cli/mod.rs', {'vera20k-play-cli': ('play-cli',)}),
-            ('src/headless_scenario/mod.rs', {'vera20k-headless': ('scenario',)}),
-            ('src/sim_in_headless/world/ice_tests.rs', {'vera20k-headless': ('sim-headless-world',)}),
+            ('src/headless_scenario/mod.rs', {'vera20k-headless': ('vera-ai',)}),
+            ('src/headless_scenario/ext_module_tests/ext_modules_bot_tests.rs',
+             {'vera20k-headless': ('sim-ext-modules',)}),
+            ('src/sim/headless_scenario/mod.rs', {'vera20k-sim': ('scenario',)}),
+            ('src/sim/scenario_tests/world/ice_tests.rs', {'vera20k-sim': ('sim-headless-world',)}),
         )
         for path, expected in cases:
             with self.subTest(path=path):

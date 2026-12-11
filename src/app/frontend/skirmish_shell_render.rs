@@ -4,7 +4,7 @@
 //! `GameScreen::MainMenu` branch in the app facade small.
 
 use crate::app::frontend::state::FrontendState;
-use crate::app::input::ime::ImeState;
+use crate::app::types::ImeState;
 use crate::app::maps::Maps;
 use crate::ui::shell::controller::DialogController;
 
@@ -12,6 +12,7 @@ mod chrome;
 mod controls;
 mod draw_order;
 mod game_options;
+mod superweapons;
 pub(crate) mod gui_paint;
 #[cfg(test)]
 use draw_order::{
@@ -404,7 +405,7 @@ pub(crate) fn render_skirmish_shell(
     destination: &wgpu::Texture,
 ) -> anyhow::Result<SkirmishShellAction> {
     let color = state.renderer.shell_surface_presenter.source_render_view();
-    let depth = state.renderer.depth_target.view().clone();
+    let depth = state.renderer.depth_target.surface_view().clone();
     let action = render_skirmish_shell_to_target(
         state,
         encoder,
@@ -447,13 +448,16 @@ pub(crate) fn render_skirmish_shell_to_target(
     }
     crate::app::frontend::shell_layout::sync_skirmish_wide(
         &state.renderer,
-        &mut state.frontend,
+        &state.frontend.screen,
+        state.frontend.shell_route,
+        &mut state.frontend.skirmish_shell_state,
         &state.maps,
         &state.settings,
     );
     let layout = crate::app::frontend::shell_layout::skirmish_layout(
         &state.renderer,
-        &state.frontend,
+        &state.frontend.screen,
+        &state.frontend.skirmish_shell_state,
         &state.maps,
     );
     let choose_map_layout = state
@@ -464,7 +468,9 @@ pub(crate) fn render_skirmish_shell_to_target(
         .map(|_| {
             crate::app::frontend::shell_layout::choose_map_layout(
                 &state.renderer,
-                &state.frontend,
+                &state.frontend.screen,
+                state.frontend.shell_route,
+                &state.frontend.skirmish_shell_state,
             )
         });
     // `0x105` and the seed browser each replace the page beneath them, and both
@@ -478,7 +484,9 @@ pub(crate) fn render_skirmish_shell_to_target(
         .map(|browser| {
             crate::app::frontend::shell_layout::saved_seed_layout(
                 &state.renderer,
-                &state.frontend,
+                &state.frontend.screen,
+                state.frontend.shell_route,
+                &state.frontend.skirmish_shell_state,
                 browser.mode,
             )
         });
@@ -490,7 +498,9 @@ pub(crate) fn render_skirmish_shell_to_target(
         .map(|_| {
             crate::app::frontend::shell_layout::setups_layout(
                 &state.renderer,
-                &state.frontend,
+                &state.frontend.screen,
+                state.frontend.shell_route,
+                &state.frontend.skirmish_shell_state,
             )
         });
     let setup_layout = state
@@ -501,7 +511,9 @@ pub(crate) fn render_skirmish_shell_to_target(
         .map(|_| {
             crate::app::frontend::shell_layout::random_map_setup_layout(
                 &state.renderer,
-                &state.frontend,
+                &state.frontend.screen,
+                state.frontend.shell_route,
+                &state.frontend.skirmish_shell_state,
             )
         });
     let validation = state.frontend.skirmish_shell_state.validation_modal.clone();
@@ -608,8 +620,8 @@ pub(crate) fn render_skirmish_shell_to_target(
         .and_then(|index| state.maps.catalog().shell_maps().get(index));
     // Read the picture's run here, while only the catalog is borrowed: the
     // page paints and mutates its own state before the text is collected.
-    // Only Android's black box says what it waits for, as its helper waits for
-    // the page's entrance before it starts; elsewhere the box stays plain.
+    // Only Android's box says what it waits for, as its helper waits for the
+    // page's entrance before it starts; elsewhere the box stays plain.
     let hd_picture_pending = cfg!(target_os = "android")
         && preview::selected_record_file_name(&state.frontend, &state.maps)
             .is_some_and(|name| crate::app::map_picture::drawing_map(state.maps.pictures(), name));
@@ -728,7 +740,7 @@ pub(crate) fn render_skirmish_shell_to_target(
                     &state.frontend.screen,
                 ),
                 &state.shell_rules,
-                &state.match_state.sim_runtime,
+                state.match_state.sim_runtime.rules(),
             );
             crate::app::App::sync_skirmish_page(
                 &state.renderer,
@@ -766,7 +778,7 @@ pub(crate) fn render_skirmish_shell_to_target(
                 &state.frontend.screen,
             ),
             &state.shell_rules,
-            &state.match_state.sim_runtime,
+            state.match_state.sim_runtime.rules(),
         );
         let labels = skirmish_labels(&state.frontend, &state.maps, rules, &state.strings);
         let menu_rows = |id: i32| {
@@ -807,7 +819,7 @@ pub(crate) fn render_skirmish_shell_to_target(
                 &state.frontend.screen,
             ),
             &state.shell_rules,
-            &state.match_state.sim_runtime,
+            state.match_state.sim_runtime.rules(),
         );
         gui_paint::paint_gui_with(
             &state.platform.ime,
@@ -837,7 +849,7 @@ pub(crate) fn render_skirmish_shell_to_target(
                     &state.frontend.screen,
                 ),
                 &state.shell_rules,
-                &state.match_state.sim_runtime,
+                state.match_state.sim_runtime.rules(),
             );
             saved_games::seed_browser_paint(
                 &state.platform.ime,
@@ -861,7 +873,7 @@ pub(crate) fn render_skirmish_shell_to_target(
                         &state.frontend.screen,
                     ),
                     &state.shell_rules,
-                    &state.match_state.sim_runtime,
+                    state.match_state.sim_runtime.rules(),
                 );
                 text::random_map_paint(
                     &state.platform.ime,
@@ -883,7 +895,7 @@ pub(crate) fn render_skirmish_shell_to_target(
                         &state.frontend.screen,
                     ),
                     &state.shell_rules,
-                    &state.match_state.sim_runtime,
+                    state.match_state.sim_runtime.rules(),
                 );
                 text::choose_map_paint(
                     &state.platform.ime,
@@ -911,7 +923,7 @@ pub(crate) fn render_skirmish_shell_to_target(
                         &state.frontend.screen,
                     ),
                     &state.shell_rules,
-                    &state.match_state.sim_runtime,
+                    state.match_state.sim_runtime.rules(),
                 );
                 saved_games::seed_browser_paint(
                     &state.platform.ime,
@@ -950,7 +962,7 @@ pub(crate) fn render_skirmish_shell_to_target(
                         &state.frontend.screen,
                     ),
                     &state.shell_rules,
-                    &state.match_state.sim_runtime,
+                    state.match_state.sim_runtime.rules(),
                 );
                 shell_box::skirmish_box(
                     &state.platform.ime,
@@ -978,7 +990,7 @@ pub(crate) fn render_skirmish_shell_to_target(
                     &state.frontend.screen,
                 ),
                 &state.shell_rules,
-                &state.match_state.sim_runtime,
+                state.match_state.sim_runtime.rules(),
             );
             shell_box::choose_map_prompt_box(
                 &state.platform.ime,
@@ -1096,7 +1108,7 @@ pub(crate) fn render_skirmish_shell_to_target(
                 &state.frontend.screen,
             ),
             &state.shell_rules,
-            &state.match_state.sim_runtime,
+            state.match_state.sim_runtime.rules(),
         );
         game_options::push_game_options_box(
             &mut dropdown_instances,
@@ -1110,6 +1122,19 @@ pub(crate) fn render_skirmish_shell_to_target(
             &state.strings,
             atlas,
             &crate::ui::skirmish_shell::game_options::GameOptionsLayout::over(&layout),
+        );
+        superweapons::push_superweapon_box(
+            &mut dropdown_instances,
+            &mut dropdown_text_draws,
+            &state.platform.ime,
+            &state.renderer.bit_font,
+            &state.shell_art,
+            state.frontend.skirmish_shell_state.superweapons.as_ref(),
+            &mut state.dialogs,
+            rules,
+            &state.strings,
+            atlas,
+            &crate::ui::skirmish_shell::superweapons::SuperweaponLayout::over(&layout),
         );
     }
     let parent_statics = if parent_showing {
@@ -1158,8 +1183,12 @@ pub(crate) fn render_skirmish_shell_to_target(
         .create_instance_buffer(&state.renderer.gpu, &marker_label_instances);
     state.renderer.batch_renderer.update_camera(
         &state.renderer.gpu,
-        state.renderer.render_width(&state.frontend.screen) as f32,
-        state.renderer.render_height(&state.frontend.screen) as f32,
+        state
+            .renderer
+            .window_chrome_width(&state.frontend.screen) as f32,
+        state
+            .renderer
+            .window_chrome_height(&state.frontend.screen) as f32,
         0.0,
         0.0,
         1.0,
@@ -1200,7 +1229,7 @@ pub(crate) fn render_skirmish_shell_to_target(
         state.frontend.shell_route,
         &state.frontend.screen,
     );
-    let cursor_instances: Vec<SpriteInstance> = crate::app::frontend::shell_pass::software_cursor(
+    let cursor_instances: Vec<SpriteInstance> = crate::app::frontend::shell_cursor::software_cursor(
         &mut state.platform,
         &state.renderer,
         &state.shell_art,
@@ -1306,7 +1335,7 @@ pub(crate) fn render_skirmish_shell_to_target(
             *count,
         );
     }
-    let target = state.renderer.render_size(&state.frontend.screen);
+    let target = state.renderer.window_chrome_size(&state.frontend.screen);
     crate::render::shell_text::draw_clipped(
         &mut pass,
         &state.renderer.batch_renderer,

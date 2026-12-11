@@ -79,13 +79,13 @@ pub(crate) fn render_pause_menu_shell<R>(
             crate::app::shell_rules::active_rules(
                 rules_source,
                 shell_rules,
-                &match_state.sim_runtime,
+                match_state.sim_runtime.rules(),
             ),
             settings,
         );
         let (ime, bit_font) = (&platform.ime, &renderer.bit_font);
-        let ui = &match_state.match_presentation.dialog_ui;
-        let pause = &match_state.match_presentation.internet_pause;
+        let ui = match_state.match_presentation.dialog_ui();
+        let pause = match_state.menus.internet_pause();
         let shared_pause = crate::app::input::pause_menu::multiplayer_control(match_state)
             .map(|control| control.caption);
         let slot = |ids: [u16; 2], id: u16| -> Option<InternetSlider> {
@@ -120,6 +120,7 @@ pub(crate) fn render_pause_menu_shell<R>(
                 FOOTER => Some(
                     match crate::app::input::pause_menu::hovered_help(
                         &match_state.match_presentation,
+                        &match_state.menus,
                     ) {
                         Some(key) => caption((key, "")),
                         None => caption(PAUSE_MENU_FOOTER.caption()),
@@ -148,7 +149,7 @@ pub(crate) fn render_pause_menu_shell<R>(
             crate::app::shell_rules::active_rules(
                 rules_source,
                 shell_rules,
-                &match_state.sim_runtime,
+                match_state.sim_runtime.rules(),
             ),
             strings,
             ui,
@@ -163,14 +164,14 @@ pub(crate) fn render_pause_menu_shell<R>(
             crate::app::shell_rules::active_rules(
                 rules_source,
                 shell_rules,
-                &match_state.sim_runtime,
+                match_state.sim_runtime.rules(),
             ),
             strings,
             ui,
             &[TITLE, FOOTER],
             style,
         );
-        let page = match_state.match_presentation.options_page.as_ref();
+        let page = match_state.menus.options_page();
         if let (Some(page_layout), Some(page)) = (&page_layout, page) {
             // The page's sidebar buttons, Options or the Options column, are the
             // menu's own buttons, on this side's art; the page that shows is
@@ -187,7 +188,7 @@ pub(crate) fn render_pause_menu_shell<R>(
                 crate::app::shell_rules::active_rules(
                     rules_source,
                     shell_rules,
-                    &match_state.sim_runtime,
+                    match_state.sim_runtime.rules(),
                 ),
                 strings,
                 &page.dialog,
@@ -223,7 +224,7 @@ pub(crate) fn render_pause_menu_shell<R>(
                 crate::app::shell_rules::active_rules(
                     rules_source,
                     shell_rules,
-                    &match_state.sim_runtime,
+                    match_state.sim_runtime.rules(),
                 ),
                 strings,
                 ui,

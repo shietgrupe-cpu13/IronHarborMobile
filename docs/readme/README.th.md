@@ -46,7 +46,9 @@ VERA20K สร้างโดยเกมเมอร์ เพื่อเก�
 
 ผู้ดูแลโครงการจะช่วยในการรีวิว การผสานรวม และการเมิร์จ คุณจะได้รับเครดิตเต็มที่สำหรับผลงานของคุณ ดูเงื่อนไขการร่วมพัฒนาได้ที่ [CONTRIBUTING.md](../../CONTRIBUTING.md)
 
-ผู้ดูแล: [Halvor Nikolai Rusten](https://github.com/hrusten), [风雨声](https://github.com/996666925), [Kironix](https://github.com/EncoreAlpha), [Randerion(HaoJun0823)](https://github.com/HaoJun0823), [libi](https://github.com/libi), [zzzzzzh123](https://github.com/zzzzzzh123), [八音盒](https://github.com/1372704087)
+ผู้ดูแลระบบ: [Halvor Nikolai Rusten](https://github.com/hrusten), [Randerion(HaoJun0823)](https://github.com/HaoJun0823), [libi](https://github.com/libi), [Norrapat Nimmanee](https://github.com/icharge)
+
+ผู้ดูแลโครงการ: [风雨声](https://github.com/996666925), [Kironix](https://github.com/EncoreAlpha), [zzzzzzzh321](https://github.com/zzzzzzzh321), [八音盒](https://github.com/1372704087), [hathlife](https://github.com/hathlife), [IronShock](https://github.com/IronShock)
 
 การพูดคุยอยู่ใน [Discord](https://discord.gg/kmjRUn5m5F) และในกลุ่ม QQ (1097193563)
 
@@ -191,6 +193,7 @@ This product includes software developed by the [Kratos Authors](../en/kratos.md
 ## เอกสาร
 
 - [แผนที่เอกสาร](https://yuriplanet.github.io/vera20k/atlas/): เรียกดูเอกสารทั้งหมดในเบราว์เซอร์ตามหัวข้อ: การเล่นเกม ส่วนขยาย การบิลด์ กฎ อินเทอร์เฟซ และการเล่นหลายผู้เล่น
+- [สถิติคลังโค้ด](https://yuriplanet.github.io/vera20k/stats/): จำนวนบรรทัด Rust ใน 150 วัน จำนวนการทดสอบ การใช้ unsafe และเป้าหมายการปรับโครงสร้างโค้ดรายระบบย่อย
 - [รุ่นทดลอง WebAssembly](../en/wasm.md): บิลด์สำหรับผู้เล่นคนเดียวแบบเลือกใช้ได้ ซึ่งทำงานในเบราว์เซอร์
 - [คู่มือการทำม็อด](../en/modding.md): สิ่งที่ม็อดทำได้และทำไม่ได้ และ VERA20K แตกต่างจากเกมต้นฉบับอย่างไร
 - [โปรไฟล์ INI](../en/ini-roots.md): การเลือกไฟล์กฎ ไฟล์ art และไฟล์ AI
@@ -201,3 +204,5 @@ This product includes software developed by the [Kratos Authors](../en/kratos.md
 - [การเปรียบเทียบกับต้นฉบับ](../../tools/native_oracle.md): การเปรียบเทียบพฤติกรรมกับเกมต้นฉบับ
 
 แปลจาก [README.md](../../README.md) โปรดปรับปรุงให้ตรงกับฉบับภาษาอังกฤษเสมอ
+
+<a href="https://yuriplanet.github.io/vera20k/stats/"><img src="https://yuriplanet.github.io/vera20k/stats/repo-stats.svg" alt="สถิติคลังโค้ด VERA20K: จำนวนบรรทัด Rust ใน 150 วัน การทดสอบอัตโนมัติ เครต สัดส่วน Rust ที่ปลอดภัย และตัวชี้วัดหนี้ทางเทคนิค" width="100%"></a>

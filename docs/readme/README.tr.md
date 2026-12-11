@@ -50,7 +50,9 @@ ileriye taşıyan değişiklikleri geniş bir özgürlükle yapabilir.
 Bakımcılar inceleme, entegrasyon ve birleştirme konusunda yardımcı olur. Katkınız tamamen
 size atfedilir. Katkı koşulları için [CONTRIBUTING.md](../../CONTRIBUTING.md) dosyasına bakın.
 
-Yöneticiler: [Halvor Nikolai Rusten](https://github.com/hrusten), [风雨声](https://github.com/996666925), [Kironix](https://github.com/EncoreAlpha), [Randerion(HaoJun0823)](https://github.com/HaoJun0823), [libi](https://github.com/libi), [zzzzzzh123](https://github.com/zzzzzzh123), [八音盒](https://github.com/1372704087)
+Yöneticiler: [Halvor Nikolai Rusten](https://github.com/hrusten), [Randerion(HaoJun0823)](https://github.com/HaoJun0823), [libi](https://github.com/libi), [Norrapat Nimmanee](https://github.com/icharge)
+
+Bakımcılar: [风雨声](https://github.com/996666925), [Kironix](https://github.com/EncoreAlpha), [zzzzzzzh321](https://github.com/zzzzzzzh321), [八音盒](https://github.com/1372704087), [hathlife](https://github.com/hathlife), [IronShock](https://github.com/IronShock)
 
 Tartışmalar [Discord](https://discord.gg/kmjRUn5m5F) üzerinden ve QQ grubunda (1097193563) yürür.
 
@@ -217,6 +219,7 @@ This product includes software developed by the [Kratos Authors](../en/kratos.md
 ## Belgeler
 
 - [Belge Atlası](https://yuriplanet.github.io/vera20k/atlas/): tüm belgelere tarayıcıda oynanış, eklentiler, derleme, kurallar, arayüz ve çok oyunculu oyun gibi konulara göre göz atın.
+- [Depo İstatistikleri](https://yuriplanet.github.io/vera20k/stats/): 150 günlük Rust kod satırları, test sayısı, unsafe kullanımı ve alt sistemlere göre yeniden düzenleme hedefleri.
 - [WebAssembly önizlemesi](../en/wasm.md): tarayıcıda çalışan, isteğe bağlı tek oyunculu bir derleme.
 - [Mod yapım kılavuzu](../en/modding.md): modların neleri yapıp neleri yapamayacağı ve VERA20K ile orijinal oyun arasındaki farklar.
 - [INI profilleri](../en/ini-roots.md): kural, grafik ve yapay zekâ dosyalarını seçme.
@@ -227,3 +230,5 @@ This product includes software developed by the [Kratos Authors](../en/kratos.md
 - [Orijinalle karşılaştırmalar](../../tools/native_oracle.md): davranışı orijinal oyunla karşılaştırma.
 
 [README.md](../../README.md) dosyasının çevirisidir; lütfen İngilizce sürümle güncel tutun.
+
+<a href="https://yuriplanet.github.io/vera20k/stats/"><img src="https://yuriplanet.github.io/vera20k/stats/repo-stats.svg" alt="VERA20K depo istatistikleri: 150 günlük Rust kod satırları, otomatik testler, crate'ler, güvenli Rust oranı ve teknik borç göstergeleri" width="100%"></a>

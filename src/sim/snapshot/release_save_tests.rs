@@ -9,6 +9,7 @@ use crate::map::tile_variant_selector::TileVariantSelectorCache;
 use crate::rules::asset_binding::{bind_rules_art_metadata, bind_rules_asset_closure};
 use crate::rules::ini_parser::IniFile;
 use crate::rules::process_owner::NativeRulesProcessOwner;
+use crate::sim::drivers::SimDrivers;
 use crate::sim::rng::MainRng;
 use crate::sim::runtime::{SimResources, SimRuntime};
 use crate::sim::scenario_session::ScenarioGameMode;
@@ -89,6 +90,19 @@ released_saves! {
     main_5c39b4800: "main-5c39b4800", 0xB868_EF26, Skirmish;
     main_sidebar_collapse: "main-sidebar-collapse", 0xE0D6_64DC, Skirmish;
     bot_seats_05756bb86: "bot-seats-05756bb86", 0xDFF2_CD6E, Skirmish;
+    phobos_shields_c6e403ccd: "phobos-shields-c6e403ccd", 0xDCC4_2271, Skirmish;
+    phobos_ore_spawners_0e5acfe8e: "phobos-ore-spawners-0e5acfe8e", 0xCD11_912E, Skirmish;
+    phobos_pip_scale_b6e9c163d: "phobos-pip-scale-b6e9c163d", 0xB79B_9874, Skirmish;
+    main_2eb13ccd5f: "main-2eb13ccd5f", 0xF14A_5A5B, Skirmish;
+    phobos_jumpjet_climb: "phobos-jumpjet-climb", 0xF7DB_4561, Skirmish;
+    per_factory_5b310138a: "per-factory-5b310138a", 0xD0D3_C2A0, Skirmish;
+    phobos_falling_damage_868d0ea91: "phobos-falling-damage-868d0ea91", 0xF101_8E42, Skirmish;
+    phobos_ore_gathering_b60ed8ef4: "phobos-ore-gathering-b60ed8ef4", 0x9991_E97E, Skirmish;
+    phobos_alternate_flh_ports_5cf991de3: "phobos-alternate-flh-ports-5cf991de3", 0xCFD7_1875, Skirmish;
+    phobos_crate_improvements_b4bac9ef9: "phobos-crate-improvements-b4bac9ef9", 0xA0BB_A6FD, Skirmish;
+    phobos_heal_base_no_scatter: "phobos-heal-base-no-scatter", 0xE73C_0D54, Skirmish;
+    phobos_alternate_flh_and_heal_base: "phobos-alternate-flh-and-heal-base", 0x84E5_8A65, Skirmish;
+    phobos_airburst_splits: "phobos-airburst-splits", 0xFD8B_B179, Skirmish;
 }
 
 const TUNNEL_FIXTURE: &str = "v0.3.9-tunnel";
@@ -193,7 +207,7 @@ fn prepare(
     let bytes = repository.read(path).unwrap();
     assets
         .prepare_saved_load(|assets| {
-            StagedPlayerSave::load(&bytes)?.prepare_world(
+            StagedPlayerSave::load(&bytes, SimDrivers::NONE)?.prepare_world(
                 None,
                 main,
                 owner,
@@ -326,7 +340,7 @@ fn ra2_save_with_unbound_impact_hash_restores_the_current_animation() {
             )
             .unwrap();
             assets.prepare_saved_load(|assets| {
-                StagedPlayerSave::load(&bytes)?.prepare_world(
+                StagedPlayerSave::load(&bytes, SimDrivers::NONE)?.prepare_world(
                     None,
                     &MainRng::new(1),
                     &owner,
@@ -643,35 +657,45 @@ fn resume_player_file(
                 cursor = start + width;
             }
             surviving.extend_from_slice(&original_body[cursor..]);
+            let unstarted: &[u8] = &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+            let vehicle_cap_fifty: &[u8] = &[50, 0, 0, 0];
+            let credits_threshold_1500: &[u8] = &[0xDC, 0x05, 0, 0];
+            // Each new field reads as zeros, except the audited non-zero
+            // constructor fills: an unstarted clock or a Phobos `[CrateRules]`
+            // default (`UnitCrateVehicleCap=50`, `FreeMCV.CreditsThreshold=1500`).
+            let mut expected = std::collections::BTreeMap::new();
+            for (_, fill) in GameSnapshot::inserted_field_fills(&original, header.layout).unwrap() {
+                assert!(
+                    fill == unstarted
+                        || fill == vehicle_cap_fifty
+                        || fill == credits_threshold_1500
+                        || fill.iter().all(|&byte| byte == 0),
+                    "conversion inserted unaudited fill {fill:02X?}"
+                );
+                for &byte in fill {
+                    if byte != 0 {
+                        *expected.entry(byte).or_insert(0usize) += 1;
+                    }
+                }
+            }
             let mut source = surviving.iter().copied().peekable();
-            let mut inserted_ff = 0;
             for byte in converted_body {
                 if source.next_if_eq(byte).is_none() {
+                    if *byte == 0 {
+                        continue;
+                    }
+                    let count = expected.get_mut(byte).filter(|count| **count > 0);
                     assert!(
-                        matches!(*byte, 0 | 0xFF),
+                        count.is_some(),
                         "conversion changed the historical world: inserted {byte:#04X}"
                     );
-                    inserted_ff += usize::from(*byte == 0xFF);
+                    *count.unwrap() -= 1;
                 }
             }
             assert!(source.next().is_none(), "conversion truncated the world");
-            // Each new field reads as zeros or as a whole unstarted clock, and
-            // the world gains exactly those clocks' 0xFF bytes.
-            let unstarted: &[u8] = &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
-            let mut clock_ff = 0;
-            for (_, fill) in GameSnapshot::inserted_field_fills(&original, header.layout).unwrap() {
-                if fill == unstarted {
-                    clock_ff += 4;
-                } else {
-                    assert!(
-                        fill.iter().all(|&byte| byte == 0),
-                        "conversion inserted {fill:02X?}"
-                    );
-                }
-            }
-            assert_eq!(
-                inserted_ff, clock_ff,
-                "conversion inserted 0xFF bytes outside an unstarted clock"
+            assert!(
+                expected.values().all(|&count| count == 0),
+                "conversion did not insert every audited fill"
             );
         }
         assert!(

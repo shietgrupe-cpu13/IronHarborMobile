@@ -189,7 +189,7 @@ fn team_at<'a>(
 ) -> Option<&'a TeamScriptState> {
     let slot = slots.get(*slot_of.get(id)? as usize)?;
     debug_assert!(
-        !crate::sim::touch_log::live_read_check_enabled() || slot.id == *id,
+        !crate::sim::live_read_check_enabled() || slot.id == *id,
         "team {id}'s slot holds team {}",
         slot.id
     );
@@ -204,7 +204,7 @@ impl TeamArray {
     pub(super) fn get_mut(&mut self, id: &u64) -> Option<&mut TeamScriptState> {
         let slot = self.slots.get_mut(*self.slot_of.get(id)? as usize)?;
         debug_assert!(
-            !crate::sim::touch_log::live_read_check_enabled() || slot.id == *id,
+            !crate::sim::live_read_check_enabled() || slot.id == *id,
             "team {id}'s slot holds team {}",
             slot.id
         );
@@ -335,7 +335,7 @@ impl TeamArray {
             naming.sort_unstable();
         }
         debug_assert!(
-            !crate::sim::touch_log::live_read_check_enabled()
+            !crate::sim::live_read_check_enabled()
                 || naming.iter().copied().eq(self
                     .iter()
                     .filter(|(_, team)| TeamScriptState::clone(team).forget(expired, all).0)
@@ -405,7 +405,7 @@ impl<'de> Deserialize<'de> for TeamArray {
     }
 }
 
-#[cfg(all(test, tests_sim_t_z))]
+#[cfg(all(test, tests_sim_teams))]
 mod tests {
     use super::*;
     use crate::sim::intern::InternedId;

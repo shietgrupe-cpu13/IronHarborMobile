@@ -2685,7 +2685,7 @@ fn pump_android_hud(app: &mut App) {
             continue;
         };
         if state.frontend.screen == GameScreen::InGame && !state.match_state.paused() {
-            dispatch::handle_android_hud_control_group(state, group, held);
+            crate::app::input_driver::handle_android_hud_control_group(state, group, held);
             state.platform.window.request_redraw();
         }
     }
@@ -3029,37 +3029,54 @@ impl ApplicationHandler for App {
                     target_os = "android",
                     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
                 ))]
-                let output = crate::app::mobile_hud::aim_touch(state, touch, output);
-                if let Some((dx, dy)) = output.pan
+                let output = {
+                    let frontend = state
+                        .frontend
+                        .presentation_view(state.match_state.session_mode());
+                    let mut ctx = crate::app::mobile_hud::MobileHudCtx {
+                        platform: &state.platform,
+                        config: &state.config,
+                        renderer: &mut state.renderer,
+                        diag: &state.diag,
+                        frontend,
+                        match_state: state.match_state.presentation_mut(),
+                        shell_rules: &state.shell_rules,
+                        process_assets: &state.process_assets,
+                        strings: &state.strings,
+                        sfx_player: &mut state.audio.sfx_player,
+                        settings: &state.settings,
+                    };
+                    crate::app::mobile_hud::aim_touch(&mut ctx, touch, output)
+                };
+                if let Some(pinch) = output.pinch
                     && in_game
                 {
-                    pan_touch_camera(&mut state.match_state.input, dx, dy);
+                    // The map follows the fingers and, where the player
+                    // zooms on Android, their spread zooms it; the camera
+                    // clamp keeps the view on the playable area.
+                    let blocked = state.match_state.paused()
+                        || state.match_state.is_input_locked()
+                        || state.match_state.menus.is_open();
+                    let (input, world) = state.match_state.camera_mut();
+                    crate::app::input::camera::apply_touch_pinch(
+                        &state.platform,
+                        &state.renderer,
+                        &state.frontend.screen,
+                        input,
+                        world,
+                        &state.settings,
+                        blocked,
+                        pinch,
+                    );
                 }
                 #[cfg(any(
                     target_os = "android",
                     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
                 ))]
                 let (held, tapped) = (output.held, output.tapped);
-                #[cfg(target_os = "android")]
-                let pinch = output.pinch;
                 self.dispatching_touch = true;
                 for event in output.events.into_iter().flatten() {
                     self.window_event(event_loop, _id, event);
-                }
-                #[cfg(target_os = "android")]
-                if let Some(factor) = pinch
-                    && let Some(state) = self.state.as_mut()
-                    && (crate::app::mobile_hud::gestures(state)
-                        || crate::app::input::android_hud::gestures(state))
-                    && crate::app::input::camera::cursor_over_battlefield(
-                        &state.platform,
-                        &state.renderer,
-                        &state.frontend.screen,
-                        &state.match_state,
-                        &state.settings,
-                    )
-                {
-                    crate::app::input::camera::pinch_zoom(&mut state.match_state.input, factor);
                 }
                 // The touch HUD's long press shows what is under the finger
                 // or draws the select box; its taps pair into double taps.

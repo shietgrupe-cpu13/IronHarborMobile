@@ -23,7 +23,6 @@ use crate::sim::combat::base_defense_response::BaseDefenseResponseState;
 use crate::sim::combat::{Health, TarCom};
 use crate::sim::components::{NavigationState, Position};
 use crate::sim::intern::InternedId;
-use crate::sim::miner::Miner;
 use crate::sim::mission::{MissionCom, MissionLeafState, MissionType};
 use crate::sim::movement::locomotor::LocomotorState;
 use crate::sim::movement::tube_movement::LowBridgeTubeMovementState;
@@ -489,8 +488,7 @@ pub struct GameEntity {
     pub bunker: Sparse<crate::sim::docking::bunker_link::BunkerLinks>,
     /// Infantry fear/prone runtime. `None` for non-infantry entities.
     #[serde(default)]
-    #[doc(hidden)]
-    pub infantry: Option<crate::sim::infantry::InfantryRuntime>,
+    pub(crate) infantry: Option<crate::sim::infantry::InfantryRuntime>,
     /// Optional body-rocking state only. Drive/Ship slope transitions belong
     /// to their typed locomotor payloads. This defaults to `None` and becomes
     /// present only when an explicit body-rocking producer activates it.
@@ -597,8 +595,7 @@ pub struct BuildingPart {
     ///
     /// [`PoweredCenter`]: crate::sim::powered_unit::PoweredCenter
     #[serde(default)]
-    #[doc(hidden)]
-    pub building_powered_center: crate::sim::powered_unit::PoweredCenter,
+    pub(crate) building_powered_center: crate::sim::powered_unit::PoweredCenter,
     /// HasEngineer (`BuildingClass+0x6CC`), a [`HasEngineer`] that
     /// `sim::building_art` owns.
     ///
@@ -634,8 +631,7 @@ pub struct BuildingPart {
     ///
     /// [`C4Detonation`]: crate::sim::c4_plant::C4Detonation
     #[serde(default)]
-    #[doc(hidden)]
-    pub pending_c4_detonation: crate::sim::c4_plant::C4Detonation,
+    pub(crate) pending_c4_detonation: crate::sim::c4_plant::C4Detonation,
     /// A building's HasBeenCaptured byte (`BuildingClass+0x6E3`), a
     /// [`HasBeenCaptured`] that `crew_survival` owns.
     ///
@@ -816,21 +812,19 @@ pub struct Seldom {
     #[serde(default)]
     pub(crate) phobos_placement: crate::sim::house_tracking::PhobosPlacement,
     /// Phobos `TechnoExt::WHAnimRemainingCreationInterval`: shared by every
-    /// interval-bearing warhead this Techno fires.
-    #[cfg(feature = "phobos")]
-    #[serde(default)]
+    /// interval-bearing warhead this Techno fires. Transient across a save,
+    /// like the per-warhead runtime counters: a load restarts the gate.
+    #[serde(skip)]
     pub(crate) wh_anim_remaining_creation_interval:
         crate::sim::warhead_anim::TechnoWarheadAnimInterval,
     /// The raw signed type `Sight=`, a [`SightFacts`] that
     /// `sim::vision` owns.
     ///
     /// [`SightFacts`]: crate::sim::vision::SightFacts
-    #[doc(hidden)]
-    pub sight: crate::sim::vision::SightFacts,
+    pub(crate) sight: crate::sim::vision::SightFacts,
     /// Foot65C/664 high-flying sight refresh timer, virtualized per viewer.
     /// Independent of the retained sight-admission latch and stored footprint.
-    #[doc(hidden)]
-    pub sight_refresh_timers: crate::sim::vision::SightRefreshTimers,
+    pub(crate) sight_refresh_timers: crate::sim::vision::SightRefreshTimers,
     // --- Bool markers (were zero-size ECS components) ---
     /// IsSelected (`ObjectClass+0x83`), a [`Selection`] that the Select and
     /// Deselect owners (`world::world_commands`) write.
@@ -880,8 +874,7 @@ pub struct Seldom {
     ///
     /// [`DropCredit`]: crate::sim::locomotor_lift::DropCredit
     #[serde(default)]
-    #[doc(hidden)]
-    pub drop_credit: crate::sim::locomotor_lift::DropCredit,
+    pub(crate) drop_credit: crate::sim::locomotor_lift::DropCredit,
     /// Techno+0x1F8, a [`SetterForceReassign`] that `movement::track_path`
     /// owns.
     ///
@@ -919,8 +912,7 @@ pub struct Seldom {
     ///
     /// [`AiSellRepair`]: crate::sim::production::AiSellRepair
     #[serde(default)]
-    #[doc(hidden)]
-    pub ai_sell_repair: crate::sim::production::AiSellRepair,
+    pub(crate) ai_sell_repair: crate::sim::production::AiSellRepair,
     /// Techno `+0x4F8`, a [`DeployVoiceSuppression`] that
     /// `world::selection_voice` owns.
     ///
@@ -943,12 +935,10 @@ pub struct Seldom {
     /// Techno+3B8 burst and +43C radial launch indices, owned by
     /// `combat::burst`. Only the burst index resets on a null target.
     #[serde(default)]
-    #[doc(hidden)]
-    pub weapon_burst: crate::sim::combat::burst::WeaponBurst,
+    pub(crate) weapon_burst: crate::sim::combat::burst::WeaponBurst,
     /// Foot+68E automatic charging-target intent, owned by `sim::tesla_charging`.
     #[serde(default)]
-    #[doc(hidden)]
-    pub tesla_charger: crate::sim::tesla_charging::TeslaCharger,
+    pub(crate) tesla_charger: crate::sim::tesla_charging::TeslaCharger,
     /// Runtime-only Foot bridge mismatch latch (`FootClass+0x68b` in YR).
     #[serde(default)]
     pub(crate) runtime_bridge_transition:
@@ -1323,6 +1313,11 @@ pub(crate) fn clear_legacy_miner_decode() {
 }
 
 impl GameEntity {
+    /// The type's signed `Sight=` in cells, as this object carries it.
+    pub fn sight_range(&self) -> i32 {
+        self.seldom.sight.range()
+    }
+
     /// Read-only Phobos shield state for presentation. Construction and the
     /// shield owner retain simulation-side mutation authority.
     pub fn shield(&self) -> Option<&crate::sim::shield::ShieldState> {
@@ -1712,6 +1707,11 @@ impl GameEntity {
         self.seldom.ammo = ammo;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn chrono_warp_delay_for_test(&self) -> i32 {
+        self.chrono_warp_delay()
+    }
+
     /// Techno+0x284, the Chronosphere warp-in's frames.
     pub(crate) fn chrono_warp_delay(&self) -> i32 {
         self.seldom.chrono_warp_delay.get()
@@ -1783,7 +1783,8 @@ impl GameEntity {
             .map_or(0, crate::sim::cloak_disguise::CloakRuntime::building_stage)
     }
 
-    pub(crate) fn door_phase(&self) -> crate::sim::door::DoorPhase {
+    /// The building door's phase.
+    pub fn door_phase(&self) -> crate::sim::door::DoorPhase {
         self.seldom.door.phase()
     }
 
@@ -1806,6 +1807,11 @@ impl GameEntity {
 
     pub(crate) fn reverse_door(&mut self, frame: u32) {
         self.seldom.door.reverse(frame);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance_door_for_test(&mut self, frame: u32) {
+        self.advance_door(frame)
     }
 
     pub(crate) fn advance_door(&mut self, frame: u32) {
@@ -1958,7 +1964,7 @@ impl GameEntity {
 
     /// A fixture's spot: held, or released for `None`.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_sub_cell(&mut self, sub_cell: Option<u8>) {
+    pub fn set_sub_cell_for_test(&mut self, sub_cell: Option<u8>) {
         match sub_cell {
             Some(spot) => self.seldom.sub_cell.hold(spot),
             None => self.seldom.sub_cell.release(),
@@ -2067,6 +2073,14 @@ impl GameEntity {
     /// and EntityStore's index update; ordinary payload mutation cannot assign it.
     pub fn owner(&self) -> InternedId {
         self.owner
+    }
+
+    /// Phobos `TechnoExt::WHAnimRemainingCreationInterval`: gate one
+    /// detonation against this Techno's shared animation interval.
+    pub(crate) fn warhead_anim_interval_allows(&mut self, interval: i32) -> bool {
+        self.seldom
+            .wh_anim_remaining_creation_interval
+            .interval_allows(interval)
     }
 
     /// Constructor House identity, preserved across ownership transfers and load.
@@ -2294,7 +2308,7 @@ impl GameEntity {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn take_cloak(&mut self) -> Option<Box<CloakRuntime>> {
+    pub fn take_cloak_for_test(&mut self) -> Option<Box<CloakRuntime>> {
         let _ = self.note_names();
         self.cloak.take()
     }
@@ -2443,7 +2457,7 @@ impl GameEntity {
         self.mark_nominal_survivor();
     }
 
-    pub(crate) fn set_native_unique_id_for_test(&mut self, native_unique_id: i32) {
+    pub fn set_native_unique_id_for_test(&mut self, native_unique_id: i32) {
         self.seldom.native_unique_id = native_unique_id;
     }
 
@@ -2605,6 +2619,11 @@ impl GameEntity {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_useless_for_test(&self) -> bool {
+        self.is_useless()
+    }
+
     /// The native Techno+3D0 useless latch read by Repair depots.
     pub(crate) fn is_useless(&self) -> bool {
         self.seldom.useless
@@ -2738,7 +2757,6 @@ impl GameEntity {
                 tracking_facts: Default::default(),
                 house_tracking_latches: Default::default(),
                 phobos_placement: Default::default(),
-                #[cfg(feature = "phobos")]
                 wh_anim_remaining_creation_interval: Default::default(),
                 #[cfg(feature = "debug-tools")]
                 debug_log: None,
@@ -2919,6 +2937,23 @@ impl GameEntity {
         self.fall.dropped_as_bomb()
     }
 
+    /// Phobos `TechnoExt::OnParachuted`. The landing hook reads and clears it.
+    pub(crate) fn on_parachuted(&self) -> bool {
+        self.fall.on_parachuted()
+    }
+
+    pub(crate) fn mark_on_parachuted(&mut self) {
+        self.fall.mark_on_parachuted();
+    }
+
+    pub(crate) fn take_on_parachuted(&mut self) -> bool {
+        self.fall.take_on_parachuted()
+    }
+
+    pub(crate) fn clear_dropped_as_bomb(&mut self) {
+        self.fall.clear_bomb();
+    }
+
     pub(crate) fn fall_rate(&self) -> i32 {
         self.fall.rate()
     }
@@ -3025,6 +3060,12 @@ impl GameEntity {
     /// DropAsBomb5F416A/71 writes neither Location nor FallRate nor +84.
     pub fn begin_bomb_fall(&mut self) {
         self.fall.begin_bomb();
+    }
+
+    /// Phobos `FootExt::UpdateTypeData` (`Ext/Foot/Body.cpp:770`) sets
+    /// `IsFallingDown` alone for an in-air non-jumpjet type change.
+    pub(crate) fn begin_free_fall(&mut self) {
+        self.fall.begin_fall();
     }
 
     /// An `IsBomb` Foot's paradrop lands as a bomb (Ares 3.0 10047C60, hook
@@ -3298,6 +3339,11 @@ impl GameEntity {
                 .mission_leaf
                 .as_infantry()
                 .is_some_and(|leaf| (27..=30).contains(&leaf.doing()))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn native_crush_immunity_for_test(&self) -> u8 {
+        self.native_crush_immunity()
     }
 
     /// Techno `+0x2A4`; see [`CrushImmunity`].
@@ -3788,5 +3834,113 @@ mod legacy_manager_cache {
         fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
             Ok(None)
         }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl GameEntity {
+    /// The infantry state (fear, prone) a fixture reads.
+    pub fn infantry_for_test(&self) -> Option<crate::sim::infantry::InfantryRuntime> {
+        self.infantry
+    }
+
+    /// The infantry state a fixture stages.
+    pub fn infantry_mut_for_test(&mut self) -> Option<&mut crate::sim::infantry::InfantryRuntime> {
+        self.infantry.as_mut()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_infantry_for_test(
+        &mut self,
+        infantry: Option<crate::sim::infantry::InfantryRuntime>,
+    ) {
+        self.infantry = infantry;
+    }
+
+    /// The scenario line's two recruitment bytes, as the authored object's
+    /// construction stores them.
+    pub fn author_recruitable_for_test(&mut self, recruitable_a: bool, recruitable_b: bool) {
+        self.seldom
+            .base_defense_response
+            .author_recruitable(recruitable_a, recruitable_b)
+    }
+
+    /// The spotlight this carrier keeps, if any.
+    pub fn building_light_for_test(&self) -> Option<u64> {
+        self.building.building_light.light()
+    }
+
+    /// [`Self::firepower_multiplier`] for a fixture's assertion.
+    pub fn firepower_multiplier_for_test(&self) -> crate::util::native_x87::NativeF64Bits {
+        self.firepower_multiplier()
+    }
+}
+
+/// Reads and writes of the object's rarely used state, for tests above this
+/// crate.
+#[cfg(any(test, feature = "test-support"))]
+impl GameEntity {
+    pub fn weapon_burst_for_test(&self) -> crate::sim::combat::burst::WeaponBurst {
+        self.seldom.weapon_burst
+    }
+
+    pub fn tesla_charger_for_test(&self) -> crate::sim::tesla_charging::TeslaCharger {
+        self.seldom.tesla_charger
+    }
+
+    /// The House credited with killing this object.
+    pub fn killer_for_test(&self) -> Option<crate::sim::intern::InternedId> {
+        self.seldom.kill_record.killer()
+    }
+
+    pub fn should_enter_occupiable_for_test(&self) -> bool {
+        self.seldom.building_entry.should_enter_occupiable()
+    }
+
+    pub fn base_defense_cooldown_for_test(&self) -> crate::sim::timer::CdTimer {
+        self.seldom.base_defense_response.cooldown()
+    }
+
+    pub fn set_base_defense_recruitable_for_test(&mut self, a: bool, b: bool) {
+        self.seldom
+            .base_defense_response
+            .set_recruitable_a_for_test(a);
+        self.seldom
+            .base_defense_response
+            .set_recruitable_b_for_test(b);
+    }
+
+    pub fn set_base_defense_cooldown_for_test(&mut self, cooldown: crate::sim::timer::CdTimer) {
+        self.seldom
+            .base_defense_response
+            .set_cooldown_for_test(cooldown);
+    }
+
+    pub fn set_crushable_for_test(&mut self, crushable: bool) {
+        self.seldom
+            .crushable_facts
+            .set_crushable_for_test(crushable);
+    }
+
+    /// The flight attitude's approach toward `angle` (`Fly4CE2E5`).
+    pub fn approach_flight_attitude_for_test(
+        &mut self,
+        distance: i32,
+        slowdown: i32,
+        angle: crate::util::fixed_math::SimFixed,
+    ) {
+        self.flight_attitude.approach(distance, slowdown, angle);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl BuildingPart {
+    pub fn pending_c4_detonation_for_test(&self) -> crate::sim::c4_plant::C4Detonation {
+        self.pending_c4_detonation
+    }
+
+    /// A closed gate, as a gate building's construction leaves it.
+    pub fn install_gate_for_test(&mut self) {
+        self.building_gate = Some(Default::default());
     }
 }

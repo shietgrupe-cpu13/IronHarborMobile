@@ -68,7 +68,7 @@ use crate::sim::pathfinding::PathGrid;
 use crate::sim::pathfinding::terrain_speed::TerrainSpeedConfig;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::vision::FogState;
 use crate::sim::world::EntryFacts;
@@ -104,7 +104,7 @@ pub(crate) struct ParallelMoveView<'a> {
     pub(crate) debug_tools: &'a DebugTools,
     pub(crate) fog: &'a FogState,
     pub(crate) alliances: &'a HouseAlliances,
-    pub(crate) teams: &'a TeamScriptVm,
+    pub(crate) teams: &'a dyn TeamRoster,
     pub(crate) houses: &'a Houses,
     pub(crate) resolved_terrain: Option<&'a ResolvedTerrainGrid>,
     pub(crate) path_grid: Option<&'a PathGrid>,
@@ -2091,10 +2091,11 @@ fn compute_track_fresh_accept(
     ready_directions: Option<&[i32]>,
     force_single: bool,
 ) -> MovePlan {
-    // OpenTopped riders and Ares parasites move with `foot_set_location`.
+    // OpenTopped riders and parasites (Ares form or Fix Original Gameplay
+    // Bugs, `parasite_follows_set_location`) move with `foot_set_location`.
     if cell.0 < 0
         || cell.1 < 0
-        || (view.rules.ares_form() && entity.parasite.eater().is_some())
+        || (view.rules.parasite_follows_set_location() && entity.parasite.eater().is_some())
         || entity
             .passenger_role()
             .cargo()
@@ -2417,8 +2418,9 @@ fn compute_active_track(
     family: TrackFamily,
     slope: Option<u8>,
 ) -> MovePlan {
-    // OpenTopped riders and Ares parasites move with `foot_set_location`.
-    if (view.rules.ares_form() && entity.parasite.eater().is_some())
+    // OpenTopped riders and parasites (Ares form or Fix Original Gameplay
+    // Bugs, `parasite_follows_set_location`) move with `foot_set_location`.
+    if (view.rules.parasite_follows_set_location() && entity.parasite.eater().is_some())
         || entity
             .passenger_role()
             .cargo()
@@ -3509,7 +3511,7 @@ mod tests {
             debug_tools: &sim.debug_tools,
             fog: &sim.fog,
             alliances: &sim.house_alliances,
-            teams: &sim.team_script_vm,
+            teams: &*sim.team_script_vm,
             houses: &sim.houses,
             zone_grid: sim.map.zone_grid.as_ref(),
             path_grid: sim.map.path_grid.as_deref(),

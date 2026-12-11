@@ -21,6 +21,7 @@ pub mod player_restore;
 pub mod repository;
 pub(super) mod retired_driver;
 mod saved_ids;
+pub use saved_ids::SavedIdError;
 #[path = "snapshot/saved_local_view.rs"]
 pub mod saved_local_view;
 #[path = "snapshot/scenario_resources.rs"]
@@ -936,6 +937,14 @@ impl GameSnapshot {
     /// Scenario metadata needed to bind the incoming theater and terrain.
     pub fn session(&self) -> &crate::sim::scenario_session::ScenarioSession {
         self.sim.session()
+    }
+
+    /// Plug in the drivers of the crates above (`vera20k_core::sim_drivers()`)
+    /// before restoring the saved simulation: the restore re-creates the
+    /// save's modules through the module driver, and the team scripts take
+    /// over its teams.
+    pub fn attach_drivers(&mut self, drivers: crate::sim::drivers::SimDrivers) {
+        self.sim.attach_drivers(drivers);
     }
 
     /// Whether an Options speed input was still queued when the player file was written.

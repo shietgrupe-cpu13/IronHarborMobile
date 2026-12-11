@@ -182,6 +182,7 @@ class VeraActivity : GameActivity() {
         )
         ironHarborStartupHook?.invoke(this)
         super.onCreate(savedInstanceState)
+        pendingDiagnosticArchivePath = savedInstanceState?.getString(STATE_DIAGNOSTIC_EXPORT).orEmpty()
         // BACK always goes to the game: a match takes it as the Escape key (the
         // pause menu's key), a shell page as its own Back, and a score page as
         // its Continue. The activity never finishes the task on BACK; the
@@ -373,6 +374,9 @@ class VeraActivity : GameActivity() {
 
         /** The import's ZIP picker, beside [REQUEST_PICK_FOLDER]. */
         const val REQUEST_PICK_ZIP = 0x5657
+        /** Save a completed diagnostic archive through Android's document picker. */
+        const val REQUEST_EXPORT_DIAGNOSTICS = 0x5658
+        private const val STATE_DIAGNOSTIC_EXPORT = "vera20k.pending_diagnostic_export"
 
         /** A retail installation is about 1.5 GB; leave headroom for the copy. */
         const val REQUIRED_BYTES = 1700L shl 20
@@ -393,6 +397,8 @@ class VeraActivity : GameActivity() {
 
     /** The folder an export picker is waiting for; empty when none is. */
     private var pendingExport = ""
+    /** Retained ZIP awaiting the system document picker result. */
+    private var pendingDiagnosticArchivePath = ""
     /** Owned by the UI thread until the ZIP worker has finished, even after Cancel. */
     private var zipDialog: ProgressDialog? = null
 
@@ -1197,6 +1203,13 @@ class VeraActivity : GameActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        if (pendingDiagnosticArchivePath.isNotEmpty()) {
+            outState.putString(STATE_DIAGNOSTIC_EXPORT, pendingDiagnosticArchivePath)
+        }
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         when (requestCode) {
@@ -1229,7 +1242,68 @@ class VeraActivity : GameActivity() {
                 val tree = if (resultCode == Activity.RESULT_OK) data?.data else null
                 if (tree != null) pickModFolderInto(tree)
             }
+            REQUEST_EXPORT_DIAGNOSTICS -> {
+                val archivePath = pendingDiagnosticArchivePath
+                pendingDiagnosticArchivePath = ""
+                val destination = if (resultCode == Activity.RESULT_OK) data?.data else null
+                if (archivePath.isEmpty()) {
+                    toast("The diagnostic archive is no longer available. Create it again and retry.")
+                } else if (destination == null) {
+                    toast("Saving diagnostics was canceled. The ZIP remains available in Exports.")
+                } else {
+                    copyDiagnosticArchiveTo(destination, File(archivePath))
+                }
+            }
         }
+    }
+
+    /** Start a persistent, user-selected save for one completed ZIP archive. */
+    fun saveDiagnosticsArchive(archive: File): Boolean {
+        if (!archive.isFile || archive.length() <= 0L || !archive.name.endsWith(".zip", ignoreCase = true)) {
+            toast("The diagnostic ZIP is missing or empty. Create it again and retry.")
+            return false
+        }
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+            putExtra(Intent.EXTRA_TITLE, archive.name)
+            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        return try {
+            pendingDiagnosticArchivePath = archive.absolutePath
+            startActivityForResult(intent, REQUEST_EXPORT_DIAGNOSTICS)
+            true
+        } catch (error: Throwable) {
+            pendingDiagnosticArchivePath = ""
+            android.util.Log.w("Vera20k", "Could not open the diagnostic save picker", error)
+            toast("Android could not open the document picker. The ZIP remains available in Exports.")
+            false
+        }
+    }
+
+    private fun copyDiagnosticArchiveTo(destination: Uri, archive: File) {
+        Thread({
+            val result = runCatching {
+                require(archive.isFile && archive.length() > 0L) { "The diagnostic ZIP is no longer available" }
+                val expectedBytes = archive.length()
+                val written = contentResolver.openOutputStream(destination, "wt")?.use { output ->
+                    archive.inputStream().buffered().use { input -> input.copyTo(output) }.also { output.flush() }
+                } ?: error("Android could not open the selected document for writing")
+                check(written == expectedBytes) { "Only $written of $expectedBytes ZIP bytes were saved" }
+                written
+            }
+            runOnUiThread {
+                result.fold(
+                    onSuccess = { bytes ->
+                        toast("Saved ${archive.name} (${android.text.format.Formatter.formatShortFileSize(this, bytes)}) to the selected location.")
+                    },
+                    onFailure = { error ->
+                        android.util.Log.w("Vera20k", "Saving diagnostics failed", error)
+                        toast("Could not save diagnostics: ${error.message ?: "write failed"}. The ZIP remains available in Exports.")
+                    },
+                )
+            }
+        }, "diagnostic-document-save").start()
     }
 
     private fun toast(text: String) {

@@ -21,7 +21,6 @@ use crate::sim::building_power::ares_refresh_temporal_factories;
 use crate::sim::combat::CombatLightRequest;
 use crate::sim::combat::ScreenShakeUpdate;
 use crate::sim::light_sources::LightingSources;
-use crate::sim::multiplayer_checksum::compute_multiplayer_frame_checksum;
 use crate::sim::scenario_post_map::refresh_bridge_runtime_after_crate_mark;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::world::FrameChannel;
@@ -269,6 +268,29 @@ pub(crate) fn take_frame_step_trace(frame_step_trace: &mut FrameStepTrace) -> Ve
 }
 
 impl Simulation {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance_master_frame_for_test(
+        &mut self,
+        commands: &[CommandEnvelope],
+        rules: &RuleSet,
+        overlay_registry: Option<&OverlayTypeRegistry>,
+        tick_ms: u32,
+        lane: TickLane,
+        poll_triggers: bool,
+        effects: &mut FrameEffects<'_>,
+    ) -> Result<(), FrameAdvanceError> {
+        self.advance_master_frame(
+            commands,
+            rules,
+            overlay_registry,
+            tick_ms,
+            lane,
+            poll_triggers,
+            effects,
+        )
+        .map(|_| ())
+    }
+
     /// Advance exactly one authoritative simulation frame.
     ///
     /// This is the sole Main_Tick-shaped entry point, reached in production
@@ -321,7 +343,6 @@ impl Simulation {
         let frame_clock = self
             .frame_profiling
             .then(crate::sim::frame_profile::FrameClock::start);
-        #[cfg(feature = "debug-tools")]
         self.apply_debug_tools(rules);
         let mut inputs = FrameInputs::new(rules, overlay_registry, tick_ms, effects.reborrow());
         // A failed earlier frame never reached collection; drop its value.
@@ -989,6 +1010,16 @@ impl Simulation {
                     &self.ext_modules,
                     &mut self.houses,
                 );
+                if rules.general.per_factory_queues {
+                    production::publish_completed_per_factory_buildings(self, rules);
+                    production::deliver_completed_per_factory_mobiles(
+                        self,
+                        rules,
+                        overlay_registry,
+                        effects,
+                    );
+                    production::pull_waiting_demands(self, rules, effects);
+                }
                 #[cfg(any(test, feature = "test-support"))]
                 trace_house_ai_activation_order(
                     &mut self.house_ai_activation_order_test_trace,
@@ -1100,24 +1131,7 @@ impl Simulation {
         {
             self.frame_sync_checksum = Some(FrameSyncChecksum {
                 frame: self.session.binary_frame(),
-                checksum: compute_multiplayer_frame_checksum(
-                    &self.substrate.logic,
-                    &self.substrate.display,
-                    &self.substrate.entities,
-                    &self.substrate.anims,
-                    &self.substrate.voxel_anims,
-                    &self.substrate.spotlights,
-                    &self.substrate.particle_systems,
-                    &self.terrain_objects,
-                    &mut self.scenario_rng,
-                    &self.projectiles,
-                    &self.waves,
-                    &self.houses,
-                    self.map.smudge_grid.as_ref(),
-                    &self.trigger_runtime,
-                    &self.ext_modules,
-                    self.session.binary_frame(),
-                ),
+                checksum: self.multiplayer_frame_checksum(),
             });
         }
 

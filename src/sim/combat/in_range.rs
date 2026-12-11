@@ -384,7 +384,7 @@ fn arcing_reaches(
         return false;
     }
     let rise = (target.2 as i32).wrapping_sub(src.2 as i32);
-    let gravity = match projectile.gravity() {
+    let gravity = match projectile.gravity(rules.phobos()) {
         Some(bits) => BallisticGravity::Value(bits),
         None => BallisticGravity::Rules(rules.general.gravity),
     };
@@ -1340,7 +1340,7 @@ pub(crate) fn assign_target_fire_teardown(
 
 /// [`can_fire_at_target`] for the object `id` against `target`, on the
 /// live map with the house alliances; false without a map.
-pub(crate) fn techno_can_fire_at_target(
+pub fn techno_can_fire_at_target(
     occupancy: &OccupancyGrid,
     entities: &crate::sim::entity_store::EntityStore,
     interner: &StringInterner,

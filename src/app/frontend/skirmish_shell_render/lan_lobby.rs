@@ -12,7 +12,7 @@ use crate::app::frontend::shell_art::ShellArt;
 use crate::app::frontend::shell_layout::ShellLayout;
 use crate::app::frontend::shell_transition::ShellSlideKind;
 use crate::app::frontend::state::FrontendState;
-use crate::app::input::ime::ImeState;
+use crate::app::types::ImeState;
 use crate::app::match_runtime::state::MatchState;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::renderer_state::RendererState;
@@ -123,8 +123,8 @@ pub(crate) fn render_lan_lobby<R>(
     // The message box on its widgets (built as it opened) before it paints.
     let notice = lan_notice(&frontend.lan, strings);
     let size = (
-        renderer.render_width(&frontend.screen) as i32,
-        renderer.render_height(&frontend.screen) as i32,
+        renderer.window_chrome_width(&frontend.screen) as i32,
+        renderer.window_chrome_height(&frontend.screen) as i32,
     );
     let notice_parts = notice
         .as_ref()
@@ -139,8 +139,8 @@ pub(crate) fn render_lan_lobby<R>(
     let layout = crate::app::shell_lan::layout(&renderer.gpu, shell_layout.wide())
         .with_touch_send(platform.touch_send());
     let scale = layout.page.scale;
-    let width = renderer.render_width(&frontend.screen);
-    let height = renderer.render_height(&frontend.screen);
+    let width = renderer.window_chrome_width(&frontend.screen);
+    let height = renderer.window_chrome_height(&frontend.screen);
     let exit = crate::app::frontend::shell_transition::shell_exit_wave(
         &frontend.shell_exit,
         ShellSlideKind::LanLobby,
@@ -329,7 +329,7 @@ pub(crate) fn render_lan_lobby<R>(
                 crate::app::shell_rules::active_rules(
                     rules_source,
                     shell_rules,
-                    &match_state.sim_runtime,
+                    match_state.sim_runtime.rules(),
                 ),
                 strings,
                 gui,
@@ -356,7 +356,7 @@ pub(crate) fn render_lan_lobby<R>(
                 crate::app::shell_rules::active_rules(
                     rules_source,
                     shell_rules,
-                    &match_state.sim_runtime,
+                    match_state.sim_runtime.rules(),
                 ),
                 strings,
                 Some(atlas),
@@ -379,7 +379,7 @@ pub(crate) fn render_lan_lobby<R>(
             crate::app::shell_rules::active_rules(
                 rules_source,
                 shell_rules,
-                &match_state.sim_runtime,
+                match_state.sim_runtime.rules(),
             ),
             strings,
             atlas,

@@ -136,27 +136,25 @@ pub mod npatch_switch;
 pub mod invulnerability_rules;
 pub mod phobos_parallel_ai_queues;
 pub mod phobos_switch;
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_ai_base_building_tests.rs"]
+mod phobos_ai_base_building_tests;
 #[cfg(all(test, tests_rules_o_z, feature = "phobos"))]
 #[path = "phobos_infantry_deploy_tests.rs"]
 mod phobos_infantry_deploy_tests;
 #[cfg(all(test, tests_rules_o_z, feature = "phobos"))]
 #[path = "phobos_prone_speed_tests.rs"]
 mod phobos_prone_speed_tests;
-#[cfg(feature = "phobos")]
 pub mod phobos_airburst;
-#[cfg(feature = "phobos")]
 pub mod phobos_fly_wobble;
-#[cfg(feature = "phobos")]
+pub mod phobos_globals;
 pub mod phobos_pause_menu;
-#[cfg(feature = "phobos")]
 pub mod phobos_placement_preview;
 pub mod phobos_crit;
-#[cfg(feature = "phobos")]
 pub mod phobos_power_plant_enhancer;
 #[cfg(feature = "phobos")]
 pub mod phobos_selection_flash;
 pub mod phobos_sw_sidebar;
-#[cfg(feature = "phobos")]
 pub mod phobos_warhead_anim;
 pub mod phobos_radiation;
 pub mod phobos_passenger_deletion;

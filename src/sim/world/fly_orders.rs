@@ -35,7 +35,7 @@ use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::radio::{self, RadioMessage, RadioPayload, RadioResponse};
 use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::voxel_anim::VoxelAnimStore;
 use crate::sim::world::CallFollowUps;
@@ -52,6 +52,17 @@ use crate::sim::world::planning::PlanningState;
 use crate::sim::world::planning::planning_start_actor;
 
 impl Simulation {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn assign_aircraft_destination_for_test(
+        &mut self,
+        id: u64,
+        requested: Option<NavTargetRef>,
+        rules: &RuleSet,
+        frame_effects: &mut FrameEffects<'_>,
+    ) {
+        self.assign_aircraft_destination(id, requested, rules, frame_effects)
+    }
+
     /// `AircraftClass::Assign_Destination @ 0x0041AA80` (vt+0x480), the
     /// class setter every aircraft destination goes through, ending in the
     /// Foot setter (`0x004D94B0`):
@@ -94,7 +105,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -133,7 +144,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -196,7 +207,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -931,7 +942,7 @@ pub(crate) fn fly_power_off(
     session: &ScenarioSession,
     rng: &mut SimRng,
     lifecycle_test_events: &mut LifecycleTestEvents,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid: Option<&PathGrid>,
@@ -1021,7 +1032,7 @@ pub(crate) fn fly_stop_moving(
     session: &ScenarioSession,
     rng: &mut SimRng,
     lifecycle_test_events: &mut LifecycleTestEvents,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid: Option<&PathGrid>,
@@ -1123,7 +1134,7 @@ pub(crate) fn fly_stop_order(
     session: &ScenarioSession,
     object_placement_scope_depth: u32,
     rng: &mut SimRng,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid: Option<&PathGrid>,

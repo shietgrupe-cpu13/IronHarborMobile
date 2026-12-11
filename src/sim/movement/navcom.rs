@@ -22,7 +22,7 @@ use crate::sim::pathfinding::PathGrid;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
@@ -271,6 +271,11 @@ impl NavigationState {
         self.nav_com
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn nav_com_aux_for_test(&self) -> Option<NavTargetRef> {
+        self.nav_com_aux()
+    }
+
     /// `Foot+0x5A0`, NavCom's auxiliary slot.
     pub(crate) fn nav_com_aux(&self) -> Option<NavTargetRef> {
         self.overflow.nav_com_aux
@@ -361,7 +366,7 @@ impl NavigationState {
 
     /// A fixture's NavComAux.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_nav_com_aux_for_test(&mut self, nav_com_aux: Option<NavTargetRef>) {
+    pub fn set_nav_com_aux_for_test(&mut self, nav_com_aux: Option<NavTargetRef>) {
         if nav_com_aux.is_some() || self.overflow.is_stored() {
             self.overflow.nav_com_aux = nav_com_aux;
         }
@@ -535,10 +540,23 @@ impl NavigationState {
         self.pending_destination_setter = pending;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn path_threat_coefficient_for_test(&self) -> crate::util::native_x87::NativeF64Bits {
+        self.path_threat_coefficient()
+    }
+
     /// Retained Foot+530 input to4DC760. Team AvoidThreats overrides this
     /// value at the getter; it does not mutate the stored coefficient.
     pub(crate) const fn path_threat_coefficient(&self) -> crate::util::native_x87::NativeF64Bits {
         self.threat_avoidance_coefficient
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn path_threat_coefficient_for_team_for_test(
+        &self,
+        avoids_threats: bool,
+    ) -> crate::util::native_x87::NativeF64Bits {
+        self.path_threat_coefficient_for_team(avoids_threats)
     }
 
     /// Foot4DC760 reads its TeamType+F2 override without changing Foot+530.
@@ -1280,7 +1298,7 @@ impl crate::sim::world::Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,
@@ -1327,7 +1345,7 @@ pub(crate) fn foot_null_destination(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
@@ -1441,7 +1459,7 @@ impl crate::sim::world::Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,
@@ -1492,7 +1510,7 @@ pub(crate) fn locomotor_stop_moving(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
@@ -1640,7 +1658,7 @@ fn stop_active_locomotor(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<PathGrid>>,

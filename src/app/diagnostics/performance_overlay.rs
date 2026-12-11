@@ -42,7 +42,7 @@ const BAR_DROP: f32 = 2.0;
 const ELLIPSIS: &str = "...";
 const POOL_KEY: &str = "window_fps";
 
-pub(crate) struct PerformanceOverlay {
+pub struct PerformanceOverlay {
     visible: bool,
     /// The frame owner keeps the GPU timer running while it probes the first
     /// match frames of a GPU that draws from the system's memory
@@ -186,7 +186,7 @@ pub(crate) struct MatchPanel<'a> {
 }
 
 /// The panel over the battlefield of the match on screen, if one is.
-pub(crate) fn match_panel<'a>(
+pub fn match_panel<'a>(
     platform: &crate::app::PlatformState,
     renderer: &crate::app::renderer_state::RendererState,
     screen: &crate::ui::game_screen::GameScreen,
@@ -293,11 +293,11 @@ impl PerformanceOverlay {
     }
 
     /// Keep the GPU timer running while opt-in CSV performance recording is enabled.
-    pub(crate) fn set_perf_recording_active(&mut self, active: bool) {
+    pub fn set_perf_recording_active(&mut self, active: bool) {
         self.perf_recording_active = active;
     }
 
-    pub(crate) fn is_visible(&self) -> bool {
+    pub fn is_visible(&self) -> bool {
         self.visible
     }
 
@@ -342,7 +342,7 @@ impl PerformanceOverlay {
     /// time as its host last heard it (`SimHost::simulation_thread_cpu`),
     /// zero before the host exists. The dedicated camera avoids rewriting
     /// uniforms used by earlier passes.
-    pub(crate) fn encode(
+    pub fn encode(
         &self,
         gpu: &GpuContext,
         batch: &BatchRenderer,

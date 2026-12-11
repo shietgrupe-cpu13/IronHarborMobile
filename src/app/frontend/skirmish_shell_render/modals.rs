@@ -66,8 +66,8 @@ pub(crate) fn render_saved_game_loading<R>(
     // An in-match load paints over the match frame at its source size and
     // zooms with it; a menu load paints over the menu at the window's size.
     let frame = (
-        renderer.render_width(&frontend.screen),
-        renderer.render_height(&frontend.screen),
+        renderer.window_chrome_width(&frontend.screen),
+        renderer.window_chrome_height(&frontend.screen),
     );
     let restored = renderer
         .shell_surface_presenter
@@ -92,11 +92,11 @@ pub(crate) fn render_saved_game_loading<R>(
     let in_match = frontend.screen == crate::ui::game_screen::GameScreen::InGame;
     let side = in_match.then(|| {
         crate::app::presentation::sidebar_render::current_sidebar_theme(
-            match_state,
+            match_state.presentation_view(),
             crate::app::shell_rules::active_rules(
                 rules_source,
                 shell_rules,
-                &match_state.sim_runtime,
+                match_state.sim_runtime.rules(),
             ),
         )
     });
@@ -135,7 +135,7 @@ pub(crate) fn render_saved_game_loading<R>(
         &renderer.bit_font,
         shell_art,
         dialogs,
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         strings,
         Some(atlas),
         tree,

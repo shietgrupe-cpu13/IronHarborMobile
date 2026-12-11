@@ -56,7 +56,7 @@ use crate::sim::projectile::ProjectileStore;
 use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::smudge_grid::SmudgeGrid;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
@@ -374,13 +374,28 @@ impl ChronoWarp {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_state_for_test(&self) -> u8 {
+        self.pending_state()
+    }
+
     pub(crate) fn pending_state(&self) -> u8 {
         self.pending_state
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_pending_state_for_test(&mut self, state: u8) {
+        self.set_pending_state(state)
     }
 
     /// Reinforcement65F29F publishes Techno+280 after removing occupation.
     pub(crate) fn set_pending_state(&mut self, state: u8) {
         self.pending_state = state;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn state_for_test(&self) -> u8 {
+        self.state()
     }
 
     pub(crate) fn state(&self) -> u8 {
@@ -394,12 +409,22 @@ impl ChronoWarp {
         self.state = state;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn timer_for_test(&self) -> crate::sim::timer::CdTimer {
+        self.timer()
+    }
+
     pub(crate) fn timer(&self) -> crate::sim::timer::CdTimer {
         self.timer
     }
 
     pub(crate) fn start_timer(&mut self, frame: u32, duration: i32) {
         self.timer.start(frame as i32, duration);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn destination_for_test(&self) -> DriveCoord {
+        self.destination()
     }
 
     pub(crate) fn destination(&self) -> DriveCoord {
@@ -459,6 +484,11 @@ pub struct TeleportRuntime {
 }
 
 impl TeleportRuntime {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_moving_for_test(&self) -> bool {
+        self.is_moving()
+    }
+
     /// Original718080 reads class+34 ==1, independently of the warp adapter.
     pub(crate) fn is_moving(&self) -> bool {
         self.requested
@@ -466,6 +496,11 @@ impl TeleportRuntime {
 
     pub(crate) fn warp(&self) -> Option<&TeleportState> {
         self.warp.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn resolved_destination_for_test(&self) -> Option<DriveCoord> {
+        self.resolved_destination()
     }
 
     pub(crate) fn resolved_destination(&self) -> Option<DriveCoord> {
@@ -481,6 +516,11 @@ impl TeleportRuntime {
 
     pub(crate) fn chrono(&self) -> Option<&ChronoWarp> {
         self.chrono.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn chrono_mut_for_test(&mut self) -> Option<&mut ChronoWarp> {
+        self.chrono_mut()
     }
 
     pub(crate) fn chrono_mut(&mut self) -> Option<&mut ChronoWarp> {
@@ -526,6 +566,11 @@ impl TeleportRuntime {
 }
 
 impl crate::sim::game_entity::GameEntity {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn chrono_warp_for_test(&self) -> Option<&ChronoWarp> {
+        self.chrono_warp()
+    }
+
     /// The Chronosphere warp, on the active Teleport or one a Drive suspended:
     /// it holds the owner's `+0x271` and `+0x27C` whichever locomotor is active.
     pub(crate) fn chrono_warp(&self) -> Option<&ChronoWarp> {
@@ -669,7 +714,7 @@ impl crate::sim::world::Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,
@@ -702,7 +747,7 @@ pub(crate) fn teleport_move_to(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
@@ -1419,7 +1464,7 @@ fn teleport_unit_marked(
     debug_tools: &DebugTools,
     fog: &FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<PathGrid>>,

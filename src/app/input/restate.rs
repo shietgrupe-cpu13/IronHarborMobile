@@ -78,7 +78,7 @@ pub(crate) fn open(
     };
     let key = crate::rules::campaign_loading::restate_briefing_key(&selected.ini, &file_name);
     let text = strings.text(&key);
-    match_state.match_presentation.restate_text = text;
+    match_state.menus.set_restate_text(text);
     App::enter_in_game_menu_state(
         platform,
         config,
@@ -105,8 +105,7 @@ pub(crate) const DIALOG: InGameDialog = InGameDialog {
     title: Some(restate::TITLE_LABEL),
     lower: (0x423, restate::RETURN_LABEL),
     label: "Active Restate Shell 10C",
-    ui: super::dialog_page::shared_ui,
-    ui_mut: super::dialog_page::shared_ui_mut,
+    controller: super::dialog_page::InGameDialogController::Shared,
     own_checkbox_sound: false,
     help_under_held: false,
     help_fallback: |_| "",
@@ -128,17 +127,15 @@ pub(crate) fn sync(
         renderer,
         frontend,
         match_state,
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         settings,
         restate::restate_layout,
     )?;
     let rect = |id| layout.rect(id);
-    // The briefing 0x6E7 into its node, copied only when it changes; the
-    // text steps out of the state while the dialog's controller is borrowed.
-    let presentation = &mut match_state.match_presentation;
-    let briefing = std::mem::take(&mut presentation.restate_text);
+    let briefing = match_state.menus.take_restate_text();
     DIALOG.sync(
         &mut match_state.match_presentation,
+        &mut match_state.menus,
         restate::spec,
         rect,
         |gui, root| {
@@ -152,7 +149,7 @@ pub(crate) fn sync(
             );
         },
     );
-    match_state.match_presentation.restate_text = briefing;
+    match_state.menus.set_restate_text(briefing);
     Some(layout)
 }
 
@@ -180,7 +177,7 @@ pub(super) fn pointer(
         renderer,
         frontend,
         match_state,
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         settings,
         restate::restate_layout,
     ) else {
@@ -201,7 +198,7 @@ pub(super) fn pointer(
         super::dialog_page::no_sync,
     );
     play_ui_sounds(
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         process_assets.audio_catalog(),
         &mut audio.sfx_player,
         sounds,

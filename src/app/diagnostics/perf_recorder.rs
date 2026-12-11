@@ -27,7 +27,7 @@ use crate::util::time::Duration;
 
 /// Per-frame particle and render-pass counters recorded by the `perf` build.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RenderPerfStats {
+pub struct RenderPerfStats {
     pub render_particles: Duration,
     pub particles_drawn: usize,
     pub translucent_particles_drawn: usize,
@@ -84,7 +84,7 @@ struct PerfRow {
     pub gpu_ms: Option<f32>,
 }
 
-pub(crate) struct PerfRecorder {
+pub struct PerfRecorder {
     enabled: bool,
     writer: Option<BufWriter<File>>,
     /// The CSV is created at the first recorded frame, not at construction, so
@@ -119,11 +119,11 @@ impl Default for PerfRecorder {
 }
 
 impl PerfRecorder {
-    pub(crate) fn is_enabled(&self) -> bool {
+    pub fn is_enabled(&self) -> bool {
         self.enabled
     }
 
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         #[cfg(target_os = "android")]
         let enabled = android_recording_requested(crate::util::platform_dir::get());
         #[cfg(not(target_os = "android"))]
@@ -148,7 +148,7 @@ impl PerfRecorder {
 
     /// Capture the committed tick's SIM snapshot. Called at the tick's tail,
     /// where the runtime is home; the rows of the draws that follow read it.
-    pub(crate) fn note_committed_tick(&mut self, simulation: &crate::sim::world::Simulation) {
+    pub fn note_committed_tick(&mut self, simulation: &crate::sim::world::Simulation) {
         if !self.enabled {
             return;
         }
@@ -176,7 +176,7 @@ impl PerfRecorder {
     /// instead. It is the most recent tick, not a sum of the ticks this
     /// picture spans: a "where the frame went" diagnostic, not a billing
     /// ledger.
-    pub(crate) fn record_frame(
+    pub fn record_frame(
         &mut self,
         wall_ms: f64,
         render: RenderPhases,
@@ -461,7 +461,7 @@ impl PerfRecorder {
         }
     }
 
-    pub(crate) fn flush(&mut self) {
+    pub fn flush(&mut self) {
         if let Some(writer) = self.writer.as_mut()
             && let Err(error) = writer.flush()
         {
@@ -511,7 +511,7 @@ fn clear_current_session_marker() {
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 

@@ -341,7 +341,9 @@ impl Simulation {
         frame_effects: &mut FrameEffects<'_>,
     ) -> damage_consequences::DamageCommitReceipt {
         let _area = crate::sim::frame_profile::area(crate::sim::frame_profile::phase::FIRING);
-        #[cfg(test)]
+        // The stand-in module's gate: the Gattling oracle tests in
+        // vera20k-headless install it through test-support, not cfg(test).
+        #[cfg(any(test, feature = "test-support"))]
         if let crate::sim::combat::world_fire::FireVisit::Building { id, shot } = &visit
             && crate::sim::combat::receiver_fixture::substitute_building_fire(
                 &self.session,
@@ -617,7 +619,7 @@ pub(super) fn prepare_fired_wave(
     // NPatch item 14 (#2944): the wave carries FireAt's weapon index so its
     // geometry and sonic damage do not fall back to slot 0. Stock keeps
     // `None`, so the hardcoded primary and the state hash stand.
-    let wave = if rules.npatch_fixes() {
+    let wave = if rules.waves_follow_emitting_weapon() {
         wave.with_emitting_weapon_index(weapon_index)
     } else {
         wave
@@ -890,7 +892,7 @@ impl Simulation {
                 let weapon_name = match request.ares_weapon {
                     Some(weapon) => Some(self.interner.resolve(weapon)),
                     None => {
-                        let emitting = rules.npatch_fixes().then(|| {
+                        let emitting = rules.waves_follow_emitting_weapon().then(|| {
                             self.waves
                                 .get(request.wave_id)
                                 .and_then(|wave| wave.emitting_weapon_index())
@@ -1064,7 +1066,7 @@ impl Simulation {
                     // 0x75F46E): only a weapon whose Warhead is `Wall=yes`
                     // damages the wall.
                     if flags.wall
-                        && (!rules.ares()
+                        && (!rules.wave_wall_needs_wall_warhead()
                             || rules
                                 .warhead(warhead_name)
                                 .is_some_and(|warhead| warhead.wall))
@@ -1721,5 +1723,75 @@ pub(crate) fn dispatch_unit_lost_events(
             type_id: event.type_id,
             ares,
         });
+    }
+}
+
+impl Simulation {
+    /// A Wasm module's `FireWeapon`: object `id` fires weapon slot
+    /// `weapon_index` at `target` at once (the direct FireAt visit), when it
+    /// is alive, out of limbo and GetFireError (`0x006FC0B0`) answers
+    /// FIRE_OK for that slot and target. A bridge the shot breaks publishes
+    /// `BridgeStateChanged`, as a trigger action's damage does. `false`,
+    /// and no shot, when it may not fire.
+    pub fn fire_weapon_now(
+        &mut self,
+        id: u64,
+        target: TargetKind,
+        weapon_index: i32,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        use crate::sim::combat::fire_error::FireError;
+        use crate::sim::combat::fire_error_world::FireSubject;
+        let sim = &*self;
+        let ready = sim.substrate.entities.get(id).is_some_and(|firer| {
+            firer.lifecycle.object_alive()
+                && !firer.lifecycle.in_limbo()
+                && sim.object_type(firer.type_ref(), rules).is_some_and(|obj| {
+                    FireSubject {
+                        occupancy: &sim.substrate.occupancy,
+                        entities: &sim.substrate.entities,
+                        bombs: &sim.bombs,
+                        voxel_anims: &sim.substrate.voxel_anims,
+                        interner: &sim.interner,
+                        terrain_objects: &sim.terrain_objects,
+                        session: &sim.session,
+                        alliances: &sim.house_alliances,
+                        active_wave_links: &sim.active_wave_links,
+                        houses: &sim.houses,
+                        terrain: sim.map.resolved_terrain.as_ref(),
+                        overlays: sim.map.overlay_grid.as_ref(),
+                        power_states: &sim.power_states,
+                        rules,
+                        fog: None,
+                        firer,
+                        obj,
+                        target: Some(target),
+                        weapon_index,
+                    }
+                    .fire_error(true)
+                        == FireError::Ok
+                })
+        });
+        if !ready {
+            return false;
+        }
+        let receipt = self.commit_fire_visit(
+            crate::sim::combat::world_fire::FireVisit::Direct {
+                id,
+                target,
+                weapon_index,
+            },
+            rules,
+            overlay_registry,
+            frame_effects,
+        );
+        if receipt.bridge_state_changed() {
+            self.publish_trigger_effects([
+                crate::sim::trigger_runtime::TriggerEffect::BridgeStateChanged,
+            ]);
+        }
+        true
     }
 }

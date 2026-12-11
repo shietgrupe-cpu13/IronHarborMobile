@@ -169,7 +169,12 @@ impl App {
         }
         let modal = (frontend.skirmish_shell_state.choose_map_modal.as_ref())
             .filter(|modal| modal.message_box.is_none() && !modal.is_hidden())?;
-        let layout = choose_map_layout(renderer, frontend);
+        let layout = choose_map_layout(
+            renderer,
+            &frontend.screen,
+            frontend.shell_route,
+            &frontend.skirmish_shell_state,
+        );
         Some(
             crate::app::frontend::skirmish_shell_render::choose_map_search_ime_area(
                 &platform.ime,
@@ -190,7 +195,7 @@ impl App {
                 &state.frontend.screen,
             ),
             &state.shell_rules,
-            &state.match_state.sim_runtime,
+            state.match_state.sim_runtime.rules(),
         );
         Self::choose_map_search_input(
             &state.platform,
@@ -283,7 +288,12 @@ impl App {
         {
             return false;
         }
-        let layout = choose_map_layout(renderer, frontend);
+        let layout = choose_map_layout(
+            renderer,
+            &frontend.screen,
+            frontend.shell_route,
+            &frontend.skirmish_shell_state,
+        );
         let Some(modal) = frontend.skirmish_shell_state.choose_map_modal.as_mut() else {
             return false;
         };
@@ -396,6 +406,7 @@ impl App {
         frontend.skirmish_shell_state.choose_map_modal = None;
         frontend.skirmish_shell_state.validation_modal = None;
         frontend.skirmish_shell_state.game_options = None;
+        frontend.skirmish_shell_state.superweapons = None;
         // The presets page is a sub-page of the same dialog: leaving it must not
         // bring the page back with 遭遇戰.
         frontend.skirmish_shell_state.random_map_setup_modal = None;
@@ -450,8 +461,7 @@ impl App {
         state.frontend.shell_first_paint_slide = None;
         state.shell_art.clear_map_preview();
         crate::app::loading::pump::begin_loading(state, request);
-        state.match_state.input.zoom_level = 1.0;
-        state.match_state.input.zoom_target = 1.0;
+        state.match_state.input.set_zoom_immediate(1.0);
         Ok(())
     }
 
@@ -608,7 +618,9 @@ impl App {
         // The next press already finds the new page.
         crate::app::frontend::shell_layout::sync_skirmish_wide(
             &state.renderer,
-            &mut state.frontend,
+            &state.frontend.screen,
+            state.frontend.shell_route,
+            &mut state.frontend.skirmish_shell_state,
             &state.maps,
             &state.settings,
         );
@@ -626,6 +638,7 @@ impl App {
         let rules = MatchRules {
             superweapon_limit: profile.superweapon_limit(),
             terrain_deformation: profile.terrain_deformation(),
+            fix_original_bugs: profile.fix_original_bugs(),
             skirmish_cheats: profile.skirmish_cheats(),
             session: skirmish_shell.session,
             short_game: skirmish_shell.short_game,
@@ -657,12 +670,20 @@ impl App {
         // Game unticking Bases may have unticked.
         shell.session = rules.session;
         shell.short_game = rules.short_game;
-        let shared_rules_changed = (settings.superweapon_limit(), settings.terrain_deformation())
-            != (rules.superweapon_limit, rules.terrain_deformation);
+        let shared_rules_changed = (
+            settings.superweapon_limit(),
+            settings.terrain_deformation(),
+            settings.fix_original_bugs(),
+        ) != (
+            rules.superweapon_limit,
+            rules.terrain_deformation,
+            rules.fix_original_bugs,
+        );
         let changed = shared_rules_changed || settings.skirmish_cheats() != rules.skirmish_cheats;
         settings.keep_skirmish_rules(
             rules.superweapon_limit,
             rules.terrain_deformation,
+            rules.fix_original_bugs,
             rules.skirmish_cheats,
         );
         if shared_rules_changed {
@@ -670,6 +691,7 @@ impl App {
             // its room with them.
             process_assets.set_superweapon_limit(i32::from(rules.superweapon_limit));
             process_assets.set_terrain_deformation(rules.terrain_deformation);
+            process_assets.set_fix_original_bugs(rules.fix_original_bugs);
         }
         if changed {
             crate::app::persistence::options::persist_options_profile(config, settings);
@@ -699,8 +721,32 @@ impl App {
         settings: &mut RetailOptionsProfile,
         key: vera20k_gui::Key,
     ) {
-        use crate::ui::skirmish_shell::game_options;
-        let page = skirmish_layout(renderer, frontend, maps);
+        use crate::ui::skirmish_shell::{game_options, superweapons};
+        let page = skirmish_layout(
+            renderer,
+            &frontend.screen,
+            &frontend.skirmish_shell_state,
+            maps,
+        );
+        if frontend.skirmish_shell_state.superweapons.is_some() {
+            let close = superweapons::key(
+                dialogs,
+                &mut frontend.skirmish_shell_state,
+                &superweapons::SuperweaponLayout::over(&page),
+                key,
+            );
+            if close {
+                Self::close_skirmish_superweapons(
+                    platform,
+                    config,
+                    frontend,
+                    dialogs,
+                    process_assets,
+                    settings,
+                );
+            }
+            return;
+        }
         let close = game_options::key(
             dialogs,
             &mut frontend.skirmish_shell_state,
@@ -719,6 +765,57 @@ impl App {
         }
     }
 
+    /// Opens VERA's Superweapons page over Game Options, filled from the
+    /// rules the launch will read and the limits the profile keeps.
+    fn open_skirmish_superweapons(
+        frontend: &mut FrontendState,
+        process_assets: &ProcessAssets,
+        options_profile: &RetailOptionsProfile,
+    ) {
+        use crate::ui::skirmish_shell::superweapons::{SuperweaponBox, SuperweaponPage};
+        let Some(open) = frontend.skirmish_shell_state.game_options.as_mut() else {
+            return;
+        };
+        open.open_superweapons = false;
+        // Rows the page leaves alone follow the slider as it stands now, not as
+        // the profile had it when the box opened.
+        let followed = open.rules.superweapon_limit;
+        let entries = process_assets.superweapon_entries();
+        if entries.is_empty() {
+            // Nothing the rules call a superweapon: leave Game Options alone
+            // rather than open an empty page.
+            return;
+        }
+        let page = SuperweaponPage::new(&entries, options_profile.superweapon_limits(), followed);
+        frontend.skirmish_shell_state.superweapons = Some(SuperweaponBox::new(page));
+    }
+
+    /// Back from the Superweapons page: its rows become the profile's limits
+    /// and the next scenario's rules.
+    pub(super) fn close_skirmish_superweapons(
+        platform: &PlatformState,
+        config: &crate::app::config::Config,
+        frontend: &mut FrontendState,
+        dialogs: &mut crate::ui::shell::controller::DialogController,
+        process_assets: &mut ProcessAssets,
+        options_profile: &mut RetailOptionsProfile,
+    ) {
+        use crate::ui::skirmish_shell::superweapons;
+        let Some(open) = frontend.skirmish_shell_state.superweapons.take() else {
+            return;
+        };
+        if dialogs.top_id() == Some(superweapons::DIALOG) {
+            dialogs.pop();
+        }
+        let values = open.page().values();
+        if *options_profile.superweapon_limits() != values {
+            options_profile.set_superweapon_limits(values.clone());
+            process_assets.set_superweapon_limits(&values);
+            crate::app::persistence::options::persist_options_profile(config, options_profile);
+        }
+        platform.window.request_redraw();
+    }
+
     fn route_game_options_mouse(
         platform: &PlatformState,
         config: &crate::app::config::Config,
@@ -734,12 +831,52 @@ impl App {
         settings: &mut RetailOptionsProfile,
         at: Pointer,
     ) -> bool {
-        use crate::ui::skirmish_shell::game_options;
+        use crate::ui::skirmish_shell::{game_options, superweapons};
+        let page = skirmish_layout(
+            renderer,
+            &frontend.screen,
+            &frontend.skirmish_shell_state,
+            maps,
+        );
+        let (x, y) = match_state.input.cursor_px();
+        if frontend.skirmish_shell_state.superweapons.is_some() {
+            let (cues, close) = superweapons::pointer(
+                dialogs,
+                &mut frontend.skirmish_shell_state,
+                &superweapons::SuperweaponLayout::over(&page),
+                at,
+                x,
+                y,
+            );
+            sounds.extend(cues.into_iter().map(UiSound::from));
+            if close {
+                Self::close_skirmish_superweapons(
+                    platform,
+                    config,
+                    frontend,
+                    dialogs,
+                    process_assets,
+                    settings,
+                );
+            }
+            platform.window.request_redraw();
+            if at != Pointer::Down {
+                Self::update_skirmish_shell_status_help(
+                    &platform.window,
+                    shell_art,
+                    frontend,
+                    dialogs,
+                    maps,
+                    strings,
+                    x,
+                    y,
+                );
+            }
+            return true;
+        }
         if frontend.skirmish_shell_state.game_options.is_none() {
             return false;
         }
-        let page = skirmish_layout(renderer, frontend, maps);
-        let (x, y) = match_state.input.cursor_px();
         let (cues, close) = game_options::pointer(
             dialogs,
             &mut frontend.skirmish_shell_state,
@@ -758,6 +895,13 @@ impl App {
                 process_assets,
                 settings,
             );
+        } else if frontend
+            .skirmish_shell_state
+            .game_options
+            .as_ref()
+            .is_some_and(|open| open.open_superweapons)
+        {
+            Self::open_skirmish_superweapons(frontend, process_assets, settings);
         }
         platform.window.request_redraw();
         if at != Pointer::Down {
@@ -928,7 +1072,12 @@ impl App {
                 current_record_index,
             )
         };
-        let layout = choose_map_layout(renderer, frontend);
+        let layout = choose_map_layout(
+            renderer,
+            &frontend.screen,
+            frontend.shell_route,
+            &frontend.skirmish_shell_state,
+        );
         let session = &match_state.session;
         let context = if frontend.shell_route == ShellRoute::NetworkSetup {
             let room = session.network_room();
@@ -981,7 +1130,12 @@ impl App {
         frontend: &mut FrontendState,
     ) {
         let dir = Self::random_map_dir(game_config);
-        let layout = crate::app::frontend::shell_layout::choose_map_layout(renderer, frontend);
+        let layout = crate::app::frontend::shell_layout::choose_map_layout(
+            renderer,
+            &frontend.screen,
+            frontend.shell_route,
+            &frontend.skirmish_shell_state,
+        );
         if let Some(modal) = frontend
             .skirmish_shell_state
             .choose_map_modal
@@ -1098,7 +1252,12 @@ impl App {
         ) else {
             return;
         };
-        let layout = choose_map_layout(renderer, frontend);
+        let layout = choose_map_layout(
+            renderer,
+            &frontend.screen,
+            frontend.shell_route,
+            &frontend.skirmish_shell_state,
+        );
         if let Some(modal) = frontend.skirmish_shell_state.choose_map_modal.as_mut() {
             modal.replace_rows(rows, maps.catalog().records(), &layout, clicked);
         }
@@ -1246,7 +1405,12 @@ impl App {
         sounds: &mut UiSounds,
         at: Pointer,
     ) -> Option<ClientStep> {
-        let layout = choose_map_layout(renderer, frontend);
+        let layout = choose_map_layout(
+            renderer,
+            &frontend.screen,
+            frontend.shell_route,
+            &frontend.skirmish_shell_state,
+        );
         let (x, y) = match_state.input.cursor_px();
         let modal = frontend.skirmish_shell_state.choose_map_modal.as_mut()?;
         let input = crate::ui::skirmish_shell::choose_map_page::pointer(
@@ -1292,7 +1456,12 @@ impl App {
         frontend: &mut FrontendState,
         dialogs: &mut DialogController,
     ) -> Option<Instant> {
-        let layout = choose_map_layout(renderer, frontend);
+        let layout = choose_map_layout(
+            renderer,
+            &frontend.screen,
+            frontend.shell_route,
+            &frontend.skirmish_shell_state,
+        );
         let modal = frontend.skirmish_shell_state.choose_map_modal.as_mut()?;
         let (moved, next) =
             crate::ui::skirmish_shell::choose_map_page::poll(dialogs, modal, &layout);
@@ -1383,7 +1552,12 @@ impl App {
         session: &MatchSession,
         fired_button: ChooseMapModalButton,
     ) -> Option<ClientStep> {
-        let layout = choose_map_layout(renderer, frontend);
+        let layout = choose_map_layout(
+            renderer,
+            &frontend.screen,
+            frontend.shell_route,
+            &frontend.skirmish_shell_state,
+        );
         let modal = frontend.skirmish_shell_state.choose_map_modal.as_mut()?;
         // Every way out slides `0x6B` out first (`0x007757E0` ->
         // `ShellDialog__SlideOutAndWait`); its result runs afterwards.
@@ -1597,7 +1771,7 @@ impl App {
                     &state.frontend.screen,
                 ),
                 &state.shell_rules,
-                &state.match_state.sim_runtime,
+                state.match_state.sim_runtime.rules(),
             ),
             state.process_assets.audio_catalog(),
             &mut state.audio.sfx_player,
@@ -2138,7 +2312,12 @@ impl App {
         rules: Option<&crate::rules::ruleset::RuleSet>,
         strings: &Strings,
     ) -> Option<vera20k_gui::NodeId> {
-        let layout = skirmish_layout(renderer, frontend, maps);
+        let layout = skirmish_layout(
+            renderer,
+            &frontend.screen,
+            &frontend.skirmish_shell_state,
+            maps,
+        );
         let labels = crate::app::frontend::skirmish_shell_render::skirmish_labels(
             frontend, maps, rules, strings,
         );
@@ -2171,7 +2350,12 @@ impl App {
         options_profile: &RetailOptionsProfile,
         at: Pointer,
     ) -> Option<ClientStep> {
-        let layout = skirmish_layout(renderer, frontend, maps);
+        let layout = skirmish_layout(
+            renderer,
+            &frontend.screen,
+            &frontend.skirmish_shell_state,
+            maps,
+        );
         let labels = crate::app::frontend::skirmish_shell_render::skirmish_labels(
             frontend, maps, rules, strings,
         );
@@ -2246,7 +2430,7 @@ impl App {
                             &state.frontend.screen,
                         ),
                         &state.shell_rules,
-                        &state.match_state.sim_runtime,
+                        state.match_state.sim_runtime.rules(),
                     ),
                     state.process_assets.audio_catalog(),
                     &mut state.audio.sfx_player,
@@ -2276,7 +2460,7 @@ impl App {
                                 &state.frontend.screen,
                             ),
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         state.process_assets.audio_catalog(),
                         &mut state.audio.sfx_player,
@@ -2304,7 +2488,7 @@ impl App {
                                 &state.frontend.screen,
                             ),
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         state.process_assets.audio_catalog(),
                         &mut state.audio.sfx_player,
@@ -2333,7 +2517,7 @@ impl App {
                                 &state.frontend.screen,
                             ),
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         state.process_assets.audio_catalog(),
                         &mut state.audio.sfx_player,
@@ -2359,7 +2543,7 @@ impl App {
                                     &state.frontend.screen,
                                 ),
                                 &state.shell_rules,
-                                &state.match_state.sim_runtime,
+                                state.match_state.sim_runtime.rules(),
                             ),
                             state.process_assets.audio_catalog(),
                             &mut state.audio.sfx_player,
@@ -2387,7 +2571,7 @@ impl App {
                                 &state.frontend.screen,
                             ),
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         state.process_assets.audio_catalog(),
                         &mut state.audio.sfx_player,
@@ -2414,7 +2598,7 @@ impl App {
                                 &state.frontend.screen,
                             ),
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         state.process_assets.audio_catalog(),
                         &mut state.audio.sfx_player,
@@ -2444,7 +2628,7 @@ impl App {
                                 &state.frontend.screen,
                             ),
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         state.process_assets.audio_catalog(),
                         &mut state.audio.sfx_player,
@@ -2472,7 +2656,7 @@ impl App {
                                 &state.frontend.screen,
                             ),
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         state.process_assets.audio_catalog(),
                         &mut state.audio.sfx_player,
@@ -2502,7 +2686,7 @@ impl App {
                                 &state.frontend.screen,
                             ),
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         state.process_assets.audio_catalog(),
                         &mut state.audio.sfx_player,
@@ -2532,7 +2716,7 @@ impl App {
                                 &state.frontend.screen,
                             ),
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         state.process_assets.audio_catalog(),
                         &mut state.audio.sfx_player,
@@ -2563,7 +2747,7 @@ impl App {
                                 &state.frontend.screen,
                             ),
                             &state.shell_rules,
-                            &state.match_state.sim_runtime,
+                            state.match_state.sim_runtime.rules(),
                         ),
                         state.process_assets.audio_catalog(),
                         &mut state.audio.sfx_player,
@@ -2607,7 +2791,7 @@ impl App {
                     &state.frontend.screen,
                 ),
                 &state.shell_rules,
-                &state.match_state.sim_runtime,
+                state.match_state.sim_runtime.rules(),
             ),
             state.process_assets.audio_catalog(),
             &mut state.audio.sfx_player,
@@ -2631,7 +2815,7 @@ impl App {
                     &state.frontend.screen,
                 ),
                 &state.shell_rules,
-                &state.match_state.sim_runtime,
+                state.match_state.sim_runtime.rules(),
             );
             let step = Self::skirmish_page_pointer(
                 &state.platform,
@@ -2656,7 +2840,7 @@ impl App {
                         &state.frontend.screen,
                     ),
                     &state.shell_rules,
-                    &state.match_state.sim_runtime,
+                    state.match_state.sim_runtime.rules(),
                 ),
                 state.process_assets.audio_catalog(),
                 &mut state.audio.sfx_player,
@@ -2686,7 +2870,7 @@ impl App {
                 &state.frontend.screen,
             ),
             &state.shell_rules,
-            &state.match_state.sim_runtime,
+            state.match_state.sim_runtime.rules(),
         );
         let step = Self::skirmish_page_pointer(
             &state.platform,
@@ -2711,7 +2895,7 @@ impl App {
                     &state.frontend.screen,
                 ),
                 &state.shell_rules,
-                &state.match_state.sim_runtime,
+                state.match_state.sim_runtime.rules(),
             ),
             state.process_assets.audio_catalog(),
             &mut state.audio.sfx_player,
@@ -2749,7 +2933,7 @@ impl App {
                     &state.frontend.screen,
                 ),
                 &state.shell_rules,
-                &state.match_state.sim_runtime,
+                state.match_state.sim_runtime.rules(),
             ),
             state.process_assets.audio_catalog(),
             &mut state.audio.sfx_player,
@@ -2772,7 +2956,7 @@ impl App {
                 &state.frontend.screen,
             ),
             &state.shell_rules,
-            &state.match_state.sim_runtime,
+            state.match_state.sim_runtime.rules(),
         );
         let step = Self::skirmish_page_pointer(
             &state.platform,
@@ -2797,7 +2981,7 @@ impl App {
                     &state.frontend.screen,
                 ),
                 &state.shell_rules,
-                &state.match_state.sim_runtime,
+                state.match_state.sim_runtime.rules(),
             ),
             state.process_assets.audio_catalog(),
             &mut state.audio.sfx_player,
@@ -2842,7 +3026,7 @@ impl App {
                     &state.frontend.screen,
                 ),
                 &state.shell_rules,
-                &state.match_state.sim_runtime,
+                state.match_state.sim_runtime.rules(),
             );
             let step = Self::skirmish_page_pointer(
                 &state.platform,
@@ -2867,7 +3051,7 @@ impl App {
                         &state.frontend.screen,
                     ),
                     &state.shell_rules,
-                    &state.match_state.sim_runtime,
+                    state.match_state.sim_runtime.rules(),
                 ),
                 state.process_assets.audio_catalog(),
                 &mut state.audio.sfx_player,
@@ -2909,7 +3093,12 @@ impl App {
         {
             return true;
         }
-        let layout = skirmish_layout(renderer, frontend, maps);
+        let layout = skirmish_layout(
+            renderer,
+            &frontend.screen,
+            &frontend.skirmish_shell_state,
+            maps,
+        );
         let labels = crate::app::frontend::skirmish_shell_render::skirmish_labels(
             frontend, maps, rules, strings,
         );

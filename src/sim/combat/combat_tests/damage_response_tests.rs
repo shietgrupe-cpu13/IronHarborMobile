@@ -716,60 +716,6 @@ fn retail_fraidycat_hit_by_a_source_scatters_twice() {
     assert_ne!(both_rng, tail_rng, "a second draw");
 }
 
-/// What the Foot and Infantry receivers add after the Techno tail, on
-/// stock rules:
-/// - a computer's `Engineer=` man in Guard queues Hunt
-///   (`0x00518BF2..0x00518C3F`), with or without a source; a human's, or one
-///   in Sleep, does not;
-/// - a teamless Foot in `[Harmless]` (NoThreat, not Zombie) hit by a source
-///   takes `Enter_Idle_Mode(0, 1)` (`0x004D749F..0x004D74C7`): the tail's
-///   Scatter gave it a NavCom, so it queues Move. A team member, or a hit
-///   without a source, keeps Harmless.
-#[test]
-fn retail_infantry_postlude_hunts_and_idles() {
-    let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules() else {
-        return;
-    };
-    assert!(rules.object("ENGINEER").unwrap().engineer);
-    let harmless = rules.mission_control.entry(MissionType::Harmless).unwrap();
-    assert!(harmless.no_threat && !harmless.zombie && !harmless.retaliate);
-    let queued = |type_id: &str, human: bool, mission: MissionType, sourced: bool, team: bool| {
-        let (sim, ids, _) = retail_arena_hit(
-            &rules,
-            &[
-                (type_id, "Neutral", human, 10),
-                ("E2", "Russians", false, 14),
-            ],
-            sourced,
-            |sim, ids| {
-                let victim = sim.substrate.entities.get_mut(ids[0]).unwrap();
-                set_mission(victim, mission, MissionId::NONE);
-                if team {
-                    let owner = victim.owner();
-                    let script = sim.interner.intern("Script");
-                    sim.team_script_vm
-                        .create_team(owner, script, vec![ids[0]], 0);
-                }
-            },
-        );
-        sim.substrate
-            .entities
-            .get(ids[0])
-            .unwrap()
-            .mission
-            .queued()
-            .known()
-    };
-    use MissionType::{Guard, Harmless, Hunt, Move, Sleep};
-    assert_eq!(queued("ENGINEER", false, Guard, false, false), Some(Hunt));
-    assert_eq!(queued("ENGINEER", false, Guard, true, false), Some(Hunt));
-    assert_eq!(queued("ENGINEER", true, Guard, false, false), None);
-    assert_eq!(queued("ENGINEER", false, Sleep, false, false), None);
-    assert_eq!(queued("E1", false, Harmless, true, false), Some(Move));
-    assert_eq!(queued("E1", false, Harmless, false, false), None);
-    assert_eq!(queued("E1", false, Harmless, true, true), None);
-}
-
 /// A Chaos Drone's gas (`PsychGasCreate`, `Psychedelic=yes`) returns result 1
 /// from TechnoClass's Psychedelic arm (`0x00701DBA`), and the Infantry
 /// receiver's tail follows (`0x00518BB2..`). With a source a Fraidycat
@@ -952,7 +898,7 @@ fn retail_berserk_gi_targets_its_own_house() {
             &sim.fog,
             &sim.house_alliances,
             &sim.active_wave_links,
-            &sim.team_script_vm,
+            &*sim.team_script_vm,
             &sim.houses,
             sim.map.zone_grid.as_ref(),
             sim.map.path_grid.as_deref(),
@@ -1028,7 +974,7 @@ fn retail_gi_scan_asks_only_its_own_house_about_allies() {
             &sim.fog,
             &sim.house_alliances,
             &sim.active_wave_links,
-            &sim.team_script_vm,
+            &*sim.team_script_vm,
             &sim.houses,
             sim.map.zone_grid.as_ref(),
             sim.map.path_grid.as_deref(),

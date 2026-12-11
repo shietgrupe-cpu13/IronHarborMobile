@@ -222,7 +222,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -358,6 +358,16 @@ fn chrono_owner_alive(entities: &EntityStore, id: u64) -> bool {
 }
 
 impl Simulation {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn process_chrono_warp_for_test(
+        &mut self,
+        id: u64,
+        rules: &RuleSet,
+        ctx: &mut ObjectAiCtx<'_>,
+    ) -> Result<bool, FrameAdvanceError> {
+        self.process_chrono_warp(id, rules, ctx)
+    }
+
     /// The Teleport Process of an owner whose Teleport holds a Chronosphere
     /// warp: the state it is in (module docs). Answers whether state 5's
     /// `Per_Cell_Process(2)` changed a bridge's state. Each state is
@@ -613,7 +623,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -683,7 +693,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -1618,7 +1628,7 @@ impl Simulation {
                     // (1005D420, hook 0x718871): an Amphibious,
                     // AmphibiousCrusher, AmphibiousDestroyer or WaterBeach
                     // MovementZone floats too, powered or not.
-                    rules.ares()
+                    rules.chrono_floats_amphibious()
                         && matches!(
                             object.movement_zone,
                             MovementZone::Amphibious
@@ -1685,7 +1695,7 @@ impl Simulation {
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
             self.map.overlay_grid.as_ref(),

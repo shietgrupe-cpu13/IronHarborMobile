@@ -361,7 +361,7 @@ impl Simulation {
             )
             // NPatch (NPExt item 30, #2973): a building captured by an ally
             // must not take a fresh charge from that ally's demolition unit.
-            || (rules.npatch_fixes()
+            || (rules.capture_clears_stale_targets()
                 && self.substrate.entities.get(id).is_some_and(|planter| {
                     crate::sim::combat::combat_weapon::is_ally_by_object(
                         Some(&self.house_alliances),
@@ -386,7 +386,7 @@ impl Simulation {
                     &self.house_alliances,
                     &mut self.lifecycle_test_events,
                     &mut self.sound_events,
-                    &self.team_script_vm,
+                    &*self.team_script_vm,
                     &self.houses,
                     self.map.zone_grid.as_ref(),
                     &self.map.path_grid,
@@ -614,7 +614,7 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,

@@ -375,7 +375,7 @@ pub(crate) fn view(
     };
     let computer = strings.text("TXT_COMPUTER");
     let listeners: Vec<_> = (0..sim.houses().order().len())
-        .map(|index| match_state.match_presentation.chat.listens(index))
+        .map(|index| match_state.messages.chat().listens(index))
         .collect();
     let switches = DiplomacyRules {
         allies_allowed: rules.general.allies_allowed,
@@ -391,7 +391,12 @@ pub(crate) fn view(
         sim,
         rules,
         switches,
-        &HouseUiSources::from_state(match_state, Some(rules), strings.table(), &computer),
+        &HouseUiSources::new(
+            match_state.match_presentation.house_color_map(),
+            Some(rules),
+            strings.table(),
+            &computer,
+        ),
         |country| {
             crate::app::presentation::house_ui::country_display_name(
                 Some(rules),
@@ -401,7 +406,7 @@ pub(crate) fn view(
             )
         },
     );
-    let paging = match_state.match_presentation.diplomacy_page;
+    let paging = match_state.menus.diplomacy_page();
     let range = paging.range(resolved.rows.len(), DIPLOMACY_ROWS);
     view.first_row = range.start;
     view.page_index = paging.index(resolved.rows.len(), DIPLOMACY_ROWS);
@@ -437,8 +442,7 @@ pub(crate) const DIALOG: InGameDialog = InGameDialog {
     title: Some(diplomacy::TITLE_LABEL),
     lower: (0x423, diplomacy::RETURN_LABEL),
     label: "Active Diplomacy Shell 73",
-    ui: super::dialog_page::shared_ui,
-    ui_mut: super::dialog_page::shared_ui_mut,
+    controller: super::dialog_page::InGameDialogController::Shared,
     // The boxes play GUICheckboxSound where their proc cases do, below.
     own_checkbox_sound: true,
     help_under_held: false,
@@ -483,20 +487,21 @@ pub(crate) fn sync(
         renderer,
         frontend,
         match_state,
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         settings,
     )?;
     let view = view(
         frontend,
         maps,
         match_state,
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         strings,
     );
     let rect = |id| view.rect(&layout, id);
     let sync = |gui: &mut vera20k_gui::Gui, root| view.sync(&layout, gui, root);
     DIALOG.sync(
         &mut match_state.match_presentation,
+        &mut match_state.menus,
         diplomacy::spec,
         rect,
         sync,
@@ -530,7 +535,7 @@ pub(super) fn pointer(
         renderer,
         frontend,
         match_state,
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         settings,
     ) else {
         return;
@@ -539,7 +544,7 @@ pub(super) fn pointer(
         frontend,
         maps,
         match_state,
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         strings,
     );
     let rect = |id| view.rect(&layout, id);
@@ -558,7 +563,7 @@ pub(super) fn pointer(
         sync,
     );
     play_ui_sounds(
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
         process_assets.audio_catalog(),
         &mut audio.sfx_player,
         sounds,
@@ -590,7 +595,7 @@ pub(super) fn pointer(
                 );
             }
             Some(control @ (DiplomacyControl::PreviousPage | DiplomacyControl::NextPage)) => {
-                match_state.match_presentation.diplomacy_page.change(
+                match_state.menus.diplomacy_page_mut().change(
                     control == DiplomacyControl::NextPage,
                     view.page_count * DIPLOMACY_ROWS,
                     DIPLOMACY_ROWS,
@@ -604,7 +609,7 @@ pub(super) fn pointer(
                     crate::app::shell_rules::active_rules(
                         rules_source,
                         shell_rules,
-                        &match_state.sim_runtime,
+                        match_state.sim_runtime.rules(),
                     ),
                     process_assets.audio_catalog(),
                     &mut audio.sfx_player,
@@ -618,7 +623,7 @@ pub(super) fn pointer(
                     crate::app::shell_rules::active_rules(
                         rules_source,
                         shell_rules,
-                        &match_state.sim_runtime,
+                        match_state.sim_runtime.rules(),
                     ),
                     process_assets.audio_catalog(),
                     &mut audio.sfx_player,
@@ -632,7 +637,7 @@ pub(super) fn pointer(
                     crate::app::shell_rules::active_rules(
                         rules_source,
                         shell_rules,
-                        &match_state.sim_runtime,
+                        match_state.sim_runtime.rules(),
                     ),
                     process_assets.audio_catalog(),
                     &mut audio.sfx_player,
@@ -729,9 +734,9 @@ pub(crate) fn toggle_alliance_hotkey(
             .sim_runtime
             .runtime()
             .map(|runtime| &runtime.simulation),
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
-        &match_state.input.selection_order,
-        match_state.input.selection_order_pending,
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
+        match_state.input.selection_order(),
+        match_state.input.selection_order_pending(),
     )
     .first()
     .copied();
@@ -772,8 +777,8 @@ fn toggle_chat_box(
         return;
     };
     match_state
-        .match_presentation
-        .chat
+        .messages
+        .chat_mut()
         .set_listens(index, !chat.checked);
     sounds.push(UiSound::GuiCheckbox);
 }

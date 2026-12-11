@@ -47,7 +47,9 @@ VERA20K هو إعادة تنفيذ مفتوحة المصدر بلغة Rust لم�
 
 سيساعد القائمون على المشروع في المراجعة والتكامل والدمج، وسيُنسب إليك الفضل كاملًا في مساهمتك. راجع [CONTRIBUTING.md](../../CONTRIBUTING.md) لمعرفة شروط المساهمة.
 
-المشرفون: [Halvor Nikolai Rusten](https://github.com/hrusten)، [风雨声](https://github.com/996666925)، [Kironix](https://github.com/EncoreAlpha)، [Randerion(HaoJun0823)](https://github.com/HaoJun0823)، [libi](https://github.com/libi)، [zzzzzzh123](https://github.com/zzzzzzh123)، [八音盒](https://github.com/1372704087)
+المديرون: [Halvor Nikolai Rusten](https://github.com/hrusten)، [Randerion(HaoJun0823)](https://github.com/HaoJun0823)، [libi](https://github.com/libi)، [Norrapat Nimmanee](https://github.com/icharge)
+
+القائمون على المشروع: [风雨声](https://github.com/996666925)، [Kironix](https://github.com/EncoreAlpha)، [zzzzzzzh321](https://github.com/zzzzzzzh321)، [八音盒](https://github.com/1372704087)، [hathlife](https://github.com/hathlife)، [IronShock](https://github.com/IronShock)
 
 النقاش يجري على [Discord](https://discord.gg/kmjRUn5m5F) وفي مجموعة QQ (1097193563).
 
@@ -210,6 +212,7 @@ This product includes software developed by the [Kratos Authors](../en/kratos.md
 ## التوثيق
 
 - [أطلس التوثيق](https://yuriplanet.github.io/vera20k/atlas/): تصفح جميع الوثائق في المتصفح حسب الموضوع: طريقة اللعب، الإضافات، البناء، القواعد، الواجهة واللعب الجماعي.
+- [إحصائيات المستودع](https://yuriplanet.github.io/vera20k/stats/): عدد أسطر Rust خلال 150 يومًا، عدد الاختبارات، استخدام unsafe وأهداف إعادة الهيكلة حسب الأنظمة الفرعية.
 - [معاينة WebAssembly](../en/wasm.md): بنية اختيارية للعب الفردي تعمل في المتصفح.
 - [دليل التعديلات](../en/modding.md): ما تستطيع التعديلات فعله وما لا تستطيعه، وكيف يختلف VERA20K عن اللعبة الأصلية.
 - [ملفات تعريف INI](../en/ini-roots.md): اختيار ملفات القواعد والرسوم والذكاء الاصطناعي.
@@ -222,3 +225,5 @@ This product includes software developed by the [Kratos Authors](../en/kratos.md
 ترجمة لـ [README.md](../../README.md)؛ يُرجى تحديثها مع النسخة الإنجليزية.
 
 </div>
+
+<a href="https://yuriplanet.github.io/vera20k/stats/"><img src="https://yuriplanet.github.io/vera20k/stats/repo-stats.svg" alt="إحصائيات مستودع VERA20K: عدد أسطر Rust خلال 150 يومًا، الاختبارات الآلية، الحزم، كود Rust الآمن ومؤشرات الدين التقني" width="100%"></a>

@@ -376,13 +376,18 @@ impl PartialEq for RawCellOccupationGrid {
 impl Eq for RawCellOccupationGrid {}
 
 impl RawCellOccupationGrid {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_test() -> Self {
+        Self::new()
+    }
+
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Monotonic counter bumped on every raw occupation mutation.
     #[inline]
-    pub(crate) const fn writes(&self) -> u64 {
+    pub const fn writes(&self) -> u64 {
         self.writes
     }
 
@@ -417,6 +422,15 @@ impl RawCellOccupationGrid {
             ),
             None => ((0, None), (0, None)),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn occupant_at_for_test(
+        &self,
+        key: RawCellKey,
+        layer: MovementLayer,
+    ) -> (u8, Option<InternedId>) {
+        self.occupant_at(key, layer)
     }
 
     /// The receiver's raw byte on `layer` and the infantry owner retained
@@ -569,7 +583,7 @@ impl RawCellOccupationGrid {
     /// changes, matching native's retained House index. Repair CanEnter uses
     /// this raw slot even when no infantry object remains in the selected list.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn mark_ground_infantry(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
+    pub fn mark_ground_infantry_for_test(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
         let key = RawCellKey::Real(rx, ry);
         self.write_occupant(key, MovementLayer::Ground, mask, Some(owner), true);
     }
@@ -613,7 +627,7 @@ impl RawCellOccupationGrid {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn mark_deck_infantry(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
+    pub fn mark_deck_infantry_for_test(&mut self, rx: u16, ry: u16, mask: u8, owner: InternedId) {
         let key = RawCellKey::Real(rx, ry);
         self.write_occupant(key, MovementLayer::Bridge, mask, Some(owner), true);
     }
@@ -1860,9 +1874,9 @@ mod tests {
     #[test]
     fn infantry_owner_indices_follow_selected_plane_and_functional_bits() {
         let mut grid = RawCellOccupationGrid::new();
-        grid.mark_ground_infantry(7, 9, 1 << 2, InternedId::from_index(41));
-        grid.mark_ground_infantry(7, 9, 1 << 3, InternedId::from_index(42));
-        grid.mark_deck_infantry(7, 9, 1 << 4, InternedId::from_index(99));
+        grid.mark_ground_infantry_for_test(7, 9, 1 << 2, InternedId::from_index(41));
+        grid.mark_ground_infantry_for_test(7, 9, 1 << 3, InternedId::from_index(42));
+        grid.mark_deck_infantry_for_test(7, 9, 1 << 4, InternedId::from_index(99));
 
         assert_eq!(grid.ground_bits(7, 9) & 0x1C, 0x0C);
         assert_eq!(
@@ -2195,5 +2209,16 @@ mod tests {
             grid.get(2000, 5).unwrap().as_slice()[0].slot,
             store.slot_of(999)
         );
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl OccupancyGrid {
+    /// [`Self::validate_memberships`] for a fixture's closing check.
+    pub fn validate_memberships_for_test(
+        &self,
+        entities: &crate::sim::entity_store::EntityStore,
+    ) -> Result<(), String> {
+        self.validate_memberships(entities)
     }
 }

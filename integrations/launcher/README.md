@@ -1,4 +1,4 @@
-# VERA 20 000 LAUNCHER
+# VERA 20000 LAUNCHER
 
 Native desktop multiplayer launcher for **VERA20k** (*Command & Conquer: Red Alert 2 — Yuri's Revenge*), built with **Tauri v2 (Rust)** + **Vite / TypeScript / Tailwind CSS** + a real-time **8K WebGL2 spinning Planet Earth** backdrop.
 
@@ -14,7 +14,7 @@ Native desktop multiplayer launcher for **VERA20k** (*Command & Conquer: Red Ale
 - **Real VERA20k CLI & Updater integration (Rust backend):**
   - Auto-detection & native file pickers for `vera20k(.exe)` and retail `ra2_dir`
   - Live `vera20k --version`, `--probe`, `--generate-map` (`VR1-…` share codes), and `-SPAWN` (`spawn.ini`) launch handoff
-  - Ed25519-verified engine update checks (`downloads.vera20k.org`) and GitHub launcher release checks (`launcher-v*` tags)
+  - Ed25519-verified engine & desktop launcher update checks and one-click in-place installs via `downloads.vera20k.org` (with SHA-256 verified GitHub Releases fallback)
 
 ## Development
 
@@ -49,3 +49,17 @@ npm run tauri build
 - **Windows:** produces `.msi` and NSIS `.exe` installers under `integrations/launcher/src-tauri/target/release/bundle/`
 - **macOS:** produces `.app` and `.dmg` under `integrations/launcher/src-tauri/target/release/bundle/`
 - **Linux:** produces `.AppImage`, `.deb`, and `.rpm` under `integrations/launcher/src-tauri/target/release/bundle/`
+
+### Releases
+
+The launcher ships with the game: every dev build and release of VERA20k
+(`.github/workflows/release.yml`) also builds its NSIS setup, one universal
+macOS `.dmg` (signed and notarized like the game's) and an x64 `.deb` for
+Debian and Ubuntu, from the same commit and with the game's version
+(`.github/workflows/launcher-installers.yml`). The `.deb` requires WebKitGTK
+2.40 or later (`bundle.linux.deb.depends` in `tauri.conf.json`), which wry's
+`linux-body` feature needs; raise it when wry needs more. The version lives
+only in `src-tauri/Cargo.toml` (and its `Cargo.lock` entry); the release
+refuses to start when it differs from the game's. To try a branch's
+installers, unsigned, run Desktop Launcher (`launcher.yml`) by hand with
+`bundle` set.

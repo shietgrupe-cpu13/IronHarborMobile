@@ -14,7 +14,7 @@ use crate::sim::movement::track_host::leave_crate_pickup;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
@@ -301,7 +301,7 @@ pub(crate) fn foot_force_immediate_destination(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<crate::sim::pathfinding::PathGrid>>,
@@ -670,13 +670,13 @@ mod tests {
                 0
             };
             let mut raw = RawCellOccupationGrid::default();
-            raw.mark_ground_infantry(
+            raw.mark_ground_infantry_for_test(
                 10,
                 10,
                 i["ground"].as_u64().unwrap() as u8,
                 InternedId::from_index(41),
             );
-            raw.mark_deck_infantry(
+            raw.mark_deck_infantry_for_test(
                 10,
                 10,
                 i["deck"].as_u64().unwrap() as u8,
@@ -932,8 +932,8 @@ mod tests {
             z: 0,
         };
         raw_at(&mut raw, owner, coord, true, None, None);
-        raw.mark_ground_infantry(3, 4, 8, other);
-        raw.mark_deck_infantry(3, 4, 4, owner);
+        raw.mark_ground_infantry_for_test(3, 4, 8, other);
+        raw.mark_deck_infantry_for_test(3, 4, 4, owner);
         raw_at(&mut raw, owner, coord, false, None, None);
         assert_eq!(raw.ground_bits(3, 4), 8);
         assert_eq!(raw.ground_infantry_owner(3, 4), Some(other));
@@ -999,7 +999,7 @@ mod tests {
             &sim.house_alliances,
             &mut sim.lifecycle_test_events,
             &mut sim.sound_events,
-            &sim.team_script_vm,
+            &*sim.team_script_vm,
             &sim.houses,
             sim.map.zone_grid.as_ref(),
             &sim.map.path_grid,

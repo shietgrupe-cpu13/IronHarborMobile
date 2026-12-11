@@ -56,11 +56,11 @@ pub(crate) fn lobby_refused_option(
     Some(line)
 }
 
-/// A lobby from before the room's newest options, No Harvester Auto-Attack
-/// and the Building Production Queue, refuses options that carry them,
-/// whether or not it lists matches: the host turns the newest it sends off,
-/// No Harvester Auto-Attack first, and sends its options again. `None` when
-/// the refused options carried neither, so the refusal stands.
+/// A lobby from before the room's newest options, Fix Original Gameplay
+/// Bugs, No Harvester Auto-Attack and the Building Production Queue, refuses
+/// options that carry them, whether or not it lists matches: the host turns
+/// the newest it sends off, in that order, and sends its options again.
+/// `None` when the refused options carried none, so the refusal stands.
 pub(crate) fn lobby_refused_newest_option(
     protocol: &mut Option<NetworkSetupProtocol>,
     session: &mut MatchSession,
@@ -75,7 +75,10 @@ fn refused_newest_option(session: &mut MatchSession) -> Option<&'static str> {
         return None;
     }
     let mut options = session.network_setup()?.options.clone();
-    let line = if options.no_harvester_auto_attack {
+    let line = if options.host_rules.fix_original_bugs {
+        options.host_rules.fix_original_bugs = false;
+        "VERA:FixOriginalBugsNotTaken"
+    } else if options.no_harvester_auto_attack {
         options.no_harvester_auto_attack = false;
         "VERA:NoHarvesterAutoAttackNotTaken"
     } else if options.host_rules.building_production_queue {
@@ -444,39 +447,7 @@ fn fit_picks(
     }
 }
 
-/// A room needs a start per playing participant, or one per playing team
-/// plus a start per unteamed participant when the room shares bases.
-pub(crate) fn starts_needed(
-    launch: &SkirmishLaunchSession,
-    shared: bool,
-    flavor: SetupFlavor,
-) -> i32 {
-    let people = launch.humans.iter().filter(|human| !human.is_observer());
-    if !shared {
-        let ai = match flavor {
-            SetupFlavor::Wol => launch.opponents.len() as i32,
-            SetupFlavor::Lan => launch.ai_player_count,
-        };
-        return people.count() as i32 + ai;
-    }
-    // Online the lobby counts every published player. LAN shares bases among
-    // the people bound to rows; a node awaiting its row occupies no base yet.
-    let people =
-        people.filter(|human| flavor == SetupFlavor::Wol || human.raw_slot_index.is_some());
-    let mut teams = Vec::new();
-    let mut alone = 0;
-    for team in people
-        .map(|human| human.slot.team)
-        .chain(launch.opponents.iter().map(|ai| ai.team))
-    {
-        match team {
-            LaunchTeam::Team(team) if !teams.contains(&team) => teams.push(team),
-            LaunchTeam::Team(_) => {}
-            LaunchTeam::None => alone += 1,
-        }
-    }
-    (teams.len() + alone) as i32
-}
+pub(crate) use crate::app::match_protocol::network_setup::starts_needed;
 
 /// The rows that play, in row order, with their teams and starts: the
 /// seated people and the AI.
@@ -512,7 +483,7 @@ pub(super) fn team_colors(
         return Ok(false);
     };
     let Some(rules) =
-        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime)
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules())
     else {
         return Ok(false);
     };
@@ -549,9 +520,9 @@ mod tests {
     use super::*;
 
     /// Any lobby that refuses options carrying the room's newest options may
-    /// be from before them, so the host drops No Harvester Auto-Attack, then
-    /// the building queue, and keeps its other rules; a refusal of options
-    /// without them stands.
+    /// be from before them, so the host drops Fix Original Gameplay Bugs, then
+    /// No Harvester Auto-Attack, then the building queue, and keeps its other
+    /// rules; a refusal of options without them stands.
     #[test]
     fn refused_newest_options_are_dropped_newest_first_and_the_other_rules_kept() {
         use crate::app::match_runtime::session::NetworkReturnContext;
@@ -562,9 +533,17 @@ mod tests {
         launch.options.no_harvester_auto_attack = true;
         launch.options.host_rules.building_production_queue = true;
         launch.options.host_rules.superweapon_limit = 7;
+        launch.options.host_rules.fix_original_bugs = true;
         let mut room = MatchSession::default();
         room.enter_network(NetworkReturnContext::Wol);
         room.accept_network_setup(launch, true, None, true).unwrap();
+        assert_eq!(
+            refused_newest_option(&mut room),
+            Some("VERA:FixOriginalBugsNotTaken")
+        );
+        let options = &room.network_setup().unwrap().options;
+        assert!(!options.host_rules.fix_original_bugs);
+        assert!(options.no_harvester_auto_attack);
         assert_eq!(
             refused_newest_option(&mut room),
             Some("VERA:NoHarvesterAutoAttackNotTaken")
