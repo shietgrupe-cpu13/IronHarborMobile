@@ -9,7 +9,7 @@ class IronHarborHudFactory : GameHudFactory {
     override fun create(activity: Activity, bridge: GameHudBridge): GameHud {
         val gameActivity = activity as? VeraActivity
             ?: error("Iron Harbor HUD requires VeraActivity")
-        val overlay = TouchHudOverlay(gameActivity)
+        val overlay = TouchHudOverlay(gameActivity, bridge)
         overlay.attach()
         return object : GameHud {
             override val view: View = overlay.view

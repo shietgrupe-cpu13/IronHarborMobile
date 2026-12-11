@@ -15,7 +15,10 @@ import android.widget.Toast
 import kotlin.math.abs
 
 /** A compact, optional view overlay; gameplay touch outside buttons still reaches GameActivity. */
-internal class TouchHudOverlay(private val activity: VeraActivity) {
+internal class TouchHudOverlay(
+    private val activity: VeraActivity,
+    private val bridge: GameHudBridge,
+) {
     private val density = activity.resources.displayMetrics.density
     private val baseButtonSize = (46 * density).toInt()
     private val preferences = activity.getSharedPreferences(TouchHudSettings.PREFS, 0)
@@ -82,8 +85,11 @@ internal class TouchHudOverlay(private val activity: VeraActivity) {
                 action.groupNumber != null -> "Control group ${action.groupNumber}, Ctrl+${if (action.groupNumber == 10) 0 else action.groupNumber}: tap assigns an empty group or recalls it; hold adds selected units, or clears when none are selected"
                 action.id == TouchHudSettings.SET_ONE || action.id == TouchHudSettings.SET_TWO -> "Show control set ${if (action.id == TouchHudSettings.SET_ONE) 1 else 2}"
                 TouchHudSettings.modifierKeys(action.id).isNotEmpty() -> "${action.label}: hold the matching PC modifier while tapping or dragging on the battlefield; tap again to release"
-                action.id == "ROUTE" -> "Hold Z while placing successive route points; tap again to finish"
-                action.defaultKeyCode == KeyEvent.KEYCODE_UNKNOWN -> "${action.label}: no direct PC hotkey is registered by default; assign a game key in HUD settings"
+                action.id == "ROUTE" || action.id == "PATROL" -> "Hold Z while placing successive route points; tap again to finish"
+                action.id == "BOX" -> "Select all combatants in VERA"
+                action.id == "MORE" -> "Open VERA's in-game command menu"
+                action.id == "BRIEF" -> "Open VERA's in-game menu"
+                action.defaultKeyCode == KeyEvent.KEYCODE_UNKNOWN && IronHarborHudCommands.direct(action.id) == null -> "${action.label}: assign a game key in HUD settings"
                 else -> action.label
             }
             val button = addButton(id, label, description) { activate(action) }
@@ -176,7 +182,8 @@ internal class TouchHudOverlay(private val activity: VeraActivity) {
         releasedModifiers.forEach { id ->
             buttons[id]?.text = modifierButtonLabel(id, held = false)
         }
-        buttons["ROUTE"]?.text = "ROUTE"
+        buttons["ROUTE"]?.text = routeButtonLabel(false)
+        buttons["PATROL"]?.text = routeButtonLabel(false)
     }
 
     private fun setVisibility() {
@@ -226,6 +233,7 @@ internal class TouchHudOverlay(private val activity: VeraActivity) {
             contentDescription = if (editing) "Finish moving touch controls" else "Move controls; hold to open layout editor"
         }
         buttons["ROUTE"]?.text = routeButtonLabel(routeModeHeld)
+        buttons["PATROL"]?.text = routeButtonLabel(routeModeHeld)
         modifierModesHeld.forEach { id -> buttons[id]?.text = modifierButtonLabel(id, held = true) }
         positionButtons()
     }
@@ -400,8 +408,13 @@ internal class TouchHudOverlay(private val activity: VeraActivity) {
         val settingsId = settingsId(id) ?: return false
         if (settingsId !in active) return false
         val action = TouchHudSettings.buttons.firstOrNull { it.id == settingsId } ?: return false
-        return action.groupNumber != null || action.id in TouchHudSettings.setSelectorButtons.map { it.id } ||
-            preferences.getInt("key_${action.id}", action.defaultKeyCode) != KeyEvent.KEYCODE_UNKNOWN
+        if (action.groupNumber != null || action.id in TouchHudSettings.setSelectorButtons.map { it.id }) {
+            return true
+        }
+        val hasCustomKey = preferences.contains("key_${action.id}")
+        val keyCode = preferences.getInt("key_${action.id}", action.defaultKeyCode)
+        return if (hasCustomKey) keyCode != KeyEvent.KEYCODE_UNKNOWN
+        else keyCode != KeyEvent.KEYCODE_UNKNOWN || IronHarborHudCommands.direct(action.id) != null
     }
 
     private fun settingsId(id: String): String? = when (id) {
@@ -429,6 +442,7 @@ internal class TouchHudOverlay(private val activity: VeraActivity) {
     private fun buttonLabel(id: String, action: TouchHudSettings.Button): String = when {
         id == "type" -> "T"
         id == "ATTACK" -> "ATK"
+        id == "BOX" -> "ALL"
         action.groupNumber != null -> "C${action.groupNumber}"
         action.label.length <= 7 -> action.label.uppercase(java.util.Locale.ROOT)
         else -> action.id
@@ -456,14 +470,20 @@ internal class TouchHudOverlay(private val activity: VeraActivity) {
                 preferences.edit().putInt(TouchHudSettings.HUD_ACTIVE_SET, 2).apply()
                 setVisibility()
             }
-            "ROUTE" -> {
+            "ROUTE", "PATROL" -> {
                 val keyCode = preferences.getInt("key_${action.id}", action.defaultKeyCode)
-                routeModeHeld = heldKeys.toggle(action.id, keyCode)
-                buttons[action.id]?.text = routeButtonLabel(routeModeHeld)
+                routeModeHeld = heldKeys.toggle("ROUTE", keyCode)
+                buttons["ROUTE"]?.text = routeButtonLabel(routeModeHeld)
+                buttons["PATROL"]?.text = routeButtonLabel(routeModeHeld)
             }
             else -> {
                 val keyCode = preferences.getInt("key_${action.id}", action.defaultKeyCode)
-                if (keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+                val directCommand = if (!preferences.contains("key_${action.id}")) {
+                    IronHarborHudCommands.direct(action.id)
+                } else null
+                if (directCommand != null) {
+                    bridge.command(directCommand)
+                } else if (keyCode == KeyEvent.KEYCODE_UNKNOWN) {
                     Toast.makeText(activity, "Assign a game key to ${action.label} in HUD settings first.", Toast.LENGTH_SHORT).show()
                 } else if (!preferences.contains("key_${action.id}") &&
                     TouchHudSettings.modifierKeys(action.id).isNotEmpty()

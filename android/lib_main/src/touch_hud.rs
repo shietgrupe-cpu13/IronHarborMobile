@@ -84,9 +84,13 @@ extern "system" fn command(mut env: JNIEnv, _activity: JObject, json: JString) {
     let Ok(json) = env.get_string(&json) else {
         return;
     };
-    if touch_hud::queue(json.into())
-        && let Some(proxy) = super::POINTER_WAKE.get()
-    {
+    let json: String = json.into();
+    let wake = if vera20k::app::android_touch_hud::external_hud_active() {
+        vera20k::app::android_touch_hud::push_hud_command(json).unwrap_or(false)
+    } else {
+        touch_hud::queue(json)
+    };
+    if wake && let Some(proxy) = super::POINTER_WAKE.get() {
         let _ = proxy.send_event(());
     }
 }

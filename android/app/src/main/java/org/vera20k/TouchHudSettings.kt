@@ -71,9 +71,8 @@ internal object TouchHudSettings {
             "MOVE" -> KeyEvent.KEYCODE_ALT_LEFT
             "ADD" -> KeyEvent.KEYCODE_SHIFT_LEFT
             "ATTACK" -> KeyEvent.KEYCODE_CTRL_LEFT
-            // Planning Mode is a held key, not a one-shot command: the player
-            // holds Z while clicking each route point, then releases it.
-            "ROUTE" -> KeyEvent.KEYCODE_Z
+            // Planning Mode is held while the player places successive route points.
+            "ROUTE", "PATROL" -> KeyEvent.KEYCODE_Z
             "TYPE" -> 48 // T: select matching unit type
             "MINER" -> KeyEvent.KEYCODE_D // D: deploy/pack the selected unit.
             "NEXT" -> 41 // M: next unit

@@ -120,6 +120,11 @@
     "filter": "app::input::camera::"
   },
   {
+    "package": "vera20k-app-input",
+    "features": "test-support,tests-app-input-a-c",
+    "filter": "app::input::android_hud::external_hud_queue_tests::"
+  },
+  {
     "package": "vera20k",
     "features": "tests-app-input-d-z",
     "filter": "app::input_driver::android_hud_group_tests::"
@@ -353,6 +358,11 @@
     "package": "vera20k-app-presentation",
     "features": "test-support,tests-app-presentation-chrome",
     "filter": "app::chrono_screen::tests::"
+  },
+  {
+    "package": "vera20k-app-presentation",
+    "features": "test-support,tests-app-presentation-chrome",
+    "filter": "app::mobile_hud::external_hud_command_tests::"
   },
   {
     "package": "vera20k-app-presentation",

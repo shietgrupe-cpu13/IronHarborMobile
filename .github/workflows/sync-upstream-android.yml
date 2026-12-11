@@ -301,7 +301,10 @@ jobs:
         env:
           IGNORED_FILTERS: ${{ toJson(matrix.ignored_filters) }}
         run: |
-          sudo apt-get update
+          sudo apt-get \
+            -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" \
+            -o Dir::Etc::sourceparts="-" \
+            -o APT::Get::List-Cleanup="0" update
           if apt-cache show libasound2-dev >/dev/null 2>&1; then
             alsa_dev=libasound2-dev
           elif apt-cache show libasound2t64-dev >/dev/null 2>&1; then
@@ -491,7 +494,10 @@ jobs:
       - name: Install Linux audio headers for host checks
         if: matrix.target == 'host'
         run: |
-          sudo apt-get update
+          sudo apt-get \
+            -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" \
+            -o Dir::Etc::sourceparts="-" \
+            -o APT::Get::List-Cleanup="0" update
           if apt-cache show libasound2-dev >/dev/null 2>&1; then
             alsa_dev=libasound2-dev
           elif apt-cache show libasound2t64-dev >/dev/null 2>&1; then

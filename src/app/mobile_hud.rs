@@ -162,6 +162,13 @@ enum Command {
     Super {
         section: String,
     },
+    /// Launch a named special power from the current ruleset, matched against
+    /// the engine's actual sidebar sections rather than an Android keycode.
+    SuperMatch {
+        keyword: String,
+    },
+    /// Open the game's diplomacy / campaign briefing control.
+    Briefing,
     Order {
         order: String,
         /// Attack move and force fire stay armed after each order until the
@@ -351,7 +358,11 @@ pub enum HudStep {
 /// `Some` for each deferred step so the caller applies it in command order
 /// before calling again, then finishes the tick with [`finish_tick`].
 pub fn step_next_command(ctx: &mut MobileHudCtx<'_>) -> Option<HudStep> {
-    if !active() {
+    #[cfg(target_os = "android")]
+    let external_hud = crate::app::android_touch_hud::external_hud_active();
+    #[cfg(not(target_os = "android"))]
+    let external_hud = false;
+    if !active() && !external_hud {
         return None;
     }
     let in_game = *ctx.frontend.screen == GameScreen::InGame
@@ -360,7 +371,13 @@ pub fn step_next_command(ctx: &mut MobileHudCtx<'_>) -> Option<HudStep> {
     let replay = ctx.match_state.match_diagnostics.is_replay_playback();
     #[cfg(target_os = "android")]
     let watching = !replay && ctx.match_state.as_view().is_watching();
-    while let Some(line) = crate::touch_hud::take_command() {
+    loop {
+        let line = if external_hud {
+            crate::app::input::android_hud::take_hud_command()
+        } else {
+            crate::touch_hud::take_command()
+        };
+        let Some(line) = line else { break };
         if !in_game {
             continue;
         }
@@ -375,7 +392,7 @@ pub fn step_next_command(ctx: &mut MobileHudCtx<'_>) -> Option<HudStep> {
                 }
             }
             #[cfg(target_os = "android")]
-            Ok(_) if !gestures(ctx.frontend.screen, ctx.match_state.flags.menu_open) => {}
+            Ok(_) if !external_hud && !gestures(ctx.frontend.screen, ctx.match_state.flags.menu_open) => {}
             #[cfg(target_os = "android")]
             Ok(command)
                 if (replay || watching)
@@ -516,6 +533,27 @@ fn apply(ctx: &mut MobileHudCtx<'_>, command: Command) -> Option<HudStep> {
                     section,
                     right: false,
                 },
+            )));
+        }
+        Command::SuperMatch { keyword } => {
+            let (_, supers) = strip_items(&mut ctx.match_state, ctx.settings);
+            let section = supers.iter().find_map(|item| {
+                let section = item.get("section")?.as_str()?;
+                let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                super_keyword_matches(section, name, &keyword).then(|| section.to_owned())
+            });
+            if let Some(section) = section {
+                return Some(HudStep::Action(HudDispatch::Sidebar(
+                    SidebarAction::SuperWeaponPress {
+                        section,
+                        right: false,
+                    },
+                )));
+            }
+        }
+        Command::Briefing => {
+            return Some(HudStep::Action(HudDispatch::Sidebar(
+                SidebarAction::OpenDiplomacy,
             )));
         }
         Command::Order { order, lock } => {
@@ -1880,4 +1918,57 @@ fn strip_items(
         }));
     }
     (items, supers)
+}
+
+fn super_keyword_matches(section: &str, name: &str, keyword: &str) -> bool {
+    let normalize = |value: &str| {
+        value
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let section = normalize(section);
+    let name = normalize(name);
+    let keyword = normalize(keyword);
+    if keyword == "psi" {
+        return [section.as_str(), name.as_str()]
+            .into_iter()
+            .any(|value| value.contains("psiwave") || value.contains("psychicwave"));
+    }
+    !keyword.is_empty()
+        && [section.as_str(), name.as_str()]
+            .into_iter()
+            .any(|value| value.contains(keyword.as_str()))
+}
+
+#[cfg(all(test, tests_app_presentation_chrome))]
+mod external_hud_command_tests {
+    use super::super_keyword_matches;
+
+    #[test]
+    fn special_power_buttons_match_real_sidebar_names_without_collisions() {
+        assert!(super_keyword_matches("PsiWaveSpecial", "Psi Wave", "psi"));
+        assert!(!super_keyword_matches(
+            "PsychicDominatorSpecial",
+            "Psychic Dominator",
+            "psi"
+        ));
+        assert!(super_keyword_matches(
+            "PsychicDominatorSpecial",
+            "Psychic Dominator",
+            "dominator"
+        ));
+        assert!(super_keyword_matches(
+            "GeneticMutatorSpecial",
+            "Genetic Mutator",
+            "mutator"
+        ));
+        assert!(super_keyword_matches(
+            "PsychicRevealSpecial",
+            "Psychic Reveal",
+            "reveal"
+        ));
+        assert!(!super_keyword_matches("SomeOtherPower", "Some Power", "reveal"));
+    }
 }

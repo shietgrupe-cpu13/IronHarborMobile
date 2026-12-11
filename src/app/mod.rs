@@ -97,7 +97,8 @@ pub(crate) mod input_driver;
 #[cfg(target_os = "android")]
 pub mod android_touch_hud {
     pub use super::input::android_hud::{
-        external_hud_visible, push_control_group, set_external_hud,
+        external_hud_active, external_hud_visible, push_control_group, push_hud_command,
+        set_external_hud,
     };
 }
 
