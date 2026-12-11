@@ -476,6 +476,10 @@ impl TouchMouseMapper {
                 let started = self.started.unwrap_or(now);
                 if in_game
                     && self.tracked() == 1
+                    // Let an immediate threshold-crossing move start the
+                    // normal select/UI drag. A one-finger camera swipe needs
+                    // enough elapsed time to distinguish it from that drag.
+                    && now.duration_since(started) >= Duration::from_millis(50)
                     && now.duration_since(started) < BOX_HOLD
                     && distance(touch.location, self.origin) > threshold
                 {
@@ -684,6 +688,7 @@ impl TouchMouseMapper {
                 }
             }
             Gesture::Pan {
+                origin,
                 started,
                 moved: false,
                 one_finger: false,
@@ -700,7 +705,7 @@ impl TouchMouseMapper {
                     .find(|finger| finger.id != touch.id)
                     .copied();
                 self.gesture = survivor.map_or(Gesture::Done, |finger| Gesture::Pan {
-                    origin: self.origin,
+                    origin,
                     last: finger.pos,
                     spread: 0.0,
                     landed: 0.0,
