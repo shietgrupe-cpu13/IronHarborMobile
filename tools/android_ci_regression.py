@@ -115,11 +115,16 @@ def main() -> int:
             continue
         log.append(f"\n=== Ignored exact filter: {filter_text} ===\n")
         started = time.monotonic()
+        # GPU-only exact filters exercise the Android/WebGL split packed-snapshot
+        # path on lavapipe, not the host adapter's ordinary merged path.
+        test_env = os.environ.copy()
+        test_env["VERA20K_TEST_WEBGL_FALLBACK"] = "1"
         result = subprocess.run(
             [str(executable), filter_text, "--ignored", "--exact"],
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            env=test_env,
         )
         log.append(result.stdout)
         log.append(f"IGNORED_FILTER_WALL_SECONDS {filter_text} {time.monotonic() - started:.3f}\n")

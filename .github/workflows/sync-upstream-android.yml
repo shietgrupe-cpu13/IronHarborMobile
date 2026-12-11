@@ -246,7 +246,7 @@ jobs:
           workflow="$(git rev-parse "$SOURCE_SHA:.github/workflows/sync-upstream-android.yml")"
           cargo="$(cargo -V | sha256sum | cut -d' ' -f1)"
           gpu_backend=none
-          if [[ "$IGNORED_FILTERS" != "[]" ]]; then gpu_backend=vulkan-lavapipe; fi
+          if [[ "$IGNORED_FILTERS" != "[]" ]]; then gpu_backend=vulkan-lavapipe-android-split-pass; fi
           config="$(printf '%s\n' "$PACKAGE" "$TEST_FEATURES" "$FILTERS" "$IGNORED_FILTERS" "$gpu_backend" "test-focus" "${CARGO_TARGET_DIR}" "${RUSTFLAGS:-}" "${CARGO_PROFILE_TEST_OPT_LEVEL:-}" "${CARGO_PROFILE_TEST_DEBUG:-}" | sha256sum | cut -d' ' -f1)"
           echo "key=ih-regression-result-v4-${RUNNER_OS}-${ImageVersion:-unknown}-${test_inputs}-${workflow}-${toolchain}-${cargo}-${config}" >> "$GITHUB_OUTPUT"
 
@@ -317,7 +317,7 @@ jobs:
             test -n "$lvp_icd"
             echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
             echo "VK_ICD_FILENAMES=$lvp_icd" >> "$GITHUB_ENV"
-            echo "Packed-material GPU regression uses Mesa lavapipe ($lvp_icd)." >> "$GITHUB_STEP_SUMMARY"
+            echo "Packed-material GPU regression uses Mesa lavapipe ($lvp_icd) and forces the Android split packed-snapshot path." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Compile configuration once, then reuse its test executable
