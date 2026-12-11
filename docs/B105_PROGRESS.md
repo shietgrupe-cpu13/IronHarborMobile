@@ -75,13 +75,11 @@ Updated: 2026-12-12
   passed the corrected app-leaf/frontend/render groups. Its GPU replay used the
   host merged path. Commit `b48e31c55a` forces the Android split snapshot path
   for the exact GPU test; run 48809383354 is validating that route.
-- Next: consume the Watch Guard result for 48812212425. If the share-intent JVM
-  regression passes, dispatch the full signed B105 candidate workflow. Publish
-  to `testing` only; verify APK identity,
-  certificate, versionCode 314, source SHA, ABI and SHA-256 independently.
-  Install that exact APK on the Poco for launch, existing-file access, HUD,
-  renderer and diagnostics share/save checks. Leave nightly and official
-  releases unchanged pending physical-device approval.
+- The share-intent JVM fix was followed by signed candidate 314 publication in
+  run `48813264175`; the candidate's identity and checksum are recorded below.
+  The remaining device share/save, HUD, touch, map and renderer checks still
+  require an available Android device. The B105 release workflow publishes to
+  `testing` only; nightly and official remain unchanged pending owner approval.
 - Focused Android JVM run 48810335316 validates the chooser URI, MIME type,
   ClipData and read grants for the diagnostics share flow; it is registered with
   Watch Guard against commit `4ec6697a54`.
@@ -105,12 +103,10 @@ Updated: 2026-12-12
   now also scans each folder's `Maps/` directory, preserves relative map paths,
   and lets a selected mod's same-path map override the game-folder copy. A
   focused scenario discovery regression test covers this case.
-- Corrective candidate is set to versionCode 315 (`B105-TOUCH-MAP-RESTORE`).
-  Focused GitHub Actions validation for `vera20k-app-input` and `vera20k-map`
-  must pass before the signed candidate workflow is dispatched. Publish only to
-  `testing`; keep official and nightly releases unchanged. Physical-device
-  validation of swipe, two-finger cancel, mod map load, and diagnostic export
-  remains outstanding.
+- Corrective candidate is versionCode 316 (`B105-HUD-COMMAND-MAP`). Publish
+  only to `testing`; keep official and nightly releases unchanged.
+  Physical-device validation of swipe, two-finger cancel, mod map load, and
+  diagnostic export remains outstanding.
 
 ## Focused touch regression correction
 
@@ -132,6 +128,56 @@ Updated: 2026-12-12
 - Watch Guard emitted the completion event but left its authoritative status
   at `queued`. GitHub's terminal result was queried once, confirmed successful,
   then reconciled into the locked registry and acknowledged.
-- `adb devices -l` reports no connected device. The 315 candidate has not yet
-  been built or published; the next build must be the full signed release
-  candidate workflow, published to `testing` only.
+- Workflow `48826432530` was the first signed versionCode 315 candidate run; it
+  failed at Linux audio-header installation and published no APK.
+- Full signed release workflow `48826432530` has now been dispatched from
+  source `3909328d9346c02d0898d3a86f22706207470430` and registered with Watch
+  Guard. It is the first B105 versionCode 315 candidate workflow; nightly and
+  official release channels remain untouched.
+- The `blitter_a` native reference generator had extra fields after its JSON
+  corpus was deliberately compacted; translucent cases also emitted redundant
+  `prior_colors` and replay-leaf addresses. The generator now matches the
+  committed projection, and both `blitter_a --check` and
+  `blitter_a --translucent --check` pass against `E:\RA2 PORT\orig\gamemd.exe`.
+  Both checks report native outputs match and write no files; the corpus's
+  pixel/depth values were not regenerated. Sidecar hashes now match the exact
+  compact JSON payloads.
+
+## Floating HUD command routing
+
+- Watch Guard reported candidate run `48826432530` failed only because the
+  Ubuntu audio-header setup ran `apt-get update` against a blocked Microsoft
+  package feed (HTTP 403). The required Ubuntu packages were available; the
+  workflow now updates only Ubuntu's own apt source list.
+- The IronHarborMobile custom floating HUD had been marked as external, which
+  intentionally disables VERA's built-in HUD queue. Its buttons therefore
+  reached either raw PC key events or no command. They now pass VERA touch-HUD
+  command JSON through a bounded JNI queue and the existing frame dispatcher,
+  without enabling the built-in HUD layout or changing gameplay touch gestures.
+- VERA now resolves PSI Wave, Psychic Reveal, Psychic Dominator and Genetic
+  Mutator against the active sidebar's actual special-power sections. Mission
+  briefing, selection, orders, base/event, menu and build confirmation use
+  engine-owned actions. Focused Kotlin and Rust regressions were added; CI
+  validation and the versionCode 316 signed candidate remain pending.
+
+## HUD host-test ownership correction
+
+- Run `48835209059` compiled `vera20k-app-presentation` test-support on Linux
+  after the Android-only `mobile_hud` module had been enabled under `cfg(test)`.
+  It failed because that module depends on Android/root-only presentation APIs.
+  Commit `e03757db1d` restored the Android/wasm module gate while retaining the
+  root crate's host-testable external command queue.
+- Run `48836764448` confirmed launcher JVM tests and app-input regressions passed
+  and the presentation code compiled, but the inventory still requested the
+  now-unavailable `mobile_hud` host test. Its pure special-power matcher now
+  lives in the host-supported shared HUD transport module, with the focused
+  test inventory assigned to `vera20k-app-leaf` (`b9207d597a`). This preserves
+  the exact matcher coverage without compiling the Android presentation module
+  on Linux.
+- `python -m tools.group_tests check` and the targeted Android CI matrix
+  validation pass for the corrected inventory. Focused GitHub Actions run
+  `48838223986` completed successfully for the app-leaf and presentation groups
+  at `b9207d597a`. The full signed versionCode 316 release workflow
+  `48840778797` is registered with Watch Guard; its validation and testing-only
+  publication are pending. `adb devices -l` currently reports no connected
+  device, so physical checks must wait until one is available.
