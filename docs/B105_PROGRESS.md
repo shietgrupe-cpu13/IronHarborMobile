@@ -71,9 +71,9 @@ Updated: 2026-12-11
   passed the corrected app-leaf/frontend/render groups. Its GPU replay used the
   host merged path. Commit `b48e31c55a` forces the Android split snapshot path
   for the exact GPU test; run 48809383354 is validating that route.
-- Next: consume the Watch Guard result for 48809383354. If the Android split
-  pass and focused configurations pass, dispatch the full signed B105 candidate
-  workflow. Publish to `testing` only; verify APK identity,
+- Next: consume the Watch Guard results for 48809383354 and 48810335316. If
+  the Android split pass and share-intent JVM regression pass, dispatch the full
+  signed B105 candidate workflow. Publish to `testing` only; verify APK identity,
   certificate, versionCode 314, source SHA, ABI and SHA-256 independently.
   Install that exact APK on the Poco for launch, existing-file access, HUD,
   renderer and diagnostics share/save checks. Leave nightly and official
