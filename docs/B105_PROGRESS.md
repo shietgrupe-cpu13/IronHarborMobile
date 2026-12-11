@@ -63,9 +63,11 @@ Updated: 2026-12-11
   `python -m tools.android_ci_matrix validate` (78 unique filters + 1 exact
   ignored test across 34 configurations). Exact app-leaf and frontend filters
   were reassigned to their owning upstream workspace crates; this inventory
-  correction is being checked by targeted run 48806246930, registered with
-  Watch Guard against commit `3498eb576c`.
-- Next: consume the Watch Guard result for 48806246930. If the corrected
+  Run 48806246930 found the startup-splash tests were owned by app-leaf, not
+  app-frontend. Its lavapipe GPU replay passed, but the wrapper double-counted
+  the summary embedded in its marker. Commit `7055b83246` fixes ownership and
+  summary parsing; run 48808132381 is registered with Watch Guard to revalidate.
+- Next: consume the Watch Guard result for 48808132381. If the corrected
   app-leaf/frontend groups and GPU replay pass, dispatch the full signed B105
   candidate workflow. Publish to `testing` only; verify APK identity,
   certificate, versionCode 314, source SHA, ABI and SHA-256 independently.
