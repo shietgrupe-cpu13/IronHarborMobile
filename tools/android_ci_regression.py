@@ -26,6 +26,11 @@ def missing_ignored_tests(ignored_filters: list[str], test_names: list[str]) -> 
     return [filter_text for filter_text in ignored_filters if filter_text not in known]
 
 
+def test_result_summaries(output: str) -> list[str]:
+    """Return libtest summary lines, excluding summaries embedded in our markers."""
+    return [line.strip() for line in output.splitlines() if line.strip().startswith("test result:")]
+
+
 def main() -> int:
     log_path = Path("build-logs/regression-group.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,11 +123,7 @@ def main() -> int:
         )
         log.append(result.stdout)
         log.append(f"IGNORED_FILTER_WALL_SECONDS {filter_text} {time.monotonic() - started:.3f}\n")
-        summaries = [
-            line.strip()
-            for line in result.stdout.splitlines()
-            if line.strip().startswith("test result:")
-        ]
+        summaries = test_result_summaries(result.stdout)
         summary = summaries[-1] if summaries else "missing test result summary"
         log.append(f"IGNORED_FILTER_RESULT {filter_text} | {summary}\n")
         if result.returncode or len(summaries) != 1 or not re.search(
@@ -137,7 +138,11 @@ def main() -> int:
             closest = get_close_matches(filter_text, test_names, n=3, cutoff=0.18)
             complete += f"UNMATCHED_FILTER {filter_text}; nearest discovered tests: {closest or 'none'}\n"
     log_path.write_text(complete, encoding="utf-8")
-    results = re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored", complete)
+    results = re.findall(
+        r"^test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored",
+        complete,
+        re.M,
+    )
     if len(results) != len(filters) + len(ignored_filters):
         failures.append(
             f"expected {len(filters) + len(ignored_filters)} result summaries, found {len(results)}"

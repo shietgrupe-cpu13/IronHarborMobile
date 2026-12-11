@@ -271,7 +271,7 @@ jobs:
           log=Path("build-logs/regression-group.log").read_text(errors="replace")
           starts=re.findall(r"^=== Regression filter [0-9]+/[0-9]+: (.*) ===$",log,re.M)
           ignored_starts=re.findall(r"^=== Ignored exact filter: (.*) ===$",log,re.M)
-          results=re.findall(r"test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored",log)
+          results=re.findall(r"^test result: ok\.\s+([0-9]+) passed;\s+([0-9]+) failed;\s+([0-9]+) ignored",log,re.M)
           ignored_results=re.findall(r"^IGNORED_FILTER_RESULT (.*) \| (.*)$",log,re.M)
           if starts != filters or ignored_starts != ignored or len(results) != len(filters)+len(ignored):
               raise SystemExit("Cached result does not contain every normal and exact ignored filter")

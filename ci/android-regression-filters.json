@@ -388,8 +388,8 @@
     "filter": "app::persistence::startup_backend::tests::"
   },
   {
-    "package": "vera20k-app-frontend",
-    "features": "test-support,tests-app-frontend-render",
+    "package": "vera20k-app-leaf",
+    "features": "test-support,tests-app-leaf",
     "filter": "app::frontend::startup_splash::tests::"
   }
 ]
