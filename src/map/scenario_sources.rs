@@ -162,6 +162,16 @@ fn skirmish_scenario_records_in(
                 // declares none of its own takes the validated client labels.
                 if record.game_modes.is_empty() {
                     record.game_modes.clone_from(&map.game_modes);
+                } else if record.game_modes.is_empty() && !map.game_modes.is_empty() {
+                    // Diagnostics only: the map has no GameMode of its own and
+                    // the client's labels matched no native MPModes filter, so
+                    // it is offered under standard only. The log names the map
+                    // and labels a device capture can be checked against.
+                    log::info!(
+                        "Client map {} has no native GameMode ({:?}); offered under standard only",
+                        map.file_name,
+                        map.game_modes
+                    );
                 }
                 record.min_players = map.min_players;
                 record.max_players = map.max_players;
