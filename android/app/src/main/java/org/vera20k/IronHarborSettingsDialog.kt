@@ -424,7 +424,7 @@ object IronHarborSettingsDialog {
     @JvmStatic
     fun saveDiagnosticsZip(activity: android.app.Activity, sharedRoot: File) {
         Thread {
-            val result = runCatching { DiagnosticLogArchive.createZipFile(activity, sharedRoot) }
+            val result = runCatching { DiagnosticLogArchive.createZipAndSave(activity, sharedRoot) }
             activity.runOnUiThread {
                 result.fold(
                     onSuccess = { archive ->
@@ -451,7 +451,7 @@ object IronHarborSettingsDialog {
             // Share the same persisted copy the history lists; stage it for the
             // content provider only after the archive is safely written.
             val result = runCatching {
-                val saved = DiagnosticLogArchive.createZipFile(activity, sharedRoot)
+                val saved = DiagnosticLogArchive.createZipAndSave(activity, sharedRoot)
                 DiagnosticLogArchive.stageForSharing(activity, saved)
             }
             activity.runOnUiThread {

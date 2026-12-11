@@ -1267,7 +1267,6 @@ class VeraActivity : GameActivity() {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "application/zip"
             putExtra(Intent.EXTRA_TITLE, archive.name)
-            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
         return try {
             pendingDiagnosticArchivePath = archive.absolutePath

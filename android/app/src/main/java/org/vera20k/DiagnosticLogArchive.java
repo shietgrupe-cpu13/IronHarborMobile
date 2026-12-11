@@ -33,6 +33,7 @@ import java.util.zip.ZipOutputStream;
 /** Builds a shareable archive from the user-managed engine logs. */
 final class DiagnosticLogArchive {
     private static final String EXPORT_DIRECTORY = "diagnostic-exports";
+    private static final int MAX_STAGED_ARCHIVES = 10;
     static final long MAX_ARCHIVE_BYTES = 32L * 1024 * 1024;
     private static final long MAX_ENGINE_LOG_BYTES = 10L * 1024 * 1024;
     private static final long MAX_CRASH_REPORT_BYTES = 1024L * 1024;
@@ -136,14 +137,20 @@ final class DiagnosticLogArchive {
      * so Share Again uses the same least-privilege content URI as a fresh share.
      */
     static File stageForSharing(Context context, File archive) throws IOException {
-        File directory = new File(context.getCacheDir(), EXPORT_DIRECTORY).getCanonicalFile();
+        if (archive == null || !archive.isFile() || !isExportArchiveName(archive.getName())) {
+            throw new FileNotFoundException("Diagnostic archive is not available");
+        }
+        File directory = new File(context.getFilesDir(), EXPORT_DIRECTORY).getCanonicalFile();
         if (!directory.isDirectory() && !directory.mkdirs()) {
             throw new IOException("Could not create diagnostic export directory");
         }
         File staged = new File(directory, archive.getName()).getCanonicalFile();
         if (!staged.equals(archive.getCanonicalFile())) {
-            Files.copy(archive.toPath(), staged.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            copyAndVerifyArchive(archive, staged);
+        } else {
+            verifyArchive(staged);
         }
+        pruneOldExports(directory, MAX_STAGED_ARCHIVES);
         return staged;
     }
 
@@ -161,7 +168,8 @@ final class DiagnosticLogArchive {
             throw new IOException("Could not create Documents/RA2Harbor/Diagnostics/Exports");
         }
         File dest = new File(targetDir, bundle.file.getName());
-        Files.copy(bundle.file.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        copyAndVerifyArchive(bundle.file, dest);
+        pruneOldExports(targetDir, 10);
         // Only after the archive is safely written: retained evidence may be trimmed.
         SessionDiagnostics.pruneArchivedSessions(dataDir);
         return dest;
@@ -314,12 +322,10 @@ final class DiagnosticLogArchive {
             throw error;
         }
 
-        // A readable archive only: a truncated or corrupt one must never be shared.
-        try (ZipFile verify = new ZipFile(partial)) {
-            if (verify.size() == 0) {
-                partial.delete();
-                throw new IOException("Diagnostic ZIP is empty");
-            }
+        // A readable, CRC-checked archive only: a truncated or corrupt one must
+        // never be made available to the share sheet or document picker.
+        try {
+            verifyArchive(partial);
         } catch (IOException error) {
             partial.delete();
             throw error;
@@ -332,6 +338,47 @@ final class DiagnosticLogArchive {
         return new ExportBundle(archive, logs.size(), panicReport != null);
     }
 
+    /** Copy into a stable directory, verify every ZIP entry, then expose the completed file. */
+    private static void copyAndVerifyArchive(File source, File destination) throws IOException {
+        if (!source.isFile() || source.length() <= 0L) {
+            throw new FileNotFoundException("Diagnostic archive is missing or empty");
+        }
+        File partial = new File(destination.getParentFile(), destination.getName() + ".partial");
+        partial.delete();
+        try {
+            Files.copy(source.toPath(), partial.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            if (partial.length() != source.length()) {
+                throw new IOException("Diagnostic archive copy is incomplete");
+            }
+            verifyArchive(partial);
+            try {
+                Files.move(partial.toPath(), destination.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException ignored) {
+                Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException error) {
+            partial.delete();
+            throw error;
+        }
+    }
+
+    /** Read every entry to EOF so ZIP CRC failures are detected before export. */
+    private static void verifyArchive(File archive) throws IOException {
+        try (ZipFile zip = new ZipFile(archive)) {
+            if (zip.size() == 0) throw new IOException("Diagnostic ZIP is empty");
+            byte[] buffer = new byte[16 * 1024];
+            java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                if (entry.isDirectory()) continue;
+                try (InputStream input = zip.getInputStream(entry)) {
+                    while (input.read(buffer) != -1) { /* verify full entry and CRC */ }
+                }
+            }
+        }
+    }
+
     private static void pruneOldExports(File exportDirectory, int keepCount) {
         File[] files = exportDirectory.listFiles((dir, name) ->
                 isExportArchiveName(name));
@@ -342,12 +389,12 @@ final class DiagnosticLogArchive {
         }
     }
 
-    static File resolveShareableArchive(File cacheDir, String name) throws FileNotFoundException {
+    static File resolveShareableArchive(File filesDir, String name) throws FileNotFoundException {
         if (name == null || !isExportArchiveName(name)) {
             throw new FileNotFoundException("Invalid diagnostic archive name");
         }
         try {
-            File exportDirectory = new File(cacheDir, EXPORT_DIRECTORY).getCanonicalFile();
+            File exportDirectory = new File(filesDir, EXPORT_DIRECTORY).getCanonicalFile();
             File archive = new File(exportDirectory, name).getCanonicalFile();
             if (!exportDirectory.equals(archive.getParentFile())
                     || !archive.isFile()

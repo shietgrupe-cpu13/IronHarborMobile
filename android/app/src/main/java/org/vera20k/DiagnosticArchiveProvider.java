@@ -94,6 +94,6 @@ public final class DiagnosticArchiveProvider extends ContentProvider {
             throw new FileNotFoundException("Diagnostic archive context is unavailable");
         }
         return DiagnosticLogArchive.resolveShareableArchive(
-                getContext().getCacheDir(), uri.getPathSegments().get(1));
+                getContext().getFilesDir(), uri.getPathSegments().get(1));
     }
 }

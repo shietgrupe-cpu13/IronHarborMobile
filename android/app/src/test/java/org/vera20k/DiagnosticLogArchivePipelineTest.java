@@ -8,6 +8,8 @@ import androidx.test.core.app.ApplicationProvider;
 import java.io.File;
 import java.io.InputStream;
 import android.net.Uri;
+import android.database.Cursor;
+import android.provider.OpenableColumns;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.zip.ZipFile;
@@ -63,14 +65,18 @@ public class DiagnosticLogArchivePipelineTest {
             assertEquals("tick,working_set_mb\n1,12\n", read(zip, "perf/perf-123-456.csv"));
             assertNotNull("startup diagnostics are part of IHLOGS", zip.getEntry("startup-diagnostics.txt"));
             assertNotNull(zip.getEntry("manifest.json"));
-            assertNotNull(DiagnosticLogArchive.resolveShareableArchive(cache, bundle.file.getName()));
         }
 
         File saved = DiagnosticLogArchive.createZipAndSave(context, userRoot);
         assertEquals(new File(userRoot, "Diagnostics/Exports").getCanonicalFile(), saved.getParentFile().getCanonicalFile());
+        try (ZipFile zip = new ZipFile(saved)) {
+            assertEquals("engine session log", read(zip, "logs/ra2.log"));
+            assertEquals("private native crash recovery report",
+                    read(zip, "sessions/session-20261210-120001-game-p45/crash/except.txt"));
+        }
         File staged = DiagnosticLogArchive.stageForSharing(context, saved);
-        assertEquals(new File(cache, "diagnostic-exports").getCanonicalFile(), staged.getParentFile().getCanonicalFile());
-        assertNotNull(DiagnosticLogArchive.resolveShareableArchive(cache, staged.getName()));
+        assertEquals(new File(files, "diagnostic-exports").getCanonicalFile(), staged.getParentFile().getCanonicalFile());
+        assertNotNull(DiagnosticLogArchive.resolveShareableArchive(files, staged.getName()));
     }
 
     @Test public void savingWithoutTheSharedRootNeverFallsBackIntoPrivateFiles() throws Exception {
@@ -89,7 +95,7 @@ public class DiagnosticLogArchivePipelineTest {
 
     @Test public void sharedArchiveUriResolvesThroughTheManifestProvider() throws Exception {
         Context app = ApplicationProvider.getApplicationContext();
-        File exports = new File(app.getCacheDir(), "diagnostic-exports");
+        File exports = new File(app.getFilesDir(), "diagnostic-exports");
         assertTrue(exports.isDirectory() || exports.mkdirs());
         File archive = new File(exports, "full-diagnostics-123-456.zip");
         byte[] payload = "IHLOGS provider regression".getBytes(StandardCharsets.UTF_8);
@@ -98,6 +104,13 @@ public class DiagnosticLogArchivePipelineTest {
         Uri uri = DiagnosticArchiveProvider.uriFor(app, archive);
         assertEquals(app.getPackageName() + ".diagnostics", uri.getAuthority());
         assertEquals("application/zip", app.getContentResolver().getType(uri));
+        try (Cursor cursor = app.getContentResolver().query(uri,
+                new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+            assertNotNull(cursor);
+            assertTrue(cursor.moveToFirst());
+            assertEquals(archive.getName(), cursor.getString(0));
+            assertEquals(payload.length, cursor.getLong(1));
+        }
         try (InputStream input = app.getContentResolver().openInputStream(uri)) {
             assertNotNull(input);
             assertArrayEquals(payload, input.readAllBytes());
