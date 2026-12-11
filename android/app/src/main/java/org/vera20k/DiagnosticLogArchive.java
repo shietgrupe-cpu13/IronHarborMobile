@@ -57,7 +57,7 @@ final class DiagnosticLogArchive {
                     + "|map-picture\\.log|performance-[0-9]{3}\\.csv|except\\.txt)");
     /** New exports, and the older {@code full-diagnostics} names still on disk. */
     private static final Pattern EXPORT_ARCHIVE_NAME = Pattern.compile(
-            "(?i)(ironharbor-diagnostics-[0-9]+-[0-9]+(?:-[a-z0-9._]{1,40})?"
+            "(?i)(ironharbor-diagnostics-[0-9]+-[0-9]+(?:-[a-z0-9._-]{1,40})?"
                     + "|full-diagnostics-[0-9]+-[0-9]+)\\.zip");
     private static final String CURRENT_PERF_SESSION_FILE = "current-session.txt";
     private static final Pattern SECRET_HEADER_PATTERN = Pattern.compile(
