@@ -25,10 +25,32 @@ use crate::render::bit_font::BitFont;
 use crate::render::gpu::GpuContext;
 use crate::render::hud_paint::Material;
 
-use super::state::FrameTimer;
-use crate::app::match_runtime::sim_host::SimHost;
+use super::state::{FrameTimer, RenderPhases};
 use panel::{DOT, GREEN, HOT, PanelStats, Part, TRACK, WARM};
 use view::PanelView;
+
+/// A sampled match's figures for a single panel window.
+#[derive(Clone, Copy)]
+pub struct MatchSample {
+    pub units: usize,
+    pub profile: (u64, [u128; crate::sim::frame_profile::PHASE_COUNT]),
+    pub loop_counts: crate::app::match_runtime::frame_pacer::LoopCounts,
+}
+
+/// The panel's placement and the latest match sample, assembled by the app host.
+pub struct MatchPanel<'a> {
+    placement: PanelPlacement,
+    sample: &'a mut dyn FnMut() -> Option<MatchSample>,
+}
+
+impl<'a> MatchPanel<'a> {
+    pub fn new(
+        placement: PanelPlacement,
+        sample: &'a mut dyn FnMut() -> Option<MatchSample>,
+    ) -> Self {
+        Self { placement, sample }
+    }
+}
 
 /// The gap between the panel and the battlefield's or window's top and left
 /// edges, and below it to the match's messages, in font pixels.
@@ -119,48 +141,23 @@ impl SimulationRate {
     }
 }
 
-/// Once per presented frame: the Logic frames since the last one, for the
-/// panel's Sim row. Exact captures, pauses and a frozen window read 0.
-pub(crate) fn observe_simulation(
-    overlay: &PerformanceOverlay,
-    platform: &crate::app::PlatformState,
-    screen: &crate::ui::game_screen::GameScreen,
-    match_state: &crate::app::match_runtime::state::MatchState,
-    exact_capture: bool,
-) {
-    if *screen != crate::ui::game_screen::GameScreen::InGame {
-        overlay.clear_simulation_rate();
-        return;
-    }
-    let held = exact_capture
-        || match_state.presentation_paused(screen)
-        || crate::app::state::focus_freeze_active(platform, match_state);
-    if let Some(runtime) = match_state.sim_runtime.runtime() {
-        overlay.observe_simulation_frame(
-            runtime.simulation.session().binary_frame(),
-            crate::app::match_runtime::frame_pacer::wall_clock_ms() as u32,
-            held,
-        );
-    }
-}
-
 /// Where the panel draws, in window pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PanelPlacement {
+pub struct PanelPlacement {
     /// The left edge of every row's box.
-    pub(crate) left: f32,
+    pub left: f32,
     /// The top edge of the first row's box.
-    pub(crate) top: f32,
+    pub top: f32,
     /// Window pixels per font pixel: the match zoom, as the game's messages.
-    pub(crate) scale: f32,
+    pub scale: f32,
     /// The widest a row may draw; a longer row loses its end.
-    pub(crate) max_width: f32,
+    pub max_width: f32,
 }
 
 impl PanelPlacement {
     /// `EDGE` in from the top left of an area `width` wide at (`left`,
     /// `top`), at `scale` window pixels per font pixel.
-    fn top_left(left: f32, top: f32, width: f32, scale: f32) -> Self {
+    pub fn top_left(left: f32, top: f32, width: f32, scale: f32) -> Self {
         Self {
             left: left + EDGE * scale,
             top: top + EDGE * scale,
@@ -175,68 +172,6 @@ impl PanelPlacement {
     fn battlefield_rows(self, bottom: f32) -> i32 {
         ((bottom - self.top) / self.scale + 2.0 * EDGE).ceil() as i32
     }
-}
-
-/// A match the panel reads its unit count, Most CPU areas and tick counts
-/// from.
-pub(crate) struct MatchPanel<'a> {
-    pub(crate) placement: PanelPlacement,
-    pub(crate) host: &'a SimHost,
-    pub(crate) loop_counts: crate::app::match_runtime::frame_pacer::LoopCounts,
-}
-
-/// The panel over the battlefield of the match on screen, if one is.
-pub fn match_panel<'a>(
-    platform: &crate::app::PlatformState,
-    renderer: &crate::app::renderer_state::RendererState,
-    screen: &crate::ui::game_screen::GameScreen,
-    match_state: &'a crate::app::match_runtime::state::MatchState,
-    settings: &crate::app::persistence::options_profile::RetailOptionsProfile,
-) -> Option<MatchPanel<'a>> {
-    if *screen != crate::ui::game_screen::GameScreen::InGame {
-        return None;
-    }
-    // The battlefield is the frame beside the sidebar column and the command
-    // bar's strip: its top left in the original, wherever a layout puts it.
-    let (x, y, width, _) = crate::app::input::camera::tactical_viewport_px(
-        platform,
-        renderer,
-        screen,
-        &match_state.match_presentation,
-        settings,
-    );
-    let (scale, origin) = renderer
-        .tactical_zoom(screen)
-        .map_or((1.0, (0, 0)), |zoom| {
-            (zoom.percent as f32 / 100.0, zoom.origin)
-        });
-    // Android: the message lane starts at the viewport plus its own 3 px inset,
-    // and that line clears the rounded corner and the cutout. The panel takes
-    // the same line, so its left edge meets the lane's instead of hugging the
-    // arc.
-    #[cfg(target_os = "android")]
-    let (left, top) = {
-        let window = platform.window.inner_size();
-        let (_, dy) = crate::util::display_insets::frame_offset(
-            renderer.render_size(screen),
-            (window.width, window.height),
-        );
-        // The lane holds battlefield-local units the battlefield scales by
-        // `scale`; the panel's placement is in window pixels and adds its own
-        // `EDGE` inside the placement.
-        let lane = match_state.match_presentation.message_list.x() as f32;
-        (lane * scale - EDGE * scale, y as f32 * scale + dy as f32)
-    };
-    #[cfg(not(target_os = "android"))]
-    let (left, top) = (
-        origin.0 as f32 + x as f32 * scale,
-        origin.1 as f32 + y as f32 * scale,
-    );
-    Some(MatchPanel {
-        placement: PanelPlacement::top_left(left, top, width as f32 * scale, scale),
-        host: &match_state.sim_runtime,
-        loop_counts: platform.frame_pacer.loop_counts(),
-    })
 }
 
 impl PerformanceOverlay {
@@ -265,7 +200,7 @@ impl PerformanceOverlay {
     }
 
     /// Count a presented frame's Logic frames. `held` zeroes the rate.
-    fn observe_simulation_frame(&self, binary_frame: u32, now_ms: u32, held: bool) {
+    pub fn observe_simulation_frame(&self, binary_frame: u32, now_ms: u32, held: bool) {
         self.frame
             .borrow_mut()
             .simulation_rate
@@ -273,14 +208,14 @@ impl PerformanceOverlay {
     }
 
     /// Forget the rate: a match ended or a new one is loading.
-    pub(crate) fn clear_simulation_rate(&self) {
+    pub fn clear_simulation_rate(&self) {
         self.frame.borrow_mut().simulation_rate = SimulationRate::default();
     }
 
     /// One finished in-game render's phase spans, for the Most CPU row.
     pub(crate) fn record_render_phases(
         &self,
-        phases: crate::app::presentation::render::RenderPhases,
+        phases: RenderPhases,
     ) {
         if self.visible {
             self.frame.borrow_mut().stats.record_render(phases);
@@ -365,8 +300,8 @@ impl PerformanceOverlay {
         }
         let size = [destination.width(), destination.height()];
         let over_battlefield = in_match.is_some();
-        let (placement, source) = match in_match {
-            Some(panel) => (panel.placement, Some((panel.host, panel.loop_counts))),
+        let (placement, sample) = match in_match {
+            Some(panel) => (panel.placement, Some(panel.sample)),
             // Loading and menu screens: the window's own pixels, at the same
             // shell scale a match's battlefield uses, moved off the screen's
             // rounded corner and cutout.
@@ -392,7 +327,7 @@ impl PerformanceOverlay {
                 now,
                 frame_ms,
                 tps,
-                source.and_then(match_sample),
+                sample.and_then(|sample| sample()),
                 simulation_cpu,
                 gpu_ms,
             );
@@ -506,21 +441,6 @@ impl PerformanceOverlay {
     }
 }
 
-/// The figures of the match `host` holds. Its units are every object but the
-/// buildings, counted from the frame drawing reads: while a tick runs on the
-/// simulation thread, the world [`SimHost::runtime`] lends for reading is
-/// drawing's copy, which holds no objects (`Simulation::presentation_copy`).
-fn match_sample(
-    (host, loop_counts): (&SimHost, crate::app::match_runtime::frame_pacer::LoopCounts),
-) -> Option<panel::MatchSample> {
-    let frame = host.frame()?;
-    Some(panel::MatchSample {
-        units: frame.objects().len() - frame.structures().len(),
-        profile: host.runtime()?.simulation.frame_profile().totals_ns(),
-        loop_counts,
-    })
-}
-
 /// Lay `rows` out down from `placement.top` in reading order into `view`,
 /// each on its own black box as the game's message line draws text,
 /// left-aligned at `placement.left`, and return the last box's bottom edge. A
@@ -628,7 +548,7 @@ fn fit_row(font: &BitFont, row: &mut [Part], max_width: f32) {
     *text = font.truncate_with_ellipsis(text, (max_width - others).max(0.0) as u32, ELLIPSIS);
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
     use crate::render::batch::SpriteInstance;
@@ -646,54 +566,6 @@ mod tests {
         assert_eq!(material, Material::Solid);
         let solids = solids.start as usize..solids.end as usize;
         (bottom, paint.instances()[solids].to_vec())
-    }
-
-    /// The panel counts every object but the buildings, also while a tick
-    /// runs on the simulation thread: what the host lends for reading then
-    /// is drawing's world copy, which holds no objects.
-    #[test]
-    fn the_unit_count_holds_while_a_tick_is_lent() {
-        use crate::map::entities::EntityCategory;
-        use crate::sim::{combat::Health, game_entity::GameEntity, runtime::SimRuntime};
-
-        let mut sim = crate::sim::world::Simulation::new();
-        let owner = sim.intern("Americans");
-        let tank = sim.intern("GTNK");
-        let yard = sim.intern("GACNST");
-        for (id, kind, category) in [
-            (1, tank, EntityCategory::Unit),
-            (2, yard, EntityCategory::Structure),
-            (3, tank, EntityCategory::Unit),
-        ] {
-            sim.entities_mut_for_test()
-                .insert(GameEntity::new_at_frame_zero_for_test(
-                    id,
-                    10 + id as u16,
-                    10,
-                    0,
-                    0,
-                    owner,
-                    Health::new(100),
-                    kind,
-                    category,
-                    0,
-                    5,
-                    false,
-                ));
-        }
-        let mut host = SimHost::default();
-        host.install(Some(SimRuntime::from_simulation(sim)));
-        let units =
-            |host: &SimHost| match_sample((host, Default::default())).map(|sample| sample.units);
-        assert_eq!(units(&host), Some(2));
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        assert!(host.lend(Box::new(move |_| {
-            wait.recv().unwrap();
-            Box::new(())
-        })));
-        assert_eq!(units(&host), Some(2), "counted beside the lent tick");
-        go.send(()).unwrap();
-        assert!(host.take_job_result().is_some());
     }
 
     #[test]

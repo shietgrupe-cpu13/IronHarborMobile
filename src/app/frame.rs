@@ -67,6 +67,20 @@ pub(super) enum FramePass {
     Probe,
 }
 
+/// Snapshot unit and simulation figures from the world used by the current draw.
+fn performance_match_sample(
+    host: &crate::app::match_runtime::sim_host::SimHost,
+    loop_counts: crate::app::match_runtime::frame_pacer::LoopCounts,
+) -> Option<crate::app::diagnostics::performance_overlay::MatchSample> {
+    let frame = host.frame()?;
+    let profile = host.runtime()?.simulation.frame_profile().totals_ns();
+    Some(crate::app::diagnostics::performance_overlay::MatchSample {
+        units: frame.objects().len() - frame.structures().len(),
+        profile,
+        loop_counts,
+    })
+}
+
 /// The picture still visible while a worker owns the next tick uses its own
 /// committed interval. Exact captures and frozen or partial worlds draw the
 /// captured pose straight away.
@@ -1471,13 +1485,20 @@ impl App {
             .match_state
             .match_diagnostics
             .begin_presentation_observation();
-        crate::app::diagnostics::performance_overlay::observe_simulation(
-            &state.renderer.performance_overlay,
-            &state.platform,
-            &state.frontend.screen,
-            &state.match_state,
-            hidden_run.is_some(),
-        );
+        if state.frontend.screen != GameScreen::InGame {
+            state.renderer.performance_overlay.clear_simulation_rate();
+        } else {
+            let held = hidden_run.is_some()
+                || state.match_state.presentation_paused(&state.frontend.screen)
+                || crate::app::state::focus_freeze_active(&state.platform, &state.match_state);
+            if let Some(runtime) = state.match_state.sim_runtime.runtime() {
+                state.renderer.performance_overlay.observe_simulation_frame(
+                    runtime.simulation.session().binary_frame(),
+                    crate::app::match_runtime::frame_pacer::wall_clock_ms() as u32,
+                    held,
+                );
+            }
+        }
         let rules_source = crate::app::shell_rules::RulesSource::of(
             state.frontend.shell_route,
             &state.frontend.screen,
@@ -2836,19 +2857,58 @@ impl App {
             .renderer
             .performance_overlay
             .set_perf_recording_active(state.diag.perf_recorder.is_enabled());
+        let loop_counts = (state.frontend.screen == GameScreen::InGame)
+            .then(|| state.platform.frame_pacer.loop_counts());
+        let mut sample_match = || {
+            performance_match_sample(&state.match_state.sim_runtime, loop_counts?)
+        };
+        let match_panel = if state.frontend.screen == GameScreen::InGame {
+            let (x, y, width, _) = crate::app::input::camera::tactical_viewport_px(
+                &state.platform,
+                &state.renderer,
+                &state.frontend.screen,
+                &state.match_state.match_presentation,
+                &state.settings,
+            );
+            let (scale, origin) = state.renderer
+                .tactical_zoom(&state.frontend.screen)
+                .map_or((1.0, (0, 0)), |zoom| {
+                    (zoom.percent as f32 / 100.0, zoom.origin)
+                });
+            #[cfg(target_os = "android")]
+            let (left, top) = {
+                let window = state.platform.window.inner_size();
+                let (_, dy) = crate::util::display_insets::frame_offset(
+                    state.renderer.render_size(&state.frontend.screen),
+                    (window.width, window.height),
+                );
+                let lane = state.match_state.match_presentation.message_list.x() as f32;
+                (lane * scale - 4.0 * scale, y as f32 * scale + dy as f32)
+            };
+            #[cfg(not(target_os = "android"))]
+            let (left, top) = (
+                origin.0 as f32 + x as f32 * scale,
+                origin.1 as f32 + y as f32 * scale,
+            );
+            Some(crate::app::diagnostics::performance_overlay::MatchPanel::new(
+                crate::app::diagnostics::performance_overlay::PanelPlacement::top_left(
+                    left,
+                    top,
+                    width as f32 * scale,
+                    scale,
+                ),
+                &mut sample_match,
+            ))
+        } else {
+            None
+        };
         state.renderer.performance_overlay.encode(
             &state.renderer.gpu,
             &state.renderer.batch_renderer,
             &mut encoder,
             &output.texture,
             &state.renderer.bit_font,
-            crate::app::diagnostics::performance_overlay::match_panel(
-                &state.platform,
-                &state.renderer,
-                &state.frontend.screen,
-                &state.match_state,
-                &state.settings,
-            ),
+            match_panel,
             state.match_state.sim_runtime.simulation_thread_cpu(),
         );
         if state.frontend.screen == GameScreen::InGame
@@ -3436,6 +3496,50 @@ impl App {
 #[cfg(all(test, tests_app))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn performance_unit_count_is_stable_while_a_tick_is_lent() {
+        use crate::map::entities::EntityCategory;
+        use crate::sim::{combat::Health, game_entity::GameEntity, runtime::SimRuntime};
+
+        let mut sim = crate::sim::world::Simulation::new();
+        let owner = sim.intern("Americans");
+        let tank = sim.intern("GTNK");
+        let yard = sim.intern("GACNST");
+        for (id, kind, category) in [
+            (1, tank, EntityCategory::Unit),
+            (2, yard, EntityCategory::Structure),
+            (3, tank, EntityCategory::Unit),
+        ] {
+            sim.entities_mut_for_test()
+                .insert(GameEntity::new_at_frame_zero_for_test(
+                    id,
+                    10 + id as u16,
+                    10,
+                    0,
+                    0,
+                    owner,
+                    Health::new(100),
+                    kind,
+                    category,
+                    0,
+                    5,
+                    false,
+                ));
+        }
+        let mut host = crate::app::match_runtime::sim_host::SimHost::default();
+        host.install(Some(SimRuntime::from_simulation(sim)));
+        let loop_counts = Default::default();
+        assert_eq!(performance_match_sample(&host, loop_counts).unwrap().units, 2);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert!(host.lend(Box::new(move |_| {
+            wait.recv().unwrap();
+            Box::new(())
+        })));
+        assert_eq!(performance_match_sample(&host, loop_counts).unwrap().units, 2);
+        go.send(()).unwrap();
+        assert!(host.take_job_result().is_some());
+    }
 
     #[test]
     fn hidden_campaign_result_polls_transport_during_stage_handoff() {

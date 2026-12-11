@@ -12,5 +12,4 @@ pub(crate) mod tactical_capture;
 pub(crate) use vera20k_app_leaf::app::diagnostics::map_view;
 #[cfg(feature = "perf")]
 pub(crate) use vera20k_app_leaf::app::diagnostics::perf_recorder;
-pub(crate) use vera20k_app_leaf::app::diagnostics::state;
-pub(crate) mod performance_overlay;
+pub(crate) use vera20k_app_leaf::app::diagnostics::{performance_overlay, state};

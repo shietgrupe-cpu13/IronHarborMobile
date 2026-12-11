@@ -5,6 +5,7 @@
 use crate::app::diagnostics::core_load::{self, CoreLoadSampler};
 use crate::app::diagnostics::state::{RenderPhases, RenderTimingMeter};
 use crate::app::diagnostics::thread_load::{ThreadLoadSampler, ThreadLoads};
+use super::MatchSample;
 use crate::app::match_runtime::frame_pacer::LoopCounts;
 use crate::i18n::{tr, tr_fill};
 use crate::sim::frame_profile::PHASE_COUNT;
@@ -77,16 +78,6 @@ const RENDER_AREAS: [&str; RenderPhases::COUNT] = [
     "VERA:CpuDriverHandoff",
     "VERA:CpuDrawOther",
 ];
-
-/// A running match's figures, read when a window closes.
-#[derive(Clone, Copy)]
-pub struct MatchSample {
-    pub units: usize,
-    /// `FrameProfile::totals_ns`: frames and nanoseconds per phase.
-    pub profile: (u64, [u128; PHASE_COUNT]),
-    /// The frame pacer's running counts.
-    pub loop_counts: LoopCounts,
-}
 
 /// A match's rates over the last window, per second: the simulation frames
 /// ticked on the main thread and on the simulation thread, and the event
@@ -385,7 +376,7 @@ fn thousands(value: usize) -> String {
     grouped
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 

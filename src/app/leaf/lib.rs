@@ -57,6 +57,7 @@ pub mod app {
         pub mod map_view;
         #[cfg(feature = "perf")]
         pub mod perf_recorder;
+        pub mod performance_overlay;
         pub mod state;
         pub mod thread_load;
     }
