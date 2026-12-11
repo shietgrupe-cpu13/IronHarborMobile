@@ -1,0 +1,228 @@
+name: Promote tested Android candidate to official release
+
+# This workflow never builds an APK. Dispatching it after device testing is
+# the owner's publication approval; the exact signed testing bytes are copied.
+on:
+  workflow_dispatch:
+    inputs:
+      device_tested:
+        description: "Confirm you tested this release candidate on a device and approve official publication"
+        required: true
+        type: boolean
+        default: false
+      approved_apk_sha256:
+        description: "Exact SHA-256 shown by the testing release"
+        required: true
+        type: string
+      approved_source_sha:
+        description: "Exact source_sha shown in the testing build manifest"
+        required: true
+        type: string
+      approved_version_code:
+        description: "Exact version_code shown in the testing build manifest"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: rolling-publish-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Publish the exact approved testing APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.ANDROID_RELEASE_GITHUB_TOKEN || github.token }}
+      APPROVED_DEVICE_TESTED: ${{ inputs.device_tested }}
+      APPROVED_APK_SHA256: ${{ inputs.approved_apk_sha256 }}
+      APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+      APPROVED_VERSION_CODE: ${{ inputs.approved_version_code }}
+      ANDROID_BUILD_TOOLS: "36.1.0"
+    steps:
+      - name: Require explicit owner approval and download the testing candidate
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$APPROVED_DEVICE_TESTED" == true ]] || { echo "::error::Device test confirmation and owner approval are required."; exit 1; }
+          [[ "$APPROVED_APK_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid approved APK SHA-256."; exit 1; }
+          [[ "$APPROVED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid approved source SHA."; exit 1; }
+          [[ "$APPROVED_VERSION_CODE" =~ ^[0-9]+$ ]] || { echo "::error::Invalid approved version code."; exit 1; }
+
+          dir="$RUNNER_TEMP/testing"
+          mkdir -p "$dir"
+          gh release download testing --repo "$GITHUB_REPOSITORY" \
+            --pattern IronHarborMobile.testing.apk \
+            --pattern build-manifest.txt --pattern SHA256SUMS.txt --dir "$dir"
+          apk="$dir/IronHarborMobile.testing.apk"
+          manifest="$dir/build-manifest.txt"
+          sums="$dir/SHA256SUMS.txt"
+          test -s "$apk" && test -s "$manifest" && test -s "$sums"
+
+          apk_sha="$(sha256sum "$apk" | cut -d ' ' -f1)"
+          manifest_sha="$(sed -n 's/^apk_sha256=//p' "$manifest" | tr -d '\r')"
+          source_sha="$(sed -n 's/^source_sha=//p' "$manifest" | tr -d '\r')"
+          version_code="$(sed -n 's/^version_code=//p' "$manifest" | tr -d '\r')"
+          build_type="$(sed -n 's/^build_type=//p' "$manifest" | tr -d '\r')"
+          package_id="$(sed -n 's/^package_id=//p' "$manifest" | tr -d '\r')"
+          signing_cert="$(sed -n 's/^signing_cert_sha256=//p' "$manifest" | tr -d '\r')"
+          ci_run_id="$(sed -n 's/^workflow_run_id=//p' "$manifest" | tr -d '\r')"
+
+          [[ "$apk_sha" == "$APPROVED_APK_SHA256" ]] || { echo "::error::Testing APK digest does not match approval."; exit 1; }
+          [[ "$manifest_sha" == "$apk_sha" ]] || { echo "::error::Manifest digest does not match APK."; exit 1; }
+          [[ "$source_sha" == "$APPROVED_SOURCE_SHA" ]] || { echo "::error::Testing source does not match approval."; exit 1; }
+          [[ "$version_code" == "$APPROVED_VERSION_CODE" ]] || { echo "::error::Testing versionCode does not match approval."; exit 1; }
+          [[ "$build_type" == release ]] || { echo "::error::Only signed release candidates can be promoted."; exit 1; }
+          [[ "$package_id" == org.ironharbor.mobile ]] || { echo "::error::Unexpected package ID '$package_id'."; exit 1; }
+          [[ "$signing_cert" == 7440ad6a732f410f570b55b8d7e0138b0a9ab318ce5553afc02e8e0527ce1711 ]] || { echo "::error::Unexpected signing certificate."; exit 1; }
+          [[ "$ci_run_id" =~ ^[0-9]+$ ]] || { echo "::error::Candidate has no valid CI run ID."; exit 1; }
+          grep -Fq "$apk_sha  IronHarborMobile.testing.apk" "$sums" || { echo "::error::Testing checksum file does not match."; exit 1; }
+
+          release_digest="$(gh release view testing --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | select(.name == "IronHarborMobile.testing.apk") | .digest')"
+          [[ "$release_digest" == "sha256:$apk_sha" ]] || { echo "::error::Testing release asset digest does not match its APK."; exit 1; }
+
+          run="$(gh run view "$ci_run_id" --repo "$GITHUB_REPOSITORY" --json status,conclusion,headSha,workflowName)"
+          run_head_sha="$(python3 - "$run" <<'PY'
+          import json,sys
+          run=json.loads(sys.argv[1])
+          if run.get("status") != "completed" or run.get("conclusion") != "success":
+              raise SystemExit("The candidate's Android Actions run did not complete successfully.")
+          if run.get("workflowName") != "Sync Android branch with VERA20K upstream":
+              raise SystemExit("The candidate was not built by the Android validation workflow.")
+          print(run.get("headSha", ""))
+          PY
+          )"
+          if [[ "$run_head_sha" != "$source_sha" ]]; then
+            relation="$(gh api "repos/$GITHUB_REPOSITORY/compare/$run_head_sha...$source_sha" --jq .status)"
+            [[ "$relation" == ahead || "$relation" == identical ]] || { echo "::error::Validated source is not based on the successful workflow run commit."; exit 1; }
+          fi
+
+          {
+            echo "source_sha=$source_sha"
+            echo "apk_sha=$apk_sha"
+            echo "version_code=$version_code"
+            echo "ci_run_id=$ci_run_id"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the exact release notes for the tested source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ steps.candidate.outputs.source_sha }}
+          sparse-checkout: .github/release/notes
+          sparse-checkout-cone-mode: true
+          token: ${{ secrets.ANDROID_RELEASE_GITHUB_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Set up Android tools for package and signer verification
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: "platforms;android-36 build-tools;36.1.0"
+
+      - name: Verify package ID and official signing certificate
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.candidate.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          apk="$RUNNER_TEMP/testing/IronHarborMobile.testing.apk"
+          manifest="$RUNNER_TEMP/testing/build-manifest.txt"
+          version_code="$(sed -n 's/^version_code=//p' "$manifest" | tr -d '\r')"
+          version_name="$(sed -n 's/^version_name=//p' "$manifest" | tr -d '\r')"
+          build_label="$(sed -n 's/^build_label=//p' "$manifest" | tr -d '\r')"
+          expected_notes=".github/release/notes/${build_label%%-*}.md"
+          test -s "$expected_notes" || { echo "::error::Missing approved release notes: $expected_notes"; exit 1; }
+          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "package: name='org.ironharbor.mobile' versionCode='$version_code' versionName='$version_name'" "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "native-code: 'arm64-v8a'" "$RUNNER_TEMP/apk-badging.txt"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apk-signature.txt"
+          grep -F 'Signer #1 certificate SHA-256 digest: 7440ad6a732f410f570b55b8d7e0138b0a9ab318ce5553afc02e8e0527ce1711' "$RUNNER_TEMP/apk-signature.txt"
+
+      - name: Promote the identical testing APK to a new official release
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.candidate.outputs.source_sha }}
+          APK_SHA: ${{ steps.candidate.outputs.apk_sha }}
+          VERSION_CODE: ${{ steps.candidate.outputs.version_code }}
+          CI_RUN_ID: ${{ steps.candidate.outputs.ci_run_id }}
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/testing/build-manifest.txt"
+          build_label="$(sed -n 's/^build_label=//p' "$manifest" | tr -d '\r')"
+          version_name="$(sed -n 's/^version_name=//p' "$manifest" | tr -d '\r')"
+          upstream_sha="$(sed -n 's/^upstream_sha=//p' "$manifest" | tr -d '\r')"
+          performance_recording="$(sed -n 's/^performance_recording=//p' "$manifest" | tr -d '\r')"
+          slug="$(printf '%s' "$build_label" | tr '[:upper:]' '[:lower:]')"
+          tag="android-${slug}-${VERSION_CODE}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+             gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Refusing to replace existing official tag or release $tag."
+            exit 1
+          fi
+
+          latest_stable="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name // empty')"
+          if [[ -n "$latest_stable" ]]; then
+            prior="$RUNNER_TEMP/prior-official"
+            mkdir -p "$prior"
+            gh release download "$latest_stable" --repo "$GITHUB_REPOSITORY" \
+              --pattern build-manifest.txt --dir "$prior"
+            prior_code="$(sed -n 's/^version_code=//p' "$prior/build-manifest.txt" | tr -d '\r')"
+            [[ "$prior_code" =~ ^[0-9]+$ ]] || { echo "::error::Latest official manifest has invalid versionCode."; exit 1; }
+            (( VERSION_CODE > prior_code )) || { echo "::error::Refusing non-increasing versionCode $VERSION_CODE over $prior_code."; exit 1; }
+          fi
+
+          final_name="IronHarborMobile-${build_label}.apk"
+          apk="$RUNNER_TEMP/testing/IronHarborMobile.testing.apk"
+          official_manifest="$RUNNER_TEMP/official-build-manifest.txt"
+          official_sums="$RUNNER_TEMP/official-SHA256SUMS.txt"
+          cp "$manifest" "$official_manifest"
+          {
+            echo "promoted_from=testing"
+            echo "promoted_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "promoted_by=$GITHUB_ACTOR"
+            echo "promotion_workflow_run_id=$GITHUB_RUN_ID"
+            echo "candidate_workflow_run_id=$CI_RUN_ID"
+          } >> "$official_manifest"
+          printf '%s  %s\n' "$APK_SHA" "$final_name" > "$official_sums"
+
+          notes_file=".github/release/notes/${build_label%%-*}.md"
+          notes="$RUNNER_TEMP/official-release-notes.md"
+          cat "$notes_file" > "$notes"
+          cat >> "$notes" <<EOF
+
+          ## Verified release metadata
+          
+          - Package: \`org.ironharbor.mobile\`
+          - Version: \`${version_name}\` (versionCode \`${VERSION_CODE}\`), ARM64
+          - Source: \`${SOURCE_SHA}\`
+          - Upstream: \`${upstream_sha}\`
+          - Signed candidate SHA-256: \`${APK_SHA}\`
+          - Android validation run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN_ID}
+          - Approved and promoted by: \`${GITHUB_ACTOR}\` (workflow run https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})
+          - Optional performance recording: \`${performance_recording:-runtime-opt-in}\`
+          
+          The APK bytes are copied from the device-tested \`testing\` candidate without rebuilding, repackaging or resigning.
+          EOF
+
+          gh release create "$tag" "$apk#$final_name" "$official_sums" "$official_manifest" \
+            --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
+            --title "IronHarborMobile ${build_label} (v${version_name})" \
+            --notes-file "$notes" --latest
+
+          api_digest="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq ".assets[] | select(.name == \"$final_name\") | .digest")"
+          [[ "$api_digest" == "sha256:$APK_SHA" ]] || { echo "::error::Official release asset digest does not match the tested APK."; exit 1; }
+          readback="$RUNNER_TEMP/official-readback"
+          mkdir -p "$readback"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$final_name" --dir "$readback"
+          readback_sha="$(sha256sum "$readback/$final_name" | cut -d ' ' -f1)"
+          [[ "$readback_sha" == "$APK_SHA" ]] || { echo "::error::Official APK read-back differs from the testing candidate."; exit 1; }
+          echo "Verified testing and official APK SHA-256 match: $APK_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "Official release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"

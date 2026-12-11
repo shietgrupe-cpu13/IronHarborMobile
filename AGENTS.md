@@ -150,19 +150,24 @@ public repository.
 
 ## Android rolling releases (testing and nightly)
 
-IronHarborMobile keeps two permanent rolling prereleases. Neither is a stable
-release; stable `release` builds still need explicit owner approval.
+IronHarborMobile keeps two permanent rolling prereleases. Stable official
+releases require explicit owner approval.
 
-- `testing` (fixed tag) is the automatic artifact of every successful,
-  release-eligible Android run (debug or perf). After compilation, every
-  regression group, ARM64 native builds, signing, identity and alignment
-  verification pass, the workflow publishes it with no repeated owner
-  approval. It may be unvalidated on a real device.
+- `testing` (fixed tag) is only a signed release candidate built with the
+  official signing certificate and package ID `org.ironharbor.mobile`. Release
+  builds are the GitHub Actions default. Internal debug/perf builds do not
+  publish to `testing`. The candidate is published after every regression
+  group, ARM64 native build, signing, identity and alignment check passes; it
+  still needs device testing.
 - `nightly` (fixed tag) is the latest build the owner validated on a real
   Android device. It changes only through the `Promote Android testing to
   nightly` workflow, which copies the exact `testing` APK bytes (no rebuild)
   after the owner dispatches it with the approved APK SHA-256 and source
   revision.
+- An official versioned release is published only after the owner tests the
+  signed `testing` candidate and approves it. The
+  `Promote tested Android candidate to official release` workflow copies the
+  exact tested APK; it never recompiles, repackages or resigns it.
 
 Rules:
 
@@ -177,10 +182,17 @@ Rules:
 - A failed or cancelled run publishes nothing. The publish step uploads before
   pruning, keeps a verified safety copy, and refuses an older `versionCode` or
   source commit than the published release.
-- Publication to both tags is serialized by one concurrency group.
+- Testing, nightly and official-release publication share one concurrency
+  group.
 - Promotion refuses an APK whose bytes, manifest digest or source revision do
   not match the approval, and refuses a source with no successful Android
   workflow run.
+- Official promotion also requires the approved `versionCode`, device-test
+  confirmation, package ID and official certificate fingerprint to match the
+  candidate; it verifies the uploaded official APK has the same SHA-256.
+- Release builds keep diagnostic export code and may opt into native
+  performance CSV recording through the in-app setting; the release must keep
+  the recording code available and the manifest notes that it is runtime-opt-in.
 - `versionCode` in the shell's `android/app/build.gradle.kts` rises per build
   generation and never decreases; the build label changes with it.
 - Reusable policy: AndroidDevSkill `docs/ROLLING_NIGHTLY_RELEASE_POLICY.md`.

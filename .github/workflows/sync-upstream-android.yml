@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
     inputs:
       build_type:
-        description: "Build an installable debug APK or signed release APK"
+        description: "Build a signed release candidate for testing, or an internal debug/perf APK"
         type: choice
         options: [debug, release, perf]
-        default: debug
+        default: release
         required: true
       package_while_validating:
         description: "Build an internal debug candidate independently while a separate run validates regressions"
@@ -36,11 +36,6 @@ on:
         type: boolean
         default: false
         required: false
-      publish_release:
-        description: "Publish the validated APK as a GitHub Release (workflow changes may require ANDROID_RELEASE_GITHUB_TOKEN)"
-        type: boolean
-        default: false
-        required: true
   push:
     branches: [main, android-new, integration/upstream-android-refresh]
     paths:
@@ -78,8 +73,7 @@ jobs:
       remainder_only: ${{ steps.upstream.outputs.remainder_only }}
       regression_matrix: ${{ steps.regression-matrix.outputs.value }}
     env:
-      BUILD_TYPE: "${{ inputs.build_type || (github.event_name == 'push' && github.ref_name == 'integration/upstream-android-refresh' && 'release' || (github.event_name == 'push' && 'perf' || 'debug')) }}"
-      PUBLISH_RELEASE: "${{ inputs.publish_release || false }}"
+      BUILD_TYPE: "${{ inputs.build_type || 'release' }}"
     steps:
       - name: Check out selected candidate (android-new for scheduled runs)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -121,14 +115,6 @@ jobs:
             git merge --no-ff --no-edit "$upstream_sha"
             changed=true
             echo "Merged upstream $upstream_sha into candidate $(git rev-parse HEAD)"
-          fi
-          if [[ "$PUBLISH_RELEASE" == true && "$BUILD_TYPE" != release ]]; then
-            echo "::error::Public release publishing requires build_type=release."
-            exit 1
-          fi
-          if [[ "$PUBLISH_RELEASE" == true && "$promote" != true ]]; then
-            echo "::error::Public releases are only allowed from the primary android-new branch or scheduled sync."
-            exit 1
           fi
           source_sha="$(git rev-parse HEAD)"
           remainder_only=false
@@ -881,7 +867,6 @@ jobs:
       SOURCE_CHANGED: ${{ needs.prepare.outputs.changed }}
       UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
       BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}
-      PUBLISH_RELEASE: "${{ inputs.publish_release || false }}"
       CARGO_PROFILE_SHIPPING_STRIP: symbols
     steps:
       - name: Check out frozen base revision
@@ -1105,8 +1090,8 @@ jobs:
           cp "$apk" "$output"
           sha256sum "$output" | tee dist/SHA256SUMS.txt
           apk_sha="$(sha256sum "$output" | cut -d ' ' -f1)"
-          printf 'source_sha=%s\nupstream_sha=%s\nbuild_type=%s\nversion_name=%s\nversion_code=%s\nbuild_label=%s\napk_sha256=%s\n' \
-            "$SOURCE_SHA" "$UPSTREAM_SHA" "$BUILD_TYPE" "$version_name" "$version_code" "$build_label" "$apk_sha" \
+          printf 'source_sha=%s\nupstream_sha=%s\nbuild_type=%s\nperformance_recording=runtime-opt-in\nversion_name=%s\nversion_code=%s\nbuild_label=%s\npackage_id=org.ironharbor.mobile\nsigning_cert_sha256=7440ad6a732f410f570b55b8d7e0138b0a9ab318ce5553afc02e8e0527ce1711\nworkflow_run_id=%s\napk_sha256=%s\n' \
+            "$SOURCE_SHA" "$UPSTREAM_SHA" "$BUILD_TYPE" "$version_name" "$version_code" "$build_label" "$GITHUB_RUN_ID" "$apk_sha" \
             > dist/build-manifest.txt
 
       - name: Upload directly downloadable verified ARM64 APK
@@ -1147,7 +1132,7 @@ jobs:
 
 
       - name: Publish verified APK to rolling testing prerelease
-        if: success() && needs.prepare.outputs.build_type != 'release'
+        if: success() && needs.prepare.outputs.build_type == 'release'
         env:
           GH_TOKEN: ${{ secrets.ANDROID_RELEASE_GITHUB_TOKEN || github.token }}
           BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}
@@ -1158,11 +1143,11 @@ jobs:
           set -euo pipefail
           build_label="$(sed -n 's/^val veraBuildLabel = "\([^"]*\)"$/\1/p' android/app/build.gradle.kts)"
           version_code="$(sed -n 's/^val veraVersionCode = \([0-9][0-9]*\)$/\1/p' android/app/build.gradle.kts)"
-          apk="dist/IronHarborMobile ${build_label}.${BUILD_TYPE}.apk"
+          apk="dist/IronHarborMobile ${build_label}.apk"
           test -s "$apk"
           apk_sha="$(sha256sum "$apk" | cut -d ' ' -f1)"
           tag="testing"
-          title="IronHarbor Testing (${build_label} ${BUILD_TYPE})"
+          title="IronHarbor Testing (${build_label} signed release candidate)"
           notes="$RUNNER_TEMP/development-release-notes.md"
 
           # Monotonic guard, fail closed: a concurrent older run must never
@@ -1207,40 +1192,28 @@ jobs:
             fi
           fi
 
-          # Changelog: commits between the previous testing target and this
-          # source, read from the tag the release already carries.
-          previous_target="$(git ls-remote --tags origin "refs/tags/$tag" | cut -f1 || true)"
-          changelog=""
-          if [[ -n "$previous_target" && "$previous_target" != "$SOURCE_SHA" ]]; then
-            changelog="$(gh api "repos/$GITHUB_REPOSITORY/compare/$previous_target...$SOURCE_SHA" \
-              --jq '.commits[] | "- " + (.commit.message | split("\n")[0])' 2>/dev/null | head -n 25 || true)"
-          fi
-          if [[ -z "$changelog" ]]; then
-            changelog="- No commit range available; see the workflow run."
-          fi
-
-          if [[ "$BUILD_TYPE" == perf ]]; then
-            build_description="Performance diagnostic build (rolling \`testing\` pre-release); not a stable release."
-          else
-            build_description="Debug validation build (rolling \`testing\` pre-release); not a stable release."
-          fi
           cat > "$notes" <<EOF
-          ## Build type
+          ## Signed release candidate
 
-          $build_description
+          This B104 APK is published for owner testing. It is signed with the official
+          IronHarbor release certificate and is not an official release until the
+          owner approves the no-rebuild promotion workflow.
 
-          ## Build metadata
+          $(cat .github/release/notes/B104.md)
+
+          ## Candidate metadata
 
           - Branch: \`${GITHUB_REF_NAME}\`
-          - Version: \`${build_label}\` (\`versionCode: ${version_code}\`, \`${BUILD_TYPE}\`)
+          - Version: \`${build_label}\` (\`versionCode: ${version_code}\`, signed release)
           - Fork revision: \`${SOURCE_SHA}\`
           - Upstream revision: \`${UPSTREAM_SHA}\`
           - Workflow run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
           - APK SHA-256: \`${apk_sha}\`
 
-          The APK passed this workflow's regression, ARM64 compilation, signing, identity and alignment checks. Physical-device gameplay and performance results are not implied.
+          Performance CSV recording remains an optional in-app setting.
+          This APK passed regression, ARM64 compilation, official signing, identity,
+          and alignment checks. Device testing is pending.
           EOF
-          { echo; echo "## Changes since the previous testing build"; echo; printf '%s\n' "$changelog"; } >> "$notes"
 
           # The canonical asset name is chosen here, with dots, so it is found
           # by name: the upload normalizes spaces, so the local file name is
@@ -1277,7 +1250,7 @@ jobs:
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # 1. A safety copy under a unique, space-free name first: this
             #    upload never deletes the current APK.
-            pending_name="IronHarborMobile-${build_label}-${BUILD_TYPE}-${version_code}-${GITHUB_RUN_ID}.apk"
+            pending_name="IronHarborMobile-${build_label}-release-${version_code}-${GITHUB_RUN_ID}.apk"
             # gh release upload has no `file#name` rename (that syntax is only
             # for gh release create): upload a local copy under the exact
             # space-free name so the safety copy can be found by name.
@@ -1325,64 +1298,8 @@ jobs:
             fi
             verify_manifest
           fi
-          echo "Verified the published testing APK $apk_sha for $SOURCE_SHA (versionCode $version_code)."
+          echo "Verified the signed testing candidate APK $apk_sha for $SOURCE_SHA (versionCode $version_code)."
           echo "APK release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Publish verified B81 release
-        if: >-
-          success() && needs.prepare.outputs.promote == 'true' && needs.prepare.outputs.build_type == 'release' &&
-          inputs.publish_release
-        env:
-          GH_TOKEN: ${{ secrets.ANDROID_RELEASE_GITHUB_TOKEN || github.token }}
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          version_name="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          version_code="$(sed -n 's/^val veraVersionCode = \([0-9][0-9]*\)$/\1/p' android/app/build.gradle.kts)"
-          build_label="$(sed -n 's/^val veraBuildLabel = "\([^"]*\)"$/\1/p' android/app/build.gradle.kts)"
-          if [[ "$build_label" != B81 || "$version_code" != 288 ]]; then
-            echo "::error::Refusing release: expected B81 and versionCode 288."
-            exit 1
-          fi
-          tag="android-${build_label,,}"
-          if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null 2>&1; then
-            echo "::error::Refusing to replace existing tag $tag."
-            exit 1
-          fi
-          apk="dist/IronHarborMobile ${build_label}.apk"
-          test -s "$apk"
-          sha="$(sha256sum "$apk" | cut -d ' ' -f1)"
-          notes="$RUNNER_TEMP/release-notes.md"
-          cat > "$notes" <<EOF
-          ## What's new since B80
-
-          - Refreshes the Android client on the modular upstream activity, launcher, and map-preview libraries.
-          - Preserves Iron Harbor installation, mod and map catalogs, imports, diagnostics, branding, and configurable HUD controls.
-          - Keeps the Iron Harbor game process separate from the launcher and packages both ARM64 native libraries.
-          - Includes the upstream engine and selected Iron Harbor Android performance changes.
-          - No FPS or memory improvement is claimed without matched device measurements.
-
-          ## Compatibility
-
-          - Package: org.ironharbor.mobile; version code: $version_code (B80 was 287).
-          - ARM64 APK signed with the existing Iron Harbor release certificate for in-place updates.
-          - You provide your own legally obtained game files; none are included.
-          - Migration candidate; device gameplay, gesture, loading, and memory validation must be recorded before promotion.
-
-          Fork source: $SOURCE_SHA
-
-          Upstream source: $UPSTREAM_SHA
-
-          SHA-256: $sha
-          EOF
-          printf 'SHA-256: %s\nAPK: %s\nFork source: %s\nUpstream source: %s\n' \
-            "$sha" "$(basename "$apk")" "$SOURCE_SHA" "$UPSTREAM_SHA" > dist/changelog.txt
-          gh release create "$tag" "$apk" dist/changelog.txt \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Iron Harbor Mobile v${version_name} ${build_label}" \
-            --notes-file "$notes" --target "$SOURCE_SHA" --latest
 
   timing-summary:
     name: CI timing summary
