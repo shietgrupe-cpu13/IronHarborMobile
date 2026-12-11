@@ -28,12 +28,8 @@ pub(crate) fn external_hud_active() -> bool {
 
 pub(crate) fn gestures(state: &crate::app::AppState) -> bool {
     external_hud_active()
-        && state.frontend.screen == crate::ui::game_screen::GameScreen::InGame
-        && !state
-            .match_state
-            .match_presentation
-            .in_game_menu
-            .is_open()
+        && state.frontend.chrome.screen() == crate::ui::game_screen::GameScreen::InGame
+        && !state.match_state.menus.in_game_menu().is_open()
 }
 
 /// Queue a C1..C10 tap/hold. Returns `None` if the queue cannot accept it.

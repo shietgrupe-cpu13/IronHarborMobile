@@ -54,18 +54,18 @@ pub(crate) fn handle_android_hud_control_group(
         .map(|sim| sim.projected_control_groups()[slot].clone())
         .unwrap_or_default();
     let rules_source = crate::app::shell_rules::RulesSource::of(
-        state.frontend.shell_route,
-        &state.frontend.screen,
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
     );
     let selected = crate::app::input::dispatch::selected_stable_ids_in_order(
         sim,
         crate::app::shell_rules::active_rules(
             rules_source,
             &state.shell_rules,
-            &state.match_state.sim_runtime,
+            state.match_state.sim_runtime.rules(),
         ),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
+        state.match_state.input.selection_order(),
+        state.match_state.input.selection_order_pending(),
     );
     match android_hud_group_action(&group, &selected, held) {
         Some(AndroidHudGroupAction::Assign(members)) => {
@@ -77,27 +77,46 @@ pub(crate) fn handle_android_hud_control_group(
         }
         Some(AndroidHudGroupAction::Recall) => {
             let mut sounds = UiSounds::default();
-            crate::app::input::dispatch::handle_control_group_command(
-                &state.platform,
-                &mut state.renderer,
-                &state.diag,
-                &state.frontend,
-                &mut state.match_state,
-                rules_source,
-                &state.shell_rules,
-                &state.strings,
-                &mut sounds,
-                &state.settings,
-                slot,
-                crate::app::input::dispatch::GroupPress::Fixed(
-                    crate::app::input::dispatch::GroupPressAction::Recall,
-                ),
-            );
+            let centered = {
+                let (mut ctx, gadgets, target_lines) =
+                    state.match_state.selection_and_gadgets_ctx(
+                        &state.platform,
+                        &state.renderer,
+                        &state.diag,
+                        &state.frontend,
+                        rules_source,
+                        &state.shell_rules,
+                        &state.settings,
+                    );
+                crate::app::input::dispatch::handle_control_group_command(
+                    &mut ctx,
+                    gadgets,
+                    target_lines,
+                    &mut sounds,
+                    slot,
+                    crate::app::input::dispatch::GroupPress::Fixed(
+                        crate::app::input::dispatch::GroupPressAction::Recall,
+                    ),
+                )
+            };
+            if centered {
+                let (input, world) = state.match_state.camera_mut();
+                crate::app::input::camera::center_view_on_selection(
+                    &state.platform,
+                    &state.renderer,
+                    state.frontend.chrome.screen(),
+                    input,
+                    world,
+                    rules_source,
+                    &state.shell_rules,
+                    &state.settings,
+                );
+            }
             play_ui_sounds(
                 crate::app::shell_rules::active_rules(
                     rules_source,
                     &state.shell_rules,
-                    &state.match_state.sim_runtime,
+                    state.match_state.sim_runtime.rules(),
                 ),
                 state.process_assets.audio_catalog(),
                 &mut state.audio.sfx_player,

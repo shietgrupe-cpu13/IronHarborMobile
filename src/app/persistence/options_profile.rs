@@ -1510,7 +1510,7 @@ impl RetailOptionsProfile {
     /// Read the Android launcher's renderer choice through the VERA profile
     /// owner. A missing or malformed profile follows the normal `auto`
     /// preference without preventing startup.
-    pub(crate) fn launcher_graphics_api(settings_dir: &Path) -> GraphicsApi {
+    pub fn launcher_graphics_api(settings_dir: &Path) -> GraphicsApi {
         let path = profile_file::path(settings_dir);
         let Ok(bytes) = crate::util::file_system::read(&path) else {
             return GraphicsApi::Auto;
@@ -1527,7 +1527,7 @@ impl RetailOptionsProfile {
 
     /// Persist the Android renderer choice while preserving every other profile
     /// section and key.
-    pub(crate) fn set_launcher_graphics_api(
+    pub fn set_launcher_graphics_api(
         settings_dir: &Path,
         value: &str,
     ) -> io::Result<GraphicsApi> {

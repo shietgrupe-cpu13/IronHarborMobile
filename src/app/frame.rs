@@ -2030,7 +2030,6 @@ impl App {
                 .frontend
                 .multiplayer_shell_runtime
                 .scroll_text(state.match_state.session_mode());
-            let match_state = &mut state.match_state;
             let rules = crate::app::shell_rules::active_rules(
                 rules_source,
                 &state.shell_rules,
@@ -3573,7 +3572,7 @@ impl App {
                     state.renderer.render_size(state.frontend.chrome.screen()),
                     (window.width, window.height),
                 );
-                let lane = state.match_state.match_presentation.message_list.x() as f32;
+                let lane = state.match_state.messages.list().x() as f32;
                 (lane * scale - 4.0 * scale, y as f32 * scale + dy as f32)
             };
             #[cfg(not(target_os = "android"))]

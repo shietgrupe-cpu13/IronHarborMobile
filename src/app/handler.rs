@@ -1641,7 +1641,6 @@ impl App {
                 text: None,
             },
             state.match_state.paused(),
-            state.match_state.paused(),
         );
     }
 
@@ -3100,7 +3099,7 @@ impl ApplicationHandler for App {
                         touch.location.y as i32,
                     );
                     if in_game && right && inside {
-                        crate::app::input::chat::open_touch_edit(state);
+                        crate::app::input_driver::chat_open_touch_edit(state);
                         return;
                     }
                     // Android: once the chat edit is open, a fresh tap on the
@@ -3110,7 +3109,7 @@ impl ApplicationHandler for App {
                     if in_game
                         && inside
                         && matches!(touch.phase, winit::event::TouchPhase::Started)
-                        && crate::app::input::chat::send_touch(state)
+                        && crate::app::input_driver::chat_send_touch(state)
                     {
                         return;
                     }
