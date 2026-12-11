@@ -54,3 +54,29 @@ Every post-cut commit, with its upstream subject:
 - eecd193e118cada10850e566f7e4b6073f639a16 â€” Merge pull request #6116 from 1372704087/feature/phobos-subterranean-travel (post-cut; not part of the B105 source revision).
 - 29319b3a759c2a12f472aabae6a0529cc789f7d8 â€” fix(saves): convert the timer blink colour layout (post-cut; not part of the B105 source revision).
 - 672afc4f3fd022f407029830249894a12b3c0c1c â€” Merge pull request #6102 from 1372704087/feature/phobos-timer-blink-color (post-cut; not part of the B105 source revision).
+
+
+## Current-main delta checked 2026-12-12
+
+Upstream main has advanced to `d8cb0c6eaa3d2e3a09f27ad949e3b44b1a1f8f41`: 76
+commits ahead of the B105 checkpoint, 0 behind. The GitHub compare reports 300
+changed paths. It does not add a direct Android storage, IHLOGS export, floating
+HUD, or cloak-selector/fade fix.
+
+One renderer change is relevant to submerged-unit review and remains outside
+the frozen B105 branch: `85ad71301818d69ee56a7d10e15e3c0e55d1d750`
+(`fix(render,presentation): align Z-depth callchains for sinking ships, OREGATH,
+voxels, and fogged building anims`). It intersects sinking-ship voxel depth with
+the retained waterline and adds an ignored GPU occlusion comparison for ordinary
+and packed translucent voxel draws. This addresses waterline-clipped depth and
+occlusion; it does not change the cloak selector, cloak opacity, or Android
+packed snapshot selection. The five later commits through `d8cb0c6e` add planning
+destination lines and unrelated Phobos power behavior. They remain outside the
+frozen B105 source checkpoint unless a separately reviewed integration updates
+that checkpoint and reruns full release validation.
+
+The Android workflow's `workflow_dispatch` path validates a selected feature
+branch without merging upstream main or promoting to `android-new`. A B105
+testing candidate therefore reflects the exact feature-branch source SHA; the
+upstream main SHA is recorded separately by the workflow. Official and nightly
+channels remain unchanged.
