@@ -41,8 +41,10 @@ Updated: 2026-12-11
   `retained_mobile_translucency_matches_original_packed_words` is an exact
   ignored-test entry in the Android regression inventory. The 488081 run passed
   it on lavapipe using the host merged path. Commit `b48e31c55a` makes the
-  ignored-test runner force the Android split snapshot path; run 48809383354 is
-  validating that route. The actual Poco render remains to be checked.
+  ignored-test runner force the Android split snapshot path. Run 48809383354
+  passed against source `437ee5a30fc599c98ba8c99e54ca105477cf7212`; its
+  success requires the exact ignored test to pass under the forced fallback.
+  The actual Poco render remains to be checked.
 - The connected test device is a Poco X7 Pro (`2412DPC0AG`, Android 17). It
   currently has the B104 APK installed and has not yet been used to validate a
   B105 build.
@@ -71,9 +73,9 @@ Updated: 2026-12-11
   passed the corrected app-leaf/frontend/render groups. Its GPU replay used the
   host merged path. Commit `b48e31c55a` forces the Android split snapshot path
   for the exact GPU test; run 48809383354 is validating that route.
-- Next: consume the Watch Guard results for 48809383354 and 48810335316. If
-  the Android split pass and share-intent JVM regression pass, dispatch the full
-  signed B105 candidate workflow. Publish to `testing` only; verify APK identity,
+- Next: consume the Watch Guard result for 48810335316. If the share-intent JVM
+  regression passes, dispatch the full signed B105 candidate workflow. Publish
+  to `testing` only; verify APK identity,
   certificate, versionCode 314, source SHA, ABI and SHA-256 independently.
   Install that exact APK on the Poco for launch, existing-file access, HUD,
   renderer and diagnostics share/save checks. Leave nightly and official
