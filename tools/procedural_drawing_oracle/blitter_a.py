@@ -73,8 +73,9 @@ def execute(profile, a, index, brightness):
 
 
 def generate():
-    return dict(raw=RAW, rgb=RGB, decoded_stencil=['source', 'hole', 'depth_reject'],
-                candidate=4096, old_depth=[65535, 65535, 0],
+    # These two explanatory values were removed from the committed compact
+    # corpus; keep generated payload shape aligned with what tests consume.
+    return dict(raw=RAW, rgb=RGB, candidate=4096,
                 cases=[execute(*case) for case in product(
                     PROFILES, (0, 1, 2, 63, 126, 127, 128, 254, 255), (1, 240), (1000, 1500))])
 
@@ -178,8 +179,6 @@ def execute_translucent(route, selector_bits, writes_depth, profile, a, index,
     u.mem_write(dest - 16, struct.pack('<19H', *([raw] * 19)))
     if displacement:
         u.mem_write(dest + displacement * 2, struct.pack('<H', raw ^ 0x07E0))
-    old_colors = list(struct.unpack('<3H', u.mem_read(dest, 6)))
-    u.mem_write(dest, struct.pack('<3H', *old_colors))
     u.mem_write(z, struct.pack('<3H', *old_depth))
     masks = translucent_masks(u, converter)
     mask = masks[selector_bits & 6]
@@ -194,12 +193,11 @@ def execute_translucent(route, selector_bits, writes_depth, profile, a, index,
     result = dict(route=route, selector_bits=selector_bits, writes_depth=writes_depth,
                   profile=profile, a=a, index=index, brightness=brightness,
                   raw=raw, rgb=list(rgb), displacement=displacement, mask=mask,
-                  prior_colors=old_colors, prior_depths=old_depth,
+                  prior_depths=old_depth,
                   colors=list(struct.unpack('<3H', u.mem_read(dest, 6))),
                   depths=list(struct.unpack('<3H', u.mem_read(z, 6))))
     if replays != 1:
         result['replay_count'] = replays
-        result['replay_native_leaf'] = selected['leaf']
     if overlap:
         result['overlap_sources'] = source
     return result
@@ -235,8 +233,7 @@ def generate_translucent():
                                            1500, RAW, replays=3)
                         for route, bits, a in product(
                             TRANSLUCENT_ROUTES, (2, 4, 6), (0, 2, 127))]
-    return dict(selectors=selectors, decoded_stencil=['source', 'hole', 'depth_reject'],
-                candidate=4096, cases=cases, replay_controls=replay_controls,
+    return dict(selectors=selectors, candidate=4096, cases=cases, replay_controls=replay_controls,
                 cloak_transition=generate_cloak_transition())
 
 

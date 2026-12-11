@@ -36,5 +36,5 @@
     "intensity": "0x00420196"
   },
   "replay_command": "python -m tools.procedural_drawing_oracle.blitter_a --translucent",
-  "payload_sha256": "f4ff8773e01f0f7f12ce268245472a935b04dedf6e5f13fd359c821d3338b319"
+  "payload_sha256": "cdc413b3ef3e6c8743daee77539968c71f5444b89634541d5c0969ebffe095fc"
 }

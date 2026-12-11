@@ -22,6 +22,6 @@
     "plain_convert": "0x004BBB00",
     "intensity": "0x00420196"
   },
-  "payload_sha256": "1b9e472980cd3ae39187004fc48acfb1202bb4a58f061510817301c2bfe5eb2a",
+  "payload_sha256": "1e1c2bd4ded54d9d7a059fdea822694b39a9fb6de7f4e6d790120016b2522ae5",
   "replay_command": "python -m tools.procedural_drawing_oracle.blitter_a"
 }
