@@ -372,11 +372,14 @@ pub fn step_next_command(ctx: &mut MobileHudCtx<'_>) -> Option<HudStep> {
     #[cfg(target_os = "android")]
     let watching = !replay && ctx.match_state.as_view().is_watching();
     loop {
+        #[cfg(target_os = "android")]
         let line = if external_hud {
             crate::app::input::android_hud::take_hud_command()
         } else {
             crate::touch_hud::take_command()
         };
+        #[cfg(not(target_os = "android"))]
+        let line = crate::touch_hud::take_command();
         let Some(line) = line else { break };
         if !in_game {
             continue;
