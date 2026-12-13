@@ -627,3 +627,23 @@ Updated: 2026-12-13
 - Updated the navigation and sparse world-layout filters to `vera20k-sim-runtime` with `dev-overlays,test-support,tests-sim-world-t-z`; the collapsed bridge-deck filter to `vera20k-sim-runtime` with `dev-overlays,test-support,tests-sim-world-a-b`; and follow-up tests to `vera20k-sim-runtime` with `dev-overlays,test-support,tests-sim-world-c-o`. These features match the current test module `cfg` owners.
 - Local lightweight checks passed: `python -m tools.android_ci_matrix validate` (80 unique filters plus 1 exact ignored test in 33 configurations), `python -m tools.group_tests check`, and `git diff --check`. No Rust compilation ran locally.
 - The corrected runtime and bridge package configurations still require focused GitHub Actions validation before another full candidate run. Run `49119407852` remains registered in Watch Guard; its healthy independent jobs must be allowed to finish. No duplicate full workflow is authorized.
+
+
+## Corrected simulation filter validation dispatched - 2026-12-13
+
+- Run `49120371629` was dispatched against the isolated validation ref `ci/b105-regression-inventory-validation` at source SHA `4869a91ef987701548ac838d1c5b6642cafd4d31`. It targets `vera20k-sim-runtime` and `vera20k-sim-bridge`, uses `validation_only=true`, and cannot package or publish an APK.
+- The run is registered as `queued` in the existing Watch Guard registry with its exact run ID and commit. The supervisor is healthy and recognizes the queued record. Consume its terminal Watch Guard event before deciding whether the corrected matrix is ready for a new full candidate run.
+
+## Watch Guard reconciliation and focused CI failure - 2026-12-13
+
+- A direct authoritative snapshot was required because Watch Guard still showed the focused run as queued despite active jobs. GitHub reports run `49120371629` in progress on exact source SHA `4869a91ef987701548ac838d1c5b6642cafd4d31`; the registry was updated under its documented lock to `running`, and the existing supervisor recognizes both active B105 runs.
+- Run `49120371629` has one failed regression job: `vera20k-sim-runtime` with `dev-overlays,test-support,tests-sim-p-s`. Its compile/test failure log is not available until the overall workflow completes. No root cause is claimed; consume the failed-job log after its terminal event and correct it before a new full candidate run.
+- The same authoritative snapshot showed run `49119407852` still in progress with two jobs active and failures in the old world/bridge inventory groups, `sim-p-s`, and the root `vera20k` app regression group. Leave its independent jobs running. Retrieve only failed-job logs once the workflow reaches terminal state.
+- No additional workflow was dispatched, no local build was run, and no APK was published.
+
+## Additional failed-group fixes - 2026-12-13
+
+- Failed artifacts from runs `49119407852` and `49120371629` confirmed that the `sim::radio::contacts::tests::sparse_contacts_avoid_default_allocation_and_roundtrip` filter belongs to `vera20k-sim-world`, whose module is gated by `tests-sim-world`. It was incorrectly assigned to `vera20k-sim-runtime/tests-sim-p-s`; the artifact showed the other three runtime filters passed and only this filter was unmatched. Reassigned it to `vera20k-sim-world` with `test-support,tests-sim-world`.
+- The original full run's `vera20k` app regression artifact exposed `E0433` at `src/app/frame.rs`: `SimHost` was no longer in scope in the root crate's `tests_app` module after the workspace extraction. Added the test-module import from `app::match_runtime::sim_host`.
+- Revalidated inventory locally: `python -m tools.group_tests check`, `python -m tools.android_ci_matrix validate` (80 unique filters, 1 ignored test, 34 configurations), and `git diff --check` all pass. No Rust build ran locally.
+- These two corrections require focused GitHub Actions validation. The existing runs remain registered and their unaffected jobs are left running; do not dispatch a corrected full candidate until focused validation passes.

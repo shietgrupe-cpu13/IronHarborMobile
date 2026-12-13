@@ -4467,6 +4467,7 @@ fn render_game_with_surrender(
 #[cfg(all(test, tests_app))]
 mod tests {
     use super::*;
+    use crate::app::match_runtime::sim_host::SimHost;
 
     #[test]
     fn performance_unit_count_is_stable_while_a_tick_is_lent() {
