@@ -134,3 +134,103 @@ Continue through research, implementation, tests, CI and testing publication. Do
 - [ ] Promotion requires no rebuild; official publication awaits approval.
 
 Proceed with evidence-driven development and complete every achievable requirement. Do not confuse CI-complete candidate status with physical-device validation or release approval.
+
+
+## 11. Native mobile shortcut rail (user-requested B105 UX addition)
+
+Implement an optional Eendor-style, vertically scrollable shortcut-key rail inside
+IronHarborMobile. This is a native Android HUD feature, not a WebView, HTML
+runtime, separate launcher or replacement for the existing floating HUD.
+
+### User-facing behavior
+
+- A narrow rail labelled \`SKEYS\` appears at the screen edge during gameplay.
+- Each tile displays only the compact shortcut token, with no explanatory
+  description, subtitle, group name or second line. Examples: \`C1\` through
+  \`C10\`, \`Q\`, \`W\`, \`E\`, \`R\`, \`T\`, \`FATTACK\`, \`HOLD\`, \`STOP\`,
+  \`GUARD\`, \`DEPLOY\`, \`BASE\`.
+- The list scrolls vertically. Users can choose which registered commands
+  appear and reorder them. Do not impose an arbitrary small pin limit; the
+  limit is the actual supported command catalog.
+- A small edge tab collapses and restores the entire rail. Hiding the rail must
+  not clear its command selection, order, appearance or zoom preferences.
+- Do not put the old \`HUD\`, \`SET 1\` or \`SET 2\` controls inside this drawer.
+  Preserve their existing behavior elsewhere in the current HUD unless a
+  separate approved change is required.
+- C1-C10 remain the existing control-group actions, not newly invented
+  shortcuts. Other rail entries must route to their actual registered engine
+  action/key/modifier behavior. In particular, Force Fire must preserve the
+  existing held-modifier/target-tap interaction rather than sending an
+  isolated Ctrl keystroke.
+
+### Existing in-game settings integration
+
+The existing \`IronHarborSettingsDialog\` is already documented in
+\`IronHarborSettingsDialog.kt\` as reachable through both
+\`Experimental -> IronHarbor Settings\` and in-game
+\`Game Controls -> IronHarbor Settings\`. Extend this existing settings surface;
+do not create a duplicate settings activity or a parallel options page.
+
+Under its existing Floating HUD section, add:
+
+- \`Enable Scrollable Shortcut Rail\` toggle (default OFF to preserve the
+  current HUD for existing users).
+- Shortcut selection and ordering editor.
+- Rail placement/edge selection only if it can be integrated without
+  overlapping existing HUD placement controls.
+- Style settings: panel, header, tile, key text/accent, text and border colors.
+- Rail opacity.
+- \`Shortcut Key Zoom\` control.
+
+### Zoom semantics — important
+
+Zoom changes only the shortcut tile's visual scale (tile height and key glyph
+size). It must NOT change the rail's configured width, viewport height,
+screen anchor, or overall footprint. At normal zoom more keys are visible; at
+higher zoom each tile is larger and fewer keys fit in the same fixed viewport.
+The remainder stays accessible by scrolling. Persist the zoom value.
+
+### Architecture and compatibility
+
+- Extend the existing Android shell components:
+  \`TouchHudSettings.kt\`, \`TouchHudOverlay.kt\`,
+  \`TouchHudLayoutEditor.kt\`, and \`IronHarborSettingsDialog.kt\`.
+  Follow the existing overlay attachment/lifecycle and game input bridge.
+- Reuse the existing \`iron_harbor_controls\` preferences and
+  \`IronHarborHudCommands\` / existing native command queue. Do not create a
+  second dispatcher or bypass the existing frame dispatcher.
+- Keep the current free-position floating HUD available. The shortcut rail is
+  an additional optional presentation mode and must not break existing
+  layouts, control sets, key mappings, touch gestures, or per-button settings.
+- Persist enabled state, visible command IDs, ordering, appearance colors,
+  opacity, zoom and collapsed state. Include these fields in the existing
+  layout backup with a forward format-version update and backward-compatible
+  import of versions 1-5.
+- The rail must not intercept gameplay touches outside its own bounds. Scroll
+  gestures inside the rail must not pan the battlefield. Handle multi-touch,
+  system bars, cutouts, orientation changes and lifecycle loss safely; release
+  held modifiers when the rail is hidden or the activity loses focus.
+- Add tests for command catalog filtering/order, toggle state, zoom geometry
+  with invariant rail bounds, appearance persistence, backup migration,
+  collapse/restore, scroll hit testing, command dispatch and held-input cleanup.
+- Validate with GitHub Actions: focused Android JVM tests, launcher/app-input
+  regressions, ARM64 compile preflight, then the appropriate signed testing
+  candidate only after the full required validation. Perform physical-device
+  verification on the Poco X7 Pro when available.
+- Do not mark this item complete from an HTML prototype or screenshot. The
+  reference prototype is
+  [docs/ironharbor-shortcut-rail.html](https://github.com/shietgrupe-cpu13/IronHarborMobile/blob/feature/b105-upstream-cloak-diagnostics/docs/ironharbor-shortcut-rail.html).
+
+### Definition of done additions
+
+- [ ] Native SKEYS shortcut rail is available as an optional in-game HUD mode.
+- [ ] The existing IronHarbor Settings entry in Game Controls exposes its
+      enable/disable toggle and shortcut/style controls.
+- [ ] Shortcut tiles show only compact key tokens; the rail has no HUD/SET
+      selector buttons or descriptions.
+- [ ] Fixed rail bounds with independently adjustable key zoom; larger zoom
+      reduces the number of visible keys without removing scroll access.
+- [ ] Colors and opacity are user-adjustable and persistent.
+- [ ] Existing HUD controls, C1-C10 behavior, SET1/SET2, bindings, touch
+      gestures and older layout backups remain compatible.
+- [ ] Native automated tests and Android device validation pass.
