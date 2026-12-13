@@ -45,8 +45,8 @@
     "filter": "assets::asset_manager::tests::"
   },
   {
-    "package": "vera20k-sim-world",
-    "features": "test-support,tests-sim-world",
+    "package": "vera20k-sim-runtime",
+    "features": "dev-overlays,test-support,tests-sim-world-t-z",
     "filter": "sim::world::tests::navigation_tests::"
   },
   {
@@ -55,8 +55,8 @@
     "filter": "sim::overlay_grid::tests::"
   },
   {
-    "package": "vera20k-sim-world",
-    "features": "test-support,tests-sim-world",
+    "package": "vera20k-sim-runtime",
+    "features": "dev-overlays,test-support,tests-sim-world-t-z",
     "filter": "sim::world::world_spawn::construction::sparse_building_facts_keep_the_original_type_facts_wire_layout"
   },
   {
@@ -235,8 +235,8 @@
     "filter": "render::shell_text::tests::keyboard_description_uses_six_full_natural_lines_at_each_scale"
   },
   {
-    "package": "vera20k-sim-bridge",
-    "features": "test-support,tests-sim-bridge",
+    "package": "vera20k-sim-runtime",
+    "features": "dev-overlays,test-support,tests-sim-world-a-b",
     "filter": "sim::world::bridge_orchestrator::deck_tests::a_detonated_bridge_huts_collapse_reaches_the_frames_end"
   },
   {
@@ -295,8 +295,8 @@
     "filter": "sim::anim_class::tests::"
   },
   {
-    "package": "vera20k-sim-world",
-    "features": "test-support,tests-sim-world",
+    "package": "vera20k-sim-runtime",
+    "features": "dev-overlays,test-support,tests-sim-world-c-o",
     "filter": "sim::world::follow_ups::tests::"
   },
   {
