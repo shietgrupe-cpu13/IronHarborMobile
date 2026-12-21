@@ -397,7 +397,16 @@ impl PresentedFrameCacheState {
         let composition = geometry.frame_size();
         let shell = (upscale.src_width(), upscale.src_height());
         if frame == (destination.width(), destination.height()) {
-            if (self.width, self.height) == composition {
+            if upscale.is_render_scaled()
+                && (self.width, self.height) == upscale.render_target_size()
+            {
+                upscale.draw_scaled_texture(
+                    device,
+                    encoder,
+                    source,
+                    &destination.create_view(&Default::default()),
+                );
+            } else if (self.width, self.height) == composition {
                 upscale.present(encoder, source, destination);
             } else {
                 ensure!(
@@ -417,7 +426,13 @@ impl PresentedFrameCacheState {
             }
         } else {
             ensure!(
-                frame == shell && (self.width, self.height) == composition,
+                frame == shell
+                    && (self.width, self.height)
+                        == if upscale.is_render_scaled() {
+                            upscale.render_target_size()
+                        } else {
+                            composition
+                        },
                 "cursor-free cache is {}x{}, the frame is {}x{}",
                 self.width,
                 self.height,

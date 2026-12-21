@@ -147,6 +147,10 @@ class LauncherActivity : Activity() {
     private external fun nativeSetAresSetting(value: String, filesDirectory: String): String
     private external fun nativeGetRenderer(filesDirectory: String): String
     private external fun nativeSetRenderer(renderer: String, filesDirectory: String): String
+    private external fun nativeGetRenderScale(filesDirectory: String): Int
+    private external fun nativeSetRenderScale(percent: Int, filesDirectory: String): Int
+    private external fun nativeGetUpscaler(filesDirectory: String): String
+    private external fun nativeSetUpscaler(upscaler: String, filesDirectory: String): String
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -760,6 +764,76 @@ class LauncherActivity : Activity() {
             12,
             R.color.launcher_muted,
         ), margin(top = 4, bottom = 8))
+
+        display.addView(text("Experimental tactical render scale", 16, R.color.launcher_text, bold = true), margin(top = 8))
+        val renderScale = runCatching {
+            nativeGetRenderScale(dataDirectory.absolutePath)
+        }.getOrDefault(100).coerceIn(50, 100)
+        val renderScaleValue = text("$renderScale% · applies next game launch", 13, R.color.launcher_muted)
+        display.addView(renderScaleValue, margin(top = 3))
+        val renderScaleControl = SeekBar(this).apply {
+            max = 10
+            progress = ((renderScale - 50) / 5).coerceIn(0, 10)
+            contentDescription = "Tactical render scale from 50 to 100 percent"
+        }
+        renderScaleControl.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) renderScaleValue.text = "${50 + progress.coerceIn(0, 10) * 5}% · applies next game launch"
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                val selected = 50 + (seekBar?.progress ?: 10).coerceIn(0, 10) * 5
+                try {
+                    val saved = nativeSetRenderScale(selected, dataDirectory.absolutePath).coerceIn(50, 100)
+                    renderScaleValue.text = "$saved% · applies next game launch"
+                    Toast.makeText(this@LauncherActivity, "Tactical render scale saved", Toast.LENGTH_SHORT).show()
+                } catch (error: Exception) {
+                    renderScaleValue.text = "$renderScale% · unchanged"
+                    renderScaleControl.progress = ((renderScale - 50) / 5).coerceIn(0, 10)
+                    Toast.makeText(this@LauncherActivity, "Scale was not changed: ${error.message ?: error.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                }
+            }
+        })
+        display.addView(renderScaleControl, margin(top = 2))
+
+        val upscalerValues = listOf("original", "nearest", "bilinear")
+        val upscalerLabels = listOf("Original (off)", "Nearest", "Bilinear")
+        val requestedUpscaler = runCatching {
+            nativeGetUpscaler(dataDirectory.absolutePath)
+        }.getOrDefault("original")
+        val visibleUpscaler = requestedUpscaler.takeIf { it in upscalerValues } ?: "original"
+        display.addView(text("Tactical upscaler (next launch)", 15, R.color.launcher_text, bold = true), margin(top = 5))
+        val upscaler = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@LauncherActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                upscalerLabels,
+            )
+            setSelection(upscalerValues.indexOf(visibleUpscaler).coerceAtLeast(0))
+        }
+        upscaler.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val selected = upscalerValues[position.coerceIn(upscalerValues.indices)]
+                if (selected == visibleUpscaler) return
+                try {
+                    nativeSetUpscaler(selected, dataDirectory.absolutePath)
+                    Toast.makeText(this@LauncherActivity, "Upscaler saved for the next game launch", Toast.LENGTH_SHORT).show()
+                } catch (error: Exception) {
+                    upscaler.setSelection(upscalerValues.indexOf(visibleUpscaler).coerceAtLeast(0))
+                    Toast.makeText(this@LauncherActivity, "Upscaler was not changed: ${error.message ?: error.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                }
+            }
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+        }
+        display.addView(upscaler, margin(top = 2))
+        display.addView(text(
+            "Scaling is opt-in and experimental. It reduces tactical scene resolution and may soften in-game text and overlays. Set Original (off) to use the current renderer path. No FPS improvement is claimed without device measurements.",
+            12,
+            R.color.launcher_muted,
+        ), margin(top = 3, bottom = 8))
+
         val displayPreferences = getSharedPreferences(
             ImmersiveFullscreenSettings.PREFERENCES,
             MODE_PRIVATE,
@@ -794,7 +868,7 @@ class LauncherActivity : Activity() {
         infoRow(display, "Backend status", "The actual adapter and fallback are recorded by engine startup diagnostics")
         infoRow(display, "Physical resolution", "Unchanged")
         display.addView(text(
-            "Internal render scale, FPS limit, adaptive resolution, and camera zoom limits are not exposed because this engine revision does not read those settings. No performance gain is claimed.",
+            "Custom internal dimensions, SGSR/FSR, adaptive resolution, and a separate FPS cap are not available in this build. No performance gain is claimed until measured on a device.",
             12,
             R.color.launcher_muted,
         ), margin(top = 8))

@@ -1,6 +1,6 @@
 # Android render resolution, spatial upscaling and frame pacing — implementation handoff
 
-Status: research and implementation specification; no runtime changes or performance claims yet.
+Status: implementation in progress. The current candidate adds an opt-in fixed tactical raster scale (50–100% in 5% steps), persisted in the engine-owned VERA.INI, plus Original/Nearest/Bilinear selection. Original is the default and retains the native raster path. CI/device validation is pending; this is not evidence of an FPS gain. Custom dimensions, SGSR 1, FSR 1, adaptive scaling and an FPS cap are not implemented or exposed.
 Target: IronHarborMobile Android, with desktop/browser builds preserved.
 Base reviewed: IronHarborMobile `android-new` at `052949d91111e1a72aa4c6f9102a9e06c9fb7123`; re-check latest refs before writing code. This feature branch intentionally starts from the Android integration line, not upstream/main. Read AGENTS.md and follow its architecture, ownership, validation and attribution rules. The user's Android-specific branch and GitHub Actions requirements take precedence over generic workflow defaults. Do not touch unrelated worktrees or branches.
 

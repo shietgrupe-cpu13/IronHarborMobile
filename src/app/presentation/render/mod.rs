@@ -371,7 +371,7 @@ pub(crate) fn render_game(
     let hd_art_on = crate::app::state::hd_art_on(&state.persistence).0;
     // The camera's zoom: the wheel's times the Options zoom's.
     let zooms_in = state.match_state.input.zoom_level
-        * state.renderer.frame_scale(&state.frontend.screen)
+        * state.renderer.logical_frame_scale(&state.frontend.screen)
         > 1.0;
     state.renderer.hd_voxels_seen |= zooms_in;
     crate::render::vxl_raster::set_hd_voxels(state.renderer.hd_voxels_seen);
@@ -399,7 +399,7 @@ pub(crate) fn render_game(
     // while the camera zooms in.
     // The capture zoom above may have changed the wheel's zoom.
     let zooms_in = state.match_state.input.zoom_level
-        * state.renderer.frame_scale(&state.frontend.screen)
+        * state.renderer.logical_frame_scale(&state.frontend.screen)
         > 1.0;
     crate::render::vxl_raster::set_hd_poses(zooms_in);
     crate::app::input::camera::clamp_camera_to_playable_area(
@@ -754,6 +754,14 @@ pub(crate) fn render_game(
         ],
         world_camera.zoom,
     );
+    if let Some(upscale) = state.renderer.upscale_pass.as_mut() {
+        let combat_light = &state.renderer.combat_light_renderer;
+        upscale.sync_source(
+            &state.renderer.gpu.device,
+            combat_light.composition_texture(),
+            combat_light.target_generation(),
+        );
+    }
     let after_lights = render_started.map(|_| Instant::now());
     let composition_view = state.renderer.combat_light_renderer.composition_view();
     // The sidebar and its bar draw into their own surfaces at the Sidebar

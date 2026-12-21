@@ -33,6 +33,9 @@ use crate::ui::main_menu_dialogs::options::ZoomGeometry;
 pub struct UpscalePass {
     /// The active-game shells' frame, at frame pixels, scaled into the window.
     surface: ScaledSurface,
+    /// Independent presenter parameters keep screenshots/shell copies on the
+    /// original zoom geometry while the tactical raster is downscaled.
+    scaled_surface: Option<ScaledSurface>,
     /// The copy that takes a window-pixel composition back to frame pixels.
     /// Its own 1x1 target is never drawn; it copies other textures only.
     shrink: ScaledSurface,
@@ -41,12 +44,35 @@ pub struct UpscalePass {
     _composition_depth_texture: wgpu::Texture,
     composition_depth: wgpu::TextureView,
     geometry: ZoomGeometry,
+    render_scale: super::render_scale::TacticalRenderScale,
+    upscaler: super::render_scale::TacticalUpscaler,
+    render_target_size: (u32, u32),
+    source_generation: Option<u64>,
+    source_bind_group: Option<wgpu::BindGroup>,
 }
 
 impl UpscalePass {
     /// Create a pass for `geometry`'s frame in the window it was computed
     /// for.
-    pub fn new(gpu: &GpuContext, geometry: ZoomGeometry) -> Self {
+    pub fn new(
+        gpu: &GpuContext,
+        geometry: ZoomGeometry,
+        render_scale: super::render_scale::TacticalRenderScale,
+        upscaler: super::render_scale::TacticalUpscaler,
+    ) -> Self {
+        let render_scale = render_scale.active_for(upscaler);
+        let render_target_size = render_scale
+            .target_size(
+                geometry.frame_size(),
+                (800, 600),
+                gpu.device.limits().max_texture_dimension_2d,
+            )
+            .unwrap_or_else(|| geometry.frame_size());
+        let render_scale = if render_target_size == geometry.frame_size() {
+            super::render_scale::TacticalRenderScale::default()
+        } else {
+            render_scale
+        };
         let surface = ScaledSurface::new(
             &gpu.device,
             "Zoom",
@@ -54,16 +80,31 @@ impl UpscalePass {
             (geometry.src_width, geometry.src_height),
             None,
         );
+        let scaled_surface = (render_target_size != geometry.frame_size()).then(|| {
+            ScaledSurface::new(
+                &gpu.device,
+                "Tactical Render Scale",
+                gpu.surface_format,
+                (1, 1),
+                None,
+            )
+        });
         let shrink =
             ScaledSurface::new(&gpu.device, "Zoom shrink", gpu.surface_format, (1, 1), None);
         let (_composition_depth_texture, composition_depth) =
-            create_depth_target(&gpu.device, "Match composition", geometry.frame_size());
+            create_depth_target(&gpu.device, "Match composition", render_target_size);
         let pass = Self {
             surface,
+            scaled_surface,
             shrink,
             _composition_depth_texture,
             composition_depth,
             geometry,
+            render_scale,
+            upscaler,
+            render_target_size,
+            source_generation: None,
+            source_bind_group: None,
         };
         pass.place(gpu);
         pass
@@ -74,17 +115,58 @@ impl UpscalePass {
     }
 
     /// Follow a new window size or zoom.
-    pub fn set_geometry(&mut self, gpu: &GpuContext, geometry: ZoomGeometry) {
-        if geometry == self.geometry {
+    pub fn set_geometry(
+        &mut self,
+        gpu: &GpuContext,
+        geometry: ZoomGeometry,
+        render_scale: super::render_scale::TacticalRenderScale,
+        upscaler: super::render_scale::TacticalUpscaler,
+    ) {
+        let render_scale = render_scale.active_for(upscaler);
+        let render_target_size = render_scale
+            .target_size(
+                geometry.frame_size(),
+                (800, 600),
+                gpu.device.limits().max_texture_dimension_2d,
+            )
+            .unwrap_or_else(|| geometry.frame_size());
+        let render_scale = if render_target_size == geometry.frame_size() {
+            super::render_scale::TacticalRenderScale::default()
+        } else {
+            render_scale
+        };
+        if geometry == self.geometry
+            && render_scale == self.render_scale
+            && upscaler == self.upscaler
+            && render_target_size == self.render_target_size
+        {
             return;
+        }
+        if render_target_size != self.render_target_size {
+            (self._composition_depth_texture, self.composition_depth) =
+                create_depth_target(&gpu.device, "Match composition", render_target_size);
+            self.source_generation = None;
+            self.source_bind_group = None;
         }
         self.surface
             .resize(&gpu.device, (geometry.src_width, geometry.src_height));
-        if geometry.frame_size() != self.geometry.frame_size() {
-            (self._composition_depth_texture, self.composition_depth) =
-                create_depth_target(&gpu.device, "Match composition", geometry.frame_size());
+        if render_target_size != geometry.frame_size() && self.scaled_surface.is_none() {
+            self.scaled_surface = Some(ScaledSurface::new(
+                &gpu.device,
+                "Tactical Render Scale",
+                gpu.surface_format,
+                (1, 1),
+                None,
+            ));
+        } else if render_target_size == geometry.frame_size() {
+            self.scaled_surface = None;
+            self.source_bind_group = None;
+            self.source_generation = None;
         }
         self.geometry = geometry;
+        self.render_scale = render_scale;
+        self.upscaler = upscaler;
+        self.render_target_size = render_target_size;
         self.place(gpu);
     }
 
@@ -106,6 +188,81 @@ impl UpscalePass {
     /// Source render height.
     pub fn src_height(&self) -> u32 {
         self.geometry.src_height
+    }
+
+    /// Tactical color/depth target dimensions for the current fixed scale.
+    pub(crate) fn render_target_size(&self) -> (u32, u32) {
+        self.render_target_size
+    }
+
+    pub(crate) fn is_render_scaled(&self) -> bool {
+        self.render_target_size != self.geometry.frame_size()
+    }
+
+    /// Composition pixels per logical frame pixel, including the optional
+    /// render scale. This maps screen-space draws into the reduced target.
+    pub(crate) fn raster_scale(&self) -> f32 {
+        let horizontal = self.render_target_size.0 as f32 / self.geometry.src_width as f32;
+        let vertical = self.render_target_size.1 as f32 / self.geometry.src_height as f32;
+        (horizontal + vertical) * 0.5
+    }
+
+    /// Refresh the source binding only when CombatLightRenderer replaces its
+    /// size-dependent tactical texture.
+    pub(crate) fn sync_source(
+        &mut self,
+        device: &wgpu::Device,
+        source: &wgpu::Texture,
+        generation: u64,
+    ) {
+        if self.source_generation == Some(generation) {
+            return;
+        }
+        self.source_bind_group = self
+            .scaled_surface
+            .as_ref()
+            .map(|surface| surface.bind_group_for(device, source));
+        self.source_generation = Some(generation);
+    }
+
+    /// Upscale the reduced tactical composition into the physical frame rect.
+    /// The source binding is prepared once per target recreation, not each
+    /// frame. Screen-fixed Android controls are drawn by the Activity above it.
+    pub(crate) fn present_scaled(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+    ) {
+        let (Some(surface), Some(source)) =
+            (self.scaled_surface.as_ref(), self.source_bind_group.as_ref())
+        else {
+            clear_pass(encoder, target_view, "Unbound tactical upscale").end();
+            return;
+        };
+        let mut pass = clear_pass(encoder, target_view, "Tactical Render Scale");
+        let (x, y) = self.geometry.origin;
+        let (width, height) = self.geometry.frame_size();
+        surface.draw(&mut pass, Some(source), [x, y, width, height]);
+    }
+
+    /// Present a retained tactical source with the same scale configured for
+    /// the live frame. Used by screenshot readback, not the ordinary frame.
+    pub(crate) fn draw_scaled_texture(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+    ) {
+        let Some(surface) = self.scaled_surface.as_ref() else {
+            self.draw_texture(device, encoder, source, target_view);
+            return;
+        };
+        let binding = surface.bind_group_for(device, source);
+        let mut pass = clear_pass(encoder, target_view, "Retained Tactical Render Scale");
+        let (x, y) = self.geometry.origin;
+        let (width, height) = self.geometry.frame_size();
+        surface.draw(&mut pass, Some(&binding), [x, y, width, height]);
     }
 
     /// Zoom the shells' source texture into `target_view`, a window-sized
@@ -219,12 +376,41 @@ impl UpscalePass {
             geometry.is_sharp(),
         );
         // At 100% (the 4:3 bars only) the shrink is a whole-pixel copy.
+        let shrink_scale = geometry.src_width as f32 / self.render_target_size.0 as f32;
         self.shrink.place(
             &gpu.queue,
             (0.0, 0.0),
-            1.0 / geometry.scale(),
-            geometry.percent == 100,
+            shrink_scale,
+            shrink_scale >= 1.0 && shrink_scale.fract().abs() < f32::EPSILON,
         );
+        if let Some(surface) = &self.scaled_surface {
+            let (frame_width, frame_height) = geometry.frame_size();
+            let scale = (
+                frame_width as f32 / self.render_target_size.0 as f32,
+                frame_height as f32 / self.render_target_size.1 as f32,
+            );
+            let origin = (geometry.origin.0 as f32, geometry.origin.1 as f32);
+            match self.upscaler {
+                super::render_scale::TacticalUpscaler::Nearest => surface.place_anisotropic(
+                    &gpu.queue,
+                    origin,
+                    scale,
+                    super::scaled_copy::ScaleFilter::Nearest,
+                ),
+                super::render_scale::TacticalUpscaler::Bilinear => surface.place_anisotropic(
+                    &gpu.queue,
+                    origin,
+                    scale,
+                    super::scaled_copy::ScaleFilter::Bilinear,
+                ),
+                super::render_scale::TacticalUpscaler::Original => surface.place(
+                    &gpu.queue,
+                    origin,
+                    scale,
+                    scale >= 1.0 && scale.fract().abs() < f32::EPSILON,
+                ),
+            }
+        }
     }
 }
 

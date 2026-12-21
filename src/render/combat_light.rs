@@ -75,6 +75,7 @@ pub(crate) struct CombatLightRenderer {
     surface_format: wgpu::TextureFormat,
     encoded_format: wgpu::TextureFormat,
     targets: CompositionTargets,
+    target_generation: u64,
 }
 
 impl CombatLightRenderer {
@@ -248,6 +249,7 @@ impl CombatLightRenderer {
             surface_format,
             encoded_format,
             targets,
+            target_generation: 0,
         }
     }
 
@@ -328,6 +330,7 @@ impl CombatLightRenderer {
                 width,
                 height,
             );
+            self.target_generation = self.target_generation.wrapping_add(1);
         }
         let camera = CameraUniform {
             screen_size,
@@ -377,6 +380,11 @@ impl CombatLightRenderer {
     /// resolves this into a separate frame before screen-fixed UI is added.
     pub(crate) fn composition_texture(&self) -> &wgpu::Texture {
         &self.targets.texture
+    }
+
+    /// Changes only when the size-dependent source texture is recreated.
+    pub(crate) fn target_generation(&self) -> u64 {
+        self.target_generation
     }
 
     /// Target pixels one prepared record reads and writes inside the

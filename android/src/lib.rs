@@ -813,6 +813,101 @@ pub extern "system" fn Java_org_vera20k_LauncherActivity_nativeSetRenderer(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vera20k_LauncherActivity_nativeGetRenderScale(
+    mut env: jni::JNIEnv,
+    _activity: JObject,
+    files_directory: JString,
+) -> jni::sys::jint {
+    let result = (|| -> anyhow::Result<jni::sys::jint> {
+        let files_directory: String = env.get_string(&files_directory)?.into();
+        let settings = launcher_settings_directory(std::path::Path::new(&files_directory))?;
+        Ok(vera20k::app::android_launcher_settings::tactical_render_scale_preference(&settings)
+            as jni::sys::jint)
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = env.throw_new("java/io/IOException", error.to_string());
+            100
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vera20k_LauncherActivity_nativeSetRenderScale(
+    mut env: jni::JNIEnv,
+    _activity: JObject,
+    value: jni::sys::jint,
+    files_directory: JString,
+) -> jni::sys::jint {
+    let result = (|| -> anyhow::Result<jni::sys::jint> {
+        let files_directory: String = env.get_string(&files_directory)?.into();
+        let settings = launcher_settings_directory(std::path::Path::new(&files_directory))?;
+        let value = vera20k::app::android_launcher_settings::set_tactical_render_scale_preference(
+            &settings,
+            &value.to_string(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        Ok(value as jni::sys::jint)
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = env.throw_new("java/io/IOException", error.to_string());
+            100
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vera20k_LauncherActivity_nativeGetUpscaler(
+    mut env: jni::JNIEnv,
+    _activity: JObject,
+    files_directory: JString,
+) -> jstring {
+    let result = (|| -> anyhow::Result<jstring> {
+        let files_directory: String = env.get_string(&files_directory)?.into();
+        let settings = launcher_settings_directory(std::path::Path::new(&files_directory))?;
+        let value = vera20k::app::android_launcher_settings::tactical_upscaler_preference(&settings);
+        Ok(env.new_string(value)?.into_raw())
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = env.throw_new("java/io/IOException", error.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vera20k_LauncherActivity_nativeSetUpscaler(
+    mut env: jni::JNIEnv,
+    _activity: JObject,
+    value: JString,
+    files_directory: JString,
+) -> jstring {
+    let result = (|| -> anyhow::Result<jstring> {
+        let value: String = env.get_string(&value)?.into();
+        let files_directory: String = env.get_string(&files_directory)?.into();
+        let settings = launcher_settings_directory(std::path::Path::new(&files_directory))?;
+        let saved = vera20k::app::android_launcher_settings::set_tactical_upscaler_preference(
+            &settings,
+            &value,
+        )
+        .map_err(anyhow::Error::msg)?;
+        Ok(env.new_string(saved)?.into_raw())
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = env.throw_new("java/io/IOException", error.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vera20k_LauncherActivity_nativeValidateCurrentSelection(
     mut env: jni::JNIEnv,
     _activity: JObject,

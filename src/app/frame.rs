@@ -2051,11 +2051,19 @@ impl App {
                     state.renderer.depth_view = saved_depth;
                     let render_output = result?;
                     let renderer = &state.renderer;
-                    renderer.upscale_pass.as_ref().unwrap().present(
-                        &mut encoder,
-                        renderer.game_frame_texture(),
-                        &output.texture,
-                    );
+                    let upscale = renderer.upscale_pass.as_ref().unwrap();
+                    if upscale.is_render_scaled() {
+                        upscale.present_scaled(
+                            &mut encoder,
+                            &view,
+                        );
+                    } else {
+                        upscale.present(
+                            &mut encoder,
+                            renderer.game_frame_texture(),
+                            &output.texture,
+                        );
+                    }
                     crate::app::presentation::window_ui::draw_battlefield(
                         &state.platform,
                         &mut state.renderer,

@@ -12,8 +12,8 @@
 
 struct Params {
     origin: vec2f,   // target pixel where source pixel (0, 0) lands
-    scale: f32,      // target pixels per source pixel, positive
-    sharp: f32,      // 1 for a whole scale
+    scale: vec2f,    // target pixels per source pixel on each axis
+    filter_mode: f32, // -1 legacy sharp, 0 legacy filter, 1 nearest, 2 bilinear
 };
 
 @group(0) @binding(0) var t_source: texture_2d<f32>;
@@ -41,11 +41,20 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
 fn scaled(position: vec2f) -> vec4f {
     // `position` is the pixel centre; here it is in source pixels.
     let centre = (position - params.origin) / params.scale;
-    if params.sharp != 0.0 {
-        // The floor names the block.
+    if params.filter_mode < 0.0 || params.filter_mode == 1.0 {
+        // The floor names the nearest source texel or an exact pixel block.
         return texel(vec2i(floor(centre)));
     }
-    if params.scale < 1.0 {
+    if params.filter_mode == 2.0 {
+        let sample_position = centre - vec2f(0.5);
+        let first = floor(sample_position);
+        let fraction = fract(sample_position);
+        let at = vec2i(first);
+        let top = mix(texel(at), texel(at + vec2i(1, 0)), fraction.x);
+        let bottom = mix(texel(at + vec2i(0, 1)), texel(at + vec2i(1, 1)), fraction.x);
+        return mix(top, bottom, fraction.y);
+    }
+    if params.scale.x < 1.0 || params.scale.y < 1.0 {
         // Area resampling of the completed image: palette, transparent holes,
         // depth and destination-dependent blits have already been resolved.
         // textureLoad addresses texels directly:
@@ -60,11 +69,11 @@ fn scaled(position: vec2f) -> vec4f {
                 sum += texel(vec2i(x, y)) * (wx * wy);
             }
         }
-        return sum * (params.scale * params.scale);
+        return sum * (params.scale.x * params.scale.y);
     }
     // The target pixel spans 1 / scale source pixels, so at most two per
     // axis: `first` holds its top-left corner, `t` is its share past the seam.
-    let half = 0.5 / params.scale;
+    let half = vec2f(0.5) / params.scale;
     let first = floor(centre - half);
     let t = clamp((centre + half - (first + 1.0)) * params.scale, vec2f(0.0), vec2f(1.0));
     let at = vec2i(first);

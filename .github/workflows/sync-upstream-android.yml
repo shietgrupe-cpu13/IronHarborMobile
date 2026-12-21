@@ -16,6 +16,11 @@ on:
         type: boolean
         default: false
         required: true
+      publish_prerelease:
+        description: "Publish a debug/performance APK as a public development prerelease"
+        type: boolean
+        default: false
+        required: true
   push:
     branches: [main, android-new]
     paths:
@@ -243,6 +248,9 @@ jobs:
             cargo test --locked -p vera20k-core --lib --features dev-overlays,test-support -- sim::game_entity::distributed_fire::tests::sparse_distributed_fire_avoids_default_storage_and_roundtrips
             cargo test --locked -p vera20k-core --lib --features tests-util -- util::sparse::tests::sparse_equality_compares_values_not_storage_state
             cargo test --locked -p vera20k --lib -- app::mods::tests::managed_mod_selection_does_not_treat_descendants_as_profiles app::persistence::options_profile::tests::launcher_renderer_write_is_narrow_persistent_and_rejects_desktop_only_apis app::persistence::startup_backend::tests::android_renderer_fallback_tries_one_alternate_backend_without_a_cycle app::input::touch:: app::input::camera:: app::input::dispatch::android_hud_group_tests:: app::input::android_stylus:: render::skirmish_shell_chrome::
+            cargo test --locked -p vera20k --lib -- app::persistence::options_profile::tests::launcher_render_scale_round_trips_and_invalid_values_do_not_write app::persistence::options_profile::tests::launcher_upscaler_round_trips_and_rejects_unknown_values_atomically
+            cargo test --locked -p vera20k --lib --features tests-render-s-z -- render::render_scale::tests::
+            cargo test --locked -p vera20k --lib --features tests-render-s-z -- render::scaled_copy::tests::scaled_copy_shader_compiles
             cargo test --locked -p vera20k --lib -- render::sprite_atlas_tests::object_and_remap_coverage_are_separate_and_follow_the_world
             cargo test --locked -p vera20k --lib -- render::sprite_atlas_tests::the_atlas_check_asks_for_the_full_check_only_for_an_uncovered_look
             cargo test --locked -p vera20k --lib -- render::unit_atlas::tests::changed_unit_demand_excludes_unchanged_world_models
@@ -787,7 +795,9 @@ jobs:
 
 
       - name: Publish verified development APK as prerelease
-        if: success() && needs.prepare.outputs.build_type != 'release'
+        if: >-
+          success() && needs.prepare.outputs.build_type != 'release' &&
+          (github.event_name != 'workflow_dispatch' || inputs.publish_prerelease)
         env:
           GH_TOKEN: ${{ secrets.ANDROID_RELEASE_GITHUB_TOKEN || github.token }}
           BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}

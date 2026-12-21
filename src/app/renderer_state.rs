@@ -124,6 +124,13 @@ impl RendererState {
     /// Window pixels per frame pixel of a match frame: the Options zoom, 1
     /// outside a match or without one.
     pub(crate) fn frame_scale(&self, screen: &GameScreen) -> f32 {
+        self.match_zoom_pass(screen)
+            .map_or(1.0, |pass| pass.raster_scale())
+    }
+
+    /// Logical zoom only; raster resolution must not affect zoom-dependent
+    /// gameplay presentation such as HD voxel selection.
+    pub(crate) fn logical_frame_scale(&self, screen: &GameScreen) -> f32 {
         self.tactical_zoom(screen).map_or(1.0, |zoom| zoom.scale())
     }
 
@@ -131,8 +138,10 @@ impl RendererState {
     /// the battlefield and the frame's interface are drawn at
     /// (`docs/zoom-one-pass.md`); the frame itself without a zoom.
     pub(crate) fn composition_size(&self, screen: &GameScreen) -> (u32, u32) {
-        self.tactical_zoom(screen)
-            .map_or_else(|| self.render_size(screen), |zoom| zoom.frame_size())
+        self.match_zoom_pass(screen).map_or_else(
+            || self.render_size(screen),
+            |pass| pass.render_target_size(),
+        )
     }
 
     /// A rect of the match frame, `(x, y, width, height)` in frame pixels, in

@@ -211,14 +211,33 @@ impl App {
     ) {
         let (width, height) = (renderer.gpu.config.width, renderer.gpu.config.height);
         let geometry = Self::match_zoom_geometry(platform, &renderer.gpu, profile);
-        if geometry.is_whole_window(width, height) {
+        let frame_size = geometry.frame_size();
+        let requested_upscaler = profile.tactical_upscaler;
+        let requested_scale = profile.tactical_render_scale.active_for(requested_upscaler);
+        let target_size = requested_scale
+            .target_size(
+                frame_size,
+                (800, 600),
+                renderer.gpu.device.limits().max_texture_dimension_2d,
+            )
+            .unwrap_or(frame_size);
+        let active_scale = if target_size == frame_size {
+            crate::render::render_scale::TacticalRenderScale::default()
+        } else {
+            requested_scale
+        };
+        if geometry.is_whole_window(width, height)
+            && active_scale.percent() == 100
+        {
             renderer.upscale_pass = None;
         } else if let Some(pass) = renderer.upscale_pass.as_mut() {
-            pass.set_geometry(&renderer.gpu, geometry);
+            pass.set_geometry(&renderer.gpu, geometry, active_scale, requested_upscaler);
         } else {
             renderer.upscale_pass = Some(crate::render::upscale_pass::UpscalePass::new(
                 &renderer.gpu,
                 geometry,
+                active_scale,
+                requested_upscaler,
             ));
         }
     }

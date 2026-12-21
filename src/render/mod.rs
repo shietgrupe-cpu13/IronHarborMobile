@@ -73,6 +73,7 @@ pub mod pixel_fx_sparkles;
 pub mod radar;
 pub(crate) mod radial_indicator;
 pub(crate) mod radiation_beam;
+pub(crate) mod render_scale;
 pub(crate) mod retained_hud;
 pub(crate) mod scaled_copy;
 pub(crate) mod screen_presentation;

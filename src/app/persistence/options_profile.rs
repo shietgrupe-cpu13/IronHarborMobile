@@ -181,6 +181,11 @@ pub(crate) struct RetailOptionsProfile {
     pub(crate) vera_icon: bool,
     /// `[VERA] GraphicsAPI=`: see [`GraphicsApi`]. `auto` by default.
     pub(crate) graphics_api: GraphicsApi,
+    /// `[VERA] TacticalRenderScale=`: a presentation-only fixed raster scale.
+    /// 100 keeps the existing native-size rendering path.
+    pub(crate) tactical_render_scale: crate::render::render_scale::TacticalRenderScale,
+    /// `[VERA] TacticalUpscaler=`: opt-in filter for a reduced tactical raster.
+    pub(crate) tactical_upscaler: crate::render::render_scale::TacticalUpscaler,
     /// `[VERA] HdRadar=`: when the sidebar draws at a whole multiple of its
     /// pixels, the radar draws at that multiple too (`render::radar::hd`).
     /// Off by default; presentation only.
@@ -457,6 +462,8 @@ impl Default for RetailOptionsProfile {
             lock_cursor: false,
             vera_icon: false,
             graphics_api: GraphicsApi::Auto,
+            tactical_render_scale: crate::render::render_scale::TacticalRenderScale::default(),
+            tactical_upscaler: crate::render::render_scale::TacticalUpscaler::default(),
             hd_radar: false,
             smooth_sidebar: false,
             smooth_online_menus: false,
@@ -514,7 +521,7 @@ pub(crate) struct FormattedProfileSections {
     pub(crate) audio: [(&'static str, String); 7],
     pub(crate) network: [(&'static str, String); 4],
     /// VERA's own section, written after the native ones.
-    pub(crate) vera: [(&'static str, String); 51],
+    pub(crate) vera: [(&'static str, String); 53],
 }
 
 impl RetailOptionsLoad {
@@ -753,6 +760,14 @@ impl RetailOptionsProfile {
             if let Some(value) = vera.read_name("GraphicsAPI", 32) {
                 self.graphics_api = GraphicsApi::from_ini_value(value);
             }
+            self.tactical_render_scale =
+                crate::render::render_scale::TacticalRenderScale::from_ini_value(
+                    vera.read_int("TacticalRenderScale", i32::from(self.tactical_render_scale.percent())),
+                );
+            if let Some(value) = vera.read_name("TacticalUpscaler", 32) {
+                self.tactical_upscaler =
+                    crate::render::render_scale::TacticalUpscaler::from_ini_value(value);
+            }
             self.hd_radar = vera.read_bool("HdRadar", self.hd_radar);
             self.smooth_sidebar = vera.read_bool("SmoothSidebar", self.smooth_sidebar);
             self.smooth_online_menus =
@@ -989,6 +1004,14 @@ impl RetailOptionsProfile {
                 ("LockCursor", format_bool(self.lock_cursor).to_string()),
                 ("VeraIcon", format_bool(self.vera_icon).to_string()),
                 ("GraphicsAPI", self.graphics_api.ini_value().to_owned()),
+                (
+                    "TacticalRenderScale",
+                    self.tactical_render_scale.percent().to_string(),
+                ),
+                (
+                    "TacticalUpscaler",
+                    self.tactical_upscaler.ini_value().to_owned(),
+                ),
                 ("HealthBars", self.health_bars.ini_value().to_string()),
                 ("Ares", self.ares.ini_value().to_string()),
                 ("Kratos", self.kratos.ini_value().to_string()),
@@ -1143,6 +1166,34 @@ impl RetailOptionsProfile {
         })
     }
 
+    /// Update the tactical raster scale without rewriting the launcher's
+    /// potentially stale snapshot of the rest of VERA.INI.
+    pub(crate) fn commit_tactical_render_scale(
+        settings_dir: &Path,
+        scale: crate::render::render_scale::TacticalRenderScale,
+    ) -> io::Result<()> {
+        profile_file::update(settings_dir, |input| {
+            set_ini_values(
+                input,
+                VERA_SECTION,
+                &[("TacticalRenderScale", &scale.percent().to_string())],
+            )
+        })
+    }
+
+    pub(crate) fn commit_tactical_upscaler(
+        settings_dir: &Path,
+        upscaler: crate::render::render_scale::TacticalUpscaler,
+    ) -> io::Result<()> {
+        profile_file::update(settings_dir, |input| {
+            set_ini_values(
+                input,
+                VERA_SECTION,
+                &[("TacticalUpscaler", upscaler.ini_value())],
+            )
+        })
+    }
+
     /// WOL Options' writer `0x0077DFD0`: the nine `[WOnline]` keys in the
     /// reader's order, `WriteInt` decimal then `WriteBool` yes/no, and then
     /// `INIClass::Save`. Every other section and key is left as it is.
@@ -1265,6 +1316,53 @@ pub(crate) fn launcher_graphics_api(settings_dir: &Path) -> GraphicsApi {
     )
     .retained_profile
     .graphics_api
+}
+
+/// The tactical render-scale preference in the same profile loaded by the game.
+pub(crate) fn launcher_tactical_render_scale(settings_dir: &Path) -> u8 {
+    RetailOptionsLoad::from_settings(settings_dir, &RetailStartupOptions::default())
+        .retained_profile
+        .tactical_render_scale
+        .percent()
+}
+
+/// Persist one supported Android render scale without touching other profile
+/// fields. Unsupported values fail before any file is written.
+pub(crate) fn set_launcher_tactical_render_scale(
+    settings_dir: &Path,
+    value: &str,
+) -> Result<u8, String> {
+    let percent = value
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| format!("Invalid tactical render scale '{value}'"))?;
+    let scale = crate::render::render_scale::TacticalRenderScale::try_from_percent(percent)
+        .ok_or_else(|| format!("Unsupported tactical render scale '{value}'"))?;
+    RetailOptionsProfile::commit_tactical_render_scale(settings_dir, scale)
+        .map_err(|error| format!("Could not write VERA.INI: {error}"))?;
+    Ok(scale.percent())
+}
+
+pub(crate) fn launcher_tactical_upscaler(settings_dir: &Path) -> &'static str {
+    RetailOptionsLoad::from_settings(settings_dir, &RetailStartupOptions::default())
+        .retained_profile
+        .tactical_upscaler
+        .ini_value()
+}
+
+pub(crate) fn set_launcher_tactical_upscaler(
+    settings_dir: &Path,
+    value: &str,
+) -> Result<&'static str, String> {
+    let upscaler = match value.trim().to_ascii_lowercase().as_str() {
+        "original" => crate::render::render_scale::TacticalUpscaler::Original,
+        "nearest" => crate::render::render_scale::TacticalUpscaler::Nearest,
+        "bilinear" => crate::render::render_scale::TacticalUpscaler::Bilinear,
+        _ => return Err(format!("Unsupported tactical upscaler '{value}'")),
+    };
+    RetailOptionsProfile::commit_tactical_upscaler(settings_dir, upscaler)
+        .map_err(|error| format!("Could not write VERA.INI: {error}"))?;
+    Ok(upscaler.ini_value())
 }
 
 /// Parse and persist one renderer preference through VERA.INI's profile-file
@@ -2109,6 +2207,57 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         );
         assert!(set_launcher_graphics_api(&directory, "dx12").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn launcher_render_scale_round_trips_and_invalid_values_do_not_write() {
+        let directory = std::env::temp_dir().join(format!(
+            "vera-launcher-render-scale-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("VERA.INI");
+        std::fs::write(&path, b"[VERA]\nZoom=125\nGraphicsAPI=auto\n[AUDIO]\nKeep=yes\n")
+            .unwrap();
+
+        assert_eq!(launcher_tactical_render_scale(&directory), 100);
+        assert_eq!(set_launcher_tactical_render_scale(&directory, "75").unwrap(), 75);
+        let saved = std::fs::read(&path).unwrap();
+        let text = String::from_utf8(saved.clone()).unwrap();
+        assert!(text.contains("TacticalRenderScale=75"), "{text}");
+        assert!(text.contains("Zoom=125") && text.contains("Keep=yes"), "{text}");
+        assert_eq!(launcher_tactical_render_scale(&directory), 75);
+
+        for invalid in ["49", "73", "101", "nope"] {
+            assert!(set_launcher_tactical_render_scale(&directory, invalid).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn launcher_upscaler_round_trips_and_rejects_unknown_values_atomically() {
+        let directory = std::env::temp_dir().join(format!(
+            "vera-launcher-upscaler-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("VERA.INI");
+        std::fs::write(&path, b"[VERA]\nZoom=125\n[AUDIO]\nKeep=yes\n").unwrap();
+
+        assert_eq!(launcher_tactical_upscaler(&directory), "original");
+        assert_eq!(set_launcher_tactical_upscaler(&directory, "nearest").unwrap(), "nearest");
+        assert_eq!(launcher_tactical_upscaler(&directory), "nearest");
+        let saved = std::fs::read(&path).unwrap();
+        let text = String::from_utf8(saved.clone()).unwrap();
+        assert!(text.contains("TacticalUpscaler=nearest"), "{text}");
+        assert!(text.contains("Zoom=125") && text.contains("Keep=yes"), "{text}");
+
+        assert!(set_launcher_tactical_upscaler(&directory, "fsr1").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(set_launcher_tactical_upscaler(&directory, "BILINEAR").unwrap(), "bilinear");
+        assert_eq!(launcher_tactical_upscaler(&directory), "bilinear");
         std::fs::remove_dir_all(directory).unwrap();
     }
 

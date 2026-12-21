@@ -13,6 +13,14 @@
 
 const SHADER_SRC: &str = include_str!("scaled_copy.wgsl");
 
+/// Filter override for a reduced tactical image. Other scaled surfaces keep
+/// their established rendering behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScaleFilter {
+    Nearest,
+    Bilinear,
+}
+
 /// The copy's source; the WebGL2 fallback takes it as it is.
 pub(crate) fn shader_source() -> String {
     SHADER_SRC.to_owned()
@@ -23,7 +31,7 @@ pub(crate) fn shader_source() -> String {
 fn create_placement_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: 16, // vec2f origin + f32 scale + f32 sharp flag
+        size: 32, // vec2f origin + vec2f scale + mode + uniform padding
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -33,13 +41,22 @@ fn write_placement(
     queue: &wgpu::Queue,
     buffer: &wgpu::Buffer,
     origin: (f32, f32),
-    scale: f32,
-    sharp: bool,
+    scale: (f32, f32),
+    filter_mode: f32,
 ) {
     queue.write_buffer(
         buffer,
         0,
-        bytemuck::cast_slice(&[origin.0, origin.1, scale, if sharp { 1.0f32 } else { 0.0 }]),
+        bytemuck::cast_slice(&[
+            origin.0,
+            origin.1,
+            scale.0,
+            scale.1,
+            filter_mode,
+            0.0,
+            0.0,
+            0.0,
+        ]),
     );
 }
 
@@ -113,7 +130,29 @@ impl ScaledSurface {
     /// Put source pixel (0, 0) at target pixel `origin`, each source pixel
     /// covering `scale` target pixels; `sharp` for a whole scale.
     pub(crate) fn place(&self, queue: &wgpu::Queue, origin: (f32, f32), scale: f32, sharp: bool) {
-        write_placement(queue, &self.params_buffer, origin, scale, sharp);
+        write_placement(
+            queue,
+            &self.params_buffer,
+            origin,
+            (scale, scale),
+            if sharp { -1.0 } else { 0.0 },
+        );
+    }
+
+    /// Place the source with independent axis scales for rounded render-target
+    /// extents that differ by a fraction of a pixel from the source ratio.
+    pub(crate) fn place_anisotropic(
+        &self,
+        queue: &wgpu::Queue,
+        origin: (f32, f32),
+        scale: (f32, f32),
+        filter: ScaleFilter,
+    ) {
+        let mode = match filter {
+            ScaleFilter::Nearest => 1.0,
+            ScaleFilter::Bilinear => 2.0,
+        };
+        write_placement(queue, &self.params_buffer, origin, scale, mode);
     }
 
     pub(crate) fn color_view(&self) -> &wgpu::TextureView {
