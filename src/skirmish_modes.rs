@@ -331,13 +331,6 @@ pub fn skirmish_modes_from_assets(
     assets: &AssetManager,
 ) -> Result<Vec<SkirmishGameMode>, SkirmishModeLoadError> {
     let name = assets.ini_roots().modes();
-    if assets.resolve_ref(name).is_none()
-        && assets
-            .client_install()
-            .is_some_and(|client| !client.maps.is_empty())
-    {
-        return skirmish_modes_from_selected_ini(assets, &IniFile::empty(), "client map catalog");
-    }
     let (data, source) =
         assets
             .get_with_source(name)
@@ -387,61 +380,47 @@ pub fn skirmish_modes_from_selected_ini(
             })
             .ok()
     });
-    if let Some(client) = assets
-        .client_install()
-        .filter(|client| !client.maps.is_empty())
-    {
-        let mut next_id = modes.iter().map(|mode| mode.id).max().unwrap_or(0);
-        let mut client_modes = Vec::new();
-        for client_mode in &client.modes {
-            if !client.maps.iter().any(|map| {
+    if let Some(client) = assets.client_install() {
+        modes.retain_mut(|mode| {
+            mode.random_maps_allowed = false;
+            if !mode.class.policy().lists_in_skirmish {
+                return false;
+            }
+            // A roster can share the Standard map pool between Battle and
+            // FreeForAll while the launcher gives the latter its own rules.
+            // Only redirect a missing override to an explicitly teamless mode.
+            if mode.class == MpModeClass::FreeForAll
+                && mode.map_filter.eq_ignore_ascii_case("standard")
+                && assets.resolve_ref(&mode.override_file).is_none()
+                && let Some(ffa) = client.modes.iter().find(|entry| {
+                    entry.teams.force_no_teams
+                        && entry.name.eq_ignore_ascii_case("Free for All")
+                        && client
+                            .maps
+                            .iter()
+                            .any(|map| map.game_modes.contains(&entry.name))
+                })
+            {
+                mode.map_filter.clone_from(&ffa.name);
+            }
+            let Some(entry) = client
+                .modes
+                .iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case(&mode.map_filter))
+            else {
+                return false;
+            };
+            mode.client_teams = entry.teams;
+            if entry.teams.force_no_teams {
+                mode.allies_allowed = false;
+                mode.must_ally = false;
+            }
+            client.maps.iter().any(|map| {
                 map.game_modes
                     .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&client_mode.name))
-            }) {
-                continue;
-            }
-            let mut mode = if let Some(native) = modes
-                .iter()
-                .find(|mode| mode.map_filter.eq_ignore_ascii_case(&client_mode.name))
-            {
-                if !native.class.policy().lists_in_skirmish {
-                    continue;
-                }
-                native.clone()
-            } else {
-                let Some(id) = next_id.checked_add(1) else {
-                    break;
-                };
-                next_id = id;
-                SkirmishGameMode {
-                    class: MpModeClass::Battle,
-                    id,
-                    ui_name_key: client_mode.name.clone(),
-                    tooltip_key: String::new(),
-                    override_file: String::new(),
-                    map_filter: client_mode.name.clone(),
-                    random_maps_allowed: false,
-                    allies_allowed: true,
-                    must_ally: false,
-                    wonline_tournament_allowed: false,
-                    wonline_clan_tournament_allowed: false,
-                }
-            };
-            mode.random_maps_allowed = false;
-            if client_mode.map_code.is_some() {
-                mode.override_file = client_mode.override_key();
-                if let Ok(selected) =
-                    crate::rules::retail_sources::select_ini(assets, &mode.override_file)
-                {
-                    apply_common_override(&mut mode, &selected.ini);
-                }
-            }
-            client_modes.push(mode);
-        }
-        if !client_modes.is_empty() {
-            modes = client_modes;
-        }
+                    .any(|name| name.eq_ignore_ascii_case(&mode.map_filter))
+            })
+        });
     }
 
     if modes.is_empty() {

@@ -165,12 +165,7 @@ fn collect_scenario_records(
 ) -> Result<Vec<SkirmishScenarioRecord>> {
     let mut records = Vec::new();
 
-    if let (Some(client), Some(root)) = (
-        assets
-            .client_install()
-            .filter(|client| !client.maps.is_empty()),
-        assets.mod_dir(),
-    ) {
+    if let (Some(client), Some(root)) = (assets.client_install(), assets.mod_dir()) {
         // A client catalog owns this folder's scenarios. The retail PKT is
         // unrelated and can list maps with the wrong rules for this game.
         let modes = crate::skirmish_modes::skirmish_modes_from_assets(assets)?;
@@ -207,11 +202,7 @@ fn collect_scenario_records(
             note_included_ui(&mut record, ini, Some(assets));
             records.push(record);
         }
-        if !records.is_empty() {
-            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-            append_nested_mod_maps(&mut records, root);
-            return Ok(records);
-        }
+        return Ok(records);
     }
 
     if let Some(pkt) = assets
@@ -252,10 +243,6 @@ fn collect_scenario_records(
         assets,
         scan,
     )?;
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-    if let Some(root) = assets.mod_dir() {
-        append_nested_mod_maps(&mut records, root);
-    }
 
     // The stock YR catalog also looks up its release maps by name. The loose
     // scan above already handles files installed in the player's Maps folder.
@@ -329,72 +316,6 @@ fn collect_scenario_records(
     }
 
     Ok(records)
-}
-
-/// Add loose maps nested under the selected mod, including beside its catalog.
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-fn append_nested_mod_maps(records: &mut Vec<SkirmishScenarioRecord>, root: &Path) {
-    let Ok(root) = root.canonicalize() else {
-        return;
-    };
-    let mut listed: HashSet<_> = records
-        .iter()
-        .map(|row| row.file_name.to_ascii_lowercase())
-        .collect();
-    let mut pending = vec![(root.clone(), 0)];
-    let mut inspected = 0;
-    while let Some((directory, depth)) = pending.pop() {
-        let Ok(paths) = native_listing(&directory) else {
-            continue;
-        };
-        for path in paths {
-            inspected += 1;
-            if inspected > 20_000 {
-                return;
-            }
-            let Ok(metadata) = path.symlink_metadata() else {
-                continue;
-            };
-            if metadata.is_dir()
-                && depth < 16
-                && !path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
-            {
-                pending.push((path, depth + 1));
-            } else if metadata.is_file() && crate::map::source::is_loose_map_name(&path) {
-                let Ok(relative) = path.strip_prefix(&root) else {
-                    continue;
-                };
-                let Some(relative) = relative.to_str().map(|name| name.replace('\\', "/")) else {
-                    continue;
-                };
-                if !crate::map::source::is_logical_name(&relative)
-                    || listed.contains(&relative.to_ascii_lowercase())
-                {
-                    continue;
-                }
-                let Some(ini) = read_map_ini_for_metadata(&path) else {
-                    continue;
-                };
-                let Some(basic) = ini.section("Basic") else {
-                    continue;
-                };
-                if ini.section("Map").is_none()
-                    || !basic.read_bool("MultiplayerOnly", ini.section("Waypoints").is_some())
-                {
-                    continue;
-                }
-                listed.insert(relative.to_ascii_lowercase());
-                records.push(SkirmishScenarioRecord::concrete_from_ini(
-                    records.len(),
-                    SkirmishScenarioSource::LooseMap(relative.clone()),
-                    &relative,
-                    &ini,
-                ));
-            }
-        }
-    }
 }
 
 fn append_loose_pkt_records(
@@ -1102,106 +1023,23 @@ mod tests {
     }
 
     #[test]
-    fn client_catalog_keeps_additional_nested_mod_maps() {
-        use crate::assets::asset_manager::MediaArchiveMode;
-        use crate::util::{mod_definition::ModDefinition, mod_package::ModFolder};
-
-        let game = crate::assets::asset_manager::test_support::audio_test_install(
-            "catalog-nested-mod-maps-game",
-        );
-        let selected_mod = TestDirectory::new("catalog-nested-mod-maps-mod");
-        for directory in ["Resources", "INI", "Maps", "Extras"] {
-            std::fs::create_dir_all(selected_mod.path().join(directory)).unwrap();
-        }
-        selected_mod.write(
-            "Resources/ClientDefinitions.ini",
-            b"[Settings]\nMPMapsPath=INI/MPMaps.ini\n",
-        );
-        selected_mod.write(
-            "INI/MPMaps.ini",
-            b"[MultiMaps]\n0=Maps/Catalog\n[Maps/Catalog]\nGameModes=Default\n",
-        );
-        selected_mod.write(
-            "Maps/Catalog.map",
-            b"[Map]\nSize=0,0,16,16\n[Basic]\nName=Catalog map\n[Waypoints]\n0=100011\n1=120013\n",
-        );
-        selected_mod.write(
-            "Extras/Additional.mpr",
-            b"[Map]\nSize=0,0,16,16\n[Basic]\nName=Nested map\n[Waypoints]\n0=100011\n1=120013\n",
-        );
-
-        let folder = ModFolder::loose(selected_mod.path().to_owned());
-        let resources = crate::assets::asset_manager::mod_resources(
-            &folder,
-            &ModDefinition::default(),
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(resources.client_install.as_ref().unwrap().maps.len(), 1);
-        let mut assets = AssetManager::with_mod(
-            game.path(),
-            Some(selected_mod.path()),
-            MediaArchiveMode::STOCK_DIGITAL,
-        )
-        .unwrap()
-        .with_resource_config(&resources)
-        .unwrap();
-
-        let records =
-            list_skirmish_scenario_records_with_assets(game.path(), &mut assets, None).unwrap();
-
-        assert_eq!(records.len(), 2);
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record.file_name.eq_ignore_ascii_case("Maps/Catalog.map"))
-                .count(),
-            1
-        );
-        assert!(records.iter().any(|record| {
-            record
-                .file_name
-                .eq_ignore_ascii_case("Extras/Additional.mpr")
-                && matches!(&record.source, SkirmishScenarioSource::LooseMap(_))
-        }));
-    }
-
-    #[test]
-    fn skirmish_discovers_multiplayer_mpr_files_and_prefers_the_mod_copy() {
-        use crate::assets::asset_manager::MediaArchiveMode;
-
-        let game = crate::assets::asset_manager::test_support::audio_test_install("mpr-game");
-        let selected_mod = TestDirectory::new("mpr-mod");
-        let map = "[Map]\nSize=0,0,16,16\n[Basic]\nName=";
-        std::fs::write(
-            game.path().join("Harbor.mpr"),
-            format!("{map}Game harbor\n"),
-        )
-        .unwrap();
-        std::fs::write(game.path().join("Island.mpr"), format!("{map}Island\n")).unwrap();
-        // Looking up the base file's name would load the mod's suffixed file.
-        std::fs::write(game.path().join("Cove.mpr"), format!("{map}Base cove\n")).unwrap();
-        selected_mod.write("Cove.mpr.yrm", format!("{map}Mod cove\n").as_bytes());
-        selected_mod.write("HARBOR.MpR", format!("{map}Mod harbor\n").as_bytes());
-        selected_mod.write(
-            "Intro.mpr",
-            format!("{map}Mission\nMultiplayerOnly=no\n").as_bytes(),
-        );
-        selected_mod.write("Broken.mpr", b"[Basic]\nName=Missing terrain\n");
-        let mut assets = AssetManager::with_mod(
-            game.path(),
-            Some(selected_mod.path()),
-            MediaArchiveMode::STOCK_DIGITAL,
-        )
-        .unwrap();
-
-        let records =
-            list_skirmish_scenario_records_with_assets(game.path(), &mut assets, None).unwrap();
-        let names: Vec<_> = records
-            .iter()
-            .map(|record| record.display_name.as_str())
-            .collect();
-        assert_eq!(names, ["Mod cove", "Mod harbor", "Island"]);
+    fn copilot_probe_recognizes_listed_map_clients_only() {
+        let game = TestDirectory::new("map-ui-game");
+        let maps = TestDirectory::new("map-ui-maps");
+        let available = || {
+            let mut assets = AssetManager::from_loose_root_for_test(game.path());
+            installed_maps_have_ui(game.path(), &mut assets, maps.path())
+        };
+        let client = b"[Basic]\nName=Local\n[Map]\nSize=0,0,64,64\n[VeraWasmUIPack]\n1=payload\n";
+        maps.write("Mission.mpr", b"[Basic]\nMultiplayerOnly=no\n[Map]\nSize=0,0,64,64\n[VeraWasmUIPack]\n1=payload\n");
+        maps.write("Other.map", b"; [VeraWasmUIPack]\n[VeraWasmRulesPack]\n1=payload\n");
+        maps.write("Notes.txt", client);
+        game.write("Shadow.yrm", b"[Basic]\nName=Plain\n");
+        maps.write("Shadow.yrm", client);
+        assert!(!available());
+        std::fs::create_dir_all(maps.path().join("Arena")).unwrap();
+        maps.write("Arena/Local.map", client);
+        assert!(available());
     }
 
     #[test]
