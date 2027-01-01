@@ -222,7 +222,7 @@ fn build_library(
                 side_name: None,
                 available: true,
             },
-        )
+        })
         .collect();
     Some(Arc::new(CustomMusicLibrary { exclusive, tracks }))
 }
