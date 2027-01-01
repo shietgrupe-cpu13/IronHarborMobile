@@ -1,7 +1,7 @@
 //! Retail-root discovery and `AssetManager` construction for the `asset` tool.
 //!
 //! Collapses the three incompatible conventions in the tree — hardcoded install
-//! paths in tool binaries, `GameConfig::load()`, and the `RA2_DIR` env var used
+//! paths in tool binaries, `GameConfig::load_with_game(None)`, and the `RA2_DIR` env var used
 //! by tests — into one resolution order.
 //!
 //! ## Dependency rules
@@ -37,7 +37,7 @@ pub fn resolve_ra2_dir(explicit: Option<&Path>) -> Result<(PathBuf, RootSource),
     {
         return check(PathBuf::from(env_dir), RootSource::Env);
     }
-    match GameConfig::load() {
+    match GameConfig::load_with_game(None) {
         Ok(config) => check(config.paths.ra2_dir, RootSource::Config),
         Err(err) => Err(format!(
             "no retail directory: --ra2-dir not given, RA2_DIR unset, and VERA.INI \
@@ -120,7 +120,7 @@ pub fn open_ini_manager(
     explicit: Option<&IniRootConfig>,
     ares: AresSetting,
 ) -> Result<AssetManager, String> {
-    let config = resolve_ini_config(explicit, GameConfig::load)?;
+    let config = resolve_ini_config(explicit, || GameConfig::load_with_game(None))?;
     open_manager(root, all_mixes, ares, &ArchiveNames::default())?
         .with_ini_roots(&config)
         .map_err(|error| error.to_string())
@@ -135,7 +135,7 @@ pub fn open_mod_manager(
     explicit: Option<&IniRootConfig>,
     ares: AresSetting,
 ) -> Result<AssetManager, String> {
-    open_mod_manager_with_config_loader(root, mod_dir, all_mixes, explicit, ares, GameConfig::load)
+    open_mod_manager_with_config_loader(root, mod_dir, all_mixes, explicit, ares, || GameConfig::load_with_game(None))
 }
 
 fn open_mod_manager_with_config_loader(

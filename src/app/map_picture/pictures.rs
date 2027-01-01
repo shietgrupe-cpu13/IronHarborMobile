@@ -146,23 +146,6 @@ impl MapPictures {
         }
         None
     }
-    // NativeActivity has no standalone VERA executable to render a picture.
-    // A cache miss still falls back to the map's own preview in the caller.
-    if !cfg!(target_os = "android")
-        && let Some(map) = map
-    {
-        let mut request = MapPictureRequest::for_menus(map, sha256, output);
-        request.prepared_mod = state.frontend.mods.active.as_ref().and_then(|active| {
-            active
-                .dir
-                .is_prepared()
-                .then(|| active.dir.path().to_path_buf())
-        });
-        want(&mut state.frontend.map_pictures, request);
-    }
-    None
-}
-
     /// The SHA-256 and encryption status of the file a game of `map` would
     /// load, read once per file.
     fn map_identity(

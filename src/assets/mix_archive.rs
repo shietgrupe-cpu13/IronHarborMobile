@@ -496,9 +496,6 @@ impl MixArchive {
         let Some(data) = self.entry_view(entry) else {
             return Ok(None);
         };
-        let Some(data) = self.entry_view(entry) else {
-            return Ok(None);
-        };
         if let MixBytes::External(external) = &data.bytes {
             let mut archive = Self::external_nested(external, &data)?;
             archive.container_path.clone_from(&self.container_path);

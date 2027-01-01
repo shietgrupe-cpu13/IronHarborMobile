@@ -144,7 +144,7 @@ pub fn rebuild(
             continue;
         }
         let body = archive
-            .entry_bytes(entry)
+            .get_by_id(entry.id)
             .ok_or_else(|| format!("entry {:08X} lies outside the archive", entry.id))?;
         entries.push((entry.id, body));
         report.kept += 1;
@@ -316,7 +316,7 @@ pub fn export(
             report.unnamed.push(format!("{:08X}", entry.id as u32));
             continue;
         };
-        let Some(body) = archive.entry_bytes(entry) else {
+        let Some(body) = archive.get_by_id(entry.id) else {
             report.failed.push(name.to_owned());
             continue;
         };
