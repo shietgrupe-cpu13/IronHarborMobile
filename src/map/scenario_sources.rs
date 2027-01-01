@@ -38,7 +38,7 @@ const MISSIONS_YRO_FILE_NAME: &str = "MISSIONS.YRO";
 /// Reads metadata from the five supported map extensions. Loose `.mpr` files
 /// follow the same multiplayer eligibility rules as the main catalog.
 pub fn list_available_maps(assets: Option<&AssetManager>) -> Result<Vec<MapMenuEntry>> {
-    let config: GameConfig = GameConfig::load()?;
+    let config = GameConfig::load_with_game(None)?;
     list_available_maps_in(&config.paths.ra2_dir, assets)
 }
 
