@@ -340,8 +340,8 @@ impl CsfFile {
     /// used as written: CSF whitespace normalization is a property of the
     /// binary table, not of VERA's string files.
     /// Set the scenario-specific localized text resolver.
-    pub fn set_scenario_text(&mut self, resolver: ScenarioText) {
-        self.scenario_text = Some(resolver);
+    pub fn set_scenario_text(&mut self, resolver: Option<ScenarioText>) {
+        self.scenario_text = resolver;
     }
 
     pub fn set_fallback(&mut self, key: &str, value: &str) {
