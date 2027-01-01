@@ -516,7 +516,7 @@ pub const CAMERA_ZOOM_SUPPORTED_MAX: f32 = 4.0;
 impl GraphicsConfig {
     /// Whether active match fog receives the local translucent presentation.
     pub fn translucent_shroud(&self, match_fog: bool) -> bool {
-        match_fog || self.translucent_fog
+        (match_fog && !self.fog_hides_objects) || self.translucent_fog
     }
 
     /// Whether objects are concealed by the active game fog settings.
