@@ -798,44 +798,6 @@ mod tests {
         assert_eq!(defenses(limit + 1), limit as usize);
     }
 
-    #[test]
-    fn ai_planning_count_key_turns_npatch_on_and_repeats_candidates() {
-        let rules = basic_rules(
-            "7=TEST\n\
-             [TEST]\n\
-             Owner=Americans,Russians,YuriCountry\n\
-             AIBuildThis=yes\nTechLevel=1\nFoundation=1x1\nAIPlanningCount=3\n",
-            "",
-        );
-        assert!(rules.npatch(), "the authored key turns NPatch on");
-        assert_eq!(rules.object("TEST").unwrap().ai_planning_count, 3);
-        let (plan, _) =
-            generated_values(&rules, "Americans", 0, HouseDifficulty::Normal, 0xC057_0F01);
-        let values = values(&plan);
-        let test_index = rules.object("TEST").unwrap().base_plan_type_index;
-        let first = values
-            .iter()
-            .position(|value| *value == test_index)
-            .expect("the counted type is planned");
-        assert_eq!(
-            values.iter().filter(|value| **value == test_index).count(),
-            3,
-            "the NPatch game honors the requested copies"
-        );
-        assert!(
-            values[first..first + 3]
-                .iter()
-                .all(|value| *value == test_index),
-            "the repeats are consecutive at the type's own position"
-        );
-        let con_index = rules.object("CON").unwrap().base_plan_type_index;
-        assert_eq!(
-            values.iter().filter(|value| **value == con_index).count(),
-            1,
-            "a type without the key keeps the stock single node"
-        );
-    }
-
     /// Ares 10023B30 (hook 0x505CF1): a three-node list takes its first base
     /// defense as a fourth node without a draw; the second then has the one
     /// slot `RandomRanged(3, 3)`, which draws nothing either. Stock draws

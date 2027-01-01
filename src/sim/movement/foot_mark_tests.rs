@@ -370,61 +370,53 @@ fn a_listed_landed_jumpjet_units_mark_writes_its_vehicle_bit() {
     assert_eq!(sim.substrate.raw_cell_occupation.ground_bits(4, 4), 0x20);
 }
 
-/// `foot_mark_query_scope` drops the Foot's mark, asks the entry question with
-/// it dropped, and puts it back (`4B345B..4B34D1`). The body sees the Cell
-/// without the Foot, the scope answers what the body answers, and the world it
-/// leaves is the one it found: the list entry, the raw bits and the mark flag
-/// all come back.
+/// An object whose Mark(UP) the lifecycle refuses has no mark to drop, so
+/// the pair changes nothing.
 #[test]
-fn the_query_scope_puts_back_the_mark_it_dropped() {
-    let mut sim = fixture(EntityCategory::Unit, LocomotorKind::Drive);
-    let rules = crate::rules::ruleset::RuleSet::empty_for_test();
-    assert!(sim.foot_mark_put(
-        1,
-        &rules,
-        None,
-        &mut crate::sim::world::FrameEffects::default()
-    ));
-    let listed = sim.substrate.occupancy.contains_entity(4, 4, 1);
-    let bits = sim.substrate.raw_cell_occupation.ground_bits(4, 4);
-    assert!(listed && bits != 0);
-    let before = sim.state_hash();
-    let answer = sim.foot_mark_query_scope(
-        1,
-        &rules,
-        None,
-        &mut crate::sim::world::FrameEffects::default(),
-        |sim| sim.substrate.occupancy.contains_entity(4, 4, 1),
-    );
-    assert!(!answer, "the body asks with the mark dropped");
-    assert_eq!(
-        sim.state_hash(),
-        before,
-        "the scope leaves the marked world as it found it"
-    );
-    assert!(sim.substrate.occupancy.contains_entity(4, 4, 1));
-    assert_eq!(sim.substrate.raw_cell_occupation.ground_bits(4, 4), bits);
-}
-
-/// An object whose Mark(UP) the lifecycle refuses runs the body without a
-/// mark to put back, so the scope is the body.
-#[test]
-fn the_query_scope_of_an_unmarkable_object_is_the_body() {
+fn the_query_pair_of_an_unmarkable_object_changes_nothing() {
     let mut sim = fixture(EntityCategory::Unit, LocomotorKind::Drive);
     let rules = crate::rules::ruleset::RuleSet::empty_for_test();
     sim.substrate
         .entities
-        .get_mut(1)
+        .status_mut_for_test(1)
         .unwrap()
-        .lifecycle
+        .lifecycle_mut_for_test()
         .set_in_limbo_for_test(true);
-    let answer = sim.foot_mark_query_scope(
+    let marked = foot_mark_query_lift(
+        sim.playfield_bounds(),
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.lifecycle_test_events,
+        &mut sim.map.zone_grid,
+        &mut sim.map.path_grid,
+        &sim.map.structure_navigation_cells,
+        &mut sim.map.resolved_terrain,
+        &mut sim.map.overlay_grid,
         1,
         &rules,
         None,
-        &mut crate::sim::world::FrameEffects::default(),
-        |_sim| 3u8,
     );
-    assert_eq!(answer, 3);
+    assert!(!marked);
+    foot_mark_query_restore(
+        sim.playfield_bounds(),
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.session,
+        &sim.fog,
+        &mut sim.lifecycle_test_events,
+        &mut sim.houses,
+        &mut sim.map.zone_grid,
+        &mut sim.map.path_grid,
+        &sim.map.structure_navigation_cells,
+        &mut sim.map.resolved_terrain,
+        &mut sim.map.overlay_grid,
+        &mut sim.power_states,
+        &sim.trigger_runtime,
+        1,
+        &rules,
+        None,
+        marked,
+    );
     assert!(!sim.substrate.occupancy.contains_entity(4, 4, 1));
 }

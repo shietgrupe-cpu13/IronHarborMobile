@@ -740,65 +740,7 @@ impl Simulation {
         );
     }
 
-    /// Original House502D30: first matching registration, not owner-name order.
-    /// Country identity remains RuleSet-owned; duplicate-Country Houses are valid.
-    pub(crate) fn house_by_country_index(
-        &self,
-        country: crate::rules::ruleset::CountryIdx,
-        rules: &RuleSet,
-    ) -> Option<InternedId> {
-        // VERA-only: a House is of `country` when its Country's name is the
-        // one `RuleSet::country_index` answers `country` for, so the name is
-        // asked of the rules once, not once per House. The index keeps the
-        // first Country of an identity: a later one of the same identity is
-        // no name's answer, and no House's.
-        let identity = rules.country_name(country)?;
-        if rules.country_index(identity) != Some(country) {
-            return None;
-        }
-        let found = self.houses.order().iter().copied().find(|owner| {
-            self.houses
-                .get(owner)
-                .and_then(|house| house.country())
-                .is_some_and(|id| self.interner.resolve(id).eq_ignore_ascii_case(identity))
-        });
-        debug_assert!(
-            !crate::sim::touch_log::live_read_check_enabled()
-                || found
-                    == self.houses.order().iter().copied().find(|owner| {
-                        self.houses
-                            .get(owner)
-                            .and_then(|house| house.country())
-                            .and_then(|id| rules.country_index(self.interner.resolve(id)))
-                            == Some(country)
-                    }),
-            "the House of {identity:?} differs from the one its Country index finds"
-        );
-        found
-    }
-
-    /// Original House510F60 -> Scenario510ED0, otherwise502D30. Only the
-    /// player selectors use the start-slot mapping; VERA extends A..H to
-    /// A..AD for thirty players, with the same session-owned mapping.
-    /// Executed Steam gamemd controls: trigger_all_change_house.json.
-    pub(crate) fn house_by_trigger_selector(
-        &self,
-        selector: i32,
-        rules: &RuleSet,
-    ) -> Option<InternedId> {
-        let players = crate::rules::native_processing::HOUSE_TYPE_PLAYER_AT_SELECTORS;
-        if players.contains(&selector) {
-            self.session
-                .start_slot_houses()
-                .get(&((selector - players.start) as u32))
-                .copied()
-        } else {
-            let country = u16::try_from(selector).ok()?;
-            self.house_by_country_index(crate::rules::ruleset::CountryIdx(country), rules)
-        }
-    }
-
-    pub(crate) fn change_owner_with_rules(
+    pub fn change_owner_with_rules(
         &mut self,
         stable_id: u64,
         new_owner: InternedId,

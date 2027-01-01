@@ -2036,234 +2036,24 @@ impl Simulation {
         answer: u8,
         rules: &RuleSet,
     ) -> Result<DriveCoord, String> {
-        let Some(near) = self.find_path_redirect(id, destination, answer, rules)? else {
-            return Ok(destination);
-        };
-        self.redirect_find_path_destination(id, near, rules, frame_effects)?;
-        Ok(DriveCoord::from(cell_center(near.into(), 0)))
-    }
-
-    /// The cell [`Self::find_path_goal_for_answer`] retargets the search to,
-    /// if its code-6 or code-7 arm redirects. For non-trains, code 6
-    /// beyond CloseEnough (Rules+1718; a Team member reads Stray +171C or
-    /// RelaxedStray +1720 through 0x6F03B0) asks FNPC for a cell near the
-    /// target, accepts it only when it lies closer to the target than the
-    /// actor (0x4D3C39) and `EstimateZoneCost` 0x42D170 admits it (at most
-    /// Chebyshev plus 6). Code 7 with a Building in the target cell
-    /// (0x47C520) redirects unconditionally, to cell (0,0) when FNPC finds
-    /// no cell.
-    pub(crate) fn find_path_redirect(
-        &self,
-        id: u64,
-        destination: DriveCoord,
-        answer: u8,
-        rules: &RuleSet,
-    ) -> Result<Option<(i16, i16)>, String> {
-        let target = ((destination.x / 256) as i16, (destination.y / 256) as i16);
-        let cell = self
-            .resolved_terrain
-            .as_ref()
-            .ok_or("Find_Path goal requires map cells")?
-            .native_cell_identity(target);
-        match answer {
-            6 => {
-                let actor = self
-                    .substrate
-                    .entities
-                    .get(id)
-                    .ok_or("retired Find_Path goal actor")?;
-                //0x4D3A30..0x4D3A57: a team member keeps a target within its
-                //team's stray (TeamClass::Get_Stray 0x6F03B0), anyone else
-                //within CloseEnough.
-                let keep_within = match self.team_script_vm.team_for_member(id) {
-                    Some((team_id, _)) => self.team_stray(team_id, rules),
-                    None => rules.general.close_enough,
-                };
-                //0x4D3944..0x4D3A2B: |+48 coordinate - target centre| with z.
-                let coord = ground_pose::position_world_coord(&actor.position);
-                let centre = cell_center(target.into(), 0);
-                let distance =
-                    native_xyz_distance(coord.x - centre.x, coord.y - centre.y, coord.z - centre.z);
-                // 4D3A9B..4D3AA7: a train keeps its occupied destination
-                // even when it is farther away than the stop distance.
-                if distance <= keep_within
-                    || self
-                        .interner
-                        .object_type(actor.type_ref(), rules)
-                        .is_some_and(|object| object.is_train)
-                {
-                    return Ok(None);
-                }
-                let Some(near) = self.find_path_nearby_cell(id, target, rules)? else {
-                    //0x4D3BC2: an invalid (0,0) FNPC cell keeps the target.
-                    return Ok(None);
-                };
-                //0x4D3BDD..0x4D3C3D: the FNPC cell must lie closer to the target
-                //than the actor does (both x87 lepton distances, ftol).
-                let near_centre = cell_center(near.into(), 0);
-                let between =
-                    native_xy_distance(centre.x - near_centre.x, centre.y - near_centre.y);
-                if between >= distance {
-                    return Ok(None);
-                }
-                // 4D3C54..4D3C9C reads target flags before nearby flags,
-                // then passes those two copied booleans to EstimateZoneCost.
-                let terrain = self.resolved_terrain.as_ref().unwrap();
-                let cells = NativeCellQuery::canonical(terrain);
-                let target_bridge = cells.flags(cells.lookup(target)) & 0x100 != 0;
-                let near_bridge = cells.flags(cells.lookup(near)) & 0x100 != 0;
-                let cost =
-                    self.estimate_zone_cost(id, near, target, near_bridge, target_bridge, rules)?;
-                let direct = (i32::from(near.0) - i32::from(target.0))
-                    .abs()
-                    .max((i32::from(near.1) - i32::from(target.1)).abs());
-                if cost > direct + 6 {
-                    return Ok(None);
-                }
-                Ok(Some(near))
-            }
-            7 => {
-                //4D3CDD..CF4 only enters the code7 FNPC arm when the
-                //target's ground object list contains a Building. A hard
-                //answer without that Building still reaches the core goal.
-                let coord = self
-                    .resolved_terrain
-                    .as_ref()
-                    .unwrap()
-                    .native_cell_coord(cell);
-                if self
-                    .substrate
-                    .occupancy
-                    .first_building_on_layer(
-                        coord.0 as u16,
-                        coord.1 as u16,
-                        super::locomotor::MovementLayer::Ground,
-                    )
-                    .is_none()
-                {
-                    return Ok(None);
-                }
-                //0x4D3DD8..0x4D3E03 sets and searches the FNPC result without
-                //code 6's invalid-cell test (0x4D3BBD..0x4D3BD7). An FNPC that
-                //finds nothing answers the zero Cell (0x56E79A..0x56E7AA reads
-                //0xABD480), so SetDestination and the search go to cell (0,0).
-                let near = self
-                    .find_path_nearby_cell(id, target, rules)?
-                    .unwrap_or((0, 0));
-                Ok(Some(near))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    /// FNPC 0x56DC20 as `Find_Path` calls it (0x4D3B0A..0x4D3B76 and
-    /// 0x4D3D6C..0x4D3DD8): seed = target cell, Type+67C speed, zone =
-    /// GetZoneID(current cell, table row, OnBridge), the table row, OnBridge,
-    /// footprint 1x1, height check on, independent burrow flag when Type+D2C
-    /// and the original destination passes486FF0, no occupancy check, bridge
-    /// cells allowed, nearest to the actor's current cell.
-    fn find_path_nearby_cell(
-        &self,
-        id: u64,
-        target: (i16, i16),
-        rules: &RuleSet,
-    ) -> Result<Option<(i16, i16)>, String> {
-        let actor = self
-            .substrate
-            .entities
-            .get(id)
-            .ok_or("retired FNPC requester")?;
-        let object = self
-            .object_type(actor.type_ref(), rules)
-            .ok_or("Find_Path FNPC requires the mover type")?;
-        let Some(zone) = find_path_search_zone(object.movement_zone) else {
-            // Find_Path indexes table 0x7E8BF0 with the raw MovementZone row
-            // (0x4D3AC3). Row -1 reads the dword before the table instead of
-            // a search row; gamemd has no defined answer there and VERA will
-            // not emulate that out-of-bounds read. Treat it as FNPC finding no
-            // cell: Find_Path's callers already handle the zero answer, so an
-            // invalid MovementZone from external data cannot abort the frame.
-            log::debug!(
-                "Find_Path FNPC: entity {id} has invalid MovementZone {:?}; no nearby cell",
-                object.movement_zone
-            );
-            return Ok(None);
-        };
-        let terrain = self
-            .resolved_terrain
-            .as_ref()
-            .ok_or("Find_Path FNPC requires map cells")?;
-        let zones = self
-            .zone_grid
-            .as_ref()
-            .ok_or("Find_Path FNPC requires zone topology")?;
-        self.map_size_diamond()
-            .ok_or("Find_Path FNPC requires original Map Size")?;
-        let current = coord_cell(ground_pose::position_world_coord(&actor.position));
-        let current = (i32::from(current.0), i32::from(current.1));
-        // Find_Path4D3AEE/4D3D50 tests the original destination, not the
-        // replacement candidates. Its answer becomes FNPC's tenth argument.
-        let require_burrowable = object.movement_zone == MovementZone::Subterranean && {
-            let cells = NativeCellQuery::canonical(terrain);
-            let target = cells.lookup(target);
-            crate::sim::cell_rect::cell_allows_burrowing(
-                &cells,
-                target,
-                self.playfield_bounds(),
-                Some(crate::sim::cell_rect::BurrowingContents {
-                    occupancy: &self.substrate.occupancy,
-                    terrain_objects: self.terrain_objects.cell_index(),
-                }),
-            )
-        };
-        let required_zone_id = zones.get_zone_id_native(
-            terrain,
-            (current.0 as u16, current.1 as u16),
-            zone,
-            actor.on_bridge(),
-        );
-        Ok(self
-            .nearby_passable_cell(
-                (i32::from(target.0), i32::from(target.1)),
-                NearbyArgs {
-                    check_height: true,
-                    require_burrowable,
-                    target_cell: Some(current),
-                    ..NearbyArgs::plain(
-                        PassabilityArgs {
-                            speed_type: object.speed_type,
-                            required_zone_id,
-                            movement_zone: zone,
-                            bridge_aware_zone: actor.on_bridge(),
-                        },
-                        NearbyFootprint::SINGLE,
-                    )
-                },
-            )
-            .filter(|cell| *cell != (0, 0))
-            .map(|cell| (cell.0 as i16, cell.1 as i16)))
-    }
-
-    /// `PathfinderClass::EstimateZoneCost` 0x42D170, shared by Find_Path and
-    /// Approach_Target. Those callers pass a Foot and movement override-1,
-    /// so its type supplies the movement row. Unit746000 instead requests
-    /// Normal explicitly. The caller owns its cost limit.
-    ///
-    /// The two CellStruct arguments and bridge booleans are already copied
-    /// inputs. The body retains both GetCell results before projecting either
-    /// one through 583180, preserving real aliases and shared-Dummy ordering.
-    /// Evidence: tools/spatial_oracle/fv_cell_attack/{pursuit,zone_cost}.json.
-    /// No RNG, timer, destination or detach effect belongs to this function.
-    pub(crate) fn estimate_zone_cost(
-        &self,
-        id: u64,
-        start: (i16, i16),
-        goal: (i16, i16),
-        start_bridge: bool,
-        goal_bridge: bool,
-        rules: &RuleSet,
-    ) -> Result<i32, String> {
-        self.estimate_zone_cost_in_query(
+        let goal = find_path_goal_for_answer(
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            &self.substrate.occupancy,
+            &self.substrate.raw_cell_occupation,
+            &self.substrate.entities,
+            &mut self.substrate.call_follow_ups,
+            &self.substrate.voxel_anims,
+            &self.interner,
+            &self.terrain_objects,
+            &self.session,
+            &self.house_alliances,
+            &*self.team_script_vm,
+            &self.houses,
+            self.map.zone_grid.as_ref(),
+            self.map.path_grid.as_deref(),
+            self.map.resolved_terrain.as_ref(),
+            self.map.overlay_grid.as_ref(),
             id,
             destination,
             answer,
@@ -3372,52 +3162,6 @@ mod tests {
     /// table rather than producing a search row. VERA has no
     /// native answer to reproduce, so FNPC treats that as finding no cell and
     /// Find_Path's redirect continues instead of aborting the frame.
-    #[test]
-    fn fnpc_treats_an_invalid_movement_zone_as_no_nearby_cell() {
-        let (mut sim, rules, _registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
-            "[VehicleTypes]\n0=SAPCX\n[SAPCX]\nStrength=100\nSpeed=6\nSpeedType=Track\nMovementZone=Subterrannean\nLocomotor={4A582743-9839-11D1-B709-00A024DDAFD1}\n",
-        );
-        let id = sim
-            .spawn_object("SAPCX", "Americans", 3, 3, 0, &rules)
-            .unwrap();
-        // 10 cells east and 7 south is beyond CloseEnough, so the code-6 arm
-        // reaches FNPC.
-        let destination = DriveCoord::cell(13, 10, 0);
-        let answer = sim.find_path_redirect(id, destination, 6, &rules);
-        assert!(
-            answer.is_ok(),
-            "an invalid MovementZone must not abort Find_Path: {answer:?}"
-        );
-        assert_eq!(
-            answer.unwrap(),
-            None,
-            "FNPC's no-cell answer keeps the original target"
-        );
-        let request = FootPathRequest::track(
-            &sim.substrate.entities,
-            id,
-            destination,
-            0,
-            sim.playfield_bounds(),
-        )
-        .expect("track request");
-        let found = sim.foot_find_path(
-            &request,
-            &rules,
-            None,
-            &mut crate::sim::world::FrameEffects::default(),
-        );
-        assert!(
-            found.is_ok(),
-            "an invalid MovementZone must not abort foot_find_path: {found:?}"
-        );
-    }
-
-    /// `AStar @ 0x0042CAD6` takes the zone hierarchy only for a mover in the
-    /// playfield (Techno+0x3D5), which the Foot search snapshots with its
-    /// request. With the zones split between start and goal, a mover outside
-    /// the playfield still finds the flat route; an ordinary mover inside is refused.
-    /// `IsTrain` (0x0042CACC) bypasses the zone refusal even inside.
     #[test]
     fn fnpc_treats_an_invalid_movement_zone_as_no_nearby_cell() {
         let (mut sim, rules, _registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(

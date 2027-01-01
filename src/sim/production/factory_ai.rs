@@ -512,23 +512,123 @@ fn start_factory(
         );
         return;
     };
-    // Both NP generations gate at the fetched type before naval admission:
-    // #359 C335A0 reads AIBuildLimit; legacy ext173 C2D15A/C2CF67 uses
-    // BuildLimit when EnableAIBuildLimitation is set. Both constraints apply
-    // when a ruleset explicitly combines the compatibility keys.
-    if rules.npatch()
-        && (ai_build_limit_blocks(sim, rules, owner, object, object.aibuild_limit)
-            || rules.general.enable_ai_build_limitation
-                && ai_build_limit_blocks(sim, rules, owner, object, object.build_limit))
+    let category = production_category_for_object(object);
+    if player_rules
+        && sim
+            .production
+            .factories()
+            .view(owner, category)
+            .is_some_and(|f| f.object.is_some())
     {
-        clear_aibuild_limit_choice(sim, owner, object, rules.npatch());
+        return;
+    }
+    // A capture can satisfy a queued choice before the yard starts work.
+    if object.category == ObjectCategory::Building
+        && ai_base_building::redundant_tech(
+            &sim.substrate,
+            &sim.interner,
+            &sim.houses[&owner],
+            rules,
+            owner,
+            object,
+        )
+    {
+        clear_rejected_choice(&mut sim.houses, owner, object, rules.npatch());
+        return;
+    }
+    if player_rules {
+        let producer = super::can_build::player_factory_for_new_order(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            rules,
+            owner,
+            object,
+        );
+        if producer.is_none() {
+            clear_rejected_choice(&mut sim.houses, owner, object, rules.npatch());
+        } else if producer == Some(building)
+            && let Some(selection) = ProductionSelection::for_type(rules, object)
+        {
+            if super::enqueue_selected(sim, rules, owner, selection, effects, false).is_ok() {
+                sim.production
+                    .edit_factories()
+                    .mark_commander_order(owner, category);
+            } else if let Some(kind) =
+                UnitChoiceKind::of(object.category, object.naval, rules.npatch())
+            {
+                sim.computer_production(rules, owner, Some(kind), |sim| {
+                    crate::sim::ai_unit_choice::advance_refused_choice(
+                        &sim.substrate.entities,
+                        &sim.interner,
+                        &sim.type_tech_levels,
+                        &sim.production,
+                        &sim.session,
+                        &sim.debug_tools,
+                        &mut sim.scenario_rng,
+                        &mut sim.houses,
+                        &sim.trigger_runtime,
+                        &sim.ext_modules,
+                        rules,
+                        owner,
+                        kind,
+                    );
+                });
+            } else {
+                let node = ai_base_building::find_node(
+                    &sim.substrate,
+                    &sim.interner,
+                    &sim.session,
+                    &mut sim.houses,
+                    sim.map.overlay_grid.as_ref(),
+                    rules,
+                    owner,
+                    object.base_plan_type_index,
+                    Some(rules.overlay_registry()),
+                );
+                if let Some(house) = sim.houses.get_mut(&owner) {
+                    house.ai_production_mut().clear_building_choice();
+                    if let Some(index) = node {
+                        house.base_plan_mut().move_to_end(index);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // A legacy building-owned factory can start a retained choice without
+    // calling CanBuild again.
+    if super::can_build::brutal_vera_bans_civilian(
+        &sim.houses,
+        sim.session.rule_policy(),
+        owner,
+        object,
+    )
+        || npatch_ai_limit_reached(&sim.interner, &sim.houses, rules, owner, object)
+    {
+        clear_rejected_choice(&mut sim.houses, owner, object, rules.npatch());
+        ai_observation::record_transition_scoped(
+            owner,
+            "production",
+            building as i64,
+            "rejected_by_rule",
+            sim.interner.get(&object.id),
+            building as i64,
+            i64::from(factory_rtti),
+            0,
+        );
         return;
     }
     // NPSE 2.0 Factory_AI C2F07C..C2F11F reserves the fetched type's
     // class before naval admission, allocation and construction. The House
     // owner retains failed-start/expired reservations until a native release.
-    if rules.npatch()
-        && rules.general.disable_parallel_ai_queues
+    if rules.general.disable_parallel_ai_queues
         && !sim.houses.get_mut(&owner).is_some_and(|house| {
             house
                 .ai_production_mut()
@@ -785,17 +885,18 @@ fn ai_build_limit_blocks(
 /// (`0xC3371C`), `+0x5654` infantry (`0xC3360C`), `+0x5658` aircraft, and for
 /// a unit `+0x5650` or the naval queue's `+0x16130` by `UnitType+0xCCE`
 /// (`0xC33570..0xC33592`, NPSE 2.0; legacy ext173 C2D039 uses +160F8).
-/// A capped building is cleared too, and
-/// its plan node stays unsatisfied, so `choose_building` returns the same
-/// type: that is the manual's warning (`AI克隆生产`) that a building at its
-/// limit leaves the computer unable to build anything, not a recovery.
-fn clear_aibuild_limit_choice(
-    sim: &mut Simulation,
+/// A capped building consumes its building-queue head, which is the stock
+/// clear when the structure queue is off, and its plan node stays
+/// unsatisfied, so `choose_building` can return the same type again: that is
+/// the manual's warning (`AI克隆生产`) that a building at its limit leaves the
+/// computer unable to build anything, not a recovery.
+fn clear_rejected_choice(
+    houses: &mut Houses,
     owner: InternedId,
     object: &ObjectType,
     npatch: bool,
 ) {
-    let Some(house) = sim.houses.get_mut(&owner) else {
+    let Some(house) = houses.get_mut(&owner) else {
         return;
     };
     match UnitChoiceKind::of(object.category, object.naval, npatch) {

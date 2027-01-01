@@ -160,50 +160,28 @@ pub(crate) fn object_ai_sounds(
     if ambient.is_none() && !object_custom_sounds.contains_key(&id) {
         return;
     }
-
-    /// Execute98 at6DE7A5..6DE842 scans waypoint slots in order, retaining at
-    /// most 400 nonempty pairs. VERA's extended slots follow the stock range.
-    /// The signed Scenario range request runs even for no candidates, and a
-    /// singleton consumes no draw. Cell642740 uses Z=0 and Voc750E20 receives
-    /// flags0.
-    pub(crate) fn trigger_play_sound_at_random_waypoint(
-        &mut self,
-        sound: Option<&SoundReference>,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) -> bool {
-        // Ares 3.0 TActionClass_PlayAudioAtRandomWP (10039B60, hook 0x6E1780,
-        // #1004906) replaces the scan: every defined slot is a candidate,
-        // without the 400 cap, and no candidate means no draw and no sound.
-        let ares = rules.ares();
-        let limit = if ares { usize::MAX } else { 400 };
-        let candidates: Vec<_> = self.session.defined_waypoint_cells().take(limit).collect();
-        if ares && candidates.is_empty() {
-            return true;
-        }
-        let selected = self
-            .scenario_rng
-            .next_range_i32_inclusive(0, candidates.len() as i32 - 1);
-        let cell = if candidates.is_empty() && selected == 0 {
-            //4068F0 initializes the original100 CellStruct scratch entries.
-            (0, 0)
-        } else if let Some(cell) = usize::try_from(selected)
-            .ok()
-            .and_then(|index| candidates.get(index))
-        {
-            *cell
-        } else {
-            //RESIDUAL: no-waypoint result-1 reads before native's scratch
-            //array. Keep the real RNG request and Execute's unconditional
-            //AL1 (6DE836), while skipping audio with an undefined coordinate.
-            //A Vec also avoids native stack corruption when its
-            //400-entry admission exceeds that100-entry scratch allocation.
-            return true;
-        };
-        let coordinate = crate::sim::cell_kernel::cell_center(
-            crate::sim::cell_kernel::CellCoordinate {
-                x: i32::from(cell.0),
-                y: i32::from(cell.1),
+    let Some(world) = object_sound_location(entities, terrain_objects, id) else {
+        return;
+    };
+    if let Some(sound_id) = ambient {
+        sounds.emit(SimSoundEvent::AnimationStarted {
+            anim_id: ambient_sound_owner(id),
+            sound_id: rules.sound_name(sound_id),
+            world,
+        });
+        effects.flush_sound(
+            || {
+                client_world(
+                    session,
+                    interner,
+                    houses,
+                    alliances,
+                    fog,
+                    terrain,
+                    entities,
+                    &*sounds,
+                    super_weapons,
+                )
             },
             rules,
         );

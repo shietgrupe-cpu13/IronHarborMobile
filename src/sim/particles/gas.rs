@@ -6,11 +6,11 @@
 //! Move/destruction walk includes those new births, as the original does.
 
 use super::Particle;
-use super::spark::{SparkMotionStep, resolve_collision};
 use super::spark_world::{SparkCollisionWorld, SparkWorldError, constructor_ground_height};
 use super::system_ai::SparkSystemTickError;
 use super::wind::{GAS_WIND_DX, GAS_WIND_DY};
-use crate::rules::particle_type::{ParticleBehavesLike, ParticleTypeId};
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
+use crate::rules::particle_type::{ParticleBehavesLike, ParticleType, ParticleTypeId};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::{
     EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags, TerrainDamageEvent,
@@ -72,6 +72,88 @@ pub(crate) fn initialize_gas_cloud_system(
     Some(id)
 }
 
+/// ParticleSystem62E430: construct the explicit ParticleType and append.
+/// +C4 is DynamicVector capacity, not ParticleSystemType.ParticleCap.
+///
+/// RESIDUAL: gamemd's gas spawners (`0x00425032`, `0x00518416`,
+/// `0x005185AD`, `0x0074D0EF`) pass the cloud global `0x00A8ED78` to
+/// `0x0062E430` with no null test, so once the cloud has retired the next
+/// gas particle crashes gamemd at `0x0062E462`. VERA builds a new cloud
+/// instead. The cloud retires only if a mod or map gives `[GasCloudSys]` a
+/// `Lifetime=`; retail leaves it at -1, so stock play never gets here.
+pub(crate) fn spawn_gas_particle(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    terrain_objects: &mut TerrainObjectStore,
+    rng: &mut SimRng,
+    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    projectiles: &mut ProjectileStore,
+    terrain: Option<&ResolvedTerrainGrid>,
+    alpha_shapes: &mut AlphaShapes,
+    kind: ParticleTypeId,
+    coords: IVec3,
+    rules: &RuleSet,
+) -> Option<u64> {
+    let system = initialize_gas_cloud_system(
+        &mut *substrate,
+        interner,
+        &mut *terrain_objects,
+        &mut *native_unique_ids_slot,
+        &mut *lifecycle_test_events,
+        &mut *projectiles,
+        terrain,
+        &mut *alpha_shapes,
+        rules,
+    )?;
+    let particle = Particle::new(
+        kind,
+        coords,
+        IVec3::ZERO,
+        rules,
+        substrate,
+        rng,
+        native_unique_ids_slot,
+        terrain,
+        alpha_shapes,
+    );
+    let id = particle.stable_id();
+    substrate
+        .particle_systems
+        .get_mut(system)?
+        .particles
+        .push(particle);
+    Some(id)
+}
+
+/// Set the `GasDrift` words of a just-spawned gas particle. The gas AI consumes
+/// these instead of the constructor's random Spark-style drift. Native stores
+/// them through a `ParticleClass*` returned by `Spawn_Particle`; VERA keeps the
+/// same particle in the shared GasCloudSys and finds its id here.
+pub(crate) fn set_gas_drift(
+    substrate: &mut ObjectSubstrate,
+    particle_id: u64,
+    drift: [i32; 3],
+) -> bool {
+    for system in substrate.particle_systems.systems.values_mut() {
+        if let Some(particle) = system
+            .particles
+            .iter_mut()
+            .find(|particle| particle.stable_id == particle_id)
+        {
+            particle.drift_x = drift[0];
+            particle.drift_y = drift[1];
+            particle.drift_z = drift[2];
+            return true;
+        }
+    }
+    false
+}
+
+mod flight;
+
+/// Callbacks retain the system and can append new particles. The original
+/// walk is the only order in which the random stream and damage advance.
 pub(super) fn tick_system(
     sim: &mut Simulation,
     rules: &RuleSet,
@@ -83,14 +165,48 @@ pub(super) fn tick_system(
         return;
     };
     let (owner_house, owner_entity) = (sys.owner_house, sys.owner_entity);
-    let Some(walk) = sim
-        .substrate
-        .particle_systems
-        .take_reverse_walk(system, |_| true)
-    else {
+    let frame = sim.session.binary_frame();
+    let mut flight = if batch {
+        flight::Batch::plan(
+            &sys.particles,
+            &sim.substrate.occupancy,
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            frame,
+            rules,
+        )
+    } else {
+        None
+    };
+    let Some(walk) = sim.substrate.particle_systems.take_walk(system, |_| true) else {
         return;
     };
-    for &(index, id) in &walk {
+    let mut remaining = walk.as_slice();
+    while !remaining.is_empty() {
+        // Process a whole uninterrupted run in its own storage. A hit,
+        // mixed child or refused query hands control back to the world
+        // before any further draws. A callback can change the next slot.
+        if batch
+            && (frame & 1 != 0 || flight.is_some())
+            && let Some((cloud, rng)) = sim
+                .substrate
+                .particle_systems
+                .system_and_rng_mut(system, &mut sim.scenario_rng)
+        {
+            advance_local(
+                &mut cloud.particles,
+                &mut remaining,
+                flight.as_ref(),
+                rng,
+                frame,
+                rules,
+            );
+        }
+        let Some((&id, rest)) = remaining.split_last() else {
+            break;
+        };
+        let index = rest.len();
+        remaining = rest;
         let Some(mut p) = sim.particle_systems().particle_for_tick(system, index, id) else {
             continue;
         };
@@ -140,49 +256,73 @@ pub(super) fn tick_system(
         }
     }
     sim.substrate.particle_systems.return_walk(walk);
-    let Some(walk) = sim
-        .substrate
-        .particle_systems
-        .take_reverse_walk(system, |_| true)
+    // The Move and destroy walk takes in the births the AI walk appended.
+    if batch
+        && let Some(cloud) = sim.substrate.particle_systems.get_mut(system)
+        && let Some(expired) =
+            cloud.advance_cloud_positions(sim.map.resolved_terrain.as_ref(), frame, rules)
+    {
+        for parent in expired.into_iter().rev() {
+            spawn_successor(
+                &mut sim.substrate,
+                &mut sim.scenario_rng,
+                &mut sim.native_unique_ids,
+                sim.map.resolved_terrain.as_ref(),
+                &mut sim.alpha_shapes,
+                rules,
+                system,
+                &parent,
+            );
+            retire_particle(
+                &mut sim.substrate.call_follow_ups,
+                &mut sim.substrate.particle_systems,
+                parent,
+            );
+            sim.apply_call_follow_ups(rules, &mut crate::sim::world::FrameEffects::default());
+        }
+        return;
+    }
+    let Some(count) = sim
+        .particle_systems()
+        .get(system)
+        .map(|sys| sys.particles.len())
     else {
         return;
     };
-    for &(index, id) in &walk {
-        let Some(mut p) = sim.particle_systems().particle_for_tick(system, index, id) else {
-            continue;
-        };
-        if p.marked_for_deletion {
-            let pt = rules.particle_type(p.type_id);
-            if let Some(next) = pt.next_particle {
-                let coords = offset(p.coords, pt.next_particle_offset);
-                let mut child = Particle::new(next, coords, IVec3::ZERO, rules, sim);
-                //62E7EB..62E811 copies E4 and C0/C4/C8, not translucency
-                //or CC/D0/D4. The constructor still takes its lifetime draw.
-                child.velocity = p.velocity;
-                [child.drift_x, child.drift_y, child.drift_z] = [p.drift_x, p.drift_y, p.drift_z];
-                sim.substrate
-                    .particle_systems
-                    .get_mut(system)
-                    .unwrap()
-                    .particles
-                    .push(child);
-            }
-            let parent = sim
-                .substrate
-                .particle_systems
-                .get_mut(system)
-                .and_then(|sys| sys.remove_expired_child(id));
-            if let Some(parent) = parent {
-                sim.retire_particle(parent, rules);
-            }
-        } else {
-            super::system_ai::move_dispatch(&mut p, sim, rules);
-            sim.substrate
-                .particle_systems
-                .commit_particle_tick(system, index, p);
+    let mut index = count;
+    while let Some(p) = super::system_ai::next_marked_child(
+        &mut sim.substrate.particle_systems,
+        sim.map.resolved_terrain.as_ref(),
+        &sim.map.shared_cell_dummy,
+        sim.session.binary_frame(),
+        rules,
+        system,
+        &mut index,
+    ) {
+        spawn_successor(
+            &mut sim.substrate,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            sim.map.resolved_terrain.as_ref(),
+            &mut sim.alpha_shapes,
+            rules,
+            system,
+            &p,
+        );
+        let parent = sim
+            .substrate
+            .particle_systems
+            .get_mut(system)
+            .and_then(|sys| sys.remove_expired_child(p.stable_id()));
+        if let Some(parent) = parent {
+            retire_particle(
+                &mut sim.substrate.call_follow_ups,
+                &mut sim.substrate.particle_systems,
+                parent,
+            );
+            sim.apply_call_follow_ups(rules, &mut crate::sim::world::FrameEffects::default());
         }
     }
-    sim.substrate.particle_systems.return_walk(walk);
 }
 
 fn spawn_successor(

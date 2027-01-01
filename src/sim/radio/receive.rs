@@ -732,9 +732,7 @@ pub(crate) fn can_load(
     // building therefore takes only an admitted infantryman; a vehicle is
     // not a vat customer and must be refused (issue: tanks were recycled).
     if building_type.grinding
-        || (rules.ra2()
-            && building_type.cloning
-            && unit.category() == EntityCategory::Infantry)
+        || (rules.ra2() && building_type.cloning && unit.category().is_infantry())
     {
         return CanLoad::Answer(RadioResponse::Roger);
     }

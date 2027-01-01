@@ -274,40 +274,26 @@ fn a_v1_header_with_capability_lists_without_reading_body_as_build_version() {
 
 #[test]
 fn snapshot_capability_rejects_foreign_mode_before_body_decode() {
-    let mut header = GameSnapshotHeader {
-        product_magic: SNAPSHOT_PRODUCT_MAGIC,
-        envelope_version: SNAPSHOT_ENVELOPE_VERSION,
-        layout: snapshot_layout(),
-        description: "synthetic".to_owned(),
-        map_hash: 0,
-        rules_hash: 0,
-        tick: 0,
-        save_timestamp: 0,
-        map_name: "OFFICIAL.MAP".to_owned(),
-        compatibility: RulesCompatibility::default(),
-    };
+    let bytes = GameSnapshot::save_validated(&Simulation::new(), 0, 0, "synthetic", 0);
+    let mut header = GameSnapshot::read_header(&bytes).unwrap();
     // Flip every capability bit: the result is a foreign mode for any build.
-    // No build records the Ares bit any more, so it flips to set.
-    header.compatibility = RulesCompatibility::from_capabilities(
-        true,
-        !crate::rules::PHOBOS_ENABLED,
-        true,
-        !crate::rules::VERAX_ENABLED,
-        !crate::rules::NPBUG_ENABLED,
-    );
+    // No build records the Ares, NPatch or retired VeraX bits any more, so
+    // those flip to set.
+    header.compatibility =
+        RulesCompatibility::from_capabilities(true, !crate::rules::PHOBOS_ENABLED, true, true);
     // A complete header with no body proves capability admission runs before
     // Simulation deserialization, even without bound scenario resources.
     let bytes = save_codec::serialize(&header).unwrap();
-    assert!(matches!(
+    for result in [
         GameSnapshot::load(&bytes),
-        Err(SnapshotError::CapabilityMismatch { expected, found })
-            if expected == RulesCompatibility::default() && found == header.compatibility
-    ));
-    assert!(matches!(
         GameSnapshot::load_with_resources(&bytes),
-        Err(SnapshotError::CapabilityMismatch { expected, found })
-            if expected == RulesCompatibility::default() && found == header.compatibility
-    ));
+    ] {
+        assert!(matches!(
+            result,
+            Err(SnapshotError::CapabilityMismatch { expected, found })
+                if expected == RulesCompatibility::default() && found == header.compatibility
+        ));
+    }
     let metadata = GameSnapshot::read_metadata(&bytes).unwrap();
     assert_eq!(metadata.compatibility, header.compatibility);
     assert!(!metadata.is_compatible());

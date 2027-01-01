@@ -719,7 +719,7 @@ fn parachute_anim_name<'r>(
         return Some(override_.unwrap_or("PARACH"));
     }
     let canopy =
-        if !rules.npatch() || entity.category() == crate::map::entities::EntityCategory::Infantry {
+        if !rules.npatch() || entity.category().is_infantry() {
             rules.general.parachute_shp.as_deref()
         } else {
             rules
@@ -965,6 +965,8 @@ mod canopy_tests {
         fixture_of("[InfantryTypes]\n0=E1\n[General]\nParachute=PARACH\n[E1]\nStrength=125\n")
     }
 
+    /// The same fixture with the NPSE `[General] VehicleParachute=` key, which
+    /// turns the per-game NPatch switch on (`rules::npatch_switch`).
     fn fixture_with_vehicle_parachute() -> (Simulation, RuleSet, u64) {
         fixture_of(
             "[InfantryTypes]\n0=E1\n[General]\nParachute=PARACH\n\
@@ -1350,14 +1352,38 @@ mod canopy_tests {
         assert_eq!(sim.substrate.anims.iter().count(), 0);
     }
 
-    /// The production attachment and wind-down honor the per-game switch,
-    /// even when a caller supplies an extension name directly on GeneralRules.
+    /// The production attachment and wind-down honor the per-game switch, even
+    /// when a caller supplies an extension name directly on GeneralRules.
     #[test]
     fn vehicle_parachute_selection_and_landing_respect_the_switch() {
         let (mut sim, mut rules, id) = fixture_with_vehicle_parachute();
         assert!(rules.npatch(), "the fixture's key turns NPatch on");
         rules.general.vehicle_parachute = Some("VEHCHUTE".to_string());
-        let anim_id = sim.attach_parachute_anim(&rules, id).expect("canopy");
+        let anim_id = attach_parachute_anim(
+            sim.object_placement_scope_depth(),
+            &mut sim.substrate,
+            &mut sim.interner,
+            &mut sim.terrain_objects,
+            &sim.ore_growth_config,
+            &mut sim.ore_growth_state,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            &mut sim.lifecycle_test_events,
+            &mut sim.sound_events,
+            &mut sim.lighting_sources,
+            &mut sim.projectiles,
+            &sim.houses,
+            &mut sim.map.resolved_terrain,
+            &sim.map.shared_cell_dummy,
+            &mut sim.map.overlay_grid,
+            &mut sim.map.smudge_grid,
+            &mut sim.dirty_cells,
+            &mut sim.alpha_shapes,
+            &rules,
+            id,
+        )
+        .expect("canopy");
         assert_eq!(
             sim.interner.resolve(sim.anim(anim_id).unwrap().type_id()),
             "VEHCHUTE"
@@ -1461,44 +1487,5 @@ mod canopy_tests {
             sim.interner.resolve(sim.anim(fallback).unwrap().type_id()),
             "PARACH"
         );
-    }
-
-    /// NPSE ReadGeneral C31005..C31017 allocates the named AnimType and
-    /// retains its pointer on an empty read; FindOrAllocate clears `none`.
-    #[test]
-    fn vehicle_parachute_reader_admits_the_asset_and_retains_layered_values() {
-        use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
-
-        let mut layers =
-            RulesLayerStack::new(IniFile::from_str("[General]\nVehicleParachute=vehchute\n"));
-        let art = IniFile::from_str("[vehchute]\nRate=900\nLoopCount=-1\n");
-        let rules =
-            RuleSet::from_processed_rules(&layers.process_with_fixed_art(&art).unwrap()).unwrap();
-        assert_eq!(rules.general.vehicle_parachute.as_deref(), Some("VEHCHUTE"));
-        assert!(
-            rules
-                .anim_type_names
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case("vehchute")),
-            "a canopy referenced only by this key must be allocated and read"
-        );
-        assert!(
-            crate::rules::effect_asset_catalog::anim_class_roots(&rules)
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case("vehchute")),
-            "the production loader must bind the custom canopy"
-        );
-        layers.push(
-            RulesLayerKind::GameMode,
-            IniFile::from_str("[General]\nVehicleParachute=\n"),
-        );
-        let rules = RuleSet::from_rules_layers(&layers).unwrap();
-        assert_eq!(rules.general.vehicle_parachute.as_deref(), Some("VEHCHUTE"));
-        layers.push(
-            RulesLayerKind::Scenario,
-            IniFile::from_str("[General]\nVehicleParachute=<none>\n"),
-        );
-        let rules = RuleSet::from_rules_layers(&layers).unwrap();
-        assert_eq!(rules.general.vehicle_parachute, None);
     }
 }

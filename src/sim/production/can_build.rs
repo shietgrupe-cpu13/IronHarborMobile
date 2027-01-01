@@ -1607,14 +1607,60 @@ pub enum AresObjectFactory {
 /// [`AresObjectFactory::Unpowered`], and the first powered one or the
 /// primary answers.
 pub fn ares_object_factory(sim: &Simulation, rules: &RuleSet, object_id: u64) -> AresObjectFactory {
-    let Some(object) = sim.entities().get(object_id) else {
+    ares_factory_for_product(
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.production,
+        &sim.session,
+        &sim.debug_tools,
+        &sim.houses,
+        &sim.trigger_runtime,
+        &sim.ext_modules,
+        rules,
+        object_id,
+    )
+}
+
+/// The factory a ready cameo's click places `held` from: the product's
+/// `ObjectClass::FindFactory(0, 0)` (`0x005F5C20`, called at `0x006AB31A`),
+/// or with Ares `HouseExt::FindFactory(owner, type, 0, 1, 0, 1)`
+/// (SidebarClass_ProcessCameoClick_Power, Ares.dll `10025170`, hook
+/// `0x006AB312`). None where Ares ends the click because only factories
+/// without power fit (`0x006AB95A`): no abandon and no EVA follow.
+pub fn ready_cameo_factory(sim: &Simulation, rules: &RuleSet, held: u64) -> Option<Option<u64>> {
+    sim.ready_product_factory(rules, held)
+}
+
+fn ares_factory_for_product(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
+    rules: &RuleSet,
+    object_id: u64,
+) -> AresObjectFactory {
+    let Some(object) = entities.get(object_id) else {
         return AresObjectFactory::Missing;
     };
-    let Some(object_type) = sim.entity_object_type(object, rules) else {
+    let Some(object_type) = entity_object_type(interner, object, rules) else {
         return AresObjectFactory::Missing;
     };
     match query_factory(
-        sim,
+        entities,
+        interner,
+        type_tech_levels,
+        production,
+        session,
+        debug_tools,
+        houses,
+        triggers,
+        ext_modules,
         rules,
         object.owner(),
         object_type,
@@ -1626,6 +1672,55 @@ pub fn ares_object_factory(sim: &Simulation, rules: &RuleSet, object_id: u64) ->
         FactorySearch::Online(id) | FactorySearch::Primary(id) => AresObjectFactory::Found(id),
         FactorySearch::Offline => AresObjectFactory::Unpowered,
         FactorySearch::Missing | FactorySearch::BuildLimitRefused => AresObjectFactory::Missing,
+    }
+}
+
+fn ready_product_factory(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
+    rules: &RuleSet,
+    held: u64,
+) -> Option<Option<u64>> {
+    if !rules.ares_form() {
+        return Some(object_find_factory(
+            entities,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            houses,
+            triggers,
+            ext_modules,
+            rules,
+            held,
+            false,
+            false,
+        ));
+    }
+    match ares_factory_for_product(
+        entities,
+        interner,
+        type_tech_levels,
+        production,
+        session,
+        debug_tools,
+        houses,
+        triggers,
+        ext_modules,
+        rules,
+        held,
+    ) {
+        AresObjectFactory::Unpowered => None,
+        AresObjectFactory::Missing => Some(None),
+        AresObjectFactory::Found(id) => Some(Some(id)),
     }
 }
 

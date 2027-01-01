@@ -595,11 +595,11 @@ pub(crate) fn settle_abandoned(
     // switch is off. Later choice cleanup keeps the Factory's own House.
     if rules.npatch()
         && let Some((owner, category, naval)) = abandoned.entity_id.and_then(|id| {
-            let entity = sim.substrate.entities.get(id)?;
-            let ty = sim.entity_object_type(entity, rules)?;
+            let entity = entities.get(id)?;
+            let ty = entity_object_type(interner, entity, rules)?;
             Some((entity.owner(), ty.category, ty.naval))
         })
-        && let Some(house) = sim.houses.get_mut(&owner)
+        && let Some(house) = houses.get_mut(&owner)
     {
         house.ai_production_mut().release_parallel(category, naval);
     }

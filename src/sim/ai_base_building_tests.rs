@@ -765,8 +765,8 @@ fn brutal_vera_relocates_a_reserved_building_site_outside_the_players_build_area
 /// NPSE gives a naval producer its own vehicle choice: `0x4FBDAF -> 0xC2F130`
 /// reads `House+0x16130` while the producing building is `Naval=`, and
 /// `House+0x5650` otherwise. A stock game has no naval slot and keeps reading
-/// the war factory's pick. `DisableParallelAIQueues=no` turns NPatch on for
-/// this fixture.
+/// the war factory's pick. `DisableParallelAIQueues=no` is the NPatch key that
+/// turns the `npatch_switch` on for this fixture.
 #[test]
 fn a_naval_producer_reads_its_own_vehicle_choice() {
     // `FactoryType::for_production_rtti`: 1 and 40 are the unit factory RTTIs.

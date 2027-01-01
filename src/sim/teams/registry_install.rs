@@ -1,7 +1,5 @@
 //! Scenario-boundary resolution for ordered Team AI definitions.
 
-use std::collections::BTreeMap;
-
 use crate::map::waypoints::decode_waypoint_token;
 use crate::rules::locomotor_type::MovementZone;
 use crate::rules::object_type::ObjectCategory;

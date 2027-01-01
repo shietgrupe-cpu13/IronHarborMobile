@@ -170,9 +170,8 @@ fn score_stats_count_a_house_twenty_victim_as_a_kill_not_a_loss() {
     insert_entity(&mut sim, 1, EntityCategory::Unit);
     sim.substrate
         .entities
-        .get_mut(1)
+        .health_mut_for_test(1)
         .unwrap()
-        .health
         .set_for_test(0);
     sim.record_the_kill(
         1,

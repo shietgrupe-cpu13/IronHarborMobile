@@ -1,9 +1,33 @@
 //! Single-threaded wasm execution of the existing independent work items.
-/// Apply `work` to every item and return the results in item order.
 pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     items.iter().map(work).collect()
 }
-pub(crate) fn map_in_order_then_filter_map_indices<T: Sync, A: Send, B: Send>(
+
+/// Give each worker exclusive access to an item. Collect in input order.
+pub fn map_mut<T: Send, R: Send>(items: &mut [T], work: impl Fn(&mut T) -> R + Sync) -> Vec<R> {
+    items.iter_mut().map(&work).collect()
+}
+
+/// Reuse both columns and fill them in the same order.
+pub fn map_pairs<T: Sync, A: Send, B: Send>(
+    items: &[T],
+    mut columns: (Vec<A>, Vec<B>),
+    work: impl Fn(&T) -> (A, B) + Sync,
+) -> (Vec<A>, Vec<B>) {
+    columns.0.clear();
+    columns.1.clear();
+    columns.extend(items.iter().map(work));
+    columns
+}
+
+/// Each key includes the final tie breaker, so the order is total.
+pub fn extend_sorted<K: Ord + Send>(out: &mut Vec<K>, len: usize, key: impl Fn(usize) -> K + Sync) {
+    let first = out.len();
+    out.extend((0..len).map(key));
+    out[first..].sort_unstable();
+}
+
+pub fn map_in_order_then_filter_map_indices<T: Sync, A: Send, B: Send>(
     items: &[T],
     work: impl Fn(usize, &T) -> A + Sync,
     len: usize,
@@ -94,12 +118,15 @@ mod tests {
         assert_eq!(pool_threads(), 1);
         let input = [7, 1, 9, 0, 4];
         assert_eq!(map(&input, |x| x * x), native::map(&input, |x| x * x));
-        let joined = |index: usize, x: &i32| x * 10 + index as i32;
+        let split = |&x: &i32| (x * x, x % 2 == 0);
+        let previous = (vec![-1; 16], vec![false; 32]);
+        let storage = (previous.0.as_ptr(), previous.1.as_ptr());
+        let native = native::map_pairs(&input, previous, split);
+        assert_eq!((native.0.as_ptr(), native.1.as_ptr()), storage);
+        assert_eq!(native.0, [49, 1, 81, 0, 16]);
         assert_eq!(
-            map_in_order_then_filter_map_indices(&input, joined, 17, |x| (x % 3 == 0)
-                .then_some(x * 2)),
-            native::map_in_order_then_filter_map_indices(&input, joined, 17, |x| (x % 3 == 0)
-                .then_some(x * 2))
+            map_pairs(&input, (vec![-1; 16], vec![true; 24]), split),
+            native
         );
         for n in [0, 3, 5_000] {
             let key = |i| (i % 7, n - i);

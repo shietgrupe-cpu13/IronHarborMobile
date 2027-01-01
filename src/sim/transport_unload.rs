@@ -2211,7 +2211,20 @@ fn eject_from_aircraft(
         |sim, pax_id, effects| {
             // `0x0041552E`: with the head popped, the aircraft leaves its Cell
             // (`MapClass::Pick_Up`), taking its list entry and raw bit along.
-            sim.foot_pick_up(aircraft_id, rules, overlay_registry, true);
+            foot_pick_up(
+                sim.playfield_bounds(),
+                &mut sim.substrate,
+                &mut sim.lifecycle_test_events,
+                &mut sim.map.zone_grid,
+                &mut sim.map.path_grid,
+                &sim.map.structure_navigation_cells,
+                &mut sim.map.resolved_terrain,
+                &mut sim.map.overlay_grid,
+                aircraft_id,
+                rules,
+                overlay_registry,
+                true,
+            );
             picked_up = true;
             let location = match sim.substrate.entities.get(aircraft_id) {
                 Some(aircraft) => aircraft.position,
@@ -2408,8 +2421,6 @@ fn eject_from_aircraft(
             aircraft_id,
             rules,
             overlay_registry,
-            &mut |_, _| {},
-            effects,
             true,
         );
     }

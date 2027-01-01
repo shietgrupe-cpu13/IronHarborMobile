@@ -39,8 +39,17 @@ fn a_fogged_building_draws_no_spotlight() {
         .building_light
         .light()
         .unwrap();
-    assert_eq!(sim.spotlight_ids().collect::<Vec<_>>(), [id]);
-    sim.set_spotlight_behavior(id, 2);
+    set_spotlight_behavior(
+        &sim.substrate.occupancy,
+        &sim.substrate.entities,
+        &mut sim.substrate.spotlights,
+        &sim.interner,
+        &sim.house_alliances,
+        sim.map.resolved_terrain.as_ref(),
+        &sim.map.shared_cell_dummy,
+        id,
+        2,
+    );
     let (player, other) = (
         sim.interner.intern("Americans"),
         sim.interner.intern("Russians"),

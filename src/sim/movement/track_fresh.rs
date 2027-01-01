@@ -619,33 +619,131 @@ impl Simulation {
         // The pair scopes the entry question to the candidate Cell. When that
         // Cell is not the one the mark holds, nothing reads the unmarked
         // state, so the pair's two Recalcs only round-trip
-        // (`foot_mark_query_scope`).
-        let code = if coord_cell(location) == cell {
-            self.foot_mark_remove(
+        // (`foot_mark_query_lift`, `foot_mark_query_restore`), and when the
+        // owner is alone on a real ground cell with no discovery or raw-plane
+        // difference, lifting and restoring is a pure no-op.
+        let code = if loc_cell == cell {
+            self.foot_mark_remove(id, rules, Some(call.rules.overlay_registry()));
+            let code = track_can_enter(
+                self.playfield_bounds(),
+                self.object_placement_scope_depth(),
+                &self.substrate.occupancy,
+                &self.substrate.raw_cell_occupation,
+                &self.substrate.entities,
+                &self.substrate.slave_managers,
+                &self.interner,
+                &self.terrain_objects,
+                &self.session,
+                &self.debug_tools,
+                &self.fog,
+                &self.house_alliances,
+                &*self.team_script_vm,
+                &self.houses,
+                self.map.resolved_terrain.as_ref(),
+                self.map.overlay_grid.as_ref(),
+                &self.ares_firestorm,
                 id,
                 rules,
-                Some(call.rules.overlay_registry()),
-                &mut call.frame_effects,
-            );
-            let code = self.track_can_enter(id, rules, cell, direction, height)?;
-            self.foot_mark_put(
-                id,
-                rules,
-                Some(call.rules.overlay_registry()),
-                &mut call.frame_effects,
-            );
+                cell,
+                direction,
+                height,
+            )?;
+            self.foot_mark_put(id, rules, Some(call.rules.overlay_registry()));
             code
-        } else {
-            self.foot_mark_query_scope(
+        } else if skip_query_mark && !gate_checked {
+            track_can_enter(
+                self.playfield_bounds(),
+                self.object_placement_scope_depth(),
+                &self.substrate.occupancy,
+                &self.substrate.raw_cell_occupation,
+                &self.substrate.entities,
+                &self.substrate.slave_managers,
+                &self.interner,
+                &self.terrain_objects,
+                &self.session,
+                &self.debug_tools,
+                &self.fog,
+                &self.house_alliances,
+                &*self.team_script_vm,
+                &self.houses,
+                self.map.resolved_terrain.as_ref(),
+                self.map.overlay_grid.as_ref(),
+                &self.ares_firestorm,
                 id,
                 rules,
-                Some(call.rules.overlay_registry()),
-                &mut call.frame_effects,
-                |sim| sim.track_can_enter(id, rules, cell, direction, height),
+                cell,
+                direction,
+                height,
             )?
+        } else {
+            let registry = Some(call.rules.overlay_registry());
+            let marked = foot_mark_query_lift(
+                self.playfield_bounds(),
+                &mut self.substrate,
+                &self.interner,
+                &mut self.lifecycle_test_events,
+                &mut self.map.zone_grid,
+                &mut self.map.path_grid,
+                &self.map.structure_navigation_cells,
+                &mut self.map.resolved_terrain,
+                &mut self.map.overlay_grid,
+                id,
+                rules,
+                registry,
+            );
+            let code = track_can_enter(
+                self.playfield_bounds(),
+                self.object_placement_scope_depth(),
+                &self.substrate.occupancy,
+                &self.substrate.raw_cell_occupation,
+                &self.substrate.entities,
+                &self.substrate.slave_managers,
+                &self.interner,
+                &self.terrain_objects,
+                &self.session,
+                &self.debug_tools,
+                &self.fog,
+                &self.house_alliances,
+                &*self.team_script_vm,
+                &self.houses,
+                self.map.resolved_terrain.as_ref(),
+                self.map.overlay_grid.as_ref(),
+                &self.ares_firestorm,
+                id,
+                rules,
+                cell,
+                direction,
+                height,
+            );
+            foot_mark_query_restore(
+                self.playfield_bounds(),
+                self.object_placement_scope_depth(),
+                &mut self.substrate,
+                &self.interner,
+                &self.session,
+                &self.fog,
+                &mut self.lifecycle_test_events,
+                &mut self.houses,
+                &mut self.map.zone_grid,
+                &mut self.map.path_grid,
+                &self.map.structure_navigation_cells,
+                &mut self.map.resolved_terrain,
+                &mut self.map.overlay_grid,
+                &mut self.power_states,
+                &self.trigger_runtime,
+                id,
+                rules,
+                registry,
+                marked,
+            );
+            code?
         };
-        let object = self.track_object(id, rules)?;
-        let overlay = self.track_overlay(cell);
+        let object = track_object(&self.substrate.entities, &self.interner, id, rules)?;
+        let overlay = track_overlay(
+            self.map.resolved_terrain.as_ref(),
+            self.map.overlay_grid.as_ref(),
+            cell,
+        );
         //4B34D7..4B351D: the train and crusher coercions.
         let code = coerce_entry_code(
             code,
@@ -1180,8 +1278,35 @@ impl Simulation {
         let code = match forced_code {
             Some(code) => code,
             None => {
-                let code = self.track_can_enter(call.id, call.rules, second_cell, second as u8, height2)?;
-                let overlay = self.track_overlay(second_cell);
+                let code = track_can_enter(
+                    self.playfield_bounds(),
+                    self.object_placement_scope_depth(),
+                    &self.substrate.occupancy,
+                    &self.substrate.raw_cell_occupation,
+                    &self.substrate.entities,
+                    &self.substrate.slave_managers,
+                    &self.interner,
+                    &self.terrain_objects,
+                    &self.session,
+                    &self.debug_tools,
+                    &self.fog,
+                    &self.house_alliances,
+                    &*self.team_script_vm,
+                    &self.houses,
+                    self.map.resolved_terrain.as_ref(),
+                    self.map.overlay_grid.as_ref(),
+                    &self.ares_firestorm,
+                    call.id,
+                    call.rules,
+                    second_cell,
+                    second as u8,
+                    height2,
+                )?;
+                let overlay = track_overlay(
+                    self.map.resolved_terrain.as_ref(),
+                    self.map.overlay_grid.as_ref(),
+                    second_cell,
+                );
                 coerce_entry_code(
                     code,
                     object.is_train,
@@ -1450,31 +1575,11 @@ fn track_fresh_finalize(
         );
         return Ok(false);
     }
-
-    /// The live Unit+1AC answer for one candidate, arguments (cell, dir, h, 0, 1).
-    fn track_can_enter(
-        &self,
-        id: u64,
-        rules: &RuleSet,
-        cell: (i16, i16),
-        direction: u8,
-        height: i32,
-    ) -> Result<u8, String> {
-        let terrain = self
-            .resolved_terrain
-            .as_ref()
-            .ok_or("Drive/Ship candidate query requires map cells")?;
-        let native_cell = terrain.native_cell_identity(cell);
-        self.foot_can_enter(
-            id,
-            native_cell,
-            InfantryEntryArgs {
-                direction: i32::from(direction),
-                height,
-                previous_cell: None,
-            },
-            rules,
-        )
+    //4B4716..4B473C: a limbo owner: a live owner drops the head again.
+    if alive
+        && let Some(actor) = substrate.entities.get_mut(id)
+    {
+        clear_track_head(actor);
     }
     substrate.track_finalize_stop(id)
 }

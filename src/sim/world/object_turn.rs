@@ -1752,47 +1752,37 @@ impl Simulation {
         sim.parasite_ai_for_victim(stable_id, rules, overlay_registry, effects);
     }
 
-    /// The start of the live object pass: answer its batched path searches
-    /// (`movement::path_batch`) and target scans (`techno_ai::scan_batch`) as
-    /// one body of work. Both read only the world as the pass finds it, and
-    /// each answer depends on that world alone, so answering them side by
-    /// side changes none. Every thread starts on the searches, the costliest
-    /// first, and goes on to the scans, so the scans do not wait for the
-    /// slowest search.
-    pub(crate) fn answer_batched_work(
-        &mut self,
-        rules: &RuleSet,
-        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-    ) {
-        let scans = self.batched_scans(rules, overlay_registry);
-        let objects = if scans.is_some() {
-            self.batched_scan_objects()
-        } else {
-            0
-        };
-        let answer = |world: &Simulation, index: usize| scans.as_ref()?.answer(world, index);
-        let scanned = match self.answer_batched_path_searches(rules, (objects, &answer)) {
-            Some(scanned) => scanned,
-            // A pass with no search to run answers its scans by themselves.
-            None => {
-                let _area =
-                    crate::sim::frame_profile::area(crate::sim::frame_profile::phase::TARGETING);
-                let world = &*self;
-                crate::sim::parallel::filter_map_indices(objects, |index| answer(world, index))
-            }
-        };
-        if scans.is_some() {
-            self.install_scan_answers(scanned);
-        }
-    }
-
     pub(super) fn advance_live_object_pass(
         &mut self,
         rules: &RuleSet,
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut super::FrameEffects<'_>,
     ) -> Result<LiveObjectPassOutcome, super::FrameAdvanceError> {
-        self.answer_batched_work(rules, overlay_registry);
+        // The pass's key for its turns' own streams, drawn on every frame
+        // alike (`world::turn_streams`, sim-scale).
+        begin_turn_streams(
+            &mut self.scenario_rng,
+            self.turn_streams,
+            self.session.binary_frame(),
+        );
+        self.substrate
+            .occupancy
+            .sync_entity_slots(&self.substrate.entities);
+        self.substrate.occupancy.clear_expired_links();
+        // Bind types and refresh the map before any worker takes a
+        // read-only view. No new names or cell changes land during planning.
+        self.interner.cover_types(rules);
+        if let Some(terrain) = self.map.resolved_terrain.as_mut() {
+            terrain.refresh_hot_cells();
+        }
+        let dummy = crate::sim::world::sim_state_access::effective_shared_cell_dummy(
+            self.map.resolved_terrain.as_ref(),
+            &self.map.shared_cell_dummy,
+        );
+        let mut scratch = self.pass_scratch.0.take().unwrap_or_default();
+        let admission = (self.turn_streams && !self.idle_sleep.check)
+            .then(|| (&dummy, effects.has_sound_boundary()));
+        self.prepare_actor_pass(rules, overlay_registry, admission, &mut scratch.admission);
         let mut object_ctx = techno_ai::ObjectAiCtx {
             effects: effects.reborrow(),
             overlay_registry,

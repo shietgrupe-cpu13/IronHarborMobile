@@ -238,7 +238,8 @@ fn a_saved_state_without_the_naval_slot_loads_as_none() {
 
 /// NPSE 2.0 House Update C33AB0 asks both channels without a shipyard
 /// gate; both calls share the harvester return at C339D0..C33A34. The
-/// fixture's `DisableParallelAIQueues=no` turns the per-game switch on.
+/// fixture's `DisableParallelAIQueues=no` is the NPatch key that turns the
+/// per-game switch on.
 #[test]
 fn naval_choice_runs_the_shared_harvester_branch_without_a_shipyard() {
     use crate::rules::ini_parser::IniFile;

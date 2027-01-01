@@ -4234,7 +4234,7 @@ impl MatchStatistics {
     /// trigger events 15 and 16 read; VERA does not reproduce that write past
     /// the table. Both callers share this mutation.
     pub(crate) fn record_kill(&mut self, category: crate::map::entities::EntityCategory) {
-        let counter = if category == crate::map::entities::EntityCategory::Structure {
+        let counter = if category.is_structure() {
             &mut self.buildings_killed
         } else {
             &mut self.units_killed

@@ -152,10 +152,7 @@ pub use self::can_build::{AresObjectFactory, ares_object_factory, can_select_fac
 pub use self::can_build::same_primary_group;
 pub use self::can_build::{CanBuild, primary_factory_category, ready_cameo_factory};
 pub(crate) use self::can_build::{RequirementStatus, requirements_met};
-pub use self::can_build::{
-    AresObjectFactory, ares_object_factory, can_select_factory_primary, find_factory,
-    object_find_factory,
-};
+pub use self::can_build::{buildable_by_player, owns_prerequisites, prerequisite_on_map};
 pub(crate) use self::can_build::{initialize_factory_primary, toggle_factory_primary};
 pub(crate) use self::factory_ai::{
     detach_all as detach_building_factory, factory_ai, npatch_ai_limit_reached,

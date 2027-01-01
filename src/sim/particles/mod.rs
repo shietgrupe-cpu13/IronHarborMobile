@@ -922,11 +922,17 @@ pub struct ParticleSystemStore {
     /// The shared DeferredDeleteQueue owns ordering until the725C70 drain.
     detached_particles: BTreeMap<u64, DetachedParticle>,
     #[serde(skip)]
-    touched: TouchLogs<{ ParticleTouchReader::COUNT }>,
-    /// Reused reverse-walk buffer for gas and fire ticks. Transient: empty
-    /// between walks, never saved, compared or hashed.
+    links: links::SystemLinks,
+    /// Reused child ids for callbacks that can change the live list.
     #[serde(skip)]
-    walk_scratch: Vec<(usize, u64)>,
+    walk_scratch: Vec<u64>,
+    /// The presentation systems ([`PresentedSystems`]). The by-id reads and
+    /// writes find them; the readers of the shared systems ([`Self::iter`],
+    /// [`Self::len`], [`Self::display_particles`]), the touch log, saves and
+    /// the world hash leave them out. A clone takes them along, so the
+    /// presentation copy draws them.
+    #[serde(skip)]
+    presented: PresentedSystems,
 }
 
 /// VERA-only: the particle systems that change nothing but their own picture
@@ -1559,30 +1565,23 @@ impl ParticleSystemStore {
         id
     }
 
-    /// Copy a system's admitted particles in reverse storage order. Tick
-    /// callbacks may append or remove particles, so callers resolve each
-    /// `(index, id)` against the live store before committing its update.
-    /// Nested walks use a separate buffer while this one is lent out.
-    pub(crate) fn take_reverse_walk(
-        &mut self,
-        system: u64,
-        keep: impl Fn(&Particle) -> bool,
-    ) -> Option<Vec<(usize, u64)>> {
+    /// Capture the original child ids in storage order. A full walk uses
+    /// the index in this list as the first place to look after a callback.
+    /// A filtered cleanup only needs ids. Both visit the newest child first.
+    fn take_walk(&mut self, system: u64, keep: impl Fn(&Particle) -> bool) -> Option<Vec<u64>> {
         let particles = &self.systems.get(&system)?.particles;
         let mut walk = std::mem::take(&mut self.walk_scratch);
         walk.extend(
             particles
                 .iter()
-                .enumerate()
-                .rev()
-                .filter(|(_, particle)| keep(particle))
-                .map(|(index, particle)| (index, particle.stable_id())),
+                .filter(|p| keep(p))
+                .map(Particle::stable_id),
         );
         Some(walk)
     }
 
-    /// Return a completed walk and retain the larger buffer for the next tick.
-    pub(crate) fn return_walk(&mut self, mut walk: Vec<(usize, u64)>) {
+    /// Nested callbacks can borrow another buffer. Retain the larger one.
+    fn return_walk(&mut self, mut walk: Vec<u64>) {
         walk.clear();
         if walk.capacity() > self.walk_scratch.capacity() {
             self.walk_scratch = walk;
@@ -2019,31 +2018,5 @@ mod tests {
         assert_eq!(restored.particles[0].stable_id(), 24);
         assert_eq!(restored.particles[0].native_unique_id(), -25);
         assert_eq!(restored.particles[0].velocity().bits(), 0x4000_0000);
-    }
-
-    #[test]
-    fn reverse_particle_walk_reuses_capacity_and_keeps_reverse_order() {
-        let mut store = ParticleSystemStore::new();
-        let mut system = fake_system(23);
-        for id in [24, 25, 26] {
-            let mut particle = Particle::test_fixture(ParticleTypeId(0), IVec3::ZERO);
-            particle.stable_id = id;
-            system.particles.push(particle);
-        }
-        store.insert(system);
-
-        let walk = store
-            .take_reverse_walk(23, |particle| particle.stable_id() != 25)
-            .expect("system exists");
-        assert_eq!(walk, [(2, 26), (0, 24)]);
-        let capacity = walk.capacity();
-        store.return_walk(walk);
-
-        let walk = store
-            .take_reverse_walk(23, |_| true)
-            .expect("system exists");
-        assert_eq!(walk, [(2, 26), (1, 25), (0, 24)]);
-        assert_eq!(walk.capacity(), capacity);
-        store.return_walk(walk);
     }
 }

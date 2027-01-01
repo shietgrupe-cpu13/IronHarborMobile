@@ -1707,56 +1707,8 @@ impl SimTeamActions for Simulation {
             self.session().waypoint_cell(waypoint).unwrap_or((0, 0)),
         );
         if first {
-            self.team_assign_mission_target(team_id, Some(waypoint_target), rules, effects);
-        }
-        if self.team_script_vm.teams.get(&team_id).is_some_and(|team| {
-            team.focus.is_none()
-                && script_action_at(
-                    self.team_script_vm.scripts.get(&team.script_id),
-                    team.cursor,
-                )
-                .is_some_and(|action| {
-                    crate::map::waypoints::waypoint_slot(action.argument).is_some()
-                })
-        }) {
-            self.team_assign_mission_target(team_id, Some(waypoint_target), rules, effects);
-        }
-        let frame = self.session.binary_frame() as i32;
-        match frame.checked_rem(rules.general.patrol_scan_frames()) {
-            Some(0) => {
-                if let Some(leader) = self.team_leader(team_id, rules) {
-                    let threat = crate::sim::world::direct_greatest_threat(
-                        self,
-                        rules,
-                        registry,
-                        leader,
-                        ScanMission::Guard,
-                    );
-                    let focus = self
-                        .team_script_vm
-                        .teams
-                        .get(&team_id)
-                        .and_then(|team| team.focus);
-                    // Team6ECE1A compares Abstract pointers, including Dummy.
-                    if threat.is_some()
-                        || focus.is_none_or(|focus| {
-                            !NavTargetRef::from(focus.target_kind()).same_pointer(
-                                waypoint_target.target_kind().into(),
-                                self.resolved_terrain.as_ref(),
-                            )
-                        })
-                    {
-                        self.team_assign_mission_target(
-                            team_id,
-                            threat.map(TeamTarget::from),
-                            rules,
-                            effects,
-                        );
-                    }
-                }
-            }
-            Some(_) => {}
-            None => log::error!("Team {team_id} Script16 has an invalid PatrolScan divisor"),
+            self.team_assign_mission_target(team_id, Some(waypoint_target.target_kind()), rules);
+            self.apply_call_follow_ups(rules, effects);
         }
         if self
             .team_script_vm()

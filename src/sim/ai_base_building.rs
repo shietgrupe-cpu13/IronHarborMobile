@@ -611,12 +611,11 @@ pub(crate) fn update_production_choices(
             );
         };
         for &kind in kinds {
-            ai_unit_choice::choose(sim, rules, owner, kind);
-            // NPSE 2.0 House::Update's C33AB0 wrapper (4F90F2/4F9252)
-            // always asks land, then naval. Mode-2 admission below still
-            // reads the original three choices only.
+            choose(kind);
+            // NPSE asks land, then naval. Mode 2 still checks only the
+            // original three choices below.
             if rules.npatch() && kind == UnitChoiceKind::Unit {
-                ai_unit_choice::choose(sim, rules, owner, UnitChoiceKind::NavalUnit);
+                choose(UnitChoiceKind::NavalUnit);
             }
         }
     };

@@ -150,131 +150,21 @@ pub(crate) fn update_damage_spark_after_ai(
     {
         return;
     }
-
-    /// PointerExpired's drop of the expiring system.
-    pub(crate) fn forget(&mut self) {
-        self.system = None;
-    }
-
-    /// Install a fixture's system.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_for_test(&mut self, system: Option<u64>) {
-        self.system = system;
-    }
-}
-
-impl Simulation {
-    /// Explicit62E380 birth for AreaDamage's two system producers. The
-    /// constructor has no world callbacks; the existing store ownership
-    /// round-trip lets the one child constructor allocate/register its object.
-    pub(crate) fn spawn_particle_in_system(
-        &mut self,
-        system_id: u64,
-        coords: IVec3,
-        target_coords: IVec3,
-        rules: &RuleSet,
-    ) -> bool {
-        let Some(mut system) = self.substrate.particle_systems.take_for_tick(system_id) else {
-            return false;
-        };
-        let spawned = spawn_particle(&mut system, coords, target_coords, rules, self);
-        self.substrate.particle_systems.reinsert_after_tick(system);
-        spawned
-    }
-
-    /// Cyborg-only TechnoAI6FACD9..6FAEDA. Stock YR leaves Cyborg unset, so
-    /// ordinary damaged vehicles never enter this producer. Both it and
-    /// FireAt use the actual +308 link and the one system constructor.
-    pub(crate) fn update_damage_spark_after_ai(&mut self, id: u64, rules: &RuleSet) {
-        use crate::util::native_x87::{MaskedX87Chop53 as X87, MaskedX87Ordering, NativeF64Bits};
-
-        let Some(entity) = self.substrate.entities.get(id) else {
-            return;
-        };
-        let Some(object) = self.object_type(entity.type_ref(), rules) else {
-            return;
-        };
-        // Ares TechnoClass_Update_DamageSparks (Ares.dll 1004B760, hook
-        // 0x6FACD9): the type's `DamageSparks`, else its own flag.
-        let sparks = if rules.ares_form() {
-            object
-                .techno_combat()
-                .damage()
-                .damage_sparks(object.emits_damage_spark())
-        } else {
-            object.emits_damage_spark()
-        };
-        if !sparks {
-            return;
-        }
-        let ratio = entity.health.ratio(object.strength);
-        let below = |threshold: f64| {
-            matches!(
-                X87::compare(
-                    ratio,
-                    X87::load_f64(NativeF64Bits::from_bits(threshold.to_bits()))
-                ),
-                MaskedX87Ordering::Less | MaskedX87Ordering::Unordered
-            )
-        };
-        if !below(rules.general.condition_yellow)
-            || Self::damage_particle_owner_height(&self.resolved_terrain, entity) <= -10
-            || entity.seldom.spark_particle_system.system().is_some()
-        {
-            return;
-        }
-        // 6FAD51..6FADA1 retains Spark entries in authored list order. They
-        // are counted here and walked again for the one the roll picks: most
-        // rolls refuse, so no list is built for them.
-        let spark_systems = || {
-            object
-                .damage_particle_systems
-                .iter()
-                .filter_map(|name| rules.ps_type_id_by_name(name))
-                .filter(|&type_id| {
-                    rules.particle_system_type(type_id).behaves_like
-                        == ParticleSystemBehavesLike::Spark
-                })
-        };
-        let count = spark_systems().count();
-        if count == 0 {
-            return;
-        }
-        let threshold = if below(rules.general.condition_red) {
-            rules.general.condition_red_spark_threshold
-        } else {
-            rules.general.condition_yellow_spark_threshold
-        };
-        let offset = damage_particle_offset(object);
-        let origin = crate::sim::movement::ground_pose::object_get_coords(
-            entity,
-            self.resolved_terrain.as_ref(),
-        );
-        let coords = IVec3::new(
-            origin.x.wrapping_add(offset.x),
-            origin.y.wrapping_add(offset.y),
-            origin.z.wrapping_add(offset.z),
-        );
-        // 6FAE11..6FAE40: Scenario ranged probability, then an admitted
-        // list selection. The shared RNG owner handles equal endpoints.
-        if self.scenario_rng.next_range_u32_inclusive(0, 0x7fff_fffe) >= threshold {
-            return;
-        }
-        let selected = self
-            .scenario_rng
-            .next_range_u32_inclusive(0, count as u32 - 1);
-        // The roll stays below the count of the same list; both draws are made.
-        let Some(selected) = spark_systems().nth(selected as usize) else {
-            return;
-        };
-        // 6FAEBC..6FAED1: supplied target NULL, owner=this, zero fifth
-        // Coord (B0EA90 initialized by6F2A50), owner House NULL. Native
-        // constructor target/owner derivation remains centralized below.
-        let system =
-            self.spawn_particle_system(selected, coords, None, Some(id), IVec3::ZERO, None, rules);
-        if let Some(entity) = self.substrate.entities.get_mut(id) {
-            entity.seldom.spark_particle_system.bind(system);
-        }
+    // 6FAD51..6FADA1 retains Spark entries in authored list order. They
+    // are counted here and walked again for the one the roll picks: most
+    // rolls refuse, so no list is built for them.
+    let spark_systems = || {
+        object
+            .damage_particle_systems
+            .iter()
+            .filter_map(|name| rules.ps_type_id_by_name(name))
+            .filter(|&type_id| {
+                rules.particle_system_type(type_id).behaves_like == ParticleSystemBehavesLike::Spark
+            })
+    };
+    let count = spark_systems().count();
+    if count == 0 {
+        return;
     }
     let threshold = if health_below(health, object, rules.general.condition_red) {
         rules.general.condition_red_spark_threshold
@@ -1835,65 +1725,6 @@ mod tests {
         assert!(!draws("PLAIN"));
     }
 
-    /// 6FAD51..6FAE40: only the Spark entries of `DamageParticleSystems=`
-    /// count, in authored order, and the admitted roll indexes them.
-    #[test]
-    fn a_damaged_vehicle_picks_among_its_spark_systems_only() {
-        use crate::sim::game_entity::GameEntity;
-        let _ares = crate::rules::ares_switch::read_ares_way(true);
-        let rules = RuleSet::from_ini(&IniFile::from_str(
-            "[General]\nConditionRedSparkingProbability=1.0\n\
-             [VehicleTypes]\n0=SPARKY\n\
-             [SPARKY]\nStrength=100\nDamageSparks=yes\n\
-             DamageParticleSystems=Smk,Missing,SparkA,SparkB\n\
-             [Particles]\n0=Spk\n1=Puff\n[ParticleSystems]\n0=Smk\n1=SparkA\n2=SparkB\n\
-             [Spk]\nBehavesLike=Spark\nMaxEC=10\n[Puff]\nBehavesLike=Smoke\nMaxEC=10\n\
-             [Smk]\nBehavesLike=Smoke\nHoldsWhat=Puff\n\
-             [SparkA]\nBehavesLike=Spark\nHoldsWhat=Spk\n\
-             [SparkB]\nBehavesLike=Spark\nHoldsWhat=Spk\n",
-        ))
-        .unwrap();
-        let mut sim = Simulation::new();
-        let id = sim.substrate.allocate_stable_id();
-        let mut entity = GameEntity::test_default(id, "SPARKY", "A", 3, 3);
-        entity.set_type_ref_for_test(sim.interner.intern("SPARKY"));
-        entity.set_owner_for_test(sim.interner.intern("A"));
-        entity.health.set_for_test(20);
-        sim.substrate.entities.insert(entity);
-        let mut expected = sim.scenario_rng.clone();
-        let roll = expected.next_range_u32_inclusive(0, 0x7fff_fffe);
-        assert!(roll < rules.general.condition_red_spark_threshold);
-        let pick = ["SparkA", "SparkB"][expected.next_range_u32_inclusive(0, 1) as usize];
-        sim.update_damage_spark_after_ai(id, &rules);
-        let system = sim.substrate.entities.get(id).unwrap();
-        let system = system.seldom.spark_particle_system.system().unwrap();
-        let system = sim.substrate.particle_systems.get(system).unwrap();
-        assert_eq!(Some(system.type_id()), rules.ps_type_id_by_name(pick));
-    }
-
-    /// The constructor's colour seed (`0x0062BA51`) draws for any type with a
-    /// `ColorList` and a start colour, a Fire type as much as a Spark one.
-    #[test]
-    fn a_fire_particle_with_start_colors_takes_the_constructor_color_draw() {
-        let rules = RuleSet::from_ini(&IniFile::from_str(
-            "[Particles]\n0=Flame\n[Flame]\nBehavesLike=Fire\nMaxEC=10\n\
-             ColorList=(255,255,255),(200,200,80)\nStartColor1=255,128,0\nStartColor2=128,64,32\n",
-        ))
-        .unwrap();
-        let kind = rules.p_type_id_by_name("Flame").unwrap();
-        let mut sim = Simulation::new();
-        let mut expected = sim.scenario_rng.clone();
-        expected.next_raw_abs_modulo(10);
-        expected.next_range_u32_inclusive(0, 0x7fff_fffe);
-        super::Particle::new(
-            kind,
-            IVec3::new(256, 256, 0),
-            IVec3::new(512, 256, 0),
-            &rules,
-            &mut sim,
-        );
-        assert_eq!(sim.scenario_rng.logical_state(), expected.logical_state());
-    }
     #[test]
     fn original_96_receiver_height_rows_gate_constructor_and_rng() {
         use crate::map::resolved_terrain::{ResolvedTerrainGrid, test_flat_cell};

@@ -251,8 +251,8 @@ impl Simulation {
 
     /// Retail gamemd.exe: TeamClass::Recalc6EA49F..6EA4D2 walks the Logic Tag
     /// list (items 8B40CC, count 8B40D8) backwards; TeamClass::AI walks forwards and
-    /// revisits the slot after a successful raise (6E9312). Both broadcast to
-    /// Logic Tags only (game.exe 6B8C6F/6B7C6E: items 866164, count 866170),
+    /// revisits the slot after a successful raise (6E9312). Both broadcast
+    /// to Logic Tags only (game.exe 6B8C6F/6B7C6E: items 866164, count 866170),
     /// before destroying the empty leaving Team. No own RNG draws, timers
     /// or detach: ordinary Register/Reset/actions own those effects.
     ///
@@ -294,6 +294,7 @@ impl Simulation {
                     registry,
                     frame_effects,
                 );
+                fired |= raised;
                 if raised && self.trigger_runtime.logic_tags.is_empty() {
                     break;
                 }

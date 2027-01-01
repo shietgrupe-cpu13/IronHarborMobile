@@ -80,10 +80,19 @@ pub fn trace_draws<T>(run: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
     (result, trace)
 }
 
+/// How many draws the running [`trace_draws`] has seen so far (`None` with
+/// no trace running): for an observer inside the traced call, such as a sound
+/// boundary checking which draws come before it.
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+pub fn traced_draw_count() -> Option<usize> {
+    DRAW_TRACE.with_borrow(|trace| trace.as_ref().map(Vec::len))
+}
+
 /// Keeps this thread's draws out of a running [`trace_draws`] until it drops
 /// ([`untraced_draws`]).
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) struct UntracedDraws(Option<Vec<serde_json::Value>>);
+pub struct UntracedDraws(Option<Vec<serde_json::Value>>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for UntracedDraws {
@@ -98,7 +107,8 @@ impl Drop for UntracedDraws {
 /// a worker's share never reaches the trace: the asking thread's share stays
 /// out too, so a trace does not depend on which thread took an item.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn untraced_draws() -> UntracedDraws {
+#[inline]
+pub fn untraced_draws() -> UntracedDraws {
     UntracedDraws(DRAW_TRACE.take())
 }
 
