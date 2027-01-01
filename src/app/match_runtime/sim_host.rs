@@ -502,8 +502,8 @@ impl SimHost {
         if self.runtime.is_none() {
             return false;
         }
-        self.snapshot_costs.frame += prep.frame_capture_time;
-        self.snapshot_costs.frames += prep.frame_captures;
+        self.snapshot_costs.capture += prep.frame_capture_time;
+        self.snapshot_costs.captures += prep.frame_captures;
         self.lent_jobs += 1;
         if self.lent_jobs == EARLY_RETURN_REPORT_JOBS {
             self.report_early_returns();
@@ -549,7 +549,7 @@ impl SimHost {
                  world copy {:.3} ms mean over {}",
                 self.early_returns,
                 self.lent_jobs,
-                costs.capture_ms(),
+                costs.frame_ms(),
                 costs.captures,
                 costs.display_members_ms(),
                 costs.display_members_builds,
@@ -902,7 +902,7 @@ struct SnapshotCosts {
 
 impl SnapshotCosts {
     fn frame_ms(self) -> f64 {
-        self.frame.as_secs_f64() * 1000.0 / f64::from(self.frames.max(1))
+        self.capture.as_secs_f64() * 1000.0 / f64::from(self.captures.max(1))
     }
 
     fn copy_ms(self) -> f64 {
