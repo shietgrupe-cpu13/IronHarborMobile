@@ -6,14 +6,17 @@
 //! catalogs added later belong to the retained Rules registry, not a second
 //! mutable policy on RuleSet or Simulation.
 //!
-//! The build capabilities are orthogonal: Phobos, VeraX and the NPBUG bug-fix
-//! extension compile independently and combine freely, so every combination
-//! needs its own wire variant. Ares and NPatch are per-game switches, not build
-//! capabilities.
+//! The capabilities were orthogonal: Phobos, NPatch and the retired VeraX
+//! namespace compiled independently and combined freely, so every combination
+//! has its own wire variant. A feature added under one capability must keep
+//! working when the others are compiled in — the modes differ in what they
+//! read, never in whether a feature is available.
 //!
-//! Ares and NPatch are per-game switches (`RuleSet::ares`, `RuleSet::npatch`).
-//! Their old variants stay so saves from builds that compiled them as
-//! capabilities still read and are refused; new builds record neither.
+//! Ares, NPatch and its NPExt bug-fix chains are per-game switches now
+//! (`RuleSet::ares`, `RuleSet::npatch`), and VeraX was folded into the default
+//! engine: every build carries their code, so none of them is a build
+//! capability. Their variants stay, so a save from an `ares`, `npatch` or
+//! `verax` build still reads and is refused; no build records them any more.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RulesCompatibility {
@@ -38,13 +41,11 @@ pub enum RulesCompatibility {
 
 impl Default for RulesCompatibility {
     fn default() -> Self {
-        Self::from_capabilities(
-            false,
-            super::PHOBOS_ENABLED,
-            false,
-            super::VERAX_ENABLED,
-            super::NPBUG_ENABLED,
-        )
+        // Ares and NPatch are per-game switches now (`rules::ares_switch`,
+        // `rules::npatch_switch`), and VeraX was folded into the engine: every
+        // build carries their code, so none of them is a build capability. The
+        // variants stay for saves older builds wrote.
+        Self::from_capabilities(false, super::PHOBOS_ENABLED, false, false)
     }
 }
 

@@ -724,16 +724,6 @@ impl RulesLayerStack {
                     fixed_art,
                     self.content_hash_with_ext(index + 1, &ext_hashes),
                 );
-                let npatch_inputs =
-                    crate::rules::npatch_switch::NPatchInputs::from_passes(&processor.ares_reads);
-                let (ini, native_type_construction_trace) = processor.clone().finish();
-                let prefix = ProcessedRulesLayers {
-                    ini,
-                    content_hash: self.content_hash_for_layers(index + 1),
-                    native_type_construction_trace,
-                    ares_inputs,
-                    npatch_inputs,
-                };
                 let rules = match RuleSet::from_processed_rules(&prefix) {
                     Ok(rules) => rules,
                     Err(error) => {
@@ -800,19 +790,75 @@ impl RulesLayerStack {
             self.ships_ares,
             self.ares_keys_off,
         );
-        let npatch_inputs =
-            crate::rules::npatch_switch::NPatchInputs::from_passes(&processor.ares_reads);
+        let kratos_inputs = crate::rules::kratos_switch::KratosInputs::from_passes(
+            &processor.ares_reads,
+            self.kratos_setting,
+        );
+        let mut npatch_inputs = crate::rules::npatch_switch::NPatchInputs::from_passes(
+            &processor.ares_reads,
+            self.npatch_setting,
+        );
+        let phobos_inputs = crate::rules::phobos_switch::PhobosInputs::from_passes_with_art(
+            &processor.ares_reads,
+            self.phobos_setting,
+            fixed_art,
+        );
         let (ini, native_type_construction_trace) = processor.finish();
-        Ok((
-            ProcessedRulesLayers {
-                ini,
-                content_hash: self.content_hash(),
-                native_type_construction_trace,
-                ares_inputs,
-                npatch_inputs,
-            },
-            after_map_result,
-        ))
+        npatch_inputs.record_superweapon_actions(
+            &ini,
+            native_type_construction_trace
+                .registry_state()
+                .reads_ares_way(),
+        );
+        ProcessedRulesLayers {
+            ini,
+            content_hash,
+            native_type_construction_trace,
+            ares_inputs,
+            kratos_inputs,
+            npatch_inputs,
+            phobos_inputs,
+        }
+    }
+
+    /// The modules' `on_rules` at `layer`: they see the rules processed so
+    /// far, and the text they write is processed as one more pass, as INI
+    /// text would be (RFC 0001 section 8).
+    fn run_ext_rules(
+        &self,
+        processor: &mut RulesPassProcessor,
+        hook: &mut Option<&mut dyn ExtRulesHook>,
+        layer: ExtRulesLayer,
+        (fixed_art, fixed_eva, fixed_sounds): (&IniFile, &EvaRegistry, &SoundRegistry),
+        ext_hashes: &mut Vec<u64>,
+    ) -> Result<(), RulesError> {
+        let Some(hook) = hook.as_deref_mut().filter(|hook| hook.runs_at(layer)) else {
+            return Ok(());
+        };
+        // The rules so far, as the map prefix projects them.
+        let prefix = self.finish_rules(processor.clone(), fixed_art, 0);
+        let rules = RuleSet::from_processed_rules(&prefix)?;
+        let Some(overlay) = hook
+            .on_rules(layer, &prefix.ini, &rules)
+            .map_err(RulesError::ExtModule)?
+        else {
+            return Ok(());
+        };
+        ext_hashes.push(overlay.content_hash());
+        processor.apply_pass(&overlay, fixed_art, fixed_eva, false, fixed_sounds)
+    }
+
+    /// [`Self::content_hash_for_layers`], with the modules' rules writes.
+    fn content_hash_with_ext(&self, layer_count: usize, ext_hashes: &[u64]) -> u64 {
+        let layers = self.content_hash_for_layers(layer_count);
+        if ext_hashes.is_empty() {
+            return layers;
+        }
+        let mut hasher = crate::util::state_hasher::StateHasher::new();
+        "VERA20K_EXT_RULES_V1".hash(&mut hasher);
+        layers.hash(&mut hasher);
+        ext_hashes.hash(&mut hasher);
+        hasher.finish()
     }
 }
 
@@ -1119,10 +1165,22 @@ pub struct ProcessedRulesLayers {
     /// What the passes give the per-game Ares switch; saved with the rules,
     /// so a loaded game projects the same answer.
     ares_inputs: crate::rules::ares_switch::AresInputs,
-    /// NPatch-only pass keys. This is derived from the retained INI/type bodies
-    /// after loading; omitting it keeps the existing save wire layout stable.
-    #[serde(skip)]
+    /// What the passes give the per-game Kratos switch (the ART keys they
+    /// read); saved with the rules for the same reason. A rules set saved
+    /// before the switch existed reads as no Kratos key.
+    #[serde(default)]
+    kratos_inputs: crate::rules::kratos_switch::KratosInputs,
+    /// What the passes give the per-game NPatch switch (the extension keys
+    /// they read); saved with the rules for the same reason. A rules set
+    /// saved before the switch existed reads as no NPatch key.
+    #[serde(default)]
     npatch_inputs: crate::rules::npatch_switch::NPatchInputs,
+    /// What the passes give the per-game Phobos switch (its pass reads, the
+    /// image swap among them, and the launch's setting); saved with the rules
+    /// for the same reason. A rules set saved before the switch existed reads
+    /// as no Phobos key under the setting Auto.
+    #[serde(default)]
+    phobos_inputs: crate::rules::phobos_switch::PhobosInputs,
 }
 
 #[cfg(any(test, feature = "test-support"))]

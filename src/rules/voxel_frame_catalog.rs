@@ -112,19 +112,47 @@ pub fn voxel_image_id(type_id: &str, rules: Option<&RuleSet>) -> String {
     let Some(rules) = rules else {
         return type_id.trim().to_uppercase();
     };
-    let object = rules.object(type_id);
-    let image = match object.and_then(ObjectType::voxel_image_load) {
+    let Some(object) = rules.object(type_id) else {
+        // A name with no section of its own (a `%sWO` pair) keeps its spelling;
+        // only Phobos' art swap can still rename it.
+        let image = if rules.phobos() && rules.general.art_image_swap {
+            rules.art().resolve_effective_image_id(type_id, type_id)
+        } else {
+            type_id.to_owned()
+        };
+        return image.trim().to_uppercase();
+    };
+    object_voxel_image_id(object, Some(rules))
+}
+
+/// [`voxel_image_id`] of a type already in hand: the same name without the
+/// by-name lookup the draw would otherwise repeat every frame.
+pub fn object_voxel_image_id(object: &ObjectType, rules: Option<&RuleSet>) -> String {
+    let image = match object.voxel_image_load() {
         Some(retained) => retained.to_owned(),
-        None => {
-            let rules_image = object.map_or(type_id, |object| object.image.as_str());
-            if rules.general.art_image_swap {
-                rules.art().resolve_effective_image_id(type_id, rules_image)
-            } else {
-                rules_image.to_owned()
+        None => match rules {
+            Some(rules) if rules.phobos() && rules.general.art_image_swap => {
+                rules.art().resolve_effective_image_id(&object.id, &object.image)
             }
-        }
+            _ => object.image.clone(),
+        },
     };
     image.trim().to_uppercase()
+}
+
+/// The `%sWO` model id a `NoSpawnAlt=yes` type selects while no spawn is
+/// docked: its voxel image plus `WO`. Both loaders format the pair from
+/// ImageFile (`0x005F8110`; `voxel_model_plan::load_generic`), so a type that
+/// reuses another type's art through `Image=` draws that art's `WO` file
+/// rather than a section-named one that need not exist.
+pub fn no_spawn_alt_variant_id(type_id: &str, rules: Option<&RuleSet>) -> String {
+    format!("{}{}", voxel_image_id(type_id, rules), NO_SPAWN_ALT_SUFFIX)
+}
+
+/// [`no_spawn_alt_variant_id`] of a type already in hand, without the by-name
+/// lookup its image form would take.
+pub fn object_no_spawn_alt_variant_id(object: &ObjectType, rules: Option<&RuleSet>) -> String {
+    format!("{}{}", object_voxel_image_id(object, rules), NO_SPAWN_ALT_SUFFIX)
 }
 
 /// Unit draw's indexed count: `TurretCount > 0 && !IsGattling` (73B8D9).
