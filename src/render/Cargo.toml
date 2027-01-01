@@ -106,7 +106,7 @@ wgpu = { workspace = true, features = ["webgl"] }
 # Standalone Android builds need winit's backend, which the client adds for
 # the workspace.
 [target.'cfg(target_os = "android")'.dependencies]
-winit = { workspace = true, features = ["android-game-activity"] }
+winit = { workspace = true, features = ["android-native-activity"] }
 
 # Frame hand-off drains each frame's autoreleased objects (frame_handoff.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
