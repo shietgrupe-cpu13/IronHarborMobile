@@ -25,32 +25,6 @@ pub enum TacticalPointerMode<'a> {
     Power,
 }
 
-/// Client-side handles installed by ManualPlace4FB840. The House factory
-/// remains the owner of the completed object; these are cursor references,
-/// not a second ready-object registry. Type is independent of product pointer
-/// lifetime in DispatchPointerExpired7258D0.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BuildingPlacementTarget {
-    type_id: String,
-    product_id: Option<u64>,
-    /// House+30 at4FB8C4 is captured as the existing command House identity.
-    owner: InternedId,
-}
-
-impl BuildingPlacementTarget {
-    pub(crate) fn type_id(&self) -> &str {
-        &self.type_id
-    }
-
-    pub(crate) fn product_id(&self) -> Option<u64> {
-        self.product_id
-    }
-
-    pub(crate) fn owner(&self) -> InternedId {
-        self.owner
-    }
-}
-
 /// Read-only current and deferred placement references at an input boundary.
 /// Diagnostics borrow the existing owner; they keep no second transaction.
 pub struct BuildingPlacementInputView<'a> {
@@ -161,16 +135,7 @@ impl PreparedSavedLocalView {
             .view_bookmarks
             .restore_saved_cells(self.saved.view_bookmarks());
         let modes = self.saved.modes();
-        // ClearScene6370B0 clears active YR Q at AC4CF4. Mouse raw load can
-        // restore legacy Display+11B3, a different byte. Do not use the saved
-        // VERA bit to reactivate the producer or emit a new PLANCOMMIT.
-        input.planning.reset();
-        sidebar.repair_mode_on = modes.repair;
-        sidebar.sell_mode_on = modes.sell;
-        // The raw Display load restores Power (+0x11B2) too; VERA's save has
-        // no power byte (the residual in sim::snapshot::saved_local_view), so
-        // the outgoing world's mode ends here.
-        sidebar.power_mode_on = false;
+        sidebar.restore_saved_cursor_modes(modes.repair, modes.sell);
         sidebar.command_bar_closed = modes.command_bar_closed;
         input.targeting_mode = self.targeting;
         input.foundation_latch = FoundationLatch::from_saved(modes.foundation);

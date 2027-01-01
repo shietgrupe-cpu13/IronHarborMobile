@@ -92,33 +92,35 @@ fn after_anchor(
     first
 }
 
-pub(super) fn execute_object_navigation(state: &mut AppState, direction: ObjectDirection) {
+/// Returns `true` when an object was selected so the caller centres the
+/// camera on the selection and requests a redraw.
+pub fn execute_object_navigation(
+    ctx: &mut SelectionCtx<'_>,
+    gadgets: &mut SidebarGadgetState,
+    sounds: &mut UiSounds,
+    direction: ObjectDirection,
+) -> bool {
     // Next/Previous Object (0x00536610/0x00536A80) first call
     // SetTogglePowerMode(0) (0x00536617/0x00536A87), then SetWaypointMode,
     // SetRepairMode(0) and SetSellMode(0).
-    crate::app::input::power_mode::disable(state);
-    let placement = state.armed_building_type().is_some();
-    state
-        .match_state
-        .match_presentation
-        .sidebar_gadget_state
-        .disable_selection_modes(placement);
-    let Some(sim) = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map(|rt| &rt.simulation)
-    else {
-        return;
-    };
-    let current = super::selected_stable_ids_in_order(
-        Some(sim),
-        state.rules(),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
-    );
-    let Some(id) = next_object(sim, state.rules(), current.first().copied(), direction) else {
-        return;
+    crate::app::input::power_mode::disable(ctx.input, gadgets);
+    let placement = ctx.input.armed_building_type().is_some();
+    gadgets.disable_selection_modes(placement);
+    let id = {
+        let Some(sim) = ctx.bus.sim_runtime.runtime().map(|rt| &rt.simulation) else {
+            return false;
+        };
+        let rules = ctx.bus.rules();
+        let current = super::selected_stable_ids_in_order(
+            Some(sim),
+            rules,
+            ctx.input.selection_order(),
+            ctx.input.selection_order_pending(),
+        );
+        let Some(id) = next_object(sim, rules, current.first().copied(), direction) else {
+            return false;
+        };
+        id
     };
     // UnselectAll is unconditional after a found candidate, including a
     // singleton wrap. Select may refuse (e.g. pending building placement).

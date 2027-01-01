@@ -2032,42 +2032,82 @@ fn poll_is_admitted(main_tick_admitted: bool, currently_frozen: bool) -> bool {
     main_tick_admitted || !currently_frozen
 }
 
-fn sync_view(state: &mut AppState) {
-    let typing = state
-        .frontend
-        .multiplayer_shell_runtime
-        .scroll_text(state.match_state.session_mode());
-    state
-        .match_state
-        .match_presentation
-        .message_list
-        .set_typing(typing);
-    // The list spans its box: the tactical viewport, the frame beside the
-    // sidebar, unless the side's layout gives it another.
-    // VERA's performance panel holds the viewport's top left while it shows, and the
-    // list and its edit line start below it.
-    let [x, y, width, _] = crate::app::presentation::field_parts::rect(
-        state,
-        crate::ui::field_layout::FieldPart::Messages,
-    );
-    let (_, tactical_y, _, _) = crate::app::input::camera::tactical_viewport_px(state);
-    let top = state.renderer.performance_overlay.message_top();
-    #[cfg(target_os = "android")]
-    let (x, y) = {
-        let window = state.platform.window.inner_size();
-        let (dx, dy) = crate::util::display_insets::frame_offset(
-            (state.render_width(), state.render_height()),
-            (window.width, window.height),
-        );
-        (x + dx, y.max(tactical_y as i32 + top + dy))
+/// Android: whether a window-space point lies in the message lane, where a
+/// long press opens the chat instead of the right-click cancel.
+#[cfg(target_os = "android")]
+pub fn lane_contains_window_px(
+    renderer: &RendererState,
+    screen: &GameScreen,
+    messages: &MatchMessagesState,
+    px: i32,
+    py: i32,
+) -> bool {
+    let (lx, ly, lw, lh) = messages.list.lane_box();
+    let (lx, ly, lw, lh) = match renderer.tactical_zoom(screen) {
+        Some(zoom) => {
+            let (x, y) = zoom.source_to_window(lx as f32, ly as f32);
+            let scale = zoom.scale();
+            (
+                x.round() as i32,
+                y.round() as i32,
+                (lw as f32 * scale).round() as i32,
+                (lh as f32 * scale).round() as i32,
+            )
+        }
+        None => (lx, ly, lw, lh),
     };
-    #[cfg(not(target_os = "android"))]
-    let y = y.max(tactical_y as i32 + top);
-    state
-        .match_state
-        .match_presentation
-        .message_list
-        .set_view(x, y, width);
+    px >= lx && px < lx + lw && py >= ly && py < ly + lh
+}
+
+/// Android/Horizon: the open chat edit's text and caret, for seeding the input method.
+#[cfg(any(target_os = "android", target_os = "horizon"))]
+pub fn ime_edit_state(messages: &MatchMessagesState) -> Option<(String, usize)> {
+    messages.list.edit_ime_state()
+}
+
+/// Android: the one-shot "touch here to chat" line, five seconds into the first
+/// network match a profile plays (`persistence::chat_hint`). A match played
+/// with Touch Controls has its own Chat button, and its long press shows what
+/// is under the finger instead, so it neither posts the line nor spends it.
+#[cfg(target_os = "android")]
+pub fn maybe_post_chat_hint(
+    ctx: &mut MessageCtx<'_>,
+    session_mode: crate::app::match_runtime::session::SessionMode,
+    settings_dir: Option<&std::path::Path>,
+) {
+    if !session_mode.is_network() || crate::app::presentation::sidebar_surface::touch_hud_active() {
+        return;
+    }
+    let now = crate::util::time::Instant::now();
+    if !ctx.messages.poll_chat_hint_due(now) {
+        return;
+    }
+    let Some(settings_dir) = settings_dir else {
+        return;
+    };
+    if crate::app::persistence::chat_hint::consume(settings_dir) {
+        post_chat_hint(ctx);
+    }
+}
+
+/// Android: the hint line itself, in neutral white so it never reads as a
+/// player's chat message, expiring after ten seconds.
+#[cfg(target_os = "android")]
+fn post_chat_hint(ctx: &mut MessageCtx<'_>) {
+    ctx.sync_view();
+    let text = crate::i18n::tr("VERA:TouchToChat");
+    let font = ctx.bit_font;
+    ctx.messages.list.add_message(
+        &crate::ui::messages::MessagePost {
+            prefix: None,
+            text: &text,
+            rgb: [1.0, 1.0, 1.0],
+            timeout_ms: Some(10_000),
+            silent: true,
+        },
+        ctx.now_ms,
+        &|s| font.text_width(s) as i32,
+    );
 }
 
 /// Prepare one successful offline TextLabel paint, using raw wall time for

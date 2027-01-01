@@ -3,8 +3,8 @@
 
 use super::{
     AttackAction, InfantryAttackAction, OrderModifier, ares_ivan_grinds, attack_action_with,
-    ctrl_forces_attack_rung, healer_guards_itself, infantry_attack_action_with, ivan_cannot_bomb,
-    shrouded_object_action,
+    ctrl_forces_attack_rung, healer_guards_itself, healer_supports_over_terrain,
+    infantry_attack_action_with, ivan_cannot_bomb, shrouded_object_action,
 };
 use crate::app::input::entity_pick::{HoverObject, HoverTargetKindWithId};
 use crate::app::types::{HoverTargetKind, OrderMode};

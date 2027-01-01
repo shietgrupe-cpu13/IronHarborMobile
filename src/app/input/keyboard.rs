@@ -298,26 +298,26 @@ pub(super) fn localized(strings: &Strings, key: &str, parameter: Option<u8>) -> 
         None => text,
     }
 }
-pub(crate) fn open(state: &mut AppState, parent: KeyboardParent) {
-    if parent == KeyboardParent::GameControls {
-        // BBB52C sets state4/result1;4E1D9A applies+writes before dispatcher48CA03.
-        // VERA's Game Controls is a page of the in-game menu, which applies and
-        // writes its controls as it closes for this state.
-        App::enter_in_game_menu_state(state, crate::ui::pause_menu::InGameMenuState::Keyboard);
-    }
-    // Phobos registers `FireTacticalSW1..10` and `ToggleSWSidebar` only when
-    // their rules switches are on, so the page does not list them otherwise.
-    #[cfg(feature = "phobos")]
-    let sw_sidebar_globals = state.rules().map(|rules| rules.sw_sidebar);
-    // Ares registers its commands at startup (hook 0x533058); VERA lists them
-    // for a game Ares plays.
-    let ares = state
-        .rules()
-        .is_some_and(crate::rules::ruleset::RuleSet::ares);
-    let commands = registered_commands()
+
+/// Both desktop editors offer the commands enabled by the selected game's rules.
+pub fn command_rows(rules: Option<&RuleSet>, strings: &Strings) -> Vec<KeyboardCommandRow> {
+    command_rows_for(rules, strings, hotkeys::offline_controller_configured())
+}
+
+fn command_rows_for(
+    rules: Option<&RuleSet>,
+    strings: &Strings,
+    controller: bool,
+) -> Vec<KeyboardCommandRow> {
+    let sw_sidebar_globals = rules
+        .filter(|rules| rules.phobos())
+        .map(|rules| rules.sw_sidebar);
+    let ares = rules.is_some_and(RuleSet::ares);
+    let offline_power = rules.is_some_and(crate::app::input::power_mode::offers_offline_shortcut);
+    registered_commands()
         .iter()
         .enumerate()
-        .filter(|(_, metadata)| ares || !hotkeys::catalog::is_ares_command(metadata.command))
+        .filter(|(_, metadata)| controller || !hotkeys::is_controller_command(metadata.command))
         .filter(|(_, metadata)| {
             ares || !hotkeys::catalog::is_ares_command(metadata.command)
                 || (offline_power && metadata.command == hotkeys::HotkeyCommand::TogglePower)

@@ -2203,101 +2203,22 @@ pub fn apply_trigger_camera(
     }
 }
 
-/// Smoothing factor for zoom animation. Each frame, zoom_level moves this
-/// fraction of the remaining distance toward zoom_target. 0.35 ≈ snappy ease-out.
-const ZOOM_EASE: f32 = 0.35;
-/// Snap threshold — when zoom_level is this close to zoom_target, jump to it.
-const ZOOM_SNAP: f32 = 0.002;
-
-/// Set zoom target, anchored on the cursor position.
-///
-/// Records the world point under the cursor so `animate_zoom` can keep it
-/// pinned at that screen position during the smooth ease.
-///
-/// Only replay playback binds this: its presentation-only input routes the
-/// mouse wheel here (`handler.rs`). Stock YR has no world zoom, and in a live
-/// match the wheel is the sidebar strip scroll, as in gamemd. `animate_zoom`
-/// runs every frame and every camera path divides by `zoom_level`.
-pub(crate) fn apply_zoom(state: &mut AppState, delta_lines: f32) {
-    let old_target = state.match_state.input.zoom_target;
-    let (minimum, maximum) = state.camera_zoom_limits();
-    let factor = ZOOM_STEP.powf(delta_lines);
-    let new_target = (old_target * factor).clamp(minimum, maximum);
-    if (new_target - old_target).abs() < 1e-6 {
-        return;
-    }
-
-    // Record the world point under the cursor — animate_zoom keeps it stable.
-    let z = state.match_state.input.zoom_level;
-    state.match_state.input.zoom_anchor_world = [
-        state.match_state.input.cursor_x / z + state.match_state.input.camera_x,
-        state.match_state.input.cursor_y / z + state.match_state.input.camera_y,
-    ];
-    state.match_state.input.zoom_anchor_screen = [
-        state.match_state.input.cursor_x,
-        state.match_state.input.cursor_y,
-    ];
-    state.match_state.input.zoom_target = new_target;
+/// Exact camera polls use the same fixed interval as exact scrolling. Live
+/// passes can run many times in one picture, or once after a long catch-up.
+#[derive(Clone, Copy)]
+pub enum ZoomClock {
+    Live,
+    ExactStep,
 }
 
-/// Apply two-finger zoom around the gesture centroid. This changes only the
-/// local camera presentation and retains the world point under the fingers.
-pub(crate) fn apply_touch_zoom(state: &mut AppState, factor: f32, anchor: [f32; 2]) {
-    if !factor.is_finite() || factor <= 0.0 {
-        return;
-    }
-    let (minimum, maximum) = state.camera_zoom_limits();
-    let input = &mut state.match_state.input;
-    let old = input.zoom_target;
-    let target = (old * factor).clamp(minimum, maximum);
-    if (target - old).abs() < 1e-6 {
-        return;
-    }
-    let zoom = input.zoom_level.max(0.01);
-    input.zoom_anchor_world = [
-        input.camera_x + anchor[0] / zoom,
-        input.camera_y + anchor[1] / zoom,
-    ];
-    input.zoom_anchor_screen = anchor;
-    input.zoom_target = target;
-}
-
-/// Apply updated local camera bounds immediately, retaining the view center.
-pub(crate) fn apply_camera_zoom_limits(state: &mut AppState, minimum: f32, maximum: f32) {
-    if !minimum.is_finite()
-        || !maximum.is_finite()
-        || !(MIN_ZOOM..=MAX_ZOOM).contains(&minimum)
-        || !(MIN_ZOOM..=MAX_ZOOM).contains(&maximum)
-        || minimum > maximum
-    {
-        return;
-    }
-    let (width, height) = tactical_centring_size(state);
-    let anchor = [width as f32 * 0.5, height as f32 * 0.5];
-    let input = &mut state.match_state.input;
-    let previous_zoom = input.zoom_level.max(MIN_ZOOM);
-    input.zoom_anchor_world = [
-        input.camera_x + anchor[0] / previous_zoom,
-        input.camera_y + anchor[1] / previous_zoom,
-    ];
-    input.zoom_anchor_screen = anchor;
-    input.zoom_level = input.zoom_level.clamp(minimum, maximum);
-    input.zoom_target = input.zoom_target.clamp(minimum, maximum);
-}
-
-/// Optional view-distance tiers. The window size never changes; the camera's
-/// world-per-pixel scale does, so the battlefield covers the tier's logical
-/// resolution at a 1280x800 reference frame while the frame stays the window's.
-///
-/// Wheel up selects the next smaller view distance (zoom in); wheel down
-/// selects the next larger one. Cycling clamps at both ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ViewDistanceTier {
-    Small,
-    #[default]
-    Default,
-    Large,
-    Huge,
+/// Only the displayed scale leaves the camera. Keep subpixel movement between
+/// very short service passes, even if they round to the same displayed f32.
+pub(super) struct ZoomMotion {
+    level: f64,
+    target: f32,
+    /// Natural log of scale per second, so doubling and halving feel alike.
+    velocity: f64,
+    last_update: Option<Instant>,
 }
 
 impl ZoomMotion {
@@ -3408,20 +3329,36 @@ pub fn clamp_camera_to_playable_area(
     input.set_camera_position(camera_x, camera_y);
 }
 
-fn constrain_zoom_to_texture(state: &mut AppState, sw: f32, sh: f32) {
-    // VERA-only zoom: the complete logical view must fit the one A source.
-    // A truncated texture would make its missing edge appear fully revealed.
-    // Native1x is unaffected: the render target itself already fits this limit.
-    let configured = state.camera_zoom_limits();
-    let minimum_zoom = minimum_view_zoom(
-        [sw, sh],
-        state.renderer.gpu.device.limits().max_texture_dimension_2d,
-    )
-    .max(configured.0)
-    .min(configured.1);
-    let input = &mut state.match_state.input;
-    input.zoom_level = input.zoom_level.clamp(minimum_zoom, configured.1);
-    input.zoom_target = input.zoom_target.clamp(minimum_zoom, configured.1);
+/// The playable rectangle can change during a mission or a window resize.
+/// Count just the battlefield, including layouts with a left or top inset.
+fn minimum_zoom(
+    platform: &PlatformState,
+    _input: &MatchInputState,
+    world: CameraWorld<'_>,
+    settings: &RetailOptionsProfile,
+    sw: f32,
+    sh: f32,
+) -> f32 {
+    #[cfg(feature = "video")]
+    if let Some(zoom) = _input.zoom_floor_override() {
+        return zoom;
+    }
+    if platform.capture.map_picture() {
+        return MIN_ZOOM;
+    }
+    let area = match world.sim_runtime.runtime() {
+        Some(runtime) => runtime
+            .view()
+            .playfield_authority()
+            .0
+            .map(tactical_scroll_rect),
+        None => world.terrain_rect,
+    };
+    let Some((_, _, width, height)) = area else {
+        return 0.5;
+    };
+    let (ox, oy, w, h) = camera_viewport(platform, world, settings, sw, sh);
+    whole_map_zoom_for((ox as f32, oy as f32), (w as f32, h as f32), (width, height))
 }
 
 fn camera_viewport(

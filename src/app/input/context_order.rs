@@ -192,9 +192,7 @@ use queue::ReleaseAction;
 #[cfg(test)]
 use queue::berserk_selection_click;
 use queue::left_release;
-pub(crate) use queue::{ContextClick, try_queue_context_order};
-#[cfg(test)]
-use queue::{HeadRelease, head_release};
+pub use queue::{ContextClick, try_queue_context_order};
 pub(super) use self_click::AresDeactivatedAction;
 pub(super) use self_click::ares_deactivated_action;
 pub(super) use self_click::ares_emp_deployer_refuses_itself;

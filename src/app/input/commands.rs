@@ -217,16 +217,13 @@ pub fn cancel_build_by_type(
 
 /// Stable id of the visible object selected by the tactical object picker.
 pub(super) fn visible_object_under_point(
-    state: &AppState,
+    pick: PickWorld<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     world_x: f32,
     world_y: f32,
 ) -> Option<u64> {
-    let sim = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map(|rt| &rt.simulation)?;
-    let owner = preferred_local_owner(state)?;
+    let sim = pick.sim_runtime.runtime().map(|rt| &rt.simulation)?;
+    let owner = pick.sim_runtime.local_player_owner()?;
     crate::app::input::entity_pick::hover_target_at_point(
         pick.presented_world(rules, sim),
         world_x,

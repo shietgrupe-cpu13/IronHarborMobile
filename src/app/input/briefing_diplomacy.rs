@@ -116,7 +116,7 @@ pub fn prepare(
         let name = sim.session().map_name();
         let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
         let key = crate::rules::campaign_loading::restate_briefing_key(&mission.ini, name);
-        (key != "Brief:Error").then(|| state.csf_text(&key))
+        (key != "Brief:Error").then(|| strings.text(&key))
     })
     .unwrap_or_default();
     let mut lines = Vec::new();

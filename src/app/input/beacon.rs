@@ -80,39 +80,68 @@ pub fn place_beacon_mode_transition(
     })
 }
 
-/// The live owner of [`place_beacon_mode_transition`]: Display's bytes are
-/// the sidebar gadget state's, and entry runs Unselect_All (`0x004AC9EA`).
-/// A change also clears the power byte (`0x004AC9C7`). The cursor rows reset
-/// by vt+0x48/+0x50 follow from the bytes.
-pub(crate) fn set_place_beacon_mode(state: &mut AppState, request: BeaconModeRequest) {
-    let gadgets = &state.match_state.match_presentation.sidebar_gadget_state;
+/// Whether this request spends Phobos' `AutoRemoveEarliestBeacon`. Native
+/// jumps straight to the byte writes when the request turns the mode off
+/// (`0x004AC99D` in `SetPlaceBeaconMode`, before `CanPlaceBeacon`), so only a
+/// request that turns the mode on can remove anything, and only when the
+/// House has no free slot.
+fn spends_earliest_beacon_removal(
+    request: BeaconModeRequest,
+    modes: DisplayModes,
+    placement_armed: bool,
+    can_place: bool,
+    enabled: bool,
+) -> bool {
+    enabled
+        && !can_place
+        && request == BeaconModeRequest::Toggle
+        && !modes.repair
+        && !modes.beacon
+        && !placement_armed
+}
+
+/// `DisplayClass::SetPlaceBeaconMode 0x004AC960`'s live owner. Nothing
+/// changes when the requested state equals the beacon byte or a building
+/// placement is pending (`+0x11A8`). Entry needs a free slot
+/// (`CanPlaceBeacon`, `0x004AC9AD`); otherwise the mode stays off, but Sell
+/// and Repair are still cleared (`0x004AC9C0..0x004AC9D5`). The caller
+/// unselects on entry.
+///
+/// Phobos `AutoRemoveEarliestBeacon` sits between those two sites
+/// (`0x004AC9B2`, `src/Ext/House/Hooks.cpp`): a full House loses its oldest
+/// record before the byte is written, so the entry finds the slot. It only
+/// runs when `removal` carries the session a broadcast deletion needs.
+pub fn set_place_beacon_mode(
+    ctx: &mut SelectionCtx<'_>,
+    gadgets: &mut SidebarGadgetState,
+    sounds: &mut UiSounds,
+    request: BeaconModeRequest,
+    removal: Option<EarliestBeaconRemoval<'_>>,
+) -> beacons::BeaconEffects {
     let modes = DisplayModes {
         repair: gadgets.repair_mode_on,
         sell: gadgets.sell_mode_on,
         beacon: gadgets.place_beacon_mode_on,
     };
-    let can_place = beacons::local_house_index(state).is_some_and(|house| {
-        state
-            .match_state
-            .match_presentation
-            .beacons
-            .can_place(house)
-    });
-    let Some(next) = place_beacon_mode_transition(
-        request,
-        modes,
-        state.armed_building_type().is_some(),
-        can_place,
-    ) else {
-        return;
-    };
-    let gadgets = &mut state.match_state.match_presentation.sidebar_gadget_state;
-    gadgets.repair_mode_on = next.repair;
-    gadgets.sell_mode_on = next.sell;
-    gadgets.place_beacon_mode_on = next.beacon;
-    gadgets.power_mode_on = false;
-    if next.beacon {
-        crate::app::input::dispatch::unselect_all(state);
+    let placement_armed = ctx.input.armed_building_type().is_some();
+    let house = beacons::local_house_index(ctx.bus.sim_runtime);
+    let mut can_place = house.is_some_and(|house| ctx.beacons.can_place(house));
+    let enabled = ctx
+        .bus
+        .rules()
+        .is_some_and(|rules| rules.phobos() && rules.phobos_globals.auto_remove_earliest_beacon);
+    let mut effects = beacons::BeaconEffects::default();
+    if spends_earliest_beacon_removal(request, modes, placement_armed, can_place, enabled)
+        && let (Some(house), Some(removal)) = (house, removal)
+    {
+        effects = beacons::remove_earliest_beacon(
+            ctx.beacons,
+            ctx.bus.sim_runtime,
+            removal.session,
+            removal.mode,
+            house,
+        );
+        can_place = ctx.beacons.can_place(house);
     }
     let Some(next) = place_beacon_mode_transition(request, modes, placement_armed, can_place)
     else {

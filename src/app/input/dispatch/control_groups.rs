@@ -318,12 +318,16 @@ pub fn handle_control_group_command(
         // planning mode is a separate owner these Display setters do not
         // cancel. TeamAssign 731060 is not evidenced to clear any mode, so
         // Assign keeps every armed mode as it is.
-        crate::app::input::power_mode::disable(state);
-        state
-            .match_state
-            .match_presentation
-            .sidebar_gadget_state
-            .disable_selection_modes(state.armed_building_type().is_some());
+        crate::app::input::power_mode::disable(ctx.input, gadgets);
+        gadgets.disable_selection_modes(ctx.input.armed_building_type().is_some());
+        // NPatch (NPExt item 89, #2940): Recall, Center and AddTeam also
+        // drop the bare Super pointer, so its reference ring does not stay
+        // attached after an ordinary team key.
+        if ctx.bus.rules().is_some_and(|rules| rules.npatch_fixes())
+            && ctx.input.armed_super_weapon_type().is_some()
+        {
+            ctx.input.clear_targeting_mode();
+        }
         crate::app::input::beacon::set_place_beacon_mode(
             ctx,
             gadgets,

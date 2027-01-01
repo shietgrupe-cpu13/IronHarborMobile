@@ -330,23 +330,10 @@ fn tactical_world_tip_text_for_viewer(
     // Score the same spans and painted anchors as the cursor. The common
     // pick keeps display order for ties and checks the clicked cell last.
     let sim = view.simulation();
-    let own_order;
-    let order = match frame {
-        Some(frame) => frame.display_order().ordered(),
-        None => {
-            own_order = sim.display_draw_order(Some(rules));
-            &own_order
-        }
-    };
-    let picked = crate::app::input::entity_pick::pick_entity_at_point(
-        crate::app::input::entity_pick::PresentedWorld {
-            sim,
-            rules: Some(rules),
-            translucent_viewer,
-        },
-        order.iter().map(|(_, id)| id),
-        Some(view.fog()),
-        Some(view.interner().resolve(viewer)),
+    let spans = frame.map(|frame| frame.display_members(sim).pick_spans());
+    let picked = crate::app::input::entity_pick::pick_object_with_spans(
+        source,
+        spans,
         world.0,
         world.1,
         viewer,

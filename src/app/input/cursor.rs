@@ -413,13 +413,13 @@ fn find_cursor_feedback_kind(
     // entries.
     if matches!(pointer_mode, super::state::TacticalPointerMode::Power) {
         let kind = CursorFeedbackKind::TogglePower(
-            super::power_mode::building_under_cursor(state).is_some(),
+            super::power_mode::building_under_cursor(input, pick, rules).is_some(),
         );
         return Some(super::ares_cursor::tactical(
             kind,
             &super::ares_cursor::CursorOverrides::default(),
             0,
-            state.rules(),
+            rules,
         ));
     }
     // No early return for an empty selection here. `242c79ad0` carried
@@ -558,20 +558,20 @@ fn find_cursor_feedback_kind(
 /// RadarClass::Action's (`0x006539D0`) for the radar. Both resolve one object
 /// for the whole selection (`SelectBestObjectForAction @ 0x005353D0`) and
 /// answer its What_Action, which reads the modifier keys itself.
-pub(crate) struct ActionQuery<'a> {
-    pub(crate) sim: &'a crate::sim::world::Simulation,
-    pub(crate) rules: Option<&'a crate::rules::ruleset::RuleSet>,
-    pub(crate) overlays: Option<&'a crate::rules::overlay_types::OverlayTypeRegistry>,
-    pub(crate) viewer: Option<crate::sim::intern::InternedId>,
-    pub(crate) selected: &'a [u64],
-    pub(crate) modifier: super::context_order::OrderModifier,
-    pub(crate) force_move_key: bool,
+pub struct ActionQuery<'a> {
+    pub sim: &'a crate::sim::world::Simulation,
+    pub rules: Option<&'a crate::rules::ruleset::RuleSet>,
+    pub overlays: Option<&'a crate::rules::overlay_types::OverlayTypeRegistry>,
+    pub viewer: Option<crate::sim::intern::InternedId>,
+    pub selected: &'a [u64],
+    pub modifier: super::context_order::OrderModifier,
+    pub force_move_key: bool,
     /// The force-fire key's own state, which Ares' Ivan rung reads
     /// ([`super::context_order::ares_ivan_grinds`]); [`Self::modifier`]
     /// drops it from a Ctrl+Shift chord the selection cannot attack-move.
-    pub(crate) force_fire_key: bool,
-    pub(crate) order_mode: crate::app::types::OrderMode,
-    pub(crate) planning: bool,
+    pub force_fire_key: bool,
+    pub order_mode: crate::app::types::OrderMode,
+    pub planning: bool,
     /// The Cell What_Action's mouse-over argument
     /// ([`crate::sim::world::CellActionQuery::mouse_over`]): 1 from the
     /// cursor update (`0x0069300B`), 0 from the radar (`0x00653C9A`).
@@ -616,9 +616,9 @@ impl<'a> ActionQuery<'a> {
             selected,
             modifier,
             force_move_key,
-            force_fire_key: crate::app::input::dispatch::is_ctrl_held(state),
-            order_mode: state.match_state.input.queued_order_mode,
-            planning: state.match_state.input.planning.active(),
+            force_fire_key: crate::app::input::dispatch::is_ctrl_held(input),
+            order_mode: input.queued_order_mode(),
+            planning: input.planning().active(),
             mouse_over,
             full_visibility: sandbox_full_visibility,
         }

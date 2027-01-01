@@ -173,6 +173,7 @@ fn a_crazy_ivan_bombs_the_players_grinder_rather_than_entering() {
 /// up, Shift's cancel aside, and the click sends him in as mission Eaten;
 /// he is ground there. With the key down he bombs it, as in stock.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn an_ares_crazy_ivan_walks_into_an_allied_grinder_unless_ctrl_is_held() {
     let _ares = crate::rules::ares_switch::read_ares_way(true);
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map_with_patch(

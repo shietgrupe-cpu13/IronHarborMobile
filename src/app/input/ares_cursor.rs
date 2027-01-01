@@ -70,26 +70,26 @@ pub mod action {
     pub const SELECT: u8 = 0x07;
     pub const CAPTURE: u8 = 0x09;
     /// YRpp `Repair`: entering a Grinder or a repair depot.
-    pub(crate) const REPAIR: u8 = 0x0B;
-    pub(crate) const SABOTAGE: u8 = 0x10;
-    pub(crate) const TOTE: u8 = 0x11;
-    pub(crate) const GUARD_AREA: u8 = 0x1A;
-    pub(crate) const HEAL: u8 = 0x1B;
-    pub(crate) const DAMAGE: u8 = 0x1C;
-    pub(crate) const GREPAIR: u8 = 0x1D;
-    pub(crate) const NO_DEPLOY: u8 = 0x1E;
-    pub(crate) const NO_ENTER: u8 = 0x1F;
-    pub(crate) const NO_GREPAIR: u8 = 0x20;
-    pub(crate) const TOGGLE_POWER: u8 = 0x21;
-    pub(crate) const NO_TOGGLE_POWER: u8 = 0x22;
-    pub(crate) const AREA_ATTACK: u8 = 0x34;
-    pub(crate) const IVAN_BOMB: u8 = 0x35;
-    pub(crate) const NO_IVAN_BOMB: u8 = 0x36;
-    pub(crate) const DETONATE: u8 = 0x37;
-    pub(crate) const DISARM_BOMB: u8 = 0x39;
-    pub(crate) const ATTACK_MOVE_NAV: u8 = 0x3E;
-    pub(crate) const DEMOLISH: u8 = 0x40;
-    pub(crate) const AIRSTRIKE: u8 = 0x47;
+    pub const REPAIR: u8 = 0x0B;
+    pub const SABOTAGE: u8 = 0x10;
+    pub const TOTE: u8 = 0x11;
+    pub const GUARD_AREA: u8 = 0x1A;
+    pub const HEAL: u8 = 0x1B;
+    pub const DAMAGE: u8 = 0x1C;
+    pub const GREPAIR: u8 = 0x1D;
+    pub const NO_DEPLOY: u8 = 0x1E;
+    pub const NO_ENTER: u8 = 0x1F;
+    pub const NO_GREPAIR: u8 = 0x20;
+    pub const TOGGLE_POWER: u8 = 0x21;
+    pub const NO_TOGGLE_POWER: u8 = 0x22;
+    pub const AREA_ATTACK: u8 = 0x34;
+    pub const IVAN_BOMB: u8 = 0x35;
+    pub const NO_IVAN_BOMB: u8 = 0x36;
+    pub const DETONATE: u8 = 0x37;
+    pub const DISARM_BOMB: u8 = 0x39;
+    pub const ATTACK_MOVE_NAV: u8 = 0x3E;
+    pub const DEMOLISH: u8 = 0x40;
+    pub const AIRSTRIKE: u8 = 0x47;
 }
 
 const TABLE_LEN: usize = 0x4A;

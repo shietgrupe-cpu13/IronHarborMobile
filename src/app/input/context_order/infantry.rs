@@ -480,7 +480,7 @@ pub(in crate::app::input) fn ares_ivan_grinds(
     sim.interner()
         .object_type(ivan.type_ref(), rules)
         .is_some_and(|object| object.ivan)
-        && target.category() == EntityCategory::Structure
+        && target.category().is_structure()
         && sim
             .interner()
             .object_type(target.type_ref(), rules)

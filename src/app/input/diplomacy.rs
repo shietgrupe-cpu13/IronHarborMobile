@@ -260,8 +260,6 @@ pub fn resolve_rows(
                 insignia,
                 name: sources.ui_name(sim, house, state.country(), &country_name),
                 rgb,
-                // The Kills total (`0x00658330`), `%d`. VERA counts every
-                // victim House, including those past native's 20-entry tables.
                 kills: Some(state.stats().kills() as i32),
                 allies: allies.filter(|_| !state.is_defeated()),
                 chat,

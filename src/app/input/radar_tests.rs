@@ -47,14 +47,6 @@ fn planning<'a>(sim: &'a Simulation, rules: &'a RuleSet, selected: &'a [u64]) ->
     }
 }
 
-fn ctrl<'a>(sim: &'a Simulation, rules: &'a RuleSet, selected: &'a [u64]) -> ActionQuery<'a> {
-    ActionQuery {
-        modifier: OrderModifier::ForceFire,
-        force_fire_key: true,
-        ..query(sim, rules, selected)
-    }
-}
-
 /// A tracked object's pick: its Cell and the Techno What_Action sees.
 fn dot(sim: &Simulation, id: u64) -> ((u16, u16), Option<HoverObject>) {
     let entity = sim.entities().get(id).expect("tracked object");

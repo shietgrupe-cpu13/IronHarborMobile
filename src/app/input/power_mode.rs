@@ -1,54 +1,67 @@
 //! Power mode (Display `+0x11B2`): the cursor that switches the player's own
-//! buildings off and on. YR never arms it; Ares 3.0's TogglePower command
-//! does. The mode byte is the sidebar gadget state's
+//! buildings off and on. The unbound Toggle Power key opens it in the
+//! original offline game or when Ares rules allow it. The sidebar owns it
 //! ([`crate::ui::sidebar::gadget_flash::SidebarGadgetState::set_power_mode`]);
 //! the switch itself is the existing On/Off Line event
 //! ([`Command::SetBuildingOnLine`]).
 
-use crate::app::AppState;
-use crate::map::entities::EntityCategory;
+use crate::app::input::commands::{CommandBus, PickWorld};
+use crate::app::input::dispatch::SelectionCtx;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_runtime::session::SessionMode;
+use crate::app::types::PaintedAnchors;
+use crate::app::ui_sound::UiSounds;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::command::Command;
 use crate::sim::world::Simulation;
+use crate::ui::sidebar::gadget_flash::SidebarGadgetState;
 
-/// Ares 3.0 `TogglePowerCommandClass::Execute` (Ares.dll `100025C0`,
-/// registered by CommandClassCallback_Register, hook `0x533058`,
-/// `10002A80`): with RulesExt `TogglePowerAllowed` (`+0x1C`) set it calls
-/// `SetTogglePowerMode(-1)`; entry unselects (`0x004AC89B`). The command
-/// exists only while Ares plays.
-pub(crate) fn execute_command(state: &mut AppState) {
-    if !state
-        .rules()
-        .is_some_and(|rules| rules.ares() && rules.ares_toggle_power_allowed())
-    {
+/// The base game's unbound shortcut needs no mod or Ares rules. A mod
+/// keeps control of its own commands, including when Ares is forced off.
+pub fn offers_offline_shortcut(rules: &RuleSet) -> bool {
+    !rules.ares() && !rules.ares_kept_off() && crate::map::source::mod_dir().is_none()
+}
+
+fn command_allowed(rules: &RuleSet, mode: SessionMode, network: bool, replay: bool) -> bool {
+    !replay
+        && ((rules.ares() && rules.ares_toggle_power_allowed())
+            || (!network && mode.is_single_player() && offers_offline_shortcut(rules)))
+}
+
+/// Entering the mode clears the selection. The same key leaves it.
+pub fn execute_command(
+    ctx: &mut SelectionCtx<'_>,
+    gadgets: &mut SidebarGadgetState,
+    sounds: &mut UiSounds,
+) {
+    let Some(runtime) = ctx.bus.sim_runtime.runtime() else {
+        return;
+    };
+    let sim = &runtime.simulation;
+    if !ctx.bus.rules().is_some_and(|rules| {
+        command_allowed(
+            rules,
+            sim.session().game_mode(),
+            ctx.bus.live_network.is_some(),
+            ctx.bus.match_diagnostics.is_replay_playback(),
+        )
+    }) {
         return;
     }
-    let has_building = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .is_some_and(|runtime| super::dispatch::local_has_manageable_building(&runtime.simulation));
-    let placement_armed = state.armed_building_type().is_some();
-    if state
-        .match_state
-        .match_presentation
-        .sidebar_gadget_state
-        .set_power_mode(true, placement_armed, i32::from(has_building))
-    {
-        super::dispatch::unselect_all(state);
+    let has_building =
+        crate::app::match_runtime::tactical_queries::local_has_manageable_building(sim);
+    let placement_armed = ctx.input.armed_building_type().is_some();
+    if gadgets.set_power_mode(true, placement_armed, i32::from(has_building)) {
+        super::dispatch::unselect_all(ctx, sounds);
     }
 }
 
 /// `SetTogglePowerMode(0)`, which Cancel (`0x004AADDE`), the team keys
 /// (`0x007311D3`, `0x007313AC`, `0x007314CB`) and Next/Previous Object
 /// (`0x00536617`, `0x00536A87`) call before their other mode clears.
-pub(crate) fn disable(state: &mut AppState) {
-    let placement_armed = state.armed_building_type().is_some();
-    state
-        .match_state
-        .match_presentation
-        .sidebar_gadget_state
-        .set_power_mode(false, placement_armed, 0);
+pub fn disable(input: &MatchInputState, gadgets: &mut SidebarGadgetState) {
+    let placement_armed = input.armed_building_type().is_some();
+    gadgets.set_power_mode(false, placement_armed, 0);
 }
 
 /// DetermineAction's power arm for the object under the cursor: whether it
@@ -61,34 +74,36 @@ pub(crate) fn disable(state: &mut AppState) {
 /// resuming at `0x0069289B`) also refuses one warping out (vt+0x1D4) or
 /// under EMP (vt+0x37C). The owner test is the local player's, as for the
 /// Repair and Sell arms.
-pub(crate) fn admits(sim: &Simulation, rules: &RuleSet, stable_id: u64) -> bool {
+pub fn admits(sim: &Simulation, rules: &RuleSet, stable_id: u64) -> bool {
     let control = sim.control_projection();
-    let (Some(player), Some(building)) =
-        (control.local_command_house(), sim.entities().get(stable_id))
-    else {
+    let (Some(_player), Some((building, status))) = (
+        control.local_command_house(),
+        sim.entities().get_with_status(stable_id),
+    ) else {
         return false;
     };
     let Some(object) = sim.interner().object_type(building.type_ref(), rules) else {
         return false;
     };
-    building.category() == EntityCategory::Structure
-        && control.can_manage_from(building.owner(), player)
+    building.category().is_structure()
+        && control.can_manage(building.owner())
         && sim.object_is_selectable(stable_id, rules)
         && !object.is_1x1_with_undeploy()
-        && !(rules.ares() && (building.is_warped_out() || building.is_under_emp()))
+        && !(rules.ares() && (status.is_warped_out() || sim.entities().is_under_emp(stable_id)))
         && object.can_toggle_power()
 }
 
 /// The building under the cursor that [`admits`] power mode's switch.
-pub(crate) fn building_under_cursor(state: &AppState) -> Option<u64> {
-    let (world_x, world_y) = crate::app::match_runtime::sim_tick::screen_point_to_world(
-        state,
-        state.match_state.input.cursor_x,
-        state.match_state.input.cursor_y,
-    );
-    let id = super::commands::visible_object_under_point(state, world_x, world_y)?;
-    let runtime = state.match_state.sim_runtime.runtime()?;
-    admits(&runtime.simulation, state.rules()?, id).then_some(id)
+pub fn building_under_cursor(
+    input: &MatchInputState,
+    pick: PickWorld<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+) -> Option<u64> {
+    let (world_x, world_y) =
+        crate::app::input::camera::screen_point_to_world(input, input.cursor_x(), input.cursor_y());
+    let id = super::commands::visible_object_under_point(pick, rules, world_x, world_y)?;
+    let runtime = pick.sim_runtime.runtime()?;
+    admits(&runtime.simulation, rules?, id).then_some(id)
 }
 
 /// `DisplayClass::BandBox_LeftUp @ 0x004AB9B0`'s TogglePower arm
@@ -96,24 +111,39 @@ pub(crate) fn building_under_cursor(state: &AppState) -> Option<u64> {
 /// queues the Off Line event (2), any other the On Line event (1), as the
 /// player's House. NoTogglePower does nothing. With nothing selected the
 /// selection dispatch before it (`0x004AE750`) has no receiver.
-pub(crate) fn click(state: &mut AppState) {
-    let Some(entity_id) = building_under_cursor(state) else {
+pub fn click(
+    config: &crate::app::config::Config,
+    input: &MatchInputState,
+    painted_anchors: &PaintedAnchors,
+    sandbox_full_visibility: bool,
+    bus: &mut CommandBus<'_>,
+    sounds: &mut UiSounds,
+) {
+    let (entity_id, online) = {
+        let pick = PickWorld {
+            config,
+            sim_runtime: bus.sim_runtime,
+            painted_anchors,
+            sandbox_full_visibility,
+        };
+        let Some(entity_id) = building_under_cursor(input, pick, bus.rules()) else {
+            return;
+        };
+        let Some(online) = bus
+            .sim_runtime
+            .runtime()
+            .and_then(|runtime| runtime.simulation.entities().get(entity_id))
+            .map(crate::sim::game_entity::GameEntity::building_online)
+        else {
+            return;
+        };
+        (entity_id, online)
+    };
+    let Some(owner) = bus.command_owner() else {
         return;
     };
-    let Some(online) = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .and_then(|runtime| runtime.simulation.entities().get(entity_id))
-        .map(crate::sim::game_entity::GameEntity::building_online)
-    else {
-        return;
-    };
-    let Some(owner) = super::commands::preferred_command_owner(state) else {
-        return;
-    };
-    super::commands::schedule_command(
-        state,
+    bus.schedule(
+        sounds,
         &owner,
         Command::SetBuildingOnLine {
             entity_id,
