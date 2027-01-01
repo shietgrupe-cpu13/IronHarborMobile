@@ -172,38 +172,62 @@ pub(crate) fn techno_mark_after_object(
     }
 }
 
-    /// Mark(UP). +0x74 is cleared (`0x005F5913`) before the layer query, so
-    /// a Jumpjet answers as an unmarked object. The list unlink and the raw
-    /// clear use the Cell and OnBridge the object holds now.
-    pub(crate) fn foot_mark_remove(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        frame_effects: &mut FrameEffects<'_>,
-    ) -> bool {
-        self.foot_mark_remove_with(id, rules, registry, frame_effects, true)
-    }
+/// Mark(UP). +0x74 is cleared (`0x005F5913`) before the layer query, so
+/// a Jumpjet answers as an unmarked object. The list unlink and the raw
+/// clear use the Cell and OnBridge the object holds now.
+pub(crate) fn foot_mark_remove(
+    playfield_bounds: Option<PlayfieldBounds>,
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    zone_grid_slot: &mut Option<ZoneGrid>,
+    path_grid_slot: &mut Option<std::sync::Arc<PathGrid>>,
+    structure_navigation_cells: &StructureNavigationCells,
+    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+    overlay_grid: &mut Option<OverlayGrid>,
+    id: u64,
+    rules: &RuleSet,
+    registry: Option<&OverlayTypeRegistry>,
+) -> bool {
+    foot_mark_remove_with(
+        playfield_bounds,
+        substrate,
+        interner,
+        lifecycle_test_events,
+        zone_grid_slot,
+        path_grid_slot,
+        structure_navigation_cells,
+        resolved_terrain,
+        overlay_grid,
+        id,
+        rules,
+        registry,
+        true,
+    )
+}
 
-    /// [`Self::foot_mark_remove`], with the Pick_Up's Recalc only when
-    /// `recalc` asks for it ([`Self::foot_mark_query_scope`]).
-    fn foot_mark_remove_with(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        frame_effects: &mut FrameEffects<'_>,
-        recalc: bool,
-    ) -> bool {
-        let Some(entity) = self.substrate.entities.get_mut(id) else {
-            return false;
-        };
-        if !entity.lifecycle.admit_mark_up() {
-            return false;
-        }
-        self.techno_mark_after_object(id, rules, frame_effects);
-        self.foot_pick_up(id, rules, registry, recalc);
-        true
+/// [`foot_mark_remove`], with the Pick_Up's Recalc only when
+/// `recalc` asks for it ([`foot_mark_query_lift`]).
+fn foot_mark_remove_with(
+    playfield_bounds: Option<PlayfieldBounds>,
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    zone_grid_slot: &mut Option<ZoneGrid>,
+    path_grid_slot: &mut Option<std::sync::Arc<PathGrid>>,
+    structure_navigation_cells: &StructureNavigationCells,
+    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+    overlay_grid: &mut Option<OverlayGrid>,
+    id: u64,
+    rules: &RuleSet,
+    registry: Option<&OverlayTypeRegistry>,
+    recalc: bool,
+) -> bool {
+    let Some(status) = substrate.entities.status_mut(id) else {
+        return false;
+    };
+    if !status.lifecycle_mut().admit_mark_up() {
+        return false;
     }
     techno_mark_after_object(&*substrate, interner, id, rules);
     foot_pick_up(
@@ -223,174 +247,99 @@ pub(crate) fn techno_mark_after_object(
     true
 }
 
-    /// Mark0, a query, Mark1: the fresh arm's `4B345B..4B34D1` asks the entry
-    /// question with its own mark dropped so the Cell answers without it.
-    /// `body` asks about a Cell other than the one the mark holds, so nothing
-    /// reads the unmarked state: the pair's two Recalcs (`47D2B0` after Mark0
-    /// and Mark1) would recompute the held Cell from the same occupancy (minus
-    /// list order, which the structure question ignores) and end where they
-    /// started. Skip just those two, and keep the Recalc a mark that really
-    /// moves a Foot still runs.
-    ///
-    /// Sim-scale deviation: native runs both Recalcs, so a replay that marks
-    /// and unmarks in this scope pays two Recalcs fewer than gamemd does. The
-    /// Cell they address is the one the mark held, and the Recalc reads no
-    /// Foot in it, so the pair leaves its attributes as they were. Bridge
-    /// Cells are where Recalc does the most work: a 200-tick match on
-    /// `Arctic_Circle_16_Ice_Passages.map` kept its final hash with the skip.
-    pub(crate) fn foot_mark_query_scope<R>(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        frame_effects: &mut FrameEffects<'_>,
-        body: impl FnOnce(&mut Simulation) -> R,
-    ) -> R {
-        let marked = self.foot_mark_remove_with(id, rules, registry, frame_effects, false);
-        let answer = body(self);
-        if marked {
-            self.foot_mark_put_with(id, rules, registry, &mut |_, _| {}, frame_effects, false);
-        }
-        answer
-    }
+/// Mark0 of a Mark0, query, Mark1 pair: the fresh arm's `4B345B..4B34D1`
+/// asks the entry question with its own mark dropped so the Cell answers
+/// without it. Returns whether a mark was dropped, for
+/// [`foot_mark_query_restore`] to put back after the query. The
+/// query asks about a Cell other than the one the mark holds, so nothing
+/// reads the unmarked state: the pair's two Recalcs (`47D2B0` after Mark0
+/// and Mark1) would recompute the held Cell from the same occupancy (minus
+/// list order, which the structure question ignores) and end where they
+/// started. Skip just those two, and keep the Recalc a mark that really
+/// moves a Foot still runs.
+///
+/// Sim-scale deviation: native runs both Recalcs, so a replay that marks
+/// and unmarks in this scope pays two Recalcs fewer than gamemd does. The
+/// Cell they address is the one the mark held, and the Recalc reads no
+/// Foot in it, so the pair leaves its attributes as they were. Bridge
+/// Cells are where Recalc does the most work: a 200-tick match on
+/// `Arctic_Circle_16_Ice_Passages.map` kept its final hash with the skip.
+pub(crate) fn foot_mark_query_lift(
+    playfield_bounds: Option<PlayfieldBounds>,
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    zone_grid_slot: &mut Option<ZoneGrid>,
+    path_grid_slot: &mut Option<std::sync::Arc<PathGrid>>,
+    structure_navigation_cells: &StructureNavigationCells,
+    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+    overlay_grid: &mut Option<OverlayGrid>,
+    id: u64,
+    rules: &RuleSet,
+    registry: Option<&OverlayTypeRegistry>,
+) -> bool {
+    foot_mark_remove_with(
+        playfield_bounds,
+        &mut *substrate,
+        interner,
+        &mut *lifecycle_test_events,
+        &mut *zone_grid_slot,
+        &mut *path_grid_slot,
+        structure_navigation_cells,
+        &mut *resolved_terrain,
+        &mut *overlay_grid,
+        id,
+        rules,
+        registry,
+        false,
+    )
+}
 
-    /// `MapClass::Pick_Up` (`0x005687F0`) of a Foot: at the Cell and on the
-    /// OnBridge list [`Self::foot_mark_cell`] picks, RemoveContent
-    /// (`0x0047EA90`) unlinks it and runs its raw receiver tail, then Recalc.
-    /// Mark(UP) runs it after clearing +0x74; the Aircraft Unload ejection
-    /// calls it directly (`0x0041552E`).
-    pub(crate) fn foot_pick_up(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        recalc: bool,
-    ) {
-        let Some((cell, layer)) = self.foot_mark_cell(id) else {
-            return;
-        };
-        self.substrate
-            .occupancy
-            .remove_on_layer(cell.0, cell.1, id, layer);
-        #[cfg(any(test, feature = "test-support"))]
-        self.trace_lifecycle_for_test(LifecycleTestEvent::RawOccupationListUnlinked);
-        if Self::foot_mark_raw(
-            &mut self.substrate,
-            &self.path_grid,
-            &self.resolved_terrain,
+/// Mark1 of the pair: puts back the mark [`foot_mark_query_lift`]
+/// dropped (`marked`), without its Recalc.
+pub(crate) fn foot_mark_query_restore(
+    playfield_bounds: Option<PlayfieldBounds>,
+    object_placement_scope_depth: u32,
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    fog: &FogState,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    houses: &mut Houses,
+    zone_grid_slot: &mut Option<ZoneGrid>,
+    path_grid_slot: &mut Option<std::sync::Arc<PathGrid>>,
+    structure_navigation_cells: &StructureNavigationCells,
+    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+    overlay_grid: &mut Option<OverlayGrid>,
+    power_states: &mut PowerStates,
+    triggers: &TriggerRuntime,
+    id: u64,
+    rules: &RuleSet,
+    registry: Option<&OverlayTypeRegistry>,
+    marked: bool,
+) {
+    if marked {
+        foot_mark_put_with(
+            playfield_bounds,
+            object_placement_scope_depth,
+            substrate,
+            interner,
+            session,
+            fog,
+            lifecycle_test_events,
+            houses,
+            zone_grid_slot,
+            path_grid_slot,
+            structure_navigation_cells,
+            resolved_terrain,
+            overlay_grid,
+            power_states,
+            triggers,
             id,
             rules,
             registry,
             false,
-            rules.ares_form(),
-        ) {
-            #[cfg(any(test, feature = "test-support"))]
-            self.trace_lifecycle_for_test(LifecycleTestEvent::RawOccupationCleared);
-        }
-        if recalc {
-            self.recalculate_track_cell(cell, rules, registry);
-        }
-    }
-
-    pub(crate) fn foot_mark_put(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        frame_effects: &mut FrameEffects<'_>,
-    ) -> bool {
-        self.foot_mark_put_observed(id, rules, registry, &mut |_, _| {}, frame_effects)
-    }
-
-    /// Mark(DOWN). `receive` runs after the list link, where AddContent's
-    /// discovery sits. `ObjectClass::Mark` (`0x005F5850`) refuses a Limbo
-    /// (`+0x81`) or marked (`+0x74`) object, then stores `+0x74` (`0x005F58F7`).
-    pub(super) fn foot_mark_put_observed(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        receive: &mut impl FnMut(&mut Simulation, u64),
-        frame_effects: &mut FrameEffects<'_>,
-    ) -> bool {
-        self.foot_mark_put_with(id, rules, registry, receive, frame_effects, true)
-    }
-
-    /// [`Self::foot_mark_put_observed`], with the Place_Down's Recalc only
-    /// when `recalc` asks for it ([`Self::foot_mark_query_scope`]).
-    fn foot_mark_put_with(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        receive: &mut impl FnMut(&mut Simulation, u64),
-        frame_effects: &mut FrameEffects<'_>,
-        recalc: bool,
-    ) -> bool {
-        let Some(entity) = self.substrate.entities.get_mut(id) else {
-            return false;
-        };
-        if !entity.lifecycle.admit_mark_down() {
-            return false;
-        }
-        self.techno_mark_after_object(id, rules, frame_effects);
-        self.foot_place_down(id, rules, registry, receive, frame_effects, recalc);
-        #[cfg(any(test, feature = "test-support"))]
-        self.trace_lifecycle_for_test(LifecycleTestEvent::CellMarked);
-        true
-    }
-
-    /// `MapClass::Place_Down` (`0x005683C0`) of a Foot: AddContent
-    /// (`0x0047E8A0`) prepends it to the list [`Self::foot_mark_cell`] picks,
-    /// `receive` runs where its discovery sits, then the raw receiver tail and
-    /// Recalc. Both the Foot enable and the Location are read again after
-    /// `receive`; Recalc still addresses the Cell it linked. Mark(DOWN) runs it
-    /// after setting +0x74; the Aircraft Unload ejection calls it directly
-    /// (`0x00415565`).
-    pub(crate) fn foot_place_down(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        receive: &mut impl FnMut(&mut Simulation, u64),
-        frame_effects: &mut FrameEffects<'_>,
-        recalc: bool,
-    ) {
-        let Some((cell, layer)) = self.foot_mark_cell(id) else {
-            return;
-        };
-        let (sub_cell, insertion) = {
-            let entity = self.substrate.entities.get(id).expect("placed Foot");
-            (
-                entity.sub_cell(),
-                CellListInsertion::from_category(entity.category()),
-            )
-        };
-        self.substrate
-            .occupancy
-            .add(cell.0, cell.1, id, layer, sub_cell, insertion);
-        self.discover_by_player(
-            id,
-            Some(cell),
-            crate::sim::world::UninitContext::new(rules).with_effects(frame_effects),
         );
-        #[cfg(any(test, feature = "test-support"))]
-        self.trace_lifecycle_for_test(LifecycleTestEvent::RawOccupationListLinked);
-        receive(self, id);
-        if Self::foot_mark_raw(
-            &mut self.substrate,
-            &self.path_grid,
-            &self.resolved_terrain,
-            id,
-            true,
-            rules.ares_form(),
-        ) {
-            #[cfg(any(test, feature = "test-support"))]
-            self.trace_lifecycle_for_test(LifecycleTestEvent::RawOccupationMarked);
-        }
-        if recalc {
-            self.recalculate_track_cell(cell, rules, registry);
-        }
     }
 }
 
