@@ -350,7 +350,11 @@ fn theme_entry(value: &str) -> Option<(&str, &str)> {
     (!name.is_empty()).then_some((name, path.trim()))
 }
 
-fn read_theme(paths: &mut ClientPaths, root: &Path, definitions: &ClientIni) -> ClientTheme {
+fn selected_theme_dir(
+    paths: &mut ClientPaths,
+    root: &Path,
+    definitions: &ClientIni,
+) -> Option<String> {
     // CnCNet ClientConfiguration.cs and UserINISettings.cs: [Themes] lists
     // name,directory pairs. The user's Theme defaults to entry 0.
     // https://github.com/CnCNet/xna-cncnet-client/tree/0ebe0d60/ClientCore
@@ -379,47 +383,52 @@ fn read_theme(paths: &mut ClientPaths, root: &Path, definitions: &ClientIni) -> 
         });
     selected
         .or_else(|| definitions.value("Themes", "0").and_then(theme_entry))
-        .map(|(_, directory)| directory)
+        .map(|(_, directory)| directory.to_owned())
         .filter(|directory| !directory.is_empty())
 }
 
-fn theme_file(root: &Path, directory: Option<&str>, name: &str) -> Result<Option<PathBuf>, String> {
-    // Startup.cs and GameClass.cs search the chosen resource directory
-    // before the base Resources. Theme directories can end in a separator.
-    let mut resource = |name: &str| {
-        path_parts(name).ok()?;
-        if let Some(directory) = directory {
-            let directory = directory.trim_end_matches(['/', '\\']);
-            let path = paths
-                .resolve_file(root, &format!("Resources/{directory}/{name}"))
-                .ok()?;
-            if path.is_some() {
-                return path;
-            }
-        }
-        paths
-            .resolve_file(root, &format!("Resources/{name}"))
-            .ok()
-            .flatten()
-    };
-
-fn read_theme(root: &Path, directory: Option<&str>) -> ClientTheme {
-    let resource = |name: &str| theme_file(root, directory, name).ok().flatten();
-    // GameLobbyBase.Initialize loads gamelobbybg.png before loading the
-    // window's INI. INItializableWindow reads the named theme INI first.
-    let skirmish = resource("SkirmishLobby.ini").and_then(|path| ClientIni::read(&path).ok());
+fn read_theme(paths: &mut ClientPaths, root: &Path, definitions: &ClientIni) -> ClientTheme {
+    let directory = selected_theme_dir(paths, root, definitions);
+    // GameLobbyBase.Initialize loads gamelobbybg.png before the window's INI.
+    // INItializableWindow reads the named theme INI first.
+    let skirmish = theme_file(paths, root, directory.as_deref(), "SkirmishLobby.ini")
+        .ok()
+        .flatten()
+        .and_then(|path| ClientIni::read(&path).ok());
     let background = skirmish
         .as_ref()
         .and_then(|ini| ini.value("SkirmishLobby", "BackgroundTexture"))
         .unwrap_or("gamelobbybg.png");
     ClientTheme {
-        startup_splash: resource("splashScreen.png"),
-        skirmish_background: resource(background),
+        startup_splash: theme_file(paths, root, directory.as_deref(), "splashScreen.png")
+            .ok()
+            .flatten(),
+        skirmish_background: theme_file(paths, root, directory.as_deref(), background)
+            .ok()
+            .flatten(),
     }
 }
 
-fn game_options(root: &Path, directory: Option<&str>) -> ClientIni {
-    theme_file(root, directory, "GameOptions.ini")
+fn theme_file(
+    paths: &mut ClientPaths,
+    root: &Path,
+    directory: Option<&str>,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    // Startup.cs and GameClass.cs search the chosen resource directory
+    // before the base Resources. Theme directories can end in a separator.
+    path_parts(name)?;
+    if let Some(directory) = directory {
+        let directory = directory.trim_end_matches(['/', '\\']);
+        if let Some(path) = paths.resolve_file(root, &format!("Resources/{directory}/{name}"))? {
+            return Ok(Some(path));
+        }
+    }
+    paths.resolve_file(root, &format!("Resources/{name}"))
+}
+
+fn game_options(paths: &mut ClientPaths, root: &Path, directory: Option<&str>) -> ClientIni {
+    theme_file(paths, root, directory, "GameOptions.ini")
         .ok()
         .flatten()
         .and_then(|path| ClientIni::read(&path).ok())
@@ -433,7 +442,9 @@ pub fn contiguous_player_colors(root: &Path) -> Option<u8> {
     let root = canonical(root).ok()?;
     let path = resolve_file(&root, "Resources/ClientDefinitions.ini").ok()??;
     let definitions = ClientIni::read(&path).ok()?;
-    let options = game_options(&root, selected_theme_dir(&root, &definitions));
+    let mut paths = ClientPaths::default();
+    let directory = selected_theme_dir(&mut paths, &root, &definitions);
+    let options = game_options(&mut paths, &root, directory.as_deref());
     let rows = options.entries("MPColors");
     let count = u8::try_from(rows.len()).ok()?;
     let mut seen = BTreeSet::new();
