@@ -93,61 +93,16 @@ pub(crate) fn grant_factory_plans(
                 .building_upgrades()
                 .types()
                 .iter()
-                .any(|&country| rules.country_name(country).is_none())
-            {
-                return Err("House permanent plan Country is absent from Rules");
-            }
-        }
-        Ok(())
-    }
-
-    ///10048E90 ->10045A80 copies TechnoExt+40, including null. Called at the
-    ///existing successful MCV/slave-manager transfer point, never on capture.
-    pub(crate) fn transfer_factory_country(&mut self, source: u64, target: u64) {
-        let Some(country) = self
-            .substrate
-            .entities
-            .get(source)
-            .map(|entity| entity.original_factory_country())
-        else {
-            return;
-        };
-        if let Some(target) = self.substrate.entities.get_mut(target) {
-            target.initialize_factory_country(country);
-        }
-    }
-
-    /// `100449D0` scans the building's base Type and its three installed
-    /// upgrade pointers; one Permanent flag grants that building's preserved
-    /// Country to its current House. Grand_Opening (`100100B0`) passes the
-    /// building; the upgrade Put hook (`10014490`) passes the upgrade being
-    /// put, with no upgrades of its own, not the host.
-    pub(crate) fn grant_factory_plans(&mut self, id: u64, rules: &RuleSet) {
-        let Some(building) = self.substrate.entities.get(id) else {
-            return;
-        };
-        if building.category() != EntityCategory::Structure {
-            return;
-        }
-        let Some(country) = building.original_factory_country() else {
-            return;
-        };
-        let grants = std::iter::once(building.type_ref())
-            .chain(
-                building
-                    .building_upgrades()
-                    .types()
-                    .iter()
-                    .flatten()
-                    .copied(),
-            )
-            .any(|type_id| {
-                self.object_type(type_id, rules)
-                    .is_some_and(ObjectType::factory_owners_permanent)
-            });
-        if grants && let Some(house) = self.houses.get_mut(&building.owner()) {
-            house.acquire_factory_plan(country);
-        }
+                .flatten()
+                .copied(),
+        )
+        .any(|type_id| {
+            interner
+                .object_type(type_id, rules)
+                .is_some_and(ObjectType::factory_owners_permanent)
+        });
+    if grants && let Some(house) = houses.get_mut(&building.owner()) {
+        house.acquire_factory_plan(country);
     }
 }
 
