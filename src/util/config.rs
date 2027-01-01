@@ -979,10 +979,15 @@ impl GameConfig {
                 ra2_dir,
                 settings_dir: settings_dir.map_or_else(default_settings_dir, Ok)?,
                 mod_name,
+                mod_order: Vec::new(),
+                mod_mixes: Vec::new(),
+                saved_game_dir: false,
+                migration: None,
             },
             graphics,
             gameplay,
             profile,
+            replay: ReplayConfig::default(),
         })
     }
 
@@ -994,10 +999,15 @@ impl GameConfig {
                 ra2_dir,
                 settings_dir: default_settings_dir()?,
                 mod_name: None,
+                mod_order: Vec::new(),
+                mod_mixes: Vec::new(),
+                saved_game_dir: false,
+                migration: None,
             },
             graphics: GraphicsConfig::default(),
             gameplay: GameplayConfig::default(),
             profile: ProfileConfig::default(),
+            replay: ReplayConfig::default(),
         };
         config.paths.separate_settings_from_assets()?;
         Ok(config)

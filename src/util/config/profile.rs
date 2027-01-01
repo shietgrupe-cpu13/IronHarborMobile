@@ -467,6 +467,8 @@ impl<'a> StartupIni<'a> {
                 radar_coverage: self.optional_flag("VERA", "RadarCoverage")?,
                 unit_command_panel: self.optional_flag("VERA", "UnitCommandPanel")?,
                 high_terrain_building_lift: self.flag("VERA", "HighTerrainBuildingLift", false)?,
+                camera_zoom_min: GraphicsConfig::default().camera_zoom_min,
+                camera_zoom_max: GraphicsConfig::default().camera_zoom_max,
             },
             gameplay: GameplayConfig {
                 input_delay_ticks: self
