@@ -568,119 +568,13 @@ impl Simulation {
     }
 }
 
-    /// The copy of the world drawing reads while this one ticks elsewhere
-    /// (docs/sim-thread.md). It shares no storage with this world:
-    ///
-    /// - it holds no objects (its entity store is [`EntityStore::detached`];
-    ///   the presentation frame holds their draw records), and none of the
-    ///   state only gameplay reads (the zone and path grids, the team script
-    ///   VM, the movement pass's kept products, the reveal pass's answers,
-    ///   the Houses' spatial threat grids, the AI's base reservations and the
-    ///   structures' navigation cells);
-    /// - its fog is only what `viewer`, the local player, sees
-    ///   ([`FogState::presentation_copy`]);
-    /// - its terrain, overlays, smudges, terrain objects, interner and
-    ///   occupation grids are `reuse`'s, the last copy, brought up to this
-    ///   world by copying only what changed since (`util::synced`); without
-    ///   `reuse` they are copied whole;
-    /// - its Dummy cell and its Main RNG are its own.
-    pub fn presentation_copy(
-        &mut self,
-        viewer: Option<InternedId>,
-        reuse: Option<Simulation>,
-    ) -> Simulation {
-        // What the copy leaves out.
-        let mut fog = std::mem::take(&mut self.fog);
-        let entities = std::mem::replace(&mut self.substrate.entities, EntityStore::detached());
-        let zone_grid = self.zone_grid.take();
-        let path_grid = self.path_grid.take();
-        let team_script_vm = std::mem::take(&mut self.team_script_vm);
-        let movement_pass_cache = std::mem::take(&mut self.movement_pass_cache);
-        let reveal_viewers = std::mem::take(&mut self.reveal_viewers);
-        // CellClass +0xDC, one word per reserved cell: a city map's thousands
-        // of buildings reserve tens of thousands, which cloned took most of
-        // the copy. Only the AI's base planning reads them.
-        let base_reservations = std::mem::take(&mut self.substrate.base_reservations);
-        let structure_navigation_cells = std::mem::take(&mut self.structure_navigation_cells);
-        // Each House's spatial threat grid (a large map's is 66,564 dwords,
-        // thirty Houses about 8 MB) is AI state only gameplay reads.
-        let spatial_threats: Vec<_> = self
-            .houses
-            .values_mut()
-            .map(HouseState::take_spatial_threat)
-            .collect();
-        #[cfg(any(test, feature = "test-support"))]
-        let test_recorders = (
-            std::mem::take(&mut self.lifecycle_test_events),
-            std::mem::take(&mut self.frame_step_trace),
-            std::mem::take(&mut self.house_ai_activation_order_test_trace),
-        );
-        // What it syncs. The previous copy's other parts are freed on the
-        // pool, and the syncs run there beside the clone of the rest.
-        let mut synced = SyncedWorld::take(self);
-        let (mut theirs, old_fog) = reuse.map_or_else(Default::default, |mut old| {
-            let theirs = SyncedWorld::take(&mut old);
-            let old_fog = std::mem::take(&mut old.fog);
-            crate::sim::parallel::drop_on_pool(old);
-            (theirs, old_fog)
-        });
-        // The Anim store is copied into the presentation world. Clone it on
-        // the pool beside the other presentation-copy work.
-        let anims = std::mem::take(&mut self.substrate.anims);
-        let mut copy = None;
-        let mut fog_copy = None;
-        let mut anims_copy = None;
-        let this = &*self;
-        let fog_ref = &mut fog;
-        let anims_ref = &anims;
-        // The parts share only reads, so they run at once: the syncs, the
-        // viewer's fog, and the Anim clone on the pool; the rest is cloned
-        // on the caller.
-        crate::sim::parallel::alongside(
-            || synced.sync_into(&mut theirs),
-            || {
-                crate::sim::parallel::alongside(
-                    || {
-                        fog_copy = Some(fog_ref.presentation_copy(viewer, old_fog));
-                        anims_copy = Some(anims_ref.clone());
-                    },
-                    || copy = Some(this.clone()),
-                )
-            },
-        );
-        for (house, grid) in self.houses.values_mut().zip(spatial_threats) {
-            house.restore_spatial_threat(grid);
-        }
-        let mut copy = copy.expect("cloned beside the syncs");
-        let fog_copy = fog_copy.expect("fog copied beside the clone");
-        let anims_copy = anims_copy.expect("anims cloned beside the rest");
-        synced.put(self);
-        theirs.put(&mut copy);
-        copy.fog = fog_copy;
-        copy.substrate.anims = anims_copy;
-        copy.house_alliances = self
-            .house_alliances
-            .detached(&self.interner, &copy.interner);
-        copy.shared_cell_dummy = copy.shared_cell_dummy.fork_query_identity();
-        self.fog = fog;
-        self.substrate.anims = anims;
-        self.substrate.entities = entities;
-        self.zone_grid = zone_grid;
-        self.path_grid = path_grid;
-        self.team_script_vm = team_script_vm;
-        self.movement_pass_cache = movement_pass_cache;
-        self.reveal_viewers = reveal_viewers;
-        self.substrate.base_reservations = base_reservations;
-        self.structure_navigation_cells = structure_navigation_cells;
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            (
-                self.lifecycle_test_events,
-                self.frame_step_trace,
-                self.house_ai_activation_order_test_trace,
-            ) = test_recorders;
-        }
-        copy
+/// The objects that may draw differently since the last take, leaving
+/// none: for the presentation's atlas check, which then checks only
+/// those. The simulation never reads these logs.
+pub fn take_looks(entities: &mut EntityStore, anims: &mut AnimStore) -> ChangedLooks {
+    ChangedLooks {
+        entities: entities.take_looks(),
+        anims: anims.take_looks(),
     }
 }
 
