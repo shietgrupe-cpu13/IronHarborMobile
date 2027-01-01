@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 
+use crate::map::cell_text::CellText;
 use crate::rules::ini_parser::{IniFile, IniSection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -80,7 +81,7 @@ const WAYPOINT_RADIX: u32 = 26;
 const STOCK_WAYPOINT_SLOT_COUNT: u32 = WAYPOINT_RADIX + WAYPOINT_RADIX.pow(2);
 
 /// VERA extends map-authored waypoints through ZZZ.
-pub(crate) const WAYPOINT_SLOT_COUNT: u32 = STOCK_WAYPOINT_SLOT_COUNT + WAYPOINT_RADIX.pow(3);
+pub const WAYPOINT_SLOT_COUNT: u32 = STOCK_WAYPOINT_SLOT_COUNT + WAYPOINT_RADIX.pow(3);
 
 /// Decode an alphabetic waypoint shared by trigger actions and TeamTypes.
 /// `FUN_00763690` reads up to two ASCII letters from the start of the token.
@@ -110,7 +111,7 @@ fn waypoint_letter(byte: u8) -> Option<u32> {
 }
 
 /// Portable bound for Scenario's waypoint allocation.
-pub(crate) fn waypoint_slot(index: i32) -> Option<u32> {
+pub fn waypoint_slot(index: i32) -> Option<u32> {
     u32::try_from(index)
         .ok()
         .filter(|&index| index < WAYPOINT_SLOT_COUNT)
@@ -148,21 +149,6 @@ fn read_numbered_waypoints(
     (0..end).filter_map(move |index| read_waypoint(section, format, index, &index.to_string()))
 }
 
-fn read_waypoint(section: &IniSection, index: u32, key: &str) -> Option<Waypoint> {
-    let coords = section.read_int(key, 0);
-    // Zero is unset; other values are unpacked as signed coordinates and wrap
-    // to the low 16 bits, including negative inputs to the native reader.
-    (coords != 0).then(|| Waypoint {
-        index,
-        rx: (coords % WAYPOINT_COORD_FACTOR) as u16,
-        ry: (coords / WAYPOINT_COORD_FACTOR) as u16,
-    })
-}
-
-fn read_numbered_waypoints(section: &IniSection, end: u32) -> impl Iterator<Item = Waypoint> + '_ {
-    (0..end).filter_map(move |index| read_waypoint(section, index, &index.to_string()))
-}
-
 /// Parse `[Waypoints]` into a waypoint index -> cell mapping.
 ///
 /// Mirrors ScenarioClass__Read_Waypoints @ 0x0068BDC0. Stock slots are
@@ -173,6 +159,7 @@ pub fn parse_waypoints(ini: &IniFile) -> HashMap<u32, Waypoint> {
         return HashMap::new();
     };
 
+    let format = CellText::from_ini(ini);
     // The extension stays sparse. It examines authored decimal keys above the
     // stock range instead of probing every one of the 17,576 extra slots.
     let extended = section.keys().filter_map(|key| {
@@ -182,15 +169,16 @@ pub fn parse_waypoints(ini: &IniFile) -> HashMap<u32, Waypoint> {
         }
         let index = key.parse::<u32>().ok()?;
         if (STOCK_WAYPOINT_SLOT_COUNT..WAYPOINT_SLOT_COUNT).contains(&index) {
-            read_waypoint(section, index, key)
+            read_waypoint(section, format, index, key)
         } else {
             None
         }
     });
-    let waypoints: HashMap<_, _> = read_numbered_waypoints(section, STOCK_WAYPOINT_SLOT_COUNT)
-        .chain(extended)
-        .map(|waypoint| (waypoint.index, waypoint))
-        .collect();
+    let waypoints: HashMap<_, _> =
+        read_numbered_waypoints(section, format, STOCK_WAYPOINT_SLOT_COUNT)
+            .chain(extended)
+            .map(|waypoint| (waypoint.index, waypoint))
+            .collect();
 
     if !waypoints.is_empty() {
         log::info!("Parsed {} waypoints from [Waypoints]", waypoints.len());
@@ -203,7 +191,12 @@ pub(crate) fn read_multiplayer_start_waypoints(ini: &IniFile, capacity: i32) -> 
     let Some(section) = ini.section("Waypoints") else {
         return Vec::new();
     };
-    read_numbered_waypoints(section, multiplayer_start_slot_limit(capacity)).collect()
+    read_numbered_waypoints(
+        section,
+        CellText::from_ini(ini),
+        multiplayer_start_slot_limit(capacity),
+    )
+    .collect()
 }
 
 /// Return multiplayer start waypoints (0..=7) sorted by waypoint index.
