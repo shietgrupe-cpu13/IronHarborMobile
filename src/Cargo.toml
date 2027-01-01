@@ -121,6 +121,16 @@ serde_json = { workspace = true }
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 rayon = "1.11"
 
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+web-time = { version = "1", optional = true }
+# The browser's main thread may not block, so rayon's own locks spin there.
+rayon = { version = "1.11", optional = true, features = ["web_spin_lock"] }
+# The same for the locks a tick and the draw share (`util::sync`).
+wasm_sync = { version = "0.1.2", optional = true }
+getrandom = { version = "=0.3.4", optional = true, features = ["wasm_js"] }
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
