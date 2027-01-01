@@ -113,7 +113,14 @@ impl RotationGroup {
             return None;
         }
         let target = next_primary(&self.members, primary)?;
-        if !self.initial && !crate::sim::production::can_select_factory_primary(sim, rules, target)
+        if !self.initial
+            && !crate::sim::production::can_select_factory_primary(
+                sim.entities(),
+                sim.interner(),
+                sim.production(),
+                rules,
+                target,
+            )
         {
             return None;
         }
@@ -297,44 +304,6 @@ impl PrimaryRotationState {
             }
         }
     }
-
-/// Send the groups' orders; each one admitted leaves its "Primary building
-/// selected" line unheard on this game until frame `until`.
-fn send(
-    state: &mut AppState,
-    rotation: &mut PrimaryRotationState,
-    owner_name: &str,
-    owner: InternedId,
-    turns: Vec<Turn>,
-    now: u64,
-) {
-    let until = command_executed_by(state, now);
-    rotation.admit_turns(turns, until, |order| {
-        // A full local queue is backpressure: the order goes out later, and
-        // the turn is still owed. Any other refusal is permanent, and the
-        // group does not offer the turn again.
-        let no_room = state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .is_some_and(|runtime| runtime.simulation.available_local_command_slots() == 0);
-        if try_schedule_command(state, owner_name, order).is_none() {
-            return if no_room {
-                Admitted::NoRoom
-            } else {
-                Admitted::Refused
-            };
-        }
-        state.match_state.match_audio.quiet.expect(
-            QuietSound::HouseEva {
-                owner,
-                event: PRIMARY_SELECTED_EVA,
-            },
-            now,
-            until,
-        );
-        Admitted::Yes
-    });
 }
 
 /// Send the groups' orders; each one admitted leaves its "Primary building
@@ -405,12 +374,23 @@ pub fn hotkey_pressed(
         Some((owner, now, rotating, turns))
     });
     let rotating = result.map(|(owner, now, rotating, turns)| {
-        send(state, &mut rotation, &owner_name, owner, turns, now);
+        send(
+            bus.sim_runtime,
+            bus.match_diagnostics,
+            bus.live_network,
+            match_audio,
+            &mut rotation,
+            &owner_name,
+            owner,
+            turns,
+            now,
+        );
         rotating
     });
-    state.match_state.input.primary_rotation = rotation;
+    *input.primary_rotation_mut() = rotation;
     if let Some(rotating) = rotating {
-        crate::app::input::messages::post_primary_rotation(state, rotating);
+        let mut ctx = bus.message_ctx();
+        crate::app::input::messages::post_primary_rotation(&mut ctx, sounds, rotating);
     }
 }
 
@@ -441,9 +421,19 @@ pub fn frame_pass(
         Some((owner, now, turns))
     });
     if let Some((owner, now, turns)) = result {
-        send(state, &mut rotation, &owner_name, owner, turns, now);
+        send(
+            sim_runtime,
+            match_diagnostics,
+            live_network,
+            match_audio,
+            &mut rotation,
+            &owner_name,
+            owner,
+            turns,
+            now,
+        );
     }
-    state.match_state.input.primary_rotation = rotation;
+    *input.primary_rotation_mut() = rotation;
 }
 
 #[cfg(all(test, tests_app_input_d_z))]
