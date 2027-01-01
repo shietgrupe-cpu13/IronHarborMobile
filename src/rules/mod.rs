@@ -252,17 +252,8 @@ pub mod threat_coefficients;
 /// build; every remaining piece's PR moves its sites and deletes its feature
 /// (issue #5361).
 pub const PHOBOS_ENABLED: bool = cfg!(feature = "phobos");
-/// Whether this binary includes VERA20K's own extension behaviors. INIs cannot
-/// change it; builds without the feature keep every stock path.
-pub const VERAX_ENABLED: bool = cfg!(feature = "verax");
-/// Whether this binary includes the NPBUG bug-fix extension. INIs cannot
-/// change it; builds without the feature keep every native path.
-pub const NPBUG_ENABLED: bool = cfg!(feature = "npbug");
-pub mod ares_switch;
-pub(crate) mod npatch_switch;
-pub(crate) mod ares_prerequisites;
-pub(crate) mod ares_armor;
-pub(crate) mod ares_emp;
+pub mod alpha_image_assets;
+pub mod animation_sequence;
 pub(crate) mod ares_abilities;
 pub(crate) mod ares_armor;
 pub(crate) mod ares_bounty;

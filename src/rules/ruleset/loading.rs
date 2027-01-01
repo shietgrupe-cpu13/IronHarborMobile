@@ -42,9 +42,10 @@ impl RuleSet {
 
     /// Project processed Rules into the game's rules, the Ares way when their
     /// registry reads that way (`ares_switch::ares_way`). The projection's
-    /// reader lookups are recorded, so the per-game Ares, Phobos and NPatch
-    /// switches it stores ([`Self::ares`], [`Self::phobos`], [`Self::npatch`])
-    /// also count the keys only these readers read.
+    /// reader lookups are recorded, so the per-game Ares, Phobos, Kratos and
+    /// NPatch switches it stores ([`Self::ares`], [`Self::phobos`],
+    /// [`Self::kratos`], [`Self::npatch`]) also count the keys only these
+    /// readers read.
     pub fn from_processed_rules(processed: &ProcessedRulesLayers) -> Result<Self, RulesError> {
         Self::boxed_from_processed_rules(processed).map(|rules| *rules)
     }
@@ -60,10 +61,106 @@ impl RuleSet {
         );
         let (rules, reads) = crate::rules::ares_switch::record(|| Self::project(processed));
         let mut rules = rules?;
-        rules.ares = processed.ares_inputs().decide(&reads);
-        rules.ares_kept_off = processed.ares_inputs().kept_off(&reads);
-        rules.phobos = crate::rules::phobos_switch::decide(&reads);
-        rules.npatch = processed.npatch_inputs().decide(&reads);
+        rules.bind_grinding_type_lists();
+        // A save from before this PR's master switches has an empty
+        // `phobos_inputs` and no marker. It must keep the answer it was saved
+        // with: its keys still decide, but the new `[General] Ares/Kratos/
+        // Phobos` keys must not turn an extension on behind its back.
+        let has_master_switches = processed.phobos_inputs().saved_with_switches();
+        let ares_global = has_master_switches
+            .then_some(rules.general.ares_enabled)
+            .flatten();
+        let kratos_global = has_master_switches
+            .then_some(rules.general.kratos_enabled)
+            .flatten();
+        let phobos_global = has_master_switches
+            .then_some(rules.general.phobos_enabled)
+            .flatten();
+        rules.ares = processed.ares_inputs().decide(ares_global, &reads);
+        rules.ares_kept_off = processed.ares_inputs().kept_off(ares_global, &reads);
+        rules.phobos = processed.phobos_inputs().decide(phobos_global, &reads);
+        if crate::rules::ares_switch::ares_way() || rules.phobos {
+            for (name, supers) in processed.additional_super_weapon_states() {
+                if let Some(handle) = rules.type_handle_in_category(ObjectCategory::Building, name)
+                {
+                    let building = &mut rules.object_list[handle.0 as usize];
+                    building.project_additional_super_weapons(supers);
+                }
+            }
+        }
+        if !rules.phobos {
+            rules.phobos_visuals = Default::default();
+            rules.phobos_globals.build_limit_group_content_if_any_match = false;
+            rules
+                .phobos_globals
+                .build_limit_group_not_buildable_if_queue_match = false;
+            rules.anim_remap_default_color_scheme = crate::rules::house_colors::HouseColorIndex(0);
+            rules.anim_remap_use_invoker_fallback = false;
+            for terrain in rules.terrain_object_types.values_mut() {
+                terrain.minimap_color = None;
+            }
+        }
+        if rules.phobos
+            && !rules
+                .warheads
+                .contains_key(crate::rules::phobos_radiation::DEFAULT_RADIATION_WARHEAD_ID)
+        {
+            let id = crate::rules::phobos_radiation::DEFAULT_RADIATION_WARHEAD_ID;
+            let mut warhead = WarheadType::from_ini_section(id, IniSection::empty());
+            warhead.kratos_damage_text = rules.kratos_damage_text_default.clone();
+            rules.warhead_types.push(warhead);
+            rules.warheads.insert(
+                id.to_owned(),
+                WarheadHandle(rules.warhead_types.len() as u32 - 1),
+            );
+        }
+        rules.kratos = processed.kratos_inputs().decide(kratos_global, &reads);
+        rules.kratos_auto_from_art = processed.kratos_inputs().art_keys_can_enable(kratos_global);
+        let npatch_inputs = processed.npatch_inputs();
+        let npatch_global = rules.general.npatch_enabled;
+        rules.npatch = npatch_inputs.decide(npatch_global, &reads);
+        rules.npatch_fixes = npatch_inputs.fixes(npatch_global);
+        rules.clear_npatch_superweapon_actions();
+        if rules.phobos {
+            rules.apply_phobos_global_defaults(processed);
+        } else {
+            rules.clear_phobos_locomotor_aliases();
+            // Phobos re-enables `[JumpjetControls]` as the TechnoType
+            // constructor seed. With the switch off, gamemd keeps its own
+            // constructor seeds; restore them after the switch is known.
+            for object in &mut rules.object_list {
+                object.jumpjet_params = object.jumpjet_params_stock.clone();
+                // The type `CrashROT=` is a Phobos-only field. With the
+                // switch off, keep the constructor/absence value so no
+                // saved or partially read type can retain a Phobos rate.
+                object.jumpjet_crash_rot = -1;
+                // `AreaGuardRange=` and `MaxGuardRange=` are Phobos keys too.
+                // Their readers keep the parsed values so the switch decision
+                // can see them (`rules/phobos_switch.rs`); with the switch
+                // off, `GetGuardRange` keeps the original body's shape: no
+                // Area Guard override and the native 0x1000 lepton cap.
+                object.area_guard_range = None;
+                object.max_guard_range = crate::rules::object_type::DEFAULT_MAX_GUARD_RANGE_LEPTONS;
+                // `ConsideredVehicle=` is a Phobos-only BuildingType override.
+                // With the switch off, `is_1x1_with_undeploy` must answer the
+                // stock `UndeploysInto`/Foundation question.
+                object.phobos_considered_vehicle = None;
+                // `SubterraneanHeight=` and `SubterraneanSpeed=` are Phobos
+                // keys too; the Tunnel locomotor keeps its -256 / 19 lepton
+                // shape unless the switch plays.
+                object.subterranean_height = None;
+                object.subterranean_speed = None;
+                object.build_limit_group = Default::default();
+            }
+            // `Jumpjet*=` warhead overrides and `SuppressRevengeWeapons*`
+            // only apply while Phobos is on; with the switch off the target's
+            // own Jumpjet block stands and no warhead suppresses revenge fire.
+            for warhead in &mut rules.warhead_types {
+                warhead.jumpjet_override = Default::default();
+                warhead.suppress_revenge_weapons = false;
+                warhead.suppress_revenge_weapon_types.clear();
+            }
+        }
         rules.reads_ares_way = processed.native_registry_state().reads_ares_way();
         rules.apply_ra2(crate::util::ra2_launch::enabled());
         Ok(rules)
@@ -1863,204 +1960,28 @@ impl RuleSet {
         );
         let color_add = processed.color_add_state().0.clone();
 
-        // Step 1: Parse each type registry and load object sections.
-        for &(registry_name, category) in TYPE_REGISTRIES {
-            let ids: Vec<String> = parse_registry(ini, registry_name);
-            log::info!("Registry [{}]: {} entries", registry_name, ids.len());
-
-            for (registry_index, id) in ids.iter().enumerate() {
-                let array_index =
-                    type_array_indices.get_or_insert(category, id, registry_index as i32);
-                if let Some(section) = ini.section(id) {
-                    let mut obj: ObjectType = ObjectType::from_ini_section(id, section, category);
-                    if category == ObjectCategory::Building {
-                        obj.base_plan_type_index = array_index;
-                    }
-                    if obj.base_reservation_writer_eligible() {
-                        obj.base_reservation_spacing = Some(ai_base_spacing);
-                    }
-                    let key = id.to_ascii_uppercase();
-                    // Find-or-allocate is per native type registry. A duplicate
-                    // within one registry reuses its slot; the same ID in a
-                    // different registry remains a distinct native type.
-                    let handle = match object_category_index.get(category, id) {
-                        Some(TypeHandle(idx)) => {
-                            log::warn!(
-                                "Object '{}' merges onto an existing case-duplicate {:?} type",
-                                id,
-                                category,
-                            );
-                            object_list[idx as usize] = obj;
-                            TypeHandle(idx)
-                        }
-                        None => {
-                            let handle = TypeHandle(object_list.len() as u32);
-                            object_list.push(obj);
-                            object_category_index.insert(category, id, handle);
-                            handle
-                        }
-                    };
-                    if object_index.get(&key).is_some_and(|prior| *prior != handle) {
-                        log::warn!(
-                            "Object '{}' is registered in multiple native type categories",
-                            id
-                        );
-                    }
-                    // Preserve the pre-existing broad lookup's later-registry
-                    // winner for callers that do not own a category order.
-                    object_index.insert(key, handle);
-                } else {
-                    log::trace!(
-                        "Object '{}' listed in [{}] but has no section",
-                        id,
-                        registry_name
-                    );
-                }
-            }
-
-            // Store ID lists per category.
-            match category {
-                ObjectCategory::Infantry => infantry_ids = ids,
-                ObjectCategory::Vehicle => vehicle_ids = ids,
-                ObjectCategory::Aircraft => aircraft_ids = ids,
-                ObjectCategory::Building => building_ids = ids,
-            }
-        }
-
-        // Step 2: WeaponTypes. The ordered Rules processor allocated every
-        // weapon a reached reader names (TechnoType slots, DeathWeapon,
-        // OccupyWeapon, SuperWeapon WeaponType, [CombatDamage] DeathWeapon,
-        // Projectile AirburstWeapon/ShrapnelWeapon, ...) and keeps each one
-        // even when nothing current references it: Action42 indexes this
-        // family directly (6E2390). Its retained Damage, Speed, Range,
-        // Projectile, Warhead, Anim, OccupantAnim, OpenToppedAnim and
-        // AttachedParticleSystem are retained here; AssaultAnim is retained by
-        // this pass too, and Report lists bind below through the SOUNDMD catalog.
-        let mut weapons: LookupMap<String, WeaponHandle> = LookupMap::default();
-        let mut weapon_types: Vec<WeaponType> = Vec::new();
-        for state in processed.weapon_states() {
-            let Some(section) = ini.section(state.id) else {
-                log::trace!("Weapon '{}' allocated but has no section", state.id);
-                continue;
-            };
-            let mut weapon = WeaponType::from_ini_section(&section.name, section);
-            weapon.speed = state.speed;
-            weapon.range_leptons = state.range_leptons;
-            weapon.projectile = state.projectile.map(str::to_owned);
-            weapon.damage = state.damage;
-            weapon.warhead = state.warhead.map(str::to_owned);
-            weapon.anim = state.anim.to_vec();
-            weapon.assault_anim = state.assault_anim.map(str::to_owned);
-            weapon.occupant_anim = state.occupant_anim.map(str::to_owned);
-            weapon.open_topped_anim = state.open_topped_anim.map(str::to_owned);
-            weapon.attached_particle_system = state.attached_particle_system.map(str::to_owned);
-            if crate::rules::ares_switch::ares_way() {
-                weapon.ares_visuals.bolt_particle_system = state.ares_bolt_particle_system.clone();
-                weapon.ares_ivan_bomb.warhead = state.ares_ivan_bomb_warhead.clone();
-                weapon.ares_abductor.anim = state.ares_abductor_anim.map(str::to_owned);
-                weapon.ares_cursors = state.ares_cursors;
-            }
-            // A repeated ID replaces the earlier weapon under its key. The
-            // reserve is `insert`'s, so the keys iterate in the order they
-            // did when the map held the weapons themselves.
-            weapons.reserve(1);
-            match weapons.entry(section.name.clone()) {
-                std::collections::hash_map::Entry::Occupied(slot) => {
-                    weapon_types[slot.get().0 as usize] = weapon;
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(WeaponHandle(weapon_types.len() as u32));
-                    weapon_types.push(weapon);
-                }
-            }
-        }
-        // Step 3: Parse warhead sections. The projected [Warheads] registry is
-        // the processor's whole Warhead family: the [Warheads] values and
-        // every reference-driven allocation, weapons' warheads and the
-        // [Radiation] RadSiteWarhead included.
-        // Assign handles in projected registry order. Iterating a RandomState
-        // HashSet here could give identical rule loads different handles.
-        let warhead_ids = parse_registry(ini, "Warheads");
-        let mut warheads: LookupMap<String, WarheadHandle> = LookupMap::default();
-        let mut warhead_types: Vec<WarheadType> = Vec::new();
-        for warhead_id in &warhead_ids {
-            if let Some(section) = ini.section(warhead_id) {
-                // Find-or-allocate by the section's canonical header name, so
-                // two references differing only in case resolve to one type
-                // (the original engine matches case-insensitively).
-                let canonical = section.name.clone();
-                warheads.entry(canonical.clone()).or_insert_with(|| {
-                    warhead_types.push(WarheadType::from_ini_section(&canonical, section));
-                    WarheadHandle(warhead_types.len() as u32 - 1)
-                });
-            } else {
-                log::trace!("Warhead '{}' referenced but has no section", warhead_id);
-            }
-        }
-
-        // Step 4: Collect projectile IDs referenced by weapons and parse them.
-        let mut projectiles: LookupMap<String, ProjectileHandle> = LookupMap::default();
-        let mut projectile_types: Vec<ProjectileType> = Vec::new();
-        // Assign handles in first weapon-reference order. The membership set
-        // only drops repeated references; it never supplies iteration order.
-        let mut projectile_ids = Vec::new();
-        let mut seen_projectile_ids = LookupSet::default();
-        for weapon in &weapon_types {
-            if let Some(proj_id) = weapon.projectile.as_deref()
-                && seen_projectile_ids.insert(proj_id)
-            {
-                projectile_ids.push(proj_id);
-            }
-        }
-        for proj_id in projectile_ids {
-            if let Some(section) = ini.section(proj_id) {
-                // Find-or-allocate by canonical section name (see warheads above).
-                // Stock rulesmd references [InvisibleLow] as both "InvisibleLow"
-                // and "Invisiblelow"; this collapses them to one entry, as the
-                // original engine does.
-                let canonical = section.name.clone();
-                projectiles.entry(canonical.clone()).or_insert_with(|| {
-                    projectile_types
-                        .push(ProjectileType::from_ini_section(&canonical, section, None));
-                    ProjectileHandle(projectile_types.len() as u32 - 1)
-                });
-            } else {
-                log::trace!("Projectile '{}' referenced but has no section", proj_id);
-            }
-        }
-
-        // Step 5: Parse superweapon type registry.
-        let ares_super_weapon_metadata: BTreeMap<_, _> = if crate::rules::ares_switch::ares_way() {
-            processed
-                .super_weapon_availability_states()
-                .map(|(name, metadata)| (name.to_ascii_uppercase(), metadata))
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
-        let mut super_weapons: HashMap<String, SuperWeaponType> = HashMap::new();
-        let sw_ids: Vec<String> = parse_registry(ini, "SuperWeaponTypes");
-        let super_weapon_order: Vec<String> = sw_ids.clone();
-        for sw_id in &sw_ids {
-            if let Some(section) = ini.section(sw_id) {
-                let sw = SuperWeaponType::from_ini_section_with_range(
-                    sw_id,
-                    section,
-                    ares_super_weapon_metadata
-                        .get(&sw_id.to_ascii_uppercase())
-                        .map(|ext| ext.launch().range()),
-                    general.psychic_reveal_radius,
-                );
-                super_weapons.insert(sw_id.clone(), sw);
-            } else {
-                log::trace!(
-                    "SuperWeapon '{}' listed in [SuperWeaponTypes] but has no section",
-                    sw_id
-                );
-            }
-        }
-        log::info!("SuperWeaponTypes: {} loaded", super_weapons.len());
-
+        let ParsedObjectRegistries {
+            object_list,
+            object_index,
+            object_category_index,
+            type_array_indices,
+            infantry_ids,
+            vehicle_ids,
+            aircraft_ids,
+            building_ids,
+        } = parse_object_type_registries(
+            ini,
+            &general.jumpjet_defaults,
+            &kratos_health_text_globals,
+            &kratos_building_range_globals,
+            &kratos_aircraft_attitude_globals,
+            ai_base_spacing,
+        );
+        let (weapons, weapon_types) = parse_weapon_types(processed, ini);
+        let (warheads, mut warhead_types) = parse_warhead_types(ini, &kratos_damage_text_globals);
+        let (projectiles, projectile_types) = parse_projectile_types(ini, &weapon_types);
+        let (ares_super_weapon_metadata, super_weapons, super_weapon_order) =
+            parse_superweapon_types(ini, processed, general.psychic_reveal_radius);
         // Parse [CombatDamage] defaults (particle-system fallbacks).
         let mut combat_damage: CombatDamageDefaults = ini
             .section("CombatDamage")
@@ -2303,7 +2224,12 @@ impl RuleSet {
             ares: false,
             ares_kept_off: false,
             phobos: false,
+            kratos: false,
+            kratos_auto_from_art: false,
+            kratos_damage_text_disabled,
+            kratos_damage_text_default,
             npatch: false,
+            npatch_fixes: false,
             ra2: false,
             reads_ares_way: false,
             ares_global_controls: processed.ares_global_controls().clone(),
@@ -2879,7 +2805,7 @@ fn project_country_side_registry<'a>(
             assert!(index < side_ids.len(), "retained Country Side exists");
             SideIdx(u8::try_from(side).expect("SIDE_LIMIT keeps the Side registry within u8"))
         }));
-        let fields = rules.entry(id.to_owned()).or_insert_with(|| {
+        let fields = rules.entry(key.clone()).or_insert_with(|| {
             let mut fields = CountryRules::from_ini_section(section);
             fields.color_scheme = color;
             fields.parent_country = parent.to_owned();
@@ -2895,7 +2821,7 @@ fn project_country_side_registry<'a>(
         // identity matches, so an earlier Country keeps a name a later one
         // repeats. The alias is the one the scan reads for this identity
         // (`RuleSet::country_lookup_members`).
-        for name in fields.name.as_deref().into_iter().chain([id]) {
+        for name in fields.name.as_deref().into_iter().chain([key.as_str()]) {
             country_name_indices
                 .entry(name.to_ascii_uppercase())
                 .or_insert(index);

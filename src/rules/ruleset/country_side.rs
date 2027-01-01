@@ -431,7 +431,7 @@ impl RuleSet {
     /// the first Country of the scan for every alias and identity, so a
     /// lookup compares no names. A debug build under the live-read check runs
     /// the scan beside it.
-    pub(crate) fn country_index_of_name(&self, name: &str) -> Option<CountryIdx> {
+    pub fn country_index_of_name(&self, name: &str) -> Option<CountryIdx> {
         // The shared owner answers `<random>` with -2 before its scan.
         let found = (!name.eq_ignore_ascii_case("<random>"))
             .then(|| {

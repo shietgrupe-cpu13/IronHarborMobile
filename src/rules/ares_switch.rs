@@ -220,22 +220,6 @@ pub(crate) fn phobos_reads() -> PhobosReads {
     PhobosReads(PhantomData)
 }
 
-/// Marks the reads made while it lives as an NPatch reader's.
-#[must_use = "the scope ends when the guard drops"]
-pub(crate) struct NpatchReads(OnThisThread);
-
-/// Open an NPatch reader scope.
-pub(crate) fn npatch_reads() -> NpatchReads {
-    RECORDER.with_borrow_mut(|recorder| recorder.npatch_depth += 1);
-    NpatchReads(PhantomData)
-}
-
-impl Drop for NpatchReads {
-    fn drop(&mut self) {
-        RECORDER.with_borrow_mut(|recorder| recorder.npatch_depth -= 1);
-    }
-}
-
 impl Drop for PhobosReads {
     fn drop(&mut self) {
         RECORDER.with_borrow_mut(|recorder| recorder.phobos_depth -= 1);
@@ -315,18 +299,7 @@ impl Recorder {
 /// lookups only.
 pub(crate) fn note_found(section: &str, key: &str) {
     RECORDER.with_borrow_mut(|recorder| {
-        // A not-Ares scope wins over the reader that opened it.
-        let reader = if recorder.not_ares_depth > 0 {
-            Reader::Stock
-        } else if recorder.phobos_depth > 0 {
-            Reader::Phobos
-        } else if recorder.npatch_depth > 0 {
-            Reader::Npatch
-        } else if recorder.ares_depth > 0 {
-            Reader::Ares
-        } else {
-            Reader::Stock
-        };
+        let reader = recorder.reader();
         if let Some(reads) = recorder.active.as_mut() {
             reads.note(reader, section, key);
         }
@@ -380,6 +353,7 @@ enum Reader {
     Stock,
     Ares,
     Phobos,
+    Kratos,
     Npatch,
 }
 
@@ -388,6 +362,7 @@ enum Reader {
 pub struct KeyReads {
     ares: SectionKeys,
     phobos: SectionKeys,
+    kratos: SectionKeys,
     npatch: SectionKeys,
     stock: SectionKeys,
 }
@@ -401,6 +376,7 @@ impl KeyReads {
             Reader::Stock => &mut self.stock,
             Reader::Ares => &mut self.ares,
             Reader::Phobos => &mut self.phobos,
+            Reader::Kratos => &mut self.kratos,
             Reader::Npatch => &mut self.npatch,
         };
         let keys = match map.get_mut(section) {
@@ -417,6 +393,7 @@ impl KeyReads {
         for (map, later) in [
             (&mut self.ares, later.ares),
             (&mut self.phobos, later.phobos),
+            (&mut self.kratos, later.kratos),
             (&mut self.npatch, later.npatch),
             (&mut self.stock, later.stock),
         ] {
@@ -441,6 +418,7 @@ impl KeyReads {
     fn read_outside_ares(&self, section: &str, key: &str) -> bool {
         Self::found(&self.stock, section, key)
             || Self::found(&self.phobos, section, key)
+            || Self::found(&self.kratos, section, key)
             || Self::found(&self.npatch, section, key)
     }
 
@@ -456,16 +434,30 @@ impl KeyReads {
         Self::keys(&self.phobos).filter(|(section, key)| {
             !Self::found(&self.stock, section, key)
                 && !Self::found(&self.ares, section, key)
+                && !Self::found(&self.kratos, section, key)
                 && !Self::found(&self.npatch, section, key)
         })
     }
 
-    /// The NPatch readers' keys that no stock, Ares or Phobos reader found.
+    /// The Kratos readers' keys that no stock, Ares, Phobos or NPatch reader of
+    /// these reads saw (`kratos_switch`).
+    pub(super) fn kratos_only(&self) -> impl Iterator<Item = (&str, &str)> {
+        Self::keys(&self.kratos).filter(|(section, key)| {
+            !Self::found(&self.stock, section, key)
+                && !Self::found(&self.ares, section, key)
+                && !Self::found(&self.phobos, section, key)
+                && !Self::found(&self.npatch, section, key)
+        })
+    }
+
+    /// The NPatch readers' keys that no stock, Ares, Phobos or Kratos reader of
+    /// these reads saw (`npatch_switch`).
     pub(super) fn npatch_only(&self) -> impl Iterator<Item = (&str, &str)> {
         Self::keys(&self.npatch).filter(|(section, key)| {
             !Self::found(&self.stock, section, key)
                 && !Self::found(&self.ares, section, key)
                 && !Self::found(&self.phobos, section, key)
+                && !Self::found(&self.kratos, section, key)
         })
     }
 }

@@ -1091,9 +1091,29 @@ pub struct RuleSet {
     /// Whether Phobos plays in this game, decided once from its Rules
     /// projection by `rules::phobos_switch`. Read through [`Self::phobos`].
     phobos: bool,
-    /// Whether NPatch plays in this game, decided from its Rules data.
+    /// Whether Kratos plays in this game, decided once from the reads its
+    /// processed rules and projection made by `rules::kratos_switch`. Read
+    /// through [`Self::kratos`].
+    kratos: bool,
+    /// Whether the Kratos automatic decision is still open for AnimType ART
+    /// keys (`auto` setting and no `[General] Kratos=`), decided in
+    /// `from_processed_rules`; `install_art_data` may turn `kratos` on.
+    kratos_auto_from_art: bool,
+    /// Kratos DamageText's global `[AudioVisual] DamageText.Hidden` kill
+    /// switch, including the `DamageText.0.` layer its `Awake` reads.
+    kratos_damage_text_disabled: bool,
+    /// Kratos DamageText config for a synthetic warhead with no section.
+    kratos_damage_text_default: crate::rules::kratos_damage_text::DamageTextData,
+    /// Whether NPatch plays in this game, decided once from the reads its
+    /// processed rules and projection made by `rules::npatch_switch`. Read
+    /// through [`Self::npatch`]. Individual NPatch keys may turn this on so
+    /// their own feature runs.
     npatch: bool,
-    /// VERA: whether this game plays RA2 Mode (docs/ra2-mode.md), decided once
+    /// Whether NPatch's bug-fix chains apply. They need the explicit
+    /// `[General] NPatch=yes` master switch: one feature key must not
+    /// silently turn every NPExt fix on. Read through [`Self::npatch_fixes`].
+    npatch_fixes: bool,
+    /// VERA: whether this game plays RA2 Mode (docs/en/ra2-mode.md), decided once
     /// at load from the launch's choice (`util::ra2_launch`). Read through
     /// [`Self::ra2`].
     ra2: bool,

@@ -3157,6 +3157,41 @@ impl RuleSet {
             }
         }
         let general = &self.general;
+        if self.phobos {
+            let wake_globals = (
+                general.walk_locomotor_makes_wake,
+                general.hover_locomotor_makes_wake,
+                general.drive_locomotor_makes_wake,
+                general.ship_locomotor_makes_wake,
+                general.wake_grapple.as_deref(),
+                general.wake_sinking.as_deref(),
+            );
+            let type_wakes = self
+                .object_list
+                .iter()
+                .filter_map(|object| {
+                    let config = object.phobos_wake_config();
+                    (config != (None, None, None, None))
+                        .then_some(((object.category, object.id.to_ascii_uppercase()), config))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if wake_globals != (false, true, true, true, None, None) || !type_wakes.is_empty() {
+                b"phobos-custom-wake-v1".hash(&mut hasher);
+                wake_globals.hash(&mut hasher);
+                type_wakes.hash(&mut hasher);
+            }
+            let fire_globals = (&general.small_fire.name, &general.large_fire.name);
+            if !fire_globals.0.is_empty() || !fire_globals.1.is_empty() {
+                b"phobos-fire-anim-globals-v1".hash(&mut hasher);
+                fire_globals.hash(&mut hasher);
+            }
+        }
+        if self.npatch() {
+            b"npatch-features-v1".hash(&mut hasher);
+        }
+        if self.npatch_fixes() {
+            b"npatch-fixes-v1".hash(&mut hasher);
+        }
         if self.npatch() {
             general.vehicle_parachute.hash(&mut hasher);
         }
@@ -3308,7 +3343,145 @@ impl RuleSet {
             self.general.ai_fire_sale_delay.hash(&mut hasher);
             self.general.ai_all_to_hunt.hash(&mut hasher);
             self.general.gather_when_mcv_deploy.hash(&mut hasher);
+            self.general.unit_power_drain.hash(&mut hasher);
+            // Paradropped Infantry and Units take a mission after landing. The
+            // globals and only the types that author an override decide it;
+            // default values add no tag, so a game with none keeps its
+            // identity. With Phobos off the feature's readers and this block
+            // are inert.
+            let paradrop_missions =
+                Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                    let value = (object.paradrop_mission(), object.ai_paradrop_mission());
+                    (value.0.is_some() || value.1.is_some()).then_some((&object.id, value))
+                }));
+            if self.general.paradrop_mission != crate::rules::mission_data::MissionType::Guard
+                || self.general.ai_paradrop_mission != crate::rules::mission_data::MissionType::Hunt
+                || !paradrop_missions.is_empty()
+            {
+                b"phobos-paradrop-mission-v1".hash(&mut hasher);
+                self.general.paradrop_mission.hash(&mut hasher);
+                self.general.ai_paradrop_mission.hash(&mut hasher);
+                paradrop_missions.hash(&mut hasher);
+            }
+            // The paradrop plane's drop spacing decides when units land, and a
+            // negative end delay decides whether it leaves the map at all. Both
+            // keys live in AircraftTypeExt, so only an AircraftType's authored
+            // value counts; default values add no tag, so a game with none
+            // keeps its identity.
+            let paradrop_delays = Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                if object.category != crate::rules::object_type::ObjectCategory::Aircraft {
+                    return None;
+                }
+                let value = (object.paradrop_delay(), object.paradrop_end_delay());
+                (value.0.is_some() || value.1.is_some()).then_some((&object.id, value))
+            }));
+            if self.general.paradrop_delay != 5
+                || self.general.paradrop_end_delay != 5
+                || !paradrop_delays.is_empty()
+            {
+                b"phobos-paradrop-delay-v1".hash(&mut hasher);
+                self.general.paradrop_delay.hash(&mut hasher);
+                self.general.paradrop_end_delay.hash(&mut hasher);
+                paradrop_delays.hash(&mut hasher);
+            }
+            let guard_ranges = Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                let value = (object.area_guard_range, object.max_guard_range);
+                (value
+                    != (
+                        None,
+                        crate::rules::object_type::DEFAULT_MAX_GUARD_RANGE_LEPTONS,
+                    ))
+                    .then_some((&object.id, value))
+            }));
+            if !guard_ranges.is_empty() {
+                b"phobos-guard-range-v1".hash(&mut hasher);
+                guard_ranges.hash(&mut hasher);
+            }
+            let subterranean = Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                let value = (object.subterranean_height, object.subterranean_speed);
+                (value != (None, None)).then_some((&object.id, value))
+            }));
+            if self.general.subterranean_height != -0x100
+                || self.general.subterranean_speed != 19
+                || !subterranean.is_empty()
+            {
+                b"phobos-subterranean-travel-v1".hash(&mut hasher);
+                self.general.subterranean_height.hash(&mut hasher);
+                self.general.subterranean_speed.hash(&mut hasher);
+                subterranean.hash(&mut hasher);
+            }
             self.general.art_image_swap.hash(&mut hasher);
+            let damaged_speeds = Self::by_upper_id(
+                self.object_list
+                    .iter()
+                    .filter_map(|object| object.damaged_speed().map(|value| (&object.id, value))),
+            );
+            if self.general.damaged_speed
+                != crate::rules::phobos_damaged_speed::DEFAULT_DAMAGED_SPEED
+                || !damaged_speeds.is_empty()
+            {
+                b"phobos-damaged-speed-v1".hash(&mut hasher);
+                self.general.damaged_speed.hash(&mut hasher);
+                damaged_speeds.hash(&mut hasher);
+            }
+            b"phobos-alternate-flh-v1".hash(&mut hasher);
+            self.general.alternate_flh_on_turret.hash(&mut hasher);
+            self.general.alternate_flh_apply_vehicle.hash(&mut hasher);
+            Self::by_upper_id(self.object_list.iter().map(|object| {
+                (
+                    &object.id,
+                    (
+                        object.alternate_flh_on_turret(),
+                        object.alternate_flh_apply_vehicle(),
+                    ),
+                )
+            }))
+            .hash(&mut hasher);
+            let alternate5 = Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                object
+                    .alternate_fire_flh_five()
+                    .map(|port| (&object.id, port))
+            }));
+            if !alternate5.is_empty() {
+                b"phobos-alternate-flh5-v1".hash(&mut hasher);
+                alternate5.hash(&mut hasher);
+            }
+            // Phobos' `AlternateFLHs` of an open-topped type, whose riders
+            // fire from them, where they answer apart from the stock five and
+            // `AlternateFLH5`: a later rules pass appended its ports again, a
+            // key after `AlternateFLH5` added one, or Phobos' parser read one
+            // of the first five apart from the stock reader. A game without
+            // any of these keeps its identity.
+            let alternate_flhs = Self::by_upper_id(
+                self.object_list
+                    .iter()
+                    .filter(|object| object.open_topped)
+                    .filter_map(|object| {
+                        object
+                            .distinct_phobos_alternate_fire_flhs()
+                            .map(|ports| (&object.id, ports))
+                    }),
+            );
+            if !alternate_flhs.is_empty() {
+                b"phobos-alternate-flhs-v1".hash(&mut hasher);
+                alternate_flhs.hash(&mut hasher);
+            }
+            let multi_turret = Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                (object.extra_turret_count() > 0).then(|| {
+                    (
+                        &object.id,
+                        (
+                            object.extra_turret_count(),
+                            object.burst_per_turret(),
+                            object.extra_turret_offsets(),
+                        ),
+                    )
+                })
+            }));
+            if !multi_turret.is_empty() {
+                b"phobos-unit-multi-turret-v1".hash(&mut hasher);
+                multi_turret.hash(&mut hasher);
+            }
             b"phobos-power-surplus-v1".hash(&mut hasher);
             self.general.enable_power_surplus.hash(&mut hasher);
             self.general.power_surplus.hash(&mut hasher);
