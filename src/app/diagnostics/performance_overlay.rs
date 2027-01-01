@@ -153,58 +153,9 @@ impl PanelPlacement {
 
 /// A match the panel reads its unit count, Most CPU areas and tick counts
 /// from.
-pub(crate) struct MatchPanel<'a> {
-    pub(crate) placement: PanelPlacement,
-    pub(crate) host: &'a SimHost,
-    pub(crate) loop_counts: crate::app::match_runtime::frame_pacer::LoopCounts,
-}
-
-/// The panel over the battlefield of the match on screen, if one is.
-pub(crate) fn match_panel(state: &crate::app::AppState) -> Option<MatchPanel<'_>> {
-    if state.frontend.screen != crate::ui::game_screen::GameScreen::InGame {
-        return None;
-    }
-    // The battlefield is the frame beside the sidebar column and the command
-    // bar's strip: its top left in the original, wherever a layout puts it.
-    #[cfg(not(target_os = "android"))]
-    let (x, y, width, _) = crate::app::input::camera::tactical_viewport_px(state);
-    #[cfg(target_os = "android")]
-    let (_, y, width, _) = crate::app::input::camera::tactical_viewport_px(state);
-    #[cfg(not(target_os = "android"))]
-    let (scale, (left, top)) = state.tactical_zoom().map_or((1.0, (0, 0)), |zoom| {
-        (zoom.percent as f32 / 100.0, zoom.origin)
-    });
-    #[cfg(target_os = "android")]
-    let scale = state
-        .tactical_zoom()
-        .map_or(1.0, |zoom| zoom.percent as f32 / 100.0);
-    #[cfg(target_os = "android")]
-    let (left, top) = {
-        let window = state.platform.window.inner_size();
-        let (dx, dy) = crate::util::display_insets::frame_offset(
-            (state.render_width(), state.render_height()),
-            (window.width, window.height),
-        );
-        let [lane_x, _, _, _] = crate::app::presentation::field_parts::rect(
-            state,
-            crate::ui::field_layout::FieldPart::Messages,
-        );
-        let lane = lane_x + dx + crate::ui::messages::MESSAGE_X_INSET;
-        (
-            lane as f32 * scale - EDGE * scale,
-            y as f32 * scale + dy as f32,
-        )
-    };
-    #[cfg(not(target_os = "android"))]
-    let (left, top) = (
-        left as f32 + x as f32 * scale,
-        top as f32 + y as f32 * scale,
-    );
-    Some(MatchPanel {
-        placement: PanelPlacement::top_left(left, top, width as f32 * scale, scale),
-        host: &state.match_state.sim_runtime,
-        loop_counts: state.platform.frame_pacer.loop_counts(),
-    })
+pub struct MatchPanel {
+    pub placement: PanelPlacement,
+    pub sample: Option<MatchSample>,
 }
 
 impl PerformanceOverlay {
@@ -357,10 +308,11 @@ impl PerformanceOverlay {
         }
         let size = [destination.width(), destination.height()];
         let over_battlefield = in_match.is_some();
-        let (placement, source) = match in_match {
-            Some(panel) => (panel.placement, Some((panel.host, panel.loop_counts))),
-            // Loading and menu screens: the window's own pixels, at shell
-            // scale and clear of Android's top-left cutout or rounded corner.
+        let (placement, sample) = match in_match {
+            Some(panel) => (panel.placement, panel.sample),
+            // Loading and menu screens: the window's own pixels, at the same
+            // shell scale a match's battlefield uses, moved off the screen's
+            // rounded corner and cutout.
             None => {
                 #[cfg(target_os = "android")]
                 let (dx, dy) = {

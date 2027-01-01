@@ -103,32 +103,6 @@ fn only_shown(key: &str) -> bool {
             .is_some_and(|(_, kind)| SHOWN_KINDS.contains(&kind))
 }
 
-/// Kinds of file that need not match for a multiplayer game: text tables,
-/// fonts, movies, screen images and documents. The simulation side (`sim`,
-/// `rules`, `map`, `net`) reads none of these kinds. Rules, Art, AI, mode and
-/// map INIs are compared as read; sounds, EVA/theme INIs, audio and palettes
-/// still count because maps or rules can refer to their entries.
-///
-/// RESIDUAL: an Ares sound, EVA or theme INI can include a file of an
-/// excluded kind. Trigger: players have different included text and a map
-/// trigger uses that list's index. Effect: their start agreement can miss
-/// the difference; rare. This follows upstream `eb8e03c4f`'s same exclusion.
-///
-/// These files stay in the full mod file list used by Check Files.
-const SHOWN_KINDS: [&str; 19] = [
-    "CSF", "FNT", "BIK", "VQA", "PCX", "PNG", "JPG", "JPEG", "BMP", "GIF", "ICO", "TXT", "MD",
-    "PDF", "RTF", "HTM", "HTML", "URL", "LOG",
-];
-const SHOWN_NAMES: [&str; 1] = ["MOUSE.SHA"];
-
-fn only_shown(key: &str) -> bool {
-    let name = key.rsplit('/').next().unwrap_or(key);
-    SHOWN_NAMES.contains(&name)
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(_, kind)| SHOWN_KINDS.contains(&kind))
-}
-
 /// The most files of one mod that are compared. A mod has a few thousand;
 /// folders that link into one another can list far more.
 const FILES_LIMIT: usize = 50_000;
@@ -205,7 +179,7 @@ impl FileList {
             all.update(entry.key.as_bytes());
             all.update(&entry.digest);
         }
-        (all.finalize(), any)
+        all.finalize()
     }
 
     /// Read the text of a `mod-files.txt`, or say why it is not one:
