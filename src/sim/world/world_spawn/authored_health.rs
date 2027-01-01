@@ -3,6 +3,9 @@
 //! Unit7435DA, Aircraft41B3A5, Infantry51FE5C, Building44FB67.
 
 use super::*;
+use crate::map::cell_index::NativeCellIdentity;
+use crate::map::resolved_terrain::NativeCellQuery;
+use crate::sim::game_entity::voxel_recoil_state::VoxelRecoil;
 use crate::util::native_x87::{NativeF64Bits, X87Chop53 as X87};
 
 pub(super) fn map_object_type<'a>(
@@ -20,7 +23,7 @@ pub(super) fn map_object_type<'a>(
 }
 
 pub(super) fn authored_health(category: EntityCategory, authored: i32, strength: i32) -> i32 {
-    let authored = if category == EntityCategory::Structure {
+    let authored = if category.is_structure() {
         authored.min(256)
     } else {
         authored
@@ -53,31 +56,73 @@ pub(super) fn authored_health(category: EntityCategory, authored: i32, strength:
 /// `0x0041B3C0..0x0041B3EB`, `InfantryClass::Read_INI` at
 /// `0x0051FE77..0x0051FEA3` and `CCINIClass::ReadScenarioBuildings` at
 /// `0x0044FB9F..0x0044FBCF`.
-fn apply(entity: &mut GameEntity, authored: i32, strength: i32) {
+fn apply(
+    entities: &mut crate::sim::entity_store::EntityStore,
+    id: u64,
+    authored: i32,
+    strength: i32,
+) {
+    let Some((entity, health)) = entities.get_mut_with_health(id) else {
+        return;
+    };
     let actual = authored_health(entity.category(), authored, strength);
-    entity.health.set(actual);
-    entity.estimated_health.reset(actual);
+    health.set(actual);
+    if let Some(estimated) = entities.estimated_health_mut(id) {
+        estimated.reset(actual);
+    }
 }
 
 impl Simulation {
     /// Mobile loaders write authored HP only after successful Unlimbo and reload
     /// live type Strength then. Building44FB67..44FBF9 writes both fields first.
-    /// Keeping this transaction separate also preserves constructor Strength for
-    /// manager creation and admission callbacks of mobile classes.
+    /// Keeping this transaction separate also preserves constructor health
+    /// (type Strength, or Phobos InitialStrength) for manager creation and
+    /// admission callbacks of mobile classes.
     pub(super) fn unlimbo_authored_techno(
         &mut self,
         entity: GameEntity,
+        hot: crate::sim::entity_store::HotRow,
+        voxel_recoil: Option<Box<VoxelRecoil>>,
+        parasite: crate::sim::combat::parasite_state::FootParasite,
         authored: i32,
+        check_infantry_cell: bool,
+        terrain: Option<&ResolvedTerrainGrid>,
         rules: &RuleSet,
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
     ) -> (u64, RevealOutcome) {
-        let building = entity.category() == EntityCategory::Structure;
+        let building = entity.category().is_structure();
         // InitManagers belongs to construction, before the map loader's stores.
-        let (id, position) = self.store_with_constructor_managers(
+        let (id, position) = store_with_constructor_managers(
+            &mut self.substrate,
+            &mut self.interner,
+            &self.session,
+            &self.object_placement_scope,
+            &mut self.scenario_rng,
+            &mut self.native_unique_ids,
+            &mut self.houses,
+            &mut self.planning,
             entity,
+            hot,
+            voxel_recoil,
+            parasite,
             rules,
             &mut super::FrameEffects::default(),
+            None,
         );
+        // A map infantry row consumes its constructor identity even on a
+        // missing cell. Real cells outside the playable area remain legal.
+        if check_infantry_cell && let Some(terrain) = terrain.or(self.map.resolved_terrain.as_ref())
+        {
+            let [x, y] = crate::sim::movement::ground_pose::position_world_xy(&position);
+            if NativeCellQuery::canonical(terrain).lookup_world(x, y) == NativeCellIdentity::Dummy {
+                return (
+                    id,
+                    RevealOutcome::Failed(
+                        crate::sim::world::lifecycle::RevealFailure::RejectedEarly,
+                    ),
+                );
+            }
+        }
         if building {
             let entity = self
                 .substrate
@@ -91,14 +136,7 @@ impl Simulation {
             )
             .expect("map class type was resolved before construction")
             .strength;
-            apply(
-                self.substrate
-                    .entities
-                    .get_mut(id)
-                    .expect("constructed map Techno"),
-                authored,
-                strength,
-            );
+            apply(&mut self.substrate.entities, id, authored, strength);
         }
         let (id, outcome) = self.unlimbo_constructed_parent(
             id,
@@ -122,9 +160,7 @@ impl Simulation {
                 })
                 .expect("admitted map Techno retains a resolved live type")
                 .strength;
-            if let Some(entity) = self.substrate.entities.get_mut(id) {
-                apply(entity, authored, strength);
-            }
+            apply(&mut self.substrate.entities, id, authored, strength);
         }
         (id, outcome)
     }

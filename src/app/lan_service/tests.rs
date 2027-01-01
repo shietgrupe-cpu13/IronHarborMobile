@@ -5,10 +5,11 @@ use crate::sim::{house_state::HouseState, world::Simulation};
 pub(super) fn service() -> LanService {
     let mut service = LanService::open_on(
         UdpBindConfig {
-            primary: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
-            alternate: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            primary: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            alternate: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         },
         &[],
+        "test-build".into(),
     )
     .unwrap();
     service.setup_scope = Some(SessionScope {
@@ -18,105 +19,7 @@ pub(super) fn service() -> LanService {
     service
 }
 
-#[test]
-fn same_named_games_keep_each_host_endpoint() {
-    let mut service = service();
-    let host = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
-    let other = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1236);
-    service.record_advertised_game(host, "Host".into(), false, 10);
-    service.record_advertised_game(other, "Host".into(), true, 11);
-    let original = service
-        .game(endpoint_id(host))
-        .expect("original host's advertisement");
-    assert!(!original.open);
-    assert_eq!(original.last_seen, 10);
-
-    service.record_advertised_game(host, "Host".into(), true, 12);
-    let reopened = service.game(endpoint_id(host)).unwrap();
-    assert!(reopened.open);
-    assert_eq!(reopened.last_seen, 12);
-    assert_eq!(service.game(endpoint_id(other)).unwrap().last_seen, 11);
-    assert_eq!(service.games.len(), 2);
-}
-
-#[test]
-fn full_discovery_tables_ignore_new_senders_and_refresh_listed_ones() {
-    // One port past the address cap on one address, then one port per address
-    // until one sender past the table cap: the last of each run is refused.
-    let senders = |cap: usize, per_address: usize| -> Vec<SocketAddrV4> {
-        let address = |index: usize| Ipv4Addr::from(0x0A00_0000 + u32::try_from(index).unwrap());
-        let ports = (0..=per_address)
-            .map(|port| SocketAddrV4::new(address(0), 1234 + u16::try_from(port).unwrap()));
-        let others =
-            (1..=cap - per_address + 1).map(|index| SocketAddrV4::new(address(index), 1234));
-        ports.chain(others).collect()
-    };
-    let mut service = service();
-    let games = senders(MAX_LAN_GAMES, MAX_LAN_GAMES_PER_ADDRESS);
-    for &sender in &games {
-        service.record_advertised_game(sender, "Host".into(), false, 10);
-    }
-    let players = senders(MAX_LAN_PARTICIPANTS, MAX_LAN_PARTICIPANTS_PER_ADDRESS);
-    let presence = LanMessage::presence("Guest", 0, 0).unwrap();
-    for &sender in &players {
-        service.record_observed_participant(sender, presence.clone(), 10);
-    }
-    assert_eq!(service.games.len(), MAX_LAN_GAMES);
-    assert_eq!(service.observed_participants.len(), MAX_LAN_PARTICIPANTS);
-    let refused_games = [games[MAX_LAN_GAMES_PER_ADDRESS], *games.last().unwrap()];
-    assert!(
-        refused_games
-            .iter()
-            .all(|&sender| service.game(endpoint_id(sender)).is_none())
-    );
-    let refused_players = [
-        players[MAX_LAN_PARTICIPANTS_PER_ADDRESS],
-        *players.last().unwrap(),
-    ];
-    assert!(
-        service
-            .observed_participants
-            .iter()
-            .all(|peer| !refused_players.contains(&peer.endpoint))
-    );
-
-    service.record_advertised_game(games[0], "Host".into(), true, 12);
-    let refreshed = service.game(endpoint_id(games[0])).unwrap();
-    assert!(refreshed.open);
-    assert_eq!(refreshed.last_seen, 12);
-    service.record_observed_participant(players[0], presence, 12);
-    assert_eq!(service.observed_participants[0].last_seen, 12);
-}
-
-/// The `0x549` handler broadcasts only for another row (`0x005DDCFF`);
-/// the discovery rebuild's clamp sends the game query alone (`0x005DB9FF`).
-#[test]
-fn a_selection_forces_only_what_its_native_caller_forces() {
-    let mut service = service();
-    let all = DueBroadcasts {
-        discovery: true,
-        query: true,
-        presence: true,
-    };
-    let none = DueBroadcasts {
-        discovery: false,
-        query: false,
-        presence: false,
-    };
-    assert_eq!(service.due_broadcasts(10, false), all);
-    service.select_game(Some(1), LanSelectionChange::Unchanged);
-    assert_eq!(service.due_broadcasts(11, false), none);
-    service.select_game(Some(2), LanSelectionChange::Clamped);
-    let query = DueBroadcasts {
-        query: true,
-        ..none
-    };
-    assert_eq!(service.due_broadcasts(12, false), query);
-    service.select_game(Some(3), LanSelectionChange::Changed);
-    assert_eq!(service.due_broadcasts(13, false), all);
-}
-
-fn launch() -> crate::skirmish_launch::SkirmishLaunchSession {
+pub(super) fn launch() -> crate::skirmish_launch::SkirmishLaunchSession {
     let profile: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
         "tools/map_observation.command-bar.example.json",
     ))
@@ -135,7 +38,7 @@ fn launch() -> crate::skirmish_launch::SkirmishLaunchSession {
     launch
 }
 
-pub(super) fn session(host: bool, remote: SocketAddrV4) -> MatchSession {
+pub(super) fn session(host: bool, remote: SocketAddr) -> MatchSession {
     let mut session = MatchSession::default();
     session.enter_network(NetworkReturnContext::LanLobby);
     let mut launch = launch();
@@ -147,46 +50,6 @@ pub(super) fn session(host: bool, remote: SocketAddrV4) -> MatchSession {
         .bind_network_endpoint(if host { "Guest" } else { "Host" }, remote)
         .unwrap();
     session
-}
-
-fn next_message(service: &mut LanService, session: &MatchSession) -> GlobalMessage {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        service.transport.as_mut().unwrap().service(32);
-        if let Some(message) = service.pop_lobby_received(session) {
-            return message;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "LAN packet did not arrive"
-        );
-        std::thread::yield_now();
-    }
-}
-
-fn global_frames(service: &mut LanService, now: u32) -> Vec<Vec<u8>> {
-    let mut frames = Vec::new();
-    service
-        .transport
-        .as_mut()
-        .unwrap()
-        .global_mut()
-        .service(now, &mut |_, bytes| frames.push(bytes.to_vec()));
-    frames
-}
-
-fn global_receive(service: &mut LanService, source: SocketAddrV4, frame: &[u8]) -> Vec<Vec<u8>> {
-    let mut replies = Vec::new();
-    service
-        .transport
-        .as_mut()
-        .unwrap()
-        .global_mut()
-        .receive(source, 0, frame, &mut |_, bytes| {
-            replies.push(bytes.to_vec())
-        })
-        .unwrap();
-    replies
 }
 
 fn global_capacity(service: &mut LanService, slots: usize) {
@@ -223,494 +86,95 @@ fn chat_reaches_others_in_the_fixed_colour_and_skips_its_own_copy() {
 }
 
 #[test]
-fn go_drain_observes_worker_failure_with_the_empty_queue() {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{Duration, Instant};
-
-    static BUCKET: AtomicU32 = AtomicU32::new(0);
-    fn bucket() -> u32 {
-        BUCKET.load(Ordering::Acquire)
+fn an_ipv6_guest_queries_missing_players_without_broadcast_discovery() {
+    let local = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0));
+    if std::net::UdpSocket::bind(local).is_err() {
+        eprintln!("skipping guest query test because IPv6 loopback is unavailable");
+        return;
     }
-    let sink = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    sink.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let std::net::SocketAddr::V4(destination) = sink.local_addr().unwrap() else {
-        unreachable!()
-    };
-    let mut service = service();
-    let transport = service.transport.as_mut().unwrap();
-    transport.global_mut().set_timing(RetryTiming {
-        retry_delta: 0,
-        max_retries: u32::MAX,
-        timeout: 0,
-    });
-    transport.start_io_pump(bucket).unwrap();
-    assert!(
-        service
-            .queue_go(&LanMessage::ready_to_go(), &[direct(destination)])
-            .unwrap()
-    );
-
-    // The first real send succeeds, but this socket deliberately never
-    // sends an ACK. Hold the fixture clock while the main poll reads OK.
-    BUCKET.store(1, Ordering::Release);
-    let mut bytes = [0; crate::net::udp::UDP_DATAGRAM_CAPACITY];
-    let (length, _) = sink.recv_from(&mut bytes).unwrap();
-    assert!(length > 20);
-    assert_eq!(&bytes[20..24], &0x13_u32.to_le_bytes());
-    let earlier = service.transport.as_mut().unwrap().service(1);
-    let earlier_ok = earlier.discarded_global_sends == 0 && earlier.failed_peer.is_none();
-    assert!(earlier_ok);
-    assert_eq!(service.queued_setup_count(), 1);
-
-    // Interleave the existing retry/timeout/discard body AFTER that poll
-    // and BEFORE the GO admission observation. No injected queue/report.
-    BUCKET.store(2, Ordering::Release);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while service.queued_setup_count() != 0 {
-        assert!(Instant::now() < deadline, "GO reply did not time out");
-        std::thread::yield_now();
-    }
-    let observation = service.go_transport_observation(earlier_ok).unwrap();
-    assert_eq!(observation.queued, 0);
-    assert!(
-        !observation.service_ok,
-        "a timed-out GO reply must not become a successful empty drain"
-    );
-    // The admission snapshot must leave diagnostics for their ordinary
-    // consumer instead of silently eating the worker's failure report.
-    assert_eq!(
-        service
-            .transport
-            .as_mut()
-            .unwrap()
-            .service(2)
-            .discarded_global_sends,
-        1
-    );
-}
-
-#[test]
-fn admission_proofs_bind_current_attempt_scope_full_build_and_selected_rules() {
-    let mut service = service();
-    let host = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);
-    service.pending_host = Some(host);
-    service.join_nonce = Some([11; 16]);
-    let agreement = super::super::shell_network_setup::agreement::MultiplayerAgreement {
-        version: super::super::shell_network_setup::agreement::version(),
-        rules_digest: "a".repeat(64),
-    };
-    service.setup_agreement = Some(agreement.clone());
-    let proof = LanSessionProof {
-        scope: service.setup_scope().unwrap(),
-        join_nonce: [11; 16],
-        admission_nonce: [0; 16],
-        version: agreement.version,
-        rules_digest: agreement.rules_digest,
-    };
-    let packet = LanMessage::join_accepted(
-        "Host",
-        crate::net::lan_messages::LanAcceptance {
-            country: 0,
-            color: 1,
-            assigned_row: 1,
-            observer_row: 7,
-        },
-    )
-    .unwrap()
-    .with_session_proof(&proof)
-    .unwrap();
-    let decoded = LanMessage::decode(packet.as_bytes()).unwrap();
-    let mut received = decoded.session_proof().unwrap().unwrap();
-    assert_eq!(
-        received, proof,
-        "full build/rules identities must survive the native packet tail"
-    );
-    assert!(service.accepts_join_reply(host, &received));
-    assert!(service.validate_peer_agreement(&received));
-    received.join_nonce = [12; 16];
-    assert!(
-        !service.accepts_join_reply(host, &received),
-        "old attempt cannot complete the new join"
-    );
-    received = proof.clone();
-    received.scope.epoch = [8; 16];
-    assert!(
-        !service.validate_peer_agreement(&received),
-        "old room cannot ready/GO a new room"
-    );
-    received = proof.clone();
-    received.scope.revision -= 1;
-    assert!(
-        !service.validate_scope(&received),
-        "delayed A0/K0 cannot retract a newer revision"
-    );
-    received = proof.clone();
-    received.version.push('x');
-    assert!(
-        !service.validate_peer_agreement(&received),
-        "same package version with another build is incompatible"
-    );
-    received = proof;
-    received.rules_digest = "b".repeat(64);
-    assert!(
-        !service.validate_peer_agreement(&received),
-        "a different selected mode/rules closure is incompatible"
-    );
-}
-
-/// Source `local`'s direct spawn.ini for `count` humans, all on loopback
-/// with port 1300 + source (docs/spawn.md).
-fn direct_spawn(
-    count: usize,
-    local: usize,
-    seed: u32,
-) -> crate::app::frontend::cncnet_spawn::NetworkSpawn {
-    let mut text = format!(
-        "[Settings]\nName=P{local}\nSide={}\nColor={local}\nPlayerCount={count}\n\
-         SourceIndex={local}\nSeed={seed}\nSpecialHouseIsAlly=No\nPort={}\n",
-        local % 2,
-        1300 + local
-    );
-    for (other, source) in (0..count).filter(|&source| source != local).enumerate() {
-        text.push_str(&format!(
-            "[Other{}]\nName=P{source}\nSide={}\nColor={source}\nSourceIndex={source}\n\
-             Ip=127.0.0.1\nPort={}\n",
-            other + 1,
-            source % 2,
-            1300 + source
-        ));
-    }
-    match crate::app::frontend::cncnet_spawn::SpawnRequest::parse(&text)
+    let open = || {
+        LanService::open_on(
+            UdpBindConfig {
+                primary: local,
+                alternate: local,
+            },
+            &[],
+            "test-build".into(),
+        )
         .unwrap()
-        .game
-    {
-        crate::app::frontend::cncnet_spawn::SpawnGame::Network(network) => *network,
-        other => panic!("expected a network spawn, got {other:?}"),
-    }
-}
-
-fn direct_admission(count: usize, local: usize, seed: u32) -> (DirectAdmission, u16) {
-    let network = direct_spawn(count, local, seed);
-    let crate::app::frontend::cncnet_spawn::SpawnTransport::Direct(direct) = network.transport
-    else {
-        panic!("direct transport");
     };
-    (
-        DirectAdmission::derive(&network.session, seed, &direct.peers, b"map").unwrap(),
-        direct.local_port,
-    )
-}
-
-#[test]
-fn direct_spawn_participants_derive_one_admission() {
-    let endpoint = |source: usize| SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1300 + source as u16);
-    let all: Vec<_> = (0..3).map(|local| direct_admission(3, local, 77)).collect();
-    let (host, host_port) = &all[0];
-    assert_eq!(*host_port, 1300);
-    assert_ne!(host.scope.epoch, [0; 16]);
-    assert_eq!(host.scope.revision, 1, "a scope the match transport admits");
-    assert_eq!(host.host, None, "source 0 is the host");
-    for (local, (admission, port)) in all.iter().enumerate() {
-        assert_eq!(*port, 1300 + local as u16);
-        assert_eq!(admission.scope, host.scope, "one shared setup scope");
-        assert_ne!(admission.local.join_nonce, [0; 16]);
-        assert_ne!(admission.local.admission_nonce, [0; 16]);
-        let remote: Vec<_> = admission.peers.iter().map(|peer| peer.0).collect();
-        let expected: Vec<_> = (0..3).filter(|&s| s != local).map(endpoint).collect();
-        assert_eq!(remote, expected);
-        for (peer, name, identity) in &admission.peers {
-            let source = usize::from(peer.port() - 1300);
-            assert_eq!(*name, format!("P{source}"));
-            // Each record names the pair that source's own proofs carry.
-            assert_eq!(*identity, all[source].0.local);
-        }
-        if local != 0 {
-            assert_eq!(admission.host, Some(("P0".to_owned(), endpoint(0))));
-        }
-    }
-    assert_ne!(
-        all[1].0.local, all[2].0.local,
-        "sources have distinct pairs"
-    );
-    assert_ne!(
-        direct_admission(3, 1, 78).0.scope,
-        all[1].0.scope,
-        "another launch never shares a scope"
-    );
-    let network = direct_spawn(2, 0, 77);
-    assert!(
-        DirectAdmission::derive(&network.session, 77, &[None, None], b"map").is_err(),
-        "every remote source needs an endpoint"
-    );
-}
-
-#[test]
-fn direct_spawn_admission_satisfies_the_lan_go_owners_over_udp() {
-    let mut host = service();
-    let mut guest = service();
-    let host_address = host.transport.as_ref().unwrap().primary_addr().unwrap();
-    let guest_address = guest.transport.as_ref().unwrap().primary_addr().unwrap();
-    let network = |local: usize| {
-        let mut launch = launch();
-        launch.local_player_index = local;
-        launch
+    let mut guest = open();
+    let mut other = open();
+    let host = open();
+    let address =
+        |service: &LanService| service.transport.as_ref().unwrap().primary_addr().unwrap();
+    let mut session = session(false, address(&host));
+    let scope = SessionScope {
+        epoch: [1; 16],
+        revision: 1,
     };
-    let peers = [None, Some(guest_address)];
-    let host_admission = DirectAdmission::derive(&network(0), 5, &peers, b"map").unwrap();
-    let guest_admission =
-        DirectAdmission::derive(&network(1), 5, &[Some(host_address), None], b"map").unwrap();
-    let host_session = session(true, guest_address);
-    let guest_session = session(false, host_address);
-    let ordinary = service();
-    assert!(!ordinary.setup_roster_complete(&host_session));
-    assert!(!ordinary.setup_maps_verified(None));
-    host.adopt_direct_admission(&host_admission);
-    guest.adopt_direct_admission(&guest_admission);
-    let agreement = super::super::shell_network_setup::agreement::MultiplayerAgreement {
-        version: super::super::shell_network_setup::agreement::version(),
-        rules_digest: "a".repeat(64),
+    guest.accept_join_confirmed(scope, address(&host), "Host".into());
+    let proof = PeerAdmission {
+        join_nonce: [2; 16],
+        admission_nonce: [3; 16],
     };
-    host.setup_agreement = Some(agreement.clone());
-    guest.setup_agreement = Some(agreement);
-    assert!(host.setup_roster_complete(&host_session));
-    assert!(guest.setup_roster_complete(&guest_session));
-    assert!(host.setup_maps_verified(None) && guest.setup_maps_verified(None));
-    assert_eq!(guest.admitted_host, Some(("Host".to_owned(), host_address)));
-    assert!(!host.direct_peers_heard(), "GO waits for every guest");
-
-    guest.send_setup_keepalives(&guest_session).unwrap();
-    guest.transport.as_mut().unwrap().service(31);
-    let received = next_message(&mut host, &host_session);
-    let message = LanMessage::decode(&received.payload).unwrap();
-    assert_eq!(
-        host.accept_setup_keepalive(&host_session, &received, &message, 1)
-            .unwrap(),
-        SetupKeepalive::Renewed,
-        "the keepalive carries the rules both play"
-    );
-    assert!(host.direct_peers_heard());
-
-    host.send_setup_keepalives(&host_session).unwrap();
-    host.transport.as_mut().unwrap().service(32);
-    let received = next_message(&mut guest, &guest_session);
-    let message = LanMessage::decode(&received.payload).unwrap();
-    assert_eq!(
-        guest
-            .accept_setup_keepalive(&guest_session, &received, &message, 2)
-            .unwrap(),
-        SetupKeepalive::Renewed,
-        "the host echoes the guest's own pair"
-    );
-    // GO and its Type13 reply carry proofs the other side admits.
-    let go = host.control_proof().unwrap();
-    assert!(guest.validate_scope(&go) && guest.peer_admission_matches(host_address, &go));
-    let reply = guest.control_proof().unwrap();
-    assert!(host.validate_scope(&reply) && host.peer_admission_matches(guest_address, &reply));
-}
-
-/// A direct spawn's participant of another build or other rules files
-/// derives the same scope and nonces from the launch; its keepalive names
-/// it instead of being dropped until its lease runs out.
-#[test]
-fn direct_spawn_keepalive_of_another_build_or_rules_names_its_participant() {
-    use super::super::shell_network_setup::agreement;
-    let guest = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30125);
-    let session = session(true, guest);
-    let admission = DirectAdmission::derive(
-        session.network_setup().unwrap(),
-        5,
-        &[None, Some(guest)],
-        b"map",
-    )
-    .unwrap();
-    let mut host = service();
-    host.adopt_direct_admission(&admission);
-    host.setup_agreement = Some(agreement::MultiplayerAgreement {
-        version: agreement::version(),
-        rules_digest: "a".repeat(64),
-    });
-    let pair = admission.peers[0].2;
-    let mut keepalive = |sequence, version: String, rules: char| {
-        let proof = LanSessionProof {
-            scope: admission.scope,
-            join_nonce: pair.join_nonce,
-            admission_nonce: pair.admission_nonce,
-            version,
-            rules_digest: rules.to_string().repeat(64),
-        };
-        let message = LanMessage::named(LanNamedMessage::Keepalive, "Guest")
-            .unwrap()
-            .with_session_proof(&proof)
-            .unwrap();
-        let incoming = GlobalMessage {
-            source: guest,
-            product_id: 0xaa04,
-            sequence,
-            payload: message.as_bytes().to_vec(),
-        };
-        host.accept_setup_keepalive(&session, &incoming, &message, 1)
-            .unwrap()
-    };
-    assert_eq!(
-        keepalive(1, "0.1.0:released:0000".into(), 'a'),
-        SetupKeepalive::OtherBuild("Guest".into())
-    );
-    assert_eq!(
-        keepalive(2, agreement::version(), 'b'),
-        SetupKeepalive::OtherRules("Guest".into())
-    );
-    assert_eq!(
-        keepalive(3, agreement::version(), 'a'),
-        SetupKeepalive::Renewed
-    );
-}
-
-#[test]
-fn setup_keepalive_uses_the_confirmed_pair_and_ignores_reordered_replays() {
-    let mut host = service();
-    let mut guest = service();
-    let host_address = host.transport.as_ref().unwrap().primary_addr().unwrap();
-    let guest_address = guest.transport.as_ref().unwrap().primary_addr().unwrap();
-    let host_session = session(true, guest_address);
-    let guest_session = session(false, host_address);
-    guest.join_nonce = Some([11; 16]);
-    guest.admission_nonce = Some([12; 16]);
-    guest.admitted_host = Some(("Host".into(), host_address));
-    let proof = guest.control_proof().unwrap();
-    host.commit_peer_admission(guest_address, "Guest", &proof);
-    guest.replace_peer_admissions([(
-        host_address,
-        "Host".into(),
-        PeerAdmission {
-            join_nonce: [0; 16],
-            admission_nonce: [0; 16],
-        },
-    )]);
-    assert_eq!(host.expired_setup_peer(&host_session, 0), None);
-    assert_eq!(guest.expired_setup_peer(&guest_session, 0), None);
-    // One whole lease minus one bucket may pass without a probe. The real
-    // UDP/global path supplies the sender sequence and physical endpoint.
-    guest.send_setup_keepalives(&guest_session).unwrap();
-    guest.transport.as_mut().unwrap().service(31);
-    let received = next_message(&mut host, &host_session);
-    let message = LanMessage::decode(&received.payload).unwrap();
-    host.setup_scope.as_mut().unwrap().revision += 1;
-    assert!(
-        !host.validate_scope(&proof),
-        "old readiness remains invalid"
-    );
-    assert_eq!(
-        host.accept_setup_keepalive(&host_session, &received, &message, SETUP_PEER_LEASE - 1)
-            .unwrap(),
-        SetupKeepalive::Renewed
-    );
-    assert_eq!(
-        host.accept_setup_keepalive(&host_session, &received, &message, 2 * SETUP_PEER_LEASE - 2)
-            .unwrap(),
-        SetupKeepalive::Ignored
-    );
-    assert_eq!(
-        host.expired_setup_peer(&host_session, 2 * SETUP_PEER_LEASE - 2),
-        None
-    );
-    assert_eq!(
-        host.expired_setup_peer(&host_session, 2 * SETUP_PEER_LEASE - 1),
-        Some((1, guest_address))
-    );
-    // The host echoes this recipient's pair, rather than a public zero
-    // proof, so a fresh same-endpoint guest rejects the former heartbeat.
-    host.send_setup_keepalives(&host_session).unwrap();
-    host.transport.as_mut().unwrap().service(31);
-    let received = next_message(&mut guest, &guest_session);
-    let message = LanMessage::decode(&received.payload).unwrap();
-    assert_eq!(
-        guest
-            .accept_setup_keepalive(&guest_session, &received, &message, 10)
-            .unwrap(),
-        SetupKeepalive::Renewed
-    );
-    guest.admission_nonce = Some([13; 16]);
-    let mut newer = received;
-    newer.sequence = newer.sequence.wrapping_add(1);
-    assert_eq!(
-        guest
-            .accept_setup_keepalive(&guest_session, &newer, &message, 11)
-            .unwrap(),
-        SetupKeepalive::Ignored
-    );
-}
-
-#[test]
-fn setup_peer_expiry_cancels_only_that_endpoint_before_republishing_roster() {
-    let mut host = service();
-    global_capacity(&mut host, 2);
-    let expired = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);
-    let survivor = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30124);
-    let mut session = session(true, expired);
-    let mut other = session.network_setup().unwrap().humans[1].clone();
-    other.name = "Other".into();
-    other.raw_slot_index = Some(2);
-    session.add_network_participant(other).unwrap();
-    session.bind_network_endpoint("Other", survivor).unwrap();
-    let mut proof = host.control_proof().unwrap();
-    proof.join_nonce = [11; 16];
-    proof.admission_nonce = [12; 16];
-    host.commit_peer_admission(expired, "Guest", &proof);
-    proof.admission_nonce = [13; 16];
-    host.commit_peer_admission(survivor, "Other", &proof);
-    assert_eq!(host.expired_setup_peer(&session, 0), None);
-    let message = LanMessage::named(LanNamedMessage::Keepalive, "Other")
-        .unwrap()
-        .with_session_proof(&proof)
-        .unwrap();
-    let incoming = GlobalMessage {
-        source: survivor,
-        product_id: 0xaa04,
-        sequence: 8,
-        payload: message.as_bytes().to_vec(),
-    };
-    assert_eq!(
-        host.accept_setup_keepalive(&session, &incoming, &message, SETUP_PEER_LEASE - 1)
-            .unwrap(),
-        SetupKeepalive::Renewed
-    );
-    assert!(host.send(b"expired previous", direct(expired), true));
-    assert!(host.send(b"survivor previous", direct(survivor), true));
-    host.pending_setup.extend([
-        (b"expired map".to_vec(), direct(expired)),
-        (b"survivor map".to_vec(), direct(survivor)),
+    guest.replace_peer_admissions([
+        (address(&host), "Host".into(), proof),
+        (address(&guest), "Guest".into(), proof),
+        (address(&other), "Other".into(), proof),
     ]);
-    let (index, endpoint) = host.expired_setup_peer(&session, SETUP_PEER_LEASE).unwrap();
-    assert_eq!((index, endpoint), (1, expired));
-    assert!(!host.retire_setup_peer(endpoint));
-    // The production app emits ParticipantLeft through the same existing
-    // Session mutation before republishing the canonical setup snapshot.
-    session.remove_network_participant(index).unwrap();
-    host.flush_setup();
-    assert_eq!(session.network_setup().unwrap().humans.len(), 2);
-    assert_eq!(session.network_endpoint_source(survivor), Some(1));
-    assert!(host.setup_roster_complete(&session));
-    assert_eq!(host.queued_setup_count(), 2);
-    let frames = global_frames(&mut host, 31);
-    assert_eq!(frames.len(), 2);
-    assert!(
-        frames
-            .iter()
-            .all(|frame| !frame.ends_with(b"expired previous") && !frame.ends_with(b"expired map"))
+    announce(
+        Some(&mut guest),
+        None,
+        &session,
+        || unreachable!(),
+        true,
+        true,
+        1,
     );
-    assert!(
-        frames
-            .iter()
-            .any(|frame| frame.ends_with(b"survivor previous"))
+    let transport = guest.transport.as_mut().unwrap();
+    let now = transport.global().retry_delta() + 1;
+    let sent = transport.service(now);
+    // One host keepalive and one query to the missing guest.
+    assert_eq!(sent.sent_datagrams, 2, "{sent:?}");
+    crate::net::udp::test_support::settle_loopback();
+    other.transport.as_mut().unwrap().service(now);
+    let packet = other
+        .pop_global_received()
+        .expect("guest received the query");
+    assert_eq!(packet.source, address(&guest));
+    let query = LanMessage::decode(&packet.payload).unwrap();
+    assert_eq!(query.kind(), LanMessageKind::GameQuery);
+    assert_eq!(query.name(), "Host");
+
+    let mut player = session.network_setup().unwrap().humans[0].clone();
+    player.name = "Other".into();
+    player.raw_slot_index = Some(2);
+    session.add_network_participant(player).unwrap();
+    session
+        .bind_network_endpoint("Other", address(&other))
+        .unwrap();
+    announce(
+        Some(&mut guest),
+        None,
+        &session,
+        || unreachable!(),
+        true,
+        true,
+        40,
     );
-    assert!(frames.iter().any(|frame| frame.ends_with(b"survivor map")));
+    let sent = guest.transport.as_mut().unwrap().service(now + 40);
+    assert_eq!(
+        sent.sent_datagrams, 0,
+        "already seated players need no query"
+    );
 }
 
 #[test]
 fn identical_host_snapshots_do_not_renew_the_lease_and_host_loss_retires_setup() {
     let mut guest = service();
-    let host_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);
-    let remote_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30124);
+    let host_address = SocketAddr::from((Ipv4Addr::LOCALHOST, 30123));
+    let remote_address = SocketAddr::from((Ipv4Addr::LOCALHOST, 30124));
     let mut session = session(false, host_address);
     let mut other = session.network_setup().unwrap().humans[0].clone();
     other.name = "Other".into();
@@ -777,349 +241,6 @@ fn identical_host_snapshots_do_not_renew_the_lease_and_host_loss_retires_setup()
 }
 
 #[test]
-fn newer_join_challenge_survives_old_request_confirm_and_cancel() {
-    use crate::net::lan_messages::{LanJoinRequest, LanVersionInterval};
-    let mut host = service();
-    let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);
-    let fields = LanJoinRequest {
-        country: -2,
-        color: -2,
-        version: LanVersionInterval::RETAIL,
-        compatibility: LanCompatibility {
-            field_0x43: 1,
-            field_0x47: 2,
-            field_0x4b: 3,
-            field_0x4f: 4,
-        },
-        observer_request: 0,
-    };
-    let request = |nonce| {
-        let mut proof = host.control_proof().unwrap();
-        proof.scope = SessionScope {
-            epoch: [0; 16],
-            revision: 0,
-        };
-        proof.join_nonce = [nonce; 16];
-        LanMessage::join_request("Guest", &[], fields)
-            .unwrap()
-            .with_session_proof(&proof)
-            .unwrap()
-    };
-    let old = request(1);
-    let current = request(2);
-    let old_identity = host.join_offer(endpoint, &old, 31).unwrap();
-    let identity = host.join_offer(endpoint, &current, 32).unwrap();
-    assert_ne!(old_identity.admission_nonce, identity.admission_nonce);
-    assert_eq!(host.join_offer(endpoint, &old, 33).unwrap(), old_identity);
-    assert!(
-        host.peer_admissions.is_empty(),
-        "an offer cannot admit a Session peer"
-    );
-    let mut proof = host.control_proof().unwrap();
-    proof.join_nonce = identity.join_nonce;
-    proof.admission_nonce = identity.admission_nonce;
-    // Concurrent peers can advance options while this challenge is in flight.
-    host.setup_scope.as_mut().unwrap().revision += 1;
-    assert_eq!(
-        host.confirmed_request(endpoint, &proof, 34),
-        Some((current.name(), fields))
-    );
-    host.commit_peer_admission(endpoint, "Host", &proof);
-    assert!(
-        !host.accepts_participant(true, endpoint, "Host", &proof),
-        "host Type3 must never bypass Confirm"
-    );
-    assert!(host.accepts_participant(false, endpoint, "Host", &proof));
-    assert!(
-        !host.accepts_participant(false, endpoint, "Other", &proof),
-        "a guest assembles only the current host-authored binding"
-    );
-    let mut stale = proof.clone();
-    stale.join_nonce = old_identity.join_nonce;
-    stale.admission_nonce = old_identity.admission_nonce;
-    assert!(host.confirmed_request(endpoint, &stale, 35).is_none());
-    assert!(!host.cancel_peer_admission(endpoint, &stale));
-    assert!(host.peer_admission_matches(endpoint, &proof));
-    let replayed_offer = host.join_offer(endpoint, &old, 36).unwrap();
-    assert_ne!(replayed_offer.admission_nonce, old_identity.admission_nonce);
-    assert!(host.confirmed_request(endpoint, &stale, 37).is_none());
-    stale.admission_nonce = [0; 16];
-    assert!(!host.cancel_peer_admission(endpoint, &stale));
-    assert!(host.peer_admission_matches(endpoint, &proof));
-    assert!(host.pending_admissions.is_empty());
-    // StartPrompt, Departure, the kick and cancel admit a proof through
-    // in_room: any options revision, but only this build.
-    assert!(host.in_room(&proof) && !host.validate_scope(&proof));
-    let mut other_build = proof.clone();
-    other_build.version.push('x');
-    assert!(
-        !host.in_room(&other_build),
-        "another build's proof is not in this room"
-    );
-    assert!(host.cancel_peer_admission(endpoint, &proof));
-    assert!(host.peer_admissions.is_empty());
-    assert!(
-        !host.accepts_participant(false, endpoint, "Host", &proof),
-        "late Type3 cannot resurrect a canceled source"
-    );
-}
-
-#[test]
-fn departure_fifo_survives_full_global_and_waits_for_every_ack() {
-    let mut host = service();
-    let mut guest = service();
-    global_capacity(&mut host, 1);
-    let host_address = host.transport.as_ref().unwrap().primary_addr().unwrap();
-    let guest_address = guest.transport.as_ref().unwrap().primary_addr().unwrap();
-    let session = session(true, guest_address);
-    assert!(host.send(b"previous setup", direct(guest_address), true));
-    host.pending_setup
-        .push_back((b"superseded map chunk".to_vec(), direct(guest_address)));
-    host.begin_departure(&session, DepartureReason::Back, 1)
-        .unwrap();
-    assert_eq!(host.queued_setup_count(), 3);
-    assert!(host.departure_ready(31, true).is_none());
-    let previous = global_frames(&mut host, 31).pop().unwrap();
-    let ack = global_receive(&mut guest, host_address, &previous)
-        .pop()
-        .unwrap();
-    host.flush_setup();
-    assert_eq!(
-        host.pending_setup.len(),
-        2,
-        "full global retains both departures"
-    );
-    global_receive(&mut host, guest_address, &ack);
-    global_frames(&mut host, 33);
-    host.flush_setup();
-    let departure = global_frames(&mut host, 64).pop().unwrap();
-    let ack = global_receive(&mut guest, host_address, &departure)
-        .pop()
-        .unwrap();
-    let mut global = guest.transport.as_mut().unwrap().global_mut();
-    assert_eq!(global.pop_received().unwrap().payload, b"previous setup");
-    global.retire_consumed();
-    assert_eq!(
-        LanMessage::decode(&global.pop_received().unwrap().payload)
-            .unwrap()
-            .kind(),
-        LanMessageKind::Departure
-    );
-    drop(global);
-    assert!(
-        host.departure_ready(64, true).is_none(),
-        "direct receipt is still unacknowledged"
-    );
-    global_receive(&mut host, guest_address, &ack);
-    global_frames(&mut host, 65);
-    host.flush_setup();
-    assert!(
-        host.departure_ready(65, true).is_none(),
-        "native broadcast still waits in the same queue"
-    );
-    global_frames(&mut host, 96);
-    global_frames(&mut host, 97);
-    assert_eq!(host.departure_ready(97, true), Some(DepartureReason::Back));
-    assert!(host.departure_ready(97, true).is_none());
-}
-
-#[test]
-fn canceled_join_requires_its_receipt_and_timeout_preserves_global_sequence() {
-    let mut guest = service();
-    let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);
-    let session = MatchSession::default();
-    guest.pending_host = Some(endpoint);
-    guest.join_nonce = Some([1; 16]);
-    guest.admission_nonce = Some([2; 16]);
-    guest
-        .begin_departure(&session, DepartureReason::CancelJoin { game_id: 7 }, 100)
-        .unwrap();
-    let proof = guest.control_proof().unwrap();
-    assert!(
-        !guest.accepts_join_reply(endpoint, &proof),
-        "a final reply already queued when BB times out cannot commit after cancellation intent"
-    );
-    assert_eq!(
-        guest.pending_host,
-        Some(endpoint),
-        "cleanup retains its endpoint"
-    );
-    let mut stale = proof.clone();
-    stale.admission_nonce = [3; 16];
-    assert!(!guest.accept_cancel_receipt(endpoint, &stale));
-    assert!(guest.departure_ready(132, true).is_none());
-    assert!(guest.accept_cancel_receipt(endpoint, &proof));
-    assert!(
-        guest.departure_ready(132, true).is_none(),
-        "receipt does not bypass queued ACK drain"
-    );
-    let sequence = guest
-        .transport
-        .as_ref()
-        .unwrap()
-        .global()
-        .next_send_sequence();
-    assert_eq!(
-        guest.departure_ready(700, true),
-        Some(DepartureReason::CancelJoin { game_id: 7 })
-    );
-    guest.clear_setup();
-    assert!(guest.send(b"new request", direct(endpoint), true));
-    assert_eq!(
-        guest
-            .transport
-            .as_ref()
-            .unwrap()
-            .global()
-            .next_send_sequence(),
-        sequence + 1,
-        "same endpoint retry must not collide with the host's retained sequence ring"
-    );
-}
-
-#[test]
-fn setup_fifo_retains_backpressure_and_following_control_packets() {
-    let mut host = service();
-    host.setup_scope = Some(SessionScope {
-        epoch: [7; 16],
-        revision: 7,
-    });
-    let mut guest = service();
-    global_capacity(&mut host, 2);
-    let host_address = host.transport.as_ref().unwrap().primary_addr().unwrap();
-    let guest_address = guest.transport.as_ref().unwrap().primary_addr().unwrap();
-    host.queue_setup(
-        [
-            b"roster".to_vec(),
-            b"options one".to_vec(),
-            b"options two".to_vec(),
-        ]
-        .into_iter()
-        .map(|bytes| (bytes, direct(guest_address))),
-    )
-    .unwrap();
-    host.queue_setup(std::iter::once((b"ready".to_vec(), direct(guest_address))))
-        .unwrap();
-    assert_eq!(host.pending_setup.len(), 2);
-    assert_eq!(host.queued_setup_count(), 4);
-    let frames = global_frames(&mut host, 31);
-    assert_eq!(frames.len(), 2);
-    for frame in frames {
-        for ack in global_receive(&mut guest, host_address, &frame) {
-            global_receive(&mut host, guest_address, &ack);
-        }
-    }
-    global_frames(&mut host, 33);
-    host.flush_setup();
-    assert!(host.pending_setup.is_empty());
-    for frame in global_frames(&mut host, 64) {
-        global_receive(&mut guest, host_address, &frame);
-    }
-    let mut global = guest.transport.as_mut().unwrap().global_mut();
-    for expected in [
-        b"roster".as_slice(),
-        b"options one",
-        b"options two",
-        b"ready",
-    ] {
-        assert_eq!(global.pop_received().unwrap().payload, expected);
-        global.retire_consumed();
-    }
-    assert!(global.pop_received().is_none());
-}
-
-#[test]
-fn go_waits_for_the_last_final_fragment_ack_and_its_own_drain() {
-    use crate::net::lan_messages::extended_setup::{Reassembly, SetupKind, encode};
-    let mut host = service();
-    host.setup_scope = Some(SessionScope {
-        epoch: [7; 16],
-        revision: 7,
-    });
-    let mut guest = service();
-    global_capacity(&mut host, 2);
-    let host_address = host.transport.as_ref().unwrap().primary_addr().unwrap();
-    let guest_address = guest.transport.as_ref().unwrap().primary_addr().unwrap();
-    let payload = vec![73; 650];
-    let parts = encode(
-        SetupKind::Options,
-        SessionScope {
-            epoch: [7; 16],
-            revision: 7,
-        },
-        &payload,
-    )
-    .unwrap();
-    host.queue_setup(parts.into_iter().map(|part| (part, direct(guest_address))))
-        .unwrap();
-    assert!(host.pending_setup.is_empty());
-    let go = LanMessage::go(10);
-    assert!(!host.queue_go(&go, &[direct(guest_address)]).unwrap());
-    let mut frames = global_frames(&mut host, 31);
-    let last = frames.pop().unwrap();
-    let delayed_ack = global_receive(&mut guest, host_address, &last)
-        .pop()
-        .unwrap();
-    for frame in frames {
-        for ack in global_receive(&mut guest, host_address, &frame) {
-            global_receive(&mut host, guest_address, &ack);
-        }
-    }
-    global_frames(&mut host, 33);
-    assert_eq!(host.queued_setup_count(), 1);
-    assert!(!host.queue_go(&go, &[direct(guest_address)]).unwrap());
-    let mut global = guest.transport.as_mut().unwrap().global_mut();
-    let mut reassembly = Reassembly::default();
-    assert!(
-        reassembly
-            .receive(&global.pop_received().unwrap().payload, 32)
-            .unwrap()
-            .is_none()
-    );
-    global.retire_consumed();
-    assert_eq!(
-        reassembly
-            .receive(&global.pop_received().unwrap().payload, 32)
-            .unwrap(),
-        Some((SetupKind::Options, payload))
-    );
-    global.retire_consumed();
-    drop(global);
-    global_receive(&mut host, guest_address, &delayed_ack);
-    global_frames(&mut host, 34);
-    assert!(host.queue_go(&go, &[direct(guest_address)]).unwrap());
-    assert_eq!(
-        host.queued_setup_count(),
-        1,
-        "GO handoff still waits for its ACK"
-    );
-    for frame in global_frames(&mut host, 65) {
-        for ack in global_receive(&mut guest, host_address, &frame) {
-            global_receive(&mut host, guest_address, &ack);
-        }
-    }
-    let received_go = LanMessage::decode(
-        &guest
-            .transport
-            .as_mut()
-            .unwrap()
-            .global_mut()
-            .pop_received()
-            .unwrap()
-            .payload,
-    )
-    .unwrap();
-    assert_eq!(received_go.kind(), LanMessageKind::Go);
-    assert_eq!(received_go.payload(), go.payload());
-    assert_eq!(
-        received_go.session_proof().unwrap().unwrap().scope,
-        host.setup_scope().unwrap()
-    );
-    global_frames(&mut host, 66);
-    assert_eq!(host.queued_setup_count(), 0);
-}
-
-#[test]
 fn go_recipient_admission_is_atomic_when_global_capacity_is_insufficient() {
     let mut host = service();
     host.setup_scope = Some(SessionScope {
@@ -1128,8 +249,8 @@ fn go_recipient_admission_is_atomic_when_global_capacity_is_insufficient() {
     });
     global_capacity(&mut host, 1);
     let destinations = [
-        direct(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123)),
-        direct(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30125)),
+        direct(SocketAddr::from((Ipv4Addr::LOCALHOST, 30123))),
+        direct(SocketAddr::from((Ipv4Addr::LOCALHOST, 30125))),
     ];
     assert!(!host.queue_go(&LanMessage::go(10), &destinations).unwrap());
     assert_eq!(host.queued_setup_count(), 0);
@@ -1148,193 +269,12 @@ fn go_recipient_admission_is_atomic_when_global_capacity_is_insufficient() {
 }
 
 #[test]
-fn admitted_join_keeps_all_early_setup_packets_in_the_transport_until_setup_exists() {
-    let mut sender = service();
-    let mut receiver = service();
-    let host = sender.transport.as_ref().unwrap().primary_addr().unwrap();
-    let guest = receiver.transport.as_ref().unwrap().primary_addr().unwrap();
-    let mut session = MatchSession::default();
-    session.enter_network(NetworkReturnContext::LanLobby);
-    receiver.admitted_host = Some(("Host".into(), host));
-    let messages = [
-        LanMessage::options("Host", b"K1", 0, 0).unwrap(),
-        LanMessage::player_choices("Host", b"R-2,6,-2,-2").unwrap(),
-        LanMessage::start_prompt("Host").unwrap(),
-        LanMessage::go(10),
-    ];
-    for message in &messages {
-        assert!(sender.send(message.as_bytes(), direct(guest), true));
-    }
-    sender.transport.as_mut().unwrap().service(31);
-    // ACKs can retire every sender entry while the guest's shell still
-    // transitions. Both sockets are nonblocking: wait for actual ACKs,
-    // keeping protocol time fixed and every early packet in the queue.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        receiver.transport.as_mut().unwrap().service(32);
-        assert!(receiver.pop_lobby_received(&session).is_none());
-        sender.transport.as_mut().unwrap().service(33);
-        if sender
-            .transport
-            .as_ref()
-            .unwrap()
-            .global()
-            .queued_send_count()
-            == 0
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "early setup packets were not acknowledged"
-        );
-        std::thread::yield_now();
-    }
-    assert_eq!(
-        receiver
-            .transport
-            .as_ref()
-            .unwrap()
-            .global()
-            .queued_receive_count(),
-        messages.len()
-    );
-    assert_eq!(
-        sender
-            .transport
-            .as_ref()
-            .unwrap()
-            .global()
-            .queued_send_count(),
-        0
-    );
-    let mut accepted = launch();
-    accepted.local_player_index = 1;
-    session
-        .accept_network_setup(accepted, false, None, false)
-        .unwrap();
-    session.bind_network_endpoint("Host", host).unwrap();
-    for expected in messages {
-        assert_eq!(
-            next_message(&mut receiver, &session).payload,
-            expected.as_bytes()
-        );
-    }
-
-    session.prepare_network_timing(2, || 0).unwrap();
-    session.freeze_network_start(19, None).unwrap();
-    let progress =
-        crate::net::lan_messages::ingame::LoadingProgressMessage::new("Host", 100).unwrap();
-    assert!(sender.send(progress.as_bytes(), direct(guest), true));
-    sender.transport.as_mut().unwrap().service(34);
-    assert_eq!(
-        next_message(&mut receiver, &session).payload,
-        progress.as_bytes()
-    );
-}
-
-#[test]
-fn a_closing_departure_reaches_each_player_with_the_room_proof() {
-    let mut host = service();
-    let mut guest = service();
-    let host_address = host.transport.as_ref().unwrap().primary_addr().unwrap();
-    let guest_address = guest.transport.as_ref().unwrap().primary_addr().unwrap();
-    let host_session = session(true, guest_address);
-    let guest_session = session(false, host_address);
-    let proof = guest.control_proof().unwrap();
-    let packets = departure_packets(&guest_session, Some(&proof)).unwrap();
-    assert_eq!(packets[0].1, direct(host_address));
-    for (bytes, destination) in packets {
-        assert!(guest.send(&bytes, destination, false));
-    }
-    guest.transport.as_mut().unwrap().service(31);
-    let departure = LanMessage::decode(&next_message(&mut host, &host_session).payload).unwrap();
-    assert_eq!(departure.kind(), LanMessageKind::Departure);
-    assert_eq!(departure.session_proof().unwrap(), Some(proof));
-}
-
-#[test]
-fn row_replacement_sends_kick_and_departure_cleans_membership_after_ack() {
-    let mut host = service();
-    let mut guest = service();
-    let host_address = host.transport.as_ref().unwrap().primary_addr().unwrap();
-    let guest_address = guest.transport.as_ref().unwrap().primary_addr().unwrap();
-    let mut host_session = session(true, guest_address);
-    let mut guest_session = session(false, host_address);
-    guest.admitted_host = Some(("Host".into(), host_address));
-    let removed = host_session
-        .set_network_row_kind(
-            1,
-            super::super::match_runtime::session::NetworkRowKind::Open,
-        )
-        .unwrap()
-        .unwrap();
-    assert!(
-        host_session.network_setup().unwrap().humans[1]
-            .raw_slot_index
-            .is_none()
-    );
-    host.kick_peer(&host_session, &removed.name, true, 30)
-        .unwrap();
-    let rejoin = |name: &str, now| host.keeps_out(guest_address, name, now);
-    assert!(rejoin("Renamed", 30) && !rejoin("Renamed", 30 + KICK_KEEP_OUT_BUCKETS));
-    host.transport.as_mut().unwrap().service(31);
-    let denied = next_message(&mut guest, &guest_session);
-    assert_eq!(
-        LanMessage::decode(&denied.payload).unwrap().payload(),
-        crate::net::lan_messages::LanPayload::JoinDenied { reason: 4 }
-    );
-    assert!(
-        guest
-            .begin_kicked_exit(&guest_session, guest_address, 32)
-            .is_err()
-    );
-    guest
-        .begin_kicked_exit(&guest_session, denied.source, 32)
-        .unwrap();
-    assert!(guest.departure_ready(32, true).is_none());
-    guest.transport.as_mut().unwrap().service(33);
-    let departed = next_message(&mut host, &host_session);
-    let departed = LanMessage::decode(&departed.payload).unwrap();
-    assert_eq!(departed.kind(), LanMessageKind::Departure);
-    assert_eq!(departed.name(), "Guest");
-    let source = host_session.network_endpoint_source(guest_address).unwrap();
-    host_session.remove_network_participant(source).unwrap();
-    assert_eq!(host_session.network_setup().unwrap().humans.len(), 1);
-    assert!(
-        host_session
-            .network_endpoint_source(guest_address)
-            .is_none()
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while guest.departure_ready(33, true).is_none() {
-        guest.transport.as_mut().unwrap().service(33);
-        assert!(
-            std::time::Instant::now() < deadline,
-            "departure did not drain"
-        );
-        std::thread::yield_now();
-    }
-    assert!(
-        guest.departure_ready(33, true).is_none(),
-        "the shell exit occurs once"
-    );
-    assert!(guest.pop_lobby_received(&guest_session).is_none());
-    guest.clear_setup();
-    guest_session.return_to_network_lobby();
-    assert!(guest.admitted_host.is_none());
-    assert!(guest_session.network_setup().is_none());
-    host.clear_setup();
-    assert!(!host.keeps_out(guest_address, "Renamed", 31));
-}
-
-#[test]
 fn lan_start_timing_survives_setup_back_and_resets_on_fresh_visit() {
     let mut service = service();
     service.apply_start_timing(false, true);
     let timing = service.transport.as_ref().unwrap().retry_timing();
     assert_eq!((timing.retry_delta, timing.timeout), (20, 160));
-    let destination = direct(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123));
+    let destination = direct(SocketAddr::from((Ipv4Addr::LOCALHOST, 30123)));
     assert!(service.send(b"pending after GO", destination, true));
     // A fresh BB visit explicitly restores lobby settings for both
     // channels; returning through Setup Back does not reset them.
@@ -1371,7 +311,7 @@ fn lan_start_timing_reads_primary_global_history_not_the_private_maximum() {
     let mut service = service();
     let transport = service.transport.as_mut().unwrap();
     let local = transport.primary_addr().unwrap();
-    let remote = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);
+    let remote = SocketAddr::from((Ipv4Addr::LOCALHOST, 30123));
     let mut connections = transport.connections_mut();
     connections.add_peer(7, remote).unwrap();
     assert!(connections.send_to(7, b"prior private traffic", Delivery::Reliable));
@@ -1419,20 +359,21 @@ fn lan_start_timing_reads_primary_global_history_not_the_private_maximum() {
 fn setup_back_ends_admission_but_only_a_fresh_visit_resets_transport_history() {
     let mut service = LanService::open_on(
         UdpBindConfig {
-            primary: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
-            alternate: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            primary: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            alternate: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         },
         &[],
+        "test-build".into(),
     )
     .unwrap();
-    let host = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 32100);
+    let host = SocketAddr::from((Ipv4Addr::LOCALHOST, 32100));
     let address = service.transport.as_ref().unwrap().primary_addr().unwrap();
     service.admitted_host = Some(("old host".into(), host));
     service.pending_host = Some(host);
     service.selected_game = Some(endpoint_id(host));
     service
         .deferred_setup
-        .push_back(super::super::shell_network_setup::NetworkSetupRequest::RequestAcceptance);
+        .push_back(crate::app::match_protocol::network_setup::NetworkSetupRequest::RequestAcceptance);
     assert!(service.send(b"old options", direct(host), true));
 
     service.clear_setup();
@@ -1490,7 +431,7 @@ fn gameplay_binding_uses_source_order_and_constructed_house_ids() {
     // Gameplay requires a frozen start and admitted endpoints. Rejection
     // does not take or mutate any sockets.
     assert!(gameplay_connections(&session, &sim, LOBBY_RETRY_TIMING).is_err());
-    let host = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);
+    let host = SocketAddr::from((Ipv4Addr::LOCALHOST, 30123));
     session.bind_network_endpoint(&host_name, host).unwrap();
     session.prepare_network_timing(2, || 0).unwrap();
     session.freeze_network_start(19, None).unwrap();
@@ -1502,78 +443,677 @@ fn gameplay_binding_uses_source_order_and_constructed_house_ids() {
 }
 
 #[test]
-fn loading_survivor_connections_handoff_the_original_majority_certificate() {
-    use crate::net::live_commands::{LiveCommandMode, LiveCommandSession, StartupAgreement};
-    use std::num::NonZeroU32;
+fn horizon_subnet_broadcast_derives_directed_broadcast_from_c_buffers() {
+    assert_eq!(
+        subnet_broadcast_from_c_quads(b"192.168.1.42\0xxx", b"255.255.255.0\0"),
+        Some(Ipv4Addr::new(192, 168, 1, 255))
+    );
+    assert_eq!(
+        subnet_broadcast_from_c_quads(b"10.12.34.56\0", b"255.255.0.0\0"),
+        Some(Ipv4Addr::new(10, 12, 255, 255))
+    );
+    assert_eq!(
+        subnet_broadcast_from_c_quads(b"192.168.1.42\0", b"0.0.0.0\0"),
+        None
+    );
+    assert_eq!(
+        subnet_broadcast_from_c_quads(b"\0", b"255.255.255.0\0"),
+        None
+    );
+}
 
-    let mut launch = launch();
-    launch.humans[0].raw_slot_index = Some(0);
-    let mut third = launch.humans[1].clone();
-    third.name = "Third".into();
-    third.raw_slot_index = Some(2);
-    third.slot.color_index = 3;
-    third.slot.start_position = crate::skirmish_launch::LaunchStartPosition::Position(3);
-    launch.humans.push(third);
-    launch.local_player_index = 1;
-    let mut session = MatchSession::default();
-    session.enter_network(NetworkReturnContext::Wol);
-    session
-        .accept_network_setup(launch, false, None, false)
-        .unwrap();
-    let host = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);
-    let third = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30124);
-    session.bind_network_endpoint("Host", host).unwrap();
-    session.bind_network_endpoint("Third", third).unwrap();
-    session.prepare_wol_timing([0; 3], false).unwrap();
-    session.freeze_network_start(19, None).unwrap();
-    let mut sim = Simulation::with_seed(19);
-    for (house, source) in [1, 2, 0].into_iter().enumerate() {
-        let owner = sim.intern(&session.network_source_owner(source).unwrap());
-        sim.houses_mut_for_test()
-            .register(HouseState::new(owner, house as u8, None, true, 0, 10));
+#[test]
+fn horizon_invalid_profile_falls_back_to_limited_broadcast() {
+    for (ip, mask) in [
+        ("0.0.0.0", "255.255.255.0"),
+        ("10.1.2.3", "255.0.255.0"),
+        ("10.1.2.3", "255.255.255.254"),
+        ("10.1.2.3", "255.255.255.255"),
+        ("10.1.2.0", "255.255.255.0"),
+        ("10.1.2.255", "255.255.255.0"),
+        ("127.0.0.1", "255.0.0.0"),
+        ("224.1.2.3", "255.255.0.0"),
+    ] {
+        assert_eq!(subnet_broadcast_from_c_quads(ip.as_bytes(), mask.as_bytes()), None);
     }
-    super::super::match_runtime::network_match::destroy_connection(
-        &mut session,
-        &mut sim,
-        0,
-        super::super::match_runtime::network_match::ConnectionError::Lost,
+    assert_eq!(
+        subnet_broadcast_from_c_quads(b"10.1.2.1\0\xff", b"255.255.255.252\0"),
+        Some(Ipv4Addr::new(10, 1, 2, 3))
+    );
+}
+
+#[test]
+fn virtual_net_guest_queries_missing_host_and_uses_unicast_loading_progress() {
+    let host_vip = SocketAddr::from((Ipv4Addr::new(10, 200, 0, 1), DEFAULT_LAN_PORT));
+    let mut guest = LanService::open_on(
+        UdpBindConfig {
+            primary: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            alternate: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        },
+        &[],
+        "test-build".into(),
+    )
+    .unwrap();
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
+    let (_in_tx, in_rx) = std::sync::mpsc::sync_channel(64);
+    guest
+        .transport
+        .as_mut()
+        .unwrap()
+        .attach_virtual_bridge(std::sync::Arc::new(
+            crate::net::udp::VirtualTransportBridge {
+                outbound: out_tx,
+                inbound: std::sync::Mutex::new(in_rx),
+            },
+        ));
+
+    // Fresh guest session right after JoinAccepted: only local guest is seated;
+    // host is admitted in `peer_admissions` (`10.200.0.1:1234`) but not yet in `session.humans`.
+    let mut guest_session = MatchSession::default();
+    guest_session.enter_network(NetworkReturnContext::LanLobby);
+    let mut local_only = launch();
+    local_only.humans.retain(|h| h.name == "Guest");
+    local_only.local_player_index = 0;
+    guest_session
+        .accept_network_setup(local_only, false, None, false)
+        .unwrap();
+
+    let scope = SessionScope {
+        epoch: [9; 16],
+        revision: 1,
+    };
+    guest.accept_join_confirmed(scope, host_vip, "Host".into());
+    assert!(
+        !guest.setup_roster_complete(&guest_session),
+        "roster is incomplete until host ParticipantDetails arrives"
+    );
+
+    // Trigger setup_room::announce with empty broadcast targets: must unicast GameQuery to 10.200.0.1:1234!
+    announce(
+        Some(&mut guest),
         None,
-    )
-    .unwrap();
-    assert_eq!(session.network_connected_source_indices(), &[1, 2]);
-    assert_eq!(session.network_endpoint(0), Some(host));
-    assert_eq!(session.network_setup().unwrap().humans.len(), 3);
-    let (local, seed, connections) =
-        gameplay_connections(&session, &sim, LOBBY_RETRY_TIMING).unwrap();
-    let rate = NonZeroU32::new(5).unwrap();
-    let agreement = StartupAgreement::new(
-        [(0, 2), (1, 0), (2, 1)],
-        [1, 2],
-        seed,
-        10,
-        30,
-        rate,
-        sim.state_hash(),
-        0,
-        "",
-        "",
-    )
-    .unwrap();
+        &guest_session,
+        || unreachable!(),
+        true,
+        true,
+        1,
+    );
+    let now = guest.transport.as_ref().unwrap().global().retry_delta() + 1;
+    let _ = guest.transport.as_mut().unwrap().service(now);
+
+    let mut saw_game_query = false;
+    while let Ok(pkt) = out_rx.try_recv() {
+        if pkt.peer == Ipv4Addr::new(10, 200, 0, 1) && pkt.dst_port == DEFAULT_LAN_PORT {
+            // Strip 4-byte checksum + 16-byte global header if present, or scan for GameQuery kind (0x17) / "Host"
+            if pkt.payload.windows(4).any(|w| w == b"Host") {
+                saw_game_query = true;
+            }
+        }
+    }
+    assert!(
+        saw_game_query,
+        "virtual-net guest must unicast GameQuery to 10.200.0.1:1234"
+    );
+
+    // Verify interim loading progress (50%) uses unicast direct(10.200.0.1:1234), NOT BROADCAST.
+    let mut full_session = session(false, host_vip);
+    full_session.prepare_network_timing(2, || 0).unwrap();
+    full_session.freeze_network_start(19, None).unwrap();
+    let reports = |service: &LanService, percent| {
+        let packets = loading::progress_packets(
+            &full_session, Some(scope), percent, service.has_virtual_bridge(),
+        ).unwrap();
+        assert_eq!(packets.len(), 1);
+        packets[0].1
+    };
+    assert_eq!(reports(&guest, 50), direct(host_vip));
+    guest.transport.as_mut().unwrap().detach_virtual_bridge();
+    assert_eq!(reports(&guest, 50), GlobalDestination::BROADCAST);
+    assert_eq!(reports(&guest, 100), direct(host_vip));
+}
+
+#[test]
+fn a_private_lan_subnet_is_ordinary_ipv4_without_a_network_mod() {
+    let lan = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 10), DEFAULT_LAN_PORT));
+    let private = SocketAddr::from((Ipv4Addr::new(10, 200, 0, 1), DEFAULT_LAN_PORT));
+    let service = service();
+    assert!(service.same_lan_route(lan, private));
+    assert!(service.same_lan_route(private, lan));
+}
+
+#[test]
+fn same_lan_route_rejects_mixed_lan_and_virtual_ipv4() {
+    let lan_a = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 10), DEFAULT_LAN_PORT));
+    let lan_b = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), DEFAULT_LAN_PORT));
+    let vip_a = SocketAddr::from((Ipv4Addr::new(10, 200, 0, 1), DEFAULT_LAN_PORT));
+    let vip_b = SocketAddr::from((Ipv4Addr::new(10, 200, 0, 2), DEFAULT_LAN_PORT));
     let mut service = service();
-    let mut transport = service.transport.take().unwrap();
-    let address = transport.primary_addr().unwrap();
-    *transport.connections_mut() = connections;
-    let live = LiveCommandSession::new(
-        agreement,
-        transport,
-        local,
-        seed,
-        rate,
-        LiveCommandMode::Wol,
-        None,
-    )
-    .expect("the production connected roster must install its two-of-three certificate");
-    assert_eq!(live.primary_addr().unwrap(), address);
-    assert_eq!(live.connections().peers().collect::<Vec<_>>(), [(1, third)]);
-    assert_eq!(live.into_transport().primary_addr().unwrap(), address);
+    let (outbound, _out) = std::sync::mpsc::sync_channel(1);
+    let (_in, inbound) = std::sync::mpsc::sync_channel(1);
+    service.transport.as_mut().unwrap().attach_virtual_bridge(std::sync::Arc::new(
+        crate::net::udp::VirtualTransportBridge {
+            outbound,
+            inbound: std::sync::Mutex::new(inbound),
+        },
+    ));
+    assert!(service.same_lan_route(lan_a, lan_b));
+    assert!(service.same_lan_route(vip_a, vip_b));
+    assert!(!service.same_lan_route(lan_a, vip_a));
+    assert!(!service.same_lan_route(vip_b, lan_b));
+    service.transport.as_mut().unwrap().detach_virtual_bridge();
+    assert!(service.same_lan_route(lan_a, vip_a));
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn failed_transport_load_never_falls_back_to_local_lan_ip() {
+    let mut service = service();
+    let decl = crate::assets::mod_definition::NetTransportDecl {
+        module: "net.wasm".into(),
+        name: "OverlayNet".into(),
+        address_prefix: Some("ov".into()),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    service.register_network_mod(Some((decl, dir.path().join("private-path"))));
+    assert!(service.take_transport_notice().is_some());
+    let status = service.address_for_clipboard().unwrap_err();
+    assert!(status.contains("OverlayNet") && !status.contains("private-path"));
+    assert!(!status.chars().any(char::is_control));
+    assert!(service.lan_share_address().is_none());
+    assert!(!service.has_virtual_bridge());
+    assert!(service.take_transport_notice().is_none());
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+#[ignore = "live two-peer LanService E2E over Mods/tailcat/net.wasm"]
+fn live_two_peer_lan_service_over_tailcat_e2e() {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../Mods/tailcat");
+    if !dir.join("net.wasm").is_file() {
+        eprintln!("skipping live two-peer test, network mod missing");
+        return;
+    }
+    let decl = crate::assets::mod_definition::NetTransportDecl {
+        module: "net.wasm".into(),
+        name: "Tailcat".into(),
+        address_prefix: Some("tc".into()),
+    };
+
+    let open = || {
+        LanService::open_on(
+            UdpBindConfig {
+                primary: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                alternate: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            },
+            &[],
+            "test-build".into(),
+        )
+        .unwrap()
+    };
+
+    // 1. Host starts Tailcat and publishes share address + ready notice.
+    let mut host = open();
+    host.start_io_pump().unwrap();
+    host.register_network_mod(Some((decl.clone(), dir.clone())));
+    // The physical sockets have ephemeral ports. The virtual guest joins
+    // the host on the standard port.
+    host.start_host_mod(DEFAULT_LAN_PORT).unwrap();
+
+    let t0 = Instant::now();
+    let share_addr = loop {
+        if let Some(addr) = host.lan_share_address() {
+            break addr;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "host failed to publish share address"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let ready_notice = host
+        .take_transport_notice()
+        .expect("host must queue stream-safe Tailcat ready notice");
+    assert!(
+        ready_notice.contains("Tailcat") && !ready_notice.contains(&share_addr),
+        "ready notice must be stream-safe: {ready_notice:?}"
+    );
+    eprintln!(
+        "[e2e] 1. host ready in {:?} ({} bytes), notice={ready_notice:?}",
+        t0.elapsed(),
+        share_addr.len()
+    );
+
+    // 2. Client connects via Tailcat -> 10.200.0.1:1234.
+    let mut client = open();
+    client.start_io_pump().unwrap();
+    client.register_network_mod(Some((decl, dir)));
+    let connect_rx = client.connect_transport(share_addr).unwrap();
+    let host_vip = connect_rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+    let host_endpoint = SocketAddr::from((host_vip, DEFAULT_LAN_PORT));
+    assert_eq!(host_endpoint, SocketAddr::from((Ipv4Addr::new(10, 200, 0, 1), 1234)));
+    eprintln!("[e2e] 2. client mapped host -> {host_endpoint}");
+
+    let start = Instant::now();
+    let tick = || -> u32 { (start.elapsed().as_millis() / 16).max(1) as u32 };
+    let pump_both = |host: &mut LanService, client: &mut LanService, now: u32| {
+        if let Some(t) = host.transport.as_mut() {
+            let _ = t.service(now);
+        }
+        if let Some(t) = client.transport.as_mut() {
+            let _ = t.service(now);
+        }
+    };
+
+    // 3. Real JoinRequest -> JoinAccepted -> accept_join_confirmed.
+    let scope = SessionScope {
+        epoch: [42; 16],
+        revision: 1,
+    };
+    host.setup_scope = Some(scope);
+    let compat = crate::net::lan_messages::LanCompatibility {
+        field_0x43: 1,
+        field_0x47: 2,
+        field_0x4b: 3,
+        field_0x4f: 4,
+    };
+    client
+        .queue_join_request(
+            "Guest",
+            host_endpoint,
+            crate::net::lan_messages::LanJoinRequest {
+                country: 0,
+                color: 1,
+                version: crate::net::lan_messages::LanVersionInterval::RETAIL,
+                compatibility: compat,
+                observer_request: 0,
+            },
+        )
+        .unwrap();
+
+    let wait_join = Instant::now();
+    let (client_endpoint, join_nonce) = loop {
+        let now = tick();
+        pump_both(&mut host, &mut client, now);
+        if let Some(msg) = host.pop_global_received() {
+            let decoded = LanMessage::decode(&msg.payload).unwrap();
+            if decoded.kind() == LanMessageKind::JoinRequest {
+                let proof = decoded.session_proof().unwrap().unwrap();
+                eprintln!(
+                    "[e2e] 3. host got JoinRequest from {} in {:?}",
+                    msg.source,
+                    wait_join.elapsed()
+                );
+                break (msg.source, proof.join_nonce);
+            }
+        }
+        assert!(
+            wait_join.elapsed() < Duration::from_secs(30),
+            "timed out waiting for JoinRequest at host"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    // Host builds its session & admits guest; client enters setup with ONLY local player seated.
+    let mut host_session = session(true, client_endpoint);
+    host_session.set_network_start_seed(19).unwrap();
+    host_session
+        .accept_network_map_metadata(
+            crate::app::match_runtime::session::NetworkMapMetadata {
+                display_name: "Bay of Pigs".into(),
+                player_capacity: 8,
+                official: true,
+                byte_length: 12345,
+                digest: "0123456789abcdef0123456789abcdef".into(),
+                source_sha256: String::new(),
+                effective_digest: String::new(),
+            },
+            None,
+            true,
+        )
+        .unwrap();
+    let guest_proof = PeerAdmission {
+        join_nonce,
+        admission_nonce: [7; 16],
+    };
+    host.replace_peer_admissions([(client_endpoint, "Guest".into(), guest_proof)]);
+
+    let mut client_session = MatchSession::default();
+    client_session.enter_network(NetworkReturnContext::LanLobby);
+    let mut local_only = launch();
+    local_only.humans.retain(|h| h.name == "Guest");
+    local_only.local_player_index = 0;
+    client_session
+        .accept_network_setup(local_only, false, None, false)
+        .unwrap();
+
+    client.join_nonce = Some(join_nonce);
+    client.admission_nonce = Some([7; 16]);
+    client.accept_join_confirmed(scope, host_endpoint, "Host".into());
+    client.replace_peer_admissions([
+        (
+            host_endpoint,
+            "Host".into(),
+            PeerAdmission {
+                join_nonce: [0; 16],
+                admission_nonce: [0; 16],
+            },
+        ),
+        (client_endpoint, "Guest".into(), guest_proof),
+    ]);
+    client.set_received_options(options::ReceivedOptions {
+        scope,
+        envelope: options::ExtendedOptions {
+            host_inis: None,
+            agreement: crate::app::shell_network_setup::agreement::MultiplayerAgreement {
+                version: "test-build".into(),
+                rules_digest: "0".repeat(64),
+            },
+            current_speed: 3,
+            game_speed: 3,
+            admissions: Vec::new(),
+            body: options::TaggedOptionsBody::Stock {
+                random_map: None,
+                room: options::projected_room(&host_session, 1).unwrap(),
+            },
+            auto_ready: None,
+            host_mod_order: None,
+        },
+    });
+    assert!(
+        !client.setup_roster_complete(&client_session),
+        "guest roster must start incomplete before GameQuery -> ParticipantDetails"
+    );
+
+    // 4. Client runs setup_room::announce() -> unicasts GameQuery to 10.200.0.1:1234!
+    //    Host receives GameQuery and replies ParticipantDetails -> Client seats Host and completes roster!
+    let wait_roster = Instant::now();
+    let mut host_replied_details = false;
+    while !client.setup_roster_complete(&client_session) {
+        let now = tick();
+        announce(
+            Some(&mut client),
+            None,
+            &client_session,
+            || unreachable!(),
+            true,
+            true,
+            now,
+        );
+        pump_both(&mut host, &mut client, now);
+        while let Some(msg) = host.pop_global_received() {
+            if let Ok(decoded) = LanMessage::decode(&msg.payload)
+                && matches!(decoded.payload(), LanPayload::GameQuery)
+            {
+                let fields = crate::net::lan_messages::LanParticipantDetails {
+                    country: 0,
+                    color: 0,
+                    game_name_hash: crate::net::lan_messages::game_name_hash("Host"),
+                    field_0x53: 0,
+                    field_0x57: 0,
+                };
+                let proof = host.control_proof().unwrap();
+                let reply = LanMessage::participant("Host", &[], fields)
+                    .unwrap()
+                    .with_session_proof(&proof)
+                    .unwrap();
+                assert!(host.send(reply.as_bytes(), direct(msg.source), true));
+                host_replied_details = true;
+            }
+        }
+        while let Some(msg) = client.pop_global_received() {
+            if let Ok(decoded) = LanMessage::decode(&msg.payload)
+                && matches!(decoded.payload(), LanPayload::ParticipantDetails(_))
+            {
+                let proof = decoded.session_proof().unwrap().unwrap();
+                assert!(
+                    client.accepts_participant(false, msg.source, &decoded.name(), &proof),
+                    "client must accept Host ParticipantDetails from {}",
+                    msg.source
+                );
+                let mut full = launch();
+                full.local_player_index = 1;
+                client_session
+                    .accept_network_setup(full, false, None, false)
+                    .unwrap();
+                client_session
+                    .bind_network_endpoint("Host", msg.source)
+                    .unwrap();
+            }
+        }
+        assert!(
+            wait_roster.elapsed() < Duration::from_secs(15),
+            "timed out completing guest roster via GameQuery (host_replied_details={host_replied_details})"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!(
+        "[e2e] 4. guest discovered Host via unicast GameQuery -> ParticipantDetails in {:?}; setup_roster_complete=true",
+        wait_roster.elapsed()
+    );
+
+    // 5. Bidirectional Chat using the EXACT remote_sources(session) destinations!
+    let client_remotes: Vec<SocketAddr> = remote_sources(&client_session)
+        .into_iter()
+        .filter_map(|s| client_session.network_endpoint(s))
+        .collect();
+    let host_remotes: Vec<SocketAddr> = remote_sources(&host_session)
+        .into_iter()
+        .filter_map(|s| host_session.network_endpoint(s))
+        .collect();
+    assert_eq!(client_remotes, vec![host_endpoint]);
+    assert_eq!(host_remotes, vec![client_endpoint]);
+
+    let host_chat = chat_packet("Host", "Host", &"hello from host".encode_utf16().collect::<Vec<_>>()).unwrap();
+    let client_chat = chat_packet("Guest", "Host", &"hello from client".encode_utf16().collect::<Vec<_>>()).unwrap();
+    assert!(host.send(host_chat.as_bytes(), direct(host_remotes[0]), true));
+    assert!(client.send(client_chat.as_bytes(), direct(client_remotes[0]), true));
+
+    // Also send Guest K1 (MapStatus(1)) and A1 (Ready(true)) with session proof!
+    let k1 = short_options(Some(&client), &client_session, "Guest", "K1")
+        .unwrap()
+        .with_session_proof(&client.control_proof().unwrap())
+        .unwrap();
+    let a1 = short_options(Some(&client), &client_session, "Guest", "A1")
+        .unwrap()
+        .with_session_proof(&client.control_proof().unwrap())
+        .unwrap();
+    assert!(client.send(k1.as_bytes(), direct(client_remotes[0]), true));
+    assert!(client.send(a1.as_bytes(), direct(client_remotes[0]), true));
+
+    let mut host_got_chat = false;
+    let mut client_got_chat = false;
+    let mut host_got_k1 = false;
+    let mut host_got_a1 = false;
+    let wait_chat = Instant::now();
+    while !(host_got_chat && client_got_chat && host_got_k1 && host_got_a1) {
+        let now = tick();
+        pump_both(&mut host, &mut client, now);
+        while let Some(msg) = host.pop_global_received() {
+            if let Ok(decoded) = LanMessage::decode(&msg.payload) {
+                if let Some(c) = decoded.in_game_chat_fields() {
+                    eprintln!("[e2e] 5a. host received chat: {:?}", c.text());
+                    host_got_chat = true;
+                } else if let LanPayload::Options(opts) = decoded.payload() {
+                    if opts.text == b"K1" {
+                        eprintln!("[e2e] 5b. host received Guest MapStatus K1");
+                        host_got_k1 = true;
+                    } else if opts.text == b"A1" {
+                        eprintln!("[e2e] 5c. host received Guest Ready A1");
+                        host_got_a1 = true;
+                    }
+                }
+            }
+        }
+        while let Some(msg) = client.pop_global_received() {
+            if let Ok(decoded) = LanMessage::decode(&msg.payload)
+                && let Some(c) = decoded.in_game_chat_fields()
+            {
+                eprintln!("[e2e] 5d. client received chat: {:?}", c.text());
+                client_got_chat = true;
+            }
+        }
+        assert!(
+            wait_chat.elapsed() < Duration::from_secs(15),
+            "setup chat/K1/A1 timed out: host_got_chat={host_got_chat} client_got_chat={client_got_chat} host_got_k1={host_got_k1} host_got_a1={host_got_a1}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 6. Loading progress 50% (lossy unicast) + 100% (reliable unicast) both ways!
+    host_session.prepare_network_timing(2, || 0).unwrap();
+    host_session.freeze_network_start(19, None).unwrap();
+    client_session.prepare_network_timing(2, || 0).unwrap();
+    client_session.freeze_network_start(19, None).unwrap();
+    for &(pct, reliable) in &[(50, false), (100, true)] {
+        for (bytes, dst) in loading::progress_packets(&host_session, Some(scope), pct, host.has_virtual_bridge()).unwrap() {
+            assert_eq!(dst, direct(client_endpoint));
+            assert!(host.send(&bytes, dst, reliable));
+        }
+        for (bytes, dst) in loading::progress_packets(&client_session, Some(scope), pct, client.has_virtual_bridge()).unwrap() {
+            assert_eq!(dst, direct(host_endpoint));
+            assert!(client.send(&bytes, dst, reliable));
+        }
+    }
+    let mut host_saw_100 = false;
+    let mut client_saw_100 = false;
+    let wait_load = Instant::now();
+    while !(host_saw_100 && client_saw_100) {
+        let now = tick();
+        pump_both(&mut host, &mut client, now);
+        while let Some(msg) = host.pop_global_received() {
+            if loading::is_progress(&msg.payload)
+                && let Ok(Some((src, pct))) = loading::decode_progress(
+                    &host_session,
+                    Some(scope),
+                    crate::net::global::GlobalMessageRef {
+                        source: msg.source,
+                        product_id: msg.product_id,
+                        sequence: msg.sequence,
+                        payload: &msg.payload,
+                    },
+                )
+                && src == 1
+                && pct == 100
+            {
+                host_saw_100 = true;
+            }
+        }
+        while let Some(msg) = client.pop_global_received() {
+            if loading::is_progress(&msg.payload)
+                && let Ok(Some((src, pct))) = loading::decode_progress(
+                    &client_session,
+                    Some(scope),
+                    crate::net::global::GlobalMessageRef {
+                        source: msg.source,
+                        product_id: msg.product_id,
+                        sequence: msg.sequence,
+                        payload: &msg.payload,
+                    },
+                )
+                && src == 0
+                && pct == 100
+            {
+                client_saw_100 = true;
+            }
+        }
+        assert!(
+            wait_load.elapsed() < Duration::from_secs(15),
+            "loading progress timed out: host_saw_100={host_saw_100} client_saw_100={client_saw_100}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!(
+        "[e2e] 6. bidirectional loading progress (50% + 100%) verified in {:?}",
+        wait_load.elapsed()
+    );
+
+    // 7. 64-packet 450B reliable burst host -> client + 16 replies client -> host.
+    let burst_start = Instant::now();
+    for seq in 0u32..64 {
+        let mut payload = vec![0x55u8; 450];
+        payload[0..4].copy_from_slice(b"TST1");
+        payload[4..8].copy_from_slice(&seq.to_le_bytes());
+        assert!(host.send(&payload, direct(client_endpoint), true));
+    }
+    for seq in 0u32..16 {
+        let mut payload = vec![0xAAu8; 200];
+        payload[0..4].copy_from_slice(b"TST2");
+        payload[4..8].copy_from_slice(&seq.to_le_bytes());
+        assert!(client.send(&payload, direct(host_endpoint), true));
+    }
+    let mut client_chunks = 0u32;
+    let mut host_chunks = 0u32;
+    while client_chunks < 64 || host_chunks < 16 {
+        let now = tick();
+        pump_both(&mut host, &mut client, now);
+        while let Some(msg) = client.pop_global_received() {
+            if msg.payload.starts_with(b"TST1") {
+                client_chunks += 1;
+            }
+        }
+        while let Some(msg) = host.pop_global_received() {
+            if msg.payload.starts_with(b"TST2") {
+                host_chunks += 1;
+            }
+        }
+        assert!(
+            burst_start.elapsed() < Duration::from_secs(20),
+            "burst timed out: client_chunks={client_chunks}/64 host_chunks={host_chunks}/16"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    eprintln!(
+        "[e2e] 7. bidirectional reliable burst passed in {:?} (64 host->client + 16 client->host)",
+        burst_start.elapsed()
+    );
+
+    // 8. Private LanConnections lockstep frame exchange (LiveCommandSession layer) over Tailcat!
+    let mut host_transport = host.transport.take().unwrap();
+    let mut client_transport = client.transport.take().unwrap();
+    host_transport.set_lan_scope(scope).unwrap();
+    client_transport.set_lan_scope(scope).unwrap();
+    host_transport
+        .connections_mut()
+        .add_peer(1, client_endpoint)
+        .unwrap();
+    client_transport
+        .connections_mut()
+        .add_peer(0, host_endpoint)
+        .unwrap();
+
+    assert!(host_transport.connections_mut().send_to(1, b"LOCKSTEP_H_0", Delivery::Reliable));
+    assert!(client_transport.connections_mut().send_to(0, b"LOCKSTEP_C_0", Delivery::Reliable));
+    let wait_lockstep = Instant::now();
+    let mut host_got_lockstep = false;
+    let mut client_got_lockstep = false;
+    while !(host_got_lockstep && client_got_lockstep) {
+        let now = tick();
+        let _ = host_transport.service(now);
+        let _ = client_transport.service(now);
+        while let Some(msg) = host_transport.connections_mut().pop_received() {
+            if msg.peer_id == 1 && msg.payload == b"LOCKSTEP_C_0" {
+                host_got_lockstep = true;
+            }
+        }
+        while let Some(msg) = client_transport.connections_mut().pop_received() {
+            if msg.peer_id == 0 && msg.payload == b"LOCKSTEP_H_0" {
+                client_got_lockstep = true;
+            }
+        }
+        assert!(
+            wait_lockstep.elapsed() < Duration::from_secs(15),
+            "lockstep private channel timed out: host={host_got_lockstep} client={client_got_lockstep}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!(
+        "[e2e] 8. private LanConnections lockstep exchange verified in {:?}",
+        wait_lockstep.elapsed()
+    );
 }

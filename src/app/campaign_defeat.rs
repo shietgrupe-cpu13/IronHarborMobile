@@ -21,6 +21,7 @@
 //! through callback `0x005D36A0` to result 1 (the shell).
 
 use super::{App, AppState};
+use crate::app::frontend::shell_art::ShellArt;
 use crate::app::match_bootstrap::PreparedCampaignStartup;
 
 /// What a lost campaign mission does after its audio teardown.
@@ -34,10 +35,11 @@ impl App {
     /// The defeat cascade has finished: read what the prompt needs while the
     /// lost Simulation is still resident, retire it, then play the Lose movie.
     pub(super) fn begin_campaign_defeat(state: &mut AppState) {
-        let retry = Self::prepare_campaign_restart(state).map(Box::new);
+        let retry =
+            Self::prepare_campaign_restart(&state.match_state, &state.settings).map(Box::new);
         let movie = state
             .match_state
-            .map_basic
+            .map_meta.basic()
             .lose
             .as_deref()
             .and_then(|name| {
@@ -47,25 +49,57 @@ impl App {
         Self::close_finished_scenario(state);
         let defeat = CampaignDefeat { retry };
         match movie {
-            Some(movie) => Self::start_fullscreen_movie(
-                state,
-                &movie,
-                crate::app::frontend::fullscreen_movie::MovieReturn::CampaignDefeat(Box::new(
-                    defeat,
-                )),
+            Some(movie) => {
+                Self::fullscreen_movie(
+                    state,
+                    crate::app::shell_driver::MovieStep::Start(
+                        &movie,
+                        crate::app::shell_driver::MovieReturn::CampaignDefeat(Box::new(defeat)),
+                    ),
+                );
+            }
+            None => Self::open_campaign_replay_prompt(
+                &state.platform.window,
+                &state.renderer,
+                &mut state.shell_art,
+                &mut state.frontend,
+                &mut state.dialogs,
+                &state.process_assets,
+                &state.strings,
+                &state.settings,
+                defeat,
             ),
-            None => Self::open_campaign_replay_prompt(state, defeat),
         }
     }
 
     /// The Lose movie has returned: ask over the empty shell backdrop.
-    pub(super) fn open_campaign_replay_prompt(state: &mut AppState, defeat: CampaignDefeat) {
-        let csf = |key: &str, fallback: &str| state.csf_label(key, fallback);
+    pub(super) fn open_campaign_replay_prompt(
+        window: &crate::app::state::PlatformWindow,
+        renderer: &crate::app::renderer_state::RendererState,
+        shell_art: &mut ShellArt,
+        frontend: &mut crate::app::frontend::state::FrontendState,
+        dialogs: &mut crate::ui::shell::controller::DialogController,
+        process_assets: &crate::app::process_assets::ProcessAssets,
+        strings: &crate::app::strings::Strings,
+        options_profile: &crate::app::persistence::options_profile::RetailOptionsProfile,
+        defeat: CampaignDefeat,
+    ) {
+        let csf = |key: &str, fallback: &str| strings.label(key, fallback);
         let shell_box = crate::ui::main_menu_dialogs::campaign_replay(&csf);
-        Self::destroy_current_shell_dialog(state);
-        state.frontend.shell_route = crate::app::shell_route::ShellRoute::MainMenu;
-        Self::open_shell_message_box(
-            state,
+        super::shell_movies_credits::destroy_current_shell_dialog(
+            &mut frontend.chrome,
+            &mut frontend.main_menu,
+            dialogs,
+        );
+        frontend.chrome.set_shell_route(crate::app::shell_route::ShellRoute::MainMenu);
+        super::shell_main_menu::open_shell_message_box(
+            window,
+            renderer,
+            shell_art,
+            &mut frontend.main_menu,
+            dialogs,
+            process_assets,
+            options_profile,
             shell_box,
             crate::app::frontend::state::ShellMessageBoxPurpose::CampaignReplay(defeat.retry),
         );
@@ -97,8 +131,12 @@ impl App {
 
     /// `0x006863C3` clears g_GameActive; PrepareSession rebuilds the shell.
     fn resume_shell_after_campaign_defeat(state: &mut AppState) {
-        Self::destroy_current_shell_dialog(state);
-        state.frontend.shell_route = crate::app::shell_route::ShellRoute::MainMenu;
+        super::shell_movies_credits::destroy_current_shell_dialog(
+            &mut state.frontend.chrome,
+            &mut state.frontend.main_menu,
+            &mut state.dialogs,
+        );
+        state.frontend.chrome.set_shell_route(crate::app::shell_route::ShellRoute::MainMenu);
         Self::resume_shell_after_match(state);
     }
 }

@@ -7,8 +7,8 @@
 //! tabs 0 and 1, and ShapeButton StartFlashing 69DFC0 has no other live caller.
 //! Phase, catch-up and gadget state belong to `SidebarGadgetState`.
 
-use crate::app::AppState;
 use crate::app::input::commands::preferred_local_owner_name;
+use crate::app::presentation::world::{PresentationMatch, PresentationMatchMut};
 use crate::sim::intern::InternedId;
 use crate::sim::world::Simulation;
 use crate::ui::sidebar::gadget_flash::SidebarGadgetState;
@@ -31,7 +31,7 @@ use crate::ui::sidebar::gadget_flash::SidebarGadgetState;
 /// drops sell mode a frame early (invisible); gaining one after that turn, in
 /// the frame the last one went, keeps it on. Both need the count to change
 /// after the House rung; the second needs a loss and a gain in one frame.
-pub(crate) fn exit_sell_mode_without_buildings(
+pub fn exit_sell_mode_without_buildings(
     gadgets: &mut SidebarGadgetState,
     sim: &Simulation,
     local_house: Option<InternedId>,
@@ -48,16 +48,21 @@ pub(crate) fn exit_sell_mode_without_buildings(
     }
 }
 
-/// How many times Sidebar Action 6A7780 runs on this pass, for the per-visit
-/// work it drives: StripClass::AI's scroll step and tab poll, FlashAI 69E010
-/// (6A7A8C), PowerClass AnimationTick
-/// 63FEA0 (its only call, 6A7B0A) and, through TabClass::Action 6D099D,
-/// CreditsClass::AI 4A2600. GScreen Input 4F4320 reaches it, behind the gates
-/// of `RuntimePassDecision::sidebar_action`. Main_Tick polls Input once per
-/// frame (55D8AB); in g_GameMode 0 and 5 that is all, since ThrottleFrame
-/// skips its spin (55E1A5..55E1B6). The network modes' spin also polls Input,
-/// then draws a picture, while more than 10 ms of the frame remain
-/// (55E23A..55E271): one VERA pass stands for that poll.
+/// How many times the Sidebar Action 6A7780 clocks run on this pass, for the
+/// per-visit work they drive: StripClass::AI's scroll step and tab poll,
+/// FlashAI 69E010 (6A7A8C), PowerClass AnimationTick 63FEA0 (its only call,
+/// 6A7B0A) and, through TabClass::Action 6D099D, CreditsClass::AI 4A2600.
+///
+/// VERA keeps these UI clocks in step with the world: a deactivated window
+/// does not stop them (unlike gamemd's `A8ED80`-gated GScreen Input poll at
+/// 55D8AB). Only an offline focus
+/// freeze, a menu, a scenario pause or a Wait_For_Players dialog stops them,
+/// through `RuntimePassDecision::sidebar_action`. In g_GameMode 0 and 5
+/// Main_Tick polls Input once per frame (55D8AB) because ThrottleFrame skips
+/// its spin (55E1A5..55E1B6); the network modes' spin also polls Input while
+/// more than 10 ms of the frame remain (55E23A..55E271). One VERA pass stands
+/// for that poll. Offline the single-player world supplies one tick per frame,
+/// so `tick - last_tick` visits the clocks once per simulated frame.
 pub(crate) fn sidebar_action_visits(
     sidebar_action: bool,
     single_player: bool,
@@ -74,20 +79,21 @@ pub(crate) fn sidebar_action_visits(
 }
 
 /// [`sidebar_action_visits`] for the running match's current pass.
-pub(crate) fn current_sidebar_action_visits(state: &AppState, sidebar_action: bool) -> u64 {
-    let tick = state
-        .match_state
+pub fn current_sidebar_action_visits(
+    match_state: PresentationMatch<'_>,
+    sidebar_action: bool,
+) -> u64 {
+    let tick = match_state
         .sim_runtime
         .presentation()
         .map_or(0, |rt| rt.simulation.session().tick());
     sidebar_action_visits(
         sidebar_action,
-        state.match_state.session_mode().is_single_player(),
+        match_state.session_mode().is_single_player(),
         tick,
-        state
-            .match_state
+        match_state
             .match_presentation
-            .sidebar_gadget_state
+            .sidebar().gadgets()
             .last_sim_tick,
     )
 }
@@ -99,57 +105,112 @@ pub(crate) fn current_sidebar_action_visits(state: &AppState, sidebar_action: bo
 /// also includes ready Supers; the shared gadget owner supplies phase/timing.
 /// The scroll roll moves one row per Sidebar Action visit
 /// ([`sidebar_action_visits`]); the view is rebuilt from the moved row by the
-/// idle tick that follows.
-pub(crate) fn update_sidebar_gadget_state(state: &mut AppState, visits: u64) {
+/// pass's republish that follows.
+pub fn update_sidebar_gadget_state(
+    match_state: &mut PresentationMatchMut<'_>,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    visits: u64,
+    suppress_superweapon_tab_flash: bool,
+) {
+    // TabClass::ReceiveNotice @ 0x006D1770 (the planning notice sink) turns the
+    // PlanningMode button on for Planning__StartMode's 0x11C7 and off for
+    // EndMode's 0x11C8, so its look follows the PlanMgr owner's mode every
+    // frame, whatever ended or started it (hotkey, committed plan, focus loss).
+    let planning = match_state.input.planning().active();
+    // VERA's attack-move toggle's look is its mode.
+    let attack_move = match_state.input.attack_move_mode();
+    let gadgets = match_state.match_presentation.sidebar_mut().gadgets_mut();
+    gadgets.command_pressed[9] = planning;
+    gadgets.command_pressed[12] = attack_move;
     // A ready tab's completed object is the frame's (`presentation::frame`).
-    state.match_state.sim_runtime.ensure_frame();
-    let Some(frame) = state.match_state.sim_runtime.frame() else {
+    match_state
+        .match_presentation
+        .ensure_frame(match_state.sim_runtime);
+    let Some(frame) = match_state
+        .match_presentation
+        .frame(&match_state.sim_runtime)
+    else {
         return;
     };
-    let Some(sim) = state
-        .match_state
+    let Some(sim) = match_state
         .sim_runtime
         .presentation()
         .map(|rt| &rt.simulation)
     else {
         return;
     };
-    let Some(rules) = state.rules() else {
+    let Some(rules) =
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules())
+    else {
         return;
     };
-    let Some(owner) = preferred_local_owner_name(state) else {
+    let Some(owner) = preferred_local_owner_name(&match_state.sim_runtime) else {
         return;
     };
     let owner_iid = sim.interner().get(&owner).unwrap_or_default();
-    let superweapon_views =
-        crate::sim::superweapon::superweapon_views_for_owner(sim, rules, &owner_iid);
+    let superweapon_views = if suppress_superweapon_tab_flash {
+        Vec::new()
+    } else {
+        filter_right_tab_superweapons(
+            crate::sim::superweapon::superweapon_views_for_owner(sim, rules, &owner_iid),
+            false,
+            |type_id| {
+                match_state
+                    .match_presentation
+                    .sidebar()
+                    .left_sw_bar()
+                    .claims_type(sim.interner().resolve(type_id))
+            },
+        )
+    };
     let ready = sim.interner().get(&owner).map_or([false; 2], |owner| {
-        state
-            .match_state
+        match_state
             .match_presentation
-            .sidebar_projection
-            .ready_building_tabs(sim, frame, owner)
+            .sidebar_mut().projection_mut()
+            .model
+            .ready_building_tabs(sim, &frame, owner)
     });
     let (tick, frame) = (sim.session().tick(), sim.session().binary_frame() as i32);
-    let presentation = &mut state.match_state.match_presentation;
+    let presentation = &mut match_state.match_presentation;
     // StripClass::AI scrolls before its tab poll, once per Sidebar Action.
     if let Some(rows) = presentation
-        .sidebar_projection
+        .sidebar().projection()
         .view()
         .map(|view| view.layout.side2_tile_count)
     {
         presentation
-            .sidebar_projection
+            .sidebar_mut().projection_mut()
+            .model
             .step_pending_scroll(rows, visits);
     }
     update_tab_flashes_for_owner(
-        &mut presentation.sidebar_gadget_state,
+        presentation.sidebar_mut().gadgets_mut(),
         ready,
         &superweapon_views,
         visits,
         frame,
     );
-    presentation.sidebar_gadget_state.last_sim_tick = tick;
+    presentation.sidebar_mut().gadgets_mut().last_sim_tick = tick;
+}
+
+/// Retain only superweapon views still owned by right Tab 1 (Defense).
+/// When the experimental Left Support Powers bar is enabled (`suppress_all`) or
+/// claims a superweapon type, ready superweapons and support powers must not
+/// flash right Tab 1; only completed Defense structures (`ready_building_tabs[1]`)
+/// may flash it.
+fn filter_right_tab_superweapons(
+    views: Vec<crate::sim::superweapon::SuperWeaponView>,
+    suppress_all: bool,
+    is_claimed_by_left_bar: impl Fn(InternedId) -> bool,
+) -> Vec<crate::sim::superweapon::SuperWeaponView> {
+    if suppress_all {
+        return Vec::new();
+    }
+    views
+        .into_iter()
+        .filter(|view| !is_claimed_by_left_bar(view.type_id))
+        .collect()
 }
 
 /// StripClass::AI @ 0x006A8B30 calls SuperClass::ShouldFlashTab @

@@ -25,24 +25,36 @@
 //! Buddy, Quick Co-op) has nothing to continue in: Continue returns to the
 //! lobby as Quit does, and the pair goes on through Use Saved Campaign.
 
+use crate::app::frontend::frontend_owners::ScorePagesOwner;
+use crate::app::frontend::shell_chrome::ShellChromeOwner;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
 use crate::app::frontend::skirmish_session::cooperative::CooperativeMissionRow;
+use crate::app::maps::Maps;
+use crate::app::match_bootstrap::LoadingStartup;
 use crate::app::match_runtime::network_match::participant_name;
-use crate::app::match_runtime::session::{
-    CooperativeRoundEvent, CooperativeRoundStep, MatchSession, SessionMode,
-};
-use crate::app::{App, AppState, GameScreen};
+use crate::app::match_runtime::session::{CooperativeRoundStep, MatchSession, SessionMode};
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::strings::Strings;
+use crate::ui::campaign_score_shell::CampaignEndModel;
 use crate::ui::coop_score_shell::{CoopScoreAction, CoopScoreModel, CoopScorePage};
+use crate::ui::game_screen::GameScreen;
 use crate::ui::lan_shell::LanChatLine;
+use crate::ui::shell::controller::DialogController;
 
-/// A network Cooperative match: the router calls the mode's `+0xA0`
-/// before GameExit (`0x0055D0C5..0x0055D0E2`, GameMode 3 or 4).
-pub(crate) fn applies(state: &AppState) -> bool {
+/// A network Cooperative match: the router runs cooperative progress before
+/// exiting the scenario.
+pub fn applies(
+    session: &MatchSession,
+    session_mode: SessionMode,
+    sim_runtime: &SimHost,
+) -> bool {
     runs_cooperative_progress(
-        &state.match_state.session,
-        state.match_state.session_mode(),
-        state
-            .match_state
-            .sim_runtime
+        session,
+        session_mode,
+        sim_runtime
             .runtime()
             .and_then(|runtime| runtime.simulation.session().multiplayer_mode_class()),
     )
@@ -58,72 +70,65 @@ fn runs_cooperative_progress(
         && class == Some(crate::skirmish_modes::MpModeClass::Cooperative)
 }
 
-/// Cooperative `+0xA0` (`0x005C3710`) at the terminal edge, with the
-/// mission's elapsed ticks. "Won" is read from the Houses, not the
-/// outcome: some human House is not defeated. A win with an active record
-/// adds the mission, writes coopsave.ini and posts the save message; then
-/// the record's next stage, matched case-sensitively as `<token>.MAP`,
-/// becomes the scenario (a defeat, or no match, keeps the current one).
-/// RESIDUAL: the tail's writes (`[0xA8B538]`, `0x004A8BF0`, the score
-/// history column) have no VERA counterpart.
-pub(crate) fn mission_ended(state: &mut AppState, elapsed_ticks: i32) {
-    let Some(sim) = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map(|runtime| &runtime.simulation)
-    else {
-        return;
-    };
+/// Cooperative mission-end recording at the terminal edge. Returns
+/// `Some(saved)` when a win recorded cooperative progress so the caller can
+/// post the save message to the battlefield message list.
+pub fn mission_ended(
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    maps: &Maps,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    elapsed_ticks: i32,
+) -> Option<bool> {
+    let sim = &sim_runtime.runtime()?.simulation;
     let won = sim.cooperative_humans_won();
     let rows: Vec<CooperativeMissionRow> = sim
         .cooperative_score_rows()
         .into_iter()
         .map(|row| CooperativeMissionRow {
-            name: crate::app::presentation::house_ui::house_ui_name(state, row.owner)
-                .map(|name| crate::util::native_string::narrow_utf16_c_string(name.encode_utf16()))
-                .unwrap_or_default(),
+            name: crate::app::match_protocol::house_ui::house_ui_name(
+                sim_runtime,
+                rules,
+                strings,
+                row.owner,
+            )
+            .map(|name| crate::util::native_string::narrow_utf16_c_string(name.encode_utf16()))
+            .unwrap_or_default(),
             kills: row.kills as i32,
             built: row.built as i32,
             lost: row.losses as i32,
             score: row.score,
         })
         .collect();
-    if won {
-        let house = save_houses(state);
-        // 0x0049B7E0 leaves a missing row uninitialised; it reads as zero.
+    let saved_result = if won {
+        let house = save_houses(session);
         let missing = CooperativeMissionRow::default();
+        let shared = shared_house_partner(session).is_some();
         let rows = [
             rows.first().unwrap_or(&missing),
-            rows.get(1).unwrap_or(&missing),
+            rows.get(1)
+                .or_else(|| rows.first().filter(|_| shared))
+                .unwrap_or(&missing),
         ];
-        if let Some(saved) = state
-            .frontend
-            .multiplayer_shell_runtime
-            .record_cooperative_win(rows, elapsed_ticks, house)
-        {
-            crate::app::input::messages::post_cooperative_save_result(state, saved);
-        }
-    }
-    let next = state
-        .frontend
-        .multiplayer_shell_runtime
+        multiplayer_shell_runtime.record_cooperative_win(rows, elapsed_ticks, house)
+    } else {
+        None
+    };
+    let next = multiplayer_shell_runtime
         .cooperative_next_scenario_token()
         .map(|token| format!("{token}.MAP"));
     let index = next.and_then(|file| {
-        state
-            .frontend
-            .scenario_catalog
+        maps.catalog()
             .records()
             .iter()
             .position(|record| record.file_name == file)
     });
     if let Some(index) = index {
-        state
-            .frontend
-            .multiplayer_shell_runtime
-            .set_scenario_index(index);
+        multiplayer_shell_runtime.set_scenario_index(index);
     }
+    saved_result
 }
 
 /// `0x0049C5A0`'s House1/Color1 (node 0, the local player) and
@@ -133,8 +138,8 @@ pub(crate) fn mission_ended(state: &mut AppState, elapsed_ticks: i32) {
 /// (`node+0x4F`), so a player who chose Random saves the drawn country
 /// instead of `<random>`. Nothing reads it back: the saved-campaign
 /// reader's houses have only uncalled getters (`0x0049D0C0`).
-fn save_houses(state: &AppState) -> [(i32, i32); 2] {
-    let Some(launch) = state.match_state.session.network_setup() else {
+fn save_houses(session: &crate::app::match_runtime::session::MatchSession) -> [(i32, i32); 2] {
+    let Some(launch) = session.network_setup() else {
         return [(-1, -1); 2];
     };
     let value = crate::app::frontend::skirmish_session::seat_items;
@@ -147,110 +152,183 @@ fn save_houses(state: &AppState) -> [(i32, i32); 2] {
     [value(launch.local_slot()), partner]
 }
 
-/// GameExit's co-op arm after the outcome (`0x00685851` skips the score
-/// dialog): `+0xA8` runs BC6 when the progress record is active; without
-/// one it returns false and the shell follows (`+0xA4` shows nothing).
-/// The dialog's rows are this mission's live statistics (`0x0046DA70`),
-/// read while the world is still resident.
-pub(crate) fn open_result(state: &mut AppState, victory: bool) {
-    let Some(can_continue) = state
-        .frontend
-        .multiplayer_shell_runtime
-        .cooperative_can_continue()
-    else {
-        App::leave_mission_result_screen(state);
-        return;
+/// VERA shared control: when the mission's two playing partners shared one
+/// House, the partner it does not name (its UI name is its leader's),
+/// bounded as a House name is.
+fn shared_house_partner(
+    session: &crate::app::match_runtime::session::MatchSession,
+) -> Option<String> {
+    let launch = session.network_setup()?;
+    let players: Vec<_> = launch
+        .humans_with_house_leaders()
+        .filter(|(_, human, _)| !human.is_observer())
+        .collect();
+    let [(first, first_human, leader), (_, second_human, other)] = players.as_slice() else {
+        return None;
     };
-    // GameExit stopped Scenario+0x614; +0x61C holds the mission's ticks.
-    let elapsed = state
-        .match_state
-        .scenario_elapsed_clock
-        .stop_buckets(crate::app::match_runtime::frame_pacer::wall_clock_ms());
-    let Some(model) = build_model(state, can_continue, elapsed) else {
-        App::leave_mission_result_screen(state);
-        return;
-    };
-    // GameExit__Victory's tail saves the carry-over record (0x004C6180)
-    // before Start_Scenario; the defeat path saves none.
-    let saved = victory
-        .then(|| {
-            state
-                .match_state
-                .sim_runtime
-                .runtime()
-                .map(|runtime| runtime.simulation.save_campaign_carry_over())
-        })
-        .flatten();
-    let next_scenario = state.frontend.multiplayer_shell_runtime.scenario_index();
-    let next_map = state
-        .frontend
-        .scenario_catalog
+    (leader == other).then(|| {
+        let partner = if first == leader {
+            second_human
+        } else {
+            first_human
+        };
+        crate::sim::house_state::HouseUiName::bounded(&partner.name)
+    })
+}
+
+/// Data captured while the finished simulation world is still resident, before
+/// retiring the scenario and entering the cooperative result screen.
+pub struct PreparedCoopResult {
+    pub model: CoopScoreModel,
+    pub saved_carry_over: Option<crate::sim::campaign_carry_over::CampaignCarryOver>,
+    locals: crate::sim::trigger_runtime::RetainedLocalVariables,
+    pub next_scenario: usize,
+    pub next_map: Option<String>,
+    pub can_continue: bool,
+    pub campaign_end: Option<CampaignEndModel>,
+}
+
+/// Capture the cooperative result dialog's model and carry-over record while
+/// the finished scenario is still loaded; returns `None` when no cooperative
+/// progress record is active or no world is resident.
+pub fn prepare_result(
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    maps: &Maps,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    house_color_map: &std::collections::HashMap<String, crate::rules::house_colors::HouseColorIndex>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    victory: bool,
+    elapsed: i32,
+) -> Option<PreparedCoopResult> {
+    let can_continue = multiplayer_shell_runtime.cooperative_can_continue()?;
+    let model = build_model(
+        multiplayer_shell_runtime,
+        maps,
+        session,
+        sim_runtime,
+        house_color_map,
+        rules,
+        strings,
+        can_continue,
+        elapsed,
+    )?;
+    let simulation = &sim_runtime.runtime()?.simulation;
+    let saved_carry_over = victory.then(|| simulation.save_campaign_carry_over());
+    // A retry inherits the just-finished mission's locals even when the
+    // campaign record still belongs to an earlier victory.
+    let locals = simulation.retain_local_variables_for_fresh_load();
+    let next_scenario = multiplayer_shell_runtime.scenario_index();
+    let next_map = maps
+        .catalog()
         .records()
         .get(next_scenario)
         .map(|record| record.file_name.clone());
-    let rows = model.rows.len();
     let campaign_end = victory
-        .then(|| build_campaign_end(state, model.side))
+        .then(|| {
+            build_campaign_end(
+                multiplayer_shell_runtime,
+                session,
+                sim_runtime,
+                house_color_map,
+                rules,
+                strings,
+                model.side,
+            )
+        })
         .flatten();
-    // BC6 keeps the match's route; the shared teardown then finds no match
-    // transport to return.
-    crate::app::lan_service::hold_transport_for_continuation(state);
-    App::retire_finished_scenario(state);
-    if let Err(error) = state.match_state.session.enter_cooperative_round(
+    Some(PreparedCoopResult {
+        model,
+        saved_carry_over,
+        locals,
+        next_scenario,
         next_map,
         can_continue,
-        rows,
-        next_scenario,
-        saved,
-    ) {
-        log::error!("Could not open the co-op result dialog: {error:#}");
-        return_to_shell(state);
-        return;
-    }
-    // The repaint's country pass 0x0046F6D0 against the next stage.
-    let runtime = &state.frontend.multiplayer_shell_runtime;
-    if let Err(error) = state
-        .match_state
-        .session
-        .admit_cooperative_round_countries(|slot| runtime.cooperative_admit_country(slot))
+        campaign_end,
+    })
+}
+
+/// Complete entering the cooperative result screen after the finished scenario
+/// has been retired.
+pub fn finish_open_result(
+    renderer: &RendererState,
+    chrome: &mut ShellChromeOwner,
+    scores: &mut ScorePagesOwner,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    process_assets: &ProcessAssets,
+    prepared: PreparedCoopResult,
+    victory: bool,
+) -> anyhow::Result<()> {
+    session.enter_cooperative_round(
+        prepared.next_map,
+        prepared.can_continue,
+        prepared.next_scenario,
+        prepared.saved_carry_over,
+        prepared.locals,
+    )?;
+    if let Err(error) = session
+        .admit_cooperative_round_countries(|slot| multiplayer_shell_runtime.cooperative_admit_country(slot))
     {
         log::warn!("co-op round countries: {error:#}");
     }
-    // 0x0072D300 (Scenario+0x34B8's palette) and 0x0060CF00's SCRBK.
-    App::prepare_campaign_score_art(state, model.side);
-    state.frontend.score_page = None;
-    state.frontend.score_art = None;
-    state.frontend.campaign_score_page = None;
-    state.frontend.coop_score_page = Some(CoopScorePage {
-        model,
+    crate::app::shell_main_menu::prepare_campaign_score_art(
+        renderer,
+        scores,
+        shell_layout,
+        process_assets,
+        prepared.model.side,
+    );
+    scores.set_score_page(None);
+    scores.set_score_art(None);
+    scores.set_campaign_score_page(None);
+    scores.set_coop_score_page(Some(CoopScorePage {
+        model: prepared.model,
         ui: Default::default(),
         victory,
-        campaign_end,
-    });
-    state.frontend.screen = GameScreen::MissionResult {
+        campaign_end: prepared.campaign_end,
+    }));
+    chrome.set_screen(GameScreen::MissionResult {
         title: String::new(),
         detail: String::new(),
-    };
-    state
-        .frontend
-        .shell_controller
-        .reset_to(crate::ui::coop_score_shell::COOP_SCORE_DIALOG);
+    });
+    dialogs.reset_to(crate::ui::coop_score_shell::COOP_SCORE_DIALOG);
+    Ok(())
 }
 
-/// The tail `0x0046EE17`'s texts: rows sorted by score (`0x0046DC90`), the
-/// time `TXT_TIME_FORMAT_HOURS` over the mission's ticks, the next
-/// mission and map names (`A8B322`, the scenario `+0xA0` selected), the
-/// game type and `NAME:COOPDESC<campaign+1><map+1>`.
-fn build_model(state: &AppState, can_continue: bool, elapsed: i32) -> Option<CoopScoreModel> {
-    let sim = &state.match_state.sim_runtime.runtime()?.simulation;
-    let computer = state.csf_text("TXT_COMPUTER");
-    let sources = crate::app::presentation::house_ui::HouseUiSources::from_state(state, &computer);
+fn build_model(
+    runtime: &MultiplayerShellRuntime,
+    maps: &Maps,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    house_color_map: &std::collections::HashMap<String, crate::rules::house_colors::HouseColorIndex>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    can_continue: bool,
+    elapsed: i32,
+) -> Option<CoopScoreModel> {
+    let sim = &sim_runtime.runtime()?.simulation;
+    let computer = strings.text("TXT_COMPUTER");
+    let sources = crate::app::match_protocol::house_ui::HouseUiSources::new(
+        house_color_map,
+        rules,
+        strings.table(),
+        &computer,
+    );
     let mut rows: Vec<_> = sim
         .cooperative_score_rows()
         .into_iter()
         .map(|row| crate::ui::score_shell::ScoreRow {
-            name: crate::app::presentation::house_ui::house_ui_name(state, row.owner)
-                .unwrap_or_default(),
+            name: crate::app::match_protocol::house_ui::house_ui_name(
+                sim_runtime,
+                rules,
+                strings,
+                row.owner,
+            )
+            .unwrap_or_default(),
             rgb: sources.text_rgb(sim, row.owner),
             kills: row.kills,
             losses: row.losses,
@@ -259,22 +337,18 @@ fn build_model(state: &AppState, can_continue: bool, elapsed: i32) -> Option<Coo
         })
         .collect();
     crate::ui::score_shell::sort_rows(&mut rows);
-    // s = T/60 signed, then the 99:59:59 clamp (0x0046EE34..0x0046EEE4).
     let time_model = crate::ui::score_shell::ScoreScreenModel {
         elapsed_seconds: (elapsed / 60) as u32,
         ..Default::default()
     };
-    let time = crate::ui::score_shell::format_elapsed(
-        &time_model,
-        &state.csf_text("TXT_TIME_FORMAT_HOURS"),
-    );
-    let side = crate::app::input::commands::preferred_local_owner_name(state)
+    let time =
+        crate::ui::score_shell::format_elapsed(&time_model, &strings.text("TXT_TIME_FORMAT_HOURS"));
+    let side = crate::app::input::commands::preferred_local_owner_name(sim_runtime)
         .as_deref()
         .and_then(|owner| sim.interner().get(owner))
         .and_then(|owner| sim.houses().get(&owner))
         .map_or(0, |house| house.side_index());
-    let runtime = &state.frontend.multiplayer_shell_runtime;
-    let catalog = &state.frontend.scenario_catalog;
+    let catalog = maps.catalog();
     let map_index = catalog
         .records()
         .get(runtime.scenario_index())
@@ -288,26 +362,22 @@ fn build_model(state: &AppState, can_continue: bool, elapsed: i32) -> Option<Coo
         .and_then(|index| catalog.shell_maps().get(index))
         .map(|map| map.display_name.clone())
         .unwrap_or_default();
-    let mode_key = state
-        .match_state
-        .session
+    let mode_key = session
         .network_setup()
-        .and_then(|launch| {
-            crate::skirmish_modes::mode_by_id(&state.frontend.skirmish_modes, launch.mode.id)
-        })
+        .and_then(|launch| crate::skirmish_modes::mode_by_id(maps.modes(), launch.mode.id))
         .map_or_else(|| "GUI:None".to_owned(), |mode| mode.ui_name_key.clone());
     let description = runtime
         .cooperative_setup_view()
         .description
         .map(|(campaign, stage)| {
-            state.csf_text(&format!("NAME:COOPDESC{}{}", campaign + 1, stage + 1))
+            strings.text(&format!("NAME:COOPDESC{}{}", campaign + 1, stage + 1))
         })
         .unwrap_or_default();
     Some(CoopScoreModel {
         rows,
         time,
         next_mission: map_name.clone(),
-        mode_label: state.csf_text(&mode_key),
+        mode_label: strings.text(&mode_key),
         map_label: map_name,
         description,
         side,
@@ -316,40 +386,49 @@ fn build_model(state: &AppState, can_continue: bool, elapsed: i32) -> Option<Coo
     })
 }
 
-/// Cooperative `+0xA4`'s dialog (`0x005C44E0` -> `0x00471420`) after the
-/// last stage's win: the first two human Houses' names and colours
-/// (`0x0049B7E0`) with the record's campaign tallies (`0x0049BCE0`), sorted
-/// by `0x0046DC90`; the time `TXT_TIME_FORMAT_HOURS` over the record's
-/// ticks; `GUI:CampaignLabel` over the campaign's number; the difficulty
-/// `[0xA8EB68]` through `GUI:DifficultyString`; and the campaign's
-/// resolved `CampaignName`.
-/// RESIDUAL: a missing second human House leaves `0x0049B7E0`'s row
-/// uninitialised; here it has an empty name in the shell's yellow.
 fn build_campaign_end(
-    state: &AppState,
+    runtime: &MultiplayerShellRuntime,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    house_color_map: &std::collections::HashMap<String, crate::rules::house_colors::HouseColorIndex>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
     side: i32,
-) -> Option<crate::ui::campaign_score_shell::CampaignEndModel> {
+) -> Option<CampaignEndModel> {
     use crate::assets::csf_file::{CsfArg, format_csf};
-    let sim = &state.match_state.sim_runtime.runtime()?.simulation;
-    let computer = state.csf_text("TXT_COMPUTER");
-    let sources = crate::app::presentation::house_ui::HouseUiSources::from_state(state, &computer);
-    let houses: Vec<_> = sim
+    let sim = &sim_runtime.runtime()?.simulation;
+    let computer = strings.text("TXT_COMPUTER");
+    let sources = crate::app::match_protocol::house_ui::HouseUiSources::new(
+        house_color_map,
+        rules,
+        strings.table(),
+        &computer,
+    );
+    let mut houses: Vec<_> = sim
         .cooperative_score_rows()
         .into_iter()
         .take(2)
         .map(|row| {
             (
-                crate::app::presentation::house_ui::house_ui_name(state, row.owner)
-                    .unwrap_or_default(),
+                crate::app::match_protocol::house_ui::house_ui_name(
+                    sim_runtime,
+                    rules,
+                    strings,
+                    row.owner,
+                )
+                .unwrap_or_default(),
                 sources.text_rgb(sim, row.owner),
             )
         })
         .collect();
+    if let ([(_, rgb)], Some(partner)) = (houses.as_slice(), shared_house_partner(session)) {
+        let rgb = *rgb;
+        houses.push((partner, rgb));
+    }
     let first_name = houses
         .first()
         .map(|(name, _)| crate::util::native_string::narrow_utf16_c_string(name.encode_utf16()))
         .unwrap_or_default();
-    let runtime = &state.frontend.multiplayer_shell_runtime;
     let (campaign, tallies) = runtime.cooperative_campaign_end(&first_name)?;
     let (mut rows, time) = match tallies {
         Some((tallies, time)) => {
@@ -382,11 +461,11 @@ fn build_campaign_end(
             elapsed_seconds: (time / 60) as u32,
             ..Default::default()
         },
-        &state.csf_text("TXT_TIME_FORMAT_HOURS"),
+        &strings.text("TXT_TIME_FORMAT_HOURS"),
     );
     let difficulty = match runtime.cooperative_difficulty() {
         level @ 0..=2 => {
-            let level = state.csf_text(
+            let level = strings.text(
                 [
                     "TXT_DIFFICULTY_EASY",
                     "TXT_DIFFICULTY_MEDIUM",
@@ -394,22 +473,22 @@ fn build_campaign_end(
                 ][level as usize],
             );
             format_csf(
-                &state.csf_text("GUI:DifficultyString"),
+                &strings.text("GUI:DifficultyString"),
                 &[CsfArg::Str(&level)],
             )
         }
-        _ => state.csf_text("GUI:Blank"),
+        _ => strings.text("GUI:Blank"),
     };
     let campaign_name = usize::try_from(campaign)
         .ok()
         .and_then(|campaign| runtime.cooperative_campaign_name(campaign))
-        .map(|key| state.csf_label(key, key))
+        .map(|key| strings.label(key, key))
         .unwrap_or_default();
     Some(crate::ui::campaign_score_shell::CampaignEndModel {
         side,
         campaign_name,
         campaign_number: format_csf(
-            &state.csf_text("GUI:CampaignLabel"),
+            &strings.text("GUI:CampaignLabel"),
             &[CsfArg::Int(i64::from(campaign) + 1)],
         ),
         difficulty,
@@ -420,36 +499,41 @@ fn build_campaign_end(
 
 /// One human row of BC6 (`0x0046F600`, `0x0046F6D0`, `0x0046F8F0`,
 /// `0x0046FAC0`, `0x0046FA20`).
-pub(crate) struct CoopSlotView {
-    pub(crate) name: String,
-    pub(crate) country: crate::ui::multiplayer_setup::SetupChoice,
-    pub(crate) flag: Option<String>,
-    pub(crate) color: crate::ui::multiplayer_setup::SetupChoice,
-    pub(crate) start: crate::ui::multiplayer_setup::SetupChoice,
+pub struct CoopSlotView {
+    pub name: String,
+    pub country: crate::ui::multiplayer_setup::SetupChoice,
+    pub flag: Option<String>,
+    pub color: crate::ui::multiplayer_setup::SetupChoice,
+    pub start: crate::ui::multiplayer_setup::SetupChoice,
     /// `0x89E000[slot]`.
-    pub(crate) ready: bool,
+    pub ready: bool,
     /// `0x0046DCC0`/`0x0046DD70`: only the local row, and only while it is
     /// not ready.
-    pub(crate) enabled: bool,
+    pub enabled: bool,
 }
 
 /// The round as BC6 shows it this frame.
-pub(crate) struct CoopScoreView {
-    pub(crate) host: bool,
-    pub(crate) slots: [Option<CoopSlotView>; 2],
-    pub(crate) continue_enabled: bool,
-    pub(crate) quit_enabled: bool,
-    pub(crate) difficulty: i32,
+pub struct CoopScoreView {
+    pub host: bool,
+    pub slots: [Option<CoopSlotView>; 2],
+    pub continue_enabled: bool,
+    pub quit_enabled: bool,
+    pub difficulty: i32,
 }
 
-pub(crate) fn view(state: &AppState) -> Option<CoopScoreView> {
+pub fn view(
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+) -> Option<CoopScoreView> {
     use crate::app::frontend::skirmish_shell_render::{
         flag_pcx_for_side_item_data, side_item_data_for_country,
     };
     use crate::app::shell_network_setup::view::choice;
     use crate::rules::ruleset::CountryIdx;
     use crate::ui::skirmish_shell::{SkirmishComboItem, SkirmishCountryChoice};
-    let session = &state.match_state.session;
     let round = session.cooperative_round()?;
     let launch = session.network_setup()?;
     let mut slots: [Option<CoopSlotView>; 2] = [None, None];
@@ -458,12 +542,11 @@ pub(crate) fn view(state: &AppState) -> Option<CoopScoreView> {
             continue;
         };
         let slot = &human.slot;
-        // 0x005C23B0 lists the stage's countries with `GUI:Random` (-2).
         let (country, country_value) = if slot.country_random {
             (
                 crate::ui::multiplayer_setup::SetupChoice {
                     value: -2,
-                    text: state.csf_text("GUI:Random"),
+                    text: strings.text("GUI:Random"),
                     swatch: None,
                     greyed: false,
                 },
@@ -472,7 +555,8 @@ pub(crate) fn view(state: &AppState) -> Option<CoopScoreView> {
         } else {
             (
                 choice(
-                    state,
+                    rules,
+                    strings,
                     SkirmishComboItem::Country(SkirmishCountryChoice::Country(slot.country)),
                 ),
                 side_item_data_for_country(slot.country),
@@ -483,12 +567,8 @@ pub(crate) fn view(state: &AppState) -> Option<CoopScoreView> {
         } else {
             SkirmishComboItem::Color(usize::from(slot.color_index))
         };
-        let rules = state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .map(|rt| &rt.resources.rules);
-        let flag = rules
+        let runtime_rules = sim_runtime.runtime().map(|rt| &rt.resources.rules);
+        let flag = runtime_rules
             .and_then(|rules| {
                 let index = u16::try_from(country_value).ok()?;
                 let id = rules.country_name(CountryIdx(index))?;
@@ -499,8 +579,12 @@ pub(crate) fn view(state: &AppState) -> Option<CoopScoreView> {
             name: human.name.clone(),
             country,
             flag,
-            color: choice(state, color_item),
-            start: choice(state, SkirmishComboItem::Start(slot.start_position)),
+            color: choice(rules, strings, color_item),
+            start: choice(
+                rules,
+                strings,
+                SkirmishComboItem::Start(slot.start_position),
+            ),
             ready: session.cooperative_round_slot_ready(index),
             enabled: index == launch.local_player_index && !round.local_ready(),
         });
@@ -510,96 +594,97 @@ pub(crate) fn view(state: &AppState) -> Option<CoopScoreView> {
         slots,
         continue_enabled: session.cooperative_round_continue_enabled(),
         quit_enabled: round.quit_enabled(),
-        difficulty: state
-            .frontend
-            .multiplayer_shell_runtime
-            .cooperative_difficulty(),
+        difficulty: multiplayer_shell_runtime.cooperative_difficulty(),
     })
 }
 
-/// A BC6 control's intent.
-pub(crate) fn apply_action(state: &mut AppState, action: CoopScoreAction) {
-    let result = match action {
-        CoopScoreAction::Continue => state.match_state.session.continue_cooperative_round(),
-        // 0x0046E28C: 0x24 to every node, result 0.
-        CoopScoreAction::Quit => state
-            .match_state
-            .session
+/// What the shell does about one step of the round.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub enum CoopRoundOutcome {
+    None,
+    /// Post a line in the result dialog's chat list.
+    Post { text: String, color: u32 },
+    BeginNextMission,
+    Finish { timeout_notice: bool },
+}
+
+/// Take one control of the result dialog. A refused one leaves the round as
+/// it is.
+pub fn command(session: &mut MatchSession, action: CoopScoreAction) -> CooperativeRoundStep {
+    let step = match action {
+        CoopScoreAction::Continue => session.continue_cooperative_round(),
+        CoopScoreAction::Quit => session
             .quit_cooperative_round()
             .map(|()| CooperativeRoundStep::Exit(false)),
-        CoopScoreAction::Chat(text) => {
-            send_chat(state, text);
-            Ok(CooperativeRoundStep::None)
-        }
+        CoopScoreAction::Chat(text) => Ok(send_chat(session, &text)),
     };
-    match result {
-        Ok(step) => run_step(state, step),
-        Err(error) => log::warn!("co-op result command refused: {error:#}"),
-    }
-    state.platform.window.request_redraw();
+    step.unwrap_or_else(|error| {
+        log::warn!("co-op result command refused: {error:#}");
+        CooperativeRoundStep::None
+    })
 }
 
-/// One decoded BC6 packet from a peer.
-pub(crate) fn service_event(
-    state: &mut AppState,
-    event: CooperativeRoundEvent,
-) -> anyhow::Result<()> {
-    let difficulty = state
-        .frontend
-        .multiplayer_shell_runtime
-        .cooperative_difficulty();
-    let step = state
-        .match_state
-        .session
-        .cooperative_round_event(event, difficulty)?;
-    run_step(state, step);
-    state.platform.window.request_redraw();
-    Ok(())
-}
-
-pub(crate) fn poll_start_deadline(state: &mut AppState, now: u32) {
-    let step = state.match_state.session.poll_cooperative_round_start(now);
-    run_step(state, step);
-}
-
-fn run_step(state: &mut AppState, step: CooperativeRoundStep) {
+/// Run one step of the round, whoever took it: the dialog ([`command`]), a
+/// peer's packet or the start deadline.
+pub fn advance(
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    maps: &Maps,
+    session: &mut MatchSession,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    step: CooperativeRoundStep,
+) -> CoopRoundOutcome {
     match step {
-        CooperativeRoundStep::None => {}
+        CooperativeRoundStep::None => CoopRoundOutcome::None,
         CooperativeRoundStep::Assign => {
-            // Native cannot fail here. A refused assignment has sent no
-            // begin; leaving with `0x24` returns every peer's Quit.
-            match assign(state) {
-                Ok(next) => run_step(state, next),
+            match assign(multiplayer_shell_runtime, maps, session, rules) {
+                Ok(next) => advance(
+                    multiplayer_shell_runtime,
+                    maps,
+                    session,
+                    rules,
+                    strings,
+                    next,
+                ),
                 Err(error) => {
                     log::error!("co-op round assignment failed: {error:#}");
-                    if let Err(error) = state.match_state.session.quit_cooperative_round() {
+                    if let Err(error) = session.quit_cooperative_round() {
                         log::warn!("co-op round quit refused: {error:#}");
                     }
-                    finish(state);
+                    CoopRoundOutcome::Finish {
+                        timeout_notice: false,
+                    }
                 }
             }
         }
-        CooperativeRoundStep::OptionsApplied { difficulty, .. } => state
-            .frontend
-            .multiplayer_shell_runtime
-            .set_cooperative_difficulty(difficulty),
+        CooperativeRoundStep::OptionsApplied { difficulty, .. } => {
+            multiplayer_shell_runtime.set_cooperative_difficulty(difficulty);
+            CoopRoundOutcome::None
+        }
         CooperativeRoundStep::PeerLeft { source } => {
-            // 0x005E2700(-1, GUI:PlayerLeftCoop, name).
-            let name = participant_name(&state.match_state.session, source);
-            let format = state.csf_text("GUI:PlayerLeftCoop");
-            let text = crate::assets::csf_file::format_csf(
-                &format,
-                &[crate::assets::csf_file::CsfArg::Str(&name)],
-            );
-            append_line(state, text, u32::MAX);
+            let name = participant_name(session, source);
+            CoopRoundOutcome::Post {
+                text: crate::assets::csf_file::format_csf(
+                    &strings.text("GUI:PlayerLeftCoop"),
+                    &[crate::assets::csf_file::CsfArg::Str(&name)],
+                ),
+                color: u32::MAX,
+            }
         }
         CooperativeRoundStep::Chat {
             source,
             text,
             color,
-        } => {
-            let name = participant_name(&state.match_state.session, source);
-            append_line(state, format!("{name}: {text}"), color);
+        } => CoopRoundOutcome::Post {
+            text: format!("{}: {text}", participant_name(session, source)),
+            color,
+        },
+        CooperativeRoundStep::Exit(true) => CoopRoundOutcome::BeginNextMission,
+        CooperativeRoundStep::Exit(false) | CooperativeRoundStep::ContinueInRoom => {
+            CoopRoundOutcome::Finish {
+                timeout_notice: false,
+            }
         }
         CooperativeRoundStep::Exit(true) => begin_next_mission(state),
         CooperativeRoundStep::Exit(false) => finish(state),
@@ -618,19 +703,18 @@ fn run_step(state: &mut AppState, step: CooperativeRoundStep) {
     }
 }
 
-/// The master's all-ready (`0x0046FD47`): mode `+0x68` and
-/// `SessionClass::ProcessRandomAssignments` (`0x0069B8C0`) on the gameplay
-/// Scenario stream the match returned, then its own ack and `0x32`.
-fn assign(state: &mut AppState) -> anyhow::Result<CooperativeRoundStep> {
-    let launch = state
-        .match_state
-        .session
+fn assign(
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    maps: &Maps,
+    session: &mut MatchSession,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+) -> anyhow::Result<CooperativeRoundStep> {
+    let launch = session
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no round roster"))?
         .clone();
-    let map = state
-        .frontend
-        .scenario_catalog
+    let map = maps
+        .catalog()
         .shell_maps()
         .iter()
         .find(|map| {
@@ -640,170 +724,89 @@ fn assign(state: &mut AppState) -> anyhow::Result<CooperativeRoundStep> {
                 .is_some_and(|file| file.eq_ignore_ascii_case(&map.file_name))
         })
         .ok_or_else(|| anyhow::anyhow!("the next mission is unavailable"))?;
-    let preparation = state
-        .frontend
-        .multiplayer_shell_runtime
-        .prepare_network_mode_start(&launch, map)?;
-    state
-        .match_state
-        .session
-        .apply_network_ai_preparation(preparation.declared_count, preparation.opponents)?;
-    let launch = state
-        .match_state
-        .session
+    let preparation = multiplayer_shell_runtime.prepare_network_mode_start(&launch, map)?;
+    session.apply_network_ai_preparation(preparation.declared_count, preparation.opponents)?;
+    let launch = session
         .network_setup()
         .expect("the round keeps its roster")
         .clone();
-    let banned =
-        crate::app::shell_network_setup::bans::banned_countries(state, launch.options.bans);
-    let resolved = state
-        .frontend
-        .multiplayer_shell_runtime
-        .resolve_network_assignments(&launch, &banned)?;
-    state
-        .match_state
-        .session
-        .accept_network_assignments(resolved)?;
-    let difficulty = state
-        .frontend
-        .multiplayer_shell_runtime
-        .cooperative_difficulty();
-    state.match_state.session.cooperative_round_assigned(
+    let banned = crate::app::shell_network_setup::bans::banned_countries(
+        session,
+        rules,
+        launch.options.bans,
+    );
+    let resolved = multiplayer_shell_runtime.resolve_network_assignments(&launch, &banned)?;
+    session.accept_network_assignments(resolved)?;
+    let difficulty = multiplayer_shell_runtime.cooperative_difficulty();
+    session.cooperative_round_assigned(
         difficulty,
         crate::app::match_runtime::frame_pacer::wall_clock_bucket(),
     )
 }
 
-/// Result 1: `+0xAC` keeps the agreed seed and takes the continuation
-/// timing, then Start_Scenario loads the selected mission: the next one
-/// after a win, the same one after a defeat.
-/// RESIDUAL: Start_Scenario's retry loop (`0x00685C47`) has no VERA
-/// counterpart; a failed load returns to the lobby.
-/// RESIDUAL: the scenario movies around a continuation (Win, PostScore and
-/// PreMapSelect after a victory, Lose after a defeat, then Intro/Brief and
-/// Action on a victory) have no owner. No retail co-op map sets them.
-fn begin_next_mission(state: &mut AppState) {
-    state.frontend.coop_score_page = None;
-    let game_speed = state
-        .match_state
-        .session
+/// Freeze the cooperative continuation round for loading the next mission.
+pub fn prepare_next_mission(
+    scores: &mut ScorePagesOwner,
+    session: &mut MatchSession,
+) -> anyhow::Result<LoadingStartup> {
+    scores.set_coop_score_page(None);
+    let game_speed = session
         .network_setup()
         .map_or(0, |launch| launch.options.game_speed);
-    // LAN has no writer of the ping table 0xB7790C: every ping reads 0.
     let (max_ahead, latency_fudge) =
         crate::net::lockstep::cooperative_continuation_timing(game_speed, &[]);
-    state.frontend.campaign_score_art = None;
-    match state
-        .match_state
-        .session
-        .freeze_cooperative_round(max_ahead, latency_fudge)
-    {
-        Ok(startup) => crate::app::loading::pump::begin_loading(
-            state,
-            crate::app::loading::pump::LoadingRequest::network(startup),
-        ),
-        Err(error) => {
-            log::error!("Could not continue the co-op campaign: {error:#}");
-            return_to_shell(state);
-        }
-    }
+    scores.set_campaign_score_art(None);
+    session.freeze_cooperative_round(max_ahead, latency_fudge)
 }
 
-/// Result 0: `+0xA4` shows the campaign-end dialog `0xBC7` only after the
-/// last mission's win, then the shell. BC6's records have gone out first;
-/// `0xBC7` services no network.
-/// RESIDUAL: the session keeps its round phase until the shell resumes, so
-/// the round's poll pops and drops packets that arrive while `0xBC7` is
-/// open; native leaves them queued for the lobby. Lobby broadcasts repeat,
-/// so nothing visible is lost.
-fn finish(state: &mut AppState) {
-    let campaign_end = state
-        .frontend
-        .coop_score_page
-        .take()
-        .and_then(|page| page.campaign_end);
-    match campaign_end {
-        Some(model) => {
-            crate::app::lan_service::cooperative::release_transport(state);
-            App::open_campaign_end_page(state, model);
-        }
-        None => return_to_shell(state),
-    }
-}
-
-/// Main_Game's return after GameExit: the session toggles persist, then
-/// the mode's shell (LAN: a new BB).
-fn return_to_shell(state: &mut AppState) {
-    crate::app::lan_service::cooperative::release_transport(state);
-    leave_result(state);
-}
-
-/// `0xBC7`'s Continue (`0x6D1`, result 1) after its slide: the shell.
-pub(crate) fn campaign_end_continue(state: &mut AppState) {
-    state.frontend.campaign_score_page = None;
-    leave_result(state);
-}
-
-fn leave_result(state: &mut AppState) {
-    state.frontend.coop_score_page = None;
-    state.frontend.campaign_score_art = None;
-    App::persist_returned_session_toggles(state);
-    state.frontend.screen = GameScreen::MainMenu;
-    App::resume_shell_after_match(state);
-}
-
-/// BC6's chat (`0x540` Enter): a text over two characters echoes locally
-/// as `"%s: %s"` in `[0x7EEF44]` (`0x0046E12C`) and goes to every other
-/// node as `0x0C` with `[0x7EEF2C]` (`0x0046E126`) and this game's hash.
-fn send_chat(state: &mut AppState, text: Vec<u16>) {
-    let text = String::from_utf16_lossy(&text);
-    let text = text.trim_end_matches(['\r', '\n']).to_owned();
+/// Say `text` to the partner, and show it here as any other line.
+fn send_chat(session: &mut MatchSession, text: &[u16]) -> CooperativeRoundStep {
+    let text = String::from_utf16_lossy(text);
+    let text = text.trim_end_matches(['\r', '\n']);
     if text.encode_utf16().count() <= 2 {
-        return;
+        return CooperativeRoundStep::None;
     }
-    let name = state
-        .match_state
-        .session
-        .local_player_name()
-        .unwrap_or_default()
-        .to_owned();
-    append_line(
-        state,
-        format!("{name}: {text}"),
-        crate::ui::wol_chat::SAY_COLOR,
-    );
-    let local = state
-        .match_state
-        .session
+    let local = session
         .network_setup()
         .map_or(0, |launch| launch.local_player_index);
-    let recipients: Vec<usize> = state
-        .match_state
-        .session
+    let recipients: Vec<usize> = session
         .network_connected_source_indices()
         .iter()
         .copied()
         .filter(|index| *index != local)
         .collect();
-    state.match_state.session.request_chat(recipients, text);
+    session.request_chat(
+        recipients,
+        text.to_owned(),
+        crate::net::lan_messages::ingame::ChatScope::All,
+    );
+    CooperativeRoundStep::Chat {
+        source: local,
+        text: text.to_owned(),
+        color: crate::ui::wol_chat::SAY_COLOR,
+    }
 }
 
-/// `0x005E2700` with a `COLORREF` (-1 the list's default) into BC6's list
-/// `0x53F`.
-fn append_line(state: &mut AppState, text: String, color: u32) {
-    let layout = crate::app::input::coop_score::layout(state);
+/// Add a line to the result dialog's chat list, wrapped to it.
+pub fn append_line(
+    renderer: &RendererState,
+    scores: &mut ScorePagesOwner,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    text: String,
+    color: u32,
+) {
+    let layout = crate::app::input::coop_score::layout(&renderer.gpu, shell_layout.wide());
     let rect = layout
         .control_rect(crate::ui::coop_score_shell::CHAT_LOG)
         .expect("BC6 lays out its chat list");
     let scale = layout.page.scale;
-    let font = &state.renderer.bit_font;
-    let Some(page) = state.frontend.coop_score_page.as_mut() else {
+    let font = &renderer.bit_font;
+    let Some(page) = scores.coop_score_page_mut() else {
         return;
     };
-    let controller = &mut state.frontend.shell_controller;
     let dialog = crate::ui::coop_score_shell::COOP_SCORE_DIALOG;
-    let list = controller.control(dialog, crate::ui::coop_score_shell::CHAT_LOG);
-    // The log's list keeps the view, following new lines at the bottom.
+    let list = dialogs.control(dialog, crate::ui::coop_score_shell::CHAT_LOG);
     page.ui.chat.append_message(
         LanChatLine {
             text: text.encode_utf16().collect(),
@@ -811,16 +814,16 @@ fn append_line(state: &mut AppState, text: String, color: u32) {
         },
         scale.base_rect(rect).w,
         |units| font.text_width(&String::from_utf16_lossy(units)) as i32,
-        crate::ui::lan_shell::log_to(controller.gui_mut(), list),
+        crate::ui::lan_shell::log_to(dialogs.gui_mut(), list),
     );
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_online))]
 mod tests {
     use super::*;
     use crate::app::match_runtime::session::NetworkReturnContext;
     use crate::skirmish_modes::MpModeClass;
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::{Ipv4Addr, SocketAddr};
 
     #[test]
     fn cooperative_result_progress_only_runs_for_a_playing_connection() {
@@ -828,7 +831,7 @@ mod tests {
         session.enter_network(NetworkReturnContext::Wol);
         session
             .accept_network_setup(
-                crate::headless_scenario::battle_session("test.map", &[]),
+                crate::skirmish_launch::battle_session("test.map", &[]),
                 false,
                 None,
                 false,
@@ -837,12 +840,128 @@ mod tests {
         let class = Some(MpModeClass::Cooperative);
         assert!(runs_cooperative_progress(&session, SessionMode::Wol, class));
         session
-            .admit_local_network_watcher(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30_010))
+            .admit_local_network_watcher(SocketAddr::from((Ipv4Addr::LOCALHOST, 30_010)))
             .unwrap();
         assert!(!runs_cooperative_progress(
             &session,
             SessionMode::Wol,
             class
         ));
+    }
+
+    /// VERA shared control: partners on one start name the partner their
+    /// House's leader is not, whichever row leads; partners on starts of
+    /// their own name none.
+    #[test]
+    fn a_shared_house_names_its_other_partner() {
+        use crate::skirmish_launch::LaunchStartPosition::Position;
+        let partner = |launch: &crate::skirmish_launch::SkirmishLaunchSession| {
+            let mut session = MatchSession::default();
+            session.enter_network(NetworkReturnContext::Wol);
+            session
+                .accept_network_setup(launch.clone(), true, None, false)
+                .unwrap();
+            shared_house_partner(&session)
+        };
+        let mut launch = crate::skirmish_launch::battle_session("test.map", &[]);
+        launch.humans[0].slot.start_position = Position(0);
+        let mut second = launch.humans[0].clone();
+        second.name = "Partner".into();
+        second.raw_slot_index = Some(1);
+        second.slot.color_index = 1;
+        launch.humans.push(second);
+        assert_eq!(partner(&launch).as_deref(), Some("Partner"));
+        launch.humans[0].raw_slot_index = Some(2);
+        assert_eq!(partner(&launch).as_deref(), Some("Player"));
+        launch.humans[1].slot.start_position = Position(1);
+        assert_eq!(partner(&launch), None);
+    }
+
+    fn room_session() -> MatchSession {
+        let mut session = MatchSession::default();
+        session.enter_network(NetworkReturnContext::Wol);
+        session
+            .accept_network_setup(
+                crate::skirmish_launch::battle_session("test.map", &[]),
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+        session
+    }
+
+    /// A control the round refuses changes nothing, a chat line of two
+    /// characters or fewer is not sent, and a longer one comes back as the
+    /// local player's own line without its line break.
+    #[test]
+    fn dialog_commands_become_round_steps() {
+        let mut session = room_session();
+        for refused in [CoopScoreAction::Continue, CoopScoreAction::Quit] {
+            assert_eq!(command(&mut session, refused), CooperativeRoundStep::None);
+        }
+        let chat = |text: &str| CoopScoreAction::Chat(text.encode_utf16().collect());
+        assert_eq!(
+            command(&mut session, chat("ok\r\n")),
+            CooperativeRoundStep::None
+        );
+        let local = session.network_setup().unwrap().local_player_index;
+        assert_eq!(
+            command(&mut session, chat("hello\r\n")),
+            CooperativeRoundStep::Chat {
+                source: local,
+                text: "hello".into(),
+                color: crate::ui::wol_chat::SAY_COLOR,
+            }
+        );
+    }
+
+    /// Each step of the round names what the shell does about it, whoever
+    /// took the step.
+    #[test]
+    fn round_steps_tell_the_shell_what_to_do() {
+        use CooperativeRoundStep as Step;
+        let mut runtime = MultiplayerShellRuntime::new_for_test_with_lan_ini(b"");
+        let maps = Maps::new(
+            crate::app::scenario_catalog::ScenarioCatalog::from_records(Vec::new()),
+            Vec::new(),
+        );
+        let strings = Strings::new(None);
+        let mut session = room_session();
+        let mut run =
+            |step| advance(&mut runtime, &maps, &mut session, None, &strings, step);
+        assert_eq!(run(Step::None), CoopRoundOutcome::None);
+        assert_eq!(run(Step::Exit(true)), CoopRoundOutcome::BeginNextMission);
+        for step in [Step::Exit(false), Step::ContinueInRoom] {
+            assert_eq!(
+                run(step),
+                CoopRoundOutcome::Finish {
+                    timeout_notice: false
+                }
+            );
+        }
+        assert_eq!(
+            run(Step::TimedOut),
+            CoopRoundOutcome::Finish {
+                timeout_notice: true
+            }
+        );
+        assert_eq!(
+            run(Step::Chat {
+                source: 0,
+                text: "hello".into(),
+                color: 7,
+            }),
+            CoopRoundOutcome::Post {
+                text: "Player: hello".into(),
+                color: 7,
+            }
+        );
+        let options = Step::OptionsApplied {
+            difficulty: 2,
+            changed: true,
+        };
+        assert_eq!(run(options), CoopRoundOutcome::None);
+        assert_eq!(runtime.cooperative_difficulty(), 2);
     }
 }

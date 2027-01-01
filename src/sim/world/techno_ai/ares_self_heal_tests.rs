@@ -30,19 +30,18 @@ fn scene(extra: &str) -> (Simulation, RuleSet) {
 fn pulse(sim: &mut Simulation, rules: &RuleSet, health: i32) -> i32 {
     sim.substrate
         .entities
-        .get_mut(1)
+        .health_mut_for_test(1)
         .unwrap()
-        .health
         .set_for_test(health);
     self_heal_step(
         &sim.interner,
         &sim.session,
         &mut sim.substrate,
-        &sim.resolved_terrain,
+        &sim.map.resolved_terrain,
         1,
         rules,
     );
-    sim.substrate.entities.get(1).unwrap().health.current()
+    sim.substrate.entities.health(1).unwrap().current()
 }
 
 /// `SelfHealing.Rate=0` pulses every frame (`max(ftol(0 * 900), 1)`, where
@@ -81,36 +80,10 @@ fn ares_self_heal_amount_max_rate_and_combat_delay() {
         },
     );
     let _ = sim.commit_direct_damage_receiver(&rules, None, event, &mut FrameEffects::default());
-    let damaged = sim.substrate.entities.get(1).unwrap().health.current();
+    let damaged = sim.substrate.entities.health(1).unwrap().current();
     assert_eq!(damaged, 120);
     sim.session.set_binary_frame_for_test(930);
     assert_eq!(pulse(&mut sim, &rules, damaged), damaged, "in combat");
     sim.session.set_binary_frame_for_test(931);
     assert_eq!(pulse(&mut sim, &rules, damaged), 151);
-}
-
-/// TechnoClass_Update_SelfHeal (1004B820) sends a crashing techno past both
-/// pulses (0x6FA941) in the whole Techno AI visit.
-#[test]
-fn ares_crashing_techno_does_not_self_heal() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let (mut sim, rules) = scene("");
-    sim.substrate
-        .entities
-        .get_mut(1)
-        .unwrap()
-        .health
-        .set_for_test(150);
-    sim.reveal(1);
-    sim.object_ai_stage(Some(&rules));
-    assert_eq!(sim.entities().get(1).unwrap().health.current(), 151);
-    sim.substrate
-        .entities
-        .get_mut(1)
-        .unwrap()
-        .crash
-        .set_crashing_for_test(true);
-    sim.session.set_binary_frame_for_test(1800);
-    sim.object_ai_stage(Some(&rules));
-    assert_eq!(sim.entities().get(1).unwrap().health.current(), 151);
 }

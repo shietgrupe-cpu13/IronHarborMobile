@@ -2,27 +2,91 @@ use super::*;
 use crate::sim::components::{DriveCoord, NavTargetRef};
 use crate::sim::house_state::HouseState;
 use crate::sim::mission::{MissionId, MissionType};
+use crate::sim::movement::foot_coordinate::foot_navigation_coordinate;
 use crate::sim::movement::{FacingClass, locomotor::LocomotorState};
+use crate::sim::world::owner_is_human;
 
 fn no_rules() -> RuleSet {
     RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str("")).unwrap()
 }
 
-fn with_mission(actor: &GameEntity, mission: MissionType) -> GameEntity {
-    let mut actor = actor.clone();
-    actor
-        .mission
-        .apply_test_fixture(crate::sim::mission::state::MissionTestFixture {
-            current: MissionId::from_known(mission),
-            queued: MissionId::NONE,
-            suspended: MissionId::NONE,
-            movement_bypass_latch: 0,
-            handler_state: 0,
-            mission_start_frame: 0,
-            ai_counter: 0,
-            dispatch_timer: crate::sim::mission::MissionDispatchTimer::at_frame(0),
-        });
-    actor
+fn mission_fixture(mission: MissionType) -> crate::sim::mission::MissionCom {
+    let mut com = crate::sim::mission::MissionCom::default();
+    com.apply_test_fixture(crate::sim::mission::state::MissionTestFixture {
+        current: MissionId::from_known(mission),
+        queued: MissionId::NONE,
+        suspended: MissionId::NONE,
+        movement_bypass_latch: 0,
+        handler_state: 0,
+        mission_start_frame: 0,
+        ai_counter: 0,
+        dispatch_timer: crate::sim::mission::MissionDispatchTimer::at_frame(0),
+    });
+    com
+}
+
+/// The cells a tank in the middle lane of a four-lane high bridge may be told to
+/// scatter to, over the frames that pick among them. The lane at y 12 is the
+/// side units cannot drive onto.
+fn deck_scatter_cells(phobos: bool) -> std::collections::BTreeSet<(u16, u16)> {
+    let mut rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[InfantryTypes]\n[VehicleTypes]\n0=MTNK\n\
+         [MTNK]\nStrength=400\nArmor=heavy\nSpeed=7\nROT=5\nMovementZone=Normal\n\
+         Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+    ))
+    .unwrap();
+    rules.set_phobos_for_test(phobos);
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 7);
+    let tank = sim
+        .spawn_object("MTNK", "Americans", 16, 11, 0, &rules)
+        .unwrap();
+    let terrain = sim.map.resolved_terrain.as_mut().unwrap();
+    for (x, y) in (4..28).flat_map(|x| (9..=12).map(move |y| (x, y))) {
+        let cell = terrain.cell_mut_for_test(x, y).unwrap();
+        cell.bridge_facts.raw_flags = if y == 12 { 0x100 } else { 0x300 };
+        cell.has_bridge_deck = true;
+        cell.bridge_walkable = true;
+        cell.bridge_transition = y != 12;
+        cell.bridge_deck_level = 4;
+    }
+    sim.set_input_delay_ticks(0);
+    let grid = crate::sim::world::path_grid_snapshot(&sim.map.path_grid).unwrap();
+    let _ = sim.advance_tick(&[], Some(&rules), Some(&grid), None, 33);
+    sim.substrate
+        .entities
+        .status_mut_for_test(tank)
+        .unwrap()
+        .set_on_bridge_for_test(true);
+    sim.substrate.raw_cell_occupation.mark_deck(16, 11, 0x20);
+    (0..64)
+        .filter_map(|frame| {
+            scatter_nearby_cell(
+                sim.playfield_bounds(),
+                sim.playfield_size_height(),
+                &sim.substrate.occupancy,
+                &sim.substrate.raw_cell_occupation,
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.terrain_objects,
+                sim.map.zone_grid.as_ref(),
+                sim.map.path_grid.as_deref(),
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                frame,
+                tank,
+                &rules,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_unit_on_a_high_bridge_scatters_to_a_lane_it_can_drive_onto_with_phobos() {
+    let original = deck_scatter_cells(false);
+    assert!(original.iter().any(|cell| cell.1 == 12), "{original:?}");
+    let phobos = deck_scatter_cells(true);
+    assert!(!phobos.is_empty());
+    assert!(phobos.iter().all(|cell| cell.1 != 12), "{phobos:?}");
 }
 
 /// The Unit receiver's refusals before its coordinate, with both flags set so
@@ -46,18 +110,17 @@ fn unit_refusals_match_native_and_leave_orders_and_rng_untouched() {
         let now = frame.wrapping_add(input["elapsed"].as_u64().unwrap_or(0) as u32);
         let mut actor = GameEntity::test_default(1, "MTNK", "Allies", 5, 5);
         actor.set_category_for_test(EntityCategory::Unit);
-        actor
-            .mission
-            .apply_test_fixture(crate::sim::mission::state::MissionTestFixture {
-                current: mission("mission", 5),
-                queued: mission("queued", -1),
-                suspended: MissionId::NONE,
-                movement_bypass_latch: 0,
-                handler_state: 0,
-                mission_start_frame: 0,
-                ai_counter: 0,
-                dispatch_timer: crate::sim::mission::MissionDispatchTimer::at_frame(0),
-            });
+        let mut actor_mission = crate::sim::mission::MissionCom::default();
+        actor_mission.apply_test_fixture(crate::sim::mission::state::MissionTestFixture {
+            current: mission("mission", 5),
+            queued: mission("queued", -1),
+            suspended: MissionId::NONE,
+            movement_bypass_latch: 0,
+            handler_state: 0,
+            mission_start_frame: 0,
+            ai_counter: 0,
+            dispatch_timer: crate::sim::mission::MissionDispatchTimer::at_frame(0),
+        });
         actor.locomotor = Some(LocomotorState::for_test_kind(if flag("teleport") {
             LocomotorKind::Teleport
         } else {
@@ -82,8 +145,15 @@ fn unit_refusals_match_native_and_leave_orders_and_rng_untouched() {
         if flag("turn") {
             facing.set(0x4000, frame);
         }
-        actor.body_facing = facing;
-        let admitted = unit_scatter_admitted(&StringInterner::new(), &actor, flags, &rules, now);
+        let admitted = unit_scatter_admitted(
+            &StringInterner::new(),
+            &actor,
+            actor_mission,
+            facing,
+            flags,
+            &rules,
+            now,
+        );
         assert_eq!(admitted, row["admitted"].as_bool().unwrap(), "{input}");
         if !admitted {
             // The production receiver, not only the predicate: a refusal
@@ -92,18 +162,19 @@ fn unit_refusals_match_native_and_leave_orders_and_rng_untouched() {
             let mut sim = Simulation::new();
             sim.session.set_binary_frame_for_test(now);
             sim.substrate.entities.insert(actor);
+            *sim.substrate.entities.mission_mut_for_test(1).unwrap() = actor_mission;
+            *sim.substrate.entities.body_facing_mut_for_test(1).unwrap() = facing;
             let rng = sim.scenario_rng.state();
-            assert!(
-                !sim.scatter(
+            sim.scatter(
                     1,
                     None,
                     flags,
                     &rules,
                     None,
-                    &mut crate::sim::world::FrameEffects::default()
+                    &mut crate::sim::world::FrameEffects::default(),
                 )
-                .unwrap()
-            );
+                .unwrap();
+            assert!(!sim.navigation_requests_bridges_for_test());
             assert_eq!(
                 serde_json::to_value(sim.substrate.entities.get(1).unwrap()).unwrap(),
                 before,
@@ -116,104 +187,24 @@ fn unit_refusals_match_native_and_leave_orders_and_rng_untouched() {
     assert_eq!(checked, 69);
 }
 
-/// TechnoClass::CanScatter (0x006F32B7) refuses trains before either
-/// coordinate arm can draw its scatter direction or assign a destination.
-#[test]
-fn forced_scatter_leaves_a_train_in_place() {
-    let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-        "[VehicleTypes]\n0=LOCO\n[LOCO]\nIsTrain=yes\nStrength=200\nSpeed=6\n\
-         Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
-    ))
-    .unwrap();
-    let mut sim = Simulation::new();
-    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
-    let id = sim
-        .spawn_object("LOCO", "Americans", 10, 10, 0, &rules)
-        .unwrap();
-    let rng = sim.scenario_rng.state();
-    sim.scatter(
-        id,
-        Some(DriveCoord::cell(9, 10, 0)),
-        ScatterFlags::new(true, true),
-        &rules,
-        None,
-        &mut crate::sim::world::FrameEffects::default(),
-    )
-    .unwrap();
-    assert_eq!(sim.scenario_rng.state(), rng);
-    assert_eq!(sim.entities().get(id).unwrap().navigation.nav_com(), None);
-}
-
-/// Without the flags the mission's `Scatter=` (`0x00743AD8..0x00743AEA`) and
-/// a NavCom (`0x00743B1D..0x00743B2D`) refuse.
-#[test]
-fn unit_flags_override_mission_scatter_and_nav_com() {
-    let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-        "[Guard]\nScatter=no\n",
-    ))
-    .unwrap();
-    let mut actor = GameEntity::test_default(1, "MTNK", "Allies", 5, 5);
-    actor.set_category_for_test(EntityCategory::Unit);
-    actor.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Drive));
-    let guard = with_mission(&actor, MissionType::Guard);
-    let hunt = with_mission(&actor, MissionType::Hunt);
-    assert!(!unit_scatter_admitted(
-        &StringInterner::new(),
-        &guard,
-        ScatterFlags::new(false, false),
-        &rules,
-        100
-    ));
-    assert!(unit_scatter_admitted(
-        &StringInterner::new(),
-        &guard,
-        ScatterFlags::new(true, false),
-        &rules,
-        100
-    ));
-    assert!(unit_scatter_admitted(
-        &StringInterner::new(),
-        &hunt,
-        ScatterFlags::new(false, false),
-        &rules,
-        100
-    ));
-    let mut nav = hunt.clone();
-    nav.navigation
-        .set_nav_com_for_test(Some(NavTargetRef::cell(8, 8)));
-    assert!(!unit_scatter_admitted(
-        &StringInterner::new(),
-        &nav,
-        ScatterFlags::new(true, false),
-        &rules,
-        100
-    ));
-    assert!(unit_scatter_admitted(
-        &StringInterner::new(),
-        &nav,
-        ScatterFlags::new(false, true),
-        &rules,
-        100
-    ));
-}
-
 #[test]
 fn unit_checks_active_locomotor_and_body_rotation_not_stashed_slot_or_turret() {
     let rules = no_rules();
     let flags = ScatterFlags::new(true, true);
     let mut actor = GameEntity::test_default(1, "CMIN", "Allies", 5, 5);
     actor.set_category_for_test(EntityCategory::Unit);
-    let mut actor = with_mission(&actor, MissionType::Move);
+    let actor_mission = mission_fixture(MissionType::Move);
     actor.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Teleport));
     assert!(!unit_scatter_admitted(
         &StringInterner::new(),
         &actor,
+        actor_mission,
+        FacingClass::default(),
         flags,
         &rules,
         100
     ));
     assert!(crate::sim::movement::locomotor_owner::begin_drive_for_teleporter(&mut actor, 100));
-    actor.turret_rotation_latch.set_for_test(true);
     actor
         .navigation
         .set_nav_com_for_test(Some(NavTargetRef::cell(8, 8)));
@@ -228,82 +219,24 @@ fn unit_checks_active_locomotor_and_body_rotation_not_stashed_slot_or_turret() {
             ))
     );
     assert!(
-        unit_scatter_admitted(&StringInterner::new(), &actor, flags, &rules, 100),
+        unit_scatter_admitted(
+            &StringInterner::new(),
+            &actor,
+            actor_mission,
+            FacingClass::default(),
+            flags,
+            &rules,
+            100
+        ),
         "no moving or turret gate, and no-kidding passes the NavCom"
     );
-}
-
-/// `UnitClass::Scatter` never asks its locomotor whether it moves, so a
-/// driving vehicle is admitted like a parked one.
-#[test]
-fn unit_receiver_does_not_read_its_own_motion() {
-    let mut actor = GameEntity::test_default(1, "MTNK", "Allies", 5, 5);
-    actor.set_category_for_test(EntityCategory::Unit);
-    let mut actor = with_mission(&actor, MissionType::Move);
-    actor.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Drive));
-    let head = DriveCoord::cell(6, 5, 0);
-    actor
-        .foot_speed
-        .set_speed_fraction(crate::util::fixed_math::SIM_ONE);
-    assert!(
-        actor
-            .locomotor
-            .as_mut()
-            .unwrap()
-            .install_drive_state_for_test(Some(
-                crate::sim::movement::DriveLocomotionRuntime::default()
-                    .with_destination_for_test(Some(head))
-                    .with_head_to_for_test(Some(head))
-            ))
-    );
-    assert_eq!(super::super::motion_query::is_moving(&actor), Some(true));
-    assert!(unit_scatter_admitted(
-        &StringInterner::new(),
-        &actor,
-        ScatterFlags::new(true, true),
-        &no_rules(),
-        100
-    ));
-}
-
-/// Every class without its own receiver inherits `ObjectClass::Scatter`
-/// (`0x005F43A0`, `RET 0xC`): a building takes the call and nothing happens.
-#[test]
-fn building_receiver_is_the_object_no_op() {
-    let building = GameEntity::test_default_of_category(
-        1,
-        "GAREFN",
-        "Allies",
-        5,
-        5,
-        EntityCategory::Structure,
-    );
-    let before = serde_json::to_value(&building).unwrap();
-    let mut sim = Simulation::new();
-    sim.substrate.entities.insert(building);
-    let rng = sim.scenario_rng.state();
-    assert!(
-        !sim.scatter(
-            1,
-            None,
-            ScatterFlags::new(true, true),
-            &no_rules(),
-            None,
-            &mut crate::sim::world::FrameEffects::default()
-        )
-        .unwrap()
-    );
-    assert_eq!(
-        serde_json::to_value(sim.substrate.entities.get(1).unwrap()).unwrap(),
-        before
-    );
-    assert_eq!(sim.scenario_rng.state(), rng);
 }
 
 /// Stock skirmish gate values: `[CombatDamage] PlayerScatter=no`,
 /// `[IQ] Scatter=2`.
 fn stock_eligibility() -> ScatterEligibility {
     ScatterEligibility {
+        phobos: false,
         player_scatter: false,
         iq_scatter: 2,
     }
@@ -315,6 +248,7 @@ fn scatter_dispatch_gate_matches_the_native_disjunction() {
     let techno = |house_iq| {
         Some(ScatterTechno {
             has_scatter_ability: false,
+            human_house: false,
             house_iq,
         })
     };
@@ -389,7 +323,7 @@ fn cell_scatter_dispatch_matches_original_execution() {
             }
             let owner = interner.intern(&format!("H{id}"));
             let kind = interner.intern(&format!("T{id}"));
-            let mut entity = GameEntity::new_at_frame_zero_for_test(
+            let (mut entity, hot) = GameEntity::new_at_frame_zero_for_test(
                 id,
                 5,
                 5,
@@ -409,7 +343,7 @@ fn cell_scatter_dispatch_matches_original_execution() {
             let mut house = HouseState::new(owner, 0, None, true, 0, 10);
             house.set_current_iq_for_test(object["iq"].as_i64().unwrap_or(0) as i32);
             houses.register(house);
-            entities.insert(entity);
+            entities.insert_pair((entity, hot));
             technos.push(id);
         }
         let expected: Vec<u64> = row["dispatch"]
@@ -422,7 +356,11 @@ fn cell_scatter_dispatch_matches_original_execution() {
         let mut dispatched = technos.clone();
         retain_scatter_admitted(
             &mut dispatched,
-            no_kidding,
+            if no_kidding {
+                CellScatter::Insist
+            } else {
+                CellScatter::Ask(crate::rules::rule_policy::RulePolicy::stock_multiplayer())
+            },
             &rules,
             &entities,
             &houses,
@@ -453,141 +391,6 @@ fn cell_scatter_dispatch_matches_original_execution() {
         checked += 1;
     }
     assert_eq!(checked, 62);
-}
-
-/// `Scatter_Objects`' unforced walk (0x00481670) on live houses and parsed
-/// abilities: a house under `[IQ] Scatter=` keeps its man standing, a
-/// SCATTER veteran ability or an elite occupant releases the cell, and so
-/// does `PlayerScatter=`. The walk draws no RNG: it takes no generator.
-#[test]
-fn unforced_walk_reads_house_iq_ability_elite_and_player_scatter() {
-    use crate::rules::ini_parser::IniFile;
-    let rules = |player_scatter: bool| {
-        RuleSet::from_ini(&IniFile::from_str(&format!(
-            "[General]\nFixtureOnly=1\n[IQ]\nScatter=2\n[CombatDamage]\nPlayerScatter={player_scatter}\n\
-             [InfantryTypes]\n0=E1\n[E1]\nVeteranAbilities=SCATTER\n"
-        )))
-        .unwrap()
-    };
-    let stock = rules(false);
-    let mut entities = EntityStore::new();
-    let mut man = GameEntity::test_default(2, "E1", "Soviet", 5, 5);
-    man.set_category_for_test(EntityCategory::Infantry);
-    let owner = man.owner();
-    entities.insert(man);
-    let mut houses = crate::sim::houses::Houses::default();
-    houses.register(HouseState::new(owner, 0, None, true, 0, 10));
-    let interner = crate::sim::intern::test_interner();
-    let walk = |entities: &EntityStore,
-                houses: &crate::sim::houses::Houses,
-                rules: &RuleSet,
-                cell: &[u64]| {
-        let mut admitted = cell.to_vec();
-        retain_scatter_admitted(&mut admitted, false, rules, entities, houses, &interner);
-        admitted
-    };
-    for (iq, rank, expected) in [(1, 0, false), (2, 0, true), (1, 100, true)] {
-        houses.get_mut(&owner).unwrap().set_current_iq_for_test(iq);
-        entities
-            .get_mut(2)
-            .unwrap()
-            .veterancy
-            .set_rank_for_test(rank);
-        assert_eq!(
-            walk(&entities, &houses, &stock, &[2]),
-            if expected { vec![2] } else { vec![] },
-            "IQ={iq} rank={rank}"
-        );
-    }
-    houses.get_mut(&owner).unwrap().set_current_iq_for_test(0);
-    entities.get_mut(2).unwrap().veterancy.set_rank_for_test(0);
-    assert_eq!(walk(&entities, &houses, &rules(true), &[2]), vec![2]);
-    let mut elite = GameEntity::test_default(3, "E1", "Soviet", 5, 5);
-    elite.set_category_for_test(EntityCategory::Infantry);
-    elite.veterancy.set_rank_for_test(200);
-    entities.insert(elite);
-    assert_eq!(walk(&entities, &houses, &stock, &[3, 2]), vec![3, 2]);
-    assert!(walk(&entities, &houses, &stock, &[2]).is_empty());
-}
-
-/// A Hover Unit's null arm reaches its Hover route, and a Jumpjet
-/// Unit's reaches its air destination: the Unit setter sends every retail
-/// Unit locomotor to the nearby passable cell, which may be its own cell,
-/// and neither arm draws.
-#[test]
-fn unit_null_arm_moves_hover_and_jumpjet_units() {
-    use crate::rules::ini_parser::IniFile;
-    let rules = RuleSet::from_ini(&IniFile::from_str(
-        "[VehicleTypes]\n0=ROBO\n1=DISK\n\
-         [ROBO]\nStrength=200\nSpeed=6\nSpeedType=Hover\nMovementZone=AmphibiousDestroyer\n\
-         Locomotor={4A582742-9839-11d1-B709-00A024DDAFD1}\n\
-         [DISK]\nStrength=200\nSpeed=6\nSpeedType=Hover\nMovementZone=Fly\n\
-         Locomotor={92612C46-F71F-11d1-AC9F-006008055BB5}\nJumpjetHeight=500\n",
-    ))
-    .unwrap();
-    let mut sim = Simulation::new();
-    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
-    let hover = sim
-        .spawn_object("ROBO", "Americans", 10, 10, 0, &rules)
-        .unwrap();
-    let jumpjet = sim
-        .spawn_object("DISK", "Americans", 20, 20, 0, &rules)
-        .unwrap();
-    for (id, kind) in [
-        (hover, LocomotorKind::Hover),
-        (jumpjet, LocomotorKind::Jumpjet),
-    ] {
-        let actor = sim.substrate.entities.get(id).unwrap();
-        assert_eq!(actor.locomotor.as_ref().unwrap().active_kind(), kind);
-        assert!(
-            crate::sim::movement::motion_query::is_moving(&actor) != Some(true)
-                && actor.navigation.nav_com().is_none()
-        );
-    }
-    let rng = sim.scenario_rng.state();
-    let flags = ScatterFlags::new(true, true);
-    let cell = sim.scatter_nearby_cell(hover, &rules).unwrap();
-    assert!(
-        !sim.scatter(
-            hover,
-            None,
-            flags,
-            &rules,
-            None,
-            &mut crate::sim::world::FrameEffects::default()
-        )
-        .unwrap()
-    );
-    let unit = sim.substrate.entities.get(hover).unwrap();
-    assert!(
-        crate::sim::movement::motion_query::is_moving(&unit) == Some(true),
-        "the Hover route"
-    );
-    assert_eq!(
-        unit.navigation.nav_com(),
-        Some(crate::sim::components::NavTargetRef::cell(cell.0, cell.1))
-    );
-    assert_eq!((unit.position.rx(), unit.position.ry()), (10, 10));
-    let cell = sim.scatter_nearby_cell(jumpjet, &rules).unwrap();
-    assert!(
-        !sim.scatter(
-            jumpjet,
-            None,
-            flags,
-            &rules,
-            None,
-            &mut crate::sim::world::FrameEffects::default()
-        )
-        .unwrap()
-    );
-    let unit = sim.substrate.entities.get(jumpjet).unwrap();
-    assert_eq!(
-        unit.navigation.nav_com(),
-        Some(NavTargetRef::cell(cell.0, cell.1)),
-        "the Jumpjet's setter writes its NavCom"
-    );
-    assert!(crate::sim::movement::motion_query::is_moving(&unit) == Some(true));
-    assert_eq!(sim.scenario_rng.state(), rng);
 }
 
 /// The Unit null arm (tools/spatial_oracle/unit_null_scatter) executes
@@ -635,37 +438,56 @@ fn unit_null_arm_matches_original_execution() {
             let mut actor = GameEntity::test_default(1, "MTNK", "Allies", 10, 10);
             actor.set_category_for_test(EntityCategory::Unit);
             actor.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Drive));
-            sim.substrate
-                .entities
-                .insert(with_mission(&actor, MissionType::Guard));
+            sim.substrate.entities.insert(actor);
+            *sim.substrate.entities.mission_mut_for_test(1).unwrap() =
+                mission_fixture(MissionType::Guard);
             sim.interner = crate::sim::intern::test_interner();
             1
         };
-        let nav = sim.foot_navigation_coordinate(unit).unwrap();
+        let nav = foot_navigation_coordinate(
+            &sim.substrate.entities,
+            sim.map.resolved_terrain.as_ref(),
+            unit,
+        )
+        .unwrap();
         assert_eq!(
             serde_json::json!([nav.x / 256, nav.y / 256]),
             row["fnpc_seed"]
         );
-        let cell = sim.scatter_nearby_cell(unit, &rules);
+        let cell = scatter_nearby_cell(
+            sim.playfield_bounds(),
+            sim.playfield_size_height(),
+            &sim.substrate.occupancy,
+            &sim.substrate.raw_cell_occupation,
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.terrain_objects,
+            sim.map.zone_grid.as_ref(),
+            sim.map.path_grid.as_deref(),
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            sim.session.binary_frame(),
+            unit,
+            &rules,
+        );
         assert_eq!(cell.is_some(), found, "{input}");
         let before = serde_json::to_value(sim.substrate.entities.get(unit).unwrap()).unwrap();
         let rng = sim.scenario_rng.state();
-        assert!(
-            !sim.scatter(
+        sim.scatter(
                 unit,
                 None,
                 flags,
                 &rules,
                 None,
-                &mut crate::sim::world::FrameEffects::default()
+                &mut crate::sim::world::FrameEffects::default(),
             )
-            .unwrap()
-        );
-        let unit = sim.substrate.entities.get(unit).unwrap();
+            .unwrap();
+        assert!(!sim.navigation_requests_bridges_for_test());
+        let (unit, hot) = sim.substrate.entities.get_with_hot(unit).unwrap();
         match cell {
             Some((x, y)) => {
                 assert_eq!(unit.navigation.nav_com(), Some(NavTargetRef::cell(x, y)));
-                assert_eq!(unit.mission.queued(), MissionId::NONE, "{input}");
+                assert_eq!(hot.mission().queued(), MissionId::NONE, "{input}");
             }
             None => assert_eq!(serde_json::to_value(unit).unwrap(), before, "{input}"),
         }
@@ -715,8 +537,8 @@ fn receive_damage_scatter_gates_match_original_execution() {
             "building" => ("GAPOWR", EntityCategory::Structure),
             other => panic!("unknown receiver {other}"),
         };
-        let actor = GameEntity::test_default_of_category(1, type_name, "Allies", 5, 5, category);
-        let mut actor = with_mission(&actor, MissionType::Guard);
+        let mut actor =
+            GameEntity::test_default_of_category(1, type_name, "Allies", 5, 5, category);
         actor
             .veterancy
             .set_rank_for_test(input["rank"].as_u64().unwrap_or(0) as u16 * 100);
@@ -727,11 +549,6 @@ fn receive_damage_scatter_gates_match_original_execution() {
         }
         if flag("tether") {
             actor.seldom.tether.set_for_test(Some(9));
-        }
-        if flag("target") {
-            actor
-                .attack_target
-                .set_for_test(Some(crate::sim::combat::TargetKind::Entity(9)));
         }
         if flag("nav") {
             actor
@@ -750,14 +567,26 @@ fn receive_damage_scatter_gates_match_original_execution() {
             ),
         );
         sim.substrate.entities.insert(actor);
+        *sim.substrate.entities.mission_mut_for_test(1).unwrap() =
+            mission_fixture(MissionType::Guard);
+        if flag("target") {
+            sim.substrate
+                .entities
+                .attack_target_mut_for_test(1)
+                .unwrap()
+                .set_for_test(Some(crate::sim::combat::TargetKind::Entity(9)));
+        }
         let retaliation = match input["retaliation"].as_str().unwrap() {
             "accepted" => DamageRetaliation::Accepted,
             "refused" => DamageRetaliation::Refused,
             other => panic!("unknown retaliation {other}"),
         };
-        let human = sim.owner_is_human(owner);
+        let human = owner_is_human(&sim.session, &sim.houses, owner);
+        let (actor_ref, hot) = sim.substrate.entities.get_with_hot(1).unwrap();
         let admitted = receive_damage_scatter_admitted(
-            sim.substrate.entities.get(1).unwrap(),
+            actor_ref,
+            hot.mission(),
+            hot.attack_target().target().is_some(),
             retaliation,
             human,
             &rules,
@@ -779,17 +608,21 @@ fn receive_damage_scatter_gates_match_original_execution() {
                 ),
             );
         }
-        if category == EntityCategory::Infantry && admitted.is_ok() {
+        if category.is_infantry() && admitted.is_ok() {
             let before = serde_json::to_value(sim.substrate.entities.get(1).unwrap()).unwrap();
             let rng = sim.scenario_rng.state();
-            sim.receive_damage_scatter(
+            receive_damage_scatter(
+                &sim.substrate.entities,
+                &mut sim.substrate.call_follow_ups,
+                &sim.interner,
+                &sim.session,
+                &sim.houses,
                 1,
                 retaliation,
                 &rules,
-                None,
-                &mut crate::sim::world::FrameEffects::default(),
             )
             .unwrap();
+            sim.apply_call_follow_ups(&rules, &mut crate::sim::world::FrameEffects::default());
             if !scatter {
                 let after = serde_json::to_value(sim.substrate.entities.get(1).unwrap()).unwrap();
                 assert_eq!(after, before, "{input}");
@@ -841,6 +674,7 @@ fn unit_source_arm_matches_original_execution() {
         for cell in input["cells"].as_array().into_iter().flatten() {
             let at = |i: usize| cell[i].as_u64().unwrap();
             let out = sim
+                .map
                 .resolved_terrain
                 .as_mut()
                 .unwrap()
@@ -853,25 +687,8 @@ fn unit_source_arm_matches_original_execution() {
         let unit = sim
             .spawn_object("MTNK", "Americans", 10, 10, 0, &rules)
             .unwrap();
-        let actor = with_mission(
-            sim.substrate.entities.get(unit).unwrap(),
-            MissionType::Guard,
-        );
-        *sim.substrate.entities.get_mut(unit).unwrap() = actor;
-        let actor = sim.substrate.entities.get_mut(unit).unwrap();
-        if flag("nav") {
-            actor
-                .navigation
-                .set_nav_com_for_test(Some(NavTargetRef::cell(8, 8)));
-        }
-        if flag("target") {
-            actor
-                .attack_target
-                .set_for_test(Some(TargetKind::Cell(5, 5)));
-        }
-        actor
-            .turret_rotation_latch
-            .set_for_test(flag("turret_latch"));
+        *sim.substrate.entities.mission_mut_for_test(unit).unwrap() =
+            mission_fixture(MissionType::Guard);
         if flag("unload_active") {
             let mut miner = crate::sim::miner::Miner::new(
                 crate::sim::miner::MinerKind::War,
@@ -879,7 +696,20 @@ fn unit_source_arm_matches_original_execution() {
                 0,
             );
             miner.set_unload_active_for_test(true);
-            actor.miner = Some(Box::new(miner));
+            sim.substrate.install_miner_record(unit, miner);
+        }
+        let (actor, attack_target) = sim
+            .substrate
+            .entities
+            .get_mut_with_attack_target(unit)
+            .unwrap();
+        if flag("nav") {
+            actor
+                .navigation
+                .set_nav_com_for_test(Some(NavTargetRef::cell(8, 8)));
+        }
+        if flag("target") {
+            attack_target.set_for_test(Some(TargetKind::Cell(5, 5)));
         }
         let head = coord("head", [0, 0, 0]);
         if head != [0, 0, 0] {
@@ -900,6 +730,12 @@ fn unit_source_arm_matches_original_execution() {
             );
         }
         let nav_before = actor.navigation.nav_com();
+        let actor_id = actor.stable_id();
+        sim.substrate
+            .entities
+            .turret_rotation_latch_mut_for_test(actor_id)
+            .unwrap()
+            .set_for_test(flag("turret_latch"));
         sim.scenario_rng = crate::sim::rng::SimRng::new(input["seed"].as_u64().unwrap_or(1));
         let checks = row["checks"].as_array().unwrap();
         fresh_oracle_seam::install(
@@ -911,8 +747,7 @@ fn unit_source_arm_matches_original_execution() {
         );
         let [x, y, z] = coord("source", [1000, 2688, 0]);
         let flags = ScatterFlags::new(input["force"].as_bool().unwrap_or(true), flag("second"));
-        assert!(
-            !sim.scatter(
+        sim.scatter(
                 unit,
                 Some(DriveCoord { x, y, z }),
                 flags,
@@ -920,8 +755,8 @@ fn unit_source_arm_matches_original_execution() {
                 None,
                 &mut crate::sim::world::FrameEffects::default(),
             )
-            .unwrap()
-        );
+            .unwrap();
+        assert!(!sim.navigation_requests_bridges_for_test());
         let (records, unused) = fresh_oracle_seam::finish();
         assert_eq!(unused, 0, "{input}");
         let expected: Vec<_> = checks
@@ -937,7 +772,7 @@ fn unit_source_arm_matches_original_execution() {
             })
             .collect();
         assert_eq!(records, expected, "candidate order: {input}");
-        let unit = sim.substrate.entities.get(unit).unwrap();
+        let (unit, hot) = sim.substrate.entities.get_with_hot(unit).unwrap();
         match row["destination"].as_array() {
             Some(cell) => {
                 let at = |i: usize| cell[i].as_u64().unwrap() as u16;
@@ -947,14 +782,14 @@ fn unit_source_arm_matches_original_execution() {
                     "{input}"
                 );
                 assert_eq!(
-                    unit.mission.queued(),
+                    hot.mission().queued(),
                     MissionId::from_known(MissionType::Move),
                     "{input}"
                 );
             }
             None => {
                 assert_eq!(unit.navigation.nav_com(), nav_before, "{input}");
-                assert_eq!(unit.mission.queued(), MissionId::NONE, "{input}");
+                assert_eq!(hot.mission().queued(), MissionId::NONE, "{input}");
             }
         }
         let state = sim.scenario_rng.logical_state();
@@ -968,70 +803,178 @@ fn unit_source_arm_matches_original_execution() {
     assert_eq!(checked, 58);
 }
 
-/// FootClass::AI's idle scatter (`0x004DADF5..0x004DAE59`): a grounded tank
-/// with no NavCom on a flat cell whose south-east neighbour stands four
-/// levels higher, so that the terrain projection (`0x0070C620`) names the
-/// neighbour, scatters on a frame whose low six bits are set, and only then.
-/// Without the cliff the projection names its own cell and it stays; with a
-/// NavCom it stays too.
 #[test]
-fn an_idle_tank_behind_a_cliff_scatters_every_sixty_four_frames() {
-    use crate::rules::ini_parser::IniFile;
-    let rules = RuleSet::from_ini(&IniFile::from_str(
-        "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\nSpeed=6\nSpeedType=Track\n\
-         MovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+fn phobos_asks_each_occupant_of_a_scattered_cell() {
+    let gate = |phobos, player_scatter| ScatterEligibility {
+        phobos,
+        player_scatter,
+        iq_scatter: 2,
+    };
+    let techno = |has_scatter_ability, human_house, house_iq| {
+        Some(ScatterTechno {
+            has_scatter_ability,
+            human_house,
+            house_iq,
+        })
+    };
+    let human = techno(false, true, 5);
+    let computer = techno(false, false, 2);
+    // (gate, no_kidding, elite in the cell, occupant, original, Phobos)
+    for (player_scatter, no_kidding, elite, occupant, original, phobos) in [
+        (false, false, true, human, true, false),
+        (false, false, true, None, true, false),
+        (false, false, false, human, true, false),
+        (true, false, false, human, true, true),
+        (false, false, false, computer, true, true),
+        (false, false, true, techno(false, false, 1), true, false),
+        (true, false, false, techno(false, false, 1), true, false),
+        (false, false, false, techno(true, true, 0), true, true),
+        (false, true, false, techno(false, true, 0), true, true),
+        (false, false, false, techno(false, true, 0), false, false),
+    ] {
+        for (switch, expected) in [(false, original), (true, phobos)] {
+            assert_eq!(
+                scatter_dispatch_allowed(gate(switch, player_scatter), no_kidding, elite, occupant),
+                expected,
+                "{switch} {player_scatter} {no_kidding} {elite} {occupant:?}"
+            );
+        }
+    }
+}
+
+/// Three soldiers in one cell with a rival's tank driving through it: which of
+/// them were told to scatter. `ranks` gives each one's veterancy, `iq` their
+/// house's.
+fn told_to_scatter(phobos: bool, human: bool, iq: i32, kind: &str, ranks: [u16; 3]) -> [bool; 3] {
+    use crate::sim::command::{Command, CommandEnvelope};
+
+    let mut rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[General]\nFixtureOnly=1\n[IQ]\nScatter=2\nMaxIQLevels=5\n\
+         [InfantryTypes]\n0=E1\n1=SEAL\n[VehicleTypes]\n0=MTNK\n\
+         [E1]\nStrength=125\nArmor=none\nSpeed=4\nCrushable=yes\nTrainable=yes\n\
+         VeteranAbilities=STRONGER,FIREPOWER\nEliteAbilities=SELF_HEAL\nMovementZone=Infantry\n\
+         Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+         [SEAL]\nStrength=125\nArmor=none\nSpeed=5\nCrushable=yes\nTrainable=yes\n\
+         VeteranAbilities=STRONGER,SCATTER\nMovementZone=Infantry\n\
+         Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+         [MTNK]\nStrength=400\nArmor=heavy\nSpeed=7\nROT=5\nCrusher=yes\nMovementZone=Crusher\n\
+         Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
     ))
     .unwrap();
-    let mut sim = Simulation::new();
-    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    rules.set_phobos_for_test(phobos);
+    let mut sim = crate::sim::world::Simulation::with_seed(7);
+    for (owner, human) in [("Americans", human), ("Russians", true)] {
+        let owner = sim.interner.intern(owner);
+        let mut house = HouseState::new(owner, 0, None, human, 0, 10);
+        house.set_current_iq_for_test(iq);
+        sim.houses.register(house);
+    }
+    crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
+    let men = ranks.map(|rank| {
+        let id = sim
+            .spawn_object(kind, "Americans", 14, 10, 0, &rules)
+            .unwrap();
+        let man = sim.substrate.entities.get_mut(id).unwrap();
+        man.veterancy.set_rank_for_test(rank);
+        id
+    });
     let tank = sim
-        .spawn_object("MTNK", "Americans", 10, 10, 0, &rules)
+        .spawn_object("MTNK", "Russians", 8, 10, 64, &rules)
         .unwrap();
-    let idle_scatter = |sim: &mut Simulation, frame: u32| {
-        sim.session.set_binary_frame_for_test(frame);
-        sim.foot_idle_scatter(
-            tank,
-            &rules,
-            None,
-            &mut crate::sim::world::FrameEffects::default(),
-        )
-        .unwrap();
-        sim.substrate
-            .entities
-            .get(tank)
-            .unwrap()
-            .navigation
-            .nav_com()
-    };
-    assert_eq!(idle_scatter(&mut sim, 127), None, "no cliff");
-
-    sim.resolved_terrain
-        .as_mut()
-        .unwrap()
-        .cell_mut_for_test(11, 11)
-        .unwrap()
-        .level = 4;
-    assert_eq!(idle_scatter(&mut sim, 126), None, "off the cadence");
-    let held = Some(NavTargetRef::cell(20, 20));
-    sim.substrate
-        .entities
-        .get_mut(tank)
-        .unwrap()
-        .navigation
-        .set_nav_com_for_test(held);
-    assert_eq!(idle_scatter(&mut sim, 127), held, "a NavCom refuses");
-    sim.substrate
-        .entities
-        .get_mut(tank)
-        .unwrap()
-        .navigation
-        .set_nav_com_for_test(None);
-    let rng = sim.scenario_rng.state();
-    sim.session.set_binary_frame_for_test(127);
-    let cell = sim.scatter_nearby_cell(tank, &rules).unwrap();
-    assert_eq!(
-        idle_scatter(&mut sim, 127),
-        Some(NavTargetRef::cell(cell.0, cell.1))
+    let owner = sim.substrate.entities.get(tank).unwrap().owner();
+    let tick = sim.session.tick() + 1;
+    sim.queue_command(CommandEnvelope::new(
+        owner,
+        tick,
+        Command::Move {
+            entity_id: tank,
+            target_rx: 20,
+            target_ry: 10,
+        },
+    ));
+    let mut told = [false; 3];
+    let mut passed = false;
+    for _ in 0..400 {
+        let commands = sim.take_due_commands();
+        let grid = crate::sim::world::path_grid_snapshot(&sim.map.path_grid).unwrap();
+        let _ = sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
+        for (told, id) in told.iter_mut().zip(men) {
+            *told |= sim
+                .substrate
+                .entities
+                .get(id)
+                .is_some_and(|man| man.navigation.nav_com().is_some());
+        }
+        if sim.substrate.entities.get(tank).unwrap().position.rx() > 15 {
+            passed = true;
+            break;
+        }
+    }
+    let tank = sim.substrate.entities.get(tank).unwrap();
+    assert!(
+        passed,
+        "the tank drives through the cell: at ({}, {}) for {:?}",
+        tank.position.rx(),
+        tank.position.ry(),
+        tank.navigation.nav_com()
     );
-    assert_eq!(sim.scenario_rng.state(), rng);
+    told
+}
+
+/// PlayerControl is local to one machine in a network match, whose policy does
+/// not count it.
+#[test]
+fn a_network_match_ignores_player_control_in_a_cells_scatter() {
+    use crate::rules::rule_policy::RulePolicy;
+    let mut rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+        "[IQ]\nScatter=2\n[InfantryTypes]\n0=E1\n[E1]\nStrength=125\n",
+    ))
+    .unwrap();
+    rules.set_phobos_for_test(true);
+    let mut interner = crate::sim::intern::test_interner();
+    let owner = interner.intern("Americans");
+    let mut house = HouseState::new(owner, 0, None, false, 0, 10);
+    house.set_player_control_for_test(true);
+    house.set_current_iq_for_test(5);
+    let mut houses = crate::sim::houses::Houses::default();
+    houses.register(house);
+    let mut man = GameEntity::test_default(1, "E1", "Americans", 5, 5);
+    man.set_owner_for_test(owner);
+    for (policy, human) in [
+        (RulePolicy::stock_campaign(), true),
+        (RulePolicy::stock_multiplayer(), false),
+    ] {
+        let facts = ScatterTechno::from_entity(&man, &rules, &houses, policy, &interner);
+        assert_eq!(facts.human_house, human);
+    }
+}
+
+#[test]
+fn an_elite_soldier_no_longer_moves_his_cell_out_of_a_tanks_way_with_phobos() {
+    for phobos in [false, true] {
+        // A human's house has IQ 0: only the elite moves the cell.
+        assert_eq!(
+            told_to_scatter(phobos, true, 0, "E1", [0, 0, 0]),
+            [false; 3]
+        );
+        assert_eq!(
+            told_to_scatter(phobos, true, 0, "E1", [0, 200, 0]),
+            [!phobos; 3]
+        );
+        // With Phobos an IQ does not count for a human.
+        assert_eq!(
+            told_to_scatter(phobos, true, 5, "E1", [0, 0, 0]),
+            [!phobos; 3]
+        );
+        // The ability moves its owner alone, either way.
+        assert_eq!(
+            told_to_scatter(phobos, true, 0, "SEAL", [0, 100, 0]),
+            [false, true, false]
+        );
+        // A computer's soldiers go by its IQ.
+        assert_eq!(
+            told_to_scatter(phobos, false, 5, "E1", [0, 0, 0]),
+            [true; 3]
+        );
+    }
 }

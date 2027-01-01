@@ -6,6 +6,9 @@ use crate::rules::ini_parser::IniFile;
 use crate::sim::house_state::HouseState;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::world::Simulation;
+use crate::sim::world::cost_of;
+use crate::sim::world::greatest_threat_represented;
+use crate::sim::world::intern_rule_type_ids;
 
 fn scene() -> Option<(
     Simulation,
@@ -39,7 +42,7 @@ fn scene_with(
     rules.bind_scheduler_anim_assets(&roots, &assets, theater.extension, "TEMPERATE");
     let roots = crate::rules::effect_asset_catalog::tolerant_anim_class_roots(&rules);
     rules.bind_anim_class_assets(&roots, &assets, theater.extension, "TEMPERATE");
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     for name in ["Americans", building_owner] {
         let owner = sim.intern(name);
@@ -58,9 +61,8 @@ fn scene_with(
         .unwrap();
     sim.substrate
         .entities
-        .get_mut(building)
+        .health_mut_for_test(building)
         .unwrap()
-        .health
         .set_for_test(1);
     let frame = sim.session.binary_frame();
     sim.substrate
@@ -82,19 +84,38 @@ fn scene_with(
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_ai_engineer_takes_a_critically_damaged_own_building() {
     let Some((mut sim, rules, registry, engineer, building)) = scene() else {
         return;
     };
-    let pick = sim
-        .greatest_threat_represented(
-            &rules,
-            Some(&registry),
-            engineer,
-            super::super::ScanMission::AreaGuard,
-            None,
-        )
-        .and_then(crate::sim::combat::TargetKind::object_id);
+    let pick = greatest_threat_represented(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &mut sim.substrate,
+        &sim.bombs,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.terrain_objects,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &sim.fog,
+        &sim.house_alliances,
+        &sim.active_wave_links,
+        &*sim.team_script_vm,
+        &sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.power_states,
+        &rules,
+        Some(&registry),
+        engineer,
+        super::super::ScanMission::AreaGuard,
+        None,
+    )
+    .and_then(crate::sim::combat::TargetKind::object_id);
     assert_eq!(pick, Some(building));
 }
 
@@ -106,24 +127,42 @@ fn retail_ai_engineer_refuses_a_friendly_building_above_condition_red() {
     let strength = rules.object("GAPOWR").unwrap().strength;
     sim.substrate
         .entities
-        .get_mut(building)
+        .health_mut_for_test(building)
         .unwrap()
-        .health
         .set_for_test(strength / 2);
     assert!(rules.general.condition_red < 0.5);
-    let pick = sim
-        .greatest_threat_represented(
-            &rules,
-            Some(&registry),
-            engineer,
-            super::super::ScanMission::AreaGuard,
-            None,
-        )
-        .and_then(crate::sim::combat::TargetKind::object_id);
+    let pick = greatest_threat_represented(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &mut sim.substrate,
+        &sim.bombs,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.terrain_objects,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &sim.fog,
+        &sim.house_alliances,
+        &sim.active_wave_links,
+        &*sim.team_script_vm,
+        &sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.power_states,
+        &rules,
+        Some(&registry),
+        engineer,
+        super::super::ScanMission::AreaGuard,
+        None,
+    )
+    .and_then(crate::sim::combat::TargetKind::object_id);
     assert_eq!(pick, None);
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn all_retail_engineers_obey_the_condition_red_boundary() {
     for engineer_type in ["ENGINEER", "SENGINEER", "YENGINEER"] {
         let Some((mut sim, rules, registry, engineer, building)) =
@@ -135,12 +174,30 @@ fn all_retail_engineers_obey_the_condition_red_boundary() {
         for health in [99, 100, 101, 200, 400] {
             sim.substrate
                 .entities
-                .get_mut(building)
+                .health_mut_for_test(building)
                 .unwrap()
-                .health
                 .set_for_test(health);
             assert_eq!(
-                sim.greatest_threat_represented(
+                greatest_threat_represented(
+                    sim.playfield_bounds(),
+                    sim.playfield_size_height(),
+                    &mut sim.substrate,
+                    &sim.bombs,
+                    &sim.interner,
+                    &sim.type_tech_levels,
+                    &sim.terrain_objects,
+                    &sim.session,
+                    &mut sim.scenario_rng,
+                    &sim.fog,
+                    &sim.house_alliances,
+                    &sim.active_wave_links,
+                    &*sim.team_script_vm,
+                    &sim.houses,
+                    sim.map.zone_grid.as_ref(),
+                    sim.map.path_grid.as_deref(),
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
+                    &sim.power_states,
                     &rules,
                     Some(&registry),
                     engineer,
@@ -156,6 +213,7 @@ fn all_retail_engineers_obey_the_condition_red_boundary() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn engineer_allied_cost_gate_is_nonzero_not_positive() {
     // Cell walk6F8B3C tests >0, but its exhausted list can still offer the
     // held object. Evaluate_Candidate6F8667 then tests !=0.
@@ -167,11 +225,36 @@ fn engineer_allied_cost_gate_is_nonzero_not_positive() {
         };
         let candidate = sim.entities().get(building).unwrap();
         assert_eq!(
-            sim.cost_of(candidate.owner(), rules.object("GAPOWR").unwrap(), &rules),
+            cost_of(
+                &sim.interner,
+                &sim.houses,
+                candidate.owner(),
+                rules.object("GAPOWR").unwrap(),
+                &rules
+            ),
             cost
         );
         assert_eq!(
-            sim.greatest_threat_represented(
+            greatest_threat_represented(
+                sim.playfield_bounds(),
+                sim.playfield_size_height(),
+                &mut sim.substrate,
+                &sim.bombs,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.terrain_objects,
+                &sim.session,
+                &mut sim.scenario_rng,
+                &sim.fog,
+                &sim.house_alliances,
+                &sim.active_wave_links,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.zone_grid.as_ref(),
+                sim.map.path_grid.as_deref(),
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                &sim.power_states,
                 &rules,
                 Some(&registry),
                 engineer,
@@ -186,6 +269,7 @@ fn engineer_allied_cost_gate_is_nonzero_not_positive() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn enemy_buildings_bypass_engineer_allied_health_and_cost_gates() {
     let Some((mut sim, rules, registry, engineer, building)) =
         scene_with("ENGINEER", "[GAPOWR]\nCost=0", "Russians")
@@ -194,12 +278,30 @@ fn enemy_buildings_bypass_engineer_allied_health_and_cost_gates() {
     };
     sim.substrate
         .entities
-        .get_mut(building)
+        .health_mut_for_test(building)
         .unwrap()
-        .health
         .set_for_test(rules.object("GAPOWR").unwrap().strength);
     assert_eq!(
-        sim.greatest_threat_represented(
+        greatest_threat_represented(
+            sim.playfield_bounds(),
+            sim.playfield_size_height(),
+            &mut sim.substrate,
+            &sim.bombs,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.terrain_objects,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &sim.fog,
+            &sim.house_alliances,
+            &sim.active_wave_links,
+            &*sim.team_script_vm,
+            &sim.houses,
+            sim.map.zone_grid.as_ref(),
+            sim.map.path_grid.as_deref(),
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            &sim.power_states,
             &rules,
             Some(&registry),
             engineer,
@@ -212,6 +314,7 @@ fn enemy_buildings_bypass_engineer_allied_health_and_cost_gates() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn engineer_gate_applies_to_other_allied_houses_too() {
     let Some((mut sim, rules, registry, engineer, building)) =
         scene_with("ENGINEER", "[GAPOWR]\nStrength=400", "French")
@@ -225,12 +328,30 @@ fn engineer_gate_applies_to_other_allied_houses_too() {
     for health in [100, 101] {
         sim.substrate
             .entities
-            .get_mut(building)
+            .health_mut_for_test(building)
             .unwrap()
-            .health
             .set_for_test(health);
         assert_eq!(
-            sim.greatest_threat_represented(
+            greatest_threat_represented(
+                sim.playfield_bounds(),
+                sim.playfield_size_height(),
+                &mut sim.substrate,
+                &sim.bombs,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.terrain_objects,
+                &sim.session,
+                &mut sim.scenario_rng,
+                &sim.fog,
+                &sim.house_alliances,
+                &sim.active_wave_links,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.zone_grid.as_ref(),
+                sim.map.path_grid.as_deref(),
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                &sim.power_states,
                 &rules,
                 Some(&registry),
                 engineer,
@@ -244,11 +365,12 @@ fn engineer_gate_applies_to_other_allied_houses_too() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_ai_engineer_hunt_acquires_enters_repairs_and_is_consumed() {
     let Some((mut sim, rules, registry, engineer, building)) = scene() else {
         return;
     };
-    let path = sim.path_grid.clone().unwrap();
+    let path = sim.map.path_grid.clone().unwrap();
     let full = rules.object("GAPOWR").unwrap().strength;
     // Original Hunt4D53BA..53F4/4D548F..54B9 assigns the building as destination and
     // queues Capture. AreaGuard4D6F32 instead calls ordinary Approach;
@@ -262,29 +384,16 @@ fn retail_ai_engineer_hunt_acquires_enters_repairs_and_is_consumed() {
         .unwrap();
     for _ in 0..600 {
         sim.advance_tick(&[], Some(&rules), Some(&path), Some(&registry), 66);
-        if sim
-            .substrate
-            .entities
-            .get(building)
-            .unwrap()
-            .health
-            .current()
-            == full
-        {
-            assert!(
-                sim.substrate
-                    .entities
-                    .get(engineer)
-                    .is_none_or(|e| !e.lifecycle.object_alive())
-            );
+        if sim.substrate.entities.health(building).unwrap().current() == full {
+            assert!(!sim.substrate.entities.is_object_alive(engineer));
             return;
         }
     }
-    let actor = sim.substrate.entities.get(engineer).unwrap();
+    let (actor, actor_hot) = sim.substrate.entities.get_with_hot(engineer).unwrap();
     panic!(
         "Engineer did not repair: mission={:?}, target={:?}, nav={:?}, position=({}, {})",
-        actor.mission.current(),
-        actor.attack_target.target(),
+        actor_hot.mission().current(),
+        actor_hot.attack_target().target(),
         actor.navigation.nav_com(),
         actor.position.rx(),
         actor.position.ry()

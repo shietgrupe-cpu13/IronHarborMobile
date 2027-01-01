@@ -9,7 +9,8 @@ release's own package, or with --installed an older release's, with an older
 test build of the program in place of its own, and starts it. Each scenario
 passes when the game's log shows:
 
-- update: the release starting, with config.toml, saves and replays unchanged;
+- update: the release starting (or reaching an interactive main menu with
+  --require-menu), with game directory, saves and replays unchanged;
 - manifest: a latest.json changed after signing refused, the program unchanged;
 - installer: an installer changed after signing refused, the program unchanged;
 - rekey: the release published after a key change, signed by the new key its
@@ -26,7 +27,7 @@ as it asks players.
 
     python -m tools.update_test key DIR
     python -m tools.update_test run --key DIR/signing-key.pem --release INSTALLER \\
-        --version X.Y.Z --program OLD_PROGRAM [--installed OLD_INSTALLER] [--game FOLDER] \\
+        --version X.Y.Z --program OLD_PROGRAM [--installed OLD_INSTALLER] [--game FOLDER [--require-menu]] \\
         [--attended [--quarantine]] [--rate BYTES_PER_SECOND] [--scenario manifest installer rekey update]
     python -m tools.update_test fixture DIR
 
@@ -42,7 +43,7 @@ CI build also updates without asking:
 `fixture` writes the signed manifest src/app/updater/manifest.rs tests read.
 Needs what the publisher needs (tools/release_fixture.py). The macOS and Linux
 games keep their files in the player's data folder; a run there uses the one
-that exists (or writes a config.toml for the run) and changes only what the game does.
+that exists (or writes a VERA.INI for the run) and changes only what the game does.
 """
 from __future__ import annotations
 
@@ -69,7 +70,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PORT = 47311
 # Each installer's name in the manifest (src/app/updater/manifest.rs).
 SUFFIXES = {"windows": "-windows-x64-setup.exe", "macos": "-macos-arm64.dmg", "macos-x64": "-macos-x64.dmg",
-            "linux": "-linux-x64.AppImage"}
+            "linux": "-linux-x64.AppImage", "linux-arm64": "-linux-arm64.AppImage"}
 # The installer's stand-in game folder: tiny MIX and CSF files that pass its
 # game-data check and hold both master archives the first launch looks for.
 TEST_GAME = ROOT / ".github/release/windows/test-game"
@@ -101,8 +102,12 @@ def platform() -> str:
 
 
 def installer() -> str:
-    """This machine's installer in the manifest: Intel Macs have their own."""
-    return "macos-x64" if platform() == "macos" and os.uname().machine == "x86_64" else platform()
+    """This machine's installer in the manifest: Intel Macs and ARM64 Linux have their own."""
+    if platform() == "macos" and os.uname().machine == "x86_64":
+        return "macos-x64"
+    if platform() == "linux" and os.uname().machine == "aarch64":
+        return "linux-arm64"
+    return platform()
 
 
 def sha256(path: Path) -> str:
@@ -173,7 +178,7 @@ def serve(objects: Path, rate: float | None) -> http.server.ThreadingHTTPServer:
 @dataclass
 class Game:
     """An installed game: the file an update replaces, its data folder (with
-    config.toml and logs/ra2.log) and how to start and stop it."""
+    VERA.INI and logs/ra2.log) and how to start and stop it."""
     program: Path
     data: Path
     start: list[str]
@@ -182,14 +187,24 @@ class Game:
     env: dict[str, str] = field(default_factory=dict)
     # Left behind only while an update is unfinished.
     staging: Path | None = None
+    started_ns: int = field(init=False, default=0)
+    original_hash: str | None = field(init=False, default=None)
 
     @property
     def log(self) -> Path:
         return self.data / "logs/ra2.log"
 
     def files(self) -> dict[str, str]:
-        """What the player keeps: config.toml and their saves and replays."""
-        kept = {"config.toml": sha256(self.data / "config.toml")}
+        """What the player keeps: VERA.INI and their saves and replays."""
+        # Normal startup can import hotkeys and update options. The installation
+        # path must survive an update even if those other sections change.
+        from tools.vera_ini import game_dir, startup_profile
+        # The previous public Windows installer may predate the migration.
+        source, profile = startup_profile(self.data / "VERA.INI")
+        folder = game_dir(profile)
+        if not folder:
+            raise SystemExit("VERA.INI lost [Paths] GameDir")
+        kept = {"GameDir": (source.parent / folder).resolve().as_posix()}
         for folder in ("saves", "replays"):
             for path in sorted((self.data / folder).rglob("*")) if (self.data / folder).is_dir() else ():
                 if path.is_file():
@@ -210,30 +225,45 @@ def remove_installed() -> None:
 
 
 def data_folder() -> Path:
-    """Where the macOS and Linux games keep config.toml, logs, saves and replays."""
+    """Where the macOS and Linux games keep VERA.INI, logs, saves and replays."""
     return (Path.home() / "Library/Application Support/VERA20k" if platform() == "macos"
             else Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "VERA20k")
 
 
 @contextlib.contextmanager
-def first_launch_config(game_folder: Path):
-    """The config.toml the first launch writes once the player names the game
+def first_launch_config(game_folder: Path, previous_release: bool = False):
+    """The VERA.INI the first launch writes once the player names the game
     folder, unless the data folder has one; the Windows installer writes its
     own. A run removes the one it wrote: it names the run's temporary game
     folder, so a later run that found it would start a game that asks for its
     folder (0.2.4 on) instead of updating."""
-    config = data_folder() / "config.toml"
+    config = data_folder() / "VERA.INI"
     if platform() == "windows" or config.exists():
         yield
         return
     config.parent.mkdir(parents=True, exist_ok=True)
-    text = (ROOT / "config.toml.example").read_text()
-    text = text.replace('ra2_dir = "C:/Westwood/RA2"', f'ra2_dir = "{game_folder.as_posix()}"')
-    text = text.replace('# settings_dir = "."', 'settings_dir = "."')
-    config.write_text(text)
+    from tools.vera_ini import quote
+    text = f'[Paths]\nGameDir={quote(game_folder.as_posix())}\n'
+    # A previous published app may only know how to discover a game in
+    # its own ra2/ folder. Let that build discover the same test game.
+    own = config.parent / "ra2"
+    legacy = config.parent / "config.toml"
+    link = previous_release and not os.path.lexists(own) and not os.path.lexists(legacy)
+    with config.open("x", encoding="utf-8") as file:
+        file.write(text)
     try:
+        if link:
+            own.symlink_to(game_folder, target_is_directory=True)
         yield
     finally:
+        if link and own.is_symlink() and own.readlink() == game_folder:
+            # Remove only a file the old program generated for this fixture.
+            if legacy.is_file() and not legacy.is_symlink():
+                import tomllib
+                saved = tomllib.loads(legacy.read_text(encoding="utf-8-sig")).get("paths", {}).get("ra2_dir")
+                if saved and (legacy.parent / saved).resolve() == game_folder.resolve():
+                    legacy.unlink()
+            own.unlink()
         config.unlink(missing_ok=True)
 
 
@@ -284,39 +314,63 @@ def install(work: Path, release: Path, program: Path, game_folder: Path, quarant
     shutil.copy(program, package / "vera20k")
     for name in ("README.txt", "LICENSE-GPL", "THIRD_PARTY_LICENSES.html"):
         shutil.copyfile(extracted / "squashfs-root/usr/share/doc/vera20k" / name, package / name)
-    # An older release has its languages in the program.
-    languages = extracted / "squashfs-root/usr/share/vera20k/languages"
-    if languages.is_dir():
-        shutil.copytree(languages, package / "languages")
-    else:
-        (package / "languages").mkdir()
+    # The current packager needs all four directories. Older images may
+    # predate bundled mods or have resources embedded in the program.
+    for name in ("BundledMods", "languages", "Maps", "Terrain"):
+        folder = extracted / "squashfs-root/usr/share/vera20k" / name
+        if folder.is_dir():
+            shutil.copytree(folder, package / name)
+        else:
+            (package / name).mkdir()
     LINUX_IMAGE.parent.mkdir(parents=True, exist_ok=True)
     run("bash", ROOT / ".github/release/linux/appimage.sh", package, LINUX_IMAGE)
     return Game(LINUX_IMAGE, data, [str(LINUX_IMAGE)], ["pkill", "-x", "vera20k"])
 
 
-def wait_for(game: Game, offset: int, outcomes: dict[str, str], timeout: float) -> tuple[str, str]:
-    """The first outcome whose pattern the log shows after `offset`."""
+def log_mark(log: Path) -> tuple[bytes, int]:
+    """How the log begins and how long it is, before a scenario starts the game."""
+    try:
+        with open(log, "rb") as file:
+            return file.read(256), os.fstat(file.fileno()).st_size
+    except FileNotFoundError:
+        return b"", 0
+
+
+def wait_for(game: Game, mark: tuple[bytes, int], outcomes: dict[str, str], timeout: float) -> tuple[str, str]:
+    """The first outcome whose pattern the log shows since `mark` (`log_mark`).
+    An older game appends to logs/ra2.log, so its log is read past the mark. A
+    newer one archives the previous run's log as it starts and opens a fresh
+    one, so a log that no longer begins as it did is read from its start."""
+    head, size = mark
     deadline = time.monotonic() + timeout
     text = ""
     while time.monotonic() < deadline:
-        if game.log.exists():
+        try:
             with open(game.log, "rb") as log:
-                log.seek(offset)
+                appended = log.read(len(head)) == head and os.fstat(log.fileno()).st_size >= size
+                log.seek(size if appended else 0)
                 text = log.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            pass
+        else:
             for outcome, pattern in outcomes.items():
                 if match := re.search(pattern, text):
                     return outcome, match.group(0)
         time.sleep(0.5)
-    raise SystemExit(f"no outcome within {timeout:.0f} s; the log since starting:\n{text[-4000:]}")
+    # A busy startup can push these clues out of the last 4000 characters.
+    milestones = re.findall(r"VERA20k [\d.]+ (?:starting|main menu ready)|Window (?:de)?activated"
+                            r"|Updater: restarting into VERA20k [\d.]+|Initialization complete", text)
+    raise SystemExit(f"no outcome within {timeout:.0f} s; recent milestones: {milestones[-12:]}\n"
+                     f"the log since starting:\n{text[-4000:]}")
 
 
-def play(game: Game, scenario: str, version: str, attended: bool) -> None:
+def play(game: Game, scenario: str, version: str, attended: bool, require_menu: bool = False) -> None:
     """Start the installed game and check what the updater did."""
-    before = sha256(game.program)
+    before = game.original_hash = sha256(game.program)
     kept = game.files()
-    offset = game.log.stat().st_size if game.log.exists() else 0
+    mark = log_mark(game.log)
     started = time.monotonic()
+    game.started_ns = time.time_ns()
     # On Windows the game would hand the step's output to the setup it starts
     # and the game that setup restarts, and the step can wait for whichever of
     # them still holds it, past its own timeout, however the test ended.
@@ -342,11 +396,19 @@ def play(game: Game, scenario: str, version: str, attended: bool) -> None:
             print("Answer Update on the main menu's offer; it fails with the game's message box.", flush=True)
         outcomes = {"refused": rf"Updater: updating to {re.escape(version)} failed:[^\n]*SHA-256[^\n]*",
                     "other failure": failed, "updated": rf"VERA20k {re.escape(version)} starting"}
-    outcome, line = wait_for(game, offset, outcomes, 900 if attended else 300)
+    timeout = 900 if attended else 300
+    outcome, line = wait_for(game, mark, outcomes, timeout)
     print(f"{scenario}: {outcome} after {time.monotonic() - started:.0f} s: {line}", flush=True)
     expected = {"update": "updated", "rekey": "pointed"}.get(scenario, "refused")
     if outcome != expected:
         raise SystemExit(f"{scenario}: expected {expected}, not {outcome}")
+    if scenario == "update" and require_menu:
+        # The new game's own check can say "no newer release" while its
+        # menu slides in. Only the old game's check decides the update.
+        remaining = max(1, timeout - (time.monotonic() - started))
+        ready = {"ready": rf"VERA20k {re.escape(version)} main menu ready"}
+        _, line = wait_for(game, mark, ready, remaining)
+        print(f"update: {line} after {time.monotonic() - started:.1f} s", flush=True)
     if attended and scenario == "rekey":
         input("Answer Later on the main menu's offer of a download from GitHub, then press Enter. ")
     if scenario != "update":
@@ -364,7 +426,7 @@ def play(game: Game, scenario: str, version: str, attended: bool) -> None:
         raise SystemExit(f"{scenario}: the program changed although the update was refused")
     if game.files() != kept:
         raise SystemExit(f"{scenario}: the player's files changed: {kept} -> {game.files()}")
-    print(f"{scenario}: passed; config.toml, saves and replays unchanged", flush=True)
+    print(f"{scenario}: passed; game directory, saves and replays unchanged", flush=True)
 
 
 def tamper(objects: Path, scenario: str, version: str) -> None:
@@ -381,6 +443,51 @@ def tamper(objects: Path, scenario: str, version: str) -> None:
         path.write_bytes(bytes(data))
 
 
+def mac_launch_events(text: str) -> list[str]:
+    """One timestamp per open PID and launch errors naming the game.
+    Other apps may also use open. Never dump their paths or event contents."""
+    events = []
+    seen = set()
+    for line in text.splitlines():
+        stamp = re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?", line)
+        if not stamp:
+            continue
+        if opened := re.search(r" open\[(\d+):", line):
+            pid = opened[1]
+            if pid not in seen:
+                seen.add(pid)
+                events.append(f"{stamp[0]} open pid={pid}")
+        elif "vera20k" in line.lower() and (error := re.search(r"NSOSStatusErrorDomain Code=(-?\d+)", line)):
+            event = "reopen" if "'rapp'" in line else "launch"
+            events.append(f"{stamp[0]} VERA20K {event} NSOSStatusErrorDomain Code={error[1]}")
+    return events
+
+
+def mac_handoff(game: Game) -> None:
+    """Show how far this scenario got, even when the old game had no trace."""
+    if not game.started_ns:
+        return
+    program = ("missing" if not game.program.is_file() else
+               "unchanged" if sha256(game.program) == game.original_hash else "replaced")
+    print(f"--- macOS restart: program {program}, staging present={bool(game.staging and game.staging.exists())}")
+    trace = game.log.with_name("update-restart.log")
+    # Only the helper's own milestones. Launcher stderr can include private paths.
+    if trace.is_file() and trace.stat().st_mtime_ns >= game.started_ns:
+        for line in trace.read_text("utf-8", "replace").splitlines():
+            if re.fullmatch(r"restart: (bundle replaced, parent=\d+|waiting, helper=\d+|parent pipe closed"
+                            r"|cleanup status=\d+|invoking open|open status=\d+)", line):
+                print(line)
+    else:
+        print("No restart trace for this scenario.")
+    start = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(game.started_ns / 1e9))
+    predicate = ('process == "open" OR ((process == "CoreServicesUIAgent" OR '
+                 'subsystem == "com.apple.launchservices") AND eventMessage CONTAINS[c] "VERA20K")')
+    opened = subprocess.run(["/usr/bin/log", "show", "--style", "compact", "--start", start,
+                             "--predicate", predicate], capture_output=True, text=True, timeout=120)
+    print(f"--- open processes and VERA20K launch errors since {start} (log show exit {opened.returncode})")
+    print("\n".join(mac_launch_events(opened.stdout)) or "No matching records.", flush=True)
+
+
 def report(work: Path, game: Game | None) -> None:
     """What a failed run leaves to explain it: the setup and game logs (the
     Windows ones are all under `work`) and the processes still running. On
@@ -388,11 +495,13 @@ def report(work: Path, game: Game | None) -> None:
     helper an update starts (src/app/updater/install.rs), which waits for the
     game to exit and then starts the new version with `open`: all of them name
     the app. The stacks of each game process show where it is stuck, and the
-    system log whether `open` ran."""
+    system log can show a rejected reopen even if `open` returned success."""
     logs = set(work.rglob("*.log"))
     if game and game.log.exists():
         logs.add(game.log)
     for log in sorted(logs):
+        if log.name == "update-restart.log":
+            continue  # Only mac_handoff prints the filtered restart trace.
         print(f"--- {log}, last 4000 characters:\n{log.read_text('utf-8', 'replace')[-4000:]}", flush=True)
     if platform() == "windows":
         listing = subprocess.run(["tasklist", "/V", "/FI", "IMAGENAME eq vera20k*"], capture_output=True,
@@ -407,17 +516,24 @@ def report(work: Path, game: Game | None) -> None:
     print("--- processes naming the app:\n" + "\n".join([header, *rows]) + f"\n{listing.stderr}", flush=True)
     if game is None:
         return
+    # A hung game may exit while the system log is being collected.
+    # Capture its live stacks first and keep the two diagnostics independent.
     for pid, *_, args in (row.split(None, 5) for row in rows):
         if args.startswith(str(game.program)):
             stacks = work / f"sample-{pid}.txt"
-            sampled = subprocess.run(["sample", pid, "1", "-file", stacks], capture_output=True, text=True,
-                                     timeout=120)
-            text = stacks.read_text("utf-8", "replace") if stacks.exists() else sampled.stdout + sampled.stderr
+            try:
+                sampled = subprocess.run(["sample", pid, "1", "-file", stacks], capture_output=True, text=True,
+                                         timeout=120)
+                text = stacks.read_text("utf-8", "replace") if stacks.exists() else sampled.stdout + sampled.stderr
+            except (OSError, subprocess.TimeoutExpired) as error:
+                print(f"Could not sample process {pid} ({type(error).__name__})", flush=True)
+                continue
             graph = text[max(text.find("Call graph:"), 0):].split("Binary Images:")[0]
             print(f"--- process {pid}'s stacks, first 8000 characters:\n{graph[:8000]}", flush=True)
-    opened = subprocess.run(["log", "show", "--style", "compact", "--last", "20m", "--predicate",
-                             'process == "open"'], capture_output=True, text=True, timeout=120)
-    print(f"--- open in the system log, last 20 minutes:\n{opened.stdout[-4000:]}{opened.stderr}", flush=True)
+    try:
+        mac_handoff(game)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Could not finish macOS restart report ({type(error).__name__})", flush=True)
 
 
 def command_run(args) -> None:
@@ -438,7 +554,7 @@ def command_run(args) -> None:
         # A run stopped early leaves its copy.
         remove_installed()
         game = None
-        with first_launch_config(game_folder):
+        with first_launch_config(game_folder, previous_release=bool(args.installed)):
             try:
                 game = install(work, args.installed or args.release, args.program, game_folder, args.quarantine)
                 if args.quarantine:
@@ -448,7 +564,7 @@ def command_run(args) -> None:
                     shutil.rmtree(objects)
                     shutil.copytree(rekeyed if scenario == "rekey" else pristine, objects)
                     tamper(objects, scenario, args.version)
-                    play(game, scenario, args.version, args.attended)
+                    play(game, scenario, args.version, args.attended, args.require_menu)
             except BaseException:
                 try:
                     report(work, game)
@@ -516,6 +632,8 @@ def main(argv: list[str] | None = None) -> None:
     test.add_argument("--installed", type=absolute,
                       help="the installer the older build came with; default: --release")
     test.add_argument("--game", type=absolute, help="a game folder; default: the installer's stand-in")
+    test.add_argument("--require-menu", action="store_true",
+                      help="require the updated game's main menu ready log entry (needs real game data)")
     test.add_argument("--attended", action="store_true", help="a person answers the offer")
     test.add_argument("--quarantine", action="store_true",
                       help="with --attended on macOS: mark the copy as a browser download")
@@ -525,6 +643,8 @@ def main(argv: list[str] | None = None) -> None:
     fixture = commands.add_parser("fixture", help="write the Rust updater tests' signed manifest")
     fixture.add_argument("directory", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "run" and args.require_menu and args.game is None:
+        parser.error("--require-menu needs --game with real game data")
     if args.command == "run" and args.quarantine and not (args.attended and platform() == "macos"):
         parser.error("--quarantine needs --attended on macOS: a person allows the first start")
     if args.command == "key":

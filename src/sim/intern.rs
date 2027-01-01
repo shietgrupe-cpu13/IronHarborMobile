@@ -12,8 +12,6 @@
 
 mod type_handle_table;
 
-use std::fmt;
-
 use self::type_handle_table::TypeHandleTable;
 use crate::rules::art_data::{AnimConfigHandle, AnimTypeRuntimeConfig};
 use crate::rules::object_type::ObjectType;
@@ -22,38 +20,7 @@ use crate::util::lookup_hash::LookupMap;
 use crate::util::native_string::with_ascii_uppercase;
 use crate::util::synced::Synced;
 
-/// Interned string handle — `Copy`, `Eq`, `Ord`, `Hash`. Zero-cost clones.
-#[derive(
-    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize,
-)]
-pub struct InternedId(u32);
-
-impl InternedId {
-    /// Raw index, mainly for state hashing / debug.
-    #[inline]
-    pub fn index(self) -> u32 {
-        self.0
-    }
-
-    /// Reconstruct an id from a raw index. Only valid for indices this interner
-    /// produced; used to iterate the interner by position (e.g. table builds).
-    #[inline]
-    pub fn from_index(idx: u32) -> Self {
-        Self(idx)
-    }
-}
-
-impl fmt::Debug for InternedId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "InternedId({})", self.0)
-    }
-}
-
-impl fmt::Display for InternedId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "#{}", self.0)
-    }
-}
+pub use vera20k_values::values::intern_id::InternedId;
 
 /// A name a constructor is given: an id the simulation already holds, or
 /// text from outside it (a map row, a tool, a test). The constructor interns
@@ -88,7 +55,7 @@ impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for InternKey<'a> {
 pub struct StringInterner {
     /// Uppercase-normalized key → ID. Only looked up, never walked, so it
     /// takes the lookup hasher.
-    /// Synced into the presentation copy (docs/sim-thread.md);
+    /// Synced into the presentation copy (docs/en/sim-thread.md);
     /// [`Self::intern`] writes only for a new string.
     to_id: Synced<LookupMap<String, InternedId>>,
     /// ID (index) → display string (first-seen casing).
@@ -97,6 +64,10 @@ pub struct StringInterner {
     /// config handles in the bound rules ([`Self::bind_types`], [`Self::cover_types`]). Never
     /// serialized; a load binds again.
     types: Synced<TypeHandleTable>,
+    /// Derived from registered houses at construction and restore. Combat
+    /// queries have owner IDs but no access to the house registry. A house
+    /// name can differ from the name of its country. Never serialized.
+    passive_houses: Synced<std::collections::BTreeSet<InternedId>>,
     /// [`Self::serial`]; never serialized.
     serial: u64,
 }
@@ -113,8 +84,23 @@ impl StringInterner {
             to_id: Synced::default(),
             to_str: Synced::default(),
             types: Synced::default(),
+            passive_houses: Synced::default(),
             serial: next_interner_serial(),
         }
+    }
+    /// Copy the interner for a read-only lookup that needs one extra name
+    /// resolved (for example a stock strike warhead no spawned weapon has
+    /// interned yet). The live interner, its order and save state are untouched.
+    pub fn clone_with_extra_for_read(&self, extra: &str) -> Self {
+        let mut copy = Self {
+            to_id: self.to_id.clone(),
+            to_str: self.to_str.clone(),
+            types: self.types.clone(),
+            passive_houses: self.passive_houses.clone(),
+            serial: self.serial,
+        };
+        copy.intern(extra);
+        copy
     }
 
     /// This interner's identity: distinct from every other interner the
@@ -123,6 +109,18 @@ impl StringInterner {
     /// ids compares it to know whose ids it holds.
     pub fn serial(&self) -> u64 {
         self.serial
+    }
+
+    pub fn bind_house_passivity(&mut self, owner: InternedId, passive: bool) {
+        if passive {
+            self.passive_houses.insert(owner);
+        } else {
+            self.passive_houses.remove(&owner);
+        }
+    }
+
+    pub fn house_is_passive(&self, owner: InternedId) -> bool {
+        self.passive_houses.contains(&owner)
     }
 
     /// Resolve the strings interned so far to their objects in `rules`, so
@@ -154,6 +152,19 @@ impl StringInterner {
         rules: &'r RuleSet,
     ) -> Option<&'r crate::rules::projectile_type::ProjectileType> {
         self.types.projectile(self, id, rules)
+    }
+
+    /// Country armor multiplier for `country_id` and `object`, resolved via
+    /// the bound type table without string allocation or hashing.
+    #[inline]
+    pub fn country_armor_mult_for_type(
+        &self,
+        country_id: InternedId,
+        object: &ObjectType,
+        rules: &RuleSet,
+    ) -> f32 {
+        self.types
+            .country_armor_mult_for_type(self, country_id, object, rules)
     }
 
     /// The warhead `id` names in `rules`, as
@@ -306,6 +317,23 @@ impl StringInterner {
         }
     }
 
+    /// `key`'s id without adding one: an id as it is, a name as
+    /// [`Self::get`] finds it.
+    pub fn key_id(&self, key: InternKey<'_>) -> Option<InternedId> {
+        match key {
+            InternKey::Id(id) => Some(id),
+            InternKey::Name(name) => self.get(name),
+        }
+    }
+
+    /// `key`'s text: a name as given, an id as [`Self::resolve`] reads it.
+    pub fn key_name<'a>(&'a self, key: InternKey<'a>) -> &'a str {
+        match key {
+            InternKey::Id(id) => self.resolve(id),
+            InternKey::Name(name) => name,
+        }
+    }
+
     /// The object type `key` names in `rules`: [`Self::object_type`] for an
     /// id, `rules.object(name)` for a name, which adds no id.
     pub fn key_object_type<'r>(
@@ -324,7 +352,7 @@ impl StringInterner {
     /// pushes such a name, and a load whose list holds one anyway (only a
     /// damaged save can) resolves it as `intern` would.
     fn push(&mut self, s: String) -> InternedId {
-        let id = InternedId(self.to_str.len() as u32);
+        let id = InternedId::from_index(self.to_str.len() as u32);
         self.to_id.entry(s.to_ascii_uppercase()).or_insert(id);
         self.to_str.push(s);
         id
@@ -343,14 +371,14 @@ impl StringInterner {
     /// Panics if `id` was not produced by this interner.
     #[inline]
     pub fn resolve(&self, id: InternedId) -> &str {
-        &self.to_str[id.0 as usize]
+        &self.to_str[id.index() as usize]
     }
 
     /// `resolve` without the panic: `None` for an id this interner never
     /// produced (fixtures that build entities against a different interner).
     #[inline]
     pub fn try_resolve(&self, id: InternedId) -> Option<&str> {
-        self.to_str.get(id.0 as usize).map(String::as_str)
+        self.to_str.get(id.index() as usize).map(String::as_str)
     }
 
     /// Number of unique strings interned.
@@ -365,7 +393,7 @@ impl StringInterner {
 
     /// Folds every name in ID order, ignoring case, for the diagnostic that
     /// compares two clients' interners. Not part of the state hash.
-    pub(crate) fn fold_names(&self, hasher: &mut impl std::hash::Hasher) {
+    pub fn fold_names(&self, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         for name in self.to_str.iter() {
             name.to_ascii_uppercase().hash(hasher);
@@ -386,6 +414,7 @@ impl Clone for StringInterner {
             to_id: self.to_id.clone(),
             to_str: self.to_str.clone(),
             types: self.types.clone(),
+            passive_houses: self.passive_houses.clone(),
             serial: next_interner_serial(),
         }
     }
@@ -449,22 +478,24 @@ pub fn test_interner() -> StringInterner {
 
 impl StringInterner {
     /// Bring `mirror`, the presentation copy of the world's interner, up to
-    /// this one (docs/sim-thread.md).
-    pub(crate) fn sync_into(&mut self, mirror: &mut Self) {
+    /// this one (docs/en/sim-thread.md).
+    pub fn sync_into(&mut self, mirror: &mut Self) {
         let Self {
             to_id,
             to_str,
             types,
+            passive_houses,
             serial,
         } = self;
         to_id.sync_into(&mut mirror.to_id);
         to_str.sync_into(&mut mirror.to_str);
         types.sync_into(&mut mirror.types);
+        passive_houses.sync_into(&mut mirror.passive_houses);
         mirror.serial = *serial;
     }
 }
 
-#[cfg(all(test, tests_sim_h_o))]
+#[cfg(all(test, tests_sim_base))]
 mod tests {
     use super::*;
 
@@ -505,8 +536,8 @@ mod tests {
         let mut restored: StringInterner =
             serde_json::from_str(r#"["Americans","HTNK","AMERICANS"]"#).unwrap();
 
-        assert_eq!(restored.intern("americans"), InternedId(0));
+        assert_eq!(restored.intern("americans"), InternedId::from_index(0));
         assert_eq!(restored.len(), 3);
-        assert_eq!(restored.resolve(InternedId(2)), "AMERICANS");
+        assert_eq!(restored.resolve(InternedId::from_index(2)), "AMERICANS");
     }
 }

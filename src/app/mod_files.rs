@@ -1,25 +1,32 @@
-//! A mod's files as a list: each file's path, its size and the SHA-256 of
-//! what it holds.
+//! A mod's files as a list: each file's path and the SHA-256 of what it holds.
 //!
-//! VERA-only; gamemd has no mods folder. Two things read a mod's files this
-//! way. The pre-match check compares one digest of them ([`FileList::digest`]),
-//! so players start a match only with the same files. And a mod can carry
-//! the list as `mod-files.txt`, written by its maker, so a player's game can
-//! say whether their copy is the mod as it was made: the Mods page's Check
-//! Files ([`start`], `app::shell_mods`; docs/modding.md).
+//! VERA-only; gamemd has no mods folder. The pre-match check compares one
+//! digest of them ([`FileList::digest`]), so players start a match only with
+//! the same files. A mod can also carry the list as `mod-files.txt`, written
+//! when its maker packs it, so an online room can say where a player's copy
+//! parts from the mod as it was made (`app::rules_parts`; docs/en/spawn.md).
 //!
 //! The list in the folder is a claim, never proof: the pre-match check always
 //! reads the files themselves.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
 
 use crate::util::file_system;
 
+/// `{files}` in a box naming the changed game files: the body is a few
+/// lines, so it names the first three files and counts the rest, which the
+/// startup log lists, as `(+2)`, which needs no translation.
+pub fn changed_files_text(files: &[String]) -> String {
+    const NAMED: usize = 3;
+    let named = files[..files.len().min(NAMED)].join(", ");
+    match files.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} (+{more})"),
+    }
+}
+
 /// The list's file in a mod's folder.
-pub(crate) const LIST_NAME: &str = "mod-files.txt";
+const LIST_NAME: &str = "mod-files.txt";
 /// The list's first line. A later form of the list gets another number, and
 /// this build then says it cannot read the list.
 const HEADER: &str = "VERA20K mod files 1";
@@ -32,17 +39,68 @@ const FILES_DEPTH: usize = 6;
 /// Files in a mod's folder itself that players need not share, by
 /// [`name_key`]: `mod.ini`, the mod's account of itself; `veraui.ini`, which
 /// lays out the sidebar and only changes what a player sees
-/// (docs/interface-layout.md); and the list, which only says what the others
-/// are.
-const UNCOMPARED: [&str; 3] = [
+/// (docs/en/interface-layout.md); `veraprofile.json`, which ships optional
+/// Play Profile defaults (docs/en/play-profiles.md); and the list, which only
+/// says what the others are.
+const UNCOMPARED: [&str; 5] = [
     "MOD.INI",
     crate::ui::match_layout::FILE_NAME,
+    "VERAPROFILE.JSON",
     "MOD-FILES.TXT",
+    "NET.WASM",
 ];
+/// The folder in a mod's folder itself that holds an HD art pack, by
+/// [`name_key`]: neither compared nor listed (`collect_files`).
+const HD_ART_FOLDER: &str = "HD_ART";
 /// `name`, a file in a mod's folder itself, is one that players need not
-/// share ([`UNCOMPARED`]).
-pub(crate) fn uncompared(name: &str) -> bool {
-    UNCOMPARED.contains(&name_key(name).as_str())
+/// share ([`UNCOMPARED`]), or one of the mod's text files,
+/// `strings.ini` and `strings.<tag>.ini`, which only change what one player
+/// reads (`i18n::is_mod_strings_file`).
+pub fn uncompared(name: &str) -> bool {
+    UNCOMPARED.contains(&name_key(name).as_str()) || crate::i18n::is_mod_strings_file(name)
+}
+
+/// Kinds of file, by the ending of their [`name_key`], that players of one
+/// mod need not share ([`FileList::digest`]): what they hold only shows,
+/// plays or tells one player something. They are text tables, fonts, movies,
+/// the pictures only screens draw and documents. The simulation side (`sim`,
+/// `rules`, `map`, `net`) reads no file of these kinds. A Rules, Art, AI or
+/// mode INI or a map that includes one is compared as it was read, the
+/// included file with it (`retail_sources::select_ini`). Where one of them
+/// switches what else is read, another digest tells: in a folder of INI
+/// additions it makes the folder a mod that adds none (`mod_additions`,
+/// whose own notes are a shorter list), and beside a mod's parts it stops
+/// their assembly, which changes every path (`util::mod_package`). A mod's
+/// list still names them ([`FileList::scan`]).
+///
+/// RESIDUAL: a sound, EVA or theme INI that includes a file of these kinds
+/// is no longer compared with it. Trigger: an Ares game whose such INI
+/// names one in `[#include]`, and players whose copies of it differ. Effect:
+/// as for the original game without a mod, whose sound, EVA and theme INIs
+/// no room compares: a map trigger that takes such a list's number as a
+/// value is refused at the start by the world it certifies. Rare.
+///
+/// Sounds, music and palettes are not among them. The sound, EVA and theme
+/// lists number what a map's triggers name, a theme counts only while its
+/// WAV is there (`rules::theme_ini`), and whether a palette loads decides a
+/// building's death animation (`rules::effect_asset_catalog`). An archive
+/// can hold any file, so every archive counts whatever it is named for.
+const SHOWN_KINDS: [&str; 21] = [
+    "CSF", "FNT", "BIK", "WEBM", "VQA", "PCX", "PNG", "WEBP", "JPG", "JPEG", "BMP", "GIF", "ICO",
+    "TXT", "MD", "PDF", "RTF", "HTM", "HTML", "URL", "LOG",
+];
+/// The mouse pointer's shapes, which only the screen draws: the one file
+/// among [`SHOWN_KINDS`] known by its whole name.
+const SHOWN_NAMES: [&str; 1] = ["MOUSE.SHA"];
+/// Whether the file under `key` only shows, plays or tells something
+/// ([`SHOWN_KINDS`]). A name outside ASCII has no ending to tell by
+/// ([`name_key`]) and counts as any other file.
+fn only_shown(key: &str) -> bool {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    SHOWN_NAMES.contains(&name)
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, kind)| SHOWN_KINDS.contains(&kind))
 }
 
 /// Kinds of file that need not match for a multiplayer game: text tables,
@@ -83,26 +141,24 @@ struct Entry {
     path: String,
     /// The same path as it counts in a comparison: each part's [`name_key`].
     key: String,
-    /// Its bytes: a download knows from the list how much is to come.
-    size: u64,
     digest: [u8; 32],
 }
 
 /// A mod's files but the [`UNCOMPARED`], in the order of their keys.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct FileList {
+pub struct FileList {
     entries: Vec<Entry>,
 }
 
 /// Where a mod's folder and its list part.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Differences {
+pub struct Differences {
     /// Paths in the folder whose file holds something else than listed.
-    pub(crate) changed: Vec<String>,
+    pub changed: Vec<String>,
     /// Listed paths the folder lacks.
-    pub(crate) missing: Vec<String>,
+    pub missing: Vec<String>,
     /// Paths in the folder that the list does not name.
-    pub(crate) extra: Vec<String>,
+    pub extra: Vec<String>,
 }
 
 impl Differences {
@@ -111,34 +167,18 @@ impl Differences {
     }
 }
 
-/// The files in a mod's folder for the pre-match check
-/// (`ProcessAssets::multiplayer_rules_digest`), which compares their
-/// [`FileList::digest`], and what the mod's list says of them, which the
-/// rules parts report (`app::rules_parts`).
-pub(crate) fn read_for_match(dir: &Path) -> std::io::Result<Checked> {
-    check(dir, &AtomicBool::new(false))
-}
-
 impl FileList {
-    /// Read every file in `dir`. Ends early, as an error, once `stop` is set.
-    fn scan(dir: &Path, stop: &AtomicBool) -> std::io::Result<Self> {
+    /// Read every file in `dir`.
+    fn scan(dir: &Path) -> std::io::Result<Self> {
         let mut files = Vec::new();
         collect_files(dir, ("", ""), FILES_DEPTH, &mut files)?;
         let mut entries = Vec::with_capacity(files.len());
         for (path, key, at) in files {
-            if UNCOMPARED.contains(&key.as_str()) {
+            if !key.contains('/') && uncompared(&key) {
                 continue;
             }
-            if stop.load(Ordering::Relaxed) {
-                return Err(std::io::ErrorKind::Interrupted.into());
-            }
-            let (size, digest) = file_digest(&at)?;
-            entries.push(Entry {
-                path,
-                key,
-                size,
-                digest,
-            });
+            let digest = file_digest(&at)?;
+            entries.push(Entry { path, key, digest });
         }
         Ok(Self::sorted(entries))
     }
@@ -146,10 +186,6 @@ impl FileList {
     fn sorted(mut entries: Vec<Entry>) -> Self {
         entries.sort_by(|a, b| (&a.key, &a.digest).cmp(&(&b.key, &b.digest)));
         Self { entries }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
     }
 
     /// One digest of the files, for the pre-match check: players start a
@@ -169,35 +205,11 @@ impl FileList {
             all.update(entry.key.as_bytes());
             all.update(&entry.digest);
         }
-        all.finalize()
+        (all.finalize(), any)
     }
 
-    /// The start of [`FileList::digest`] in a form two players can read to
-    /// each other, such as `4F2A-91C3`: the same code is the same files.
-    pub(crate) fn code(&self) -> String {
-        let [a, b, c, d, ..] = self.digest();
-        format!("{a:02X}{b:02X}-{c:02X}{d:02X}")
-    }
-
-    /// The list as `mod-files.txt` holds it: [`HEADER`], then a line for each
-    /// file with its SHA-256 in hex, its size in bytes and its path. `None`
-    /// when a path cannot stand in a line ([`listable`]).
-    fn text(&self) -> Option<String> {
-        use std::fmt::Write;
-        let mut text = format!("{HEADER}\n");
-        for entry in &self.entries {
-            if !listable(&entry.path) {
-                return None;
-            }
-            for byte in entry.digest {
-                let _ = write!(text, "{byte:02x}");
-            }
-            let _ = writeln!(text, " {} {}", entry.size, entry.path);
-        }
-        Some(text)
-    }
-
-    /// Read the text of a `mod-files.txt`, or say why it is not one.
+    /// Read the text of a `mod-files.txt`, or say why it is not one:
+    /// [`HEADER`], then a line for each file ([`parse_line`]).
     fn parse(text: &str) -> Result<Self, String> {
         let mut lines = text
             .trim_start_matches('\u{feff}')
@@ -233,22 +245,6 @@ impl FileList {
             .and_then(|bytes| String::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".into()))
             .and_then(|text| Self::parse(&text));
         Some(read)
-    }
-
-    /// Write the list as `dir`'s `mod-files.txt`, over the one that is there.
-    /// A link or a folder of that name is left alone: a mod from elsewhere
-    /// must not aim the write at a file outside its folder.
-    pub(crate) fn write(&self, dir: &Path) -> std::io::Result<PathBuf> {
-        let text = self
-            .text()
-            .ok_or_else(|| std::io::Error::other("a file's name cannot be written in the list"))?;
-        let path = crate::util::case_insensitive_path::find(dir, LIST_NAME)
-            .unwrap_or_else(|| dir.join(LIST_NAME));
-        if std::fs::symlink_metadata(&path).is_ok_and(|there| !there.is_file()) {
-            return Err(std::io::Error::other("mod-files.txt is not a plain file"));
-        }
-        file_system::write(&path, text)?;
-        Ok(path)
     }
 
     /// Where the folder's files, `found`, part from this list. Files count as
@@ -334,13 +330,14 @@ fn parse_line(line: &str) -> Option<Entry> {
     for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().chunks(2)) {
         *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
-    if !size.bytes().all(|byte| byte.is_ascii_digit()) {
+    // Two copies are compared by what their files hold; the size only has to
+    // be one.
+    if !size.bytes().all(|byte| byte.is_ascii_digit()) || size.parse::<u64>().is_err() {
         return None;
     }
     Some(Entry {
         key: path.split('/').map(name_key).collect::<Vec<_>>().join("/"),
         path: path.to_owned(),
-        size: size.parse().ok()?,
         digest,
     })
 }
@@ -368,6 +365,12 @@ fn collect_files(
             continue;
         };
         if kind.is_dir() {
+            // An HD art pack (`render::hd_art`, docs/en/hd-art.md): tens of
+            // thousands of pictures only the screen draws, which players need
+            // not share and the check need not read.
+            if prefix.1.is_empty() && key == HD_ART_FOLDER {
+                continue;
+            }
             if depth > 0 {
                 let below = (format!("{spelled}/"), format!("{key}/"));
                 collect_files(&path, (&below.0, &below.1), depth - 1, files)?;
@@ -395,30 +398,26 @@ fn name_key(name: &str) -> String {
     }
 }
 
-/// A file's size and the SHA-256 of what it holds, read a piece at a time: a
-/// mod's archives can be large.
-fn file_digest(path: &Path) -> std::io::Result<(u64, [u8; 32])> {
+/// The SHA-256 of what a file holds, read a piece at a time: a mod's archives
+/// can be large.
+fn file_digest(path: &Path) -> std::io::Result<[u8; 32]> {
     let mut digest = crate::util::sha256::Sha256::new();
     // The browser holds a mod's files in memory: hashed where they lie.
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
     {
         let bytes = file_system::read_shared(path)?;
         digest.update(&bytes);
-        Ok((bytes.len() as u64, digest.finalize()))
+        Ok(digest.finalize())
     }
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     {
         use std::io::Read;
         let mut file = std::fs::File::open(path)?;
         let mut piece = vec![0; 1 << 16];
-        let mut size = 0;
         loop {
             match file.read(&mut piece)? {
-                0 => return Ok((size, digest.finalize())),
-                read => {
-                    size += read as u64;
-                    digest.update(&piece[..read]);
-                }
+                0 => return Ok(digest.finalize()),
+                read => digest.update(&piece[..read]),
             }
         }
     }
@@ -426,7 +425,7 @@ fn file_digest(path: &Path) -> std::io::Result<(u64, [u8; 32])> {
 
 /// What a mod's list says of its folder.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Against {
+pub enum Against {
     /// The mod carries no list.
     NoList,
     /// Its `mod-files.txt` cannot be read as a list.
@@ -438,15 +437,18 @@ pub(crate) enum Against {
 
 /// A mod's files as they are, and what its list says of them.
 #[derive(Debug)]
-pub(crate) struct Checked {
-    pub(crate) found: FileList,
-    pub(crate) against: Against,
+pub struct Checked {
+    pub found: FileList,
+    pub against: Against,
 }
 
-/// Read the files of the mod in `dir` and hold them against its list. Every
-/// path that differs goes to the log, which has room the game's boxes lack.
-fn check(dir: &Path, stop: &AtomicBool) -> std::io::Result<Checked> {
-    let found = FileList::scan(dir, stop)?;
+/// The files in a mod's folder for the pre-match check
+/// (`ProcessAssets::multiplayer_rules_digest`), which compares their
+/// [`FileList::digest`], and what the mod's list says of them, which the
+/// rules parts report (`app::rules_parts`). Every path that differs from the
+/// list goes to the log.
+pub fn read_for_match(dir: &Path) -> std::io::Result<Checked> {
+    let found = FileList::scan(dir)?;
     let against = match FileList::read(dir) {
         None => Against::NoList,
         Some(Err(reason)) => {
@@ -477,48 +479,7 @@ fn check(dir: &Path, stop: &AtomicBool) -> std::io::Result<Checked> {
     Ok(Checked { found, against })
 }
 
-/// The Mods page's Check Files, from its button to its last box.
-pub(crate) struct PageCheck {
-    /// The mod's name as the page shows it.
-    pub(crate) title: String,
-    pub(crate) dir: PathBuf,
-    pub(crate) step: Step,
-}
-
-pub(crate) enum Step {
-    /// The files are being read on a thread of their own: a mod's archives
-    /// take a moment. Setting `stop` ends the reading at the next file.
-    Reading {
-        stop: Arc<AtomicBool>,
-        result: Receiver<std::io::Result<Checked>>,
-    },
-    /// The folder's files as read, which the open box offers to write as the
-    /// mod's list.
-    Offered(FileList),
-}
-
-/// Start reading the files of the mod in `dir`.
-pub(crate) fn start(title: String, dir: PathBuf) -> std::io::Result<PageCheck> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let (send, result) = channel();
-    let (thread_dir, thread_stop) = (dir.clone(), Arc::clone(&stop));
-    std::thread::Builder::new()
-        .name("mod-check".into())
-        .spawn(move || {
-            // The page may have gone; then nobody waits for the answer.
-            let checked =
-                crate::util::mod_package::ModFolder::open(&thread_dir, Some(&thread_stop))
-                    .and_then(|dir| check(&dir, &thread_stop));
-            let _ = send.send(checked);
-        })?;
-    Ok(PageCheck {
-        title,
-        dir,
-        step: Step::Reading { stop, result },
-    })
-}
-
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 
@@ -537,7 +498,35 @@ mod tests {
     }
 
     fn checked(dir: &Path) -> Checked {
-        check(dir, &AtomicBool::new(false)).unwrap()
+        read_for_match(dir).unwrap()
+    }
+
+    /// The `mod-files.txt` of the mod in `root` as it is now.
+    fn list_of(root: &Path) -> String {
+        let mut text = format!("{HEADER}\n");
+        for entry in checked(root).found.entries {
+            let size = std::fs::metadata(root.join(&entry.path)).unwrap().len();
+            for byte in entry.digest {
+                text += &format!("{byte:02x}");
+            }
+            text += &format!(" {size} {}\n", entry.path);
+        }
+        text
+    }
+
+    #[test]
+    fn host_inis_replace_only_the_mod_files_the_room_supplies() {
+        let (root, write) = folder("room-rules");
+        let shared = ["RULESMD.INI".to_string()].into_iter().collect();
+        write("One/rulesmd.ini", b"host rules");
+        write("Two/RULESMD.INI", b"guest rules");
+        let remaining = |dir: &str| checked(&root.join(dir)).found.outside_room_inis(&shared);
+        assert_eq!(remaining("One"), None);
+        write("One/tank.vxl", b"host model");
+        assert_ne!(remaining("One"), remaining("Two"));
+        write("Two/tank.vxl", b"host model");
+        assert_eq!(remaining("One"), remaining("Two"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -554,7 +543,21 @@ mod tests {
         write("Two/mod.ini", b"[Mod]\nName=Two\nAbout=A copy.\n");
         write("Two/.DS_Store", b"x");
         write("Two/veraui.ini", b"[Layouts]\n");
+        write("Two/veraprofile.json", b"{\"version\":1}\n");
         write("Two/Mod-Files.txt", b"anything");
+        // And the mod's text for every language, or for one.
+        write(
+            "Two/strings.ini",
+            b"[Strings]
+GUI:Ok=Fine
+",
+        );
+        write(
+            "Two/Strings.th.ini",
+            b"[Strings]
+GUI:Ok=OK
+",
+        );
         let digest = |folder: &str| checked(&root.join(folder)).found.digest();
         assert_eq!(digest("One"), digest("Two"));
 
@@ -572,6 +575,72 @@ mod tests {
         write("Two/maps/Frozen.YRM", b"map");
         write("Two/tank.vxl", b"");
         assert_ne!(digest("One"), digest("Two"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Players of one mod need not share what only shows, plays or tells:
+    /// a text table, a font, a movie, a picture only a screen draws, the
+    /// pointer and a document, wherever in the folder. The mod's list still
+    /// names them, and a sound, a palette or another shape still counts.
+    #[test]
+    fn a_mods_digest_leaves_out_what_only_shows_plays_or_tells() {
+        let (root, write) = folder("shown");
+        for folder in ["One", "Two"] {
+            write(&format!("{folder}/rulesmd.ini"), b"[General]\n");
+            write(&format!("{folder}/ra2md.csf"), folder.as_bytes());
+        }
+        for path in [
+            "game.fnt",
+            "intro.bik",
+            "intro.webm",
+            "Movies/ending.VQA",
+            "glsl.pcx",
+            "Resources/logo.png",
+            "Resources/logo.webp",
+            "Mouse.sha",
+            "Readme.TXT",
+            "debug.log",
+        ] {
+            write(&format!("Two/{path}"), b"shown");
+        }
+        let found = |folder: &str| checked(&root.join(folder)).found;
+        assert_eq!(found("One").digest(), found("Two").digest());
+        let listed = |folder: &str| found(folder).entries.len();
+        assert_eq!((listed("One"), listed("Two")), (2, 12));
+
+        for path in ["Two/theme.wav", "Two/unittem.pal", "Two/tank.sha"] {
+            write(path, b"read");
+            assert_ne!(found("One").digest(), found("Two").digest(), "{path}");
+            std::fs::remove_file(root.join(path)).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An HD art pack in a mod's folder is neither compared nor listed:
+    /// players with and without it play together, and its pictures are not
+    /// read before a match.
+    #[test]
+    fn an_hd_art_pack_is_neither_compared_nor_listed() {
+        let (root, write) = folder("hd-art");
+        write(
+            "One/rulesmd.ini",
+            b"[General]
+",
+        );
+        write(
+            "Two/rulesmd.ini",
+            b"[General]
+",
+        );
+        write("Two/hd_art/pack/0123456789abcdef.png", b"picture");
+        write("Two/HD_ART/pack/terrain/fedcba9876543210.png", b"picture");
+        let found = |folder: &str| checked(&root.join(folder)).found;
+        assert_eq!(found("One").digest(), found("Two").digest());
+        let listed = |folder: &str| found(folder).entries.len();
+        assert_eq!((listed("One"), listed("Two")), (1, 1));
+        // A folder of that name below the mod's own still counts.
+        write("Two/Art/hd_art/tank.vxl", b"model");
+        assert_ne!(found("One").digest(), found("Two").digest());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -619,18 +688,17 @@ mod tests {
         write("mod.ini", b"[Mod]\nName=One\n");
         let made = checked(&root);
         assert_eq!(made.against, Against::NoList);
-        assert_eq!(made.found.len(), 3);
-        let list = made.found.write(&root).unwrap();
-        assert_eq!(list, root.join(LIST_NAME));
+        assert_eq!(made.found.entries.len(), 3);
+        write(LIST_NAME, list_of(&root).as_bytes());
 
         // The copy its maker listed, a file respelled and the mod's account
-        // of itself rewritten: nothing differs, and the code is the same.
+        // of itself rewritten: nothing differs, and it is the same mod to a
+        // match.
         std::fs::rename(root.join("rulesmd.ini"), root.join("RulesMD.ini")).unwrap();
         write("mod.ini", b"[Mod]\nName=Other\n");
         let same = checked(&root);
         assert_eq!(same.against, Against::Same);
-        assert_eq!(same.found.code(), made.found.code());
-        assert_eq!(same.found.code().len(), 9);
+        assert_eq!(same.found.digest(), made.found.digest());
 
         write("Maps/frozen.yrm", b"mop");
         std::fs::remove_file(root.join("Art").join("tank.vxl")).unwrap();
@@ -667,21 +735,8 @@ mod tests {
         }
         write(LIST_NAME, &[0xff, 0xfe, 0x00]);
         assert_eq!(checked(&root).against, Against::BadList);
-        // A list that is a link is never written through.
-        #[cfg(unix)]
-        {
-            let (outside, list) = (root.join("Art").join("kept.txt"), root.join(LIST_NAME));
-            write("Art/kept.txt", b"kept");
-            std::fs::remove_file(&list).unwrap();
-            std::os::unix::fs::symlink(&outside, &list).unwrap();
-            assert!(checked(&root).found.write(&root).is_err());
-            assert_eq!(std::fs::read(&outside).unwrap(), b"kept");
-            std::fs::remove_file(&list).unwrap();
-            std::fs::remove_file(&outside).unwrap();
-        }
         // Notepad's form of a good list reads: a mark first, CR LF ends.
-        let good = FileList::scan(&root, &AtomicBool::new(false)).unwrap();
-        let text = good.text().unwrap().replace('\n', "\r\n");
+        let text = list_of(&root).replace('\n', "\r\n");
         write(LIST_NAME, format!("\u{feff}{text}").as_bytes());
         assert_eq!(checked(&root).against, Against::Same);
         std::fs::remove_dir_all(root).unwrap();

@@ -2,6 +2,8 @@
 
 use crate::sim::command::{Command, CommandEnvelope};
 use crate::sim::projectile::ProjectileCoord;
+use crate::sim::world::intern_rule_type_ids;
+use crate::sim::world::path_grid_snapshot;
 
 #[test]
 fn retail_magnetic_wave_tracks_the_lifted_unit_then_the_live_firer_flh() {
@@ -11,9 +13,9 @@ fn retail_magnetic_wave_tracks_the_lifted_unit_then_the_live_firer_flh() {
     let rules = fixture.rules;
     let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x1269);
     sim.set_input_delay_ticks(0);
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
-    let grid = sim.path_grid_snapshot().unwrap();
+    let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
     let source = sim
         .spawn_object("TELE", "Americans", 10, 16, 0, &rules)
         .unwrap();
@@ -47,14 +49,15 @@ fn retail_magnetic_wave_tracks_the_lifted_unit_then_the_live_firer_flh() {
             "one retained Wave per firer"
         );
         assert_eq!(wave.wave_type, 3);
-        let held = sim.substrate.entities.get(target).unwrap();
+        let (held, held_status) = sim.substrate.entities.get_with_status(target).unwrap();
         assert!(
-            held.lift.swap_active(),
+            held.lift().swap_active(),
             "the ordinary shot installs the lift"
         );
         let target_coord = crate::sim::movement::ground_pose::object_get_coords(
             held,
-            sim.resolved_terrain.as_ref(),
+            held_status.on_bridge(),
+            sim.map.resolved_terrain.as_ref(),
         );
         // Update_Wave762AF0 reverses the Magnetic arguments for
         // What_Am_I==Unit: its source is the held vehicle, its target the FLH.
@@ -64,11 +67,21 @@ fn retail_magnetic_wave_tracks_the_lifted_unit_then_the_live_firer_flh() {
             "the stock Unit arm reverses the magnetic beam's endpoints",
         );
         let firer = sim.substrate.entities.get(source).unwrap();
+        let firer_body_facing = sim.substrate.entities.body_facing(source).unwrap();
+        let firer_attack_target = sim.substrate.entities.attack_target_of(source);
         let object = sim.interner.object_type(firer.type_ref(), &rules).unwrap();
         let fire = crate::sim::combat::fire_coord::fire_coordinate(
-            &sim,
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.terrain_objects,
+            sim.map.resolved_terrain.as_ref(),
+            sim.session.binary_frame(),
             &rules,
-            &crate::sim::combat::fire_coord::FireSource::of_entity(firer),
+            &crate::sim::combat::fire_coord::FireSource::of_entity(
+                firer,
+                firer_body_facing,
+                firer_attack_target,
+            ),
             object,
             0,
             0,
@@ -118,7 +131,7 @@ fn retail_magnetic_wave_tracks_the_lifted_unit_then_the_live_firer_flh() {
                     .contains(&id)
             );
             assert_eq!(
-                sim.substrate.entities.get(source).unwrap().lift.target(),
+                sim.substrate.entities.get(source).unwrap().lift().target(),
                 None
             );
             return;

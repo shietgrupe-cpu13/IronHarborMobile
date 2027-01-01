@@ -5,6 +5,7 @@ use super::*;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::scenario_session::ScenarioGameMode;
 use crate::sim::snapshot::GameSnapshot;
+use crate::sim::world::rng_state;
 
 #[test]
 fn duplicate_headers_read_the_crc_selected_value_on_every_physical_visit() {
@@ -27,7 +28,7 @@ fn duplicate_headers_read_the_crc_selected_value_on_every_physical_visit() {
     );
     let root = sim
         .trigger_runtime
-        .definitions
+        .tables()
         .trigger_types
         .iter()
         .find(|typ| typ.id == "ROOT")
@@ -54,7 +55,11 @@ fn duplicate_random_timer_message_keeps_its_schedule_through_core_restore() {
     let rules = RuleSet::empty_for_test();
     let mut original = Simulation::with_seed(31);
     original.session.set_game_mode(ScenarioGameMode::Skirmish);
-    let before = original.rng_state();
+    let before = rng_state(
+        &original.scenario_rng,
+        &original.main_rng,
+        &original.mapgen_rng,
+    );
     install_event_ingress_map(
         &mut original,
         rules,
@@ -69,7 +74,11 @@ fn duplicate_random_timer_message_keeps_its_schedule_through_core_restore() {
     );
     // Original Seed31 draws3,5: the second51 overwrites the shared timer
     // from90 to120. The fixture's production map reader sets NewINIFormat4.
-    let after = original.rng_state();
+    let after = rng_state(
+        &original.scenario_rng,
+        &original.main_rng,
+        &original.mapgen_rng,
+    );
     assert_eq!(after.scenario.index_a, before.scenario.index_a + 2);
     assert_eq!(after.scenario.index_b, before.scenario.index_b + 2);
     assert_eq!((after.main, after.mapgen), (before.main, before.mapgen));
@@ -84,14 +93,16 @@ fn duplicate_random_timer_message_keeps_its_schedule_through_core_restore() {
                 .is_empty()
         );
     }
-    assert!(!original.trigger_local_is_set_for_test(7));
+    assert!(!trigger_local_is_set_for_test(&original.trigger_runtime, 7));
+    let digest = original.trigger_runtime.definition_digest();
     let bytes = GameSnapshot::save_validated(&original, 0, 0, "duplicate trigger", 0);
     let mut restored = GameSnapshot::load(&bytes).unwrap().sim;
     restored.restore_after_snapshot_load().unwrap();
     assert_eq!(
-        restored.trigger_runtime.definitions,
-        original.trigger_runtime.definitions
+        restored.trigger_runtime.tables(),
+        original.trigger_runtime.tables()
     );
+    assert_eq!(restored.trigger_runtime.definition_digest(), digest);
     assert_eq!(restored.trigger_runtime.trigger(root).unwrap().timer, timer);
 
     // The existing native poll schedule submits one message at128. This
@@ -109,8 +120,14 @@ fn duplicate_random_timer_message_keeps_its_schedule_through_core_restore() {
             restored.trigger_runtime.triggers,
             original.trigger_runtime.triggers
         );
-        assert_eq!(original.trigger_local_is_set_for_test(7), frame >= 120);
-        assert_eq!(restored.trigger_local_is_set_for_test(7), frame >= 120);
+        assert_eq!(
+            trigger_local_is_set_for_test(&original.trigger_runtime, 7),
+            frame >= 120
+        );
+        assert_eq!(
+            trigger_local_is_set_for_test(&restored.trigger_runtime, 7),
+            frame >= 120
+        );
         messages.extend(effects.into_iter().map(|effect| (frame, effect)));
     }
     assert_eq!(
@@ -122,4 +139,36 @@ fn duplicate_random_timer_message_keeps_its_schedule_through_core_restore() {
             }
         )]
     );
+}
+
+#[test]
+fn definitions_hash_the_current_tables_after_an_event_or_registration() {
+    let mut sim = Simulation::with_seed(31);
+    install_event_ingress_map(
+        &mut sim,
+        RuleSet::empty_for_test(),
+        "[Triggers]\nROOT=<none>,<none>,Root,0,1,1,1,0\n[Events]\nROOT=1,47,0,0\n",
+    );
+    let current = |triggers: &TriggerRuntime| {
+        let mut writer = crate::util::state_hasher::FrameHasher::new();
+        triggers.hash_definitions(&mut writer);
+        let value = triggers.definition_digest();
+        assert_eq!(value, writer.finish());
+        value
+    };
+    let runtime = &mut sim.trigger_runtime;
+    let before = current(runtime);
+    let root = runtime
+        .tables()
+        .trigger_types
+        .iter()
+        .position(|t| t.id == "ROOT")
+        .unwrap();
+    let owner = sim.interner.intern("Americans");
+    runtime.set_event_retained_house_for_test(root, 0, Some(owner));
+    assert_ne!(before, current(runtime));
+    runtime.set_event_retained_house_for_test(root, 0, None);
+    assert_eq!(before, current(runtime));
+    runtime.team_type_for_test("Reserve").unwrap();
+    assert_ne!(before, current(runtime));
 }

@@ -2,6 +2,7 @@
 //! owners. The drawing oracle separately executes the original pip consumer.
 use crate::rules::ruleset::RuleSet;
 use crate::sim::command::Command;
+use crate::sim::vision_fixtures::FogStateFixtures;
 use crate::sim::world::Simulation;
 
 const OWNER: &str = "Americans";
@@ -113,12 +114,12 @@ fn stock_passenger_pips_follow_real_boarding_departure_and_selection() {
                 break;
             }
         }
-        let rider = sim.entities().get(passenger).unwrap();
+        let (rider, rider_status) = sim.entities().get_with_status(passenger).unwrap();
         assert_eq!(
             rider.passenger_role().inside_transport(),
             Some((transport, false))
         );
-        assert!(rider.lifecycle.in_limbo());
+        assert!(rider_status.in_limbo());
         let hold = sim
             .entities()
             .get(transport)
@@ -149,9 +150,9 @@ fn stock_passenger_pips_follow_real_boarding_departure_and_selection() {
                 break;
             }
         }
-        let rider = sim.entities().get(passenger).unwrap();
+        let (rider, rider_status) = sim.entities().get_with_status(passenger).unwrap();
         assert!(!rider.passenger_role().is_inside_transport());
-        assert!(!rider.lifecycle.in_limbo());
+        assert!(!rider_status.in_limbo());
         assert_eq!(
             sim.entities()
                 .get(transport)
@@ -276,7 +277,7 @@ fn a_slave_shows_the_load_it_carries() {
     sim.intern_rule_type_ids(rules);
     sim.resolve_type_handles(rules);
     let slave = sim.spawn_object("SLAV", OWNER, 16, 16, 64, rules).unwrap();
-    assert!(sim.entities().get(slave).unwrap().miner.is_none());
+    assert!(sim.miner(slave).is_none());
     assert!(sim.apply_command(
         OWNER,
         &Command::Select {
@@ -303,8 +304,9 @@ fn a_slave_shows_the_load_it_carries() {
         let cargo = std::iter::repeat_n(bale(ResourceType::Ore), ore)
             .chain(std::iter::repeat_n(bale(ResourceType::Gem), gems))
             .collect();
-        sim.entity_mut_for_test(slave).unwrap().seldom.slave =
-            crate::sim::slave_manager::SlaveLink::for_test(None, cargo);
+        sim.entity_mut_for_test(slave)
+            .unwrap()
+            .set_slave_for_test(crate::sim::slave_manager::SlaveLink::for_test(None, cargo));
         assert_eq!(
             frames(&sim, rules, slave, None),
             expected,
@@ -341,13 +343,13 @@ fn shared_harvester_scale_matches_native_independent_ore_and_gem_counts() {
         if actor["type_name"] != "HARV" {
             continue;
         }
-        crate::sim::arena_fixture::install_status_miner_cargo(
-            sim.entity_mut_for_test(miner).unwrap(),
+        let status_miner = crate::sim::arena_fixture::install_status_miner_cargo(
             rules.object("HARV").unwrap(),
             rules,
             actor["ore_bales"].as_u64().unwrap() as usize,
             actor["gem_bales"].as_u64().unwrap() as usize,
         );
+        sim.install_miner_record_for_test(miner, status_miner);
         let expected: Vec<_> = row["draws"]
             .as_array()
             .unwrap()
@@ -408,10 +410,10 @@ fn ares_passenger_pips_clip_an_overfull_hold_and_step_once_after_the_gunner() {
             crate::app::presentation::frame::ObjectRecord::of_test_sim(&sim, &rules, carrier);
         super::ui_overlays::scale_pip_draws(&sim, &record, None, sim.interner().get(OWNER), &rules)
             .into_iter()
-            .map(|pip| (pip.frame, pip.offset_pixels[0]))
+            .map(|pip| (pip.frame, pip.slot))
             .collect::<Vec<_>>()
     };
-    assert_eq!(draws(""), [(5, 0), (3, 4), (3, 8)]);
-    assert_eq!(draws("Gunner=yes\n"), [(5, 0), (3, 8), (3, 12)]);
-    assert_eq!(draws("Passengers.BySize=no\n"), [(5, 0), (0, 4), (0, 8)]);
+    assert_eq!(draws(""), [(5, 0), (3, 1), (3, 2)]);
+    assert_eq!(draws("Gunner=yes\n"), [(5, 0), (3, 2), (3, 3)]);
+    assert_eq!(draws("Passengers.BySize=no\n"), [(5, 0), (0, 1), (0, 2)]);
 }

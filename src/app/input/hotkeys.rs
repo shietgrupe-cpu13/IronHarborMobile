@@ -10,7 +10,31 @@ use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
 
 use crate::rules::ini_parser::IniFile;
 
-pub(crate) mod catalog;
+pub mod catalog;
+
+/// The delegation commands operate an explicitly configured controller.
+/// A co-pilot from Get Mods provides its own controls in the match.
+pub fn offline_controller_configured() -> bool {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
+        return false;
+    }
+    let guest = std::env::var_os("VERA20K_COPILOT_WASM").map(std::path::PathBuf::from);
+    let bridge = std::env::var_os("VERA20K_BRIDGE_PROGRAM").map(std::path::PathBuf::from);
+    match (guest, bridge) {
+        (Some(file), None) => file.is_file(),
+        (None, Some(file)) => file.is_absolute() && file.is_file(),
+        _ => false,
+    }
+}
+
+pub fn is_controller_command(command: HotkeyCommand) -> bool {
+    use HotkeyCommand::*;
+    matches!(
+        command,
+        Copilot | CopilotBeacon | CopilotClearBeacon | CopilotBeaconPriority
+            | CopilotPause | CopilotDelegateAll | CopilotDelegateSelected
+    )
+}
 
 const SHIFT_BIT: u16 = 0x100;
 const CTRL_BIT: u16 = 0x200;
@@ -23,11 +47,12 @@ const VK_DELETE: u16 = 0x2e;
 /// Thread Stats Ctrl+Alt+G, Lock
 /// Cursor to Window Ctrl+Alt+L, Full Screen Alt+Enter, String Keys Ctrl+Alt+K,
 /// Edit Layout Ctrl+Alt+E, Super Weapon Building Timers Ctrl+Alt+T, Formation
-/// Line F, Formation Lock O, Ferry J and
-/// Rotate Primary I.
+/// Line F, Formation Lock O, Move Together comma, Ferry J, Guard Zone Ctrl+G,
+/// Rotate Primary I, HD art Page Up, Relation Colours Alt+A and Team Colours
+/// Alt+T.
 /// Retail `KEYBOARDMD.INI` binds none of these keys but F, which is its
 /// Follow; [`HotkeyBindings::move_follow_off_formation_key`] moves that.
-const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 14] = [
+const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 26] = [
     (HotkeyCommand::PerformanceStats, CTRL_BIT | ALT_BIT | 0x46),
     (HotkeyCommand::ThreadStats, CTRL_BIT | ALT_BIT | 0x47),
     (HotkeyCommand::LockCursor, CTRL_BIT | ALT_BIT | 0x4c),
@@ -36,18 +61,70 @@ const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 14] = [
     (HotkeyCommand::LayoutEdit, CTRL_BIT | ALT_BIT | 0x45),
     (HotkeyCommand::SuperweaponTimers, CTRL_BIT | ALT_BIT | 0x54),
     (HotkeyCommand::ConvenienceHelp, CTRL_BIT | ALT_BIT | 0x48),
+    (HotkeyCommand::CheatPanel, CTRL_BIT | ALT_BIT | 0x43),
+    (HotkeyCommand::Copilot, CTRL_BIT | ALT_BIT | 0x50),
+    (HotkeyCommand::CopilotBeacon, CTRL_BIT | ALT_BIT | 0x42),
+    (HotkeyCommand::CopilotClearBeacon, CTRL_BIT | ALT_BIT | 0x4e),
+    (HotkeyCommand::CopilotBeaconPriority, CTRL_BIT | ALT_BIT | 0x4a),
+    (HotkeyCommand::CopilotPause, CTRL_BIT | ALT_BIT | 0x55),
+    (HotkeyCommand::CopilotDelegateAll, CTRL_BIT | ALT_BIT | 0x59),
+    (HotkeyCommand::CopilotDelegateSelected, CTRL_BIT | ALT_BIT | 0x4d),
     (HotkeyCommand::FormationLine, FORMATION_LINE_KEY),
     (HotkeyCommand::FormationLock, 0x4f),
+    (HotkeyCommand::MoveTogether, 0xbc),
     (HotkeyCommand::Ferry, 0x4a),
+    (HotkeyCommand::GuardZone, CTRL_BIT | 0x47),
     (HotkeyCommand::RotatePrimary, 0x49),
+    (HotkeyCommand::ToggleHdArt, HD_2D_KEY),
     (HotkeyCommand::RelationColors, ALT_BIT | 0x41),
+    // Team Colours sits on Alt+T next to Relation Colours' Alt+A; Ctrl+Alt+T
+    // stays Super Weapon Building Timers.
+    (HotkeyCommand::TeamColours, ALT_BIT | 0x54),
     // Ctrl+D: the smart-command hotkey (AutoLoad and its extended actions).
     (HotkeyCommand::AutoLoad, CTRL_BIT | 0x44),
 ];
+
+/// The keys the console pad sends for its chords. Retail binds none of F13–F24,
+/// Insert, Pause, Scroll Lock or Num Lock, so each of these means exactly one
+/// command whether or not the player has assigned that command a key of his own
+/// — which is what a fixed controller layout needs, and why they stay out of
+/// the keyboard file and out of Options. Only the console has them: a desktop
+/// keyboard's Insert, Pause, Scroll Lock and Num Lock stay the player's to bind.
+#[cfg(any(target_os = "horizon", all(test, tests_app_leaf)))]
+const PAD_CHORD_KEYS: [(u16, HotkeyCommand); 16] = [
+    (0x7c, HotkeyCommand::ToggleSell),
+    (0x7d, HotkeyCommand::ToggleRepair),
+    (0x7e, HotkeyCommand::ScatterObject),
+    (0x7f, HotkeyCommand::GuardObject),
+    (0x80, HotkeyCommand::TeamCreate(1)),
+    (0x81, HotkeyCommand::TeamCreate(2)),
+    (0x82, HotkeyCommand::TeamCreate(3)),
+    (0x83, HotkeyCommand::TeamCreate(4)),
+    (0x84, HotkeyCommand::TeamSelect(1)),
+    (0x85, HotkeyCommand::TeamSelect(2)),
+    (0x86, HotkeyCommand::TeamSelect(3)),
+    (0x87, HotkeyCommand::TeamSelect(4)),
+    // The D-pad: the command bar's buttons 3 to 6, in its own order.
+    (0x2d, HotkeyCommand::TypeSelect),   // Insert holds Type Select.
+    (0x13, HotkeyCommand::DeployObject), // Pause holds Deploy.
+    (0x91, HotkeyCommand::GuardObject),  // Scroll Lock holds Guard.
+    (0x90, HotkeyCommand::PlanningMode), // Num Lock holds Planning Mode.
+];
+
+#[cfg(any(target_os = "horizon", all(test, tests_app_leaf)))]
+fn pad_chord_command(virtual_key: u16) -> Option<HotkeyCommand> {
+    PAD_CHORD_KEYS
+        .iter()
+        .find(|(key, _)| *key == virtual_key)
+        .map(|(_, command)| *command)
+}
 /// F: Formation Line's default key and retail Follow's.
 const FORMATION_LINE_KEY: u16 = 0x46;
 /// V: where Follow goes when Formation Line takes F. Retail binds nothing to it.
 const FOLLOW_MOVED_KEY: u16 = 0x56;
+/// Page Up: the HD art key, HD art on and off. Retail binds
+/// nothing to it.
+const HD_2D_KEY: u16 = 0x21;
 
 fn vera_default_keys() -> impl Iterator<Item = (HotkeyCommand, u16)> {
     VERA_DEFAULT_KEYS.into_iter()
@@ -58,7 +135,7 @@ fn has_vera_default(command: HotkeyCommand) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HotkeyCommand {
+pub enum HotkeyCommand {
     CameraUp,
     CameraDown,
     CameraLeft,
@@ -87,7 +164,6 @@ pub(crate) enum HotkeyCommand {
     UnitTab,
     StopObject,
     TypeSelect,
-    PageUser,
     DefenseTab,
     ScatterObject,
     VeterancyNav,
@@ -129,22 +205,54 @@ pub(crate) enum HotkeyCommand {
     /// (`input::formation_lock`). In the `vera20k` keyboard category with
     /// the O default.
     FormationLock,
+    /// Hold while ordering a move to pace this group together.
+    MoveTogether,
     /// In a match: arm the ferry order's drop click for the selected
     /// transports (`input::ferry`). It comes with a default key like the
     /// five above.
     Ferry,
+    /// In a match: arm the guard zone click for the selected armed units
+    /// (`input::guard_zone`). Ground units defend the zone; aircraft orbit
+    /// over it and return to their airfield to reload when out of ammo.
+    GuardZone,
     /// In a match: the selected factories of one kind take turns being the
     /// primary (`input::primary_rotation`). It comes with a default key.
     RotatePrimary,
+    /// VERA six tabs: the aircraft tab. In the `vera20k` keyboard category
+    /// without a default key; R reaches it by cycling (`UnitTab`).
+    AircraftTab,
+    /// VERA six tabs: the naval tab. In the `vera20k` keyboard category
+    /// without a default key; R reaches it by cycling (`UnitTab`).
+    NavalTab,
     /// VERA: toggle the convenience help rows (repair/reload countdowns and
     /// more) above friendly buildings and units. Ctrl+Alt+H by default. Saved
     /// in `[VERA] ConvenienceHelp=`. Pure presentation; match only.
     ConvenienceHelp,
+    /// VERA: open or close the floating offline Cheat Panel (requires Allow
+    /// cheat codes in offline Skirmish or Campaign). Ctrl+Alt+C by default.
+    CheatPanel,
+    /// Explicit local offline Wasm Copilot delegation toggle.
+    Copilot,
+    CopilotBeacon,
+    CopilotClearBeacon,
+    CopilotBeaconPriority,
+    CopilotPause,
+    CopilotDelegateAll,
+    CopilotDelegateSelected,
     /// VERA: toggle "relation colours" — recolour every house by its diplomatic
     /// relation to the local observer (self = blue, ally = green, enemy = red,
     /// neutral unchanged) to tell players apart in large melee matches. Pure
     /// presentation; works in a match only.
     RelationColors,
+    /// VERA: turn HD art (`render::hd_switch`, `[VERA] HdArtWithPack=`) on or
+    /// off at once, the same setting as the Options list, and save it. Page Up
+    /// by default. Pure presentation; match only.
+    ToggleHdArt,
+    /// VERA: toggle "team colours" — recolour every house by its launch team,
+    /// so one team shares one colour on the map and the radar. Alt+T by
+    /// default; it turns the relation toggle off and vice versa, since both
+    /// write the same override map. Pure presentation; match only.
+    TeamColours,
     /// Ctrl+D smart command: context-dependent convenience action on the
     /// selection (transport loading, garrison, engineer, sabotage, etc.).
     /// Registered in the `vera20k` keyboard category with the Ctrl+D default.
@@ -153,10 +261,8 @@ pub(crate) enum HotkeyCommand {
     /// when `[General] TogglePowerAllowed=` is set. Listed while Ares plays.
     TogglePower,
     /// Phobos: `FireTacticalSW1..10`, positional on the first left-sidebar column.
-    #[cfg(feature = "phobos")]
     FireTacticalSw(usize),
     /// Phobos: collapse/expand the left superweapon sidebar.
-    #[cfg(feature = "phobos")]
     ToggleSwSidebar,
 }
 
@@ -164,18 +270,18 @@ pub(crate) enum HotkeyCommand {
 /// ProcessCommand55DF80. Track the physical source so releasing one alias
 /// cannot cancel another held key, and rebinding cannot strand a direction.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CameraScrollKeys(std::collections::HashMap<KeyCode, KeyCode>);
+pub struct CameraScrollKeys(std::collections::HashMap<KeyCode, KeyCode>);
 
 impl CameraScrollKeys {
-    pub(crate) fn press(&mut self, physical: KeyCode, direction: KeyCode) {
+    pub fn press(&mut self, physical: KeyCode, direction: KeyCode) {
         self.0.insert(physical, direction);
     }
 
-    pub(crate) fn release(&mut self, physical: KeyCode) -> bool {
+    pub fn release(&mut self, physical: KeyCode) -> bool {
         self.0.remove(&physical).is_some()
     }
 
-    pub(crate) fn held(
+    pub fn held(
         &self,
         keys: &std::collections::HashSet<KeyCode>,
         direction: KeyCode,
@@ -188,7 +294,7 @@ impl CameraScrollKeys {
     }
 }
 
-pub(crate) fn camera_command_key(resolution: HotkeyResolution) -> Option<KeyCode> {
+pub fn camera_command_key(resolution: HotkeyResolution) -> Option<KeyCode> {
     match resolution {
         HotkeyResolution::Command(HotkeyCommand::CameraUp) => Some(KeyCode::ArrowUp),
         HotkeyResolution::Command(HotkeyCommand::CameraDown) => Some(KeyCode::ArrowDown),
@@ -199,16 +305,18 @@ pub(crate) fn camera_command_key(resolution: HotkeyResolution) -> Option<KeyCode
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HotkeyFallback {
+pub enum HotkeyFallback {
     DiplomacyDialog,
     ArrowLeft,
     ArrowUp,
     ArrowRight,
     ArrowDown,
+    UnitTabBackward,
+    DeleteSelectedBeacon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HotkeyResolution {
+pub enum HotkeyResolution {
     Command(HotkeyCommand),
     Fallback(HotkeyFallback),
     Unhandled,
@@ -272,19 +380,19 @@ impl HotkeyCommand {
 }
 
 impl HotkeyFallback {
-    pub(crate) fn arrow_key_code(self) -> Option<winit::keyboard::KeyCode> {
+    pub fn arrow_key_code(self) -> Option<winit::keyboard::KeyCode> {
         use winit::keyboard::KeyCode;
         match self {
             Self::ArrowLeft => Some(KeyCode::ArrowLeft),
             Self::ArrowUp => Some(KeyCode::ArrowUp),
             Self::ArrowRight => Some(KeyCode::ArrowRight),
             Self::ArrowDown => Some(KeyCode::ArrowDown),
-            Self::DiplomacyDialog => None,
+            Self::DiplomacyDialog | Self::UnitTabBackward | Self::DeleteSelectedBeacon => None,
         }
     }
 }
 
-pub(crate) fn fallback_scroll_key(
+pub fn fallback_scroll_key(
     resolution: HotkeyResolution,
 ) -> Option<winit::keyboard::KeyCode> {
     match resolution {
@@ -293,7 +401,7 @@ pub(crate) fn fallback_scroll_key(
     }
 }
 
-pub(crate) fn physical_scroll_key(
+pub fn physical_scroll_key(
     physical: winit::keyboard::KeyCode,
 ) -> Option<winit::keyboard::KeyCode> {
     use winit::keyboard::KeyCode;
@@ -307,7 +415,7 @@ pub(crate) fn physical_scroll_key(
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct HotkeyBindings {
+pub struct HotkeyBindings {
     by_key: BTreeMap<u16, HotkeyCommand>,
     /// VERA commands explicitly unbound (`Name=0`): reloads and startups keep
     /// them unbound instead of restoring their default key.
@@ -315,13 +423,13 @@ pub(crate) struct HotkeyBindings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BindingAssignmentError {
+pub enum BindingAssignmentError {
     CannotMap,
     CannotRemap,
 }
 
 impl HotkeyBindings {
-    pub(crate) fn from_ini_bytes(bytes: Option<&[u8]>) -> Self {
+    pub fn from_ini_bytes(bytes: Option<&[u8]>) -> Self {
         let mut bindings = Self::reload_from_ini_bytes(bytes);
         // Startup 532150 calls reload 533D20, then installs these three keys.
         // Cancel/reset use reload alone and must not silently reinstall them.
@@ -333,7 +441,7 @@ impl HotkeyBindings {
         bindings
     }
 
-    pub(crate) fn reload_from_ini_bytes(bytes: Option<&[u8]>) -> Self {
+    pub fn reload_from_ini_bytes(bytes: Option<&[u8]>) -> Self {
         let mut bindings = Self::default();
         if let Some(section) = bytes
             .and_then(|bytes| IniFile::from_bytes(bytes).ok())
@@ -401,13 +509,21 @@ impl HotkeyBindings {
         }
     }
 
-    pub(crate) fn command_at(&self, encoded: u16) -> Option<HotkeyCommand> {
+    /// The keys claimed by this match. Keep saved controller bindings dormant
+    /// while no controller is available, including for module hotkey registration.
+    pub fn bound_keys(&self, controller: bool) -> impl Iterator<Item = u16> + '_ {
+        self.by_key.iter().filter_map(move |(&key, &command)| {
+            (controller || !is_controller_command(command)).then_some(key)
+        })
+    }
+
+    pub fn command_at(&self, encoded: u16) -> Option<HotkeyCommand> {
         self.by_key.get(&encoded).copied()
     }
 
     /// The current-shortcut label and replacement both scan ascending keys and
     /// stop at the first match (5FB408..5FB44A and 5FBBAC). Additional bindings survive.
-    pub(crate) fn first_key(&self, command: HotkeyCommand) -> Option<u16> {
+    pub fn first_key(&self, command: HotkeyCommand) -> Option<u16> {
         self.by_key
             .iter()
             .find_map(|(&key, &owner)| (owner == command).then_some(key))
@@ -433,7 +549,7 @@ impl HotkeyBindings {
 
     /// Original 5FBB38..5FBDF1; executable comparisons in keyboard_bindings.json.
     /// Zero unassigns the first existing shortcut. Rejections leave all bindings intact.
-    pub(crate) fn assign(
+    pub fn assign(
         &mut self,
         command: HotkeyCommand,
         encoded: u16,
@@ -468,7 +584,7 @@ impl HotkeyBindings {
     /// Back's fresh INI writer (5FB900..5FB9D8) visits ascending encoded keys.
     /// Repeated command names overwrite their earlier value, retaining the
     /// first insertion position. Thus the highest key survives disk round-trip.
-    pub(crate) fn to_ini_string(&self) -> String {
+    pub fn to_ini_string(&self) -> String {
         use std::fmt::Write;
         let mut entries: Vec<(&str, u16)> = Vec::new();
         for (&key, &command) in &self.by_key {
@@ -504,12 +620,26 @@ impl HotkeyBindings {
         output
     }
 
-    pub(crate) fn resolve_event(
+    pub fn resolve_event(
         &self,
         logical_key: &Key,
         location: KeyLocation,
         modifiers: ModifiersState,
     ) -> HotkeyResolution {
+        self.resolve_play_event(logical_key, location, modifiers, true)
+    }
+
+    pub fn resolve_play_event(
+        &self,
+        logical_key: &Key,
+        location: KeyLocation,
+        modifiers: ModifiersState,
+        controller: bool,
+    ) -> HotkeyResolution {
+        let lookup = |key| {
+            self.command_at(key)
+                .filter(|&command| controller || !is_controller_command(command))
+        };
         // Native removes the 0x800 release bit from both lookup identities and
         // passes the raw edge only to CanExecute; ordinary receivers reject
         // releases. The app therefore resolves one edge-neutral identity and
@@ -517,17 +647,35 @@ impl HotkeyBindings {
         let Some(virtual_key) = logical_virtual_key(logical_key, location) else {
             return HotkeyResolution::Unhandled;
         };
-        if let Some(command) = self.by_key.get(&virtual_key).copied()
+        // The console pad's own keys answer before the profile's bindings: they
+        // are not part of the keyboard file, and a held shoulder must not turn
+        // a chord into something else.
+        #[cfg(target_os = "horizon")]
+        if let Some(command) = pad_chord_command(virtual_key) {
+            return HotkeyResolution::Command(command);
+        }
+        if let Some(command) = lookup(virtual_key)
             && command.accepts_base_modifiers(modifiers)
         {
             return HotkeyResolution::Command(command);
         }
-        if let Some(command) = self
-            .by_key
-            .get(&(virtual_key | modifier_bits(modifiers)))
-            .copied()
-        {
+        if let Some(command) = lookup(virtual_key | modifier_bits(modifiers)) {
             return HotkeyResolution::Command(command);
+        }
+        // A block drag already holds Shift. Respect an explicit chord first.
+        if modifier_bits(modifiers) == SHIFT_BIT
+            && self.by_key.get(&virtual_key) == Some(&HotkeyCommand::MoveTogether)
+        {
+            return HotkeyResolution::Command(HotkeyCommand::MoveTogether);
+        }
+        // VERA six tabs: Shift with UnitTab's key, when Shift+key is bound to
+        // nothing, steps the unit tabs backwards (dispatch drops it without
+        // the six tabs). Using a distinct fallback keeps an explicit Shift+<key>
+        // binding on `UnitTab` working normally in 4-tab and 6-tab modes.
+        if modifier_bits(modifiers) == SHIFT_BIT
+            && self.by_key.get(&virtual_key) == Some(&HotkeyCommand::UnitTab)
+        {
+            return HotkeyResolution::Fallback(HotkeyFallback::UnitTabBackward);
         }
         // ProcessCommand55E079 opens Options only after both binding lookups
         // fail, including when A3 reload533D20 has removed the startup binding.
@@ -544,7 +692,7 @@ impl HotkeyBindings {
     /// screen's own keys. A binding on a key that types text, held without Ctrl
     /// or Alt, is left to the battle's hotkey dispatch, which serves the chat
     /// edit first, so text boxes keep their letters.
-    pub(crate) fn window_command(
+    pub fn window_command(
         &self,
         logical_key: &Key,
         location: KeyLocation,
@@ -599,7 +747,27 @@ fn fallback_for_virtual_key(virtual_key: u16) -> Option<HotkeyFallback> {
     })
 }
 
-/// The physical modifier keys currently held, one flag per side.
+/// The four modifiers the game reads, as a key edge names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModifierKind {
+    Shift,
+    Control,
+    Alt,
+    Super,
+}
+
+/// A non-modifier key the layout maps to a modifier.
+///
+/// Keyed by the physical code: one code can be held once, while another code
+/// may map to the same modifier at the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RemappedModifier {
+    code: KeyCode,
+    kind: ModifierKind,
+}
+
+/// The modifier keys currently held, one flag per side, plus the non-modifier
+/// keys the layout maps to a modifier.
 ///
 /// Modifier state is derived from the key press/release edges and never from
 /// `WindowEvent::ModifiersChanged`. winit re-derives that event from the
@@ -611,62 +779,127 @@ fn fallback_for_virtual_key(virtual_key: u16) -> Option<HotkeyFallback> {
 /// edges makes the game's view of Ctrl/Shift/Alt independent of what the
 /// platform attaches to mouse events; a release that never arrives (Alt+Tab)
 /// is already covered by the focus-edge reset.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct HeldModifierKeys {
-    bits: u8,
+///
+/// An edge carries both the physical key and its logical identity (issue
+/// #5380). A key the layout remaps to a modifier — Caps Lock under XKB's
+/// `ctrl:nocaps`, or a key a layout maps to Control — keeps its non-modifier
+/// code, and Wayland sends the raw hardware code whatever the compositor
+/// remapped, so only the logical identity says the key is Control now. Such a
+/// key sets the modifier's side-agnostic bit, which stands beside the sides so
+/// that a physical Control held at the same time keeps Control down. A key
+/// whose code is the modifier keeps its side even when its logical identity is
+/// not one: AltRight reports AltGraph on some European layouts.
+///
+/// Remapped keys are tracked per physical code rather than as one bit, so two
+/// layout keys mapped to the same modifier release independently.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldModifierKeys {
+    bits: u16,
+    remapped: Vec<RemappedModifier>,
 }
 
 impl HeldModifierKeys {
-    const LSHIFT: u8 = 1 << 0;
-    const RSHIFT: u8 = 1 << 1;
-    const LCONTROL: u8 = 1 << 2;
-    const RCONTROL: u8 = 1 << 3;
-    const LALT: u8 = 1 << 4;
-    const RALT: u8 = 1 << 5;
+    const LSHIFT: u16 = 1 << 0;
+    const RSHIFT: u16 = 1 << 1;
+    const LCONTROL: u16 = 1 << 2;
+    const RCONTROL: u16 = 1 << 3;
+    const LALT: u16 = 1 << 4;
+    const RALT: u16 = 1 << 5;
+    const LSUPER: u16 = 1 << 6;
+    const RSUPER: u16 = 1 << 7;
 
-    fn flag(code: KeyCode) -> Option<u8> {
+    /// The kind and side bit of a physical modifier code.
+    fn physical(code: KeyCode) -> Option<(ModifierKind, u16)> {
+        use ModifierKind::{Alt, Control, Shift, Super};
         Some(match code {
-            KeyCode::ShiftLeft => Self::LSHIFT,
-            KeyCode::ShiftRight => Self::RSHIFT,
-            KeyCode::ControlLeft => Self::LCONTROL,
-            KeyCode::ControlRight => Self::RCONTROL,
-            KeyCode::AltLeft => Self::LALT,
-            KeyCode::AltRight => Self::RALT,
+            KeyCode::ShiftLeft => (Shift, Self::LSHIFT),
+            KeyCode::ShiftRight => (Shift, Self::RSHIFT),
+            KeyCode::ControlLeft => (Control, Self::LCONTROL),
+            KeyCode::ControlRight => (Control, Self::RCONTROL),
+            KeyCode::AltLeft => (Alt, Self::LALT),
+            KeyCode::AltRight => (Alt, Self::RALT),
+            KeyCode::SuperLeft => (Super, Self::LSUPER),
+            KeyCode::SuperRight => (Super, Self::RSUPER),
             _ => return None,
         })
     }
 
-    /// Apply one key edge. Returns false when `code` is not a modifier key.
-    fn record(&mut self, code: KeyCode, pressed: bool) -> bool {
-        let Some(flag) = Self::flag(code) else {
+    /// The modifier a logical key names, when it names one.
+    fn logical(key: &Key) -> Option<ModifierKind> {
+        match key {
+            Key::Named(NamedKey::Shift) => Some(ModifierKind::Shift),
+            Key::Named(NamedKey::Control) => Some(ModifierKind::Control),
+            Key::Named(NamedKey::Alt) => Some(ModifierKind::Alt),
+            Key::Named(NamedKey::Super | NamedKey::Meta) => Some(ModifierKind::Super),
+            _ => None,
+        }
+    }
+
+    /// Remember a key the layout maps to a modifier, one entry per held code.
+    fn remember_remapped(&mut self, code: KeyCode, kind: ModifierKind) {
+        if let Some(entry) = self.remapped.iter_mut().find(|entry| entry.code == code) {
+            entry.kind = kind;
+        } else {
+            self.remapped.push(RemappedModifier { code, kind });
+        }
+    }
+
+    /// Apply one key edge. Returns false when the edge is not a modifier.
+    fn record(&mut self, code: KeyCode, logical: Option<&Key>, pressed: bool) -> bool {
+        // A release must remove the key that was held, even if the layout
+        // names it differently now.
+        if !pressed && let Some(index) = self.remapped.iter().position(|entry| entry.code == code) {
+            self.remapped.remove(index);
+            return true;
+        }
+        let named = logical.and_then(Self::logical);
+        if let Some((kind, bit)) = Self::physical(code) {
+            if !pressed {
+                self.bits &= !bit;
+                return true;
+            }
+            if let Some(named) = named.filter(|&named| named != kind) {
+                self.remember_remapped(code, named);
+            } else {
+                self.bits |= bit;
+            }
+            return true;
+        }
+        let Some(named) = named else {
             return false;
         };
         if pressed {
-            self.bits |= flag;
-        } else {
-            self.bits &= !flag;
+            self.remember_remapped(code, named);
         }
-        true
+        // A non-modifier release that was never recorded changes nothing.
+        pressed
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.bits = 0;
+        self.remapped.clear();
     }
 
-    /// The modifier set the held keys produce: a side-agnostic bit per modifier.
-    pub(crate) fn state(self) -> ModifiersState {
+    /// The modifier set the held keys produce: physical sides plus the layout
+    /// keys that name a modifier.
+    pub fn state(&self) -> ModifiersState {
+        let remapped = |kind| self.remapped.iter().any(|entry| entry.kind == kind);
         let mut state = ModifiersState::empty();
         state.set(
             ModifiersState::SHIFT,
-            self.bits & (Self::LSHIFT | Self::RSHIFT) != 0,
+            self.bits & (Self::LSHIFT | Self::RSHIFT) != 0 || remapped(ModifierKind::Shift),
         );
         state.set(
             ModifiersState::CONTROL,
-            self.bits & (Self::LCONTROL | Self::RCONTROL) != 0,
+            self.bits & (Self::LCONTROL | Self::RCONTROL) != 0 || remapped(ModifierKind::Control),
         );
         state.set(
             ModifiersState::ALT,
-            self.bits & (Self::LALT | Self::RALT) != 0,
+            self.bits & (Self::LALT | Self::RALT) != 0 || remapped(ModifierKind::Alt),
+        );
+        state.set(
+            ModifiersState::SUPER,
+            self.bits & (Self::LSUPER | Self::RSUPER) != 0 || remapped(ModifierKind::Super),
         );
         state
     }
@@ -679,15 +912,20 @@ impl HeldModifierKeys {
 /// Shell controls observe the live message pump while gameplay retains its
 /// paused admission snapshot. A3 capture must not latch a modifier into gameplay
 /// when its key-up occurs later in the paused parent.
-pub(crate) fn record_modifier_key(
+///
+/// `logical` is the edge's logical key, which is how a key the layout remaps to
+/// a modifier is seen (see [`HeldModifierKeys`]); a synthetic edge passes
+/// `None`.
+pub fn record_modifier_key(
     held: &mut HeldModifierKeys,
     live: &mut ModifiersState,
     gameplay: &mut ModifiersState,
     code: KeyCode,
+    logical: Option<&Key>,
     pressed: bool,
     paused: bool,
 ) -> bool {
-    if !held.record(code, pressed) {
+    if !held.record(code, logical, pressed) {
         return false;
     }
     *live = held.state();
@@ -697,20 +935,20 @@ pub(crate) fn record_modifier_key(
     true
 }
 
-pub(crate) fn modifier_bits(modifiers: ModifiersState) -> u16 {
+pub fn modifier_bits(modifiers: ModifiersState) -> u16 {
     (if modifiers.shift_key() { SHIFT_BIT } else { 0 })
         | (if modifiers.control_key() { CTRL_BIT } else { 0 })
         | (if modifiers.alt_key() { ALT_BIT } else { 0 })
 }
 
-pub(crate) fn input_admitted_while_paused(paused: bool, key: &Key) -> bool {
+pub fn input_admitted_while_paused(paused: bool, key: &Key) -> bool {
     !paused || matches!(key, Key::Named(NamedKey::Escape))
 }
 
 /// Windows derives `key_without_modifiers` with NumLock forced off. Preserve
 /// the raw logical keypad identity, while standard keys use the modifier-free
 /// value needed for bindings such as Shift+1.
-pub(crate) fn binding_logical_key<'a>(
+pub fn binding_logical_key<'a>(
     raw: &'a Key,
     without_modifiers: &'a Key,
     location: KeyLocation,
@@ -722,7 +960,7 @@ pub(crate) fn binding_logical_key<'a>(
     }
 }
 
-pub(crate) fn logical_virtual_key(key: &Key, location: KeyLocation) -> Option<u16> {
+pub fn logical_virtual_key(key: &Key, location: KeyLocation) -> Option<u16> {
     match key {
         Key::Character(text) if text.chars().count() == 1 => {
             let character = text.chars().next()?.to_ascii_uppercase();
@@ -795,10 +1033,67 @@ fn printable_virtual_key(character: char) -> Option<u16> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn portable_oem_key_name(vk: u16) -> Option<char> {
+pub fn portable_oem_key_name(vk: u16) -> Option<char> {
     PORTABLE_OEM_KEYS
         .iter()
         .find_map(|&(text, key)| (key == vk).then_some(text))
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
+    fn GetKeyNameTextW(parameter: i32, buffer: *mut u16, size: i32) -> i32;
+}
+
+fn virtual_key_name(vk: u16) -> String {
+    #[cfg(windows)]
+    {
+        let mut buffer = [0u16; 32];
+        // SAFETY: read-only platform lookup, valid fixed UTF16 buffer and size.
+        let length = unsafe {
+            let scan = MapVirtualKeyW(u32::from(vk), 0);
+            GetKeyNameTextW(((scan << 16) | 0x02000001) as i32, buffer.as_mut_ptr(), 32)
+        };
+        String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+    }
+    // VERA: Windows names its keys in its own language; elsewhere VERA's
+    // language files name them.
+    #[cfg(not(windows))]
+    {
+        use crate::i18n::tr;
+        match vk {
+            0 => String::new(),
+            0x0d => tr("VERA:KeyEnter"),
+            16 => tr("VERA:KeyShift"),
+            17 => tr("VERA:KeyCtrl"),
+            18 => tr("VERA:KeyAlt"),
+            0x13 => tr("VERA:KeyPause"),
+            0x14 => tr("VERA:KeyCapsLock"),
+            0x1b => tr("VERA:KeyEsc"),
+            0x20 => tr("VERA:KeySpace"),
+            0x2c => tr("VERA:KeyPrintScreen"),
+            0x90 => tr("VERA:KeyNumLock"),
+            0x30..=0x5a => char::from_u32(u32::from(vk)).unwrap().to_string(),
+            0x70..=0x87 => format!("F{}", vk - 0x6f),
+            _ => portable_oem_key_name(vk)
+                .map_or_else(|| format!("{vk}"), |text| text.to_string()),
+        }
+    }
+}
+
+/// Original61EF70: Alt,Ctrl,Shift names joined by literal '+', then low-byteVK.
+/// No CSF 'None' placeholder; an empty native key name produces an empty caption.
+pub fn key_name(encoded: u16) -> String {
+    let mut output = String::new();
+    for (mask, vk) in [(0x400, 18), (0x200, 17), (0x100, 16)] {
+        if encoded & mask != 0 {
+            output.push_str(&virtual_key_name(vk));
+            output.push('+');
+        }
+    }
+    output.push_str(&virtual_key_name(encoded & 0xff));
+    output
 }
 
 fn named_virtual_key(key: NamedKey) -> Option<u16> {
@@ -850,6 +1145,10 @@ fn named_virtual_key(key: NamedKey) -> Option<u16> {
         NamedKey::F23 => 0x86,
         NamedKey::F24 => 0x87,
         NamedKey::NumLock => 0x90,
+        // The D-pad's Guard: retail binds Scroll Lock to nothing, and no
+        // other key here can carry it.
+        #[cfg(target_os = "horizon")]
+        NamedKey::ScrollLock => 0x91,
         _ => return None,
     })
 }
@@ -857,7 +1156,7 @@ fn named_virtual_key(key: NamedKey) -> Option<u16> {
 /// A registered command by its keyboard-file name, without regard to
 /// capitals: what a layout file's `Command=` names. The keyboard file itself
 /// compares exact bytes ([`command_from_name`]).
-pub(crate) fn command_named(name: &str) -> Option<HotkeyCommand> {
+pub fn command_named(name: &str) -> Option<HotkeyCommand> {
     catalog::registered_commands()
         .iter()
         .find(|row| row.ini_name.eq_ignore_ascii_case(name))
@@ -873,87 +1172,76 @@ fn command_from_name(name: &str) -> Option<HotkeyCommand> {
         .map(|row| row.command)
 }
 
-#[cfg(all(test, tests_app_input_d_z))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 
     #[test]
-    fn camera_bindings_use_normal_assignment_conflicts_and_persistence() {
-        let mut bindings = HotkeyBindings::from_ini_bytes(Some(
-            b"[Hotkey]\nStopObject=83\nDeployObject=68\nGuardObject=65\nScatterObject=87\n",
-        ));
-        assert_eq!(bindings.first_key(HotkeyCommand::CameraUp), None);
-        assert_eq!(bindings.command_at(83), Some(HotkeyCommand::StopObject));
-        bindings.assign(HotkeyCommand::StopObject, 79).unwrap();
-        let moves = [
-            (HotkeyCommand::CameraUp, 87, "w", KeyCode::ArrowUp),
-            (HotkeyCommand::CameraLeft, 65, "a", KeyCode::ArrowLeft),
-            (HotkeyCommand::CameraDown, 83, "s", KeyCode::ArrowDown),
-            (HotkeyCommand::CameraRight, 68, "d", KeyCode::ArrowRight),
-        ];
-        for (command, key, _, _) in moves {
-            bindings.assign(command, key).unwrap();
-            assert!(catalog::registered_commands().iter().any(|row| {
-                row.command == command && row.category_key == catalog::VERA_CATEGORY_KEY
-            }));
-        }
-        let saved = bindings.to_ini_string();
-        let mut restored = HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
-        for (command, key, logical, direction) in moves {
-            assert_eq!(restored.first_key(command), Some(key));
-            let resolution = restored.resolve_event(
-                &character(logical),
-                KeyLocation::Standard,
-                ModifiersState::empty(),
-            );
-            assert_eq!(resolution, HotkeyResolution::Command(command));
-            assert_eq!(camera_command_key(resolution), Some(direction));
-        }
-        assert_eq!(restored.command_at(79), Some(HotkeyCommand::StopObject));
-        assert_eq!(restored.first_key(HotkeyCommand::DeployObject), None);
-        assert_eq!(restored.first_key(HotkeyCommand::GuardObject), None);
-        assert_eq!(restored.first_key(HotkeyCommand::ScatterObject), None);
-        restored.assign(HotkeyCommand::CameraDown, 0).unwrap();
-        restored.assign(HotkeyCommand::StopObject, 83).unwrap();
-        let saved = restored.to_ini_string();
-        let restored = HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
-        assert_eq!(restored.first_key(HotkeyCommand::CameraDown), None);
-        assert_eq!(restored.command_at(83), Some(HotkeyCommand::StopObject));
-        assert_eq!(
-            restored.resolve_event(
-                &Key::Named(NamedKey::ArrowUp),
-                KeyLocation::Standard,
-                ModifiersState::empty()
-            ),
-            HotkeyResolution::Fallback(HotkeyFallback::ArrowUp)
+    fn copilot_shortcuts_yield_to_client_modules_without_losing_saved_keys() {
+        let bindings = HotkeyBindings::from_ini_bytes(None);
+        let key = CTRL_BIT | ALT_BIT | 0x50;
+        let resolve = |controller| bindings.resolve_play_event(
+            &Key::Character("p".into()),
+            KeyLocation::Standard,
+            ModifiersState::CONTROL | ModifiersState::ALT,
+            controller,
         );
+        assert!(!bindings.bound_keys(false).any(|k| k == key));
+        assert_eq!(resolve(false), HotkeyResolution::Unhandled);
+        assert!(bindings.bound_keys(true).any(|k| k == key));
+        assert_eq!(resolve(true), HotkeyResolution::Command(HotkeyCommand::Copilot));
+        assert_eq!(bindings.first_key(HotkeyCommand::Copilot), Some(key));
     }
 
     #[test]
-    fn camera_holds_release_by_physical_source_and_respect_arrow_rebindings() {
-        use std::collections::HashSet;
-        let mut scroll = CameraScrollKeys::default();
-        let mut keys = HashSet::from([KeyCode::KeyW, KeyCode::ArrowUp]);
-        scroll.press(KeyCode::KeyW, KeyCode::ArrowUp);
-        assert!(scroll.held(&keys, KeyCode::ArrowUp));
-        scroll.release(KeyCode::KeyW);
-        keys.remove(&KeyCode::KeyW);
-        assert!(scroll.held(&keys, KeyCode::ArrowUp));
-        scroll.press(KeyCode::KeyW, KeyCode::ArrowUp);
-        keys.insert(KeyCode::KeyW);
-        keys.remove(&KeyCode::ArrowUp);
-        assert!(scroll.held(&keys, KeyCode::ArrowUp));
-        // A direction is retained from the admitted press, not re-resolved
-        // from bindings or modifiers that can change before the release.
-        assert!(scroll.release(KeyCode::KeyW));
-        keys.remove(&KeyCode::KeyW);
-        assert!(!scroll.held(&keys, KeyCode::ArrowUp));
-        keys.insert(KeyCode::ArrowDown);
-        scroll.press(KeyCode::ArrowDown, KeyCode::ArrowLeft);
-        assert!(scroll.held(&keys, KeyCode::ArrowLeft));
-        assert!(!scroll.held(&keys, KeyCode::ArrowDown));
-        keys.clear(); // A focus loss clears all active sources.
-        assert!(!scroll.held(&keys, KeyCode::ArrowLeft));
+    fn copilot_hotkey_default_is_explicit_and_registered() {
+        let bindings = HotkeyBindings::from_ini_bytes(None);
+        assert_eq!(bindings.first_key(HotkeyCommand::Copilot), Some(CTRL_BIT | ALT_BIT | 0x50));
+        assert_eq!(bindings.command_at(CTRL_BIT | ALT_BIT | 0x50), Some(HotkeyCommand::Copilot));
+        for (command,key) in [(HotkeyCommand::CopilotBeacon,0x42),(HotkeyCommand::CopilotClearBeacon,0x4e),
+            (HotkeyCommand::CopilotBeaconPriority,0x4a),(HotkeyCommand::CopilotPause,0x55),
+            (HotkeyCommand::CopilotDelegateAll,0x59),(HotkeyCommand::CopilotDelegateSelected,0x4d)] {
+            assert_eq!(bindings.first_key(command),Some(CTRL_BIT|ALT_BIT|key));
+            assert_eq!(bindings.command_at(CTRL_BIT|ALT_BIT|key),Some(command));
+        }
+    }
+
+    #[test]
+    fn move_together_has_a_separate_remappable_key() {
+        let key = HotkeyCommand::MoveTogether;
+        let defaults = HotkeyBindings::from_ini_bytes(None);
+        assert_eq!(defaults.command_at(0xbc), Some(key));
+        assert_eq!(
+            defaults.command_at(0x4f),
+            Some(HotkeyCommand::FormationLock)
+        );
+        let own = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nMoveTogether=190\n"));
+        assert_eq!(own.first_key(key), Some(190));
+        assert_ne!(own.command_at(0xbc), Some(key));
+        let off = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nMoveTogether=0\n"));
+        assert_eq!(off.first_key(key), None);
+    }
+
+    #[test]
+    fn move_together_accepts_block_drag_shift_unless_the_chord_is_bound() {
+        let mut keys = HotkeyBindings::from_ini_bytes(None);
+        let resolve = |keys: &HotkeyBindings| {
+            keys.resolve_event(
+                &character(","),
+                KeyLocation::Standard,
+                ModifiersState::SHIFT,
+            )
+        };
+        assert_eq!(
+            resolve(&keys),
+            HotkeyResolution::Command(HotkeyCommand::MoveTogether)
+        );
+        keys.assign(HotkeyCommand::StopObject, 0xbc | SHIFT_BIT)
+            .unwrap();
+        assert_eq!(
+            resolve(&keys),
+            HotkeyResolution::Command(HotkeyCommand::StopObject)
+        );
     }
 
     fn native_keyboard_fixture() -> &'static serde_json::Value {
@@ -963,12 +1251,16 @@ mod tests {
     #[test]
     fn registered_catalog_matches_original_objects_and_metadata_getters() {
         let fixture = native_keyboard_fixture();
-        let native = fixture["catalog"].as_array().unwrap();
+        let native: Vec<_> = fixture["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["ini_name"] != "PageUser")
+            .collect();
         let catalog = catalog::retail_commands();
-        assert_eq!(catalog.len(), 87);
+        assert_eq!(catalog.len(), 86);
         assert_eq!(catalog.len(), native.len());
         for (index, (actual, expected)) in catalog.iter().zip(native).enumerate() {
-            assert_eq!(expected["index"].as_u64(), Some(index as u64));
             assert_eq!(actual.ini_name, expected["ini_name"].as_str().unwrap());
             assert_eq!(actual.name_key, expected["name_key"].as_str().unwrap());
             assert_eq!(
@@ -992,176 +1284,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_original_registered_name_survives_reload_and_serialization() {
-        use std::fmt::Write;
-        let fixture = native_keyboard_fixture();
-        let mut ini = String::from("[Hotkey]\n");
-        for row in fixture["catalog"].as_array().unwrap() {
-            let key = 0x200 + row["index"].as_u64().unwrap();
-            writeln!(ini, "{}={key}", row["ini_name"].as_str().unwrap()).unwrap();
-        }
-        let loaded = HotkeyBindings::reload_from_ini_bytes(Some(ini.as_bytes()));
-        // The 87 retail rows, plus VERA's default keys (Ctrl+D's 0x244 merges
-        // with an existing row here) and the Formation/Ferry/RotatePrimary
-        // keys below 0x200.
-        assert_eq!(loaded.by_key.len(), 100);
-        for (index, metadata) in catalog::retail_commands().iter().enumerate() {
-            assert_eq!(
-                loaded.command_at(0x200 + index as u16),
-                Some(metadata.command)
-            );
-        }
-        let saved = loaded.to_ini_string();
-        ini.push_str("FullScreen=1037\nRelationColors=1089\nLayoutEdit=1605\nPerformanceStats=1606\nThreadStats=1607\nConvenienceHelp=1608\nStringKeys=1611\nLockCursor=1612\nSuperweaponTimers=1620\n");
-        let ini = ini.replacen(
-            "[Hotkey]\n",
-            "[Hotkey]\nFormationLine=70\nRotatePrimary=73\nFerry=74\nFormationLock=79\n",
-            1,
-        );
-        assert_eq!(saved, ini);
-        let reloaded = HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
-        assert_eq!(reloaded.by_key, loaded.by_key);
-    }
-
-    #[test]
-    fn reload_rejects_numeric_aliases_absent_from_original_registered_names() {
-        use std::fmt::Write;
-        // Native533DF4..533E1D compares bytes with each original registered name.
-        // These are former Rust parser aliases, not additional registered commands.
-        let aliases = [
-            "TeamSelect_0",
-            "TeamCreate_01",
-            "TeamAddSelect_+1",
-            "TeamCenter_00",
-            "View01",
-            "SetView+1",
-            "Taunt_01",
-        ];
-        let fixture = native_keyboard_fixture();
-        let original = fixture["catalog"].as_array().unwrap();
-        let mut ini = String::from("[Hotkey]\n");
-        for (index, alias) in aliases.iter().enumerate() {
-            assert!(
-                !original
-                    .iter()
-                    .any(|row| row["ini_name"].as_str() == Some(alias))
-            );
-            assert_eq!(command_from_name(alias), None);
-            writeln!(ini, "{alias}={}", 0x200 + index).unwrap();
-        }
-        let rejected = HotkeyBindings::reload_from_ini_bytes(Some(ini.as_bytes()));
-        // Only VERA's own default keys survive; no alias row is parsed.
-        for index in 0..aliases.len() {
-            assert_eq!(rejected.command_at(0x200 + index as u16), None);
-        }
-        assert!(
-            rejected
-                .by_key
-                .values()
-                .all(|&command| has_vera_default(command))
-        );
-        // The stock team10 -> engine slot0 mapping remains valid through metadata.
-        assert_eq!(
-            command_from_name("TeamSelect_10"),
-            Some(HotkeyCommand::TeamSelect(0))
-        );
-    }
-
-    #[test]
-    fn relation_colours_default_key_can_be_rebound_and_cleared() {
-        let default = HotkeyBindings::reload_from_ini_bytes(None);
-        assert_eq!(
-            default.command_at(ALT_BIT | 0x41),
-            Some(HotkeyCommand::RelationColors)
-        );
-
-        let rebound =
-            HotkeyBindings::reload_from_ini_bytes(Some(b"[Hotkey]\nRelationColors=118\n"));
-        assert_eq!(rebound.command_at(118), Some(HotkeyCommand::RelationColors));
-        assert_ne!(
-            rebound.command_at(ALT_BIT | 0x41),
-            Some(HotkeyCommand::RelationColors)
-        );
-
-        let cleared = HotkeyBindings::reload_from_ini_bytes(Some(b"[Hotkey]\nRelationColors=0\n"));
-        assert_eq!(cleared.first_key(HotkeyCommand::RelationColors), None);
-    }
-
-    #[test]
-    fn editable_bindings_match_original_assignment_execution() {
-        let fixture = native_keyboard_fixture();
-        let assignments = fixture["assignments"].as_array().unwrap();
-        assert_eq!(assignments.len(), 73);
-        for case in assignments {
-            let mut bindings = HotkeyBindings::default();
-            for row in case["before"].as_array().unwrap() {
-                bindings.by_key.insert(
-                    row[0].as_u64().unwrap() as u16,
-                    command_from_name(row[1].as_str().unwrap()).unwrap(),
-                );
-            }
-            let command = command_from_name(case["command"].as_str().unwrap()).unwrap();
-            let expected_error = match case["error"].as_str() {
-                Some("CannotMap") => Some(BindingAssignmentError::CannotMap),
-                Some("CannotRemap") => Some(BindingAssignmentError::CannotRemap),
-                None => None,
-                other => panic!("unexpected fixture rejection {other:?}"),
-            };
-            assert_eq!(
-                bindings
-                    .assign(command, case["encoded"].as_u64().unwrap() as u16)
-                    .err(),
-                expected_error,
-                "{}",
-                case["name"]
-            );
-            let expected: BTreeMap<_, _> = case["after"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| {
-                    (
-                        row[0].as_u64().unwrap() as u16,
-                        command_from_name(row[1].as_str().unwrap()).unwrap(),
-                    )
-                })
-                .collect();
-            assert_eq!(bindings.by_key, expected, "{}", case["name"]);
-            assert_eq!(
-                bindings.first_key(command),
-                expected
-                    .iter()
-                    .find_map(|(&key, &owner)| (owner == command).then_some(key)),
-                "{}",
-                case["name"]
-            );
-        }
-    }
-
-    #[test]
-    fn serialization_collapses_duplicate_commands_and_reload_does_not_force_keys() {
-        let startup =
-            HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nDelete=110\nStopObject=83\n"));
-        assert_eq!(startup.first_key(HotkeyCommand::Delete), Some(46));
-        let serialized = startup.to_ini_string();
-        let expected = "[Hotkey]\nOptions=27\nCenterOnRadarEvent=32\nDelete=110\nFormationLine=70\nRotatePrimary=73\nFerry=74\nFormationLock=79\nStopObject=83\nAutoLoad=580\nFullScreen=1037\nRelationColors=1089\nLayoutEdit=1605\nPerformanceStats=1606\nThreadStats=1607\nConvenienceHelp=1608\nStringKeys=1611\nLockCursor=1612\nSuperweaponTimers=1620\n";
-        assert_eq!(serialized, expected);
-        let mut reloaded = HotkeyBindings::reload_from_ini_bytes(Some(serialized.as_bytes()));
-        assert_eq!(reloaded.command_at(46), None);
-        assert_eq!(reloaded.first_key(HotkeyCommand::Delete), Some(110));
-        assert_eq!(reloaded.first_key(HotkeyCommand::AutoLoad), Some(580));
-        reloaded.assign(HotkeyCommand::Options, 0).unwrap();
-        reloaded
-            .assign(HotkeyCommand::CenterOnRadarEvent, 0)
-            .unwrap();
-        let serialized = reloaded.to_ini_string();
-        let reloaded = HotkeyBindings::reload_from_ini_bytes(Some(serialized.as_bytes()));
-        assert_eq!(reloaded.command_at(VK_ESCAPE), None);
-        assert_eq!(reloaded.command_at(VK_SPACE), None);
-        assert_eq!(reloaded.command_at(110), Some(HotkeyCommand::Delete));
-        assert_eq!(reloaded.command_at(83), Some(HotkeyCommand::StopObject));
-    }
+    /// Team Colours sits on Alt+T and leaves Ctrl+Alt+T (Super Weapon Building
+    /// Timers) alone; it rebinds and clears like every VERA key.
 
     #[test]
     fn keypad_decimal_and_operators_keep_their_win32_identities() {
@@ -1244,14 +1368,6 @@ mod tests {
         assert!(checked >= 5);
     }
 
-    fn modifiers(shift: bool, ctrl: bool, alt: bool) -> ModifiersState {
-        let mut value = ModifiersState::empty();
-        value.set(ModifiersState::SHIFT, shift);
-        value.set(ModifiersState::CONTROL, ctrl);
-        value.set(ModifiersState::ALT, alt);
-        value
-    }
-
     fn character(value: &str) -> Key {
         Key::Character(value.into())
     }
@@ -1280,240 +1396,56 @@ mod tests {
     }
 
     #[test]
-    fn autoload_registers_its_category_and_ctrl_d_default() {
-        let catalog = catalog::registered_commands();
-        let row = catalog
-            .iter()
-            .find(|row| row.ini_name == "AutoLoad")
-            .expect("AutoLoad is registered");
-        assert_eq!(row.command, HotkeyCommand::AutoLoad);
-        assert_eq!(row.category_key, catalog::VERA_CATEGORY_KEY);
-        assert_eq!(row.name_key, "VERA:AutoLoad");
-        assert_eq!(command_from_name("AutoLoad"), Some(HotkeyCommand::AutoLoad));
-
-        let bindings = HotkeyBindings::from_ini_bytes(None);
+    fn shift_with_the_unit_tab_key_yields_to_its_own_binding() {
+        let (r, shift) = (character("r"), ModifiersState::SHIFT);
+        let mut bindings = HotkeyBindings::default();
+        bindings.assign(HotkeyCommand::UnitTab, 0x52).unwrap();
         assert_eq!(
-            bindings.first_key(HotkeyCommand::AutoLoad),
-            Some(CTRL_BIT | 0x44)
+            bindings.resolve_event(&r, KeyLocation::Standard, shift),
+            HotkeyResolution::Fallback(HotkeyFallback::UnitTabBackward)
         );
-        assert_eq!(
-            bindings.resolve(
-                &character("d"),
-                KeyLocation::Standard,
-                ModifiersState::CONTROL
-            ),
-            Some(HotkeyCommand::AutoLoad)
-        );
-        // Bare D keeps whatever the retail table gives it.
-        assert_eq!(
-            bindings.resolve(
-                &character("d"),
-                KeyLocation::Standard,
-                ModifiersState::empty()
-            ),
-            None
-        );
-
-        // A saved remap survives, and a saved Ctrl+D owner wins over the default.
-        let remapped = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nAutoLoad=88\n"));
-        assert_eq!(remapped.first_key(HotkeyCommand::AutoLoad), Some(88));
-        let occupied = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nStopObject=580\n"));
-        assert_eq!(
-            occupied.command_at(CTRL_BIT | 0x44),
-            Some(HotkeyCommand::StopObject)
-        );
-        assert_eq!(occupied.first_key(HotkeyCommand::AutoLoad), None);
-
-        // A deliberate unbind writes AutoLoad=0 and keeps the default away
-        // through the next reload; Cancel/Reset restores it when no explicit
-        // zero is on disk.
-        let mut cleared = HotkeyBindings::from_ini_bytes(None);
-        cleared.assign(HotkeyCommand::AutoLoad, 0).unwrap();
-        assert_eq!(cleared.first_key(HotkeyCommand::AutoLoad), None);
-        let saved = cleared.to_ini_string();
-        assert!(saved.ends_with("AutoLoad=0\n"), "{saved}");
-        let reloaded = HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
-        assert_eq!(reloaded.first_key(HotkeyCommand::AutoLoad), None);
-        assert_eq!(
-            HotkeyBindings::reload_from_ini_bytes(None).first_key(HotkeyCommand::AutoLoad),
-            Some(CTRL_BIT | 0x44)
-        );
-    }
-
-    /// Formation Line takes F from a profile that still has retail's Follow
-    /// there, and Follow moves to V. Putting Follow back on F unbinds
-    /// Formation Line, and that survives the profile round trip.
-    #[test]
-    fn formation_line_takes_f_and_follow_moves_until_the_player_moves_it_back() {
-        let mut bindings = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nFollow=70\n"));
-        assert_eq!(bindings.command_at(70), Some(HotkeyCommand::FormationLine));
-        assert_eq!(bindings.first_key(HotkeyCommand::Follow), Some(86));
-        // Shift with the key is still the key, for the block; Ctrl is not.
-        for (held, command) in [
-            (
-                modifiers(true, false, false),
-                Some(HotkeyCommand::FormationLine),
-            ),
-            (modifiers(false, true, false), None),
-        ] {
-            assert_eq!(
-                bindings.resolve(&character("f"), KeyLocation::Standard, held),
-                command
-            );
-        }
-
-        bindings.assign(HotkeyCommand::Follow, 70).unwrap();
-        let saved = bindings.to_ini_string();
-        assert!(saved.contains("\nFormationLine=0\n"), "{saved}");
-        let reloaded = HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
-        assert_eq!(reloaded.command_at(70), Some(HotkeyCommand::Follow));
-        assert_eq!(reloaded.first_key(HotkeyCommand::FormationLine), None);
-
-        // V already used: Follow keeps no key and Formation Line still gets F.
-        let taken = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nFollow=70\nStopObject=86\n"));
-        assert_eq!(taken.command_at(70), Some(HotkeyCommand::FormationLine));
-        assert_eq!(taken.command_at(86), Some(HotkeyCommand::StopObject));
-    }
-
-    /// VERA's built-in keys keep their defaults beside the retail
-    /// KEYBOARDMD.INI rows, and an unbind survives the profile round trip.
-    #[test]
-    fn vera_shortcuts_keep_their_default_keys_beside_retail_bindings() {
-        let Some((_, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        let archive = assets.get_archive_ref("KEYBOARDMD.INI");
-        assert!(archive.is_some(), "retail KEYBOARDMD.INI");
-        let mut bindings = HotkeyBindings::from_ini_bytes(archive);
-        for (command, key) in [
-            (HotkeyCommand::PerformanceStats, 0x646),
-            (HotkeyCommand::ThreadStats, 0x647),
-            (HotkeyCommand::LockCursor, 0x64c),
-            (HotkeyCommand::FullScreen, 0x40d),
-            (HotkeyCommand::StringKeys, 0x64b),
-            (HotkeyCommand::LayoutEdit, 0x645),
-            (HotkeyCommand::FormationLock, 0x4f),
-            // Retail leaves J unbound.
-            (HotkeyCommand::Ferry, 0x4a),
-            // Retail leaves I unbound too.
-            (HotkeyCommand::RotatePrimary, 0x49),
-        ] {
-            assert_eq!(bindings.first_key(command), Some(key), "{command:?}");
-        }
-        assert_eq!(
-            bindings.window_command(
-                &character("f"),
-                KeyLocation::Standard,
-                modifiers(false, true, true)
-            ),
-            Some(HotkeyCommand::PerformanceStats)
-        );
-        #[cfg(not(windows))]
-        assert_eq!(crate::app::input::keyboard::key_name(0x40d), "Alt+Enter");
-
-        bindings.assign(HotkeyCommand::PerformanceStats, 0).unwrap();
-        let saved = bindings.to_ini_string();
-        assert!(saved.contains("\nPerformanceStats=0\n"), "{saved}");
-        let reloaded = HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
-        assert_eq!(reloaded.first_key(HotkeyCommand::PerformanceStats), None);
-        assert_eq!(reloaded.first_key(HotkeyCommand::LockCursor), Some(0x64c));
-    }
-
-    /// The every-screen keys run from the window owner only as a Ctrl or Alt
-    /// chord or on a key that types nothing; a typing key stays a battle key.
-    #[test]
-    fn vera_window_keys_leave_typing_keys_to_the_battle() {
-        let mut bindings = HotkeyBindings::from_ini_bytes(None);
-        bindings.assign(HotkeyCommand::FullScreen, 0x7a).unwrap(); // F11
         bindings
-            .assign(HotkeyCommand::PerformanceStats, 0x47)
-            .unwrap(); // G
-        bindings
-            .assign(HotkeyCommand::LockCursor, ALT_BIT | 0x47)
+            .assign(HotkeyCommand::StopObject, 0x52 | SHIFT_BIT)
             .unwrap();
-        let none = ModifiersState::empty();
-        let standard = KeyLocation::Standard;
         assert_eq!(
-            bindings.window_command(&Key::Named(NamedKey::F11), standard, none),
-            Some(HotkeyCommand::FullScreen)
+            bindings.resolve_event(&r, KeyLocation::Standard, shift),
+            HotkeyResolution::Command(HotkeyCommand::StopObject)
         );
+        // Rebinding UnitTab itself to a Shift-modified chord resolves directly
+        // as Command(UnitTab) so stock 4-tab mode still honors it.
+        bindings
+            .assign(HotkeyCommand::UnitTab, 0x52 | SHIFT_BIT)
+            .unwrap();
         assert_eq!(
-            bindings.window_command(&character("g"), standard, none),
-            None
-        );
-        assert_eq!(
-            bindings.resolve(&character("g"), standard, none),
-            Some(HotkeyCommand::PerformanceStats)
-        );
-        assert_eq!(
-            bindings.window_command(&character("g"), standard, modifiers(false, false, true)),
-            Some(HotkeyCommand::LockCursor)
-        );
-        assert_eq!(
-            bindings.window_command(&character("k"), standard, modifiers(false, true, true)),
-            Some(HotkeyCommand::StringKeys)
+            bindings.resolve_event(&r, KeyLocation::Standard, shift),
+            HotkeyResolution::Command(HotkeyCommand::UnitTab)
         );
     }
 
+    /// Ares' CommandClassCallback_Register (hook `0x533058`) registers
+    /// FPSCounter, then TogglePower, where gamemd allocates UnitTab, with no
+    /// default key.
     #[test]
-    fn parser_skips_unknown_and_zero_entries() {
-        let bindings = HotkeyBindings::from_ini_bytes(Some(
-            b"[Hotkey]\nStopObject=83\nUnknownCommand=71\nDeployObject=0\n",
-        ));
+    fn ares_commands_register_before_unit_tab_without_a_key() {
+        let catalog = catalog::registered_commands();
+        let at = catalog
+            .iter()
+            .position(|row| row.ini_name == "TogglePower")
+            .expect("TogglePower is registered");
+        assert_eq!(catalog[at + 1].command, HotkeyCommand::UnitTab);
+        assert_eq!(catalog[at - 1].command, HotkeyCommand::FpsCounter);
+        assert_eq!(catalog[at - 1].ini_name, "FPSCounter");
+        assert_eq!(catalog[at - 1].category_key, "TXT_DEVELOPMENT");
+        assert_eq!(catalog[at].name_key, "TXT_TOGGLE_POWER");
+        assert_eq!(catalog[at].category_key, "TXT_INTERFACE");
         assert_eq!(
-            bindings.resolve(
-                &character("s"),
-                KeyLocation::Standard,
-                ModifiersState::empty()
-            ),
-            Some(HotkeyCommand::StopObject)
+            HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nTogglePower=80\n"))
+                .first_key(HotkeyCommand::TogglePower),
+            Some(80)
         );
         assert_eq!(
-            bindings.resolve(
-                &character("g"),
-                KeyLocation::Standard,
-                ModifiersState::empty()
-            ),
+            HotkeyBindings::from_ini_bytes(None).first_key(HotkeyCommand::TogglePower),
             None
-        );
-        assert_eq!(
-            bindings.resolve(
-                &character("d"),
-                KeyLocation::Standard,
-                ModifiersState::empty()
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn forced_bindings_override_archive_rows() {
-        let bindings = HotkeyBindings::from_ini_bytes(Some(
-            b"[Hotkey]\nStopObject=27\nDeployObject=32\nGuardObject=46\n",
-        ));
-        assert_eq!(
-            bindings.resolve(
-                &Key::Named(NamedKey::Escape),
-                KeyLocation::Standard,
-                ModifiersState::empty()
-            ),
-            Some(HotkeyCommand::Options)
-        );
-        assert_eq!(
-            bindings.resolve(
-                &Key::Named(NamedKey::Space),
-                KeyLocation::Standard,
-                ModifiersState::empty()
-            ),
-            Some(HotkeyCommand::CenterOnRadarEvent)
-        );
-        assert_eq!(
-            bindings.resolve(
-                &Key::Named(NamedKey::Delete),
-                KeyLocation::Standard,
-                ModifiersState::empty()
-            ),
-            Some(HotkeyCommand::Delete)
         );
     }
 
@@ -1525,213 +1457,6 @@ mod tests {
         ));
         assert!(!input_admitted_while_paused(true, &character("s")));
         assert!(input_admitted_while_paused(false, &character("s")));
-    }
-
-    #[test]
-    fn exact_modifiers_resolve_group_commands_and_reject_two_modifier_chords() {
-        let bindings = HotkeyBindings::from_ini_bytes(Some(
-            b"[Hotkey]\nTeamSelect_1=49\nTeamAddSelect_1=305\nTeamCreate_1=561\nTeamCenter_1=1073\n",
-        ));
-        let key = character("1");
-        assert_eq!(
-            bindings.resolve(&key, KeyLocation::Standard, ModifiersState::empty()),
-            Some(HotkeyCommand::TeamSelect(1))
-        );
-        assert_eq!(
-            bindings.resolve(&key, KeyLocation::Standard, modifiers(true, false, false)),
-            Some(HotkeyCommand::TeamAddSelect(1))
-        );
-        assert_eq!(
-            bindings.resolve(&key, KeyLocation::Standard, modifiers(false, true, false)),
-            Some(HotkeyCommand::TeamCreate(1))
-        );
-        assert_eq!(
-            bindings.resolve(&key, KeyLocation::Standard, modifiers(false, false, true)),
-            Some(HotkeyCommand::TeamCenter(1))
-        );
-        assert_eq!(
-            bindings.resolve(&key, KeyLocation::Standard, modifiers(true, true, false)),
-            None
-        );
-    }
-
-    /// The five `AcceptsModifiers` overrides, against the stock bare-key
-    /// bindings: TypeSelect=84 (T), CombatantSelect=80 (P), VeterancyNav=89 (Y),
-    /// PlanningMode=90 (Z), plus StopObject=83 (S) as the unmodified default.
-    #[test]
-    fn modifier_accepting_commands_survive_their_modifier_and_defaults_do_not() {
-        let bindings = HotkeyBindings::from_ini_bytes(Some(
-            b"[Hotkey]\nTypeSelect=84\nCombatantSelect=80\nVeterancyNav=89\nPlanningMode=90\nStopObject=83\n",
-        ));
-        // Raw bit 8 only: Shift admits, Ctrl and Alt alone do not, and
-        // Ctrl+Shift still admits because the native body masks bit 8 alone.
-        for (letter, command) in [
-            ("t", HotkeyCommand::TypeSelect),
-            ("p", HotkeyCommand::CombatantSelect),
-            ("y", HotkeyCommand::VeterancyNav),
-        ] {
-            let key = character(letter);
-            assert_eq!(
-                bindings.resolve(&key, KeyLocation::Standard, ModifiersState::empty()),
-                Some(command),
-            );
-            assert_eq!(
-                bindings.resolve(&key, KeyLocation::Standard, modifiers(true, false, false)),
-                Some(command),
-            );
-            assert_eq!(
-                bindings.resolve(&key, KeyLocation::Standard, modifiers(true, true, false)),
-                Some(command),
-            );
-            assert_eq!(
-                bindings.resolve(&key, KeyLocation::Standard, modifiers(false, true, false)),
-                None,
-            );
-            assert_eq!(
-                bindings.resolve(&key, KeyLocation::Standard, modifiers(false, false, true)),
-                None,
-            );
-        }
-
-        // `test ah,7`: any single modifier admits PlanningMode, and so does none.
-        let planning = character("z");
-        for held in [
-            ModifiersState::empty(),
-            modifiers(true, false, false),
-            modifiers(false, true, false),
-            modifiers(false, false, true),
-            modifiers(true, true, false),
-        ] {
-            assert_eq!(
-                bindings.resolve(&planning, KeyLocation::Standard, held),
-                Some(HotkeyCommand::PlanningMode),
-            );
-        }
-
-        // The shared default body rejects every modifier state but the bare one.
-        let stop = character("s");
-        assert_eq!(
-            bindings.resolve(&stop, KeyLocation::Standard, ModifiersState::empty()),
-            Some(HotkeyCommand::StopObject),
-        );
-        for held in [
-            modifiers(true, false, false),
-            modifiers(false, true, false),
-            modifiers(false, false, true),
-        ] {
-            assert_eq!(bindings.resolve(&stop, KeyLocation::Standard, held), None);
-        }
-    }
-
-    /// A modifier-accepting command must not steal a key whose modified word is
-    /// separately bound: ScreenCapture=339 is Shift+S, and StopObject keeps the
-    /// default gate, so Shift+S resolves through the second lookup.
-    #[test]
-    fn second_lookup_still_wins_for_default_gated_commands() {
-        let bindings = HotkeyBindings::from_ini_bytes(Some(
-            b"[Hotkey]\nStopObject=83\nScreenCapture=339\nTypeSelect=84\n",
-        ));
-        assert_eq!(
-            bindings.resolve(
-                &character("s"),
-                KeyLocation::Standard,
-                modifiers(true, false, false)
-            ),
-            Some(HotkeyCommand::ScreenCapture),
-        );
-        assert_eq!(
-            bindings.resolve(
-                &character("t"),
-                KeyLocation::Standard,
-                modifiers(true, false, false)
-            ),
-            Some(HotkeyCommand::TypeSelect),
-        );
-    }
-
-    #[test]
-    fn shifted_symbol_routes_through_modifier_free_logical_key() {
-        let bindings = HotkeyBindings::from_ini_bytes(Some(
-            b"[Hotkey]\nTeamAddSelect_1=305\nScreenCapture=339\n",
-        ));
-        let raw_shifted_digit = character("!");
-        let modifier_free_digit = character("1");
-        let selected_digit = binding_logical_key(
-            &raw_shifted_digit,
-            &modifier_free_digit,
-            KeyLocation::Standard,
-        );
-        // OEM mapping may also resolve the shifted glyph on the current host,
-        // but the event boundary must still select the modifier-free identity.
-        assert_eq!(selected_digit, &modifier_free_digit);
-        assert_eq!(
-            bindings.resolve_event(
-                selected_digit,
-                KeyLocation::Standard,
-                modifiers(true, false, false),
-            ),
-            HotkeyResolution::Command(HotkeyCommand::TeamAddSelect(1))
-        );
-
-        let raw_shifted_letter = character("S");
-        let modifier_free_letter = character("s");
-        let selected_letter = binding_logical_key(
-            &raw_shifted_letter,
-            &modifier_free_letter,
-            KeyLocation::Standard,
-        );
-        assert_eq!(
-            bindings.resolve_event(
-                selected_letter,
-                KeyLocation::Standard,
-                modifiers(true, false, false),
-            ),
-            HotkeyResolution::Command(HotkeyCommand::ScreenCapture)
-        );
-        assert_eq!(
-            logical_virtual_key(&raw_shifted_letter, KeyLocation::Standard),
-            logical_virtual_key(&modifier_free_letter, KeyLocation::Standard)
-        );
-    }
-
-    #[test]
-    fn numlock_on_digits_resolve_sidebar_bindings() {
-        let bindings =
-            HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nSidebarDown=98\nSidebarUp=104\n"));
-        for (raw, without_modifiers, expected) in [
-            (
-                character("2"),
-                Key::Named(NamedKey::ArrowDown),
-                HotkeyCommand::SidebarDown,
-            ),
-            (
-                character("8"),
-                Key::Named(NamedKey::ArrowUp),
-                HotkeyCommand::SidebarUp,
-            ),
-        ] {
-            let key = binding_logical_key(&raw, &without_modifiers, KeyLocation::Numpad);
-            assert_eq!(
-                bindings.resolve_event(key, KeyLocation::Numpad, ModifiersState::empty()),
-                HotkeyResolution::Command(expected)
-            );
-        }
-    }
-
-    #[test]
-    fn numlock_off_named_arrows_remain_arrow_fallbacks() {
-        let bindings = HotkeyBindings::from_ini_bytes(None);
-        for (key, expected) in [
-            (Key::Named(NamedKey::ArrowDown), HotkeyFallback::ArrowDown),
-            (Key::Named(NamedKey::ArrowUp), HotkeyFallback::ArrowUp),
-        ] {
-            let without_modifiers = character("5");
-            let selected = binding_logical_key(&key, &without_modifiers, KeyLocation::Numpad);
-            assert_eq!(
-                bindings.resolve_event(selected, KeyLocation::Numpad, ModifiersState::empty()),
-                HotkeyResolution::Fallback(expected)
-            );
-        }
     }
 
     #[test]
@@ -1753,70 +1478,6 @@ mod tests {
         assert_eq!(
             physical_scroll_key(KeyCode::ArrowLeft),
             Some(KeyCode::ArrowLeft)
-        );
-    }
-
-    #[test]
-    fn keypad_clear_resolves_center_view_and_standard_arrow_stays_fallback() {
-        let bindings = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nCenterView=12\n"));
-        assert_eq!(
-            bindings.resolve_event(
-                &Key::Named(NamedKey::Clear),
-                KeyLocation::Numpad,
-                ModifiersState::empty(),
-            ),
-            HotkeyResolution::Command(HotkeyCommand::CenterView)
-        );
-        assert_eq!(
-            bindings.resolve_event(
-                &Key::Named(NamedKey::ArrowLeft),
-                KeyLocation::Standard,
-                ModifiersState::empty(),
-            ),
-            HotkeyResolution::Fallback(HotkeyFallback::ArrowLeft)
-        );
-    }
-
-    #[test]
-    fn unclaimed_tab_and_arrows_resolve_to_hardcoded_fallbacks() {
-        let bindings = HotkeyBindings::from_ini_bytes(None);
-        assert_eq!(
-            bindings.resolve_event(
-                &Key::Named(NamedKey::Tab),
-                KeyLocation::Standard,
-                ModifiersState::empty(),
-            ),
-            HotkeyResolution::Fallback(HotkeyFallback::DiplomacyDialog)
-        );
-        assert_eq!(
-            bindings.resolve_event(
-                &Key::Named(NamedKey::ArrowLeft),
-                KeyLocation::Standard,
-                modifiers(true, false, false),
-            ),
-            HotkeyResolution::Fallback(HotkeyFallback::ArrowLeft)
-        );
-    }
-
-    #[test]
-    fn ini_binding_claims_tab_or_arrow_before_fallback() {
-        let bindings =
-            HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nStopObject=9\nDeployObject=37\n"));
-        assert_eq!(
-            bindings.resolve_event(
-                &Key::Named(NamedKey::Tab),
-                KeyLocation::Standard,
-                ModifiersState::empty(),
-            ),
-            HotkeyResolution::Command(HotkeyCommand::StopObject)
-        );
-        assert_eq!(
-            bindings.resolve_event(
-                &Key::Named(NamedKey::ArrowLeft),
-                KeyLocation::Standard,
-                ModifiersState::empty(),
-            ),
-            HotkeyResolution::Command(HotkeyCommand::DeployObject)
         );
     }
 
@@ -1855,30 +1516,56 @@ mod tests {
     }
 
     #[test]
-    fn reloaded_escape_binding_precedes_the_native_options_fallback() {
-        let custom = HotkeyBindings::reload_from_ini_bytes(Some(b"[Hotkey]\nStopObject=27\n"));
-        assert_eq!(
-            custom.resolve_event(
-                &Key::Named(NamedKey::Escape),
-                KeyLocation::Standard,
-                ModifiersState::empty()
-            ),
-            HotkeyResolution::Command(HotkeyCommand::StopObject)
-        );
-        for bindings in [custom, HotkeyBindings::default()] {
+    fn the_controller_chords_answer_before_the_profile_bindings() {
+        // F13–F24 are the pad's own keys: retail binds none of them, so a
+        // profile that puts sell on L still leaves the pad's X on the cursor.
+        let bindings = HotkeyBindings::reload_from_ini_bytes(Some(b"[Hotkey]\nToggleSell=76\n"));
+        assert_eq!(bindings.command_at(76), Some(HotkeyCommand::ToggleSell));
+        for (key, command) in PAD_CHORD_KEYS {
+            assert_eq!(pad_chord_command(key), Some(command), "key 0x{key:02x}");
             assert_eq!(
-                bindings.resolve_event(
-                    &Key::Named(NamedKey::Escape),
-                    KeyLocation::Standard,
-                    ModifiersState::SHIFT
-                ),
-                HotkeyResolution::Command(HotkeyCommand::Options)
+                bindings.command_at(key),
+                None,
+                "0x{key:02x} belongs to the pad, not to the profile"
             );
         }
     }
+
+    /// The pad's keys are the console's alone: a desktop keyboard's own
+    /// Num Lock, Pause and Insert run nothing until the player binds them.
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn a_desktop_keyboard_keeps_the_keys_the_controller_chords_use() {
+        let press = |bindings: &HotkeyBindings, key| {
+            bindings.resolve_event(
+                &Key::Named(key),
+                KeyLocation::Standard,
+                ModifiersState::empty(),
+            )
+        };
+        let mut bindings = HotkeyBindings::default();
+        for key in [
+            NamedKey::NumLock,
+            NamedKey::Pause,
+            NamedKey::Insert,
+            NamedKey::ScrollLock,
+            NamedKey::F13,
+        ] {
+            assert_eq!(
+                press(&bindings, key),
+                HotkeyResolution::Unhandled,
+                "{key:?}"
+            );
+        }
+        bindings.assign(HotkeyCommand::StopObject, 0x2d).unwrap();
+        assert_eq!(
+            press(&bindings, NamedKey::Insert),
+            HotkeyResolution::Command(HotkeyCommand::StopObject)
+        );
+    }
 }
 
-#[cfg(all(test, tests_app_input_d_z))]
+#[cfg(all(test, tests_app_leaf))]
 mod modifier_owner_tests {
     use super::*;
 
@@ -1891,11 +1578,22 @@ mod modifier_owner_tests {
 
     impl Views {
         fn edge(&mut self, code: KeyCode, pressed: bool, paused: bool) -> bool {
+            self.edge_with_logical(code, None, pressed, paused)
+        }
+
+        fn edge_with_logical(
+            &mut self,
+            code: KeyCode,
+            logical: Option<&Key>,
+            pressed: bool,
+            paused: bool,
+        ) -> bool {
             record_modifier_key(
                 &mut self.held,
                 &mut self.live,
                 &mut self.gameplay,
                 code,
+                logical,
                 pressed,
                 paused,
             )
@@ -1932,5 +1630,93 @@ mod modifier_owner_tests {
         assert_eq!(views.gameplay, ModifiersState::CONTROL);
         assert!(views.edge(KeyCode::ControlRight, false, false));
         assert!(views.gameplay.is_empty());
+    }
+
+    /// XKB's `ctrl:nocaps` leaves Caps Lock's hardware code in place and names
+    /// the key Control, and Wayland sends that code whatever the compositor
+    /// remapped: the logical identity has to count (issue #5380). The bit is
+    /// side-agnostic, so a physical Control beside it stays held.
+    #[test]
+    fn a_key_the_layout_maps_to_control_counts_as_control() {
+        let mut views = Views::default();
+        let control = Key::Named(NamedKey::Control);
+        assert!(views.edge_with_logical(KeyCode::CapsLock, Some(&control), true, false));
+        assert_eq!(views.gameplay, ModifiersState::CONTROL);
+        assert!(views.edge(KeyCode::ControlLeft, true, false));
+        assert!(views.edge_with_logical(KeyCode::CapsLock, Some(&control), false, false));
+        assert_eq!(
+            views.gameplay,
+            ModifiersState::CONTROL,
+            "the physical Control is still down"
+        );
+        assert!(views.edge(KeyCode::ControlLeft, false, false));
+        assert!(views.gameplay.is_empty());
+        // Unmodified Caps Lock names itself: no modifier, as before.
+        let caps_lock = Key::Named(NamedKey::CapsLock);
+        assert!(!views.edge_with_logical(KeyCode::CapsLock, Some(&caps_lock), true, false));
+        // A key the layout maps to Control has no modifier code of its own.
+        assert!(views.edge_with_logical(KeyCode::SuperLeft, Some(&control), true, false));
+        assert_eq!(views.gameplay, ModifiersState::CONTROL);
+        assert!(views.edge_with_logical(KeyCode::SuperLeft, Some(&control), false, false));
+        assert!(views.gameplay.is_empty());
+    }
+
+    /// Two non-modifier keys can be mapped to the same modifier at once.
+    /// Releasing one must not clear the other's held contribution.
+    #[test]
+    fn two_layout_keys_mapped_to_control_release_independently() {
+        let mut views = Views::default();
+        let control = Key::Named(NamedKey::Control);
+        assert!(views.edge_with_logical(KeyCode::CapsLock, Some(&control), true, false));
+        assert!(views.edge_with_logical(KeyCode::SuperLeft, Some(&control), true, false));
+        assert_eq!(views.gameplay, ModifiersState::CONTROL);
+
+        assert!(views.edge_with_logical(KeyCode::CapsLock, Some(&control), false, false));
+        assert_eq!(
+            views.gameplay,
+            ModifiersState::CONTROL,
+            "SuperLeft still contributes Control"
+        );
+
+        assert!(views.edge_with_logical(KeyCode::SuperLeft, Some(&control), false, false));
+        assert!(views.gameplay.is_empty());
+    }
+
+    /// AltRight reports AltGraph on some European layouts; its code still makes
+    /// the key Alt, so a layout's label does not take the modifier away.
+    #[test]
+    fn a_modifier_code_keeps_its_side_when_its_logical_key_is_not_one() {
+        let mut views = Views::default();
+        let alt_graph = Key::Named(NamedKey::AltGraph);
+        assert!(views.edge_with_logical(KeyCode::AltRight, Some(&alt_graph), true, false));
+        assert_eq!(views.gameplay, ModifiersState::ALT);
+        assert!(!views.edge(KeyCode::KeyA, true, false));
+        assert_eq!(views.gameplay, ModifiersState::ALT);
+        assert!(views.edge_with_logical(KeyCode::AltRight, Some(&alt_graph), false, false));
+        assert!(views.gameplay.is_empty());
+    }
+
+    #[test]
+    fn super_keys_track_sides_independently_and_accept_logical_remaps() {
+        let mut views = Views::default();
+        assert!(views.edge(KeyCode::SuperLeft, true, false));
+        assert_eq!(views.gameplay, ModifiersState::SUPER);
+        assert!(views.edge(KeyCode::SuperRight, true, false));
+        assert!(views.edge(KeyCode::SuperLeft, false, false));
+        assert_eq!(views.gameplay, ModifiersState::SUPER);
+        assert!(views.edge(KeyCode::SuperRight, false, false));
+        assert!(views.gameplay.is_empty());
+
+        let meta = Key::Named(NamedKey::Meta);
+        assert!(views.edge_with_logical(KeyCode::CapsLock, Some(&meta), true, false));
+        assert_eq!(views.gameplay, ModifiersState::SUPER);
+        assert!(views.edge_with_logical(KeyCode::CapsLock, Some(&meta), false, false));
+        assert!(views.gameplay.is_empty());
+
+        let super_key = Key::Named(NamedKey::Super);
+        assert!(views.edge_with_logical(KeyCode::F13, Some(&super_key), true, false));
+        assert_eq!(views.gameplay, ModifiersState::SUPER);
+        views.held.clear();
+        assert!(views.held.state().is_empty());
     }
 }

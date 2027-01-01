@@ -13,15 +13,12 @@
 //! ## Dependency rules
 //! - Internal to sim/movement — called via re-export in mod.rs.
 
-use std::collections::BTreeMap;
-
-use crate::map::entities::EntityCategory;
 #[cfg(any(test, feature = "test-support"))]
 use crate::map::houses::HouseAllianceMap;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::locomotor_type::{LocomotorKind, MovementZone};
 use crate::sim::cell_rect::PlayfieldBounds;
-use crate::sim::entity_store::{EntityStore, TouchReader};
+use crate::sim::entity_store::EntityStore;
 use crate::sim::infantry;
 use crate::sim::pathfinding::PathGrid;
 #[cfg(any(test, feature = "test-support"))]
@@ -30,9 +27,8 @@ use crate::sim::pathfinding::terrain_speed::TerrainSpeedConfig;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
 #[cfg(any(test, feature = "test-support"))]
 use crate::sim::rng::SimRng;
-use crate::sim::touch_log::Touched;
 
-use super::bump_crush;
+pub use super::blockers::MovementPassCache;
 use super::locomotor::MovementLayer;
 use super::movement_step;
 use super::{MovementTickStats, MoverSnapshot, PathfindingContext};
@@ -43,27 +39,25 @@ use crate::sim::occupancy::{OccupancyGrid, RawCellOccupationGrid};
 /// inner movement loop. This avoids repeated `entities.get()` calls and keeps
 /// the data available across the mutable/immutable borrow boundary.
 ///
-/// VERA-only: a per-visit copy of the mover's class, locomotor kind, SpeedType,
-/// MovementZone, crusher flags and playfield facts. Nothing writes
+/// VERA-only: a per-visit copy of the mover's class, locomotor kind,
+/// MovementZone and playfield facts. Nothing writes
 /// it back; the entity's records stay the source of truth.
 pub(super) fn snapshot_mover(
     entities: &EntityStore,
     entity_id: u64,
     playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
 ) -> Option<MoverSnapshot> {
-    let e = entities.get(entity_id)?;
+    let (slot, e) = entities.get_in_hot_slot(entity_id)?;
+    let status = entities.status_at(slot);
     Some(MoverSnapshot {
         category: e.category(),
-        speed_type: e.locomotor.as_ref().map(|l| l.speed_type()),
         movement_zone: e
             .locomotor
             .as_ref()
             .map(|l| l.movement_zone())
             .unwrap_or(MovementZone::Normal),
-        omni_crusher: e.mover_facts.omni_crusher(),
-        regular_crusher: e.mover_facts.regular_crusher(),
         locomotor_kind: e.locomotor.as_ref().map(|l| l.active_kind()),
-        allow_zone_hierarchy: playfield_bounds.is_none() || e.in_playfield(),
+        allow_zone_hierarchy: playfield_bounds.is_none() || status.in_playfield(),
     })
 }
 
@@ -141,7 +135,7 @@ impl WalkAdmissionRequest {
     }
 }
 
-pub(crate) struct FootPathRequest {
+pub struct FootPathRequest {
     pub(crate) entity_id: u64,
     pub(crate) destination: crate::sim::components::DriveCoord,
     /// Find_Path's third argument: 0 for an ordinary request, 1 or 2 from the
@@ -161,11 +155,12 @@ pub(crate) struct FootPathRequest {
 /// reached, and only a Hover (Process `0x0051448A`) can still be short of its.
 pub(super) fn core_search_cells(
     actor: &crate::sim::game_entity::GameEntity,
+    active_tube: Option<vera20k_sim_world::sim::movement::state::LowBridgeTubeMovementState>,
     goal: crate::sim::components::DriveCoord,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> ((u16, u16), (u16, u16)) {
     let start = super::foot_path::coord_cell(
-        super::foot_coordinate::navigation_coordinate(actor, terrain)
+        super::foot_coordinate::navigation_coordinate(actor, active_tube, terrain)
             .expect("a path requester has its active locomotor"),
     );
     (
@@ -212,7 +207,7 @@ impl FootPathRequest {
     /// A Drive/Ship `Find_Path(cell, append, urgency)` issued inside
     /// Process_Movement (`track_fresh`): the no-queue arm, the code-2 ladder
     /// and the last-word extension.
-    pub(crate) fn track(
+    pub fn track(
         entities: &EntityStore,
         entity_id: u64,
         destination: crate::sim::components::DriveCoord,
@@ -262,6 +257,7 @@ impl FootPathRequest {
     /// allowHS, [`Simulation::foot_search_allows_hierarchy`].
     ///
     /// [`Simulation::foot_search_allows_hierarchy`]: crate::sim::world::Simulation::foot_search_allows_hierarchy
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn search(
         &self,
         goal: crate::sim::components::DriveCoord,
@@ -270,10 +266,25 @@ impl FootPathRequest {
         foot_entry: &dyn crate::sim::pathfinding::SearchFootEntry,
         allow_zone_hierarchy: bool,
     ) -> Result<Vec<i32>, super::movement_path::MovePathFailure> {
+        self.search_with(goal, entities, ctx, foot_entry, allow_zone_hierarchy, None)
+    }
+
+    pub(super) fn search_with<E: crate::sim::pathfinding::SearchFootEntry + ?Sized>(
+        &self,
+        goal: crate::sim::components::DriveCoord,
+        entities: &EntityStore,
+        ctx: PathfindingContext<'_>,
+        foot_entry: &E,
+        allow_zone_hierarchy: bool,
+        threat_memo: Option<&crate::sim::pathfinding::zone_hierarchy::ThreatPrecheckMemo>,
+    ) -> Result<Vec<i32>, super::movement_path::MovePathFailure> {
         use super::movement_path::MovePathFailure;
         let snap = &self.visit.snap;
-        let actor = entities.get(self.entity_id).expect("live suspended mover");
-        let (mut start, goal) = core_search_cells(actor, goal, ctx.resolved_terrain);
+        let active_tube = entities.active_tube(self.entity_id);
+        let (actor, status) = entities
+            .get_with_status(self.entity_id)
+            .expect("live suspended mover");
+        let (mut start, goal) = core_search_cells(actor, active_tube, goal, ctx.resolved_terrain);
         if self.retain_head {
             // Run_AStar @ 0x004CBBA0 walks Find_Path's retained prefix
             // from the live navigation coordinate before starting at 42C900.
@@ -290,7 +301,7 @@ impl FootPathRequest {
         }
         // AStar 0x00429A90 takes the start height from the Foot's OnBridge
         // byte (+0x8C): the cell level, +4 on a bridge. No path layer.
-        let layer = if actor.on_bridge() {
+        let layer = if status.on_bridge() {
             MovementLayer::Bridge
         } else {
             MovementLayer::Ground
@@ -299,7 +310,8 @@ impl FootPathRequest {
             ctx.blocker_neighbor_counts.is_some() == ctx.path_grid.is_some(),
             "path build on a pass that skipped the blocker plane; see pass_may_build_paths"
         );
-        super::movement_path::find_move_path(
+        let _area = crate::sim::frame_profile::area(crate::sim::frame_profile::phase::PATHFINDING);
+        super::movement_path::find_move_path_with(
             ctx,
             start,
             layer,
@@ -312,6 +324,7 @@ impl FootPathRequest {
             self.urgency,
             allow_zone_hierarchy,
             foot_entry,
+            threat_memo,
         )
     }
 }
@@ -353,10 +366,11 @@ fn advance_ordinary_mover(
     entity_id: u64,
     grids: PassGrids<'_>,
     native_frame: u32,
-    interner: &mut crate::sim::intern::StringInterner,
+    interner: &crate::sim::intern::StringInterner,
     rules: &crate::rules::ruleset::RuleSet,
     houses: &crate::sim::houses::Houses,
     effects: &mut MovementPassEffects,
+    pace: Option<&super::path_batch::PathBatch>,
     entry: VisitEntry,
 ) {
     let PassGrids {
@@ -453,10 +467,7 @@ fn advance_ordinary_mover(
             .filter(|entity| infantry::is_prone_for_damage(entity))
             .and_then(|entity| interner.object_type(entity.type_ref(), rules));
         let prone_crawls = prone_type.map(|obj| obj.crawls);
-        #[cfg(feature = "phobos")]
-        let prone_multiplier = prone_type.map(|obj| rules.prone_speed_for(obj));
-        #[cfg(not(feature = "phobos"))]
-        let prone_multiplier = None;
+        let prone_multiplier = prone_type.and_then(|obj| rules.prone_speed_for(obj));
         OrdinaryMoverVisit {
             snap,
             walk_position_before_step,
@@ -505,9 +516,11 @@ fn advance_ordinary_mover(
         prone_multiplier,
         walk_retry_allowed,
     } = visit;
-    let Some(entity) = entities.get_mut(entity_id) else {
+    let Some((entity, mut hot)) = entities.hot_slot_mut(entity_id) else {
         return;
     };
+    let on_bridge = hot.status().on_bridge();
+    let body_facing = hot.body_facing_mut();
     if entity
         .locomotor
         .as_ref()
@@ -533,8 +546,8 @@ fn advance_ordinary_mover(
 
     // Steering / rotation: rotate in place, then move. ROT=0 means an
     // instant turn.
-    if snap.category != EntityCategory::Infantry {
-        match movement_step::handle_vehicle_rotation(&entity.body_facing, native_frame) {
+    if !snap.category.is_infantry() {
+        match movement_step::handle_vehicle_rotation(body_facing, native_frame) {
             movement_step::RotationResult::StillRotating => return,
             movement_step::RotationResult::ReadyToMove => {}
         }
@@ -543,16 +556,49 @@ fn advance_ordinary_mover(
     if let Some(loco) = entity.locomotor.as_mut() {
         loco.begin_walk_motion();
     }
-    if let Some(head) = movement_step::completed_walk_head(&entity.position, &entity.locomotor) {
-        *walk_per_cell = Some((entity_id, head));
-        return;
-    }
     let object = interner.object_type(entity.type_ref(), rules);
     let adjusted_speed =
         super::foot_speed::adjusted_speed(entity, object, rules.general.veteran_speed, houses);
+    let speed_limit = super::path_batch::group_pace::walk_limit(pace, entity_id);
+    let current_speed = rules.phobos().then(|| {
+        super::walk_step::walk_speed(
+            entity,
+            entity.foot_speed.native_applied_fraction(),
+            adjusted_speed,
+            speed_limit,
+            prone_crawls,
+            prone_multiplier,
+        )
+    });
+    if let Some(head) =
+        movement_step::completed_walk_head(&entity.position, &entity.locomotor, current_speed)
+    {
+        *walk_per_cell = Some((entity_id, head));
+        return;
+    }
+    // Firestorm 2.0 Walk `Internal_Process` `0x0066DC8A..0x0066DCAA` (gamemd
+    // 0x75BF85..0x75BFA6): with the head still too far to count as reached
+    // (17 leptons, or this frame's step with Phobos), an immobilized owner
+    // clears the moving byte and Foot's scold latch and returns without
+    // stepping, keeping its path. Only Firestorm's web term is ported; the
+    // EMP term stays the residual in `walk_step`.
+    if entity.is_webbed(native_frame as i32)
+        && entity.locomotor.as_ref().is_some_and(|loco| {
+            loco.active_kind() == crate::rules::locomotor_type::LocomotorKind::Walk
+        })
+    {
+        if let Some(loco) = entity.locomotor.as_mut() {
+            loco.stop_movement_animation();
+        }
+        entity.navigation.path_runtime_mut().clear_scold_latch();
+        return;
+    }
     super::walk_step::advance(
         entity,
+        on_bridge,
+        body_facing,
         adjusted_speed,
+        speed_limit,
         prone_crawls,
         prone_multiplier,
         native_frame,
@@ -578,229 +624,12 @@ fn advance_ordinary_mover(
     }
 }
 
-/// Derived movement inputs that survive across object turns.
-///
-/// The base contains retained wall/Foot bytes and derived terrain occupation.
-/// Terrain edits rebuild under their epoch. Foot writes replay the owner's
-/// bounded cell-delta journal; after a wall edit, or when the reader fell
-/// behind the journal, the retained bytes' difference from the copy the plane
-/// last took applies instead (the counts wrap, so the sum is exact either
-/// way). The entity touch log maintains building contributions (and, in
-/// fixtures without an overlay grid, mobiles).
-/// Debug checks compare against a fresh sum. No cache data is saved or hashed.
-#[derive(Clone, Default)]
-pub(crate) struct MovementPassCache {
-    blocker: BlockerPlaneCache,
-}
-
-#[derive(Clone, Default)]
-struct BlockerPlaneCache {
-    entry: Option<BlockerPlaneEntry>,
-    /// How often the plane was rebuilt from the whole map and every entity.
-    #[cfg(any(test, feature = "test-support"))]
-    world_rebuilds: usize,
-}
-
-#[derive(Clone)]
-
-struct BlockerPlaneEntry {
-    key: BlockerPlaneKey,
-    plane: crate::sim::pathfinding::BlockerNeighborCounts,
-    sources: BTreeMap<u64, bump_crush::BlockerPlaneSource>,
-    /// The overlay grid's retained wall/Foot bytes as `plane` holds them,
-    /// with the Foot journal revision and wall epoch they are current at.
-    retained: Vec<u8>,
-    foot_revision: u64,
-    wall_epoch: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct BlockerPlaneKey {
-    terrain_epoch: Option<u64>,
-    terrain_membership_epoch: u64,
-    /// Whether an overlay grid retains the wall/Foot bytes: with one, only
-    /// buildings are entity sources.
-    retained_foot: bool,
-    width: u16,
-    height: u16,
-    /// A building's foundation size comes from its type: the rules'
-    /// [`serial`](crate::rules::ruleset::RuleSet::serial).
-    rules: u64,
-}
-
-impl MovementPassCache {
-    /// Read the plane after `blocker_plane` brought it current. Splitting the
-    /// refresh from this borrow lets the live Foot query read the Simulation
-    /// without cloning the plane or owning a second admission cache.
-    pub(crate) fn current_blocker_plane(&self) -> &crate::sim::pathfinding::BlockerNeighborCounts {
-        &self
-            .blocker
-            .entry
-            .as_ref()
-            .expect("blocker plane refreshed before search")
-            .plane
-    }
-
-    /// How often the blocker plane was rebuilt from the whole map and every
-    /// entity.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn blocker_plane_world_rebuilds(&self) -> usize {
-        self.blocker.world_rebuilds
-    }
-
-    /// The kept plane brought current through the touch log. The synchronous
-    /// Foot path request reads it between its Mark(0) and Mark(1), so the
-    /// requester's own removal is included without a whole-world rebuild.
-    pub(crate) fn blocker_plane(
-        &mut self,
-        entities: &mut EntityStore,
-        grid: &PathGrid,
-        resolved_terrain: Option<&ResolvedTerrainGrid>,
-        terrain_objects: &crate::sim::terrain_object::TerrainObjectStore,
-        overlay_grid: Option<&crate::sim::overlay_grid::OverlayGrid>,
-        interner: &crate::sim::intern::StringInterner,
-        rules: &crate::rules::ruleset::RuleSet,
-    ) -> &crate::sim::pathfinding::BlockerNeighborCounts {
-        let blocker = &mut self.blocker;
-        let key = BlockerPlaneKey {
-            terrain_epoch: resolved_terrain.map(ResolvedTerrainGrid::mutation_epoch),
-            terrain_membership_epoch: terrain_objects.membership_epoch(),
-            retained_foot: overlay_grid.is_some(),
-            width: grid.width(),
-            height: grid.height(),
-            rules: rules.serial(),
-        };
-        let retained_foot = key.retained_foot;
-        let touched = match entities.take_touched(TouchReader::BlockerPlane) {
-            Touched::All => None,
-            Touched::Ids(ids) => Some(ids),
-        };
-        match blocker
-            .entry
-            .as_mut()
-            .filter(|entry| entry.key == key && touched.is_some())
-        {
-            Some(entry) => {
-                if let Some(grid) = overlay_grid {
-                    let journal = (entry.wall_epoch == grid.blocker_plane_epoch())
-                        .then(|| grid.foot_neighbor_changes_since(entry.foot_revision))
-                        .flatten();
-                    match journal {
-                        Some(changes) => {
-                            for (index, delta) in changes {
-                                entry.plane.apply_retained_delta(index, delta);
-                                entry.retained[index] = entry.retained[index].wrapping_add(delta);
-                            }
-                        }
-                        None => entry.plane.apply_retained_difference(
-                            &mut entry.retained,
-                            grid.retained_neighbor_counts(),
-                        ),
-                    }
-                    entry.foot_revision = grid.foot_neighbor_revision();
-                    entry.wall_epoch = grid.blocker_plane_epoch();
-                }
-                for id in touched.into_iter().flatten() {
-                    // With the retained Foot bytes only a building is a
-                    // source (`blocker_plane_source`), and a stored object's
-                    // category never changes: a touched object of another
-                    // category without a source still has none. The category
-                    // column says so without loading the entity.
-                    if retained_foot
-                        && entities
-                            .category_of(id)
-                            .is_some_and(|category| category != EntityCategory::Structure)
-                        && !entry.sources.contains_key(&id)
-                    {
-                        continue;
-                    }
-                    let now = entities.get(id).and_then(|entity| {
-                        bump_crush::blocker_plane_source(
-                            entity,
-                            resolved_terrain,
-                            interner,
-                            rules,
-                            retained_foot,
-                        )
-                    });
-                    if entry.sources.get(&id) == now.as_ref() {
-                        continue;
-                    }
-                    if let Some(old) = entry.sources.remove(&id) {
-                        old.remove_from(&mut entry.plane);
-                    }
-                    if let Some(now) = now {
-                        now.add_to(&mut entry.plane);
-                        entry.sources.insert(id, now);
-                    }
-                }
-            }
-            None => {
-                let mut plane = bump_crush::blocker_plane_base(
-                    grid.width(),
-                    grid.height(),
-                    resolved_terrain,
-                    terrain_objects,
-                    overlay_grid,
-                );
-                let mut sources = BTreeMap::new();
-                for entity in entities.values() {
-                    if let Some(source) = bump_crush::blocker_plane_source(
-                        entity,
-                        resolved_terrain,
-                        interner,
-                        rules,
-                        retained_foot,
-                    ) {
-                        source.add_to(&mut plane);
-                        sources.insert(entity.stable_id(), source);
-                    }
-                }
-                blocker.entry = Some(BlockerPlaneEntry {
-                    key,
-                    plane,
-                    sources,
-                    retained: overlay_grid
-                        .map_or_else(Vec::new, |grid| grid.retained_neighbor_counts().to_vec()),
-                    foot_revision: overlay_grid.map_or(0, |grid| grid.foot_neighbor_revision()),
-                    wall_epoch: overlay_grid.map_or(0, |grid| grid.blocker_plane_epoch()),
-                });
-                #[cfg(any(test, feature = "test-support"))]
-                {
-                    blocker.world_rebuilds += 1;
-                }
-            }
-        }
-        let plane = &blocker
-            .entry
-            .as_ref()
-            .expect("plane was just ensured")
-            .plane;
-        debug_assert!(
-            !crate::sim::touch_log::live_read_check_enabled()
-                || *plane
-                    == bump_crush::build_blocker_neighbor_counts_with_overlays(
-                        entities,
-                        grid.width(),
-                        grid.height(),
-                        resolved_terrain,
-                        terrain_objects,
-                        overlay_grid,
-                        interner,
-                        rules,
-                    ),
-            "the kept blocker plane diverged from a build of the whole world"
-        );
-        plane
-    }
-}
-
 /// The visit's entry work, run once before the ordinary mover advances.
 /// Resuming after a world callback must not repeat it: it runs the idle
 /// Walk tail. Returns whether the object still advances as an ordinary
 /// mover.
 fn prepare_movement_visit(entities: &mut EntityStore, entity_id: u64) -> bool {
-    let Some(entity) = entities.get(entity_id) else {
+    let Some((entity, status)) = entities.get_with_status(entity_id) else {
         return false;
     };
     // Walk75AEC0 is the Process of every live Foot (FootClass::AI
@@ -813,7 +642,7 @@ fn prepare_movement_visit(entities: &mut EntityStore, entity_id: u64) -> bool {
             LocomotorKind::Walk | LocomotorKind::Mech
         ) && (loco.step_head().is_some() || loco.walk_destination().is_some())
     });
-    let idle_tail = entity.is_active() && !walk_route;
+    let idle_tail = status.is_active() && !walk_route;
     // A Drive or Ship got here through the outer Process gates
     // (`track_turn`: Drive 0x4B08D1..0x4B0A69 / Ship 0x69FF98..0x6A0131),
     // which admit Process_Movement (0x4B0A79 / 0x6A0142) for a moving class
@@ -864,9 +693,9 @@ pub(crate) fn tick_movement_with_grids(
     sim.session.set_tick_for_test(sim_tick);
     sim.session.set_binary_frame_for_test(native_frame);
     *sim.house_alliances_mut_for_test() = alliances.clone();
-    sim.path_grid = path_grid.cloned().map(std::sync::Arc::new);
-    sim.zone_grid = zone_grid.cloned().map(Into::into);
-    sim.resolved_terrain = resolved_terrain.cloned();
+    sim.map.path_grid = path_grid.cloned().map(std::sync::Arc::new);
+    sim.map.zone_grid = zone_grid.cloned().map(Into::into);
+    sim.map.resolved_terrain = resolved_terrain.cloned();
     sim.set_playfield_bounds_for_test(playfield_bounds);
     sim.set_terrain_speed_config_for_test(terrain_speed_config.clone());
     let order = live_order
@@ -903,6 +732,23 @@ pub(crate) enum MoverReentry {
 }
 
 impl PendingMovementPass {
+    pub(crate) fn active_track(
+        id: u64,
+        family: super::track_process::TrackFamily,
+        moved: u32,
+    ) -> Self {
+        let mut effects = MovementPassEffects::default();
+        effects.stats.movers_total = 1;
+        effects.stats.moved_steps = moved;
+        effects.native_track = Some(super::track_process::TrackInvocation {
+            entity_id: id,
+            family,
+            active_gate: true,
+            retry: false,
+        });
+        Self { effects }
+    }
+
     pub(crate) fn take_foot_path_request(&mut self) -> Option<FootPathRequest> {
         self.effects.foot_path_request.take()
     }
@@ -935,14 +781,21 @@ impl PendingMovementPass {
     /// `MoverReentry`), reading the Simulation's current grids and state.
     pub(crate) fn reenter_mover(
         &mut self,
-        sim: &mut crate::sim::world::Simulation,
+        playfield_bounds: Option<PlayfieldBounds>,
+        entities: &mut EntityStore,
+        interner: &crate::sim::intern::StringInterner,
+        houses: &crate::sim::houses::Houses,
+        path_grid: Option<&PathGrid>,
+        terrain: Option<&ResolvedTerrainGrid>,
+        binary_frame: u32,
         reentry: MoverReentry,
         rules: &crate::rules::ruleset::RuleSet,
+        pace: Option<&super::path_batch::PathBatch>,
     ) {
         let grids = PassGrids {
-            path_grid: sim.path_grid.as_deref(),
-            resolved_terrain: sim.resolved_terrain.as_ref(),
-            playfield_bounds: sim.playfield_bounds(),
+            path_grid,
+            resolved_terrain: terrain,
+            playfield_bounds,
         };
         let (entity_id, entry) = match reentry {
             MoverReentry::FootPath(request) => {
@@ -951,14 +804,15 @@ impl PendingMovementPass {
             MoverReentry::AfterTrackEnd(entity_id) => (entity_id, VisitEntry::AfterTrackEnd),
         };
         advance_ordinary_mover(
-            &mut sim.substrate.entities,
+            &mut *entities,
             entity_id,
             grids,
-            sim.session.binary_frame(),
-            &mut sim.interner,
+            binary_frame,
+            interner,
             rules,
-            &sim.houses,
+            houses,
             &mut self.effects,
+            pace,
             entry,
         );
     }
@@ -991,9 +845,10 @@ pub(crate) fn begin_movement(
     native_frame: u32,
     resolved_terrain: Option<&ResolvedTerrainGrid>,
     playfield_bounds: Option<PlayfieldBounds>,
-    interner: &mut crate::sim::intern::StringInterner,
+    interner: &crate::sim::intern::StringInterner,
     rules: &crate::rules::ruleset::RuleSet,
     houses: &crate::sim::houses::Houses,
+    pace: Option<&super::path_batch::PathBatch>,
 ) -> PendingMovementPass {
     let grids = PassGrids {
         path_grid,
@@ -1001,6 +856,23 @@ pub(crate) fn begin_movement(
         playfield_bounds,
     };
     let mut effects = MovementPassEffects::default();
+    // Drive/Ship enter the pass only to hand Process_Movement or its retained
+    // track to the Simulation. Ask their locomotor once here instead of
+    // running Walk's idle-tail preparation and the ordinary-mover dispatch,
+    // which would look the same entity up twice more and find no Walk work.
+    if let Some(actor) = entities.get(entity_id)
+        && let Some(family) = actor
+            .locomotor
+            .as_ref()
+            .and_then(|loco| super::track_process::TrackFamily::from_kind(loco.active_kind()))
+    {
+        if super::track_head::active_track_family(actor).is_some() {
+            return PendingMovementPass::active_track(entity_id, family, 0);
+        }
+        effects.stats.movers_total = 1;
+        effects.track_movement = Some((entity_id, family));
+        return PendingMovementPass { effects };
+    }
     let ordinary_mover = prepare_movement_visit(entities, entity_id);
     if ordinary_mover {
         advance_ordinary_mover(
@@ -1012,6 +884,7 @@ pub(crate) fn begin_movement(
             rules,
             houses,
             &mut effects,
+            pace,
             VisitEntry::Process,
         );
     }
@@ -1025,320 +898,3 @@ pub(crate) fn finish_movement_pass(pending: PendingMovementPass) -> MovementTick
 #[cfg(all(test, tests_sim_movement))]
 #[path = "track_chain_migration_tests.rs"]
 mod track_chain_migration_tests;
-
-#[cfg(all(test, tests_sim_movement))]
-mod pass_cache_tests {
-    use super::*;
-    use crate::sim::game_entity::GameEntity;
-    use crate::sim::intern::test_interner;
-    use crate::sim::occupancy::CellListInsertion;
-
-    #[test]
-    fn retained_foot_changes_replay_without_world_rebuild_or_position_reconstruction() {
-        let grid = PathGrid::new(5, 5);
-        let terrain = ResolvedTerrainGrid::from_cells(
-            5,
-            5,
-            (0..5)
-                .flat_map(|y| {
-                    (0..5).map(move |x| crate::map::resolved_terrain::test_flat_cell(x, y))
-                })
-                .collect(),
-        );
-        let mut overlays = crate::sim::overlay_grid::OverlayGrid::new(5, 5);
-        let mut entities = EntityStore::new();
-        let mut unit = GameEntity::test_default(7, "MTNK", "Americans", 2, 2);
-        unit.lifecycle.set_cell_marked_for_test(true);
-        entities.insert(unit);
-        let interner = test_interner();
-        let mut cache = MovementPassCache::default();
-        overlays.adjust_foot_neighbor_source(Some(&terrain), (2, 2), true);
-        assert_eq!(
-            cache
-                .blocker_plane(
-                    &mut entities,
-                    &grid,
-                    Some(&terrain),
-                    &Default::default(),
-                    Some(&overlays),
-                    &interner,
-                    crate::rules::ruleset::RuleSet::empty_for_test()
-                )
-                .count_at(1, 1),
-            1,
-            "do not double-count live Foot positions"
-        );
-        entities.get_mut(7).unwrap().position.set_rx_for_test(4);
-        assert_eq!(
-            cache
-                .blocker_plane(
-                    &mut entities,
-                    &grid,
-                    Some(&terrain),
-                    &Default::default(),
-                    Some(&overlays),
-                    &interner,
-                    crate::rules::ruleset::RuleSet::empty_for_test()
-                )
-                .count_at(1, 1),
-            1,
-            "physical flight preserves history"
-        );
-        overlays.adjust_foot_neighbor_source(Some(&terrain), (2, 2), false);
-        overlays.adjust_foot_neighbor_source(Some(&terrain), (3, 2), true);
-        let current = cache.blocker_plane(
-            &mut entities,
-            &grid,
-            Some(&terrain),
-            &Default::default(),
-            Some(&overlays),
-            &interner,
-            crate::rules::ruleset::RuleSet::empty_for_test(),
-        );
-        assert_eq!(current.count_at(1, 1), 0);
-        assert_eq!(current.count_at(4, 1), 1);
-        assert_eq!(cache.blocker_plane_world_rebuilds(), 1);
-        // A dormant reader can miss the bounded journal; the retained bytes'
-        // difference must recover the authoritative wrapping bytes, not
-        // inferred occupancy, without reading the whole world.
-        for _ in 0..260 {
-            overlays.adjust_foot_neighbor_source(Some(&terrain), (3, 2), false);
-            overlays.adjust_foot_neighbor_source(Some(&terrain), (2, 2), true);
-        }
-        let expected = bump_crush::build_blocker_neighbor_counts_with_overlays(
-            &entities,
-            5,
-            5,
-            Some(&terrain),
-            &Default::default(),
-            Some(&overlays),
-            &interner,
-            crate::rules::ruleset::RuleSet::empty_for_test(),
-        );
-        assert_eq!(
-            cache.blocker_plane(
-                &mut entities,
-                &grid,
-                Some(&terrain),
-                &Default::default(),
-                Some(&overlays),
-                &interner,
-                crate::rules::ruleset::RuleSet::empty_for_test()
-            ),
-            &expected
-        );
-        assert_eq!(cache.blocker_plane_world_rebuilds(), 1);
-    }
-
-    /// A marked object that starts dying stays on the occupancy grid. Its
-    /// writer takes it mutably from the store, which is all the plane needs.
-    #[test]
-    fn the_kept_blocker_plane_follows_a_marked_object_that_starts_dying() {
-        let grid = PathGrid::new(5, 5);
-        let mut entities = EntityStore::new();
-        let mut occupancy = OccupancyGrid::new();
-        let mut unit = GameEntity::test_default(7, "MTNK", "Americans", 2, 2);
-        unit.lifecycle.set_cell_marked_for_test(true);
-        entities.insert(unit);
-        occupancy.add(
-            2,
-            2,
-            7,
-            MovementLayer::Ground,
-            None,
-            CellListInsertion::PrependNonBuilding,
-        );
-        let interner = test_interner();
-        let mut cache = MovementPassCache::default();
-
-        let before = cache
-            .blocker_plane(
-                &mut entities,
-                &grid,
-                None,
-                &Default::default(),
-                None,
-                &interner,
-                crate::rules::ruleset::RuleSet::empty_for_test(),
-            )
-            .clone();
-        assert_eq!(
-            before.count_at(1, 1),
-            1,
-            "the marked unit is a neighbour source"
-        );
-        // Nothing touched: kept (and cross-checked in debug builds).
-        let again = cache
-            .blocker_plane(
-                &mut entities,
-                &grid,
-                None,
-                &Default::default(),
-                None,
-                &interner,
-                crate::rules::ruleset::RuleSet::empty_for_test(),
-            )
-            .clone();
-        assert_eq!(again, before);
-
-        // Death sequence: the object stays on the grid.
-        entities.get_mut(7).unwrap().death.set_dying_for_test(true);
-        let after = cache
-            .blocker_plane(
-                &mut entities,
-                &grid,
-                None,
-                &Default::default(),
-                None,
-                &interner,
-                crate::rules::ruleset::RuleSet::empty_for_test(),
-            )
-            .clone();
-        assert_eq!(
-            after.count_at(1, 1),
-            0,
-            "a dying object is not a neighbour source"
-        );
-        assert_ne!(after, before);
-        assert_eq!(
-            cache.blocker_plane_world_rebuilds(),
-            1,
-            "only the first use read the whole world"
-        );
-    }
-
-    /// A grid that retains its wall plane, as every production grid does, is
-    /// read for that plane only: an ore write moves the grid's general epoch
-    /// and must not rebuild the blocker plane; a wall-plane write reaches it
-    /// as the retained bytes' difference, without reading the whole world.
-    #[test]
-    fn ore_writes_do_not_rebuild_the_kept_blocker_plane() {
-        let grid = PathGrid::new(5, 5);
-        let mut entities = EntityStore::new();
-        let interner = test_interner();
-        let mut overlays = crate::sim::overlay_grid::OverlayGrid::new(5, 5);
-        let mut cache = MovementPassCache::default();
-        let mut plane = |cache: &mut MovementPassCache,
-                         overlays: &crate::sim::overlay_grid::OverlayGrid| {
-            cache
-                .blocker_plane(
-                    &mut entities,
-                    &grid,
-                    None,
-                    &Default::default(),
-                    Some(overlays),
-                    &interner,
-                    crate::rules::ruleset::RuleSet::empty_for_test(),
-                )
-                .clone()
-        };
-        let before = plane(&mut cache, &overlays);
-        let epoch = overlays.mutation_epoch();
-        overlays.place_overlay(2, 2, 102, 5);
-        assert_ne!(
-            overlays.mutation_epoch(),
-            epoch,
-            "the ore write is a mutation"
-        );
-        assert_eq!(plane(&mut cache, &overlays), before);
-        assert_eq!(cache.blocker_plane_world_rebuilds(), 1);
-
-        overlays.seed_neighbor_counts_for_tests(3);
-        assert_eq!(plane(&mut cache, &overlays).count_at(2, 2), 3);
-        assert_eq!(cache.blocker_plane_world_rebuilds(), 1);
-    }
-
-    /// Random edits through the store, the plane brought current after each
-    /// batch and compared with a build of the whole world. Counts wrap, so a
-    /// source taken out must leave exactly what was there before it went in.
-    #[test]
-    fn the_kept_blocker_plane_equals_a_whole_world_build_after_random_edits() {
-        use crate::rules::ini_parser::IniFile;
-        let rules = crate::rules::ruleset::RuleSet::from_ini(&IniFile::from_str(
-            "[VehicleTypes]
-0=MTNK
-[BuildingTypes]
-0=GAPOWR
-             [MTNK]
-Speed=4
-[GAPOWR]
-Foundation=2x2
-",
-        ))
-        .expect("rules");
-        let grid = PathGrid::new(12, 12);
-        let mut entities = EntityStore::new();
-        let mut cache = MovementPassCache::default();
-        for name in ["Americans", "MTNK", "GAPOWR"] {
-            crate::sim::intern::test_intern(name);
-        }
-        let interner = test_interner();
-        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut next = |bound: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % bound
-        };
-        for step in 0..800 {
-            let id = 1 + next(10);
-            let cell = (next(12) as u16, next(12) as u16);
-            match next(6) {
-                0 => {
-                    entities.remove(id);
-                }
-                1 | 2 => {
-                    let building = next(3) == 0;
-                    let kind = if building { "GAPOWR" } else { "MTNK" };
-                    let mut entity =
-                        GameEntity::test_default(id, kind, "Americans", cell.0, cell.1);
-                    if building {
-                        entity
-                            .set_category_for_test(crate::map::entities::EntityCategory::Structure);
-                    }
-                    entity.lifecycle.set_cell_marked_for_test(true);
-                    entities.insert(entity);
-                }
-                edit => {
-                    if let Some(entity) = entities.get_mut(id) {
-                        match edit {
-                            3 => {
-                                entity.position.set_rx_for_test(cell.0);
-                                entity.position.set_ry_for_test(cell.1);
-                            }
-                            4 => entity.death.set_dying_for_test(!entity.death.is_dying()),
-                            _ => entity
-                                .lifecycle
-                                .set_cell_marked_for_test(!entity.lifecycle.cell_marked()),
-                        }
-                    }
-                }
-            }
-            if step % 3 == 0 {
-                let kept = cache
-                    .blocker_plane(
-                        &mut entities,
-                        &grid,
-                        None,
-                        &Default::default(),
-                        None,
-                        &interner,
-                        &rules,
-                    )
-                    .clone();
-                let built = bump_crush::build_blocker_neighbor_counts_with_overlays(
-                    &entities,
-                    12,
-                    12,
-                    None,
-                    &Default::default(),
-                    None,
-                    &interner,
-                    &rules,
-                );
-                assert_eq!(kept, built, "step {step}");
-            }
-        }
-        assert_eq!(cache.blocker_plane_world_rebuilds(), 1);
-    }
-}

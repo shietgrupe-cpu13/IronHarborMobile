@@ -8,7 +8,7 @@
 //! Only the order of GPU work has to stay the same. wgpu applies a
 //! `Queue::write_*` at the next `submit`, ahead of that submission's command
 //! buffers, so a write made for the next frame must not overtake the frame
-//! still on its way (<https://docs.rs/wgpu/30.0.1/wgpu/struct.Queue.html#method.write_buffer>).
+//! still on its way (<https://docs.rs/wgpu/31.0.1/wgpu/struct.Queue.html#method.write_buffer>).
 //! [`HandoffQueue`] makes every use of the GPU context's queue wait for that
 //! frame first, and the context's surface calls do the same.
 //!
@@ -41,6 +41,9 @@ impl Shared {
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     fn finish(&self, panic: Option<Panic>) {
         let mut slot = self.lock();
+        // Finish the heartbeat before waking a waiter that may send the next
+        // frame right away; otherwise this Done could clear the new Queued.
+        crate::util::observability::handoff_finished();
         match panic {
             // Left outstanding, so the next wait takes the slow path and sees it.
             Some(panic) => *slot = Some(panic),
@@ -77,19 +80,22 @@ impl Shared {
 
 /// Waits for the frame on its way to the driver.
 #[derive(Clone)]
-pub(crate) struct HandoffWaiter(Arc<Shared>);
+pub struct HandoffWaiter(Arc<Shared>);
 
 impl HandoffWaiter {
     /// Return once no frame is on its way. A panic on the hand-off thread
     /// continues here.
-    pub(crate) fn wait(&self) {
+    pub fn wait(&self) {
         if self.0.outstanding.load(Ordering::Acquire) {
+            let _phase = crate::util::observability::PhaseGuard::enter(
+                crate::util::observability::Phase::HandoffWait,
+            );
             self.0.block();
         }
     }
 
     /// The time waits spent blocked since the last call.
-    pub(crate) fn take_waited(&self) -> Duration {
+    pub fn take_waited(&self) -> Duration {
         Duration::from_nanos(self.0.waited_ns.swap(0, Ordering::Relaxed))
     }
 }
@@ -105,7 +111,7 @@ pub struct HandoffQueue {
 }
 
 impl HandoffQueue {
-    pub(crate) fn new(queue: wgpu::Queue, handoff: HandoffWaiter) -> Self {
+    pub fn new(queue: wgpu::Queue, handoff: HandoffWaiter) -> Self {
         Self { queue, handoff }
     }
 }
@@ -127,14 +133,14 @@ struct Worker {
 }
 
 /// Owns the hand-off thread, which runs one job at a time.
-pub(crate) struct FrameHandoff {
+pub struct FrameHandoff {
     shared: Arc<Shared>,
     /// `None` runs each job inline: the browser, or a failed thread start.
     worker: Option<Worker>,
 }
 
 impl FrameHandoff {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let shared = Arc::new(Shared {
             outstanding: AtomicBool::new(false),
             panic: Mutex::new(None),
@@ -158,6 +164,9 @@ impl FrameHandoff {
             .name("frame-handoff".into())
             .spawn(move || {
                 for job in inbox {
+                    crate::util::observability::handoff_stage(
+                        crate::util::observability::HandoffStage::Submit,
+                    );
                     let run = std::panic::AssertUnwindSafe(|| run_job(job));
                     finished.finish(std::panic::catch_unwind(run).err());
                 }
@@ -171,23 +180,39 @@ impl FrameHandoff {
         }
     }
 
-    pub(crate) fn waiter(&self) -> HandoffWaiter {
+    pub fn waiter(&self) -> HandoffWaiter {
         HandoffWaiter(Arc::clone(&self.shared))
     }
 
     /// Run `job` on the hand-off thread, after any job before it.
-    pub(crate) fn send(&self, job: impl FnOnce() + wgpu::WasmNotSend + 'static) {
+    pub fn send(&self, job: impl FnOnce() + wgpu::WasmNotSend + 'static) {
         self.waiter().wait();
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         if let Some(worker) = &self.worker {
             self.shared.outstanding.store(true, Ordering::Release);
-            worker
-                .jobs
-                .send(Box::new(job))
-                .expect("the frame hand-off thread outlives its sender");
+            crate::util::observability::handoff_queued();
+            let job: Job = Box::new(job);
+            if let Err(error) = worker.jobs.send(job) {
+                // The worker thread is gone: run this frame here instead of
+                // leaving `outstanding` set forever for the next wait.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_job(error.0);
+                }));
+                crate::util::observability::handoff_finished();
+                self.shared.outstanding.store(false, Ordering::Release);
+                self.shared.changed.notify_all();
+                if let Err(panic) = result {
+                    std::panic::resume_unwind(panic);
+                }
+            }
             return;
         }
-        job();
+        crate::util::observability::handoff_queued();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        crate::util::observability::handoff_finished();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
@@ -212,17 +237,21 @@ fn run_job(job: Job) {
 }
 
 /// The submission of a frame handed over; asking for it waits for that frame.
-pub(crate) struct FrameSubmission {
-    index: Arc<OnceLock<wgpu::SubmissionIndex>>,
+/// A completed hand-off can have no index (WebGPU, or a rejected submission).
+pub struct FrameSubmission {
+    index: Arc<OnceLock<Option<wgpu::SubmissionIndex>>>,
     handoff: HandoffWaiter,
 }
 
 impl FrameSubmission {
-    pub(crate) fn new(index: Arc<OnceLock<wgpu::SubmissionIndex>>, handoff: HandoffWaiter) -> Self {
+    pub fn new(
+        index: Arc<OnceLock<Option<wgpu::SubmissionIndex>>>,
+        handoff: HandoffWaiter,
+    ) -> Self {
         Self { index, handoff }
     }
 
-    pub(crate) fn index(&self) -> wgpu::SubmissionIndex {
+    pub fn index(&self) -> Option<wgpu::SubmissionIndex> {
         self.handoff.wait();
         self.index
             .get()
@@ -236,6 +265,18 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn a_completed_handoff_can_have_no_submission_index() {
+        let handoff = FrameHandoff::new();
+        let index = Arc::new(OnceLock::new());
+        let submitted = Arc::clone(&index);
+        handoff.send(move || {
+            submitted.set(None).unwrap();
+        });
+        let frame = FrameSubmission::new(index, handoff.waiter());
+        assert!(frame.index().is_none());
+    }
 
     #[test]
     fn a_wait_returns_only_after_the_frame_on_its_way() {
@@ -271,6 +312,26 @@ mod tests {
         assert_eq!(raised.downcast_ref::<&str>(), Some(&"the driver went away"));
         waiter.wait();
         handoff.send(|| {});
+        handoff.waiter().wait();
+    }
+
+    #[test]
+    fn a_dead_handoff_worker_runs_the_job_inline_instead_of_stalling() {
+        let mut handoff = FrameHandoff::new();
+        if let Some(Worker { jobs, thread }) = handoff.worker.take() {
+            drop(jobs);
+            let _ = thread.join();
+        }
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        drop(inbox);
+        handoff.worker = Some(Worker {
+            jobs,
+            thread: std::thread::spawn(|| {}),
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        handoff.send(move || flag.store(true, Ordering::SeqCst));
+        assert!(ran.load(Ordering::SeqCst));
         handoff.waiter().wait();
     }
 
@@ -328,13 +389,13 @@ mod tests {
         let frame_queue = queue.clone();
         handoff.send(move || {
             held.recv().unwrap();
-            frame_queue.submit([encoder.finish()]);
+            let _ = frame_queue.submit([encoder.finish()]);
         });
         let writer = {
             let source = source.clone();
             std::thread::spawn(move || {
                 ordered.write_buffer(&source, 0, &[2, 2, 2, 2]);
-                ordered.submit([]);
+                let _ = ordered.submit([]);
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(30));

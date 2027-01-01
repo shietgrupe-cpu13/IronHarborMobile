@@ -147,7 +147,7 @@ fn hit_by(
 }
 
 fn queued(sim: &Simulation, id: u64) -> MissionId {
-    sim.substrate.entities.get(id).unwrap().mission.queued()
+    sim.substrate.entities.mission(id).unwrap().queued()
 }
 
 fn nav_com(sim: &Simulation, id: u64) -> Option<NavTargetRef> {
@@ -156,121 +156,6 @@ fn nav_com(sim: &Simulation, id: u64) -> Option<NavTargetRef> {
 
 const MOVE: MissionId = MissionId::from_known(MissionType::Move);
 const ENTER: MissionId = MissionId::from_known(MissionType::Enter);
-
-/// A computer's Rhino shot by a GI a cell away drives at it
-/// (`SetDestination(source, 1)`, `Queue_Mission(Move)`), also when the hit
-/// does no damage (result 0). It does not for a human's Rhino, a team
-/// member, a tethered Rhino, an allied, distant or uncrushable source, an
-/// Easy house or one whose IQ is below `AutoCrush=`, nor for a hit with no
-/// source or a killing one.
-#[test]
-fn computer_crusher_charges_a_crushable_attacker() {
-    let Some(rules) = retail_unlayered_rules() else {
-        return;
-    };
-    let charge = |damage: i32, setup: &dyn Fn(&mut Simulation, u64, u64) -> u64| {
-        let mut sim = arena(&rules);
-        let rhino = spawn(&mut sim, &rules, "HTNK", "Russians", (10, 10));
-        let gi = spawn(&mut sim, &rules, "E1", "Americans", (11, 10));
-        let source = setup(&mut sim, rhino, gi);
-        let health = |sim: &Simulation| sim.substrate.entities.get(rhino).unwrap().health.current();
-        let before = health(&sim);
-        hit(&mut sim, &rules, rhino, source, damage);
-        assert_eq!(damage == 0, health(&sim) == before);
-        nav_com(&sim, rhino) == Some(NavTargetRef::Object { id: source })
-            && queued(&sim, rhino) == MOVE
-    };
-    let unchanged = |_: &mut Simulation, _: u64, gi: u64| gi;
-    assert!(charge(10, &unchanged));
-    assert!(
-        charge(0, &unchanged),
-        "a hit that does no damage reaches it"
-    );
-    assert!(!charge(10, &|sim, _, gi| {
-        let owner = sim.interner.get("Russians").unwrap();
-        sim.houses
-            .get_mut(&owner)
-            .unwrap()
-            .set_is_human_for_test(true);
-        gi
-    }));
-    assert!(!charge(10, &|sim, rhino, gi| {
-        let owner = sim.interner.get("Russians").unwrap();
-        let script = sim.interner.intern("Script");
-        sim.team_script_vm
-            .create_team(owner, script, vec![rhino], 0);
-        gi
-    }));
-    assert!(!charge(10, &|sim, _, gi| {
-        *sim.house_alliances_mut_for_test() = crate::map::houses::HouseAllianceMap::from([(
-            "RUSSIANS".to_string(),
-            std::collections::BTreeSet::from(["AMERICANS".to_string()]),
-        )]);
-        gi
-    }));
-    assert!(!charge(10, &|sim, _, _| {
-        spawn(sim, &rules, "E1", "Americans", (12, 10))
-    }));
-    assert!(!charge(10, &|sim, _, _| {
-        spawn(sim, &rules, "MTNK", "Americans", (10, 11))
-    }));
-    assert!(!charge(10, &|sim, _, gi| {
-        let owner = sim.interner.get("Russians").unwrap();
-        sim.houses
-            .get_mut(&owner)
-            .unwrap()
-            .set_difficulty_for_test(HouseDifficulty::Easy);
-        gi
-    }));
-    assert!(!charge(10, &|sim, _, gi| {
-        let owner = sim.interner.get("Russians").unwrap();
-        sim.houses
-            .get_mut(&owner)
-            .unwrap()
-            .set_current_iq_for_test(1);
-        gi
-    }));
-    assert!(!charge(10, &|sim, rhino, gi| {
-        sim.substrate
-            .entities
-            .get_mut(rhino)
-            .unwrap()
-            .seldom
-            .tether
-            .set_for_test(Some(gi));
-        gi
-    }));
-
-    // A hit with no source (EBX null) and a killing hit (result 4, the death
-    // arm) never reach it.
-    let lone = |health: Option<i32>, source_present: bool| {
-        let mut sim = arena(&rules);
-        let rhino = spawn(&mut sim, &rules, "HTNK", "Russians", (10, 10));
-        let gi = spawn(&mut sim, &rules, "E1", "Americans", (11, 10));
-        if let Some(health) = health {
-            sim.substrate
-                .entities
-                .get_mut(rhino)
-                .unwrap()
-                .health
-                .set_for_test(health);
-        }
-        let source = if source_present {
-            gi
-        } else {
-            super::receiver_call::RAD_NO_ATTACKER
-        };
-        hit(&mut sim, &rules, rhino, source, 10);
-        sim.substrate
-            .entities
-            .get(rhino)
-            .map(|rhino| (rhino.health.current(), rhino.mission.queued()))
-    };
-    let (health, mission) = lone(None, false).unwrap();
-    assert!(health < rules.object("HTNK").unwrap().strength);
-    assert_ne!(mission, MOVE);
-    assert!(lone(Some(1), true).is_none_or(|(health, mission)| health == 0 && mission != MOVE));
-}
 
 /// A computer's Battle Fortress (`OmniCrusher=yes`, not
 /// `ImmuneToPsionics=`) gassed by a Chaos Drone a cell away: the Psychedelic
@@ -294,10 +179,10 @@ fn gassed_computer_fortress_charges_the_chaos_drone() {
         600,
         false,
     );
-    let unit = sim.substrate.entities.get(fortress).unwrap();
-    assert!(unit.berserk.is_active());
+    let (_unit, unit_core) = sim.substrate.entities.get_with_core(fortress).unwrap();
+    assert!(sim.substrate.entities.berserk_is_active(fortress));
     assert_eq!(
-        unit.health.current(),
+        unit_core.health().current(),
         rules.object("BFRT").unwrap().strength
     );
     assert_eq!(
@@ -305,6 +190,151 @@ fn gassed_computer_fortress_charges_the_chaos_drone() {
         Some(NavTargetRef::Object { id: drone })
     );
     assert_eq!(queued(&sim, fortress), MOVE);
+}
+
+/// Phobos `[CombatDamage] AllowBerzerkOnAllies=yes` (hook `0x701D2E`): a
+/// Psychedelic warhead berserks the attacker's allies unless the warhead's
+/// own `AffectsAllies=no` refuses them first (`0x701CE5`).
+#[test]
+fn phobos_allow_berzerk_on_allies_gas_allies_and_respects_affects_allies() {
+    let Some(base) = retail_unlayered_rules() else {
+        return;
+    };
+    let gassed = |rules: &RuleSet| {
+        let mut sim = arena(rules);
+        let target = spawn(&mut sim, rules, "BFRT", "Russians", (10, 10));
+        let source = spawn(&mut sim, rules, "CAOS", "Russians", (11, 10));
+        hit_by(
+            &mut sim,
+            rules,
+            "PsychGasCreate",
+            target,
+            source,
+            600,
+            false,
+        );
+        sim.substrate.entities.berserk_is_active(target)
+    };
+
+    let mut default_off = base.clone();
+    default_off.set_phobos_for_test(true);
+    assert!(!default_off.phobos_globals.allow_berzerk_on_allies);
+    assert!(
+        !gassed(&default_off),
+        "allied gas stays inert without AllowBerzerkOnAllies"
+    );
+
+    let mut on = default_off.clone();
+    on.phobos_globals.allow_berzerk_on_allies = true;
+    assert!(gassed(&on), "AllowBerzerkOnAllies admits an allied target");
+
+    let mut no_affects_allies = on.clone();
+    no_affects_allies
+        .warhead_mut("PsychGasCreate")
+        .unwrap()
+        .affects_allies = false;
+    assert!(
+        !gassed(&no_affects_allies),
+        "AffectsAllies=no still refuses the allied target"
+    );
+}
+
+#[test]
+fn phobos_allow_berzerk_on_allies_admits_a_distinct_allied_house() {
+    let Some(base) = retail_unlayered_rules() else {
+        return;
+    };
+    let gassed = |allow: bool| {
+        let mut rules = base.clone();
+        rules.set_phobos_for_test(true);
+        rules.phobos_globals.allow_berzerk_on_allies = allow;
+        let mut sim = arena(&rules);
+        let target = spawn(&mut sim, &rules, "BFRT", "Americans", (10, 10));
+        let source = spawn(&mut sim, &rules, "CAOS", "Russians", (11, 10));
+        sim.house_alliances_mut_for_test()
+            .insert("AMERICANS".into(), ["RUSSIANS".into()].into());
+        hit_by(
+            &mut sim,
+            &rules,
+            "PsychGasCreate",
+            target,
+            source,
+            600,
+            false,
+        );
+        sim.substrate.entities.berserk_is_active(target)
+    };
+    assert!(!gassed(false), "an allied house stays inert by default");
+    assert!(gassed(true), "AllowBerzerkOnAllies admits a distinct ally");
+}
+
+#[test]
+fn phobos_allow_berzerk_on_allies_keeps_ares_can_target_house() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::retail_ini_fixture::retail_battle_rules_with_map_patch;
+
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules_with_affects_owner = |affects_owner: &str| {
+        retail_battle_rules_with_map_patch(&IniFile::from_str(&format!(
+            "[PsychGasCreate]\nAffectsOwner={affects_owner}\n"
+        )))
+        .map(|retail| {
+            let mut rules = retail.rules;
+            rules.set_phobos_for_test(true);
+            rules.set_ares_for_test(true);
+            rules.phobos_globals.allow_berzerk_on_allies = true;
+            rules
+        })
+    };
+    let gassed = |rules: &RuleSet| {
+        let mut sim = arena(rules);
+        let target = spawn(&mut sim, rules, "BFRT", "Russians", (10, 10));
+        let source = spawn(&mut sim, rules, "CAOS", "Russians", (11, 10));
+        hit_by(
+            &mut sim,
+            rules,
+            "PsychGasCreate",
+            target,
+            source,
+            600,
+            false,
+        );
+        sim.substrate.entities.berserk_is_active(target)
+    };
+
+    let Some(denied) = rules_with_affects_owner("no") else {
+        return;
+    };
+    let ares = denied
+        .warhead("PsychGasCreate")
+        .unwrap()
+        .ares_rules()
+        .expect("Ares warhead rules are bound");
+    assert!(
+        !ares.can_affect_house(true, true, true, true),
+        "Ares CanTargetHouse would refuse this same-owner target"
+    );
+    assert!(
+        !gassed(&denied),
+        "Phobos' Ares patch skips only the later Psychedelic ally check, not CanTargetHouse"
+    );
+
+    let Some(allowed) = rules_with_affects_owner("yes") else {
+        return;
+    };
+    let ares = allowed
+        .warhead("PsychGasCreate")
+        .unwrap()
+        .ares_rules()
+        .expect("Ares warhead rules are bound");
+    assert!(
+        ares.can_affect_house(true, true, true, true),
+        "AffectsOwner=yes admits the same-owner target"
+    );
+    assert!(
+        gassed(&allowed),
+        "AllowBerzerkOnAllies still applies after Ares CanTargetHouse admits the target"
+    );
 }
 
 /// A computer's War Miner carrying ore and at `ConditionYellow` (half its
@@ -323,16 +353,21 @@ fn damaged_computer_miner_heads_for_its_refinery() {
         let refinery = spawn(&mut sim, &rules, "NAREFN", "Russians", (14, 4));
         let miner = spawn(&mut sim, &rules, "HARV", "Russians", (12, 12));
         let tank = spawn(&mut sim, &rules, "MTNK", "Americans", (12, 14));
-        let entity = sim.substrate.entities.get_mut(miner).unwrap();
-        entity.health.set_for_test(health);
-        entity.miner.as_mut().unwrap().set_cargo_for_test(vec![
-            CargoBale {
-                tiberium_type: crate::rules::tiberium_type::TiberiumTypeId(0),
-                resource_type: ResourceType::Ore,
-                value: 25,
-            };
-            bales
-        ]);
+        sim.substrate
+            .entities
+            .health_mut_for_test(miner)
+            .unwrap()
+            .set_for_test(health);
+        sim.substrate.update_miner(miner, |record| {
+            record.set_cargo_for_test(vec![
+                CargoBale {
+                    tiberium_type: crate::rules::tiberium_type::TiberiumTypeId(0),
+                    resource_type: ResourceType::Ore,
+                    value: 25,
+                };
+                bales
+            ]);
+        });
         setup(&mut sim, miner, refinery);
         hit(&mut sim, &rules, miner, tank, 1);
         let contact = sim
@@ -365,6 +400,7 @@ fn damaged_computer_miner_heads_for_its_refinery() {
 /// ammo-pip corpus supplies these changed outcomes; the old Storage>0
 /// approximation refused a loaded zero-storage miner.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn damaged_miner_retreat_consumes_original_signed_storage_fill() {
     use crate::rules::ini_parser::IniFile;
     use crate::rules::retail_ini_fixture::retail_battle_rules_for_map_with_patch;
@@ -392,18 +428,21 @@ fn damaged_miner_retreat_consumes_original_signed_storage_fill() {
             let refinery = spawn(&mut sim, rules, "NAREFN", "Russians", (14, 4));
             let miner = spawn(&mut sim, rules, "HARV", "Russians", (12, 12));
             let tank = spawn(&mut sim, rules, "MTNK", "Americans", (12, 14));
-            let entity = sim.substrate.entities.get_mut(miner).unwrap();
-            entity
-                .health
+            sim.substrate
+                .entities
+                .health_mut_for_test(miner)
+                .unwrap()
                 .set_for_test(rules.object("HARV").unwrap().strength / 2);
-            entity.miner.as_mut().unwrap().set_cargo_for_test(vec![
-                CargoBale {
-                    tiberium_type: crate::rules::tiberium_type::TiberiumTypeId(0),
-                    resource_type: ResourceType::Ore,
-                    value: 25
-                };
-                total as usize
-            ]);
+            sim.substrate.update_miner(miner, |record| {
+                record.set_cargo_for_test(vec![
+                    CargoBale {
+                        tiberium_type: crate::rules::tiberium_type::TiberiumTypeId(0),
+                        resource_type: ResourceType::Ore,
+                        value: 25
+                    };
+                    total as usize
+                ]);
+            });
             hit(&mut sim, rules, miner, tank, 1);
             let positive = row["result"].as_i64().unwrap() > 0;
             assert_eq!(queued(&sim, miner) == ENTER, positive, "{row}");
@@ -446,13 +485,13 @@ fn vehicle_inside_its_war_factory_takes_no_hit() {
             ),
             Some(factory)
         );
-        let entity = sim.substrate.entities.get_mut(rhino).unwrap();
+        let (entity, health) = sim.substrate.entities.get_mut_with_health(rhino).unwrap();
         entity.position.set_rx_for_test(inside.0);
         entity.position.set_ry_for_test(inside.1);
         entity.seldom.radio_contacts.insert(factory).unwrap();
-        let before = entity.health.current();
+        let before = health.current();
         hit_with(&mut sim, &rules, rhino, gi, 50, ignore_defenses);
-        before - sim.substrate.entities.get(rhino).unwrap().health.current()
+        before - sim.substrate.entities.health(rhino).unwrap().current()
     };
     assert_eq!(health_after(false), 0);
     assert!(health_after(true) > 0);

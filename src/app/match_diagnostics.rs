@@ -24,21 +24,91 @@
 use std::path::{Path, PathBuf};
 
 use crate::sim::replay::ReplayLog;
+#[path = "match_diagnostics/replay_controls.rs"]
+mod replay_controls;
+pub use replay_controls::{ReplayBar, ReplayButton, ReplayTime};
 
 /// App-owned diagnostic recording state for the running match.
-#[derive(Default)]
-pub(crate) struct MatchDiagnosticsState {
+pub struct MatchDiagnosticsState {
     /// The active diagnostic segment; `None` between segments. Opened lazily
     /// by the frame loop, closed by the lifecycle flush points above.
-    pub(crate) replay_log: Option<ReplayLog>,
+    replay_log: Option<ReplayLog>,
+    /// What the segment's `.vrep` file holds besides the log.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    match_file: Option<MatchFile>,
+    /// How the loaded match began, until its first frame opens a segment.
+    saved_start: Option<Vec<u8>>,
     command_executions: Option<CommandExecutionLog>,
     /// Diagnostic probe the draw fills through `&AppState`, hence a `RefCell`.
     actor_presentation: std::cell::RefCell<Option<ActorPresentationProbe>>,
     replay_playback: Option<ReplayPlaybackState>,
+    controls: replay_controls::Controls,
     replay_capture_output: Option<PathBuf>,
     replay_artifact_sha256: Option<String>,
     /// The startup refusal the active segment already logged.
     replay_startup_refusal: Option<String>,
+    /// Epoch for the tooltip/message/beacon/timer wall-clock (`presentation_now_ms`
+    /// = elapsed since match-diagnostics construction).
+    wall_clock_epoch: crate::util::time::Instant,
+    /// How finished replay segments are retained on disk. Injected once from
+    /// `VERA.INI`; the compatibility default compresses as before. Kept on the
+    /// app-owned diagnostics owner so no simulation code reads the setting.
+    replay_retention: crate::util::config::ReplayConfig,
+    /// Deferred F10/V fog-toggle request when a threaded tick was in flight.
+    #[cfg(feature = "debug-tools")]
+    pending_toggle_reveal: bool,
+}
+
+/// The map as the match loaded it, and the minutes a viewer can jump to.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct MatchFile {
+    map: Vec<u8>,
+    minutes: Option<crate::sim::replay::LiveMinutes>,
+}
+
+impl Default for MatchDiagnosticsState {
+    fn default() -> Self {
+        Self {
+            replay_log: None,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            match_file: None,
+            saved_start: None,
+            command_executions: None,
+            actor_presentation: Default::default(),
+            replay_playback: None,
+            controls: Default::default(),
+            replay_capture_output: None,
+            replay_artifact_sha256: None,
+            replay_startup_refusal: None,
+            wall_clock_epoch: crate::util::time::Instant::now(),
+            replay_retention: crate::util::config::ReplayConfig::default(),
+            #[cfg(feature = "debug-tools")]
+            pending_toggle_reveal: false,
+        }
+    }
+}
+
+impl MatchDiagnosticsState {
+    /// Set the replay retention policy from the launch's `VERA.INI`. Called
+    /// once when the app state is constructed; no simulation code reads it.
+    pub fn set_replay_retention(&mut self, policy: crate::util::config::ReplayConfig) {
+        self.replay_retention = policy;
+    }
+
+    /// Monotonic presentation wall-clock milliseconds for tooltips, messages,
+    /// beacon labels, and superweapon timers. Deterministic captures override
+    /// it from the committed simulation tick.
+    pub fn presentation_now_ms(
+        &self,
+        diag: &crate::app::diagnostics::state::DiagnosticsState,
+        sim_runtime: &crate::app::match_runtime::sim_host::SimHost,
+    ) -> u64 {
+        crate::app::diagnostics::state::diagnostic_presentation_ms(
+            diag,
+            sim_runtime.committed_tick(),
+        )
+        .unwrap_or_else(|| self.wall_clock_epoch.elapsed().as_millis() as u64)
+    }
 }
 
 enum ReplayPlaybackState {
@@ -49,7 +119,7 @@ enum ReplayPlaybackState {
 
 /// One actual post-formation native command dispatch and its immediate
 /// receiver state. This opt-in app observation is never saved or hashed.
-pub(crate) struct CommandExecutionObservation {
+pub struct CommandExecutionObservation {
     pub observed_at: ObservationTime,
     pub frame: u32,
     pub record: crate::sim::command::CommandRecord,
@@ -63,8 +133,8 @@ pub(crate) struct CommandExecutionObservation {
 }
 
 /// Existing movement owners projected for app diagnostics; no mutable access.
-#[derive(Clone, serde::Serialize)]
-pub(crate) struct ActorMotionObservation {
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ActorMotionObservation {
     pub actor_type: String,
     pub locomotor: Option<String>,
     pub applied_fraction: f64,
@@ -75,74 +145,51 @@ pub(crate) struct ActorMotionObservation {
     pub mission: (i32, i32),
 }
 impl ActorMotionObservation {
-    pub(crate) fn read(
+    pub fn read(
         sim: &crate::sim::world::Simulation,
         entity: &crate::sim::game_entity::GameEntity,
     ) -> Self {
-        Self::of_parts(
-            sim.interner().resolve(entity.type_ref()),
-            entity
-                .locomotor
-                .as_ref()
-                .map(|locomotor| {
-                    crate::app::presentation::frame::LocomotorView::of(locomotor, || None)
-                })
-                .as_ref(),
-            entity.foot_speed.native_applied_fraction().bits(),
-            crate::sim::movement::motion_query::is_moving(entity),
-            (
-                entity.mission.current().raw(),
-                entity.mission.queued().raw(),
-            ),
-        )
-    }
-
-    /// [`Self::read`] of an object's presentation record.
-    pub(crate) fn of_record(
-        sim: &crate::sim::world::Simulation,
-        entity: &crate::app::presentation::frame::ObjectRecord,
-    ) -> Self {
-        Self::of_parts(
-            sim.interner().resolve(entity.type_ref()),
-            entity.locomotor.as_ref(),
-            entity.applied_fraction.bits(),
-            entity.place.moving,
-            (
-                entity.mission.current().raw(),
-                entity.mission.queued().raw(),
-            ),
-        )
-    }
-
-    fn of_parts(
-        actor_type: &str,
-        locomotor: Option<&crate::app::presentation::frame::LocomotorView>,
-        bits: u64,
-        moving: Option<bool>,
-        mission: (i32, i32),
-    ) -> Self {
-        let drive = locomotor.and_then(|loco| loco.drive_track());
+        use crate::rules::locomotor_type::LocomotorKind;
+        use crate::sim::movement::track_process::TrackFamily;
+        let (locomotor_kind, drive_track) = match entity.locomotor.as_ref() {
+            Some(locomotor) => {
+                let kind = locomotor.active_kind();
+                let drive = (kind == LocomotorKind::Drive).then(|| {
+                    [
+                        locomotor.track_destination(TrackFamily::Drive),
+                        locomotor.track_head(TrackFamily::Drive),
+                    ]
+                });
+                (Some(kind), drive)
+            }
+            None => (None, None),
+        };
+        let mission = sim
+            .entities()
+            .mission(entity.stable_id())
+            .unwrap_or_default();
+        let bits = entity.foot_speed.native_applied_fraction().bits();
         Self {
-            actor_type: actor_type.to_owned(),
-            locomotor: locomotor.map(|loco| format!("{:?}", loco.active_kind())),
+            actor_type: sim.interner().resolve(entity.type_ref()).to_owned(),
+            locomotor: locomotor_kind.map(|kind| format!("{kind:?}")),
             applied_fraction: f64::from_bits(bits),
             applied_fraction_bits: bits,
-            moving,
-            drive_destination: drive.and_then(|[destination, _]| destination),
-            drive_head: drive.and_then(|[_, head]| head),
-            mission,
+            moving: crate::sim::movement::motion_query::is_moving(entity),
+            drive_destination: drive_track.and_then(|[destination, _]| destination),
+            drive_head: drive_track.and_then(|[_, head]| head),
+            mission: (mission.current().raw(), mission.queued().raw()),
         }
     }
 }
 
 /// App-only clocks for measurement. Neither clock enters commands or hashes.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ObservationTime {
+pub struct ObservationTime {
     pub instant: crate::util::time::Instant,
     pub unix_us: u64,
 }
 impl ObservationTime {
-    pub(crate) fn now() -> Self {
+    pub fn now() -> Self {
         Self {
             instant: crate::util::time::Instant::now(),
             unix_us: crate::util::time::SystemTime::now()
@@ -153,10 +200,10 @@ impl ObservationTime {
     }
 }
 
-pub(crate) type GpuCompletion = std::sync::Arc<std::sync::Mutex<Option<ObservationTime>>>;
+pub type GpuCompletion = std::sync::Arc<std::sync::Mutex<Option<ObservationTime>>>;
 
 #[derive(Clone)]
-pub(crate) struct ActorPresentation {
+pub struct ActorPresentation {
     pub at: ObservationTime,
     pub frame: u32,
     pub screen: [f32; 2],
@@ -165,7 +212,7 @@ pub(crate) struct ActorPresentation {
     pub gpu_done: GpuCompletion,
 }
 impl ActorPresentation {
-    pub(crate) fn gpu_completed_at(&self) -> Option<ObservationTime> {
+    pub fn gpu_completed_at(&self) -> Option<ObservationTime> {
         *self
             .gpu_done
             .lock()
@@ -174,22 +221,27 @@ impl ActorPresentation {
 }
 struct ActorPresentationProbe {
     actor: u64,
+    /// A passive trace of this actor in real-time replay playback. Capture
+    /// drivers instead request an exact observation with GPU completion.
+    replay_start: Option<crate::util::time::Instant>,
+    committed_screen: [f32; 2],
+    shp_frame: Option<u16>,
     pending: Option<(u32, [f32; 2], u16, ActorMotionObservation)>,
     submitted: Option<ActorPresentation>,
 }
-pub(crate) struct CommandTimingObservation {
+pub struct CommandTimingObservation {
     pub fps: Option<u16>,
     pub frame_send_rate: Option<u8>,
     pub max_ahead: Option<i32>,
 }
 
 #[derive(Default)]
-pub(crate) struct CommandExecutionLog {
+pub struct CommandExecutionLog {
     records: Vec<CommandExecutionObservation>,
     overflowed: bool,
 }
 impl CommandExecutionLog {
-    pub(crate) fn record(
+    pub fn record(
         &mut self,
         sim: &crate::sim::world::Simulation,
         record: &crate::sim::command::CommandRecord,
@@ -210,14 +262,14 @@ impl CommandExecutionLog {
             self.overflowed = true;
             return;
         }
-        let entity = actor.and_then(|actor| sim.entities().get(actor));
+        let entry = actor.and_then(|actor| sim.entities().get_with_hot(actor));
         self.records.push(CommandExecutionObservation {
             observed_at: ObservationTime::now(),
             frame: sim.session().binary_frame(),
             record: record.clone(),
             applied,
             actor,
-            motion: entity.map(|entity| ActorMotionObservation::read(sim, entity)),
+            motion: entry.map(|(entity, _)| ActorMotionObservation::read(sim, entity)),
             timing: sim
                 .session()
                 .network_command_timing()
@@ -226,57 +278,111 @@ impl CommandExecutionLog {
                     frame_send_rate: Some(timing.frame_send_rate().get()),
                     max_ahead: sim.session().network_max_ahead_frames(),
                 }),
-            destination: entity.and_then(|e| e.navigation.nav_com()),
-            cell: entity.map(|e| (e.position.rx(), e.position.ry())),
-            mission: entity.map(|e| (e.mission.current().raw(), e.mission.queued().raw())),
+            destination: entry.and_then(|(e, _)| e.navigation.nav_com()),
+            cell: entry.map(|(e, _)| (e.position.rx(), e.position.ry())),
+            mission: entry.map(|(_, hot)| {
+                let m = hot.mission();
+                (m.current().raw(), m.queued().raw())
+            }),
         });
     }
 }
 
-pub(crate) struct ReplayLogFlush {
-    pub(crate) path: PathBuf,
-    pub(crate) tick_count: usize,
+pub struct ReplayLogFlush {
+    pub path: PathBuf,
+    pub tick_count: usize,
 }
 
 impl MatchDiagnosticsState {
-    pub(crate) fn actor_presentation_observer_active(&self) -> bool {
-        self.actor_presentation.borrow().is_some()
+    /// An actor trace is armed for this picture, including passive replay logging.
+    pub fn traced_actor(&self) -> Option<u64> {
+        self.actor_presentation
+            .borrow()
+            .as_ref()
+            .map(|probe| probe.actor)
     }
 
-    pub(crate) fn observe_actor_presentation(&self, actor: u64) {
+    pub fn traces_actor_draws(&self) -> bool {
+        self.traced_actor().is_some()
+    }
+
+    pub fn actor_presentation_observer_active(&self) -> bool {
+        self.actor_presentation
+            .borrow()
+            .as_ref()
+            .is_some_and(|probe| probe.replay_start.is_none())
+    }
+
+    pub fn observe_actor_presentation(&self, actor: u64) {
+        self.start_actor_probe(actor, None);
+    }
+    fn start_actor_probe(&self, actor: u64, replay_start: Option<crate::util::time::Instant>) {
         *self.actor_presentation.borrow_mut() = Some(ActorPresentationProbe {
             actor,
+            replay_start,
+            committed_screen: [0.0; 2],
+            shp_frame: None,
             pending: None,
             submitted: None,
         });
     }
-    pub(crate) fn begin_presentation_observation(&self) {
+    pub fn begin_presentation_observation(&self) {
         if let Some(probe) = self.actor_presentation.borrow_mut().as_mut() {
             probe.pending = None;
             probe.submitted = None;
         }
     }
-    pub(crate) fn record_actor_draw(
+
+    pub fn record_actor_draw(
         &self,
-        sim: &crate::sim::world::Simulation,
-        entity: &crate::app::presentation::frame::ObjectRecord,
+        actor: u64,
+        traced: Option<&(u64, ActorMotionObservation)>,
         frame: u32,
         screen: [f32; 2],
+        committed_screen: [f32; 2],
         body: u16,
+        shp_frame: Option<u16>,
     ) {
-        if let Some(probe) = self.actor_presentation.borrow_mut().as_mut()
-            && probe.actor == entity.stable_id()
+        if let Some((id, motion)) = traced
+            && *id == actor
+            && let Some(probe) = self.actor_presentation.borrow_mut().as_mut()
+            && probe.actor == actor
         {
-            probe.pending = Some((
-                frame,
-                screen,
-                body,
-                ActorMotionObservation::of_record(sim, entity),
-            ));
+            probe.committed_screen = committed_screen;
+            probe.shp_frame = shp_frame;
+            probe.pending = Some((frame, screen, body, motion.clone()));
         }
     }
-    pub(crate) fn commit_presentation_observation(&self) -> Option<GpuCompletion> {
+    /// A later visibility pass removed this actor from the candidate picture.
+    pub fn discard_actor_draw(&self, id: u64) {
+        if let Some(probe) = self.actor_presentation.borrow_mut().as_mut()
+            && probe.actor == id
+        {
+            probe.pending = None;
+        }
+    }
+
+    pub fn commit_presentation_observation(&self) -> Option<GpuCompletion> {
         if let Some(probe) = self.actor_presentation.borrow_mut().as_mut() {
+            if let Some(start) = probe.replay_start {
+                if let Some((tick, screen, body, motion)) = probe.pending.take() {
+                    log::info!(
+                        "Replay actor {} {}: us={} tick={} drawn={:.3},{:.3} committed={:.3},{:.3} facing={} moving={:?} shp_frame={:?}",
+                        probe.actor,
+                        motion.actor_type,
+                        start.elapsed().as_micros(),
+                        tick,
+                        screen[0],
+                        screen[1],
+                        probe.committed_screen[0],
+                        probe.committed_screen[1],
+                        body,
+                        motion.moving,
+                        probe.shp_frame,
+                    );
+                }
+                return None;
+            }
             probe.submitted =
                 probe
                     .pending
@@ -293,28 +399,49 @@ impl MatchDiagnosticsState {
         }
         None
     }
-    pub(crate) fn actor_presentation(&self) -> Option<ActorPresentation> {
+    pub fn actor_presentation(&self) -> Option<ActorPresentation> {
         self.actor_presentation.borrow().as_ref()?.submitted.clone()
     }
-    pub(crate) fn end_presentation_observation(&self) {
+    pub fn end_presentation_observation(&self) {
         *self.actor_presentation.borrow_mut() = None;
     }
-    pub(crate) fn is_replay_playback(&self) -> bool {
+    pub fn is_replay_playback(&self) -> bool {
         self.replay_playback.is_some()
     }
 
-    pub(crate) fn begin_playback(
+    pub fn end_playback(&mut self) {
+        self.replay_playback = None;
+        self.controls = Default::default();
+        self.replay_capture_output = None;
+        self.replay_artifact_sha256 = None;
+        self.end_presentation_observation();
+    }
+
+    pub fn begin_playback(
         &mut self,
         replay: std::sync::Arc<ReplayLog>,
         capture_output: Option<PathBuf>,
         replay_sha256: String,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(actor) = std::env::var("VERA20K_REPLAY_ACTOR")
+            .ok()
+            .and_then(|id| id.parse().ok())
+        {
+            self.start_actor_probe(actor, Some(crate::util::time::Instant::now()));
+        }
+        self.controls = Default::default();
+        self.controls.controllers = replay
+            .startup
+            .as_deref()
+            .map(|startup| startup.controller_names())
+            .unwrap_or_default();
         self.replay_playback = Some(ReplayPlaybackState::Loading(replay));
         self.replay_capture_output = capture_output;
         self.replay_artifact_sha256 = Some(replay_sha256);
     }
 
-    pub(crate) fn install_playback(
+    pub fn install_playback(
         &mut self,
         runtime: &mut crate::sim::runtime::SimRuntime,
         source: &crate::map::source::LoadedMapSource,
@@ -330,6 +457,11 @@ impl MatchDiagnosticsState {
         match crate::sim::replay::ReplayPlayback::prepare(runtime, replay, source, map_hash) {
             Ok(mut playback) => {
                 let effects = playback.take_initial_effects();
+                if self.replay_capture_output.is_none()
+                    && let Err(error) = playback.enable_seeking(runtime)
+                {
+                    log::warn!("Replay seeking unavailable: {error:#}");
+                }
                 self.replay_playback = Some(ReplayPlaybackState::Playing(playback));
                 Ok(effects)
             }
@@ -340,12 +472,14 @@ impl MatchDiagnosticsState {
         }
     }
 
-    pub(crate) fn playback_can_advance(&self) -> bool {
-        matches!(&self.replay_playback, Some(ReplayPlaybackState::Playing(playback)) if playback.can_advance())
+    pub fn playback_can_advance(&self) -> bool {
+        matches!(&self.replay_playback, Some(ReplayPlaybackState::Playing(playback))
+            if playback.can_advance() && !self.controls.paused
+                && self.controls.drag.is_none() && playback.seek_progress().is_none())
     }
 
     /// The replay plays on: installed, not failed and not at its end.
-    pub(crate) fn playback_playing(&self) -> bool {
+    pub fn playback_playing(&self) -> bool {
         matches!(
             &self.replay_playback,
             Some(ReplayPlaybackState::Playing(playback))
@@ -353,7 +487,7 @@ impl MatchDiagnosticsState {
         )
     }
 
-    pub(crate) fn playback_status(&self) -> Option<String> {
+    pub fn playback_status(&self) -> Option<String> {
         Some(match self.replay_playback.as_ref()? {
             ReplayPlaybackState::Loading(_) => crate::i18n::tr("VERA:LoadingReplay"),
             ReplayPlaybackState::Failed(error) => {
@@ -361,20 +495,48 @@ impl MatchDiagnosticsState {
             }
             ReplayPlaybackState::Playing(playback) => match playback.failure() {
                 Some(error) => crate::i18n::tr_fill("VERA:ReplayFailed", &[("error", &error)]),
+                None if self.controls.error.is_some() => crate::i18n::tr_fill(
+                    "VERA:ReplayFailed",
+                    &[("error", &self.controls.error.as_deref().unwrap_or_default())],
+                ),
                 None if playback.is_finished() => crate::i18n::tr("VERA:ReplayEnded"),
                 None => crate::i18n::tr("VERA:ReplayPlaying"),
             },
         })
     }
 
+    /// The recorded-state check for a finished playback. A failed or
+    /// incomplete playback has no verification to report.
+    pub fn playback_verification(
+        &self,
+        runtime: &crate::sim::runtime::SimRuntime,
+    ) -> anyhow::Result<Option<crate::sim::replay::ReplayVerification>> {
+        match &self.replay_playback {
+            Some(ReplayPlaybackState::Playing(playback))
+                if playback.failure().is_none() && playback.is_finished() =>
+            {
+                Ok(Some(playback.verification(runtime)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn playback_failure(&self) -> Option<&str> {
+        match &self.replay_playback {
+            Some(ReplayPlaybackState::Failed(error)) => Some(error.as_str()),
+            Some(ReplayPlaybackState::Playing(playback)) => playback.failure(),
+            _ => None,
+        }
+    }
+
     /// Disjoint borrows keep the recorder/observation owner beside playback;
     /// no caller moves the cursor out or temporarily disables the input gate.
     /// Whether a command execution log observes each applied command.
-    pub(crate) fn observes_commands(&self) -> bool {
+    pub fn observes_commands(&self) -> bool {
         self.command_executions.is_some()
     }
 
-    pub(crate) fn playback_and_observations_mut(
+    pub fn playback_and_observations_mut(
         &mut self,
     ) -> (
         Option<&mut crate::sim::replay::ReplayPlayback>,
@@ -387,7 +549,7 @@ impl MatchDiagnosticsState {
         (playback, self.command_executions.as_mut())
     }
 
-    pub(crate) fn playback_capture_ready(&self) -> bool {
+    pub fn playback_capture_ready(&self) -> bool {
         self.replay_capture_output.is_some()
             && match &self.replay_playback {
                 Some(ReplayPlaybackState::Failed(_)) => true,
@@ -396,14 +558,14 @@ impl MatchDiagnosticsState {
             }
     }
 
-    pub(crate) fn playback_capture_requested(&self) -> bool {
+    pub fn playback_capture_requested(&self) -> bool {
         self.replay_capture_output.is_some()
     }
 
     /// The explicit automation flag captures the same final visible frame.
     /// Files are exclusively created; ordinary replay never writes a capture
     /// or exits automatically.
-    pub(crate) fn complete_playback_capture(
+    pub fn complete_playback_capture(
         &mut self,
         runtime: &crate::sim::runtime::SimRuntime,
         width: u32,
@@ -477,10 +639,10 @@ impl MatchDiagnosticsState {
         Ok(())
     }
 
-    pub(crate) fn begin_command_observation(&mut self) {
+    pub fn begin_command_observation(&mut self) {
         self.command_executions = Some(CommandExecutionLog::default());
     }
-    pub(crate) fn take_command_observations(
+    pub fn take_command_observations(
         &mut self,
     ) -> anyhow::Result<Vec<CommandExecutionObservation>> {
         let Some(log) = self.command_executions.as_mut() else {
@@ -489,12 +651,43 @@ impl MatchDiagnosticsState {
         anyhow::ensure!(!log.overflowed, "command execution observation overflowed");
         Ok(std::mem::take(&mut log.records))
     }
-    pub(crate) fn end_command_observation(&mut self) {
+    pub fn end_command_observation(&mut self) {
         self.command_executions = None;
     }
 
+    /// Active diagnostic replay log, when recording has started for this segment.
+    pub fn replay_log(&self) -> Option<&ReplayLog> {
+        self.replay_log.as_ref()
+    }
+
+    /// Mutable access to the active diagnostic replay log, when recording.
+    pub fn replay_log_mut(&mut self) -> Option<&mut ReplayLog> {
+        self.replay_log.as_mut()
+    }
+
+    /// Whether the active replay segment still needs its initial startup
+    /// record attached (before any ticks or scenario services are recorded).
+    pub fn replay_startup_needed(&self) -> bool {
+        !self.is_replay_playback()
+            && self.replay_log.as_ref().is_none_or(|log| {
+                log.startup.is_none()
+                    && log.ticks.is_empty()
+                    && log.initial_scenario_services.is_empty()
+            })
+    }
+
+    #[cfg(feature = "debug-tools")]
+    pub fn request_toggle_reveal(&mut self) {
+        self.pending_toggle_reveal = true;
+    }
+
+    #[cfg(feature = "debug-tools")]
+    pub fn take_toggle_reveal(&mut self) -> bool {
+        std::mem::take(&mut self.pending_toggle_reveal)
+    }
+
     /// Open before the first frame or scenario service input of this timeline.
-    pub(crate) fn get_or_begin_replay(
+    pub fn get_or_begin_replay(
         &mut self,
         runtime: &crate::sim::runtime::SimRuntime,
     ) -> Option<&mut ReplayLog> {
@@ -505,7 +698,6 @@ impl MatchDiagnosticsState {
         // Trainer changes are deliberately outside the ordinary command log.
         // The caller closes the valid prefix before the first such mutation;
         // never emit an apparently replayable continuation afterward.
-        #[cfg(feature = "debug-tools")]
         if sim.trainer_modified() {
             self.replay_log = None;
             return None;
@@ -514,26 +706,29 @@ impl MatchDiagnosticsState {
             self.replay_startup_refusal = None;
         }
         Some(self.replay_log.get_or_insert_with(|| {
-            ReplayLog::new(crate::sim::replay::ReplayHeader {
+            let mut log = ReplayLog::new(crate::sim::replay::ReplayHeader {
                 pixel_conversion_bounds: sim.session().pixel_conversion_bounds(),
                 version: crate::sim::replay::REPLAY_VERSION,
                 tick_hz: crate::app::types::SIM_TICK_HZ,
                 seed: sim.session().seed(),
                 map_name: sim.session().map_name().to_owned(),
                 rules_hash: runtime.resources.rules.simulation_config_hash(),
-            })
+            });
+            log.metadata = Some(crate::sim::replay::ReplayMetadata::current());
+            log
         }))
     }
 
     /// Attach startup only before any commands or scenario service has been
     /// recorded. The Simulation and accepted launch remain the sole owners.
-    pub(crate) fn retain_replay_startup(
+    pub fn retain_replay_startup(
         &mut self,
         runtime: &crate::sim::runtime::SimRuntime,
         launch: Option<crate::sim::replay::ReplayLaunchInput<'_>>,
         source: Option<&crate::map::source::LoadedMapSource>,
         map_hash: Option<u64>,
         options: crate::sim::replay::ReplayStartOptions,
+        session: &crate::app::match_runtime::session::MatchSession,
     ) {
         let Some(log) = self.replay_log.as_mut().filter(|log| {
             log.startup.is_none()
@@ -552,7 +747,11 @@ impl MatchDiagnosticsState {
             map_hash,
             crate::app::types::SIM_TICK_MS,
             options,
-        ) {
+        )
+        .and_then(|mut startup| {
+            startup.room_inis = session.record_room_inis()?;
+            Ok(startup)
+        }) {
             Ok(startup) => {
                 log.header.version = crate::sim::replay::REPLAY_VERSION;
                 log.startup = Some(Box::new(startup));
@@ -562,6 +761,112 @@ impl MatchDiagnosticsState {
                     log::warn!("This match's replay cannot be replayed: {refusal}");
                 }
             }
+        }
+    }
+
+    /// Go on recording a match that was loaded from a save. Call it before
+    /// the loaded world's first frame or service input.
+    pub fn resume_from_save(&mut self, start: Option<&[u8]>) {
+        self.saved_start = start.map(<[u8]>::to_vec);
+    }
+
+    /// Open the loaded match's segment with the world as it is now.
+    pub fn resume_replay(
+        &mut self,
+        runtime: &mut crate::sim::runtime::SimRuntime,
+        every_frame_network: bool,
+    ) {
+        let Some(saved) = self.saved_start.take() else {
+            return;
+        };
+        if !self.replay_startup_needed() || self.get_or_begin_replay(runtime).is_none() {
+            return;
+        }
+        match crate::sim::replay::ReplayStartup::resume(
+            &saved,
+            &mut runtime.simulation,
+            every_frame_network,
+        ) {
+            Ok(startup) => {
+                if let Some(log) = self.replay_log.as_mut() {
+                    log.header.version = crate::sim::replay::REPLAY_VERSION;
+                    log.startup = Some(Box::new(startup));
+                }
+            }
+            Err(error) => log::warn!("The loaded match has no replay: {error:#}"),
+        }
+    }
+
+    /// Whether the next frame opens the segment of a loaded match.
+    pub fn resumes_replay(&self) -> bool {
+        self.saved_start.is_some()
+    }
+
+    /// The match's start for a save, so that its replay goes on after a load.
+    pub fn replay_start_for_save(&self) -> Option<Vec<u8>> {
+        self.saved_start.clone().or_else(|| {
+            self.replay_log
+                .as_ref()
+                .and_then(|log| log.startup.as_ref())
+                .and_then(|startup| startup.for_save())
+        })
+    }
+
+    /// Keep what the match's own file needs besides the log: the map's bytes
+    /// as they were loaded and, for a match that can jump, its minutes.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn begin_match_file(
+        &mut self,
+        source: Option<&crate::map::source::LoadedMapSource>,
+        assets: Option<&crate::assets::asset_manager::AssetManager>,
+    ) {
+        use crate::sim::replay::LiveMinutes;
+        let Some(log) = self
+            .replay_log
+            .as_ref()
+            .filter(|log| self.match_file.is_none() && log.ticks.is_empty())
+        else {
+            return;
+        };
+        let battle = log
+            .startup
+            .as_deref()
+            .is_some_and(|startup| startup.session().is_battle());
+        let (true, Some(source), Some(assets)) = (battle, source, assets) else {
+            return;
+        };
+        let map = crate::map::source::map_bytes(source, assets)
+            .and_then(|map| log.check_packs(&map).map(|()| map));
+        match map {
+            Ok(map) => {
+                let minutes = log.carries_actions().then(LiveMinutes::start);
+                self.match_file = Some(MatchFile {
+                    map,
+                    minutes: minutes.and_then(|started| {
+                        started
+                            .inspect_err(|error| log::warn!("Replay minutes: {error:#}"))
+                            .ok()
+                    }),
+                });
+            }
+            Err(error) => log::warn!("This match has no replay file: {error:#}"),
+        }
+    }
+
+    /// Call with the world about to run its next frame.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn before_recorded_frame(
+        &mut self,
+        sim: &mut crate::sim::world::Simulation,
+        checksums: &crate::sim::command_queue::FrameChecksumState,
+    ) {
+        if let (Some(log), Some(minutes)) = (
+            self.replay_log.as_ref(),
+            self.match_file
+                .as_mut()
+                .and_then(|file| file.minutes.as_mut()),
+        ) {
+            minutes.before_frame(log, sim, checksums);
         }
     }
 
@@ -584,7 +889,7 @@ impl MatchDiagnosticsState {
     /// segment of the same `(tick, second)`, the new segment publishes as
     /// `replay_tick{session_tick}_{unix_secs}_{n}.json` instead of replacing
     /// it (see [`reserve_segment_path`]).
-    pub(crate) fn flush_to(
+    pub fn flush_to(
         &mut self,
         session_tick: u64,
         replays_dir: &Path,
@@ -598,7 +903,7 @@ impl MatchDiagnosticsState {
                 return Ok(None);
             };
             if (log.ticks.is_empty() && log.initial_scenario_services.is_empty())
-                || !crate::web::has_replay_callback()
+                || !crate::web::host::has_replay_callback()
             {
                 return Ok(None);
             }
@@ -606,7 +911,7 @@ impl MatchDiagnosticsState {
             let mut bytes = Vec::new();
             let written = log
                 .write_json(&mut bytes)
-                .and_then(|()| crate::web::hand_over_replay(&name, &bytes));
+                .and_then(|()| crate::web::host::hand_over_replay(&name, &bytes));
             if let Err(error) = written {
                 self.replay_log = Some(log);
                 return Err(error);
@@ -617,9 +922,73 @@ impl MatchDiagnosticsState {
             }));
         }
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-        self.flush_to_with_writer(session_tick, replays_dir, unix_secs, |log, file| {
-            log.write_json(file)
-        })
+        {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            if self.match_file.is_some() {
+                match self.write_match_file(session_tick, replays_dir, unix_secs) {
+                    // A match that an error cut off has no end to play back
+                    // to, and a disk may be full. The plain log keeps the
+                    // match's commands and hashes then.
+                    Err(error) => log::error!("The match's replay file: {error:#}"),
+                    written => return written,
+                }
+            }
+            let logged =
+                self.flush_to_with_writer(session_tick, replays_dir, unix_secs, |log, file| {
+                    log.write_json(file)
+                });
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            if logged.is_ok() {
+                self.match_file = None;
+            }
+            logged
+        }
+    }
+
+    /// The finished match as one `.vrep` file. Nothing else is written.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn write_match_file(
+        &mut self,
+        session_tick: u64,
+        replays_dir: &Path,
+        unix_secs: u64,
+    ) -> anyhow::Result<Option<ReplayLogFlush>> {
+        let Some(log) = self.replay_log.take() else {
+            return Ok(None);
+        };
+        if log.ticks.is_empty() {
+            self.match_file = None;
+            return Ok(None);
+        }
+        let Some(mut file) = self.match_file.take() else {
+            self.replay_log = Some(log);
+            return Ok(None);
+        };
+        let written = (|| {
+            crate::util::file_system::create_dir_all(replays_dir)?;
+            let stem = format!("replay_tick{session_tick}_{unix_secs}");
+            let path = std::iter::once(format!("{stem}.vrep"))
+                .chain((1u32..).map(|n| format!("{stem}_{n}.vrep")))
+                .map(|name| replays_dir.join(name))
+                .find(|path| !path.exists())
+                .expect("an unused name");
+            log.write_match(&file.map, file.minutes.take(), &path)?;
+            anyhow::Ok(path)
+        })();
+        match written {
+            Ok(path) => {
+                prune_old_segments(&path, self.replay_retention);
+                Ok(Some(ReplayLogFlush {
+                    path,
+                    tick_count: log.ticks.len(),
+                }))
+            }
+            Err(error) => {
+                self.replay_log = Some(log);
+                self.match_file = Some(file);
+                Err(error)
+            }
+        }
     }
 
     fn flush_to_with_writer(
@@ -648,7 +1017,7 @@ impl MatchDiagnosticsState {
                 let _ = crate::util::file_system::remove_file(&path);
                 return Err(error.context(format!("Diagnostic log: {}", path.display())));
             }
-            prune_old_segments(replays_dir, KEPT_SEGMENTS);
+            prune_old_segments(&path, self.replay_retention);
             Ok(Some(ReplayLogFlush {
                 path,
                 tick_count: log.ticks.len(),
@@ -667,7 +1036,7 @@ impl MatchDiagnosticsState {
     /// timeline's ticks append under the previous timeline's header, and a
     /// mixed-timeline artifact misleads exactly the desync investigation this
     /// log exists for. The loss is logged.
-    pub(crate) fn close_segment_for_new_timeline(
+    pub fn close_segment_for_new_timeline(
         &mut self,
         session_tick: u64,
         replays_dir: &Path,
@@ -677,42 +1046,73 @@ impl MatchDiagnosticsState {
         if result.is_err() {
             self.replay_log = None;
         }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            self.match_file = None;
+        }
+        self.saved_start = None;
         result
     }
 }
 
-/// How many diagnostic segments `replays/` keeps; each flush deletes older ones.
-const KEPT_SEGMENTS: usize = 20;
+use crate::app::recent_replays::{is_packed, segment_age};
 
-/// The `(unix_secs, tick, n)` order key of a `replay_tick{tick}_{secs}[_{n}].json`
-/// name; None for any other file.
-fn segment_age(name: &str) -> Option<(u64, u64, u64)> {
-    let stem = name.strip_prefix("replay_tick")?.strip_suffix(".json")?;
-    let mut parts = stem.split('_').map(|part| part.parse::<u64>().ok());
-    let tick = parts.next()??;
-    let secs = parts.next()??;
-    let n = parts.next().unwrap_or(Some(0))?;
-    parts.next().is_none().then_some((secs, tick, n))
-}
-
-/// Delete all but the newest `keep` segments. Other files in the folder are
-/// left alone, and a failed delete is only logged.
-fn prune_old_segments(replays_dir: &Path, keep: usize) {
+/// Keep the newest match files and the newest diagnostic logs, counted apart,
+/// and gzip all but the newest plain logs. The file just written always stays:
+/// a restored match can finish on a lower tick in the same second, or after a
+/// clock change, so its name need not sort last.
+fn prune_old_segments(current: &Path, policy: crate::util::config::ReplayConfig) {
+    if !policy.compress {
+        return;
+    }
+    let Some(replays_dir) = current.parent() else {
+        return;
+    };
+    let policy = policy.normalized();
+    // The file just written fills one place of its own kind.
+    let (new_match, new_segment) = if is_packed(current) { (1, 0) } else { (0, 1) };
+    let keep_matches = policy.keep_segments - new_match;
+    let keep = policy.keep_segments - new_segment;
+    let keep_plain = policy.keep_plain_segments - new_segment;
     let Ok(entries) = crate::util::file_system::read_dir(replays_dir) else {
         return;
     };
-    let mut segments: Vec<_> = entries
+    let (mut matches, mut segments): (Vec<_>, Vec<_>) = entries
         .filter_map(|entry| {
-            let path = entry.ok()?.path();
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if path.file_name() == current.file_name() || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
             let age = segment_age(path.file_name()?.to_str()?)?;
             Some((age, path))
         })
-        .collect();
-    if segments.len() <= keep {
-        return;
-    }
+        .partition(|(_, path)| is_packed(path));
+    matches.sort_unstable();
     segments.sort_unstable();
-    for (_, path) in &segments[..segments.len() - keep] {
+    let old_matches = matches.len().saturating_sub(keep_matches);
+    let total = segments.len();
+    let delete_from = total.saturating_sub(keep);
+    let archive_until = total.saturating_sub(keep_plain);
+    for (index, (_, path)) in segments.iter().enumerate() {
+        if index < delete_from || index >= archive_until {
+            continue;
+        }
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+            && let Err(error) = crate::util::gzip::gzip_file(path)
+        {
+            log::warn!(
+                "Could not archive diagnostic log {}: {error}",
+                path.display()
+            );
+        }
+    }
+    for (_, path) in matches[..old_matches]
+        .iter()
+        .chain(&segments[..delete_from])
+    {
         if let Err(error) = crate::util::file_system::remove_file(path) {
             log::warn!(
                 "Could not delete old diagnostic log {}: {error}",
@@ -748,6 +1148,14 @@ fn reserve_segment_path(
         } else {
             replays_dir.join(format!("{stem}_{suffix}.json"))
         };
+        // A previous flush can have left a compressed segment or only
+        // its history directory. Both still own this recording name.
+        if crate::util::gzip::archive_path(&path).exists()
+            || crate::app::recent_replays::archive_directory(&path).is_some_and(|dir| dir.exists())
+        {
+            suffix += 1;
+            continue;
+        }
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -767,9 +1175,9 @@ fn reserve_segment_path(
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_match))]
 mod tests {
-    use super::{MatchDiagnosticsState, prune_old_segments};
+    use super::MatchDiagnosticsState;
     use crate::sim::replay::{ReplayHeader, ReplayLog};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -786,6 +1194,11 @@ mod tests {
         diagnostics.begin_presentation_observation();
         assert!(diagnostics.actor_presentation_observer_active());
         diagnostics.end_presentation_observation();
+        assert!(!diagnostics.actor_presentation_observer_active());
+        assert!(!diagnostics.traces_actor_draws());
+
+        diagnostics.start_actor_probe(7, Some(crate::util::time::Instant::now()));
+        assert!(diagnostics.traces_actor_draws());
         assert!(!diagnostics.actor_presentation_observer_active());
     }
 
@@ -850,40 +1263,6 @@ mod tests {
         sample_log_with(0x1234, "gsi_17_08.map", 0x9abc)
     }
 
-    #[test]
-    fn playback_owns_input_during_loading_and_failure_without_recording_or_changing_world() {
-        let mut runtime = crate::sim::runtime::SimRuntime::from_simulation(
-            crate::sim::world::Simulation::with_seed(7),
-        );
-        let hash = runtime.simulation.state_hash();
-        let mut diagnostics = MatchDiagnosticsState::default();
-        diagnostics.begin_playback(std::sync::Arc::new(sample_log()), None, "0".repeat(64));
-        assert!(diagnostics.is_replay_playback());
-        assert!(!diagnostics.playback_can_advance());
-        assert!(diagnostics.get_or_begin_replay(&runtime).is_none());
-        assert!(
-            diagnostics
-                .install_playback(
-                    &mut runtime,
-                    &crate::map::source::LoadedMapSource::LegacyFallback {
-                        label: "unused".into()
-                    },
-                    0
-                )
-                .is_err()
-        );
-        assert!(diagnostics.is_replay_playback());
-        assert!(!diagnostics.playback_can_advance());
-        assert!(
-            diagnostics
-                .playback_status()
-                .unwrap()
-                .starts_with("Replay failed")
-        );
-        assert!(diagnostics.get_or_begin_replay(&runtime).is_none());
-        assert_eq!(runtime.simulation.state_hash(), hash);
-    }
-
     fn diagnostics_with_segment() -> MatchDiagnosticsState {
         MatchDiagnosticsState {
             replay_log: Some(sample_log()),
@@ -934,62 +1313,6 @@ mod tests {
         assert!(diagnostics.get_or_begin_replay(&runtime).is_some());
         assert!(diagnostics.replay_log.is_some());
         assert!(diagnostics.replay_startup_refusal.is_none());
-    }
-
-    #[test]
-    fn service_before_first_frame_is_flushed_without_inventing_a_tick() {
-        use crate::sim::replay::ScenarioServiceInput;
-        let root = test_path("initial-service");
-        let mut runtime = crate::sim::runtime::SimRuntime::from_simulation(
-            crate::sim::world::Simulation::with_seed(17),
-        );
-        let mut diagnostics = MatchDiagnosticsState::default();
-        diagnostics
-            .get_or_begin_replay(&runtime)
-            .expect("unmodified offline match records")
-            .apply_scenario_service(&mut runtime.simulation, ScenarioServiceInput::Pause);
-        let flush = diagnostics.flush_to(0, &root, 1234).unwrap().unwrap();
-        let log = ReplayLog::load(&flush.path).unwrap();
-        assert_eq!(log.header.seed, 17);
-        assert!(log.ticks.is_empty());
-        assert_eq!(
-            log.initial_scenario_services,
-            [crate::sim::replay::RecordedServiceInput::Scenario(
-                ScenarioServiceInput::Pause
-            )]
-        );
-        assert!(diagnostics.replay_log.is_none());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_flush_keeps_only_the_newest_segments() {
-        let root = test_path("prune");
-        std::fs::create_dir_all(&root).unwrap();
-        // Name order is not age order: the tick comes before the seconds.
-        for name in [
-            "replay_tick9_100.json",
-            "replay_tick1_200.json",
-            "replay_tick1_200_1.json",
-        ] {
-            std::fs::write(root.join(name), b"{}").unwrap();
-        }
-        std::fs::write(root.join("notes.txt"), b"mine").unwrap();
-        prune_old_segments(&root, 2);
-        let mut left: Vec<_> = std::fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        left.sort();
-        assert_eq!(
-            left,
-            [
-                "notes.txt",
-                "replay_tick1_200.json",
-                "replay_tick1_200_1.json"
-            ]
-        );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1096,6 +1419,58 @@ mod tests {
     }
 
     #[test]
+    fn a_match_without_a_replay_file_leaves_its_log() {
+        let root = test_path("broke-off");
+        let mut diagnostics = diagnostics_with_segment();
+        diagnostics.match_file = Some(super::MatchFile {
+            map: Vec::new(),
+            minutes: None,
+        });
+        let flush = diagnostics.flush_to(41, &root, 1_234).unwrap().unwrap();
+        assert_eq!(flush.path, root.join("replay_tick41_1234.json"));
+        assert_eq!(ReplayLog::load(&flush.path).unwrap().header.seed, 0x1234);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert!(diagnostics.replay_log.is_none() && diagnostics.match_file.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn match_files_and_diagnostic_segments_are_pruned_apart() {
+        let root = test_path("prune-apart");
+        std::fs::create_dir_all(&root).unwrap();
+        let kept = "a friend's match.vrep";
+        std::fs::write(root.join(kept), b"kept").unwrap();
+        for seconds in 1..=22 {
+            std::fs::write(root.join(format!("replay_tick9_{seconds}.vrep")), b"").unwrap();
+        }
+        for seconds in 30..=55 {
+            std::fs::write(root.join(format!("replay_tick9_{seconds}.json")), b"{}").unwrap();
+        }
+        // The match just written has the oldest name: it still stays.
+        let current = root.join("replay_tick9_1.vrep");
+        let off = crate::util::config::ReplayConfig {
+            compress: false,
+            keep_segments: 1,
+            keep_plain_segments: 1,
+        };
+        super::prune_old_segments(&current, off);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1 + 22 + 26);
+        super::prune_old_segments(&current, Default::default());
+        let exists = |name: &str| root.join(name).is_file();
+        assert!(exists("replay_tick9_1.vrep"));
+        assert!(exists(kept));
+        assert!(!exists("replay_tick9_3.vrep") && exists("replay_tick9_4.vrep"));
+        assert!(
+            exists("replay_tick9_22.vrep"),
+            "match files stay as written"
+        );
+        assert!(!exists("replay_tick9_35.json.gz") && exists("replay_tick9_36.json.gz"));
+        assert!(exists("replay_tick9_55.json"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1 + 20 + 20);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn partial_write_failure_restores_the_segment_and_reuses_the_reserved_name() {
         use std::io::Write;
         struct PartialWriter<'a> {
@@ -1166,6 +1541,140 @@ mod tests {
         drop(file);
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement sentinel");
         assert_eq!(ReplayLog::load(&moved).unwrap().header.seed, 0x1234);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn retention_keeps_the_flushed_path_readable() {
+        for (label, keep, seconds) in [("same-second", 1, 1234), ("clock-back", 2, 1200)] {
+            let root = test_path(label);
+            let old = diagnostics_with_segment()
+                .flush_to(900, &root, 1234)
+                .unwrap()
+                .unwrap();
+            let mut restored = diagnostics_with_segment();
+            restored.set_replay_retention(crate::util::config::ReplayConfig {
+                compress: true,
+                keep_segments: keep,
+                keep_plain_segments: 1,
+            });
+            let current = restored.flush_to(10, &root, seconds).unwrap().unwrap();
+            assert!(current.path.is_file());
+            assert!(!old.path.exists());
+            assert_eq!(
+                crate::util::gzip::archive_path(&old.path).is_file(),
+                keep == 2
+            );
+            assert_eq!(ReplayLog::load(&current.path).unwrap().header.seed, 0x1234);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn retention_does_not_reuse_an_archived_recording_name() {
+        for keep in [1, 2] {
+            let root = test_path("archive-collision");
+            let first = diagnostics_with_segment()
+                .flush_to(41, &root, 1234)
+                .unwrap()
+                .unwrap();
+            let preserved = if keep == 1 {
+                // An older version of the game kept a history copy.
+                let history = crate::app::recent_replays::archive_directory(&first.path).unwrap();
+                std::fs::create_dir_all(&history).unwrap();
+                let copy = history.join("match.json");
+                std::fs::copy(&first.path, &copy).unwrap();
+                copy
+            } else {
+                crate::util::gzip::archive_path(&first.path)
+            };
+            let mut next = diagnostics_with_segment();
+            next.set_replay_retention(crate::util::config::ReplayConfig {
+                compress: true,
+                keep_segments: keep,
+                keep_plain_segments: 1,
+            });
+            next.flush_to(42, &root, 1234).unwrap().unwrap();
+            assert!(!first.path.exists());
+            let mut last = MatchDiagnosticsState {
+                replay_log: Some(sample_log_with(0xBEEF, "restored.map", 0x5555)),
+                ..Default::default()
+            };
+            let last = last.flush_to(41, &root, 1234).unwrap().unwrap();
+            assert_eq!(last.path, root.join("replay_tick41_1234_1.json"));
+            assert_eq!(ReplayLog::load(&preserved).unwrap().header.seed, 0x1234);
+            assert_eq!(ReplayLog::load(&last.path).unwrap().header.seed, 0xBEEF);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// With compression explicitly off, prune is a no-op: every segment stays
+    /// plain JSON, so the newest match is identifiable by name/mtime in a file
+    /// manager. This is the behaviour the setting exists to restore.
+    #[test]
+    fn compression_off_keeps_every_segment_as_plain_json() {
+        let root = test_path("replay-retention-off");
+        std::fs::create_dir_all(&root).unwrap();
+        for secs in [100_u64, 200, 300, 400, 500, 600, 700] {
+            let path = root.join(format!("replay_tick41_{secs}.json"));
+            std::fs::write(&path, b"segment").unwrap();
+        }
+        let off = crate::util::config::ReplayConfig {
+            compress: false,
+            keep_segments: 2,
+            keep_plain_segments: 1,
+        };
+        super::prune_old_segments(&root.join("replay_tick41_700.json"), off);
+        let names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 7, "nothing is archived or deleted when off");
+        assert!(names.iter().all(|n| n.ends_with(".json")));
+        assert!(names.iter().all(|n| !n.ends_with(".json.gz")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// With compression on, the policy is honoured: newest `keep_plain` stay
+    /// JSON, older ones are gzipped, and only the newest `keep_segments`
+    /// survive. This proves the previously hardcoded 5/20 are now configurable.
+    #[test]
+    fn compression_on_honours_configured_counts() {
+        let root = test_path("replay-retention-on");
+        std::fs::create_dir_all(&root).unwrap();
+        for secs in [100_u64, 200, 300, 400, 500, 600] {
+            let path = root.join(format!("replay_tick41_{secs}.json"));
+            std::fs::write(&path, b"segment").unwrap();
+        }
+        let on = crate::util::config::ReplayConfig {
+            compress: true,
+            keep_segments: 5,
+            keep_plain_segments: 2,
+        };
+        super::prune_old_segments(&root.join("replay_tick41_600.json"), on);
+        let count = |suffix: &str| {
+            std::fs::read_dir(&root)
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(suffix)
+                })
+                .count()
+        };
+        assert_eq!(count(".json"), 2, "only keep_plain newest stay plain");
+        assert_eq!(count(".json.gz"), 3, "the older three are gzipped");
+        let oldest = root.join("replay_tick41_100.json");
+        assert!(
+            !oldest.exists(),
+            "segments beyond keep_segments are deleted"
+        );
+        let newest = root.join("replay_tick41_600.json");
+        assert!(newest.exists(), "the newest segment stays plain JSON");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

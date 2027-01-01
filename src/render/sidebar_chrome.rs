@@ -18,9 +18,18 @@ use crate::render::shell_ui_style_assets::{
     ShellUiAssetRef, base_art_candidates, decode_ui_shp, mod_art_candidates, ui_art_candidates,
 };
 use crate::render::sidebar_smoothing::{self, SidebarPieces, SmoothCopy};
+use crate::ui::match_layout::MatchLayout;
+use crate::ui::sidebar::{ArtKey, SidebarPart};
+
+/// Each part's pictures, by [`SidebarPart`] and [`ArtKey`]: every frame of
+/// the file, `None` where the file lacks it.
+type Pieces =
+    [[Vec<Option<SidebarChromeEntry>>; ArtKey::ALL.len()]; SidebarPart::STOCK_ORDER.len()];
 
 #[path = "sidebar_chrome_command_bar.rs"]
 mod command_bar;
+#[path = "sidebar_chrome_command_glyphs.rs"]
+mod command_glyphs;
 pub use command_bar::CommandBarArt;
 
 #[path = "sidebar_chrome_in_game_shell.rs"]
@@ -28,19 +37,21 @@ mod in_game_shell;
 pub use in_game_shell::InGameShellArt;
 #[path = "sidebar_chrome_layout_art.rs"]
 mod layout_art;
-pub use layout_art::LayoutArt;
+pub use layout_art::{LayoutArt, NamedPictures, PictureSource};
 #[path = "sidebar_chrome_observer.rs"]
 mod observer_art;
 pub use observer_art::ObserverArt;
+#[path = "sidebar_chrome_six_tabs.rs"]
+mod six_tabs;
 
-#[cfg(test)]
-pub(crate) fn packed_command_bar_fixture(
+#[cfg(any(test, feature = "test-support"))]
+pub fn packed_command_bar_fixture(
     assets: &AssetManager,
     theme: SidebarTheme,
 ) -> (CommandBarArt<SidebarChromeEntry>, Vec<u8>, [u32; 2]) {
     let route = SidebarSideRoute::for_theme(assets, theme);
-    let palette = decode_sidebar_palette(route.resolve("SIDEBAR.PAL").unwrap().bytes).unwrap();
-    let rendered = command_bar::load(route, &palette);
+    let palette = decode_sidebar_palette(route.resolve(SIDEBAR_PALETTE).unwrap().bytes).unwrap();
+    let rendered = command_bar::load(route, &palette, theme);
     let width = rendered.entries().map(|entry| entry.width).max().unwrap();
     let height = rendered
         .entries()
@@ -57,44 +68,23 @@ pub(crate) fn packed_command_bar_fixture(
 }
 
 const CHROME_PADDING: u32 = 2;
-/// R-UP.SHP / R-DN.SHP frame count. The strip-scroll art uses a 3-frame
-/// convention (0 = idle, 1 = pressed, 2 = disabled) — NOT the 5-frame tab /
-/// repair / sell convention.
-const SCROLL_FRAME_COUNT: usize = 3;
 // RadarClass::Draw 653100: frame 0 is offline, frame 32 is online.
 const RADAR_DEFAULT_FRAME: usize = 0;
-const TOP_STRIP_LEFT_ID: i32 = 0xD508C1A4u32 as i32;
-const TOP_STRIP_SIDEBAR_ID: i32 = 0xF0F1CE8Du32 as i32;
-const TOP_STRIP_THIN_ID: i32 = 0x7637D6E1u32 as i32;
-const UNKNOWN_TOP_HOUSING_ID: i32 = 0x7AEBAE6Bu32 as i32;
-const UNKNOWN_MID_PANEL_ID: i32 = 0xB0259C24u32 as i32;
 const ALLIED_SIDE_ARCHIVE_ORDER: &[&str] = &["sidec01md.mix", "sidec01.mix", "sidenc01.mix"];
 const SIDE_TWO_ARCHIVE_ORDER: &[&str] = &["sidec02md.mix", "sidec02.mix", "sidenc02.mix"];
-// SidebarClass::LoadSHPs 6A5840 loads SIDE1..3, ADDON, GCLOCK2 and the button
-// shapes (FreeSHPs 6A5BF0 frees them). Its observer backgrounds and flags are
-// not side art; `observer_art` finds them.
-const GENERIC_SIDEBAR_SHP_NAMES: &[&str] = &[
-    "side1.shp",
-    "side2.shp",
-    "side2b.shp",
-    "sidebttn.shp",
-    "side3.shp",
-    "addon.shp",
-    "top.shp",
-    "credits.shp",
-    "tab00.shp",
-    "tab01.shp",
-    "tab02.shp",
-    "tab03.shp",
-    "repair.shp",
-    "sell.shp",
-    "r-up.shp",
-    "r-dn.shp",
-    "powerp.shp",
-    "diplobtn.shp",
-    "optbtn.shp",
-    "gclock2.shp",
-];
+/// The sidebar's own palette, which its generic chrome is drawn with.
+const SIDEBAR_PALETTE: &str = "SIDEBAR.PAL";
+
+/// The built-in `veraui_default.ini`'s `key` of the part `node` for the side
+/// whose pictures are `theme`: the file of a picture that a layout cannot
+/// change yet (`LayoutProblemKind::NotYet` keeps the original's), and the
+/// one the radar's Ares filename switch picks. SidebarClass::LoadSHPs
+/// 6A5840 loads SIDE1..3, ADDON, GCLOCK2 and the button shapes (FreeSHPs
+/// 6A5BF0 frees them), the file's pictures; its observer backgrounds and
+/// flags are not side art, which `observer_art` finds.
+fn built_in_name(node: &str, key: &str, theme: SidebarTheme) -> Option<&'static str> {
+    MatchLayout::original(true).node_text(node, key, theme)
+}
 
 pub use crate::ui::sidebar::SidebarTheme;
 
@@ -224,14 +214,6 @@ impl<'a> SidebarSideRoute<'a> {
             render_shp(&shp, palette, frame)
         })
     }
-
-    #[cfg(test)]
-    fn resolve_generic_shp(&self, shp_name: &str) -> Option<ResolvedSidebarAsset<'a>> {
-        if !is_generic_sidebar_shp_name(shp_name) {
-            return None;
-        }
-        self.resolve(shp_name)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -252,12 +234,6 @@ fn resolve_sidebar_asset_in_order<'a>(
                 bytes,
             })
     })
-}
-
-fn is_generic_sidebar_shp_name(name: &str) -> bool {
-    GENERIC_SIDEBAR_SHP_NAMES
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(name))
 }
 
 /// UV coordinates and pixel dimensions for one chrome piece in the atlas.
@@ -292,13 +268,13 @@ pub struct SidebarChromeExtraEntry {
     pub entry: SidebarChromeEntry,
 }
 
-pub(crate) struct SidebarDarkenMask {
+pub struct SidebarDarkenMask {
     pub texture: BatchTexture,
     pub frame_origin: [f32; 2],
 }
 
 impl SidebarDarkenMask {
-    pub(crate) fn from_bytes(
+    pub fn from_bytes(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &BatchRenderer,
@@ -328,17 +304,20 @@ impl SidebarDarkenMask {
         })
     }
 
-    pub(crate) fn load(
+    pub fn load(
         gpu: &GpuContext,
         batch: &BatchRenderer,
         assets: &AssetManager,
         palette: &Palette,
+        theme: SidebarTheme,
     ) -> Option<Self> {
         // SidebarClass::One_Time 6A5000 (6A500B..6A5018): literal DARKEN.SHP
-        // through LoadFileFromMIX, not the side-only generic chrome resolver.
-        let source = assets.load_file_from_mix("DARKEN.SHP")?;
-        log::info!("Sidebar DARKEN.SHP resolved from {}", source.source_archive);
-        Self::from_bytes(&gpu.device, &gpu.queue, batch, &source.bytes, palette)
+        // (the cameo grid's `Darken=`) through LoadFileFromMIX, not the
+        // side-only generic chrome resolver.
+        let name = built_in_name(SidebarPart::Cameos.name(), "Darken", theme)?;
+        let source = assets.load_file_from_mix(name)?;
+        log::info!("Sidebar {name} resolved from {}", source.source_archive);
+        Self::from_bytes(gpu.device(), gpu.queue(), batch, &source.bytes, palette)
     }
 }
 
@@ -352,11 +331,6 @@ pub struct SidebarChromeAtlas {
     pub layout_art: LayoutArt<SidebarChromeEntry>,
     /// The observer strip's backgrounds and flags.
     pub observer_art: ObserverArt<SidebarChromeEntry>,
-    pub top_strip_left: Option<SidebarChromeEntry>,
-    pub top_strip_sidebar: Option<SidebarChromeEntry>,
-    pub top_strip_thin: Option<SidebarChromeEntry>,
-    pub unknown_top_housing: Option<SidebarChromeEntry>,
-    pub unknown_mid_panel: Option<SidebarChromeEntry>,
     pub background_large: Option<SidebarChromeEntry>,
     pub background_medium: Option<SidebarChromeEntry>,
     pub background_small: Option<SidebarChromeEntry>,
@@ -369,33 +343,19 @@ pub struct SidebarChromeAtlas {
     /// [left, top, right, bottom] in unscaled pixels. The minimap fills the area
     /// inside these insets. Derived automatically — no manual tuning needed.
     pub radar_content_insets: [u32; 4],
-    pub radar: SidebarChromeEntry,
-    pub side1: SidebarChromeEntry,
-    pub tabs: Option<SidebarChromeEntry>,
-    /// Tab buttons: per-tab × 5-frame SHP state table.
-    /// Outer index: tab number (0..=3). Inner index: SHP frame (0..=4).
-    /// Frame meanings (`ShapeButtonClass::Draw @ 0x0069DEB0`):
-    ///   0 = idle, 1 = active-tab, 2 = disabled, 3 = flash-idle, 4 = flash-active.
-    pub tab_frames: [[Option<SidebarChromeEntry>; 5]; 4],
-    pub side2: SidebarChromeEntry,
-    pub side3: SidebarChromeEntry,
-    /// Repair button — same frame convention as `tab_frames`; it never
-    /// flashes, and retail art has only frames 0 (off) and 1 (on).
-    pub repair_frames: [Option<SidebarChromeEntry>; 5],
-    /// Sell button — same as `repair_frames`.
-    pub sell_frames: [Option<SidebarChromeEntry>; 5],
-    /// Strip scroll-up (R-UP.SHP, −page) — 3-frame convention:
-    /// 0 = idle, 1 = pressed, 2 = disabled. Missing frames fall back to
-    /// frame 0 at draw exactly like repair/sell.
-    /// DIPLOBTN / OPTBTN, ordinary plain-button idle/pressed frames.
-    pub top_button_frames: [[Option<SidebarChromeEntry>; 2]; 2],
-    pub scroll_up_frames: [Option<SidebarChromeEntry>; SCROLL_FRAME_COUNT],
-    /// Strip scroll-down (R-DN.SHP, +page) — same 3-frame convention.
-    pub scroll_down_frames: [Option<SidebarChromeEntry>; SCROLL_FRAME_COUNT],
-    pub power: Option<SidebarChromeEntry>,
-    /// powerp.shp frames: 5 colored strip segments for the power bar meter.
-    /// [0]=dark/bg, [1]=green, [2]=yellow, [3]=red, [4]=dark/off.
-    pub powerp_frames: [Option<SidebarChromeEntry>; 5],
+    /// The pictures `ui::match_layout::sidebar_art` lists, by part and
+    /// picture key, each with its frames; see [`SidebarChromeAtlas::art`].
+    pieces: Pieces,
+    /// Synthesized 6-tab single-row buttons (`[6][5]`), built from `tab00..03`.
+    six_tabs: six_tabs::SixTabArt,
+    /// Synthesized 6-tab `side1.shp` (`SidebarPart::Middle`) with the upper
+    /// 4-division tab rim healed and re-divided into 6 divisions.
+    six_tabs_middle: Option<SidebarChromeEntry>,
+    /// Patched `repair.shp` and `sell.shp` frames when their bottom edge
+    /// overlaps an upper tab rim that `six_tabs_middle` realigned (empty when
+    /// untouched, so unaffected factions incur zero atlas cost).
+    six_tabs_repair: Vec<Option<SidebarChromeEntry>>,
+    six_tabs_sell: Vec<Option<SidebarChromeEntry>>,
     pub extra_entries: Vec<SidebarChromeExtraEntry>,
     /// GCLOCK2.SHP progress clock overlay — all frames packed into a grid texture.
     /// Each entry maps a frame index to UV coordinates in gclock_texture.
@@ -403,33 +363,103 @@ pub struct SidebarChromeAtlas {
     pub gclock_frames: Vec<SidebarChromeEntry>,
     /// Global DARKEN.SHP source, converted with this side's ordinary N=1
     /// palette (SidebarLoadSHPs6A588C). Its resolver is LoadFileFromMIX.
-    pub(crate) darken: Option<SidebarDarkenMask>,
+    pub darken: Option<SidebarDarkenMask>,
     /// The pieces the sidebar's column and command bar draw, kept for VERA's
     /// smooth sidebar (`render::sidebar_smoothing`).
     sidebar_pieces: SidebarPieces,
     /// Their copy at the sidebar's draw scale while it is on.
     smooth: Option<SmoothCopy>,
+    /// VERA's HD art: what the in-game menu draws around its dialog, on a
+    /// page of its own. With an HD art pack only.
+    hd_shell: Option<(SidebarPieces, BatchTexture)>,
+    /// The side's own colour, [`art_accent`] of its tab pictures.
+    accent: Option<[f32; 3]>,
 }
 
 impl SidebarChromeAtlas {
+    /// The side's own colour for VERA's chrome drawn without a picture (the
+    /// per-factory bar's side strip): the main hue of its tab pictures, so an
+    /// Ares extra side, which draws with another side's geometry, keeps its
+    /// own colour. `None` when the pictures carry no colour.
+    pub fn accent(&self) -> Option<[f32; 3]> {
+        self.accent
+    }
+
+    /// Frame `frame` of picture `key` (`Art`, `RowArt`, `EndArt`,
+    /// `FootArt`, ...) of the `veraui.ini` part `node`, as
+    /// `ui::match_layout::sidebar_art` lists them. `None` when the part has
+    /// no such picture or the file no such frame.
+    pub fn art(&self, part: SidebarPart, key: ArtKey, frame: usize) -> Option<SidebarChromeEntry> {
+        self.pieces[part as usize][key as usize]
+            .get(frame)
+            .copied()
+            .flatten()
+    }
+
+    /// Frame `frame` (0..5) of synthesized 6-tab button `tab_index` (0..6).
+    pub fn six_tab_art(&self, tab_index: usize, frame: usize) -> Option<SidebarChromeEntry> {
+        self.six_tabs.get(tab_index)?.get(frame).copied().flatten()
+    }
+
+    /// Synthesized 6-tab `side1.shp` (`SidebarPart::Middle`) whose top tab rim
+    /// matches the 6-tab divider boundaries instead of the stock 4-tab notches.
+    pub fn six_tabs_middle(&self) -> Option<SidebarChromeEntry> {
+        self.six_tabs_middle
+    }
+
+    /// Patched `repair.shp` frame aligned with [`Self::six_tabs_middle`] when
+    /// `repair.shp` overlaps a realigned upper tab rim.
+    pub fn six_tabs_repair(&self, frame: usize) -> Option<SidebarChromeEntry> {
+        self.six_tabs_repair.get(frame).copied().flatten()
+    }
+
+    /// Patched `sell.shp` frame aligned with [`Self::six_tabs_middle`] when
+    /// `sell.shp` overlaps a realigned upper tab rim.
+    pub fn six_tabs_sell(&self, frame: usize) -> Option<SidebarChromeEntry> {
+        self.six_tabs_sell.get(frame).copied().flatten()
+    }
+
     pub fn source_identity(&self) -> &SidebarChromeAtlasIdentity {
         &self.source_identity
     }
 
     /// Follow the smooth sidebar's scale; None draws the atlas's own pixels.
+    /// `hd_art` is whether HD art is on (`sidebar_smoothing::follow_scale`).
     pub fn set_smooth_scale(
         &mut self,
         gpu: &GpuContext,
         batch: &BatchRenderer,
         scale: Option<u32>,
+        hd_art: bool,
     ) {
         let source = self.sidebar_pieces.source();
-        sidebar_smoothing::follow_scale(&mut self.smooth, source, scale, gpu, batch);
+        sidebar_smoothing::follow_scale(&mut self.smooth, source, scale, hd_art, gpu, batch);
     }
 
     /// The smooth copy of the sidebar's pieces, when there is one.
     pub fn smooth_texture(&self) -> Option<&BatchTexture> {
         self.smooth.as_ref().and_then(SmoothCopy::texture)
+    }
+
+    /// VERA's HD art: point `instances`, drawn from this atlas by an in-game
+    /// menu, at the same pixels of the menu's own page, and give that page.
+    /// None, leaving them unchanged, without one or for a piece it lacks.
+    pub fn retarget_to_hd_shell(&self, instances: &mut [SpriteInstance]) -> Option<&BatchTexture> {
+        let (pieces, page) = self.hd_shell.as_ref()?;
+        pieces.retarget(instances).then_some(page)
+    }
+
+    /// Have the in-game menu's page ready for a menu `scale` window pixels to
+    /// one of its own: twice that, as its background is stretched over the
+    /// battlefield.
+    pub fn ask_hd_shell_scale(&self, scale: f32) {
+        if let Some(twin) = self
+            .hd_shell
+            .as_ref()
+            .and_then(|(_, page)| page.hd.as_ref())
+        {
+            twin.ask_scale(scale * 2.0);
+        }
     }
 
     /// Point `instances`, drawn from this atlas by the sidebar's column or
@@ -454,6 +484,13 @@ pub struct SidebarChromeSet {
     /// themes, built as sides draw them). Resolution follows the arm that
     /// built the set.
     ares: bool,
+    /// The `veraui.ini` layout whose pictures each stock theme is built from
+    /// (by `SidebarTheme as usize`): the layout of the side that draws it,
+    /// `None` for the built-in pictures.
+    layouts: [Option<MatchLayout>; 3],
+    /// Whether each stock theme uses the GDI position table (honouring Phobos
+    /// `Sidebar.GDIPositions=` when compiled in, matching `sidebar_render`).
+    gdi_positions: [bool; 3],
 }
 
 impl SidebarChromeSet {
@@ -534,6 +571,8 @@ impl SidebarChromeSet {
                 archive,
                 SidebarArtNames::for_yuri(yuri),
                 false,
+                self.layouts[theme as usize].as_ref(),
+                self.gdi_positions[theme as usize],
             ) {
                 Some(atlas) => self.atlases.push((stock_theme_side(theme), atlas)),
                 None => self.missing.push(theme),
@@ -549,11 +588,12 @@ impl SidebarChromeSet {
         gpu: &GpuContext,
         batch: &BatchRenderer,
         scale: Option<u32>,
+        hd_art: bool,
     ) {
         let current = self.resolve_index(side_index).map(|(_, index)| index);
         for (index, (_, atlas)) in self.atlases.iter_mut().enumerate() {
             let scale = scale.filter(|_| current == Some(index));
-            atlas.set_smooth_scale(gpu, batch, scale);
+            atlas.set_smooth_scale(gpu, batch, scale, hd_art);
         }
     }
 }
@@ -564,16 +604,21 @@ impl SidebarChromeSet {
 /// group (`0x00534FB1`). Stock VERA keeps every side's group off the ordinary
 /// search and reads it by side, so a file only the group carries, such as
 /// PBEACON.SHP, is found here.
-pub(crate) fn side_mix_file<'a>(
+///
+/// `sidebar` is the match's installed set, `None` when it has none. Only the
+/// Ares arm ([`SidebarChromeSet::ares`]) mounted the group. Whether Ares plays
+/// in the game (`RuleSet::ares`) is another question: a key alone turns Ares
+/// on, and the first three sides then keep the stock sidebar.
+pub fn side_mix_file<'a>(
     asset_manager: &'a AssetManager,
     side_index: i32,
-    ares: bool,
+    sidebar: Option<&SidebarChromeSet>,
     name: &str,
 ) -> Option<&'a [u8]> {
     if let Some(bytes) = asset_manager.get_ref(name) {
         return Some(bytes);
     }
-    let route = if ares {
+    let route = if sidebar.is_some_and(SidebarChromeSet::ares) {
         SidebarSideRoute::for_registered_group(asset_manager)
     } else {
         SidebarSideRoute::for_theme(asset_manager, sidebar_theme_for_side(side_index, false))
@@ -587,7 +632,7 @@ pub(crate) fn side_mix_file<'a>(
 /// ([`SidebarChromeSet::ares`]), an extra side uses the same nonzero geometry,
 /// independently of its MIX index and Yuri filename switch. The stock sidebar
 /// draws an extra side as Allied.
-pub(crate) fn sidebar_theme_for_side(side_index: i32, ares: bool) -> SidebarTheme {
+pub fn sidebar_theme_for_side(side_index: i32, ares: bool) -> SidebarTheme {
     match side_index {
         0 => SidebarTheme::Allied,
         1 => SidebarTheme::Soviet,
@@ -645,7 +690,7 @@ fn next_theme_to_build(
     (!built(theme)).then_some(theme)
 }
 
-pub(crate) fn select_sidebar_theme<'a, T>(
+pub fn select_sidebar_theme<'a, T>(
     requested_theme: SidebarTheme,
     allied: Option<&'a T>,
     soviet: Option<&'a T>,
@@ -665,8 +710,8 @@ pub(crate) fn select_sidebar_theme<'a, T>(
 /// switch, not the actual side index or the selected MIX number.
 #[derive(Clone, Copy)]
 struct SidebarArtNames {
-    radar_palette: &'static str,
-    radar: &'static str,
+    /// The switch: the Yuri file names.
+    yuri: bool,
     background_palette: &'static str,
     backgrounds: (&'static str, &'static str, &'static str),
 }
@@ -675,47 +720,74 @@ impl SidebarArtNames {
     const fn for_yuri(yuri: bool) -> Self {
         if yuri {
             Self {
-                radar_palette: "radaryuri.pal",
-                radar: "radary.shp",
+                yuri,
                 background_palette: "UIBKGDY.PAL",
                 backgrounds: ("bkgdlgy.shp", "bkgdmdy.shp", "bkgdsmy.shp"),
             }
         } else {
             Self {
-                radar_palette: "sidebar.pal",
-                radar: "radar.shp",
+                yuri,
                 background_palette: "UIBKGD.PAL",
                 backgrounds: ("bkgdlg.shp", "bkgdmd.shp", "bkgdsm.shp"),
             }
         }
     }
+
+    /// The pictures whose radar entries of the built-in `veraui_default.ini`
+    /// (`Art@Yuri=`, `Palette@Yuri=`) the radar of `theme` draws with. The
+    /// one override of the file's own choice: Ares picks the radar's file
+    /// and palette by the switch, not by the side's pictures, so an Ares
+    /// side 1 with the switch on draws Yuri's radar in a Soviet sidebar, and
+    /// side 2 with it off the Soviet radar. Without Ares the switch is the
+    /// Yuri theme's own (`stock_theme_source`), so this is `theme`.
+    fn radar_theme(self, theme: SidebarTheme) -> SidebarTheme {
+        match (self.yuri, theme) {
+            (true, _) => SidebarTheme::Yuri,
+            (false, SidebarTheme::Yuri) => SidebarTheme::Soviet,
+            (false, theme) => theme,
+        }
+    }
+
+    /// The radar's built-in picture and palette for `theme`.
+    fn radar(self, theme: SidebarTheme) -> (&'static str, &'static str) {
+        let theme = self.radar_theme(theme);
+        let name = |key| {
+            built_in_name(SidebarPart::Radar.name(), key, theme)
+                .expect("veraui_default.ini names the radar's picture and palette")
+        };
+        (name("Art"), name("Palette"))
+    }
 }
 
 /// The scenario side's retained Side sidebar configuration (its MIX index and
-/// Yuri filename switch) when Ares plays in the game (`RuleSet::ares`), which
-/// selects the side's MIX group (Ares1002FA00). A side without one draws the
-/// stock sidebar: a game whose Rules were not read the Ares way has no Side
-/// extensions.
-pub(crate) fn ares_sidebar_config(
+/// Yuri filename switch). The first three sides have one only when the Rules
+/// were read the Ares way, not when an Ares key alone turns Ares on. A fourth
+/// or later Side always has one, whose defaults exist without Ares. A side
+/// without one draws the stock sidebar.
+pub fn ares_sidebar_config(
     rules: &crate::rules::ruleset::RuleSet,
     side_index: i32,
 ) -> Option<(i32, bool)> {
-    let side = crate::rules::ruleset::SideIdx(u8::try_from(side_index).ok()?);
-    if !rules.ares() {
+    if !rules.ares() && side_index < 3 {
         return None;
     }
+    let side = crate::rules::ruleset::SideIdx(u8::try_from(side_index).ok()?);
     Some((
         rules.side_sidebar_mix_file_index(side)?,
         rules.side_sidebar_yuri_file_names(side)?,
     ))
 }
 
-/// The match's sidebar chrome: the scenario side's own Side MIX group when
-/// Ares plays in the game (`side_index`), else the stock theme of the side
-/// the local player's house draws (`local_side`,
+/// The match's sidebar chrome: the scenario side's own Side MIX group when it
+/// has an [`ares_sidebar_config`] (`side_index`), else the stock theme of the
+/// side the local player's house draws (`local_side`,
 /// `sidebar_render::project_sidebar_side`), with another side's built on the
 /// frame that first draws it ([`SidebarChromeSet::ensure_side`]). `None` when
 /// the archives hold no sidebar art at all.
+///
+/// `layout_file` is the mod's `veraui.ini`: each theme's pictures are those
+/// of the layout `[Layouts]` gives the side that draws it (its `[Sides]`
+/// name, else `Default=`), over the built-in ones.
 pub fn build_sidebar_chrome_set(
     gpu: &GpuContext,
     batch: &BatchRenderer,
@@ -723,7 +795,32 @@ pub fn build_sidebar_chrome_set(
     rules: &crate::rules::ruleset::RuleSet,
     side_index: i32,
     local_side: i32,
+    layout_file: Option<&crate::rules::ini_parser::IniFile>,
 ) -> Result<Option<SidebarChromeSet>, crate::assets::error::AssetError> {
+    let layout_file = layout_file.map(crate::ui::match_layout::MatchLayoutFile::from_ini);
+    // Whether `side` uses the GDI position table, matching `sidebar_render::gdi_positions`.
+    let gdi_positions_of = |side: i32, theme: SidebarTheme| -> bool {
+        #[cfg(feature = "phobos")]
+        {
+            let _ = theme;
+            rules.side_gdi_positions(side)
+        }
+        #[cfg(not(feature = "phobos"))]
+        {
+            let _ = side;
+            theme == SidebarTheme::Allied
+        }
+    };
+    // The layout of side `side`, over the position table it actually uses.
+    let layout_of = |side: i32, theme: SidebarTheme| -> Option<MatchLayout> {
+        let name = u8::try_from(side)
+            .ok()
+            .and_then(|side| rules.side_name(crate::rules::ruleset::SideIdx(side)));
+        layout_file
+            .as_ref()?
+            .for_side(name, gdi_positions_of(side, theme))
+            .cloned()
+    };
     if let Some((mix_index, yuri_names)) = ares_sidebar_config(rules, side_index) {
         if !asset_manager.activate_sidebar_archives(mix_index)? {
             // Full_Init687824 and saved Load67E766 abort when534FA0 fails.
@@ -741,14 +838,19 @@ pub fn build_sidebar_chrome_set(
         } else {
             &base
         };
+        let theme = sidebar_theme_for_side(side_index, true);
+        let gdi_pos = gdi_positions_of(side_index, theme);
+        let layout = layout_of(side_index, theme);
         let atlas = build_theme_atlas(
             gpu,
             batch,
             asset_manager,
-            sidebar_theme_for_side(side_index, true),
+            theme,
             primary,
             SidebarArtNames::for_yuri(yuri_names),
             true,
+            layout.as_ref(),
+            gdi_pos,
         )
         .ok_or_else(|| crate::assets::error::AssetError::AssetNotFound {
             name: format!("required sidebar shapes or palettes for side {side_index} in {primary}"),
@@ -757,12 +859,21 @@ pub fn build_sidebar_chrome_set(
             atlases: vec![(side_index, atlas)],
             missing: Vec::new(),
             ares: true,
+            layouts: Default::default(),
+            gdi_positions: [true, false, false],
         }));
     }
+    let stock_themes = [
+        SidebarTheme::Allied,
+        SidebarTheme::Soviet,
+        SidebarTheme::Yuri,
+    ];
     let mut set = SidebarChromeSet {
         atlases: Vec::new(),
         missing: Vec::new(),
         ares: false,
+        layouts: stock_themes.map(|theme| layout_of(stock_theme_side(theme), theme)),
+        gdi_positions: stock_themes.map(|theme| gdi_positions_of(stock_theme_side(theme), theme)),
     };
     set.ensure_side(local_side, gpu, batch, asset_manager);
     Ok((!set.atlases.is_empty()).then_some(set))
@@ -777,13 +888,15 @@ struct CpuGclockAtlas {
     source_archive: String,
 }
 
-/// Resolve all GCLOCK2 frames from the active side stack and pack them into a
-/// CPU atlas. The GPU wrapper below consumes this exact output.
+/// Resolve all frames of the progress clock `name` (GCLOCK2, the cameo
+/// grid's `Clock=`) from the active side stack and pack them into a CPU
+/// atlas. The GPU wrapper below consumes this exact output.
 fn build_gclock_cpu_atlas(
     route: SidebarSideRoute<'_>,
+    name: &str,
     palette: &Palette,
 ) -> Option<CpuGclockAtlas> {
-    route.decode("GCLOCK2.SHP", |asset| {
+    route.decode(name, |asset| {
         let shp = parse_sidebar_shape(route.asset_manager, asset.bytes)?;
         build_gclock_cpu_atlas_from_shape(&shp, palette, asset.source)
     })
@@ -869,9 +982,10 @@ fn build_gclock_texture(
     gpu: &GpuContext,
     batch: &BatchRenderer,
     route: SidebarSideRoute<'_>,
+    name: &str,
     palette: &Palette,
 ) -> Option<(BatchTexture, Vec<SidebarChromeEntry>)> {
-    let atlas = build_gclock_cpu_atlas(route, palette)?;
+    let atlas = build_gclock_cpu_atlas(route, name, palette)?;
     log::debug!(
         "Uploading GCLOCK2 from {} ({}x{})",
         atlas.source_archive,
@@ -958,6 +1072,45 @@ impl<'a> SidebarThemeRoute<'a> {
     }
 }
 
+/// One sidebar picture's frames, and its shape when drawn as theme art: in
+/// `themed` from the theme route (the radar, a part with a `Palette=`), else
+/// in SIDEBAR.PAL from the side route. A layout's `own` file is any SHP the
+/// game can find, a mod's loose file first.
+fn render_piece<'a>(
+    theme_route: SidebarThemeRoute<'a>,
+    side_route: SidebarSideRoute<'a>,
+    file: &str,
+    frames: usize,
+    themed: Option<&Palette>,
+    generic_palette: &Palette,
+    own: bool,
+) -> (Vec<Option<RenderedChromeEntry>>, Option<(ShpFile, &'a str)>) {
+    if let Some(palette) = themed {
+        let shape = theme_route.shape(file, RADAR_DEFAULT_FRAME);
+        let rendered = (0..frames)
+            .map(|frame| render_shp(&shape.as_ref()?.0, palette, frame))
+            .collect();
+        return (rendered, shape);
+    }
+    if own {
+        let decode =
+            |asset: ShellUiAssetRef<'_>| parse_sidebar_shape(side_route.asset_manager, asset.bytes);
+        let shape = ui_art_candidates(side_route.asset_manager, file)
+            .find_map(decode)
+            .or_else(|| side_route.decode(file, decode));
+        let rendered = (0..frames)
+            .map(|frame| render_shp(shape.as_ref()?, generic_palette, frame))
+            .collect();
+        return (rendered, None);
+    }
+    // The built-in file's generic pictures, through mod art and the active
+    // side archive chain.
+    let rendered = (0..frames)
+        .map(|frame| side_route.render(file, generic_palette, frame))
+        .collect();
+    (rendered, None)
+}
+
 fn build_theme_atlas(
     gpu: &GpuContext,
     batch: &BatchRenderer,
@@ -966,10 +1119,12 @@ fn build_theme_atlas(
     mix_name: &str,
     names: SidebarArtNames,
     ares: bool,
+    layout: Option<&MatchLayout>,
+    gdi_positions: bool,
 ) -> Option<SidebarChromeAtlas> {
-    let palette_name = names.radar_palette;
-    let radar_name = names.radar;
-    let background_names = Some(names.backgrounds);
+    let original = MatchLayout::original(gdi_positions);
+    let layout = layout.unwrap_or(original);
+    let (radar_name, palette_name) = names.radar(theme);
     let mix = asset_manager.archive(mix_name)?;
     let theme_route = SidebarThemeRoute {
         assets: asset_manager,
@@ -983,12 +1138,12 @@ fn build_theme_atlas(
     } else {
         SidebarSideRoute::for_theme(asset_manager, theme)
     };
-    let generic_palette_name = "SIDEBAR.PAL";
+    let generic_palette_name = SIDEBAR_PALETTE;
     let (generic_palette, generic_palette_source) = side_route
         .decode(generic_palette_name, |asset| {
             Some((decode_sidebar_palette(asset.bytes).ok()?, asset.source))
         })?;
-    let command_bar_art = command_bar::load(side_route, &generic_palette);
+    let command_bar_art = command_bar::load(side_route, &generic_palette, theme);
     let in_game_shell_art = in_game_shell::load(side_route, &generic_palette);
     let layout_art_rendered = layout_art::load(side_route, &generic_palette);
     let observer_art_rendered = observer_art::load(theme_route);
@@ -996,126 +1151,118 @@ fn build_theme_atlas(
         "{theme:?} generic sidebar palette resolved from {}",
         generic_palette_source
     );
-    // For sidebar inspection/fidelity work, decode every sidebar-side MIX SHP
-    // with the theme's main sidebar palette so unknown pieces are comparable
-    // under one consistent color treatment.
-    let tabs_palette = theme_palette.clone();
-
-    // Required pieces — without these, skip the theme entirely.
-    let (radar_shape, radar_source) = theme_route.shape(radar_name, RADAR_DEFAULT_FRAME)?;
-    let radar = render_shp(&radar_shape, &theme_palette, RADAR_DEFAULT_FRAME)?;
+    // The pictures the side's veraui.ini layout gives the sidebar's parts,
+    // the built-in file's where it names none. The radar is theme art: its
+    // own MIX, the theme palette and, for the built-in picture, the file the
+    // Ares filename switch names (`SidebarArtNames`). Every other part is
+    // generic chrome of the side route in SIDEBAR.PAL; 652E90 + 653010 draw
+    // even Yuri's diplomacy and options buttons with it. A part with a
+    // Palette= is drawn as the radar is. A frame the file lacks stays None,
+    // and the draw falls back to frame 0 or skips it. A picture or palette
+    // of the layout's own that is not found leaves the built-in one.
+    let mut radar = None;
+    let mut excluded_extra_ids = std::collections::HashSet::new();
+    let mut rendered_pieces = Vec::new();
+    for art in crate::ui::match_layout::sidebar_art(layout, theme) {
+        let is = |part, key| art.part == part && art.key == key;
+        let radar_part = art.part == SidebarPart::Radar;
+        let built_in = if radar_part {
+            radar_name
+        } else {
+            art.built_in.as_deref().unwrap_or(art.file.as_str())
+        };
+        let own_palette = art
+            .palette
+            .as_deref()
+            .filter(|_| art.own_palette)
+            .and_then(|name| {
+                let found = theme_route.palette(name).map(|(palette, _)| palette);
+                if found.is_none() {
+                    log::warn!(
+                        "{} [{}] Palette={name}: no such palette; the side's own draws",
+                        crate::ui::match_layout::FILE_NAME,
+                        art.part.name()
+                    );
+                }
+                found
+            });
+        let palette = (radar_part || art.palette.is_some())
+            .then(|| own_palette.as_ref().unwrap_or(&theme_palette));
+        let piece = |file: &str, own: bool| {
+            render_piece(
+                theme_route,
+                side_route,
+                file,
+                art.frames,
+                palette,
+                &generic_palette,
+                own,
+            )
+        };
+        let own = art
+            .own
+            .then(|| piece(art.file.as_str(), true))
+            .filter(|(frames, _)| {
+                let found = frames.first().is_some_and(Option::is_some);
+                if !found {
+                    log::warn!(
+                        "{} [{}] {}={}: no such picture; the built-in {built_in} draws",
+                        crate::ui::match_layout::FILE_NAME,
+                        art.part.name(),
+                        art.key.name(),
+                        art.file
+                    );
+                }
+                found
+            });
+        let (file, (frames, shape)) = match own {
+            Some(rendered) => (art.file.as_str(), rendered),
+            None => (built_in, piece(built_in, false)),
+        };
+        excluded_extra_ids.insert(mix_hash(file));
+        if radar_part && radar.is_none() {
+            radar = shape.map(|(shape, source)| {
+                (
+                    shape,
+                    source,
+                    file.to_owned(),
+                    palette.unwrap_or(&theme_palette).clone(),
+                )
+            });
+        }
+        // Without these the theme is skipped. Residual: with no side1 shape
+        // gamemd loads SIDEGDI1..3.SHP in place of all three
+        // (0x006ABD47..0x006ABD7E; a missing side2 or side3 alone has no
+        // fallback). No retail archive holds them, so only a mod that ships
+        // them but not side1.shp would see them; VERA skips the theme.
+        let required = radar_part
+            || is(SidebarPart::Middle, ArtKey::Art)
+            || is(SidebarPart::Cameos, ArtKey::RowArt)
+            || is(SidebarPart::Cameos, ArtKey::EndArt);
+        if required && frames.first().is_none_or(Option::is_none) {
+            return None;
+        }
+        for (frame, entry) in frames.iter().enumerate() {
+            if entry.is_none() {
+                log::warn!("{file} frame {frame} missing in the sidebar's archives");
+            }
+        }
+        rendered_pieces.push((art.part, art.key, frames));
+    }
+    let (radar_shape, radar_source, radar_file, radar_palette) = radar?;
     let radar_identity = SidebarChromeAssetIdentity {
-        logical_name: radar_name.to_owned(),
+        logical_name: radar_file,
         source_archive: Some(radar_source.to_owned()),
     };
-
     // Pre-render all radar.shp frames for the opening/closing animation.
     let (radar_frames, radar_frame_size, radar_content_insets) =
-        render_all_radar_frames(&radar_shape, &theme_palette);
-    // Residual: with no side1 shape gamemd loads SIDEGDI1..3.SHP in place of
-    // all three (0x006ABD47..0x006ABD7E; a missing side2 or side3 alone has no
-    // fallback). No retail archive holds them, so only a mod that ships them
-    // but not side1.shp would see them; VERA skips the theme.
-    let side1 = render_side_entry(side_route, "side1.shp", &generic_palette, 0)?;
-    let side2 = render_side_entry(side_route, "side2.shp", &generic_palette, 0)?;
-    let side3 = render_side_entry(side_route, "side3.shp", &generic_palette, 0)?;
+        render_all_radar_frames(&radar_shape, &radar_palette);
 
-    // Optional pieces — gracefully degrade if missing.
-    let tabs = theme_route
-        .render("tabs.shp", &tabs_palette, 0)
-        .map(|(art, _)| art);
-
-    // Tab buttons: 4 tabs × 5 frames each. Missing frames in retail fall
-    // back to None; the renderer skips that frame's draw if not present.
-    // Frame 0 = idle, 1 = active-tab, 2 = disabled, 3 = flash-idle,
-    // 4 = flash-active (`ui::sidebar::gadget_flash::shape_button_frame`).
-    let mut tab_frame_entries: [[Option<RenderedChromeEntry>; 5]; 4] = Default::default();
-    for (tab, tab_entries) in tab_frame_entries.iter_mut().enumerate() {
-        for (frame, slot) in tab_entries.iter_mut().enumerate() {
-            let entry = render_side_entry(
-                side_route,
-                &format!("tab0{tab}.shp"),
-                &generic_palette,
-                frame,
-            );
-            if entry.is_none() && frame > 0 {
-                log::warn!(
-                    "tab0{tab}.shp frame {frame} missing in MIX — gadget state {frame} will fall back to idle"
-                );
-            }
-            *slot = entry;
-        }
-    }
-
-    let mut repair_frame_entries: [Option<RenderedChromeEntry>; 5] = Default::default();
-    for (frame, slot) in repair_frame_entries.iter_mut().enumerate() {
-        let entry = render_side_entry(side_route, "repair.shp", &generic_palette, frame);
-        if entry.is_none() && frame > 0 {
-            log::warn!("repair.shp frame {frame} missing in MIX");
-        }
-        *slot = entry;
-    }
-
-    let mut sell_frame_entries: [Option<RenderedChromeEntry>; 5] = Default::default();
-    for (frame, slot) in sell_frame_entries.iter_mut().enumerate() {
-        let entry = render_side_entry(side_route, "sell.shp", &generic_palette, frame);
-        if entry.is_none() && frame > 0 {
-            log::warn!("sell.shp frame {frame} missing in MIX");
-        }
-        *slot = entry;
-    }
-
-    // `RadarClass::FreeButtonShapes @ 0x00652D90` frees both shapes again
-    // before Init_For_House reloads them; dropping this table does the same.
-    // 652E90 + 653010: both top controls use the generic SIDEBAR.PAL
-    // converter (87F6CC), including Yuri. Native mask5, plain toggle kind0.
-    let top_button_entries: [[Option<RenderedChromeEntry>; 2]; 2] = ["diplobtn.shp", "optbtn.shp"]
-        .map(|name| {
-            std::array::from_fn(|frame| {
-                render_side_entry(side_route, name, &generic_palette, frame)
-            })
-        });
-
-    // Strip-scroll pair — 3-frame art (0 idle, 1 pressed, 2 disabled).
-    // render_entry returns None for absent frames and the draw falls back to
-    // frame 0, so a short retail SHP still degrades gracefully.
-    let mut scroll_up_entries: [Option<RenderedChromeEntry>; SCROLL_FRAME_COUNT] =
-        Default::default();
-    let mut scroll_down_entries: [Option<RenderedChromeEntry>; SCROLL_FRAME_COUNT] =
-        Default::default();
-    for frame in 0..SCROLL_FRAME_COUNT {
-        scroll_up_entries[frame] =
-            render_side_entry(side_route, "r-up.shp", &generic_palette, frame);
-        scroll_down_entries[frame] =
-            render_side_entry(side_route, "r-dn.shp", &generic_palette, frame);
-    }
-    if scroll_up_entries[0].is_none() {
-        log::warn!("r-up.shp missing in MIX — strip scroll-up button will not render");
-    }
-    if scroll_down_entries[0].is_none() {
-        log::warn!("r-dn.shp missing in MIX — strip scroll-down button will not render");
-    }
-    let power = theme_route
-        .render("power.shp", &theme_palette, 0)
-        .map(|(art, _)| art);
-    // 63FB20 uses the actual SHP frame/canvas; transparent samples keep
-    // their skipped-store meaning and the renderer advances by 3 pixels.
-    let powerp_rendered: Vec<RenderedChromeEntry> = (0..5)
-        .filter_map(|i| render_side_entry(side_route, "powerp.shp", &generic_palette, i))
-        .collect();
-    let top_strip_left = render_entry_by_id(mix, TOP_STRIP_LEFT_ID, &tabs_palette, 0);
-    let top_strip_sidebar = render_side_entry(side_route, "top.shp", &generic_palette, 0);
-    let top_strip_thin = render_side_entry(side_route, "credits.shp", &generic_palette, 0);
-    let unknown_top_housing = render_side_entry(side_route, "addon.shp", &generic_palette, 0);
-    let unknown_mid_panel = render_entry_by_id(mix, UNKNOWN_MID_PANEL_ID, &theme_palette, 0);
     let (
         [background_large, background_medium, background_small],
         background_identities,
         background_palette,
-    ) = background_names
-        .and_then(|backgrounds| {
-            in_game_shell::load_backgrounds(theme_route, backgrounds, names.background_palette)
-        })
+    ) = in_game_shell::load_backgrounds(theme_route, names.backgrounds, names.background_palette)
         .map(|(entries, identities, palette)| (entries, Some(identities), Some(palette)))
         .unwrap_or(([None, None, None], None, None));
     let source_identity = SidebarChromeAtlasIdentity {
@@ -1133,249 +1280,175 @@ fn build_theme_atlas(
         backgrounds: background_identities,
         background_palette,
     };
-    let excluded_extra_ids = known_loose_piece_ids(radar_name);
-    let extra_rendered = collect_extra_entries(
-        mix,
-        &theme_palette,
-        &tabs_palette,
-        background_names,
-        &excluded_extra_ids,
-    );
+    // For sidebar inspection/fidelity work, decode every other SHP of the
+    // theme's MIX with its main sidebar palette so unknown pieces are
+    // comparable under one consistent color treatment.
+    let extra_rendered = collect_extra_entries(mix, &theme_palette, &excluded_extra_ids);
 
     // GCLOCK2.SHP — production progress clock overlay (separate texture).
-    let (gclock_texture, gclock_frames) =
-        match build_gclock_texture(gpu, batch, side_route, &generic_palette) {
-            Some((tex, entries)) => (Some(tex), entries),
-            None => {
-                log::warn!(
-                    "GCLOCK2.SHP not found in {:?} side route, progress overlay disabled",
-                    side_route.archive_names
-                );
-                (None, Vec::new())
-            }
-        };
+    let clock = built_in_name(SidebarPart::Cameos.name(), "Clock", theme);
+    let (gclock_texture, gclock_frames) = match clock
+        .and_then(|clock| build_gclock_texture(gpu, batch, side_route, clock, &generic_palette))
+    {
+        Some((tex, entries)) => (Some(tex), entries),
+        None => {
+            log::warn!(
+                "{clock:?} not found in {:?} side route, progress overlay disabled",
+                side_route.archive_names
+            );
+            (None, Vec::new())
+        }
+    };
 
-    // Collect all pieces to pack into the atlas.
-    let mut all_entries: Vec<&RenderedChromeEntry> = vec![&radar, &side1, &side2, &side3];
+    // Synthesize 6-tab single-row buttons, matching 6-division `side1` top
+    // rim, and (when `repair.shp`/`sell.shp` overlap the realigned roof)
+    // matching Repair/Sell button frames from the active `MatchLayout`.
+    let (
+        six_tabs_rendered,
+        six_tabs_middle_rendered,
+        six_tabs_repair_rendered,
+        six_tabs_sell_rendered,
+    ) = {
+        let part_frames = |part: SidebarPart| -> &[Option<RenderedChromeEntry>] {
+            rendered_pieces
+                .iter()
+                .find(|(p, k, _)| *p == part && *k == ArtKey::Art)
+                .map_or(&[], |(_, _, frames)| frames.as_slice())
+        };
+        let b0 = part_frames(SidebarPart::Buildings);
+        if let Some(bay_geom) = six_tab_art_geometry(layout, original, theme) {
+            let (tab_x, tab_y, pitch) = (bay_geom.tab_x, bay_geom.tab_y, bay_geom.pitch);
+            let side1 = part_frames(SidebarPart::Middle)
+                .first()
+                .and_then(Option::as_ref);
+            let tabs = six_tabs::synthesize(
+                theme,
+                pitch,
+                [
+                    b0,
+                    part_frames(SidebarPart::Defenses),
+                    part_frames(SidebarPart::Infantry),
+                    part_frames(SidebarPart::Vehicles),
+                ],
+                side1.map(|entry| (entry, tab_x, tab_y)),
+            );
+            let middle = side1.and_then(|side1| {
+                let tabs = tabs.as_ref()?;
+                let blanks = std::array::from_fn(|i| &tabs[i][2]);
+                six_tabs::synthesize_middle_for_six_tabs(side1, tab_x, tab_y, pitch, blanks)
+            });
+            let patch_frames = |frames: &[Option<RenderedChromeEntry>],
+                                origin: Option<(u32, u32)>|
+             -> Vec<Option<RenderedChromeEntry>> {
+                let (Some(origin), Some(raw_s1), Some(six_s1)) = (origin, side1, middle.as_ref())
+                else {
+                    return Vec::new();
+                };
+                let patched: Vec<Option<RenderedChromeEntry>> = frames
+                    .iter()
+                    .map(|entry| {
+                        entry.as_ref().and_then(|frame| {
+                            six_tabs::patch_button_for_six_tabs(
+                                frame, origin.0, origin.1, raw_s1, six_s1, tab_y,
+                            )
+                        })
+                    })
+                    .collect();
+                if patched.iter().any(Option::is_some) {
+                    patched
+                } else {
+                    Vec::new()
+                }
+            };
+            let repair_patched =
+                patch_frames(part_frames(SidebarPart::Repair), bay_geom.repair_origin);
+            let sell_patched = patch_frames(part_frames(SidebarPart::Sell), bay_geom.sell_origin);
+            (tabs, middle, repair_patched, sell_patched)
+        } else {
+            (None, None, Vec::new(), Vec::new())
+        }
+    };
+
+    let accent = art_accent(
+        rendered_pieces
+            .iter()
+            .filter(|(part, key, _)| {
+                *key == ArtKey::Art
+                    && matches!(
+                        part,
+                        SidebarPart::Buildings
+                            | SidebarPart::Defenses
+                            | SidebarPart::Infantry
+                            | SidebarPart::Vehicles
+                    )
+            })
+            .filter_map(|(_, _, frames)| frames.first().and_then(Option::as_ref))
+            .map(|entry| entry.rgba.as_slice()),
+    );
+
+    // Collect all pieces to pack into the atlas, one below the other.
+    let backgrounds = [&background_large, &background_medium, &background_small];
+    let mut all_entries: Vec<&RenderedChromeEntry> = Vec::new();
     all_entries.extend(command_bar_art.entries());
     all_entries.extend(in_game_shell_art.entries());
     all_entries.extend(layout_art_rendered.entries());
     all_entries.extend(observer_art_rendered.entries());
-    if let Some(ref top) = top_strip_left {
-        all_entries.push(top);
+    all_entries.extend(backgrounds.into_iter().flatten());
+    all_entries.extend(
+        rendered_pieces
+            .iter()
+            .flat_map(|(_, _, frames)| frames.iter().flatten()),
+    );
+    if let Some(tabs) = &six_tabs_rendered {
+        all_entries.extend(tabs.iter().flatten());
     }
-    if let Some(ref top) = top_strip_sidebar {
-        all_entries.push(top);
+    if let Some(middle) = &six_tabs_middle_rendered {
+        all_entries.push(middle);
     }
-    if let Some(ref top) = top_strip_thin {
-        all_entries.push(top);
-    }
-    if let Some(ref unknown) = unknown_top_housing {
-        all_entries.push(unknown);
-    }
-    if let Some(ref unknown) = unknown_mid_panel {
-        all_entries.push(unknown);
-    }
-    if let Some(ref bg) = background_large {
-        all_entries.push(bg);
-    }
-    if let Some(ref bg) = background_medium {
-        all_entries.push(bg);
-    }
-    if let Some(ref bg) = background_small {
-        all_entries.push(bg);
-    }
-    if let Some(ref t) = tabs {
-        all_entries.push(t);
-    }
-    for entry in tab_frame_entries.iter().flatten().flatten() {
-        all_entries.push(entry);
-    }
-    for entry in repair_frame_entries.iter().flatten() {
-        all_entries.push(entry);
-    }
-    for entry in sell_frame_entries.iter().flatten() {
-        all_entries.push(entry);
-    }
-    for entry in top_button_entries.iter().flatten().flatten() {
-        all_entries.push(entry);
-    }
-    for entry in scroll_up_entries.iter().flatten() {
-        all_entries.push(entry);
-    }
-    for entry in scroll_down_entries.iter().flatten() {
-        all_entries.push(entry);
-    }
-    if let Some(ref p) = power {
-        all_entries.push(p);
-    }
-    for pf in &powerp_rendered {
-        all_entries.push(pf);
-    }
-    for extra in &extra_rendered {
-        all_entries.push(&extra.rendered);
-    }
+    all_entries.extend(six_tabs_repair_rendered.iter().flatten());
+    all_entries.extend(six_tabs_sell_rendered.iter().flatten());
+    all_entries.extend(extra_rendered.iter().map(|extra| &extra.rendered));
 
-    let atlas_width = all_entries.iter().map(|e| e.width).max().unwrap_or(1);
-    let atlas_height: u32 = all_entries
-        .iter()
-        .map(|e| e.height + CHROME_PADDING)
-        .sum::<u32>();
+    let max_dim = gpu.device().limits().max_texture_dimension_2d.max(1);
+    let sizes: Vec<(u32, u32)> = all_entries.iter().map(|e| (e.width, e.height)).collect();
+    let (shelf_cap, atlas_width, atlas_height) = plan_chrome_shelves(&sizes, max_dim);
     let mut rgba = vec![0u8; (atlas_width * atlas_height * 4) as usize];
-    let mut y = 0u32;
-    let command_bar = command_bar_art.map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let in_game_shell = in_game_shell_art.map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let layout_art = layout_art_rendered.map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let observer_art = observer_art_rendered.map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-
-    let top_strip_left_uv = top_strip_left.as_ref().map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let top_strip_sidebar_uv = top_strip_sidebar.as_ref().map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let top_strip_thin_uv = top_strip_thin.as_ref().map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let unknown_top_housing_uv = unknown_top_housing.as_ref().map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let unknown_mid_panel_uv = unknown_mid_panel.as_ref().map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let background_large_uv = background_large.as_ref().map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let background_medium_uv = background_medium.as_ref().map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let background_small_uv = background_small.as_ref().map(|entry| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-        y += entry.height + CHROME_PADDING;
-        uv
-    });
-    let radar_uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, &radar);
-    y += radar.height + CHROME_PADDING;
-    let side1_uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, &side1);
-    y += side1.height + CHROME_PADDING;
-
-    let tabs_uv = tabs.as_ref().map(|t| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, t);
-        y += t.height + CHROME_PADDING;
-        uv
-    });
-
-    let mut tab_frames_packed: [[Option<SidebarChromeEntry>; 5]; 4] = Default::default();
-    for tab in 0..4 {
-        for frame in 0..5 {
-            if let Some(ref entry) = tab_frame_entries[tab][frame] {
-                let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-                y += entry.height + CHROME_PADDING;
-                tab_frames_packed[tab][frame] = Some(uv);
-            }
-        }
+    let mut cursor = ChromeShelfCursor::new(shelf_cap);
+    let mut pack = |entry: &RenderedChromeEntry| -> SidebarChromeEntry {
+        let (dst_x, dst_y) = cursor.place(entry.width, entry.height);
+        blit_entry_at(&mut rgba, atlas_width, atlas_height, dst_x, dst_y, entry)
+    };
+    let command_bar = command_bar_art.map(&mut pack);
+    let in_game_shell = in_game_shell_art.map(&mut pack);
+    let layout_art = layout_art_rendered.map(&mut pack);
+    let observer_art = observer_art_rendered.map(&mut pack);
+    let [background_large, background_medium, background_small] =
+        backgrounds.map(|entry| entry.as_ref().map(&mut pack));
+    let mut pieces: Pieces = Default::default();
+    for (part, key, frames) in &rendered_pieces {
+        let frames = frames.iter().map(|entry| entry.as_ref().map(&mut pack));
+        pieces[*part as usize][*key as usize] = frames.collect();
     }
-
-    let side2_uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, &side2);
-    y += side2.height + CHROME_PADDING;
-    let side3_uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, &side3);
-    y += side3.height + CHROME_PADDING;
-
-    let mut repair_frames_packed: [Option<SidebarChromeEntry>; 5] = Default::default();
-    for frame in 0..5 {
-        if let Some(ref entry) = repair_frame_entries[frame] {
-            let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-            y += entry.height + CHROME_PADDING;
-            repair_frames_packed[frame] = Some(uv);
-        }
-    }
-    let mut sell_frames_packed: [Option<SidebarChromeEntry>; 5] = Default::default();
-    for frame in 0..5 {
-        if let Some(ref entry) = sell_frame_entries[frame] {
-            let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-            y += entry.height + CHROME_PADDING;
-            sell_frames_packed[frame] = Some(uv);
-        }
-    }
-    let top_button_frames = top_button_entries.each_ref().map(|frames| {
-        frames.each_ref().map(|entry| {
-            entry.as_ref().map(|entry| {
-                let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-                y += entry.height + CHROME_PADDING;
-                uv
-            })
-        })
-    });
-    let mut scroll_up_frames_packed: [Option<SidebarChromeEntry>; SCROLL_FRAME_COUNT] =
-        Default::default();
-    for frame in 0..SCROLL_FRAME_COUNT {
-        if let Some(ref entry) = scroll_up_entries[frame] {
-            let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-            y += entry.height + CHROME_PADDING;
-            scroll_up_frames_packed[frame] = Some(uv);
-        }
-    }
-    let mut scroll_down_frames_packed: [Option<SidebarChromeEntry>; SCROLL_FRAME_COUNT] =
-        Default::default();
-    for frame in 0..SCROLL_FRAME_COUNT {
-        if let Some(ref entry) = scroll_down_entries[frame] {
-            let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, entry);
-            y += entry.height + CHROME_PADDING;
-            scroll_down_frames_packed[frame] = Some(uv);
-        }
-    }
-    let power_uv = power.as_ref().map(|p| {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, p);
-        y += p.height + CHROME_PADDING;
-        uv
-    });
-    let mut powerp_uvs: [Option<SidebarChromeEntry>; 5] = [None; 5];
-    for (i, pf) in powerp_rendered.iter().enumerate() {
-        if i < 5 {
-            let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, pf);
-            y += pf.height + CHROME_PADDING;
-            powerp_uvs[i] = Some(uv);
-        }
-    }
+    let six_tabs: six_tabs::SixTabArt = match &six_tabs_rendered {
+        Some(tabs) => std::array::from_fn(|t| std::array::from_fn(|f| Some(pack(&tabs[t][f])))),
+        None => [[None; 5]; 6],
+    };
+    let six_tabs_middle = six_tabs_middle_rendered.as_ref().map(&mut pack);
+    let six_tabs_repair: Vec<Option<SidebarChromeEntry>> = six_tabs_repair_rendered
+        .iter()
+        .map(|entry| entry.as_ref().map(&mut pack))
+        .collect();
+    let six_tabs_sell: Vec<Option<SidebarChromeEntry>> = six_tabs_sell_rendered
+        .iter()
+        .map(|entry| entry.as_ref().map(&mut pack))
+        .collect();
     let mut extra_entries = Vec::with_capacity(extra_rendered.len());
     for extra in &extra_rendered {
-        let uv = blit_entry(&mut rgba, atlas_width, atlas_height, y, &extra.rendered);
-        y += extra.rendered.height + CHROME_PADDING;
         extra_entries.push(SidebarChromeExtraEntry {
             id: extra.id,
             label: extra.label.clone(),
             frame_count: extra.frame_count,
-            entry: uv,
+            entry: pack(&extra.rendered),
         });
     }
 
@@ -1386,75 +1459,71 @@ fn build_theme_atlas(
         atlas_height,
         all_entries.len()
     );
-    log::info!(
-        "  radar={}x{} side1={}x{} tabs={} side2={}x{} side3={}x{}",
-        radar.width,
-        radar.height,
-        side1.width,
-        side1.height,
-        tabs.as_ref()
-            .map(|t| format!("{}x{}", t.width, t.height))
-            .unwrap_or("none".into()),
-        side2.width,
-        side2.height,
-        side3.width,
-        side3.height,
-    );
-    for (tab, tab_entries) in tab_frame_entries.iter().enumerate() {
-        if let Some(ref entry) = tab_entries[0] {
-            log::info!("  tab0{} (5 frames): {}x{}", tab, entry.width, entry.height);
-        }
-    }
 
     let texture = batch.create_texture(gpu, &rgba, atlas_width, atlas_height);
     // VERA's smooth sidebar scales what the column and the command bar draw:
     // every piece but the pause menu's panel, buttons and backgrounds, and
     // the extras nothing draws.
+    let in_atlas = |entry: &SidebarChromeEntry| {
+        [
+            (entry.uv_origin[0] * atlas_width as f32).round() as u32,
+            (entry.uv_origin[1] * atlas_height as f32).round() as u32,
+            entry.pixel_size[0] as u32,
+            entry.pixel_size[1] as u32,
+        ]
+    };
+    let gather = |rects: Vec<[u32; 4]>| {
+        SidebarPieces::gather(
+            &rgba,
+            [atlas_width, atlas_height],
+            &rects,
+            CHROME_PADDING,
+            max_dim,
+        )
+    };
+    let hd_shell = crate::render::hd_art::pack_available().then(|| {
+        let picture = |part: SidebarPart, key: ArtKey| {
+            let frames = &pieces[part as usize][key as usize];
+            frames.first().copied().flatten()
+        };
+        let drawn = [
+            background_large,
+            picture(SidebarPart::Credits, ArtKey::Art),
+            picture(SidebarPart::Top, ArtKey::Art),
+            picture(SidebarPart::Radar, ArtKey::Art),
+            picture(SidebarPart::Middle, ArtKey::Art),
+            six_tabs_middle,
+            picture(SidebarPart::Cameos, ArtKey::EndArt),
+            picture(SidebarPart::Cameos, ArtKey::FootArt),
+            command_bar.spacer,
+            command_bar.left_cap[2],
+            command_bar.right_cap,
+        ];
+        let drawn = drawn.iter().flatten().chain(in_game_shell.entries());
+        let pieces = gather(drawn.map(in_atlas).collect());
+        let page = pieces.page("In-game menu", gpu, batch);
+        if let Some(twin) = &page.hd {
+            twin.ask_scale(1.0);
+        }
+        (pieces, page)
+    });
     let sidebar_pieces: Vec<[u32; 4]> = command_bar
         .entries()
-        .copied()
-        .chain(layout_art.entries().copied())
-        .chain(observer_art.entries().copied())
+        .chain(layout_art.entries())
+        .chain(observer_art.entries())
         .chain(
-            [
-                top_strip_left_uv,
-                top_strip_sidebar_uv,
-                top_strip_thin_uv,
-                unknown_top_housing_uv,
-                unknown_mid_panel_uv,
-                Some(radar_uv),
-                Some(side1_uv),
-                tabs_uv,
-                Some(side2_uv),
-                Some(side3_uv),
-                power_uv,
-            ]
-            .into_iter()
-            .flatten(),
+            pieces
+                .iter()
+                .flatten()
+                .flat_map(|frames| frames.iter().flatten()),
         )
-        .chain(tab_frames_packed.iter().flatten().flatten().copied())
-        .chain(repair_frames_packed.iter().flatten().copied())
-        .chain(sell_frames_packed.iter().flatten().copied())
-        .chain(top_button_frames.iter().flatten().flatten().copied())
-        .chain(scroll_up_frames_packed.iter().flatten().copied())
-        .chain(scroll_down_frames_packed.iter().flatten().copied())
-        .chain(powerp_uvs.iter().flatten().copied())
-        .map(|entry| {
-            [
-                (entry.uv_origin[0] * atlas_width as f32).round() as u32,
-                (entry.uv_origin[1] * atlas_height as f32).round() as u32,
-                entry.pixel_size[0] as u32,
-                entry.pixel_size[1] as u32,
-            ]
-        })
+        .chain(six_tabs.iter().flatten().flatten())
+        .chain(six_tabs_middle.iter())
+        .chain(six_tabs_repair.iter().flatten())
+        .chain(six_tabs_sell.iter().flatten())
+        .map(in_atlas)
         .collect();
-    let sidebar_pieces = SidebarPieces::gather(
-        &rgba,
-        [atlas_width, atlas_height],
-        &sidebar_pieces,
-        CHROME_PADDING,
-        gpu.device.limits().max_texture_dimension_2d,
-    );
+    let sidebar_pieces = gather(sidebar_pieces);
     Some(SidebarChromeAtlas {
         source_identity,
         texture,
@@ -1462,37 +1531,129 @@ fn build_theme_atlas(
         in_game_shell,
         layout_art,
         observer_art,
-        top_strip_left: top_strip_left_uv,
-        top_strip_sidebar: top_strip_sidebar_uv,
-        top_strip_thin: top_strip_thin_uv,
-        unknown_top_housing: unknown_top_housing_uv,
-        unknown_mid_panel: unknown_mid_panel_uv,
-        background_large: background_large_uv,
-        background_medium: background_medium_uv,
-        background_small: background_small_uv,
+        background_large,
+        background_medium,
+        background_small,
         radar_frames,
         radar_frame_size,
         radar_content_insets,
-        radar: radar_uv,
-        side1: side1_uv,
-        tabs: tabs_uv,
-        tab_frames: tab_frames_packed,
-        side2: side2_uv,
-        side3: side3_uv,
-        repair_frames: repair_frames_packed,
-        sell_frames: sell_frames_packed,
-        top_button_frames,
-        scroll_up_frames: scroll_up_frames_packed,
-        scroll_down_frames: scroll_down_frames_packed,
-        power: power_uv,
-        powerp_frames: powerp_uvs,
+        pieces,
+        six_tabs,
+        six_tabs_middle,
+        six_tabs_repair,
+        six_tabs_sell,
         extra_entries,
         gclock_texture,
         gclock_frames,
-        darken: SidebarDarkenMask::load(gpu, batch, asset_manager, &generic_palette),
+        darken: SidebarDarkenMask::load(gpu, batch, asset_manager, &generic_palette, theme),
         sidebar_pieces,
         smooth: None,
+        hd_shell,
+        accent,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SixTabBayGeometry {
+    tab_x: u32,
+    tab_y: u32,
+    pitch: u32,
+    repair_origin: Option<(u32, u32)>,
+    sell_origin: Option<(u32, u32)>,
+}
+
+/// Resolve `(tab_x, tab_y, pitch)` and non-negative `(repair_origin, sell_origin)`
+/// inside `side1.shp` directly from `layout` using the shared
+/// [`crate::ui::sidebar::SidebarChromeLayoutSpec::six_tab_bay_origin_and_pitch`]
+/// rules so synthesized 6-tab buttons, `six_tabs_middle`, live drawing, hit
+/// rects, and pause/modal backgrounds stay aligned across stock and custom
+/// `veraui.ini` layouts. Returns `None` when the tab bay is not a supported
+/// single horizontal row or has a negative combined `Tabs + Buildings` origin.
+fn six_tab_bay_geometry_full(
+    layout: &MatchLayout,
+    theme: SidebarTheme,
+) -> Option<SixTabBayGeometry> {
+    let mut spec = crate::ui::sidebar::SidebarChromeLayoutSpec::for_theme(theme);
+    layout.apply_to_sidebar(&mut spec);
+    let (tab_x, tab_y, pitch) = spec.six_tab_bay_origin_and_pitch()?;
+    let non_negative_origin = |pt: [f32; 2]| -> Option<(u32, u32)> {
+        if !pt[0].is_finite() || !pt[1].is_finite() || pt[0] < 0.0 || pt[1] < 0.0 {
+            return None;
+        }
+        Some((pt[0].round() as u32, pt[1].round() as u32))
+    };
+    Some(SixTabBayGeometry {
+        tab_x,
+        tab_y,
+        pitch,
+        repair_origin: non_negative_origin(spec.place(SidebarPart::Repair)),
+        sell_origin: non_negative_origin(spec.place(SidebarPart::Sell)),
+    })
+}
+
+/// The bay the six-tab art is drawn for: `layout`'s, or that of the side's
+/// `original` table when `layout` cannot hold six tabs. The match may play under another layout
+/// than the mod's (the touch HUD's, or the player's own over it), and
+/// `sidebar_render::sidebar_layout_spec` decides by that one whether the six
+/// tabs show.
+fn six_tab_art_geometry(
+    layout: &MatchLayout,
+    original: &MatchLayout,
+    theme: SidebarTheme,
+) -> Option<SixTabBayGeometry> {
+    six_tab_bay_geometry_full(layout, theme)
+        .or_else(|| six_tab_bay_geometry_full(original, theme))
+}
+
+#[cfg(test)]
+fn six_tab_bay_geometry(layout: &MatchLayout, theme: SidebarTheme) -> Option<(u32, u32, u32)> {
+    let geom = six_tab_bay_geometry_full(layout, theme)?;
+    Some((geom.tab_x, geom.tab_y, geom.pitch))
+}
+
+/// The main hue of RGBA `pictures`: the mean colour of the three 30° hue
+/// bands that hold the most of their bright, saturated pixels, raised to
+/// the strength of the stock side colours. Grey metal and shadow count for
+/// nothing; `None` when too little colour is left.
+pub(crate) fn art_accent<'a>(pictures: impl IntoIterator<Item = &'a [u8]>) -> Option<[f32; 3]> {
+    const BANDS: usize = 12;
+    // About twenty fully saturated pixels.
+    const LEAST: f32 = 16.0;
+    let mut weight = [0.0_f32; BANDS];
+    let mut sum = [[0.0_f32; 3]; BANDS];
+    for rgba in pictures {
+        for pixel in rgba.chunks_exact(4).filter(|pixel| pixel[3] != 0) {
+            let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|c| f32::from(c) / 255.0);
+            let max = r.max(g).max(b);
+            let chroma = max - r.min(g).min(b);
+            if max < 0.35 || chroma < 0.45 * max {
+                continue;
+            }
+            let hue = if max == r {
+                ((g - b) / chroma).rem_euclid(6.0)
+            } else if max == g {
+                (b - r) / chroma + 2.0
+            } else {
+                (r - g) / chroma + 4.0
+            };
+            let band = ((hue / 6.0 * BANDS as f32) as usize).min(BANDS - 1);
+            let w = chroma * max;
+            weight[band] += w;
+            for (total, c) in sum[band].iter_mut().zip([r, g, b]) {
+                *total += c * w;
+            }
+        }
+    }
+    let around = |band: usize| [(band + BANDS - 1) % BANDS, band, (band + 1) % BANDS];
+    let around_weight = |band: usize| around(band).iter().map(|&i| weight[i]).sum::<f32>();
+    let peak = (0..BANDS).max_by(|&a, &b| around_weight(a).total_cmp(&around_weight(b)))?;
+    let total = around_weight(peak);
+    if total < LEAST {
+        return None;
+    }
+    let mean = [0, 1, 2].map(|c| around(peak).iter().map(|&i| sum[i][c]).sum::<f32>() / total);
+    let strongest = mean[0].max(mean[1]).max(mean[2]);
+    Some(mean.map(|c| c / strongest * 0.84))
 }
 
 struct RenderedChromeEntry {
@@ -1509,32 +1670,9 @@ struct ExtraRenderedEntry {
     rendered: RenderedChromeEntry,
 }
 
-fn known_loose_piece_ids(radar_name: &str) -> std::collections::HashSet<i32> {
-    let mut ids = std::collections::HashSet::new();
-    ids.insert(mix_hash(radar_name));
-    ids.insert(mix_hash("side1.shp"));
-    ids.insert(mix_hash("tabs.shp"));
-    ids.insert(mix_hash("tab00.shp"));
-    ids.insert(mix_hash("tab01.shp"));
-    ids.insert(mix_hash("tab02.shp"));
-    ids.insert(mix_hash("tab03.shp"));
-    ids.insert(mix_hash("side2.shp"));
-    ids.insert(mix_hash("side3.shp"));
-    ids.insert(mix_hash("repair.shp"));
-    ids.insert(mix_hash("sell.shp"));
-    ids.insert(mix_hash("powerp.shp"));
-    ids.insert(TOP_STRIP_SIDEBAR_ID);
-    ids.insert(TOP_STRIP_THIN_ID);
-    ids.insert(UNKNOWN_TOP_HOUSING_ID);
-    ids.insert(UNKNOWN_MID_PANEL_ID);
-    ids
-}
-
 fn collect_extra_entries(
     mix: &MixArchive,
     palette: &Palette,
-    _tabs_palette: &Palette,
-    _background_names: Option<(&str, &str, &str)>,
     excluded_ids: &std::collections::HashSet<i32>,
 ) -> Vec<ExtraRenderedEntry> {
     let mut entries = Vec::new();
@@ -1638,20 +1776,6 @@ fn render_shp(shp: &ShpFile, palette: &Palette, frame_index: usize) -> Option<Re
     })
 }
 
-/// Resolve the known generic sidebar roles through mod art and the active
-/// side archive chain.
-fn render_side_entry(
-    route: SidebarSideRoute<'_>,
-    shp_name: &str,
-    palette: &Palette,
-    frame_index: usize,
-) -> Option<RenderedChromeEntry> {
-    if !is_generic_sidebar_shp_name(shp_name) {
-        return None;
-    }
-    route.render(shp_name, palette, frame_index)
-}
-
 fn parse_sidebar_shape(assets: &AssetManager, bytes: &[u8]) -> Option<ShpFile> {
     if assets.mod_dir().is_some() {
         decode_ui_shp(bytes).ok()
@@ -1660,15 +1784,65 @@ fn parse_sidebar_shape(assets: &AssetManager, bytes: &[u8]) -> Option<ShpFile> {
     }
 }
 
-fn render_entry_by_id(
-    mix: &MixArchive,
-    id: i32,
-    palette: &Palette,
-    frame_index: usize,
-) -> Option<RenderedChromeEntry> {
-    let shp_bytes = mix.get_by_id(id)?;
-    let shp = ShpFile::from_bytes(shp_bytes).ok()?;
-    render_shp(&shp, palette, frame_index)
+struct ChromeShelfCursor {
+    shelf_cap: u32,
+    x: u32,
+    y: u32,
+    shelf_h: u32,
+    used_w: u32,
+}
+
+impl ChromeShelfCursor {
+    fn new(shelf_cap: u32) -> Self {
+        Self {
+            shelf_cap: shelf_cap.max(1),
+            x: 0,
+            y: 0,
+            shelf_h: 0,
+            used_w: 1,
+        }
+    }
+
+    fn place(&mut self, width: u32, height: u32) -> (u32, u32) {
+        if self.x > 0 && self.x.saturating_add(width) > self.shelf_cap {
+            self.y = self.y.saturating_add(self.shelf_h + CHROME_PADDING);
+            self.x = 0;
+            self.shelf_h = 0;
+        }
+        let pos = (self.x, self.y);
+        self.used_w = self.used_w.max(self.x.saturating_add(width));
+        self.x = self.x.saturating_add(width + CHROME_PADDING);
+        self.shelf_h = self.shelf_h.max(height);
+        pos
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        let height = self.y.saturating_add(self.shelf_h + CHROME_PADDING).max(1);
+        (self.used_w.max(1), height)
+    }
+}
+
+fn measure_chrome_shelves(sizes: &[(u32, u32)], shelf_cap: u32) -> (u32, u32) {
+    let mut cursor = ChromeShelfCursor::new(shelf_cap);
+    for &(width, height) in sizes {
+        cursor.place(width, height);
+    }
+    cursor.dimensions()
+}
+
+/// Choose a horizontal shelf width cap and resulting `(shelf_cap, width, height)`
+/// that fits within `max_dim`: starts at `max(widest_piece, 2048).min(max_dim)`
+/// and widens to `max_dim` if the packed height still exceeds `max_dim`.
+fn plan_chrome_shelves(sizes: &[(u32, u32)], max_dim: u32) -> (u32, u32, u32) {
+    let max_dim = max_dim.max(1);
+    let max_entry_w = sizes.iter().map(|&(w, _)| w).max().unwrap_or(1);
+    let mut shelf_cap = max_entry_w.max(2048).min(max_dim);
+    let (mut width, mut height) = measure_chrome_shelves(sizes, shelf_cap);
+    if height > max_dim && shelf_cap < max_dim {
+        shelf_cap = max_dim;
+        (width, height) = measure_chrome_shelves(sizes, shelf_cap);
+    }
+    (shelf_cap, width, height)
 }
 
 fn blit_entry(
@@ -1678,22 +1852,39 @@ fn blit_entry(
     dst_y: u32,
     entry: &RenderedChromeEntry,
 ) -> SidebarChromeEntry {
+    blit_entry_at(atlas_rgba, atlas_width, atlas_height, 0, dst_y, entry)
+}
+
+fn blit_entry_at(
+    atlas_rgba: &mut [u8],
+    atlas_width: u32,
+    atlas_height: u32,
+    dst_x: u32,
+    dst_y: u32,
+    entry: &RenderedChromeEntry,
+) -> SidebarChromeEntry {
     for row in 0..entry.height {
         let src_start = (row * entry.width * 4) as usize;
         let dst_row = dst_y + row;
         if dst_row >= atlas_height {
             break;
         }
-        let dst_start = ((dst_row * atlas_width) * 4) as usize;
+        let dst_start = ((dst_row * atlas_width + dst_x) * 4) as usize;
         let len = (entry.width * 4) as usize;
-        if src_start + len <= entry.rgba.len() && dst_start + len <= atlas_rgba.len() {
+        if dst_x + entry.width <= atlas_width
+            && src_start + len <= entry.rgba.len()
+            && dst_start + len <= atlas_rgba.len()
+        {
             atlas_rgba[dst_start..dst_start + len]
                 .copy_from_slice(&entry.rgba[src_start..src_start + len]);
         }
     }
 
     SidebarChromeEntry {
-        uv_origin: [0.0, dst_y as f32 / atlas_height as f32],
+        uv_origin: [
+            dst_x as f32 / atlas_width as f32,
+            dst_y as f32 / atlas_height as f32,
+        ],
         uv_size: [
             entry.width as f32 / atlas_width as f32,
             entry.height as f32 / atlas_height as f32,
@@ -1717,11 +1908,15 @@ mod provenance_tests {
             let flag = row["input"]["yuri_file_names"].as_bool().unwrap();
             let names = super::SidebarArtNames::for_yuri(flag);
             let expected = &corpus["filename_sets"][if flag { "yuri" } else { "plain" }];
-            assert_eq!(names.radar.to_ascii_uppercase(), expected["radar"]);
-            assert_eq!(
-                names.radar_palette.to_ascii_uppercase(),
-                expected["radar_palette"]
-            );
+            // The switch, not the side's pictures, picks the radar's files.
+            for theme in [SidebarTheme::Soviet, SidebarTheme::Yuri] {
+                let (radar, radar_palette) = names.radar(theme);
+                assert_eq!(radar.to_ascii_uppercase(), expected["radar"]);
+                assert_eq!(
+                    radar_palette.to_ascii_uppercase(),
+                    expected["radar_palette"]
+                );
+            }
             assert_eq!(
                 names.background_palette.to_ascii_uppercase(),
                 expected["background_palette"]

@@ -3,59 +3,24 @@
 use std::path::PathBuf;
 
 use super::{
-    SidebarSideRoute, SidebarThemeRoute, build_gclock_cpu_atlas, is_generic_sidebar_shp_name,
-    resolve_sidebar_asset_in_order,
+    SidebarSideRoute, SidebarThemeRoute, build_gclock_cpu_atlas, resolve_sidebar_asset_in_order,
 };
-use crate::app::presentation::sidebar_build::build_gclock_instance;
 use crate::assets::asset_manager::{AssetManager, MediaArchiveMode};
 use crate::assets::mix_archive::MixArchive;
 use crate::assets::mix_hash::mix_hash;
 use crate::assets::pal_file::Palette;
 use crate::assets::shp_file::ShpFile;
 use crate::render::sidebar_chrome::SidebarTheme;
-use crate::ui::sidebar::Rect;
-use crate::util::config::GameConfig;
-
-/// A game Ares plays in by its keys alone, read the stock way, has no Side
-/// extensions, so its sides draw the stock sidebar instead of stopping the
-/// match load; a game that ships `ares.mix` keeps each side's own MIX group
-/// (Ares1002FA00). A fourth side takes the nonzero geometry (6A5090) only on
-/// the Ares arm, as it did in each build before.
-#[test]
-fn only_a_side_with_a_retained_configuration_draws_the_ares_sidebar() {
-    use crate::rules::ini_parser::IniFile;
-    use crate::rules::retail_ini_fixture::retail_battle_rules_for_map_with_patch;
-    let keys = IniFile::from_str("[HTNK]\nImmuneToAbduction=yes\n");
-    let Some(keys_only) = retail_battle_rules_for_map_with_patch("Hills.mmx", &keys) else {
-        return;
-    };
-    assert!(keys_only.rules.ares());
-    assert_eq!(
-        super::ares_sidebar_config(&keys_only.rules, 0).is_some(),
-        keys_only.rules.reads_ares_way()
-    );
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let Some(ares_mix) = retail_battle_rules_for_map_with_patch("Hills.mmx", &IniFile::empty())
-    else {
-        return;
-    };
-    let config = |side| super::ares_sidebar_config(&ares_mix.rules, side);
-    assert_eq!(
-        [config(0), config(1), config(2)],
-        [Some((1, false)), Some((2, false)), Some((2, true))]
-    );
-    assert_eq!(
-        super::sidebar_theme_for_side(3, false),
-        SidebarTheme::Allied
-    );
-    assert_eq!(super::sidebar_theme_for_side(3, true), SidebarTheme::Soviet);
-}
 
 fn retail_ra2_dir() -> PathBuf {
     std::env::var_os("RA2_DIR")
         .map(PathBuf::from)
-        .or_else(|| GameConfig::load().ok().map(|config| config.paths.ra2_dir))
-        .expect("set RA2_DIR or provide config.toml for the ignored retail test")
+        .or_else(|| {
+            crate::test_fixture::game_config()
+                .ok()
+                .map(|config| config.paths.ra2_dir)
+        })
+        .expect("set RA2_DIR or provide VERA.INI for the ignored retail test")
 }
 
 fn test_mix(name: &str, body: &[u8]) -> MixArchive {
@@ -115,12 +80,6 @@ fn side_route_prefers_md_then_base_then_neutral() {
     assert_eq!(resolved.bytes, b"neutral");
 }
 
-fn resolved_shp<'a>(route: SidebarSideRoute<'a>, name: &str) -> (&'a str, ShpFile) {
-    let resolved = route.resolve_generic_shp(name).expect(name);
-    let shp = ShpFile::from_bytes(resolved.bytes).expect(name);
-    (resolved.archive_name, shp)
-}
-
 #[test]
 fn non_ares_clock_uses_valid_mod_art_ahead_of_the_named_side() {
     use crate::assets::asset_manager::test_support::{
@@ -149,116 +108,9 @@ fn non_ares_clock_uses_valid_mod_art_ahead_of_the_named_side() {
     .unwrap();
     let route = SidebarSideRoute::for_theme(&assets, SidebarTheme::Allied);
     let palette = Palette::from_bytes(&[0; 768]).unwrap();
-    let clock = build_gclock_cpu_atlas(route, &palette).unwrap();
+    let clock = build_gclock_cpu_atlas(route, "GCLOCK2.SHP", &palette).unwrap();
     assert_eq!(clock.source_archive, "expandmd01.mix");
     assert_eq!(clock.indices, [2]);
-}
-
-fn atlas_cell_has_alpha(
-    atlas: &super::CpuGclockAtlas,
-    frame_index: usize,
-    cell_width: u32,
-    cell_height: u32,
-) -> bool {
-    let cell_x = (frame_index as u32 % 8) * cell_width;
-    let cell_y = (frame_index as u32 / 8) * cell_height;
-    (cell_y..cell_y + cell_height).any(|y| {
-        (cell_x..cell_x + cell_width).any(|x| {
-            let alpha = ((y * atlas.width + x) * 4 + 3) as usize;
-            atlas.rgba.get(alpha).copied().unwrap_or_default() != 0
-        })
-    })
-}
-
-#[test]
-#[ignore = "requires the configured stock retail RA2/YR install"]
-fn retail_yuri_generic_route_uses_side_two_and_builds_production_clock() {
-    let assets = AssetManager::new(&retail_ra2_dir(), MediaArchiveMode::STOCK_DIGITAL)
-        .expect("load retail asset stack");
-    let allied = SidebarSideRoute::for_theme(&assets, SidebarTheme::Allied);
-    let soviet = SidebarSideRoute::for_theme(&assets, SidebarTheme::Soviet);
-    let yuri = SidebarSideRoute::for_theme(&assets, SidebarTheme::Yuri);
-
-    let (allied_tab_source, allied_tab) = resolved_shp(allied, "TAB00.SHP");
-    let (soviet_tab_source, soviet_tab) = resolved_shp(soviet, "TAB00.SHP");
-    let (yuri_tab_source, yuri_tab) = resolved_shp(yuri, "TAB00.SHP");
-    assert_eq!(allied_tab_source, "sidec01.mix");
-    assert_eq!(soviet_tab_source, "sidec02.mix");
-    assert_eq!(yuri_tab_source, "sidec02.mix");
-    assert_eq!((allied_tab.width, allied_tab.height), (28, 27));
-    assert_eq!((soviet_tab.width, soviet_tab.height), (32, 28));
-    assert_eq!((yuri_tab.width, yuri_tab.height), (32, 28));
-
-    for (name, dimensions) in [
-        ("REPAIR.SHP", (52, 32)),
-        ("SELL.SHP", (52, 32)),
-        ("R-UP.SHP", (46, 27)),
-        ("R-DN.SHP", (46, 27)),
-        ("POWERP.SHP", (16, 2)),
-    ] {
-        let (source, shp) = resolved_shp(yuri, name);
-        assert_eq!(source, "sidec02.mix", "{name}");
-        assert_eq!((shp.width, shp.height), dimensions, "{name}");
-    }
-
-    let generic_palette_source = yuri.resolve("SIDEBAR.PAL").expect("generic palette");
-    assert_eq!(generic_palette_source.archive_name, "sidec02.mix");
-    let generic_palette = Palette::from_bytes(generic_palette_source.bytes).expect("SIDEBAR.PAL");
-
-    let yuri_theme = assets.archive("sidec02md.mix").expect("Yuri theme archive");
-    assert!(yuri_theme.get_by_name("RADARYURI.PAL").is_some());
-    assert!(yuri_theme.get_by_name("RADARY.SHP").is_some());
-    assert!(yuri_theme.get_by_name("BKGDLGY.SHP").is_some());
-    assert!(!is_generic_sidebar_shp_name("RADARY.SHP"));
-    assert!(!is_generic_sidebar_shp_name("BKGDLGY.SHP"));
-
-    let atlas = build_gclock_cpu_atlas(yuri, &generic_palette).expect("Yuri GCLOCK2 atlas");
-    assert_eq!(atlas.source_archive, "sidec02.mix");
-    assert_eq!((atlas.width, atlas.height), (480, 336));
-    assert_eq!(atlas.frames.len(), 55);
-    assert!(!atlas_cell_has_alpha(&atlas, 0, 60, 48));
-    assert!(atlas_cell_has_alpha(&atlas, 1, 60, 48));
-    assert!(atlas_cell_has_alpha(&atlas, 54, 60, 48));
-    assert_eq!(atlas.indices.len(), (atlas.width * atlas.height) as usize);
-    let (_, clock) = resolved_shp(yuri, "GCLOCK2.SHP");
-    for (i, frame) in clock.frames.iter().enumerate() {
-        let left = (i as u32 % 8) * 60;
-        let top = (i as u32 / 8) * 48;
-        for y in 0..48 {
-            for x in 0..60 {
-                let in_frame = x >= u32::from(frame.frame_x)
-                    && y >= u32::from(frame.frame_y)
-                    && x < u32::from(frame.frame_x + frame.frame_width)
-                    && y < u32::from(frame.frame_y + frame.frame_height);
-                let expected = if in_frame {
-                    frame.pixels[((y - u32::from(frame.frame_y)) * u32::from(frame.frame_width) + x
-                        - u32::from(frame.frame_x)) as usize]
-                } else {
-                    0
-                };
-                let at = ((top + y) * atlas.width + left + x) as usize;
-                assert_eq!(atlas.indices[at], expected, "frame{i} ({x},{y})");
-                assert_eq!(atlas.rgba[at * 4 + 3], if expected == 0 { 0 } else { 255 });
-            }
-        }
-    }
-
-    let instance = build_gclock_instance(
-        &atlas.frames,
-        0.5,
-        Rect {
-            x: 10.0,
-            y: 20.0,
-            w: 60.0,
-            h: 48.0,
-        },
-        [0.0, 0.0],
-    )
-    .expect("production GCLOCK instance");
-    assert_eq!(instance.position, [10.0, 20.0]);
-    assert_eq!(instance.size, [60.0, 48.0]);
-    assert_eq!(instance.uv_origin, atlas.frames[28].uv_origin);
-    assert_eq!(instance.uv_size, atlas.frames[28].uv_size);
 }
 
 #[test]
@@ -592,4 +444,478 @@ fn retail_radar_histories_match_original_4912b0_stores() {
             }
         }
     }
+}
+
+#[test]
+fn fourth_side_gets_its_sidebar_without_ares() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::native_processing::RulesLayerStack;
+    use crate::rules::ruleset::RuleSet;
+    let ini = IniFile::from_str("[Sides]\nGDI=x\nNod=x\nThirdSide=x\nFourth=x\n");
+    let processed = RulesLayerStack::new(ini).process().unwrap();
+    let rules = RuleSet::from_processed_rules(&processed).unwrap();
+    assert!(!rules.ares());
+    assert_eq!(super::ares_sidebar_config(&rules, 3), Some((1, false)));
+    assert_eq!(super::ares_sidebar_config(&rules, 0), None);
+}
+
+/// One Ares key in a map turns Ares on without `ares.mix`, so no side's sidebar
+/// data is read. The first three sides draw the stock sidebar; asking for MIX
+/// index 0 instead failed the match load.
+#[test]
+fn a_map_key_alone_keeps_the_stock_sidebar() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
+    use crate::rules::ruleset::RuleSet;
+    let mut layers = RulesLayerStack::new(IniFile::from_str(
+        "[Sides]\nGDI=x\nNod=x\nThirdSide=x\nCivilian=x\nMutant=x\n\
+         [VehicleTypes]\n0=UNIT\n[UNIT]\nPrimary=GUN\n",
+    ));
+    layers.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str("[GUN]\nProjectileRange=8\n"),
+    );
+    let rules = RuleSet::from_processed_rules(&layers.process().unwrap()).unwrap();
+    assert!(rules.ares());
+    for side in 0..3 {
+        assert_eq!(super::ares_sidebar_config(&rules, side), None, "{side}");
+    }
+    for side in 3..5 {
+        assert_eq!(
+            super::ares_sidebar_config(&rules, side),
+            Some((1, false)),
+            "{side}"
+        );
+    }
+}
+
+/// Only the side's own MIX group holds the beacons' pictures. The stock sidebar,
+/// which the first three sides keep when one Ares key turns Ares on, leaves the
+/// group off the ordinary file search. A side whose own group lacks them
+/// borrows no other side's.
+#[test]
+fn every_game_reads_beacon_files_from_its_sides_mix_group() {
+    use crate::assets::asset_manager::test_support::audio_test_install;
+    use crate::assets::mix_archive::test_support::make_new_format_mix_bytes;
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
+    use crate::rules::ruleset::RuleSet;
+
+    const FILES: [&str; 2] = ["PBEACON.SHP", "RDRBEACN.SHP"];
+    let install = audio_test_install("beacon-side-files");
+    let group = |side: &[u8]| make_new_format_mix_bytes(&FILES.map(|name| (name, side)));
+    let (allied, soviet) = (group(b"Allied"), group(b"Soviet"));
+    let fourth = make_new_format_mix_bytes(&[("OTHER.SHP", b"Fourth".as_slice())]);
+    let groups = make_new_format_mix_bytes(&[
+        ("sidec01.mix", allied.as_slice()),
+        ("sidec02.mix", soviet.as_slice()),
+        ("sidec04.mix", fourth.as_slice()),
+    ]);
+    std::fs::write(install.path().join("ra2.mix"), groups).unwrap();
+
+    let stock = || {
+        RulesLayerStack::new(IniFile::from_str(
+            "[Sides]\nGDI=x\nNod=x\nThirdSide=x\nCivilian=x\nMutant=x\n\
+             [VehicleTypes]\n0=UNIT\n[UNIT]\nPrimary=GUN\n",
+        ))
+    };
+    let mut one_key = stock();
+    one_key.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str("[GUN]\nProjectileRange=8\n"),
+    );
+    let npatch = RulesLayerStack::new(IniFile::from_str(
+        "[General]\nNPatch=yes\n[Sides]\nGDI=x\nNod=x\nThirdSide=x\nFourthSide=x\n\
+         [FourthSide]\nSidebar.MixFileIndex=4\n",
+    ));
+    let stock_sides: &[(i32, Option<&[u8]>)] = &[
+        (0, Some(b"Allied")),
+        (1, Some(b"Soviet")),
+        (2, Some(b"Soviet")),
+    ];
+    // `ordinary`: whether the ordinary search has the files.
+    for (game, layers, ares, ordinary, sides) in [
+        ("stock", stock(), false, false, stock_sides),
+        ("one Ares key", one_key, true, false, stock_sides),
+        (
+            "ares.mix",
+            stock().with_ares_mix(true),
+            true,
+            true,
+            stock_sides,
+        ),
+        ("NPatch alone", npatch, false, false, &[(3, None)][..]),
+    ] {
+        let rules = RuleSet::from_processed_rules(&layers.process().unwrap()).unwrap();
+        assert_eq!(rules.ares(), ares, "{game}");
+        for &(side, expected) in sides {
+            let mut assets =
+                AssetManager::new(install.path(), MediaArchiveMode::STOCK_DIGITAL).unwrap();
+            // The arm `build_sidebar_chrome_set` takes, without its pictures.
+            let config = super::ares_sidebar_config(&rules, side);
+            if let Some((mix_index, _)) = config {
+                assert!(assets.activate_sidebar_archives(mix_index).unwrap());
+            }
+            let sidebar = super::SidebarChromeSet {
+                atlases: Vec::new(),
+                missing: Vec::new(),
+                ares: config.is_some(),
+                layouts: Default::default(),
+                gdi_positions: [true, false, false],
+            };
+            for name in FILES {
+                assert_eq!(
+                    assets.get_ref(name).is_some(),
+                    ordinary,
+                    "{game}, side {side}: {name} in the ordinary search"
+                );
+                assert_eq!(
+                    super::side_mix_file(&assets, side, Some(&sidebar), name),
+                    expected,
+                    "{game}, side {side}: {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn chrome_shelves_stay_within_8192_when_vertical_strip_would_overflow() {
+    // Representative mix of 157 sidebar chrome pieces (including large panels
+    // and 31 synthesized 6-tab entries) whose 1-column sum exceeds 8192 px.
+    let mut sizes = Vec::new();
+    sizes.extend(std::iter::repeat_n((856, 96), 8));
+    sizes.extend(std::iter::repeat_n((168, 420), 6));
+    sizes.extend(std::iter::repeat_n((168, 84), 40));
+    sizes.extend(std::iter::repeat_n((60, 48), 72));
+    sizes.extend(std::iter::repeat_n((29, 24), 30));
+    sizes.push((168, 420));
+    let single_column_h: u32 = sizes.iter().map(|&(_, h)| h + super::CHROME_PADDING).sum();
+    assert!(
+        single_column_h > 8192,
+        "fixture must overflow 1-column 8192"
+    );
+
+    let (shelf_cap, width, height) = super::plan_chrome_shelves(&sizes, 8192);
+    assert_eq!(shelf_cap, 2048);
+    assert!(width <= 2048, "width {width} exceeded 2048 shelf cap");
+    assert!(height <= 8192, "height {height} exceeded 8192 GPU limit");
+
+    let mut cursor = super::ChromeShelfCursor::new(shelf_cap);
+    let mut rects = Vec::with_capacity(sizes.len());
+    for &(w, h) in &sizes {
+        let (x, y) = cursor.place(w, h);
+        assert!(x + w <= width && y + h <= height);
+        rects.push((x, y, w, h));
+    }
+    for i in 0..rects.len() {
+        let (x1, y1, w1, h1) = rects[i];
+        for &(x2, y2, w2, h2) in &rects[i + 1..] {
+            let separated = x1 + w1 + super::CHROME_PADDING <= x2
+                || x2 + w2 + super::CHROME_PADDING <= x1
+                || y1 + h1 + super::CHROME_PADDING <= y2
+                || y2 + h2 + super::CHROME_PADDING <= y1;
+            assert!(separated, "rects overlapped or lacked padding");
+        }
+    }
+}
+
+#[test]
+fn chrome_shelves_widen_to_max_dim_when_2048_shelf_overflows() {
+    let sizes = vec![(512, 400); 48];
+    let (shelf_cap, width, height) = super::plan_chrome_shelves(&sizes, 4096);
+    assert_eq!(shelf_cap, 4096);
+    assert!(width <= 4096);
+    assert!(height <= 4096);
+}
+
+#[test]
+fn blit_entry_at_writes_pixels_and_round_trips_uv_origin() {
+    let left = super::RenderedChromeEntry {
+        rgba: vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ],
+        indices: vec![0; 4],
+        width: 2,
+        height: 2,
+    };
+    let right = super::RenderedChromeEntry {
+        rgba: vec![201, 202, 203, 255, 204, 205, 206, 255],
+        indices: vec![0; 2],
+        width: 2,
+        height: 1,
+    };
+    let (shelf_cap, atlas_w, atlas_h) = super::plan_chrome_shelves(&[(2, 2), (2, 1)], 8192);
+    let mut rgba = vec![0u8; (atlas_w * atlas_h * 4) as usize];
+    let mut cursor = super::ChromeShelfCursor::new(shelf_cap);
+    let (lx, ly) = cursor.place(left.width, left.height);
+    let (rx, ry) = cursor.place(right.width, right.height);
+    assert_eq!((lx, ly), (0, 0));
+    assert_eq!((rx, ry), (2 + super::CHROME_PADDING, 0));
+
+    let e_left = super::blit_entry_at(&mut rgba, atlas_w, atlas_h, lx, ly, &left);
+    let e_right = super::blit_entry_at(&mut rgba, atlas_w, atlas_h, rx, ry, &right);
+    assert_eq!((e_left.uv_origin[0] * atlas_w as f32).round() as u32, lx);
+    assert_eq!((e_left.uv_origin[1] * atlas_h as f32).round() as u32, ly);
+    assert_eq!((e_right.uv_origin[0] * atlas_w as f32).round() as u32, rx);
+    assert_eq!((e_right.uv_origin[1] * atlas_h as f32).round() as u32, ry);
+    let right_off = ((ry * atlas_w + rx) * 4) as usize;
+    assert_eq!(&rgba[right_off..right_off + 8], &right.rgba[..]);
+}
+
+/// A tab picture's colour wins over its grey frame and dark shadow, a hue on
+/// a band edge (teal, 180°) included; a picture of greys has none.
+#[test]
+fn art_accent_takes_the_pictures_main_hue() {
+    let picture = |pixels: &[([u8; 3], usize)]| -> Vec<u8> {
+        pixels
+            .iter()
+            .flat_map(|&(rgb, n)| std::iter::repeat_n([rgb[0], rgb[1], rgb[2], 255], n))
+            .flatten()
+            .collect()
+    };
+    let teal = picture(&[
+        ([30, 200, 200], 60),
+        ([120, 124, 128], 400),
+        ([20, 20, 24], 200),
+    ]);
+    let red = picture(&[([210, 40, 30], 30)]);
+    let accent = super::art_accent([teal.as_slice(), red.as_slice()]).expect("a colour");
+    assert!(
+        accent[1] > 0.7 && accent[2] > 0.7 && accent[0] < 0.3,
+        "{accent:?}"
+    );
+    let grey = picture(&[([120, 124, 128], 400), ([200, 200, 200], 100)]);
+    assert_eq!(super::art_accent([grey.as_slice()]), None);
+    let transparent = vec![0u8; 4 * 100];
+    assert_eq!(super::art_accent([transparent.as_slice()]), None);
+}
+
+#[test]
+fn six_tab_bay_geometry_tracks_stock_phobos_and_custom_layouts() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::ui::match_layout::{MatchLayout, MatchLayoutFile};
+    use crate::ui::sidebar::{SidebarChromeLayoutSpec, SidebarPart};
+
+    // Stock GDI (Allied) and Nod (Soviet/Yuri) position tables, including
+    // Repair/Sell button origins for upper-rim overlap patching.
+    let gdi = super::six_tab_bay_geometry_full(MatchLayout::original(true), SidebarTheme::Allied)
+        .expect("horizontal GDI tabs");
+    assert_eq!((gdi.tab_x, gdi.tab_y, gdi.pitch), (26, 39, 29));
+    assert_eq!(
+        (gdi.repair_origin, gdi.sell_origin),
+        (Some((20, 8)), Some((84, 8)))
+    );
+
+    let nod = super::six_tab_bay_geometry_full(MatchLayout::original(false), SidebarTheme::Soviet)
+        .expect("horizontal Nod tabs");
+    assert_eq!((nod.tab_x, nod.tab_y, nod.pitch), (20, 39, 32));
+    assert_eq!(
+        (nod.repair_origin, nod.sell_origin),
+        (Some((33, 7)), Some((85, 7)))
+    );
+
+    // Cross-table position combinations must stay aligned with
+    // `SidebarChromeLayoutSpec::for_theme_and_positions(...).six_tab_rects`
+    // regardless of tab SHP width.
+    for (theme, gdi_positions, tab_size) in [
+        (SidebarTheme::Allied, false, [32.0, 28.0]),
+        (SidebarTheme::Allied, true, [32.0, 28.0]),
+        (SidebarTheme::Soviet, true, [28.0, 27.0]),
+        (SidebarTheme::Soviet, false, [28.0, 27.0]),
+        (SidebarTheme::Yuri, true, [29.0, 28.0]),
+    ] {
+        let layout = MatchLayout::original(gdi_positions);
+        let geom = super::six_tab_bay_geometry_full(layout, theme)
+            .expect("horizontal cross-table tabs");
+        let spec = SidebarChromeLayoutSpec::for_theme_and_positions(theme, gdi_positions);
+        let rects = spec.six_tab_rects(spec.place(SidebarPart::Tabs), Some(tab_size));
+        assert_eq!(rects[0].x.round() as u32, geom.tab_x);
+        assert_eq!(rects[0].y.round() as u32, geom.tab_y);
+        let expected_bay_w = geom.pitch * 3 + tab_size[0] as u32;
+        let actual_bay_w: u32 = rects.iter().map(|r| r.w.round() as u32).sum();
+        assert_eq!(actual_bay_w, expected_bay_w);
+    }
+
+    // Custom horizontal `veraui.ini` tab bay coordinates (all four tabs on one
+    // horizontal row with uniform pitch) are honoured verbatim and match `six_tab_rects`.
+    let ini = IniFile::from_str(
+        "[Layouts]\nDefault=Custom\n\
+         [Custom.Tabs]\nX=12\nY=44\n\
+         [Custom.Buildings]\nX=2\nY=1\n\
+         [Custom.Defenses]\nX=32\nY=1\n\
+         [Custom.Infantry]\nX=62\nY=1\n\
+         [Custom.Vehicles]\nX=92\nY=1\n",
+    );
+    let layouts = MatchLayoutFile::from_ini(&ini);
+    let custom = layouts.for_side(None, false).expect("custom layout");
+    assert_eq!(
+        super::six_tab_bay_geometry(custom, SidebarTheme::Soviet),
+        Some((14, 45, 30)),
+    );
+    assert_eq!(
+        super::six_tab_art_geometry(custom, MatchLayout::original(false), SidebarTheme::Soviet),
+        super::six_tab_bay_geometry_full(custom, SidebarTheme::Soviet),
+        "a layout that holds six tabs keeps its own bay"
+    );
+    let mut custom_spec = SidebarChromeLayoutSpec::for_theme(SidebarTheme::Soviet);
+    custom.apply_to_sidebar(&mut custom_spec);
+    let custom_rects = custom_spec.six_tab_rects(
+        custom_spec.place(SidebarPart::Tabs),
+        Some([30.0, 26.0]),
+    );
+    assert_eq!(custom_rects[0].x.round() as u32, 14);
+    assert_eq!(custom_rects[0].y.round() as u32, 45);
+
+    // Non-horizontal layouts (vertical, 2x2 grid, off-row 3rd/4th tab,
+    // overlapping, reversed) disable 6-tab synthesis consistently with `has_horizontal_tabs`.
+    for (name, body) in [
+        (
+            "vertical",
+            "[Custom.Tabs]\nX=12\nY=44\n\
+             [Custom.Buildings]\nX=0\nY=0\n\
+             [Custom.Defenses]\nX=0\nY=30\n\
+             [Custom.Infantry]\nX=0\nY=60\n\
+             [Custom.Vehicles]\nX=0\nY=90\n",
+        ),
+        (
+            "grid_2x2",
+            "[Custom.Tabs]\nX=20\nY=39\n\
+             [Custom.Buildings]\nX=0\nY=0\n\
+             [Custom.Defenses]\nX=32\nY=0\n\
+             [Custom.Infantry]\nX=0\nY=28\n\
+             [Custom.Vehicles]\nX=32\nY=28\n",
+        ),
+        (
+            "third_off_row",
+            "[Custom.Tabs]\nX=20\nY=39\n\
+             [Custom.Buildings]\nX=0\nY=0\n\
+             [Custom.Defenses]\nX=32\nY=0\n\
+             [Custom.Infantry]\nX=64\nY=3\n\
+             [Custom.Vehicles]\nX=96\nY=0\n",
+        ),
+        (
+            "overlapping_reversed",
+            "[Custom.Tabs]\nX=20\nY=39\n\
+             [Custom.Buildings]\nX=0\nY=0\n\
+             [Custom.Defenses]\nX=32\nY=0\n\
+             [Custom.Infantry]\nX=16\nY=0\n\
+             [Custom.Vehicles]\nX=64\nY=0\n",
+        ),
+    ] {
+        let ini_str = format!("[Layouts]\nDefault=Custom\n{body}");
+        let bad_ini = IniFile::from_str(&ini_str);
+        let bad_layouts = MatchLayoutFile::from_ini(&bad_ini);
+        let bad_layout = bad_layouts.for_side(None, false).expect(name);
+        let mut spec = SidebarChromeLayoutSpec::for_theme(SidebarTheme::Soviet);
+        bad_layout.apply_to_sidebar(&mut spec);
+        assert!(
+            !spec.has_horizontal_tabs(),
+            "{name}: spec.has_horizontal_tabs() must reject layout"
+        );
+        assert_eq!(
+            super::six_tab_bay_geometry_full(bad_layout, SidebarTheme::Soviet),
+            None,
+            "{name}: six_tab_bay_geometry_full must return None"
+        );
+        // Its art still exists, for a match that plays under another layout:
+        // by the side's own table, whichever theme its pictures are.
+        for (gdi_positions, expected) in [(false, (20, 39, 32)), (true, (26, 39, 29))] {
+            let original = MatchLayout::original(gdi_positions);
+            for theme in [SidebarTheme::Allied, SidebarTheme::Soviet] {
+                let art = super::six_tab_art_geometry(bad_layout, original, theme).expect(name);
+                assert_eq!((art.tab_x, art.tab_y, art.pitch), expected, "{name}");
+            }
+        }
+    }
+
+    // Negative combined Tabs+Buildings coordinates fall back safely (never clamped to 0),
+    // while cancelling negative offsets and zero origin stay aligned.
+    for (name, body, expected) in [
+        (
+            "neg_tabs_x",
+            "[Custom.Tabs]\nX=-4\nY=39\n\
+             [Custom.Buildings]\nX=0\nY=0\n\
+             [Custom.Defenses]\nX=32\nY=0\n\
+             [Custom.Infantry]\nX=64\nY=0\n\
+             [Custom.Vehicles]\nX=96\nY=0\n",
+            None,
+        ),
+        (
+            "neg_tabs_y",
+            "[Custom.Tabs]\nX=20\nY=-2\n\
+             [Custom.Buildings]\nX=0\nY=0\n\
+             [Custom.Defenses]\nX=32\nY=0\n\
+             [Custom.Infantry]\nX=64\nY=0\n\
+             [Custom.Vehicles]\nX=96\nY=0\n",
+            None,
+        ),
+        (
+            "zero_origin",
+            "[Custom.Tabs]\nX=0\nY=0\n\
+             [Custom.Buildings]\nX=0\nY=0\n\
+             [Custom.Defenses]\nX=32\nY=0\n\
+             [Custom.Infantry]\nX=64\nY=0\n\
+             [Custom.Vehicles]\nX=96\nY=0\n",
+            Some((0u32, 0u32, 32u32)),
+        ),
+        (
+            "cancelling_neg_tabs_x",
+            "[Custom.Tabs]\nX=-4\nY=39\n\
+             [Custom.Buildings]\nX=4\nY=0\n\
+             [Custom.Defenses]\nX=36\nY=0\n\
+             [Custom.Infantry]\nX=68\nY=0\n\
+             [Custom.Vehicles]\nX=100\nY=0\n",
+            Some((0, 39, 32)),
+        ),
+        (
+            "cancelling_neg_bldg_x",
+            "[Custom.Tabs]\nX=20\nY=39\n\
+             [Custom.Buildings]\nX=-4\nY=0\n\
+             [Custom.Defenses]\nX=28\nY=0\n\
+             [Custom.Infantry]\nX=60\nY=0\n\
+             [Custom.Vehicles]\nX=92\nY=0\n",
+            Some((16, 39, 32)),
+        ),
+    ] {
+        let ini_str = format!("[Layouts]\nDefault=Custom\n{body}");
+        let test_ini = IniFile::from_str(&ini_str);
+        let test_layouts = MatchLayoutFile::from_ini(&test_ini);
+        let test_layout = test_layouts.for_side(None, false).expect(name);
+        let mut spec = SidebarChromeLayoutSpec::for_theme(SidebarTheme::Soviet);
+        test_layout.apply_to_sidebar(&mut spec);
+        assert_eq!(
+            spec.has_horizontal_tabs(),
+            expected.is_some(),
+            "{name}: spec.has_horizontal_tabs() mismatch"
+        );
+        assert_eq!(
+            super::six_tab_bay_geometry(test_layout, SidebarTheme::Soviet),
+            expected,
+            "{name}: six_tab_bay_geometry mismatch"
+        );
+        if let Some((ex, ey, _)) = expected {
+            let rects = spec.six_tab_rects(spec.place(SidebarPart::Tabs), Some([32.0, 28.0]));
+            assert_eq!(rects[0].x.round() as u32, ex, "{name}: rect x mismatch");
+            assert_eq!(rects[0].y.round() as u32, ey, "{name}: rect y mismatch");
+        }
+    }
+
+    // Negative Repair or Sell coordinates skip local roof-seam patching for that
+    // button (None instead of clamping to 0) without disabling valid 6-tab geometry.
+    let neg_btn_ini = IniFile::from_str(
+        "[Layouts]\nDefault=Custom\n\
+         [Custom.Repair]\nX=-4\nY=7\n\
+         [Custom.Sell]\nX=85\nY=-3\n",
+    );
+    let neg_btn_layouts = MatchLayoutFile::from_ini(&neg_btn_ini);
+    let neg_btn_layout = neg_btn_layouts.for_side(None, false).expect("neg btn");
+    let neg_btn_geom = super::six_tab_bay_geometry_full(neg_btn_layout, SidebarTheme::Soviet)
+        .expect("valid horizontal tabs remain enabled when only Repair/Sell is negative");
+    assert_eq!(
+        (neg_btn_geom.tab_x, neg_btn_geom.tab_y, neg_btn_geom.pitch),
+        (20, 39, 32)
+    );
+    assert_eq!(neg_btn_geom.repair_origin, None);
+    assert_eq!(neg_btn_geom.sell_origin, None);
 }

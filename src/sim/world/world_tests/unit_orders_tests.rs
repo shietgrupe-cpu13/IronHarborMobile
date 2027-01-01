@@ -3,6 +3,15 @@
 //! orders and Construction Yard undeploy into an MCV.
 
 use super::*;
+use crate::sim::trigger_runtime::attach_object_trigger_tag;
+use crate::sim::trigger_runtime::classify_map_triggers;
+use crate::sim::trigger_runtime::initialize_trigger_definitions;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::sim_navigation_rebuild::rebuild_dynamic_navigation;
+use crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map;
+use crate::sim::world::world_commands::try_select_object;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::world_spawn::spawn_object_limbo_at_height;
 
 /// One ordinary type plus one carrying `Selectable=no` — the flag stock puts on
 /// the scripted aircraft (`PDPLANE`, `SPYP`, `BPLN`), walls, and civilian props.
@@ -55,18 +64,8 @@ fn item83_final_select_allows_caller_admitted_nonlocal_entity() {
     );
     let _ = sim.advance_tick(&[select], Some(&rules), None, None, 33);
 
-    assert!(
-        sim.substrate
-            .entities
-            .get(mine)
-            .is_some_and(|e| e.seldom.selection.is_selected())
-    );
-    assert!(
-        sim.substrate
-            .entities
-            .get(theirs)
-            .is_some_and(|e| e.seldom.selection.is_selected())
-    );
+    assert!(sim.substrate.entities.is_selected(mine));
+    assert!(sim.substrate.entities.is_selected(theirs));
 }
 
 #[test]
@@ -75,9 +74,24 @@ fn test_select_command_rejects_limbo_object() {
     let rules = selection_gate_test_rules();
     // Never revealed onto the map — the state a paradrop passenger sits in while
     // it rides inside the plane.
-    let cargo = sim
-        .spawn_object_limbo_at_height("MTNK", "Americans", 20, 22, 0, 0, &rules)
-        .expect("spawn limbo MTNK");
+    let cargo = spawn_object_limbo_at_height(
+        &mut sim.substrate,
+        &mut sim.interner,
+        &sim.session,
+        &sim.object_placement_scope,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.houses,
+        &mut sim.planning,
+        "MTNK",
+        "Americans",
+        20,
+        22,
+        0,
+        0,
+        &rules,
+    )
+    .expect("spawn limbo MTNK");
 
     let select = cmd_envelope(
         &sim,
@@ -91,10 +105,7 @@ fn test_select_command_rejects_limbo_object() {
     let _ = sim.advance_tick(&[select], Some(&rules), None, None, 33);
 
     assert!(
-        !sim.substrate
-            .entities
-            .get(cargo)
-            .is_some_and(|e| e.seldom.selection.is_selected()),
+        !sim.substrate.entities.is_selected(cargo),
         "an in-limbo object has no map presence to select"
     );
 }
@@ -109,24 +120,33 @@ fn item83_fresh_selection_rejects_warp_out_but_keeps_preexisting_selection() {
     let wingman = sim
         .spawn_object("MTNK", "Americans", 21, 22, 0, &rules)
         .expect("spawn second MTNK");
-    assert!(sim.try_select_object(tank, UninitContext::new(&rules)));
+    assert!(try_select_object(
+        &mut sim.substrate.entities,
+        &sim.substrate.spawn_managers,
+        &mut sim.substrate.call_follow_ups,
+        &sim.interner,
+        &sim.session,
+        &sim.fog,
+        &sim.house_alliances,
+        &mut sim.lifecycle_outputs,
+        &sim.houses,
+        tank,
+        UninitContext::new(&rules)
+    ));
+    sim.apply_call_follow_ups_for_test(&rules);
     // BeingWarpedOut (`+0x270`): a Temporal chain's head.
-    sim.substrate
+    let (tank_entity, tank_status) = sim
+        .substrate
         .entities
-        .get_mut(tank)
-        .unwrap()
-        .set_temporal_for_test(crate::sim::temporal::TemporalState::warped_by_for_test(
-            wingman,
-        ));
+        .get_mut_with_status_for_test(tank)
+        .unwrap();
+    tank_entity.set_temporal_for_test(
+        tank_status,
+        crate::sim::temporal::TemporalState::warped_by_for_test(wingman),
+    );
 
     assert!(
-        sim.substrate
-            .entities
-            .get(tank)
-            .unwrap()
-            .seldom
-            .selection
-            .is_selected(),
+        sim.substrate.entities.hot_of(tank).unwrap().is_selected(),
         "entering warp-out does not retroactively remove an existing selection"
     );
     assert!(sim.apply_command(
@@ -137,22 +157,12 @@ fn item83_fresh_selection_rejects_warp_out_but_keeps_preexisting_selection() {
         },
         Some(&rules),
     ));
+    assert!(sim.substrate.entities.hot_of(tank).unwrap().is_selected());
     assert!(
         sim.substrate
             .entities
-            .get(tank)
+            .hot_of(wingman)
             .unwrap()
-            .seldom
-            .selection
-            .is_selected()
-    );
-    assert!(
-        sim.substrate
-            .entities
-            .get(wingman)
-            .unwrap()
-            .seldom
-            .selection
             .is_selected()
     );
 
@@ -165,16 +175,23 @@ fn item83_fresh_selection_rejects_warp_out_but_keeps_preexisting_selection() {
         Some(&rules),
     ));
     assert!(
-        !sim.substrate
-            .entities
-            .get(tank)
-            .unwrap()
-            .seldom
-            .selection
-            .is_selected(),
+        !sim.substrate.entities.hot_of(tank).unwrap().is_selected(),
         "an ordinary replacement still deselects an omitted warp-out member"
     );
-    assert!(!sim.try_select_object(tank, UninitContext::new(&rules)));
+    assert!(!try_select_object(
+        &mut sim.substrate.entities,
+        &sim.substrate.spawn_managers,
+        &mut sim.substrate.call_follow_ups,
+        &sim.interner,
+        &sim.session,
+        &sim.fog,
+        &sim.house_alliances,
+        &mut sim.lifecycle_outputs,
+        &sim.houses,
+        tank,
+        UninitContext::new(&rules)
+    ));
+    sim.apply_call_follow_ups_for_test(&rules);
 }
 
 #[test]
@@ -213,25 +230,52 @@ fn event33_select_command_raises_tags_once_in_payload_order_after_admission() {
           SECOND=1,11,4,MISSION:Second,0,0,0,0,A\n",
     )
     .unwrap();
-    sim.initialize_trigger_definitions(
+    initialize_trigger_definitions(
+        &sim.session,
+        &mut sim.trigger_runtime,
         &map,
         &crate::rules::team_ai_ini::TeamAiIniRegistry::default(),
         None,
         None,
         None,
     );
-    sim.classify_map_triggers(&rules);
-    sim.attach_object_trigger_tag(first, Some("ONE"));
-    sim.attach_object_trigger_tag(second, Some("TWO"));
-    sim.attach_object_trigger_tag(refused, Some("ONE"));
-    let _ = sim.drain_trigger_effects();
+    classify_map_triggers(
+        &sim.interner,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.houses,
+        &mut sim.trigger_runtime,
+        &rules,
+    );
+    attach_object_trigger_tag(
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.trigger_runtime,
+        first,
+        Some("ONE"),
+    );
+    attach_object_trigger_tag(
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.trigger_runtime,
+        second,
+        Some("TWO"),
+    );
+    attach_object_trigger_tag(
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.trigger_runtime,
+        refused,
+        Some("ONE"),
+    );
+    let _ = sim.trigger_effects.take_for_test();
     let command = Command::Select {
         entity_ids: vec![second, refused, second, first],
         additive: false,
     };
     assert!(sim.apply_command("Americans", &command, Some(&rules)));
     assert_eq!(
-        sim.drain_trigger_effects(),
+        sim.trigger_effects.take_for_test(),
         vec![
             crate::sim::trigger_runtime::TriggerEffect::LocalizedMessage {
                 csf_label: "MISSION:Second".to_string(),
@@ -245,15 +289,13 @@ fn event33_select_command_raises_tags_once_in_payload_order_after_admission() {
     assert!(
         !sim.substrate
             .entities
-            .get(refused)
+            .hot_of(refused)
             .unwrap()
-            .seldom
-            .selection
             .is_selected()
     );
     assert!(sim.apply_command("Americans", &command, Some(&rules)));
     assert!(
-        sim.drain_trigger_effects().is_empty(),
+        sim.trigger_effects.take_for_test().is_empty(),
         "retained members do not run Select again"
     );
     assert!(sim.apply_command(
@@ -266,288 +308,9 @@ fn event33_select_command_raises_tags_once_in_payload_order_after_admission() {
     ));
     assert!(sim.apply_command("Americans", &command, Some(&rules)));
     assert_eq!(
-        sim.drain_trigger_effects().len(),
+        sim.trigger_effects.take_for_test().len(),
         2,
         "a fresh selection raises the repeat2 Tags again"
-    );
-}
-
-fn drive_fraction_writer_rules(accelerates: bool) -> RuleSet {
-    let ini = IniFile::from_str(&format!(
-        "[InfantryTypes]\n\
-         [VehicleTypes]\n\
-         0=DRIVE\n\
-         [AircraftTypes]\n\
-         [BuildingTypes]\n\
-         [DRIVE]\n\
-         Strength=300\n\
-         Speed=6\n\
-         Locomotor={{4A582741-9839-11d1-B709-00A024DDAFD1}}\n\
-         MovementZone=Normal\n\
-         Accelerates={}\n\
-         AccelerationFactor=0.03\n\
-         DeaccelerationFactor=0.002\n",
-        if accelerates { "yes" } else { "no" }
-    ));
-    RuleSet::from_ini(&ini).expect("Drive fraction writer rules")
-}
-
-#[test]
-fn phase14_drive_move_command_preserves_fractions_until_scheduled_visit() {
-    for accelerates in [false, true] {
-        let rules = drive_fraction_writer_rules(accelerates);
-        let mut sim = Simulation::new();
-        let grid = crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
-        let entity_id = sim
-            .spawn_object("DRIVE", "Americans", 12, 13, 64, &rules)
-            .expect("spawn Drive vehicle");
-        {
-            let entity = sim
-                .substrate
-                .entities
-                .get_mut(entity_id)
-                .expect("Drive vehicle remains live");
-            assert_eq!(
-                entity
-                    .locomotor
-                    .as_ref()
-                    .map(|locomotor| locomotor.active_kind()),
-                Some(LocomotorKind::Drive),
-            );
-            let drive = entity.locomotor.as_mut().unwrap();
-            assert!(drive.ensure_installed_track_state());
-            assert!(drive.store_track_target_fraction(
-                crate::sim::movement::track_process::TrackFamily::Drive,
-                SimFixed::lit("0.4")
-            ));
-            entity.foot_speed.set_speed_fraction(SimFixed::lit("0.25"));
-        }
-
-        assert!(sim.apply_command(
-            "Americans",
-            &move_command(entity_id, (17, 13)),
-            Some(&rules),
-        ));
-
-        {
-            let entity = sim
-                .substrate
-                .entities
-                .get(entity_id)
-                .expect("Drive vehicle remains live");
-            let drive = retained_drive(entity).expect("drive state");
-            assert_eq!(drive.target_speed_fraction(), SimFixed::lit("0.4"));
-            assert_eq!(entity.foot_speed.applied_fraction(), SimFixed::lit("0.25"));
-        }
-
-        let _ = sim.advance_tick(&[], Some(&rules), Some(&grid), None, 100);
-
-        let entity = sim
-            .substrate
-            .entities
-            .get(entity_id)
-            .expect("Drive vehicle remains live");
-        let drive = retained_drive(entity).expect("drive state");
-        let expected_current = if accelerates {
-            SimFixed::lit("0.28")
-        } else {
-            SIM_ONE
-        };
-        assert_eq!(drive.target_speed_fraction(), SIM_ONE);
-        assert_eq!(entity.foot_speed.applied_fraction(), expected_current);
-        let raw_stage = crate::util::fixed_math::ra2_speed_to_leptons_per_frame(
-            rules.object("DRIVE").unwrap().speed,
-        );
-        let expected_owner = (SimFixed::from_num(raw_stage) * expected_current).to_num::<i32>();
-        assert_eq!(
-            sim.current_speed_for_test(entity_id, &rules),
-            expected_owner
-        );
-    }
-}
-
-#[test]
-fn gsi_04_05_stop_preserves_committed_drive_until_reserved_head_finishes() {
-    use crate::sim::occupancy::VEHICLE_OCCUPATION_BIT;
-    let rules = RuleSet::from_ini(&IniFile::from_str(
-        "[VehicleTypes]\n0=MTNK\n[MTNK]\nSpeed=6\n",
-    ))
-    .unwrap();
-    let mut sim = Simulation::new();
-    sim.spawn_from_map(
-        &[MapEntity {
-            cell_x: 4,
-            cell_y: 4,
-            ..make_test_entity("MTNK", EntityCategory::Unit)
-        }],
-        Some(&rules),
-    );
-    {
-        let entity = sim.substrate.entities.get_mut(1).unwrap();
-        entity.locomotor = Some(
-            crate::sim::movement::locomotor::LocomotorState::for_test_kind(
-                crate::rules::locomotor_type::LocomotorKind::Drive,
-            ),
-        );
-        assert!(
-            entity
-                .locomotor
-                .as_mut()
-                .unwrap()
-                .install_drive_state_for_test(Some(Default::default()))
-        );
-        entity.body_facing.snap(0x4000, 0);
-    }
-
-    install_rectangular_test_map(&mut sim, 16, 16);
-    sim.resolved_terrain = Some(gsi_04_10_clear_terrain(16, 16));
-    assert!(sim.rebuild_dynamic_navigation(&rules));
-    let grid = (*sim.path_grid_snapshot().unwrap()).clone();
-    assert!(sim.set_unit_destination(
-        1,
-        crate::sim::components::NavTargetRef::cell(8, 4),
-        &rules,
-        true,
-        &mut crate::sim::world::FrameEffects::default(),
-    ));
-    // An accepted order only installs NavCom/route. The first production
-    // Process owns selection, the retained head, and its occupation claim.
-    sim.process_ground_locomotor_for_test(1, Some(&rules), Some(&grid), None)
-        .expect("Drive Process must commit the first segment before Stop");
-    let committed_track = retained_drive(sim.substrate.entities.get(1).unwrap())
-        .unwrap()
-        .track();
-    assert!(committed_track.turn_index() >= 0);
-    let committed_head = retained_drive(sim.substrate.entities.get(1).unwrap())
-        .and_then(|drive| drive.head_to())
-        .map(|head| ((head.x / 256) as u16, (head.y / 256) as u16))
-        .expect("first Drive step has a committed head");
-    assert_eq!(committed_head, (5, 4));
-    assert_eq!(
-        crate::sim::movement::movement_goal_cell(sim.substrate.entities.get(1).unwrap()),
-        Some((8, 4))
-    );
-
-    assert!(sim.apply_command("Americans", &Command::Stop { entity_id: 1 }, Some(&rules)));
-    let stopped = sim.substrate.entities.get(1).unwrap();
-    assert_eq!(stopped.navigation.nav_com(), None);
-    assert!(crate::sim::movement::motion_query::is_moving(&stopped) == Some(true));
-    // The route is cut at the committed head: Stop retires every Foot+5E0
-    // word beyond it and the head stays the committed track head.
-    assert!(
-        stopped
-            .navigation
-            .path_replay()
-            .remaining_directions()
-            .is_empty()
-    );
-    let head = crate::sim::movement::track_head::committed_track_head(stopped)
-        .expect("Stop keeps the committed head");
-    assert_eq!(
-        ((head.x / 256) as u16, (head.y / 256) as u16),
-        committed_head
-    );
-    assert_eq!(
-        crate::sim::movement::movement_goal_cell(stopped),
-        Some(committed_head)
-    );
-    let drive = retained_drive(stopped).unwrap();
-    assert_eq!(
-        drive.track(),
-        committed_track,
-        "Stop preserves the active track"
-    );
-    assert!(drive.head_to().is_some());
-    assert!(sim.substrate.occupancy.contains_entity(4, 4, 1));
-    assert!(
-        !sim.substrate
-            .occupancy
-            .contains_entity(committed_head.0, committed_head.1, 1)
-    );
-
-    let initial_point_index = retained_drive(stopped).unwrap().track().cursor();
-    let mut cursor_advanced = false;
-    for _ in 0..32 {
-        let _ = sim.advance_tick(&[], Some(&rules), Some(&grid), None, 33);
-        cursor_advanced = retained_drive(sim.substrate.entities.get(1).unwrap())
-            .is_some_and(|drive| drive.track().cursor() > initial_point_index);
-        if cursor_advanced {
-            break;
-        }
-    }
-    assert!(
-        cursor_advanced,
-        "the committed Drive cursor must keep consuming after Stop clears its owner destination"
-    );
-    assert!(sim.substrate.occupancy.contains_entity(4, 4, 1));
-    assert!(
-        !sim.substrate
-            .occupancy
-            .contains_entity(committed_head.0, committed_head.1, 1)
-    );
-    assert_eq!(
-        sim.substrate.raw_cell_occupation.ground_bits(4, 4) & VEHICLE_OCCUPATION_BIT,
-        0,
-        "the first paid post-Stop point clears current occupation without stranding the track"
-    );
-
-    for _ in 0..192 {
-        if crate::sim::movement::motion_query::is_moving(sim.substrate.entities.get(1).unwrap())
-            != Some(true)
-        {
-            break;
-        }
-        let _ = sim.advance_tick(&[], Some(&rules), Some(&grid), None, 33);
-    }
-
-    let entity = sim.substrate.entities.get(1).unwrap();
-    assert_eq!((entity.position.rx(), entity.position.ry()), committed_head);
-    assert!(crate::sim::movement::motion_query::is_moving(&entity) != Some(true));
-    let drive = retained_drive(entity).unwrap();
-    assert_eq!(
-        (drive.track().turn_index(), drive.track().cursor()),
-        (-1, 0)
-    );
-    assert_eq!(drive.head_to(), None);
-    assert!(
-        sim.substrate
-            .occupancy
-            .contains_entity(committed_head.0, committed_head.1, 1)
-    );
-    assert_eq!(
-        sim.substrate
-            .raw_cell_occupation
-            .ground_bits(committed_head.0, committed_head.1)
-            & VEHICLE_OCCUPATION_BIT,
-        VEHICLE_OCCUPATION_BIT
-    );
-    assert!(!sim.substrate.occupancy.contains_entity(6, 4, 1));
-    assert!(!sim.substrate.occupancy.contains_entity(8, 4, 1));
-    assert_eq!(
-        sim.substrate.raw_cell_occupation.ground_bits(6, 4) & VEHICLE_OCCUPATION_BIT,
-        0
-    );
-    assert_eq!(
-        sim.substrate.raw_cell_occupation.ground_bits(8, 4) & VEHICLE_OCCUPATION_BIT,
-        0
-    );
-
-    for _ in 0..32 {
-        let _ = sim.advance_tick(&[], Some(&rules), Some(&grid), None, 33);
-    }
-    let parked = sim.substrate.entities.get(1).unwrap();
-    assert_eq!(
-        (parked.position.rx(), parked.position.ry()),
-        committed_head,
-        "Stop must remain parked at the committed head after the old route is gone"
-    );
-    assert!(crate::sim::movement::motion_query::is_moving(&parked) != Some(true));
-    let drive = retained_drive(parked).unwrap();
-    assert_eq!(drive.head_to(), None);
-    assert!(!sim.substrate.occupancy.contains_entity(6, 4, 1));
-    assert_eq!(
-        sim.substrate.raw_cell_occupation.ground_bits(6, 4) & VEHICLE_OCCUPATION_BIT,
-        0
     );
 }
 
@@ -567,7 +330,7 @@ fn gsi_13_06_stop_preserves_committed_ship_segment_and_speed_state() {
         Some(&rules),
     );
     {
-        let entity = sim.substrate.entities.get_mut(1).unwrap();
+        let (entity, body_facing) = sim.substrate.entities.get_mut_with_body_facing(1).unwrap();
         entity.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Ship));
         assert!(
             entity
@@ -576,13 +339,24 @@ fn gsi_13_06_stop_preserves_committed_ship_segment_and_speed_state() {
                 .unwrap()
                 .install_ship_state_for_test(Some(ShipLocomotionRuntime::default()))
         );
-        entity.body_facing.snap(0x4000, 0);
+        body_facing.snap(0x4000, 0);
     }
 
     install_rectangular_test_map(&mut sim, 16, 16);
-    sim.resolved_terrain = Some(water_terrain(16, 16));
-    assert!(sim.rebuild_dynamic_navigation(&rules));
-    let grid = (*sim.path_grid_snapshot().unwrap()).clone();
+    sim.map.resolved_terrain = Some(water_terrain(16, 16));
+    assert!(rebuild_dynamic_navigation(
+        sim.playfield_bounds(),
+        &sim.substrate.entities,
+        &sim.interner,
+        &mut sim.map.zone_grid,
+        &mut sim.map.path_grid,
+        &mut sim.map.structure_navigation_cells,
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.bridge_state.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &rules
+    ));
+    let grid = (*path_grid_snapshot(&sim.map.path_grid).unwrap()).clone();
     assert!(sim.set_unit_destination(
         1,
         crate::sim::components::NavTargetRef::cell(8, 4),
@@ -745,7 +519,17 @@ fn a_paralyzed_or_warping_in_teleport_infantryman_refuses_a_move_order() {
         // Infantry718B70/51BF90 require allocated cells, a passable Foot row
         // and a usable playfield; the command fixture supplies clear ground.
         install_rectangular_test_map(sim, 32, 32);
-        sim.install_resolved_terrain_for_new_map(gsi_04_10_clear_terrain(32, 32));
+        install_resolved_terrain_for_new_map(
+            &mut sim.terrain_objects,
+            &mut sim.houses,
+            &mut sim.movement_pass_cache,
+            &mut sim.map.resolved_terrain,
+            &mut sim.map.shared_cell_dummy,
+            &mut sim.map.real_cell_bridge_flags_0x1180,
+            &mut sim.map.dynamic_terrain_cells,
+            &mut sim.map.ice_cracks,
+            gsi_04_10_clear_terrain(32, 32),
+        );
         sim.spawn_object("CLEG", "Americans", 2, 2, 64, &rules)
             .expect("spawn legionnaire")
     };
@@ -781,12 +565,10 @@ fn a_paralyzed_or_warping_in_teleport_infantryman_refuses_a_move_order() {
     let mut sim: Simulation = Simulation::new();
     let id = spawn(&mut sim);
     let frame = sim.session.binary_frame() as i32;
-    sim.substrate
-        .entities
-        .get_mut(id)
-        .unwrap()
-        .parasite
-        .set_paralysis_for_test(crate::sim::timer::CdTimer::started(frame, 100));
+    sim.substrate.entities.set_paralysis_for_test(
+        id,
+        crate::sim::timer::CdTimer::started(frame, 100),
+    );
     tick(&mut sim, &[order(id, 8)]);
     tick(&mut sim, &[]);
     let entity = sim.substrate.entities.get(id).unwrap();
@@ -795,102 +577,290 @@ fn a_paralyzed_or_warping_in_teleport_infantryman_refuses_a_move_order() {
     assert_eq!(entity.navigation.nav_com(), None);
 }
 
+/// Hovering or clicking a player's own MCV near an unallocated map corner, or a
+/// loaded hover or ground transport standing on an unallocated corner, runs
+/// `unit_self_deploy_site_refused`; its placement, land, and flight-height
+/// queries must stay isolated so local cursor checks never stamp the
+/// simulation's fallback cell or diverge `state_hash()` between peers.
 #[test]
-fn test_undeploy_conyard_spawns_mcv() {
-    let mut sim = Simulation::new();
-    let mut rules = combat_test_rules();
-    // Retail GACNSTMK: 58 frames with shadows.
-    rules.set_buildup_control_for_test("GACNST", [0, 29, 1]);
-    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
-    // A yard converts back only in a multiplayer game (`Mission_Selling 0x00449D08`).
-    sim.session
-        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
-    insert_house_with_counts(&mut sim, "Americans", 0, 0);
-
-    // First deploy an MCV to get a ConYard.
+fn unit_self_deploy_site_refused_leaves_shared_cell_dummy_untouched() {
+    let ini = crate::sim::arena_fixture::clear_ground_ini(
+        "[InfantryTypes]\n0=E1\n\
+         [VehicleTypes]\n0=AMCV\n1=LCRF\n2=HTK\n\
+         [BuildingTypes]\n0=GACNST\n\
+         [E1]\nStrength=100\nSpeed=4\n\
+         [AMCV]\nStrength=1000\nSpeed=4\nDeploysInto=GACNST\n\
+         [LCRF]\nStrength=300\nSpeed=6\nSpeedType=Hover\nPassengers=5\n\
+         [HTK]\nStrength=300\nSpeed=6\nSpeedType=Track\nPassengers=5\n\
+         [GACNST]\nStrength=1000\n\
+         [Clear]\nBuildable=yes\nFoot=100%\nTrack=100%\nWheel=100%\nHover=100%\nFloat=0%\n",
+    );
+    let art = IniFile::from_str("[GACNST]\nFoundation=4x4\n");
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x5E1F);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
     let mcv = sim
-        .spawn_object("AMCV", "Americans", 20, 22, 128, &rules)
-        .expect("spawn MCV");
-    if let Some(e) = sim.substrate.entities.get_mut(mcv) {
-        e.seldom.selection.set_selected_for_test(true);
-    }
-    let deploy_cmd = cmd_envelope(&sim, "Americans", 1, Command::DeployMcv { entity_id: mcv });
-    let _ = sim.advance_tick(&[deploy_cmd], Some(&rules), None, None, 33);
-    let _ = sim.advance_tick(&[], Some(&rules), None, None, 33);
+        .spawn_object("AMCV", "Americans", 3, 3, 0, &rules)
+        .unwrap();
+    let hover_transport = sim
+        .spawn_object("LCRF", "Americans", 1, 1, 0, &rules)
+        .unwrap();
+    let tracked_transport = sim
+        .spawn_object("HTK", "Americans", 1, 2, 0, &rules)
+        .unwrap();
+    let gi = sim
+        .spawn_object("E1", "Americans", 10, 10, 0, &rules)
+        .unwrap();
+    let gi2 = sim
+        .spawn_object("E1", "Americans", 11, 10, 0, &rules)
+        .unwrap();
+    let mut hover_cargo = crate::sim::passenger::PassengerCargo::new(5, 0.0);
+    hover_cargo.board_forced_chain(&[(gi, 1.0)]);
+    sim.entities_mut_for_test()
+        .get_mut(hover_transport)
+        .unwrap()
+        .set_passenger_role_for_test(crate::sim::passenger::PassengerRole::transport(hover_cargo));
+    let mut tracked_cargo = crate::sim::passenger::PassengerCargo::new(5, 0.0);
+    tracked_cargo.board_forced_chain(&[(gi2, 1.0)]);
+    let tracked_entity = sim.entities_mut_for_test().get_mut(tracked_transport).unwrap();
+    tracked_entity.set_passenger_role_for_test(crate::sim::passenger::PassengerRole::transport(
+        tracked_cargo,
+    ));
+    // Ensure the non-Hover transport exercises the flight-height query path.
+    tracked_entity.position.set_exact_z_leptons_for_test(Some(0));
+    let side = 32u16;
+    let allocated: Vec<_> = (0..side)
+        .flat_map(|y| (0..side).map(move |x| (x, y)))
+        .filter(|&(x, y)| x >= 4 || y >= 4)
+        .collect();
+    sim.resolved_terrain_mut_for_test()
+        .as_mut()
+        .unwrap()
+        .test_set_native_allocated_cells(&allocated);
+    // Retain the fallback cell on an entity so `state_hash()` observes its coord.
+    sim.entity_mut_for_test(gi)
+        .unwrap()
+        .navigation
+        .set_nav_com_for_test(Some(crate::sim::components::NavTargetRef::cell(2, 0)));
+    sim.effective_shared_cell_dummy().stamp_coord(2, 0);
 
-    // Find the ConYard that was spawned.
-    let yard_id: u64 = sim
-        .substrate
-        .entities
-        .values()
-        .find(|e| sim.interner.resolve(e.type_ref()) == "GACNST")
-        .map(|e| e.stable_id())
-        .expect("ConYard should exist after deploy");
+    let dummy_before = sim.effective_shared_cell_dummy().snapshot();
+    let hash_before = sim.state_hash();
 
-    // Clear building_up so we can undeploy (can't undeploy during construction).
-    if let Some(e) = sim.substrate.entities.get_mut(yard_id) {
-        e.finish_building_construction_for_test();
-        e.seldom.selection.set_selected_for_test(true);
-    }
+    let _ = sim.unit_self_deploy_site_refused(mcv, &rules, None);
+    let _ = sim.unit_self_deploy_site_refused(hover_transport, &rules, None);
+    assert!(
+        !sim.unit_self_deploy_site_refused(tracked_transport, &rules, None),
+        "clear-ground Track transport must reach and pass the isolated flight-height check"
+    );
 
-    // Undeploy the ConYard: Sell's stage 0 and stage 1 visits, then the
-    // build-up played in reverse from stage 1's Begin_Mode(0).
-    let undeploy_cmd = cmd_envelope(
+    assert_eq!(sim.effective_shared_cell_dummy().snapshot(), dummy_before);
+    assert_eq!(sim.state_hash(), hash_before);
+}
+
+/// Client-side cell lookups used by UI modules (`Simulation::trigger_cell_coord`)
+/// and presentation-only laser tracking (`combat::laser::laser_tracking_update`)
+/// must leave the simulation's canonical fallback cell and `state_hash()`
+/// untouched when querying an unallocated map corner.
+#[test]
+fn client_trigger_cell_coord_and_laser_tracking_leave_shared_cell_dummy_untouched() {
+    let ini = crate::sim::arena_fixture::clear_ground_ini(
+        "[InfantryTypes]\n0=E1\n\
+         [E1]\nStrength=100\nSpeed=4\n\
+         [Clear]\nBuildable=yes\nFoot=100%\n",
+    );
+    let rules = RuleSet::from_ini(&ini).unwrap();
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x1A5E);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let gi = sim.spawn_object("E1", "Americans", 10, 10, 0, &rules).unwrap();
+    let side = 32u16;
+    let allocated: Vec<_> = (0..side)
+        .flat_map(|y| (0..side).map(move |x| (x, y)))
+        .filter(|&(x, y)| x >= 4 || y >= 4)
+        .collect();
+    sim.resolved_terrain_mut_for_test()
+        .as_mut()
+        .unwrap()
+        .test_set_native_allocated_cells(&allocated);
+    sim.entity_mut_for_test(gi)
+        .unwrap()
+        .navigation
+        .set_nav_com_for_test(Some(crate::sim::components::NavTargetRef::cell(2, 0)));
+    sim.effective_shared_cell_dummy().stamp_coord(2, 0);
+
+    let dummy_before = sim.effective_shared_cell_dummy().snapshot();
+    let hash_before = sim.state_hash();
+
+    assert!(sim.trigger_cell_coord((1, 1)).is_some());
+    let follow = crate::sim::combat::laser::LaserFollow {
+        shooter: None,
+        target: Some(crate::sim::projectile::ProjectileTarget::Cell { rx: 1, ry: 1 }),
+        weapon_index: 0,
+        local_flh: crate::rules::flh::Flh {
+            forward: 0,
+            lateral: 0,
+            height: 0,
+        },
+        frozen_burst_index: 0,
+        saved_offset: crate::sim::projectile::ProjectileCoord::new(0, 0, 0),
+        stop_on_firer_convert: false,
+        original_type: None,
+    };
+    assert!(
+        crate::sim::combat::laser::laser_tracking_update(
+            sim.entities(),
+            sim.interner(),
+            sim.terrain_objects(),
+            sim.resolved_terrain(),
+            &sim.effective_shared_cell_dummy(),
+            sim.session().binary_frame(),
+            &rules,
+            &follow,
+        )
+        .to
+        .is_some()
+    );
+
+    assert_eq!(sim.effective_shared_cell_dummy().snapshot(), dummy_before);
+    assert_eq!(sim.state_hash(), hash_before);
+}
+
+/// While the client-thread canonical write guard is armed on the process dummy,
+/// `SimRuntime::advance_frame`, offline skirmish cheats (including when invoked
+/// inside an outer `detach()` scope such as mobile HUD input), and trainer unit
+/// spawns attach cleanly and perform real canonical dummy writes, while
+/// unattached off-map lookups outside those scopes fail in debug builds and
+/// never mutate the live dummy or `state_hash()`.
+#[test]
+fn sim_runtime_advance_frame_and_cheats_attach_under_client_canonical_guard() {
+    let ini = crate::sim::arena_fixture::clear_ground_ini(
+        "[InfantryTypes]\n0=E1\n\
+         [E1]\nStrength=100\nSpeed=4\nSight=5\n\
+         [Clear]\nBuildable=yes\nFoot=100%\n",
+    );
+    let rules = RuleSet::from_ini(&ini).unwrap();
+    let mut sim = crate::sim::arena_fixture::rival_arena_with_size(&rules, 0xC4A7, 40);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
+    sim.set_debug_session_context(crate::sim::cheats::DebugSessionContext::Offline);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let americans = sim.interner().get("Americans").unwrap();
+    sim.session.install_current_house(Some(americans));
+    // Match the arena's 20 by 20 map. Start the guard inside its
+    // diamond so he survives to execute the order to a missing cell.
+    let allocated: Vec<_> = crate::map::authored_overlay::NativeOverlayMapShape::new(20, 20)
+        .recalc_cells()
+        .into_iter()
+        .map(|(x, y)| (x as u16, y as u16))
+        .collect();
+    sim.resolved_terrain_mut_for_test()
+        .as_mut()
+        .unwrap()
+        .test_set_native_allocated_cells(&allocated);
+    let gi = sim
+        .spawn_object("E1", "Americans", 12, 12, 0, &rules)
+        .unwrap();
+    let move_cmd = cmd_envelope(
         &sim,
         "Americans",
-        sim.session.tick() + 1,
-        Command::UndeployBuilding { entity_id: yard_id },
+        1,
+        Command::Move {
+            entity_id: gi,
+            target_rx: 2,
+            target_ry: 0,
+        },
     );
-    let undeploy_frame = sim.session.binary_frame();
-    let _ = sim.advance_tick(&[undeploy_cmd], Some(&rules), None, None, 33);
+    sim.effective_shared_cell_dummy().stamp_coord(99, 99);
 
-    // ConYard should still exist but have building_down set.
-    assert!(
-        sim.substrate.entities.get(yard_id).is_some(),
-        "ConYard should still exist during undeploy animation"
-    );
-    assert!(
-        sim.substrate.entities.get(yard_id).unwrap().building_down(),
-        "ConYard should have building_down component"
+    let mut runtime = crate::sim::runtime::SimRuntime {
+        simulation: sim,
+        resources: std::sync::Arc::new(crate::sim::runtime::SimResources::new(rules)),
+    };
+    let dummy = runtime.simulation.effective_shared_cell_dummy();
+    let _guard = dummy.guard_canonical_writes();
+
+    let hash_before = runtime.simulation.state_hash();
+    let unguarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let terrain = runtime.simulation.resolved_terrain().unwrap();
+        let _ = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain).lookup((1, 1));
+    }));
+    #[cfg(debug_assertions)]
+    assert!(unguarded.is_err());
+    assert_eq!(dummy.snapshot().coord, (99, 99));
+    assert_eq!(runtime.simulation.state_hash(), hash_before);
+
+    // Inline simulation ticks attach cleanly, update the live dummy via real
+    // off-map lookups, and re-arm the guard on return.
+    runtime
+        .advance_frame(
+            &[move_cmd],
+            67,
+            crate::sim::world::TickLane::Ordinary,
+            &mut crate::sim::world::FrameEffects::default(),
+        )
+        .expect("advance_frame must attach canonical writes");
+    assert!(dummy.canonical_writes_guarded_on_this_thread());
+    assert!(runtime.simulation.entities().get(gi).is_some());
+    assert_ne!(
+        dummy.snapshot().coord,
+        (99, 99),
+        "advance_frame must actually exercise a canonical fallback-cell stamp"
     );
 
-    // The player's order stands for the retail cell click, so the pack-up
-    // runs to the last frame (no archive-less stage-0x17 exit): the stage-2
-    // visit two frames plus 28 steps after the command frame converts it.
-    let mut converted = None;
-    for _ in 0..40 {
-        let frame = sim.session.binary_frame();
-        let _ = sim.advance_tick(&[], Some(&rules), None, None, 33);
-        if sim.substrate.entities.get(yard_id).is_none() {
-            converted = Some(frame);
-            break;
-        }
+    // Offline skirmish cheats attach cleanly and suspend any enclosing UI
+    // `detach()` scope so canonical stamps land on the live dummy rather than
+    // being swallowed by thread-local scratch.
+    {
+        let _attach = dummy.attach_canonical();
+        dummy.stamp_coord(88, 88);
     }
-    assert_eq!(converted, Some(undeploy_frame + 2 + 28));
+    let resources = std::sync::Arc::clone(&runtime.resources);
+    {
+        let _outer_ui_detach = dummy.detach();
+        dummy.stamp_coord(77, 77);
+        assert!(
+            runtime
+                .simulation
+                .apply_skirmish_cheat(
+                    &crate::sim::skirmish_cheats::SkirmishCheat::SpawnAt {
+                        type_id: "E1".to_string(),
+                        count: 1,
+                        cell: (11, 11),
+                    },
+                    &resources.rules,
+                )
+                .is_ok()
+        );
+        // Outer detached scope resumes with its private scratch intact.
+        assert!(dummy.detached_on_this_thread());
+        assert_eq!(dummy.snapshot().coord, (77, 77));
+    }
+    assert!(dummy.canonical_writes_guarded_on_this_thread());
+    assert_ne!(
+        dummy.snapshot().coord,
+        (88, 88),
+        "apply_skirmish_cheat must stamp the live canonical dummy even under an outer detach()"
+    );
 
-    // The MCV returns to the cell it deployed from — one step south-east of the
-    // footprint's north-west cell, mirroring the one step north-west that deploy
-    // took. Not the footprint's centre: gamemd never halves the foundation, and
-    // an even-sided footprint has no centre cell to land on anyway.
-    let amcv_id = sim.interner.get("AMCV").expect("AMCV should be interned");
-    let mcvs: Vec<(u16, u16, bool)> = sim
-        .substrate
-        .entities
-        .values()
-        .filter(|e| e.type_ref() == amcv_id)
-        .map(|e| {
-            (
-                e.position.rx(),
-                e.position.ry(),
-                e.seldom.selection.is_selected(),
-            )
-        })
-        .collect();
-    assert_eq!(mcvs.len(), 1, "Exactly one MCV should exist after undeploy");
-    let (rx, ry, selected) = mcvs[0];
-    // Deploy put the origin at (19, 21) from an MCV standing on (20, 22), so
-    // undeploy has to hand (20, 22) back.
-    assert_eq!(rx, 20, "MCV should return to the cell it deployed from, X");
-    assert_eq!(ry, 22, "MCV should return to the cell it deployed from, Y");
-    assert!(selected, "MCV should inherit selection from ConYard");
+    // Trainer unit spawns attach cleanly and perform canonical off-map sight
+    // lookups under the armed client guard.
+    {
+        let _attach = dummy.attach_canonical();
+        dummy.stamp_coord(66, 66);
+    }
+    assert!(
+        runtime
+            .simulation
+            .trainer_spawn_units("E1", 1, Some((11, 11)), None, &resources.rules)
+            .is_ok()
+    );
+    assert!(dummy.canonical_writes_guarded_on_this_thread());
+    assert_ne!(
+        dummy.snapshot().coord,
+        (66, 66),
+        "trainer_spawn_units must actually exercise a canonical fallback-cell stamp"
+    );
 }

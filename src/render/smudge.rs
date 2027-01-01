@@ -7,12 +7,11 @@
 //!
 //! Smudges are static — no animation, no remap, no facing. Multi-cell
 //! SmudgeType SHPs have a single composite frame. Native asks every occupied
-//! footprint cell to draw frame 0. On the selected coherent flat footprint with
-//! uniform Cell material, each call recenters on the same origin and repeated
-//! opaque draws are pixel-idempotent. This builder emits the origin once for
-//! positive footprints whose cell-data byte does not wrap. Per-cell material
-//! differences and partially cleared footprints remain open on that optimized
-//! path. Wrapped and nonpositive footprints retain every source-cell draw.
+//! footprint cell to draw frame 0. When the NW origin cell is still occupied
+//! and every surviving footprint cell shares the same ground elevation and
+//! cell lighting, repeated opaque draws are pixel-idempotent and collapse onto
+//! one draw after the walk-last surviving cell. Partially origin-cleared,
+//! non-uniform, wrapped, and nonpositive footprints emit per surviving cell.
 //!
 //! ## Dependency rules
 //! - Part of render/ — depends on map/, rules/, sim/.
@@ -27,10 +26,6 @@ use crate::render::palette_light::PaletteLight;
 use crate::render::terrain_instances::walk_key;
 use crate::rules::smudge_type::{SmudgeTypeDef, SmudgeTypeRegistry};
 use crate::sim::smudge_grid::{SmudgeCell, SmudgeGrid};
-
-#[cfg(all(test, tests_render_s_z))]
-#[path = "smudge_gpu_tests.rs"]
-mod gpu_tests;
 
 /// Type alias for clarity at call sites.
 ///
@@ -64,13 +59,20 @@ fn decoded_pixel_offset(definition: &SmudgeTypeDef, data: u8) -> Option<[i32; 2]
 fn recentered_art_extent(registry: &SmudgeTypeRegistry, art: ArtExtent) -> ArtExtent {
     let mut offsets = ArtExtent::default();
     for (_, definition) in registry.iter_with_id() {
-        if can_collapse_footprint(definition) {
-            continue;
-        }
-        // Cell data has only 256 states, independently of the signed type's
-        // dimensions. Use the same draw decision for these cull bounds; stock
-        // unwrapped types need no extra padding or per-cell decode.
-        for data in 1..=u8::MAX {
+        let max_data = if can_collapse_footprint(definition) {
+            let cells = (definition.width * definition.height) as usize;
+            if cells <= 1 {
+                continue;
+            }
+            (cells - 1) as u8
+        } else {
+            u8::MAX
+        };
+        // Non-collapsed multi-cell footprints (partial origin clears or cells
+        // differing in elevation/lighting) and wrapped footprints emit from
+        // their surviving non-origin cells, so the cell window must cover their
+        // recentered pixel offsets too.
+        for data in 1..=max_data {
             let Some([x, y]) = decoded_pixel_offset(definition, data) else {
                 continue;
             };
@@ -102,6 +104,7 @@ fn recentered_art_extent(registry: &SmudgeTypeRegistry, art: ArtExtent) -> ArtEx
 /// out in the tile walk's order (no Z orders smudges), each to be drawn after
 /// the tiles [`VisibleSmudges::cuts`] counts. The SHP frame is always zero;
 /// the stored cell-data byte controls only position.
+#[allow(clippy::too_many_arguments)]
 pub fn build_visible_instances(
     grid: &SmudgeGrid,
     registry: &SmudgeTypeRegistry,
@@ -114,6 +117,37 @@ pub fn build_visible_instances(
     screen_w: f32,
     screen_h: f32,
 ) -> VisibleSmudges {
+    build_visible_instances_with_smooth(
+        grid,
+        registry,
+        resolved_terrain,
+        cell_lights,
+        atlas_lookup,
+        art,
+        camera_x,
+        camera_y,
+        screen_w,
+        screen_h,
+        false,
+    )
+}
+
+/// [`build_visible_instances`] with optional smooth sub-cell lepton lightmap
+/// tagging.
+#[allow(clippy::too_many_arguments)]
+pub fn build_visible_instances_with_smooth(
+    grid: &SmudgeGrid,
+    registry: &SmudgeTypeRegistry,
+    resolved_terrain: &ResolvedTerrainGrid,
+    cell_lights: &CellLightGrid,
+    atlas_lookup: &dyn Fn(u16, u8) -> Option<TilePlacement>,
+    art: ArtExtent,
+    camera_x: f32,
+    camera_y: f32,
+    screen_w: f32,
+    screen_h: f32,
+    smooth_lighting: bool,
+) -> VisibleSmudges {
     let build = |window: CellWindow| {
         visible_instances_in(
             window,
@@ -123,6 +157,7 @@ pub fn build_visible_instances(
             cell_lights,
             atlas_lookup,
             [camera_x, camera_y, screen_w, screen_h],
+            smooth_lighting,
         )
     };
     // The cull below admits art drawn half a tile right of the source anchor,
@@ -157,6 +192,8 @@ pub struct VisibleSmudges {
     pub instances: Vec<SmudgeInstance>,
     /// Ascending.
     pub walk: Vec<u32>,
+    /// Smudge type id for each emitted instance (parallel to `instances`).
+    pub type_ids: Vec<u16>,
 }
 
 impl VisibleSmudges {
@@ -206,6 +243,87 @@ fn last_redraw_key(
     last
 }
 
+/// Whether a multi-cell footprint anchored at `(origin_x, origin_y)` still has
+/// its NW origin cell occupied and every surviving footprint cell shares the
+/// exact same ground elevation and cell lighting, making a single collapsed
+/// redraw after the walk-last cell pixel-identical to per-cell draws.
+fn smudge_palette_light(
+    cell_lights: &CellLightGrid,
+    cell: (u16, u16),
+    level: u8,
+    smooth_lighting: bool,
+) -> PaletteLight {
+    if smooth_lighting {
+        PaletteLight::cell_smooth(
+            cell_lights,
+            cell,
+            i32::from(level as i8) * 15,
+            crate::render::palette_light::SMOOTH_MODE_LIFT,
+        )
+    } else {
+        PaletteLight::cell(cell_lights, cell, false)
+    }
+}
+
+fn footprint_collapses_uniformly(
+    grid: &SmudgeGrid,
+    definition: &SmudgeTypeDef,
+    type_id: u16,
+    (origin_x, origin_y): (u16, u16),
+    resolved_terrain: &ResolvedTerrainGrid,
+    cell_lights: &CellLightGrid,
+    smooth_lighting: bool,
+) -> bool {
+    if !can_collapse_footprint(definition) {
+        return false;
+    }
+    let origin_cell = grid.cell(origin_x, origin_y);
+    if origin_cell.type_id != Some(type_id) || origin_cell.frame_offset != 0 {
+        return false;
+    }
+    if definition.width == 1 && definition.height == 1 {
+        return true;
+    }
+    let Some(origin_terrain) = resolved_terrain.cell(origin_x, origin_y) else {
+        return false;
+    };
+    let origin_light = smudge_palette_light(
+        cell_lights,
+        (origin_x, origin_y),
+        origin_terrain.level,
+        smooth_lighting,
+    );
+    for y in 0..definition.height {
+        for x in 0..definition.width {
+            let (Ok(dx), Ok(dy), Ok(data)) = (
+                u16::try_from(x),
+                u16::try_from(y),
+                u8::try_from(y * definition.width + x),
+            ) else {
+                return false;
+            };
+            let (Some(cx), Some(cy)) = (origin_x.checked_add(dx), origin_y.checked_add(dy)) else {
+                continue;
+            };
+            let cell = grid.cell(cx, cy);
+            if cell.type_id != Some(type_id) || cell.frame_offset != data {
+                continue;
+            }
+            let Some(terrain_cell) = resolved_terrain.cell(cx, cy) else {
+                return false;
+            };
+            if terrain_cell.level != origin_terrain.level
+                || smudge_palette_light(cell_lights, (cx, cy), terrain_cell.level, smooth_lighting)
+                    != origin_light
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn visible_instances_in(
     window: CellWindow,
     grid: &SmudgeGrid,
@@ -214,8 +332,9 @@ fn visible_instances_in(
     cell_lights: &CellLightGrid,
     atlas_lookup: &dyn Fn(u16, u8) -> Option<TilePlacement>,
     [camera_x, camera_y, screen_w, screen_h]: [f32; 4],
+    smooth_lighting: bool,
 ) -> VisibleSmudges {
-    let mut instances: Vec<(u32, SmudgeInstance)> = Vec::with_capacity(64);
+    let mut instances: Vec<(u32, u16, SmudgeInstance)> = Vec::with_capacity(64);
     let view_right: f32 = camera_x + screen_w;
     let view_bottom: f32 = camera_y + screen_h;
     // The whole window is exactly `iter_occupied`.
@@ -240,14 +359,49 @@ fn visible_instances_in(
         let Some(definition) = registry.get(type_id) else {
             continue;
         };
-        // Keep the established coherent, flat, uniform-material optimization
-        // only when data has not wrapped. In wrapped footprints, a decoded
-        // anchor need not have any data0 source. Unequal material and partial
-        // clears on the collapsed path remain outside its proven coverage.
-        let collapsed = can_collapse_footprint(definition);
-        if collapsed && cell.frame_offset != 0 {
-            continue;
-        }
+        // Collapse a multi-cell footprint onto its NW origin only when the NW
+        // cell is present and every surviving footprint cell shares the same
+        // elevation and cell lighting. Otherwise emit per occupied cell so
+        // partial origin clears stay visible and lighting/elevation differences
+        // follow the tile-walk order.
+        let collapsed = if !can_collapse_footprint(definition) {
+            false
+        } else if cell.frame_offset == 0 {
+            footprint_collapses_uniformly(
+                grid,
+                definition,
+                type_id,
+                (rx, ry),
+                resolved_terrain,
+                cell_lights,
+                smooth_lighting,
+            )
+        } else if i32::from(cell.frame_offset) < definition.width * definition.height {
+            let origin = definition
+                .encoded_cell_offset(cell.frame_offset)
+                .and_then(|(dx, dy)| {
+                    Some((
+                        rx.checked_sub(u16::try_from(dx).ok()?)?,
+                        ry.checked_sub(u16::try_from(dy).ok()?)?,
+                    ))
+                });
+            if origin.is_some_and(|origin| {
+                footprint_collapses_uniformly(
+                    grid,
+                    definition,
+                    type_id,
+                    origin,
+                    resolved_terrain,
+                    cell_lights,
+                    smooth_lighting,
+                )
+            }) {
+                continue;
+            }
+            false
+        } else {
+            false
+        };
         let Some(terrain_cell) = resolved_terrain.cell(rx, ry) else {
             continue;
         };
@@ -279,6 +433,7 @@ fn visible_instances_in(
         let walk = last_redraw_key(grid, definition, type_id, (rx, ry), collapsed);
         instances.push((
             walk,
+            type_id,
             SmudgeInstance {
                 position: [draw_x, draw_y],
                 size: placement.pixel_size,
@@ -287,15 +442,31 @@ fn visible_instances_in(
                 depth: SMUDGE_DEPTH,
                 tint: [1.0, 1.0, 1.0],
                 alpha: 1.0,
-                palette_light: PaletteLight::cell(cell_lights, (rx, ry), false),
+                palette_light: smudge_palette_light(
+                    cell_lights,
+                    (rx, ry),
+                    terrain_cell.level,
+                    smooth_lighting,
+                ),
                 ..Default::default()
             },
         ));
     }
     // Each cell holds one smudge, so the keys are unique.
-    instances.sort_unstable_by_key(|&(key, _)| key);
-    let (walk, instances) = instances.into_iter().unzip();
-    VisibleSmudges { instances, walk }
+    instances.sort_unstable_by_key(|&(key, _, _)| key);
+    let mut walk = Vec::with_capacity(instances.len());
+    let mut type_ids = Vec::with_capacity(instances.len());
+    let mut out = Vec::with_capacity(instances.len());
+    for (k, tid, inst) in instances {
+        walk.push(k);
+        type_ids.push(tid);
+        out.push(inst);
+    }
+    VisibleSmudges {
+        instances: out,
+        walk,
+        type_ids,
+    }
 }
 
 #[cfg(all(test, tests_render_s_z))]
@@ -428,5 +599,135 @@ mod tests {
         // A cleared last cell hands the redraw to the next walk-last one.
         grid.test_force_set(11, 11, SmudgeCell::default());
         assert_eq!(build(&grid).walk, [walk_key(11, 10)]);
+    }
+
+    #[test]
+    fn partial_origin_clear_and_non_uniform_lighting_emit_per_surviving_cell() {
+        let registry = SmudgeTypeRegistry::from_rules_ini(&IniFile::from_str(
+            "[SmudgeTypes]\n0=CR1\n[CR1]\nWidth=2\nHeight=2\n",
+        ));
+        let terrain = crate::map::resolved_terrain::test_grid(
+            30,
+            30,
+            crate::map::resolved_terrain::test_smudge_cell,
+        );
+        let mut grid = SmudgeGrid::new(30, 30);
+        for (data, (rx, ry)) in [(10, 10), (11, 10), (10, 11), (11, 11)]
+            .into_iter()
+            .enumerate()
+        {
+            grid.test_force_set(
+                rx,
+                ry,
+                SmudgeCell {
+                    type_id: Some(0),
+                    frame_offset: data as u8,
+                },
+            );
+        }
+        let placement = TilePlacement {
+            uv_origin: [0.0; 2],
+            uv_size: [1.0; 2],
+            pixel_size: [120.0, 60.0],
+            draw_offset: [-60.0, -30.0],
+        };
+        let art = ArtExtent {
+            left: -60.0,
+            top: -30.0,
+            right: 60.0,
+            bottom: 30.0,
+        };
+        // Non-uniform cell lighting across the footprint must not collapse onto
+        // the NW cell; the walk-last SE cell must draw last with its own light.
+        let mut lights = CellLightGrid::new();
+        lights.insert_profiled_light((11, 11), [1.0, 1.0, 1.0], 2.0);
+        let lit = build_visible_instances(
+            &grid,
+            &registry,
+            &terrain,
+            &lights,
+            &|_, _| Some(placement),
+            art,
+            -400.0,
+            0.0,
+            800.0,
+            600.0,
+        );
+        assert_eq!(lit.instances.len(), 4);
+        assert_eq!(*lit.walk.last().unwrap(), walk_key(11, 11));
+        assert_eq!(
+            lit.instances.last().unwrap().palette_light,
+            PaletteLight::cell(&lights, (11, 11), false)
+        );
+        assert_ne!(
+            lit.instances.last().unwrap().palette_light,
+            PaletteLight::cell(&lights, (10, 10), false)
+        );
+
+        // Clearing only the NW origin cell must leave surviving sibling cells visible.
+        grid.test_force_set(10, 10, SmudgeCell::default());
+        let partial = build_visible_instances(
+            &grid,
+            &registry,
+            &terrain,
+            &CellLightGrid::new(),
+            &|_, _| Some(placement),
+            art,
+            -400.0,
+            0.0,
+            800.0,
+            600.0,
+        );
+        assert_eq!(partial.instances.len(), 3);
+        assert_eq!(*partial.walk.last().unwrap(), walk_key(11, 11));
+
+        // Tight viewport around the recentered anchor verifies CellWindow::Bands
+        // matches CellWindow::Whole even when surviving non-origin cells sit
+        // outside the unexpanded origin window.
+        let (ax, ay) = iso_to_screen(10, 10, 0);
+        let tight = build_visible_instances(
+            &grid,
+            &registry,
+            &terrain,
+            &CellLightGrid::new(),
+            &|_, _| Some(placement),
+            art,
+            ax - 10.0,
+            ay - 10.0,
+            40.0,
+            40.0,
+        );
+        assert_eq!(tight.instances.len(), 3);
+
+        // An out-of-footprint frame_offset byte (>= width * height) adjacent to
+        // a uniform footprint must never be swallowed by that footprint's collapse.
+        grid.test_force_set(
+            10,
+            10,
+            SmudgeCell {
+                type_id: Some(0),
+                frame_offset: 0,
+            },
+        );
+        grid.test_force_set(
+            10,
+            12,
+            SmudgeCell {
+                type_id: Some(0),
+                frame_offset: 4,
+            },
+        );
+        let with_extra = visible_instances_in(
+            CellWindow::Whole,
+            &grid,
+            &registry,
+            &terrain,
+            &CellLightGrid::new(),
+            &|_, _| Some(placement),
+            [-400.0, 0.0, 800.0, 600.0],
+            false,
+        );
+        assert_eq!(with_extra.instances.len(), 2);
+        assert_eq!(with_extra.walk, [walk_key(10, 12), walk_key(11, 11)]);
     }
 }

@@ -1,53 +1,85 @@
-//! In-game menu input. Native callback4F11B0 owns the commands of B5, BBA and
-//! FF; rendering and hit-testing share the loaded side-art geometry
-//! (72FC60,60B000,60B350,60B7A0).
+//! In-game pause menu input, Options page lifecycle, multiplayer shared-pause
+//! controls, and online trackbar events (`Layer::Menus`).
 
-use crate::app::match_runtime::session::{PauseEventLimiters, SessionMode, WallBucketTimer};
+use crate::app::PlatformState;
+use crate::app::audio_runtime::AppAudioRuntime;
+use crate::app::diagnostics::performance_overlay::PerformanceOverlay;
+use crate::app::diagnostics::state::DiagnosticsState;
+use crate::app::input::commands::CommandBus;
+use crate::app::input::in_game_shell_layout;
+use crate::app::input::menus_state::MatchMenusState;
+use crate::app::input::messages::MessageCtx;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_diagnostics::MatchDiagnosticsState;
+use crate::app::match_runtime::scenario_pause::{held_session_mode, multiplayer_pause_reached};
+use crate::app::match_runtime::session::{
+    MatchSession, PauseEventLimiters, SessionMode, WallBucketTimer,
+};
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::persistence::options::launcher::{
+    launcher_options_from_state, launcher_options_labels,
+};
 use crate::app::persistence::options_profile::RetailOptionsProfile;
-use crate::app::{App, AppState};
+use crate::app::presentation::state::MatchPresentationState;
+use crate::app::presentation::world::{PresentationFrontend, PresentationMatchMut};
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::shell_route::ShellRoute;
+use crate::app::state::PlatformWindow;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::{UiSound, UiSounds, play_ui_sounds};
+use crate::net::live_commands::{LiveCommandSession, MultiplayerPauseStatus};
+use crate::rules::ruleset::RuleSet;
+use crate::ui::game_screen::GameScreen;
 use crate::ui::main_menu_dialogs::OptionsDialogState;
-use crate::ui::main_menu_dialogs::options::shell::{IN_GAME_KEYBOARD_HELP, LauncherOptionsLayout};
+use crate::ui::main_menu_dialogs::options::shell::LauncherOptionsLayout;
 use crate::ui::main_menu_dialogs::options::{
     Category, LauncherCheckboxId, LauncherOptionsEvent, LauncherOptionsPacked,
     LauncherParentResult, LauncherTrackbarId,
 };
 use crate::ui::pause_menu::InGameMenuState;
-use crate::ui::shell::page::PageEvent;
+use crate::ui::shell::in_game_options_state::InGameOptionsState;
+use crate::ui::shell::page::{PageCue, PageEvent};
 use crate::ui::shell::pause_menu::{
-    self, InternetSlider, PauseMenuButton, PauseMenuButtonState, PauseMenuLayout,
-    PauseMenuTemplate, pause_menu_layout,
+    self, InternetSlider, PauseMenuButton, PauseMenuButtonState, PauseMenuButtonStates,
+    PauseMenuLayout, PauseMenuTemplate, pause_menu_layout,
 };
 use crate::ui::skirmish_shell::SavedSeedMode;
 
-/// FF's two trackbars' positions as the dialog holds them between init and
-/// Resume; the trackbars report each move here.
+/// Online in-game menu trackbar positions held between open and Resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct InternetPauseControls {
+pub struct InternetPauseControls {
     /// Trackbar values in [`InternetSlider`] order.
-    pub(crate) positions: [i32; 2],
+    pub positions: [i32; 2],
+    /// The match may change while this local menu is open. Resume only
+    /// sends changes the player made on the Internet controls.
+    opened: [i32; 2],
 }
 
 impl InternetPauseControls {
-    /// Init4F1720: `TBM_SETRANGE` then `TBM_SETPOS` with `3 - LatencyFudge`
-    /// and `6 - GameSpeed`.
-    pub(crate) fn open(latency_fudge: i32, game_speed: i32) -> Self {
+    /// Initialize connection and speed trackbars from live match values.
+    pub fn open(latency_fudge: i32, game_speed: i32) -> Self {
+        let positions = [
+            InternetSlider::Connection.range().set_up(3 - latency_fudge),
+            InternetSlider::Speed.range().set_up(
+                crate::ui::shell::game_speed::SpeedContext::Network.visual_position(game_speed),
+            ),
+        ];
         Self {
-            positions: [
-                InternetSlider::Connection.range().set_up(3 - latency_fudge),
-                InternetSlider::Speed.range().set_up(
-                    crate::ui::shell::game_speed::SpeedContext::Network.visual_position(game_speed),
-                ),
-            ],
+            positions,
+            opened: positions,
         }
     }
 
-    /// The right static's text: the CSF label for the current position.
-    pub(crate) fn value_caption(&self, slider: InternetSlider) -> (&'static str, &'static str) {
+    fn moved(&self, slider: InternetSlider) -> bool {
+        self.positions[slider as usize] != self.opened[slider as usize]
+    }
+
+    /// Label key and fallback for the slider's right-hand value readout.
+    pub fn value_caption(&self, slider: InternetSlider) -> (&'static str, &'static str) {
         slider.value_caption(self.positions[slider as usize])
     }
 
-    /// Store a pointer-selected position; a change is the trackbar's
-    /// position notification (61E609..61E6DD).
     fn set(&mut self, slider: InternetSlider, position: i32) -> bool {
         let stored = &mut self.positions[slider as usize];
         if *stored == position {
@@ -58,61 +90,105 @@ impl InternetPauseControls {
     }
 }
 
-/// VERA's Options pages on the in-game menu: the main menu's dialog, built
-/// again from the profile each time the menu opens and committed when it
-/// closes. Sound and Keyboard change some of the same values between those
-/// moments, so neither copy outlives the other's turn.
-///
-/// The page the menu opens on is Game Controls: gamemd's `0xBBB` settings and
-/// the three volumes of its Sound child, with the template's own Game
-/// Controls button as its tab. gamemd opens BBB as a dialog of its own from
-/// that button (4F11B0 writes state 5). Its Options button shows the main
-/// menu's pages with their own column.
+/// Options pages embedded on the in-game menu, rebuilt from the profile on open
+/// and committed on close.
 #[derive(Debug)]
-pub(crate) struct InGameOptionsPage {
-    pub(crate) dialog: OptionsDialogState,
-    /// What the controls showed at open: only one the player moves writes.
+pub struct InGameOptionsPage {
+    pub dialog: OptionsDialogState,
+    /// Control snapshot at open: only controls moved by the player commit.
     opened: LauncherOptionsPacked,
-    /// The profile at open, which the page's live changes write to.
+    /// Profile snapshot at open, compared against live writes on close.
     opened_profile: RetailOptionsProfile,
-    /// Whether BBB's init shows the Game Speed row
-    /// (`in_game_options::on_open`), and where its slider stood at open.
+    /// Whether the Game Speed row was visible at open, and its initial position.
     game_speed_shown: bool,
     opened_speed_position: u8,
 }
 
 impl InGameOptionsPage {
-    /// Nothing moved since the menu opened, so closing it leaves VERA.INI as
-    /// it is.
     fn untouched(&self, profile: &RetailOptionsProfile) -> bool {
         self.dialog.pack() == self.opened && *profile == self.opened_profile
     }
 
-    /// The Game Speed position the player moved the slider to, if they did.
     fn moved_speed_position(&self) -> Option<u8> {
         let position = self.dialog.trackbar_position(LauncherTrackbarId::GameSpeed);
         (self.game_speed_shown && position != self.opened_speed_position).then_some(position)
     }
 }
 
-/// Fit the match to changed display choices, as a window resize does: the
-/// zoom pass, then the sidebar laid out again for the new frame.
-fn refit_match(state: &mut AppState) {
-    App::sync_zoom_pass(state);
-    crate::app::presentation::sidebar_render::refresh_sidebar_projection(state);
+/// Drained output from the embedded in-game Options page for the host shell to apply.
+#[derive(Debug)]
+pub struct OptionsPageOutput {
+    pub cues: Vec<PageCue>,
+    pub events: Vec<LauncherOptionsEvent>,
+    pub refit: bool,
+    pub child: Option<InGameMenuState>,
+    pub edit_layout: bool,
 }
 
-/// The template the open in-game menu was created from.
-pub(crate) fn current_template(state: &AppState) -> PauseMenuTemplate {
-    state.match_state.match_presentation.pause_menu_template
+impl OptionsPageOutput {
+    /// Whether executing this output closes the in-game Options page.
+    pub fn closes_page(&self) -> bool {
+        self.child.is_some() || self.edit_layout
+    }
 }
 
-/// `0x004F10E1..0x004F1130` for the running session.
-fn select_template(state: &AppState) -> PauseMenuTemplate {
-    let mode = state.match_state.session_mode();
-    let local_defeated = state
-        .match_state
-        .sim_runtime
+/// Menu transition requested by activating a pause-menu button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseMenuAction {
+    Resume,
+    ToggleCheatMenu,
+    OpenViewerGifts,
+    AbortConfirm,
+    OpenSurrender,
+    OpenSavedGame(SavedSeedMode),
+    OpenControls,
+}
+
+/// Host effects emitted by one pointer message on the in-game pause menu.
+#[derive(Debug, Default)]
+pub struct PauseMenuPointerEffects {
+    pub options: Option<OptionsPageOutput>,
+    pub menu_action: Option<PauseMenuAction>,
+}
+
+/// Fit the match frame and sidebar projection to updated display options.
+pub fn refit_match(
+    platform: &PlatformState,
+    renderer: &mut RendererState,
+    diag: &DiagnosticsState,
+    frontend_view: PresentationFrontend<'_>,
+    match_mut: &mut PresentationMatchMut<'_>,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+) {
+    crate::app::renderer_state::sync_zoom_pass(platform, renderer, settings);
+    crate::app::presentation::sidebar_render::refresh_sidebar_projection(
+        platform,
+        renderer,
+        diag,
+        frontend_view,
+        match_mut,
+        rules_source,
+        shell_rules,
+        process_assets,
+        strings,
+        audio,
+        settings,
+    );
+}
+
+/// The template selected when the open in-game menu was created.
+pub fn current_template(menus: &MatchMenusState) -> PauseMenuTemplate {
+    menus.pause_menu_template()
+}
+
+fn select_template(session: &MatchSession, sim_runtime: &SimHost) -> PauseMenuTemplate {
+    let mode = held_session_mode(session, sim_runtime.runtime().map(|rt| rt.simulation.session()));
+    let local_defeated = sim_runtime
         .runtime()
         .is_some_and(|runtime| runtime.simulation.local_player_defeated());
     PauseMenuTemplate::select(
@@ -122,74 +198,113 @@ fn select_template(state: &AppState) -> PauseMenuTemplate {
     )
 }
 
-pub(crate) fn current_layout(state: &AppState) -> Option<PauseMenuLayout> {
-    let shell = crate::app::frontend::skirmish_shell_render::current_in_game_shell_layout(state)?;
+pub fn current_layout(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    sim_runtime: &SimHost,
+    presentation: &MatchPresentationState,
+    live_network: Option<&LiveCommandSession>,
+    menus: &MatchMenusState,
+    rules: Option<&RuleSet>,
+    settings: &RetailOptionsProfile,
+) -> Option<PauseMenuLayout> {
+    let shell = in_game_shell_layout::current_in_game_shell_layout(
+        platform,
+        renderer,
+        screen,
+        sim_runtime,
+        presentation,
+        menus,
+        rules,
+        settings,
+    )?;
     let mut layout = pause_menu_layout(
         shell.width,
         shell.height,
         shell.layout,
         shell.button_size,
-        current_template(state),
+        current_template(menus),
     );
-    if multiplayer_control(state).is_some() {
+    let category = menus.options_page().map(|page| page.dialog.category());
+    if category.is_some() {
+        layout.show_options_column();
+    } else if live_network.is_none() {
+        layout.enable_offline_buttons(
+            menus.pause_cheat_menu().is_some(),
+            menus.pause_menu_viewer_gifts(),
+        );
+    } else if multiplayer_control(sim_runtime, live_network).is_some() {
         layout.enable_shared_pause();
     }
-    let category = state
-        .match_state
-        .match_presentation
-        .options_page
-        .as_ref()
-        .map(|page| page.dialog.category());
-    // Game Controls has Options under it; the other pages have the main
-    // menu's column in place of the menu's buttons.
-    match category {
-        Some(Category::GameControls) | None => layout.add_options_button(),
-        Some(_) => layout.show_options_column(),
-    }
-    // FF's group heads the Game Options page and has no place on the others.
-    match category {
-        Some(Category::Gameplay) => layout.raise_internet_group(),
-        Some(_) => layout.internet = None,
-        None => {}
+    if category == Some(Category::Gameplay) && !relay_match_speed(live_network) {
+        layout.raise_internet_group();
+    } else {
+        layout.internet = None;
     }
     Some(layout)
 }
 
-/// The Options page showing on the open in-game menu, in the shell's pixels.
-pub(crate) fn options_page_layout(state: &AppState) -> Option<LauncherOptionsLayout> {
-    let page = state.match_state.match_presentation.options_page.as_ref()?;
-    let shell = crate::app::frontend::skirmish_shell_render::current_in_game_shell_layout(state)?;
-    let battle = App::match_zoom_geometry(state);
-    let menu = current_layout(state)?;
+/// Layout for the Options page displayed inside the open in-game menu.
+pub fn options_page_layout(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    sim_runtime: &SimHost,
+    presentation: &MatchPresentationState,
+    live_network: Option<&LiveCommandSession>,
+    menus: &MatchMenusState,
+    rules: Option<&RuleSet>,
+    settings: &RetailOptionsProfile,
+) -> Option<LauncherOptionsLayout> {
+    let page = menus.options_page()?;
+    let shell = in_game_shell_layout::current_in_game_shell_layout(
+        platform,
+        renderer,
+        screen,
+        sim_runtime,
+        presentation,
+        menus,
+        rules,
+        settings,
+    )?;
+    let battle = crate::app::renderer_state::match_zoom_geometry(platform, &renderer.gpu, settings);
+    let menu = current_layout(
+        platform,
+        renderer,
+        screen,
+        sim_runtime,
+        presentation,
+        live_network,
+        menus,
+        rules,
+        settings,
+    )?;
+    let has_internet_controls =
+        menu.template == PauseMenuTemplate::Internet && !relay_match_speed(live_network);
     Some(
-        LauncherOptionsLayout::in_game(
+        LauncherOptionsLayout::in_game_with_plan(
             (shell.width, shell.height),
             menu.page_column(),
             page.dialog.category(),
-            current_template(state) == PauseMenuTemplate::Internet,
+            menu.template,
+            menu.internet.is_some() || has_internet_controls,
             page.game_speed_shown,
-            menu.button(PauseMenuButton::Keyboard).is_none(),
-            (
-                state.renderer.gpu.config.width,
-                state.renderer.gpu.config.height,
-            ),
+            (renderer.gpu.config().width, renderer.gpu.config().height),
+            page.dialog.menu_plan(),
         )
-        .with_battle_frame((battle.src_width, battle.src_height)),
+        .with_battle_frame((battle.src_width, battle.src_height))
+        .with_screen_density(platform.window.scale_factor()),
     )
 }
 
-/// What the page's controls did takes effect through the main menu's own
-/// path. A match has to be fitted to a new frame as a window resize does.
-fn run_options_page(state: &mut AppState) {
-    let Some(page) = state.match_state.match_presentation.options_page.as_mut() else {
-        return;
-    };
+/// Drain pending events from the embedded in-game Options page into plain data.
+fn drain_options_page(menus: &mut MatchMenusState) -> Option<OptionsPageOutput> {
+    let page = menus.options_page_mut()?;
     let output = page.dialog.drain_output();
     let edit_layout = output
         .events
         .contains(&LauncherOptionsEvent::EditLayoutRequested);
-    // The Options column's Keyboard is the main menu's own button, whose
-    // parent result opens the in-game key page here.
     let child = output
         .events
         .iter()
@@ -198,60 +313,90 @@ fn run_options_page(state: &mut AppState) {
             LauncherOptionsEvent::InGameSoundRequested => Some(InGameMenuState::Sound),
             _ => None,
         })
-        .or((output.result == Some(LauncherParentResult::Keyboard))
-            .then_some(InGameMenuState::Keyboard));
+        .or((output.result == Some(LauncherParentResult::Back)).then_some(InGameMenuState::Menu));
     let refit = output.events.iter().any(|event| {
         matches!(
             event,
             LauncherOptionsEvent::ZoomSelected(_)
                 | LauncherOptionsEvent::SidebarSelected(_)
                 | LauncherOptionsEvent::SidebarColumnsSelected(_)
+                | LauncherOptionsEvent::LeftSupportPowerLayoutSelected(_)
+                | LauncherOptionsEvent::LeftSupportPowerScaleSelected(_)
                 | LauncherOptionsEvent::Toggled(
                     LauncherCheckboxId::OriginalShape
                         | LauncherCheckboxId::HdRadar
-                        | LauncherCheckboxId::SmoothSidebar,
+                        | LauncherCheckboxId::ExperimentalMaster
+                        | LauncherCheckboxId::SidebarSixTabs
+                        | LauncherCheckboxId::LeftSupportPowerBar
+                        | LauncherCheckboxId::LeftSupportPowerNumbers,
                     _
                 )
         )
     });
-    let language = App::run_launcher_options_events(state, output.cues, output.events);
-    if refit {
-        refit_match(state);
-    }
-    if language {
-        let labels = App::launcher_options_labels(state);
-        if let Some(page) = state.match_state.match_presentation.options_page.as_mut() {
-            page.dialog.set_labels(labels);
-        }
-    }
-    // BBB's 0x52C and 0x52D: the dialogs open over the menu, which closes
-    // and commits its page on the way, and come back to it.
-    match child {
-        Some(InGameMenuState::Keyboard) => crate::app::input::keyboard::open(
-            state,
-            crate::ui::shell::keyboard::KeyboardParent::GameControls,
-        ),
-        Some(InGameMenuState::Sound) => crate::app::input::sound::open(state),
-        _ => {}
-    }
-    // The match ignores the mouse while the menu is open, so Edit Layout
-    // closes it as Resume does before the mode takes the mouse.
-    if edit_layout {
-        activate(state, PauseMenuButton::Resume);
-        crate::app::input::layout_edit::start(state);
+    Some(OptionsPageOutput {
+        cues: output.cues,
+        events: output.events,
+        refit,
+        child,
+        edit_layout,
+    })
+}
+
+/// Re-resolve captions on the embedded in-game Options page after a language change.
+pub fn refresh_options_page_after_language(
+    in_game_options: &InGameOptionsState,
+    menus: &mut MatchMenusState,
+    shell_route: ShellRoute,
+    strings: &Strings,
+) {
+    let labels = launcher_options_labels(shell_route, strings);
+    let choices = crate::i18n::choices();
+    let selected = crate::i18n::selected_language();
+    if let Some(page) = menus.options_page_mut() {
+        page.dialog.set_labels(labels);
+        page.dialog.set_languages(choices, selected);
+        refresh_in_game_options_labels(in_game_options, &mut page.dialog, strings);
     }
 }
 
-/// The pointer over the Options page: `pressed` is the left button's new
-/// state, `None` a move. True when the menu's other controls don't get to see
-/// it: an open list or a held slider has the pointer, or the page has gone.
-fn options_page_pointer(state: &mut AppState, pressed: Option<bool>) -> bool {
-    let Some(layout) = options_page_layout(state) else {
-        return false;
+/// Route a pointer message over the embedded Options page, returning
+/// `(swallow_for_menu, drained_output)`.
+fn options_page_pointer(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    presentation: &MatchPresentationState,
+    live_network: Option<&LiveCommandSession>,
+    menus: &mut MatchMenusState,
+    rules: Option<&RuleSet>,
+    settings: &RetailOptionsProfile,
+    pressed: Option<bool>,
+) -> (bool, Option<OptionsPageOutput>) {
+    let Some(layout) = options_page_layout(
+        platform,
+        renderer,
+        screen,
+        sim_runtime,
+        presentation,
+        live_network,
+        menus,
+        rules,
+        settings,
+    ) else {
+        return (false, None);
     };
-    let (x, y) = crate::app::frontend::skirmish_shell_render::in_game_shell_cursor(state);
-    let Some(page) = state.match_state.match_presentation.options_page.as_mut() else {
-        return false;
+    let (x, y) = in_game_shell_layout::in_game_shell_cursor(
+        platform,
+        renderer,
+        screen,
+        input,
+        presentation,
+        settings,
+    );
+    let Some(page) = menus.options_page_mut() else {
+        return (false, None);
     };
     let was_taken = page.dialog.shell_pointer_taken();
     match pressed {
@@ -259,14 +404,14 @@ fn options_page_pointer(state: &mut AppState, pressed: Option<bool>) -> bool {
         Some(false) => page.dialog.shell_mouse_up(x, y, &layout),
         None => page.dialog.shell_mouse_move(x, y, &layout),
     }
-    run_options_page(state);
-    was_taken || state.match_state.match_presentation.options_page.is_none()
+    let output = drain_options_page(menus);
+    let closes = output.as_ref().is_some_and(OptionsPageOutput::closes_page);
+    (was_taken || closes, output)
 }
 
-/// Esc on a page of the Options column goes back to Game Controls and the
-/// menu's own buttons, as the column's Back does. False on Game Controls.
-pub(crate) fn back_from_options(state: &mut AppState) -> bool {
-    let Some(page) = state.match_state.match_presentation.options_page.as_mut() else {
+/// Escape on a secondary Options column page returns to Game Controls.
+pub fn back_from_options(menus: &mut MatchMenusState) -> bool {
+    let Some(page) = menus.options_page_mut() else {
         return false;
     };
     if page.dialog.category() == Category::GameControls {
@@ -276,32 +421,26 @@ pub(crate) fn back_from_options(state: &mut AppState) -> bool {
     true
 }
 
-/// Esc closes the page's open list before anything else hears it.
-pub(crate) fn close_options_list(state: &mut AppState) -> bool {
-    let closed = state
-        .match_state
-        .match_presentation
-        .options_page
-        .as_mut()
+/// Escape closes an open dropdown list on the Options page before anything else
+/// sees it, returning the drained output when a list was closed.
+pub fn close_options_list(menus: &mut MatchMenusState) -> Option<OptionsPageOutput> {
+    let closed = menus
+        .options_page_mut()
         .is_some_and(|page| page.dialog.shell_close_list());
-    if closed {
-        run_options_page(state);
-    }
-    closed
+    closed.then(|| drain_options_page(menus)).flatten()
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct MultiplayerPauseControl {
-    /// [`crate::i18n`] labels, resolved where they are drawn.
-    pub(crate) caption: &'static str,
-    pub(crate) enabled: bool,
-    /// The pause's notice, a message row while it lasts
-    /// (`messages::show_status_notices`).
-    pub(crate) status: Option<&'static str>,
+pub struct MultiplayerPauseControl {
+    /// Localized i18n label key for the shared pause button.
+    pub caption: &'static str,
+    pub enabled: bool,
+    /// Optional status notice key shown while the shared pause is active/pending.
+    pub status: Option<&'static str>,
 }
 
 fn multiplayer_control_for(
-    pause: crate::net::live_commands::MultiplayerPauseStatus,
+    pause: MultiplayerPauseStatus,
     stopped_here: bool,
 ) -> Option<MultiplayerPauseControl> {
     pause.available.then(|| {
@@ -326,53 +465,87 @@ fn multiplayer_control_for(
     })
 }
 
-pub(crate) fn multiplayer_control(state: &AppState) -> Option<MultiplayerPauseControl> {
-    let pause = state
-        .match_state
-        .live_network
-        .as_ref()?
-        .multiplayer_pause()?;
-    multiplayer_control_for(pause, state.match_state.multiplayer_paused())
+fn multiplayer_paused(sim_runtime: &SimHost, live_network: Option<&LiveCommandSession>) -> bool {
+    live_network
+        .and_then(|live| live.multiplayer_pause())
+        .zip(sim_runtime.runtime())
+        .is_some_and(|(pause, runtime)| {
+            multiplayer_pause_reached(
+                pause,
+                runtime.simulation.session().binary_frame(),
+                runtime.simulation.pending_network_wait(),
+            )
+        })
 }
 
-/// The explicit relay action is serviced without simulation ticks. Repeats
-/// while awaiting confirmation are consumed, never queued as toggles.
-pub(crate) fn toggle_multiplayer_pause(state: &mut AppState) -> bool {
-    let Some(control) = multiplayer_control(state) else {
+pub fn multiplayer_control(
+    sim_runtime: &SimHost,
+    live_network: Option<&LiveCommandSession>,
+) -> Option<MultiplayerPauseControl> {
+    let pause = live_network?.multiplayer_pause()?;
+    multiplayer_control_for(pause, multiplayer_paused(sim_runtime, live_network))
+}
+
+fn multiplayer_status_notice_for(
+    pause: MultiplayerPauseStatus,
+    stopped_here: bool,
+) -> Option<&'static str> {
+    if pause.available {
+        return multiplayer_control_for(pause, stopped_here).and_then(|control| control.status);
+    }
+    pause.paused.then_some(if stopped_here {
+        "VERA:PausedForAllPlayers"
+    } else {
+        "VERA:FinishingPause"
+    })
+}
+
+/// Passive HUD notice key for the shared pause banner. Unlike
+/// [`multiplayer_control`], live watchers still see stream pause notices even
+/// though they cannot request pause or resume.
+pub fn multiplayer_status_notice(
+    sim_runtime: &SimHost,
+    live_network: Option<&LiveCommandSession>,
+) -> Option<&'static str> {
+    let pause = live_network?.multiplayer_pause()?;
+    multiplayer_status_notice_for(pause, multiplayer_paused(sim_runtime, live_network))
+}
+
+/// Toggle the explicit relay shared pause; repeats while awaiting confirmation
+/// are consumed without queueing a second toggle.
+pub fn toggle_multiplayer_pause(
+    window: &PlatformWindow,
+    sim_runtime: &SimHost,
+    live_network: &mut Option<LiveCommandSession>,
+    match_ending: bool,
+) -> bool {
+    let Some(control) = multiplayer_control(sim_runtime, live_network.as_ref()) else {
         return false;
     };
     if control.enabled
-        && let Some(pause) = live_pause(state)
+        && let Some(pause) = live_network.as_ref().and_then(|live| live.multiplayer_pause())
     {
-        request_multiplayer_pause(state, !pause.paused);
+        request_multiplayer_pause(window, live_network, match_ending, !pause.paused);
     }
     true
 }
 
-fn live_pause(state: &AppState) -> Option<crate::net::live_commands::MultiplayerPauseStatus> {
-    state.match_state.live_network.as_ref()?.multiplayer_pause()
-}
-
-/// Asks the relay to pause or resume, unless the match is ending. True when
-/// the request went out.
-fn request_multiplayer_pause(state: &mut AppState, paused: bool) -> bool {
-    let sent = state.match_state.scenario_exit.is_none()
-        && state.match_state.scenario_outcome.is_none()
-        && state
-            .match_state
-            .live_network
+fn request_multiplayer_pause(
+    window: &PlatformWindow,
+    live_network: &mut Option<LiveCommandSession>,
+    match_ending: bool,
+    paused: bool,
+) -> bool {
+    let sent = !match_ending
+        && live_network
             .as_mut()
             .is_some_and(|live| live.request_multiplayer_pause(paused));
     if sent {
-        state.platform.window.request_redraw();
+        window.request_redraw();
     }
     sent
 }
 
-/// What a `/pause` (`want`) or `/resume` chat line does with the shared
-/// pause `control`: whether to ask the relay, and the [`crate::i18n`] label
-/// that answers the player. A match without the shared pause says so; a
-/// pause that is already there or on its way shows its status instead.
 fn chat_command_for(
     control: Option<MultiplayerPauseControl>,
     paused: bool,
@@ -386,176 +559,418 @@ fn chat_command_for(
     }
 }
 
-/// VERA: `/pause` and `/resume` typed in match chat (`input::chat`) ask for
-/// the Pause key's shared pause and answer with a message row.
-pub(crate) fn chat_command(state: &mut AppState, want: bool) {
-    let paused = live_pause(state).is_some_and(|pause| pause.paused);
-    let (ask, answer) = chat_command_for(multiplayer_control(state), paused, want);
+/// Handle `/pause` (`want = true`) and `/resume` (`want = false`) chat commands.
+pub fn chat_command(
+    window: &PlatformWindow,
+    sim_runtime: &SimHost,
+    live_network: &mut Option<LiveCommandSession>,
+    match_ending: bool,
+    mut message_ctx: MessageCtx<'_>,
+    sounds: &mut UiSounds,
+    want: bool,
+) {
+    let paused = live_network
+        .as_ref()
+        .and_then(|live| live.multiplayer_pause())
+        .is_some_and(|pause| pause.paused);
+    let (ask, answer) = chat_command_for(
+        multiplayer_control(sim_runtime, live_network.as_ref()),
+        paused,
+        want,
+    );
     if let Some(label) = answer
-        && (!ask || request_multiplayer_pause(state, want))
+        && (!ask || request_multiplayer_pause(window, live_network, match_ending, want))
     {
-        crate::app::input::messages::post_chat_command_answer(state, &crate::i18n::tr(label));
+        crate::app::input::messages::post_chat_command_answer(
+            &mut message_ctx,
+            sounds,
+            &crate::i18n::tr(label),
+        );
     }
 }
 
-/// The applied GameSpeed FF's init (4F1720) reads; a queued speed event
-/// changes it only when it executes.
-fn current_game_speed(state: &AppState) -> i32 {
-    state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map_or(0, |runtime| {
-            runtime.simulation.session().game_options().game_speed
-        })
+fn current_game_speed(sim_runtime: &SimHost) -> i32 {
+    sim_runtime.runtime().map_or(0, |runtime| {
+        runtime.simulation.session().game_options().game_speed
+    })
 }
 
-/// Entering state 1 recreates the dialog: 4F10E0 picks its template and FF's
-/// init reads the live values.
-pub(crate) fn on_open(state: &mut AppState) {
-    state.match_state.match_presentation.pause_menu_template = select_template(state);
-    state.match_state.match_presentation.internet_pause = InternetPauseControls::open(
-        state.match_state.session.latency_fudge(),
-        current_game_speed(state),
-    );
-    // Escape opens on Game Controls, the settings a player most often reaches
-    // for mid-match. Back from one of the menu's dialogs shows the page it
-    // left (`App::enter_in_game_menu_state` forgets it on the way to play).
-    let category = state
-        .match_state
-        .match_presentation
-        .options_page_category
-        .unwrap_or(Category::GameControls);
-    // BBB's init (4E1FE0, message 0x497) decides the Game Speed row and
-    // reads the speed in effect.
-    crate::app::input::in_game_options::on_open(state);
-    let options = &state.match_state.match_presentation.in_game_options;
-    let (context, game_speed_shown) = (options.speed_context, !options.game_speed_hidden);
-    let speed_position = u8::try_from(options.game_speed_position()).unwrap_or(0);
-    let csf = state.process_assets.csf.as_ref();
-    let label = |key: &str, fallback: &str| crate::i18n::label(csf, key, fallback);
-    let speed_names = (0..=crate::ui::shell::game_speed::MAX_POSITION)
+fn in_game_options_labels(
+    options: &InGameOptionsState,
+    strings: &Strings,
+) -> (String, Vec<String>) {
+    let context = options.speed_context;
+    let label = |key: &str, fallback: &str| strings.label(key, fallback);
+    let speed_names = (0..=options.game_speed_fastest as i32)
         .map(|position| label(context.label_key(context.stored_speed(position)), ""))
         .collect();
     let speed_caption = label("GUI:GameSpeed", "Game Speed");
-    let sound_label = label("GUI:Sound", "Sound");
-    let mut dialog = App::launcher_options_from_state(state);
-    dialog.set_in_game_controls(speed_caption, speed_names, speed_position, sound_label);
+    (speed_caption, speed_names)
+}
+
+/// Re-resolve the open in-game Options dialog's Game Speed labels.
+pub fn refresh_in_game_options_labels(
+    options: &InGameOptionsState,
+    dialog: &mut OptionsDialogState,
+    strings: &Strings,
+) {
+    let (speed_caption, speed_names) = in_game_options_labels(options, strings);
+    dialog.set_in_game_labels(speed_caption, speed_names);
+}
+
+/// The root menu needs no display or audio device enumeration. The online
+/// sliders remain staged across visits to Game Controls until Resume.
+pub fn on_open(session: &MatchSession, sim_runtime: &SimHost, menus: &mut MatchMenusState) {
+    menus.set_pause_menu_template(select_template(session, sim_runtime));
+    menus.set_internet_pause(InternetPauseControls::open(
+        session.latency_fudge(),
+        current_game_speed(sim_runtime),
+    ));
+}
+
+/// Open Game Controls or restore the page that opened Keyboard or Themes.
+pub fn open_controls(
+    platform: &PlatformState,
+    config: &crate::app::config::Config,
+    performance_overlay: &PerformanceOverlay,
+    shell_route: ShellRoute,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    live_network: Option<&LiveCommandSession>,
+    presentation: &mut MatchPresentationState,
+    menus: &mut MatchMenusState,
+    strings: &Strings,
+    launcher_audio_available: bool,
+    options_profile: &RetailOptionsProfile,
+) {
+    let plan = crate::app::persistence::play_profiles::menu_plan(
+        config.game_config().map(|cfg| cfg.paths.settings_dir()),
+        config.active_mod_profile(),
+        options_profile,
+    );
+    let saved = menus
+        .options_page_category()
+        .unwrap_or(Category::GameControls);
+    let has_internet_controls =
+        current_template(menus) == PauseMenuTemplate::Internet && !relay_match_speed(live_network);
+    let category = if plan.shows_battle(crate::util::play_profiles::BattleElement::SettingsTabs)
+        || saved == Category::GameControls
+        || (has_internet_controls && saved == Category::Gameplay)
+        || (cfg!(target_os = "android") && saved == Category::Controls)
+    {
+        saved
+    } else {
+        Category::GameControls
+    };
+    let mode = held_session_mode(session, sim_runtime.runtime().map(|rt| rt.simulation.session()));
+    let relay_speed = live_network.and_then(|live| live.match_speed());
+    let world = sim_runtime.runtime().map(|runtime| &runtime.simulation);
+    crate::app::input::in_game_options::on_open(
+        presentation.in_game_options_mut(),
+        world,
+        mode,
+        relay_speed,
+    );
+    let options = presentation.in_game_options();
+    let game_speed_shown = !options.game_speed_hidden;
+    let speed_position = u8::try_from(options.game_speed_position()).unwrap_or(0);
+    let (speed_caption, speed_names) = in_game_options_labels(options, strings);
+    let mut dialog = launcher_options_from_state(
+        platform,
+        performance_overlay,
+        shell_route,
+        strings,
+        launcher_audio_available,
+        options_profile,
+        &[],
+    );
+    dialog.set_menu_plan(plan);
+    dialog.set_in_game_controls(speed_caption, speed_names, speed_position);
     dialog.select_category(category);
     let opened = dialog.pack();
-    let opened_profile = state.persistence.options_profile.clone();
-    state.match_state.match_presentation.options_page = Some(InGameOptionsPage {
+    let opened_profile = options_profile.clone();
+    menus.set_options_page(Some(InGameOptionsPage {
         opened_speed_position: dialog.trackbar_position(LauncherTrackbarId::GameSpeed),
         dialog,
         opened,
         opened_profile,
         game_speed_shown,
-    });
+    }));
 }
 
-/// The menu is closing: what its page holds applies and is saved before the
-/// next page reads those values.
-pub(crate) fn on_close(state: &mut AppState) {
-    close_page(state, true);
+/// Close the pause menu's embedded Options page, applying any Game Speed change
+/// and returning `Some((dialog, opened))` when the host must commit and persist
+/// the changed Options controls.
+pub fn on_close(
+    sim_runtime: &mut SimHost,
+    match_diagnostics: &MatchDiagnosticsState,
+    live_network: &mut Option<LiveCommandSession>,
+    presentation: &mut MatchPresentationState,
+    menus: &mut MatchMenusState,
+    settings: &mut RetailOptionsProfile,
+) -> Option<(OptionsDialogState, LauncherOptionsPacked)> {
+    close_page(
+        sim_runtime,
+        match_diagnostics,
+        live_network,
+        presentation,
+        menus,
+        settings,
+        true,
+    )
 }
 
-/// The match is ending, or the program quitting, with the menu open. The
-/// page's settings are still saved, but a moved Game Speed is dropped: only
-/// BBB's Back result (1) applies and writes it through 4E1DE0, its result 2
-/// does neither, and a speed command would reach a session that is over.
-pub(crate) fn on_match_end(state: &mut AppState) {
-    close_page(state, false);
+/// Close the pause menu's embedded Options page on match end or shutdown:
+/// changed settings still commit, while a moved Game Speed is dropped.
+pub fn on_match_end(
+    sim_runtime: &mut SimHost,
+    match_diagnostics: &MatchDiagnosticsState,
+    live_network: &mut Option<LiveCommandSession>,
+    presentation: &mut MatchPresentationState,
+    menus: &mut MatchMenusState,
+    settings: &mut RetailOptionsProfile,
+) -> Option<(OptionsDialogState, LauncherOptionsPacked)> {
+    close_page(
+        sim_runtime,
+        match_diagnostics,
+        live_network,
+        presentation,
+        menus,
+        settings,
+        false,
+    )
 }
 
-fn close_page(state: &mut AppState, apply_speed: bool) {
-    let Some(page) = state.match_state.match_presentation.options_page.take() else {
-        return;
+fn close_page(
+    sim_runtime: &mut SimHost,
+    match_diagnostics: &MatchDiagnosticsState,
+    live_network: &mut Option<LiveCommandSession>,
+    presentation: &mut MatchPresentationState,
+    menus: &mut MatchMenusState,
+    settings: &mut RetailOptionsProfile,
+    apply_speed: bool,
+) -> Option<(OptionsDialogState, LauncherOptionsPacked)> {
+    let page = menus.take_options_page()?;
+    menus.set_options_page_category(Some(page.dialog.category()));
+    let context = presentation.in_game_options().speed_context;
+    let speed = page
+        .moved_speed_position()
+        .filter(|_| apply_speed)
+        .map(|position| context.stored_speed(i32::from(position)));
+    let speed = match speed {
+        Some(stored) if relay_match_speed(live_network.as_ref()) => {
+            request_relay_speed(live_network, stored);
+            None
+        }
+        speed => speed,
     };
-    state.match_state.match_presentation.options_page_category = Some(page.dialog.category());
-    // A moved Game Speed is BBB's accepted speed (4E1DE0): the profile and
-    // the match take it, and the commit below writes the profile once.
-    let speed = page.moved_speed_position().filter(|_| apply_speed);
-    if let Some(position) = speed {
-        let options = &mut state.match_state.match_presentation.in_game_options;
-        let stored = options.speed_context.stored_speed(i32::from(position));
+    if let Some(stored) = speed {
+        let options = presentation.in_game_options_mut();
         options.game_speed = u32::try_from(stored).unwrap_or(0);
-        state.persistence.options_profile.game_speed = stored;
-        crate::app::persistence::options::apply_in_game_speed(state);
+        settings.choose_game_speed(stored);
+        crate::app::input::in_game_options::apply_in_game_speed(
+            sim_runtime,
+            match_diagnostics,
+            live_network.as_ref(),
+            options,
+        );
     }
-    if speed.is_some() || !page.untouched(&state.persistence.options_profile) {
-        App::commit_in_game_options_page(state, page.dialog, page.opened);
+    (speed.is_some() || !page.untouched(settings)).then_some((page.dialog, page.opened))
+}
+
+fn relay_match_speed(live_network: Option<&LiveCommandSession>) -> bool {
+    live_network.is_some_and(|live| live.match_speed().is_some())
+}
+
+fn request_relay_speed(live_network: &mut Option<LiveCommandSession>, stored: i32) {
+    let frames_per_second = crate::net::lockstep::frame_rate_for_game_speed(stored);
+    let requested = live_network
+        .as_mut()
+        .is_some_and(|live| live.request_match_speed(frames_per_second));
+    if !requested {
+        log::info!("The relay takes no speed change to {frames_per_second} frames a second now");
     }
 }
 
-pub(crate) fn button_states(state: &AppState) -> [PauseMenuButtonState; 8] {
-    let ui = &state.match_state.match_presentation.dialog_ui;
-    let template = current_template(state);
-    // Native4F17D9..4F1832 applies559C20 eligibility to Load/Delete only, and
-    // only in modes0/5; BBA/FF have neither control.
-    let has_saves = state.match_state.match_presentation.pause_menu_has_saves;
-    let controls_page = state
-        .match_state
-        .match_presentation
-        .options_page
-        .as_ref()
-        .is_some_and(|page| page.dialog.category() == Category::GameControls);
+pub fn button_states(
+    sim_runtime: &SimHost,
+    presentation: &MatchPresentationState,
+    live_network: Option<&LiveCommandSession>,
+    menus: &MatchMenusState,
+) -> PauseMenuButtonStates {
+    let ui = presentation.dialog_ui();
+    let template = current_template(menus);
+    let has_saves = menus.pause_menu_has_saves();
     PauseMenuButton::ALL.map(|button| PauseMenuButtonState {
         pressed: super::dialog_page::pressed(ui, template.id(button)),
-        // C5 timer highlighting is separate from pointer hover. VERA lights
-        // Game Controls while its page shows, as a tab.
-        highlighted: button == PauseMenuButton::GameControls && controls_page,
-        enabled: if button == PauseMenuButton::SharedPause {
-            multiplayer_control(state).is_some_and(|control| control.enabled)
+        highlighted: button == PauseMenuButton::CheatMenu && menus.pause_cheat_menu() == Some(true),
+        enabled: if button == PauseMenuButton::CheatMenu {
+            menus.pause_cheat_menu().is_some() && live_network.is_none()
+        } else if button == PauseMenuButton::ViewerGifts {
+            menus.pause_menu_viewer_gifts() && live_network.is_none()
+        } else if button == PauseMenuButton::SharedPause {
+            multiplayer_control(sim_runtime, live_network).is_some_and(|control| control.enabled)
         } else {
             has_saves || !matches!(button, PauseMenuButton::Load | PauseMenuButton::Delete)
         },
     })
 }
 
-/// The status-line help for the control under the pointer.
-/// A string-table or `VERA:` key.
-pub(crate) fn hovered_help(state: &AppState) -> Option<&str> {
-    let template = current_template(state);
-    let presentation = &state.match_state.match_presentation;
-    if let Some(help) = presentation
-        .options_page
-        .as_ref()
-        .and_then(|page| page.dialog.shell_status_help())
-    {
+/// Status-line help for the Options page: hovered control help, or the page's
+/// default GPU-memory reminder when no control is under the pointer.
+fn options_status_help(menus: &MatchMenusState) -> Option<&str> {
+    let page = menus.options_page()?;
+    page.dialog
+        .shell_status_help()
+        .or_else(|| page.dialog.category().gpu_risk_hint())
+}
+
+/// Status-line help key for the control currently under the pointer.
+pub fn hovered_help<'a>(
+    presentation: &'a MatchPresentationState,
+    menus: &'a MatchMenusState,
+) -> Option<&'a str> {
+    if let Some(help) = options_status_help(menus) {
         return Some(help);
     }
-    // A held trackbar keeps the help it showed at the press: FF's pointer
-    // moves go only to it until the release.
-    let ui = &presentation.dialog_ui;
-    let hovered =
-        super::dialog_page::held_trackbar(ui).or_else(|| super::dialog_page::hovered(ui))?;
-    if let Some(slider) = InternetSlider::from_id(hovered) {
-        return Some(slider.help());
+    super::dialog_page::help(presentation.dialog_ui(), None)
+}
+
+fn sync_values(
+    gui: &mut vera20k_gui::Gui,
+    root: vera20k_gui::NodeId,
+    template: PauseMenuTemplate,
+    states: &PauseMenuButtonStates,
+    positions: [i32; 2],
+) {
+    use crate::ui::shell::page::set;
+    use vera20k_gui::{Prop, Value};
+    for button in PauseMenuButton::ALL
+        .into_iter()
+        .filter(|b| template.id(*b) != 0)
+    {
+        let (id, look) = (template.id(button), states[button as usize]);
+        set(gui, root, id, Prop::Enabled, Value::Bool(look.enabled));
+        set(gui, root, id, Prop::Toggled, Value::Bool(look.highlighted));
     }
-    match template.button(hovered)? {
-        PauseMenuButton::Keyboard => Some(IN_GAME_KEYBOARD_HELP),
-        button => template.control(button)?.help,
+    for slider in InternetSlider::ALL {
+        let position = Value::Int(positions[slider as usize]);
+        set(gui, root, slider.id(), Prop::Pos, position);
     }
 }
 
-/// One pointer message on the menu (`down`: `None` moves). The Options page
-/// sees it first; a disabled button neither hovers nor takes a press.
-pub(super) fn pointer(state: &mut AppState, down: Option<bool>) {
-    let Some(layout) = current_layout(state) else {
-        return;
-    };
-    if options_page_pointer(state, down) {
-        return;
+/// Synchronize the pause menu and embedded Options page nodes before painting.
+pub fn sync(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    sim_runtime: &SimHost,
+    presentation: &mut MatchPresentationState,
+    live_network: Option<&LiveCommandSession>,
+    menus: &mut MatchMenusState,
+    rules: Option<&RuleSet>,
+    settings: &RetailOptionsProfile,
+    states: &PauseMenuButtonStates,
+) -> Option<(PauseMenuLayout, Option<LauncherOptionsLayout>)> {
+    let layout = current_layout(
+        platform,
+        renderer,
+        screen,
+        sim_runtime,
+        presentation,
+        live_network,
+        menus,
+        rules,
+        settings,
+    )?;
+    let page_layout = options_page_layout(
+        platform,
+        renderer,
+        screen,
+        sim_runtime,
+        presentation,
+        live_network,
+        menus,
+        rules,
+        settings,
+    );
+    if let (Some(page_layout), Some(page)) = (&page_layout, menus.options_page_mut()) {
+        page.dialog.shell_sync(page_layout);
     }
-    let states = button_states(state);
     let template = layout.template;
-    let positions = state
-        .match_state
-        .match_presentation
-        .internet_pause
-        .positions;
-    let event = super::dialog_page::shell_event(state, down);
-    let ui = &mut state.match_state.match_presentation.dialog_ui;
+    let positions = menus.internet_pause().positions;
+    super::dialog_page::sync_dialog(
+        presentation.dialog_ui_mut(),
+        template.dialog(),
+        || pause_menu::spec(template, positions),
+        |id| layout.rect(id),
+        |gui, root| sync_values(gui, root, template, states, positions),
+    );
+    Some((layout, page_layout))
+}
+
+/// Route one pointer message (`down`: `None` for move) on the pause menu and
+/// embedded Options page, returning plain effects for the host shell.
+pub fn pointer(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    presentation: &mut MatchPresentationState,
+    live_network: &mut Option<LiveCommandSession>,
+    match_ending: bool,
+    menus: &mut MatchMenusState,
+    rules: Option<&RuleSet>,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+    down: Option<bool>,
+) -> PauseMenuPointerEffects {
+    let mut effects = PauseMenuPointerEffects::default();
+    let Some(layout) = current_layout(
+        platform,
+        renderer,
+        screen,
+        sim_runtime,
+        presentation,
+        live_network.as_ref(),
+        menus,
+        rules,
+        settings,
+    ) else {
+        return effects;
+    };
+    let (swallow, options_output) = options_page_pointer(
+        platform,
+        renderer,
+        screen,
+        sim_runtime,
+        input,
+        presentation,
+        live_network.as_ref(),
+        menus,
+        rules,
+        settings,
+        down,
+    );
+    effects.options = options_output;
+    if swallow {
+        return effects;
+    }
+    let states = button_states(sim_runtime, presentation, live_network.as_ref(), menus);
+    let template = layout.template;
+    let positions = menus.internet_pause().positions;
+    let event = super::dialog_page::shell_event(
+        platform,
+        renderer,
+        screen,
+        input,
+        presentation,
+        settings,
+        down,
+    );
+    let ui = presentation.dialog_ui_mut();
     let rect = |id| {
         let enabled = template
             .button(id)
@@ -565,98 +980,92 @@ pub(super) fn pointer(state: &mut AppState, down: Option<bool>) {
     let events = super::dialog_page::route(
         ui,
         template.dialog(),
-        || pause_menu::spec(template, positions, IN_GAME_KEYBOARD_HELP),
+        || pause_menu::spec(template, positions),
         rect,
-        super::dialog_page::no_sync,
+        |gui, root| sync_values(gui, root, template, &states, positions),
         event,
     );
-    // Owner-draw button-down: GUIMainButtonSound (Rules+0x188,
-    // 0x0061374B..0x00613771).
-    for event in super::dialog_page::play_cues(state, events) {
+    let mut sounds = UiSounds::default();
+    let events = super::dialog_page::take_cues(&mut sounds, events);
+    play_ui_sounds(rules, process_assets.audio_catalog(), &mut audio.sfx_player, sounds);
+    for event in events {
         match event {
             PageEvent::Activated(id) => {
-                if let Some(button) = template.button(id) {
-                    activate(state, button);
+                if let Some(button) = template.button(id)
+                    && let Some(action) = activate(
+                        &platform.window,
+                        sim_runtime,
+                        live_network,
+                        match_ending,
+                        button,
+                    )
+                {
+                    effects.menu_action = Some(action);
                 }
             }
-            // A moved trackbar's notification sets its right static.
             PageEvent::Slid {
                 id,
                 value,
                 final_: false,
             } => {
                 if let Some(slider) = InternetSlider::from_id(id)
-                    && state
-                        .match_state
-                        .match_presentation
-                        .internet_pause
-                        .set(slider, value)
+                    && menus.internet_pause_mut().set(slider, value)
                 {
-                    App::play_page_cue(state, crate::ui::shell::page::PageCue::ListClick);
+                    play_ui_sounds(
+                        rules,
+                        process_assets.audio_catalog(),
+                        &mut audio.sfx_player,
+                        UiSound::GenericClick.into(),
+                    );
                 }
             }
             _ => {}
         }
     }
+    effects
 }
 
-fn activate(state: &mut AppState, button: PauseMenuButton) {
+fn activate(
+    window: &PlatformWindow,
+    sim_runtime: &SimHost,
+    live_network: &mut Option<LiveCommandSession>,
+    match_ending: bool,
+    button: PauseMenuButton,
+) -> Option<PauseMenuAction> {
     match button {
-        // gamemd's 4F11B0 writes state 5 here and BBB opens as its own
-        // dialog. VERA shows BBB's settings as the menu's first page.
-        PauseMenuButton::GameControls => {
-            if let Some(page) = state.match_state.match_presentation.options_page.as_mut() {
-                page.dialog.select_category(Category::GameControls);
-            }
-        }
-        PauseMenuButton::Resume => {
-            resume_internet_events(state);
-            App::enter_in_game_menu_state(state, InGameMenuState::Closed)
-        }
-        // 0x522 (`0x004F16C0..0x004F16EA`): GameMode 4 writes state 2 while
-        // `[0xB779C4]` is set, every other game state 3.
+        PauseMenuButton::GameControls => Some(PauseMenuAction::OpenControls),
+        PauseMenuButton::CheatMenu => Some(PauseMenuAction::ToggleCheatMenu),
+        PauseMenuButton::ViewerGifts => Some(PauseMenuAction::OpenViewerGifts),
+        PauseMenuButton::Resume => Some(PauseMenuAction::Resume),
         PauseMenuButton::Abort => {
-            if state
-                .match_state
-                .sim_runtime
+            if sim_runtime
                 .runtime()
                 .is_some_and(|runtime| runtime.simulation.session().wol_tournament_game())
             {
-                crate::app::input::surrender::open(state);
+                Some(PauseMenuAction::OpenSurrender)
             } else {
-                App::enter_in_game_menu_state(state, InGameMenuState::AbortConfirm)
+                Some(PauseMenuAction::AbortConfirm)
             }
         }
-        PauseMenuButton::Load => App::open_saved_game_browser(state, SavedSeedMode::Load),
-        PauseMenuButton::Save => App::open_saved_game_browser(state, SavedSeedMode::Save),
-        PauseMenuButton::Delete => App::open_saved_game_browser(state, SavedSeedMode::Delete),
+        PauseMenuButton::Load => Some(PauseMenuAction::OpenSavedGame(SavedSeedMode::Load)),
+        PauseMenuButton::Save => Some(PauseMenuAction::OpenSavedGame(SavedSeedMode::Save)),
+        PauseMenuButton::Delete => Some(PauseMenuAction::OpenSavedGame(SavedSeedMode::Delete)),
         PauseMenuButton::SharedPause => {
-            toggle_multiplayer_pause(state);
+            toggle_multiplayer_pause(window, sim_runtime, live_network, match_ending);
+            None
         }
-        // BBB's 0x52C: A3 opens over the menu and comes back to it.
-        PauseMenuButton::Keyboard => crate::app::input::keyboard::open(
-            state,
-            crate::ui::shell::keyboard::KeyboardParent::GameControls,
-        ),
     }
 }
 
-/// What FF's Resume (`0x004F1534..0x004F16BB`) emits.
+/// Events emitted when resuming from the online pause menu's trackbars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct InternetResume {
-    pub(crate) latency_fudge: Option<i32>,
-    pub(crate) game_speed: Option<i32>,
+pub struct InternetResume {
+    pub latency_fudge: Option<i32>,
+    pub game_speed: Option<i32>,
 }
 
-/// In mode4 with Session+0x300 clear, each changed trackbar emits its event
-/// only while its limiter has expired, then restarts that limiter for 900
-/// buckets; a refused change only logs. Speed is read after latency.
-///
-/// VERA deviation: a relay-paced match emits neither event. The relay keeps
-/// the lobby's frame rate and never reads LatencyFudge, so a speed event
-/// would only rescale SpeedNormalize's animation delays against an unchanged
-/// pace. The sliders still move and reopen at the live values.
-pub(crate) fn internet_resume(
+/// Evaluate rate-limited latency and game-speed slider changes on Resume.
+pub fn internet_resume(
     controls: &InternetPauseControls,
     latency_fudge: i32,
     game_speed: i32,
@@ -669,7 +1078,7 @@ pub(crate) fn internet_resume(
         return out;
     }
     let fudge = 3 - controls.positions[InternetSlider::Connection as usize];
-    if fudge != latency_fudge {
+    if controls.moved(InternetSlider::Connection) && fudge != latency_fudge {
         if limiters.latency.remaining(now_bucket) == 0 {
             limiters.latency =
                 WallBucketTimer::start(now_bucket, PauseEventLimiters::COOLDOWN_BUCKETS);
@@ -680,7 +1089,7 @@ pub(crate) fn internet_resume(
     }
     let speed = crate::ui::shell::game_speed::SpeedContext::Network
         .stored_speed(controls.positions[InternetSlider::Speed as usize]);
-    if speed != game_speed {
+    if controls.moved(InternetSlider::Speed) && speed != game_speed {
         if limiters.speed.remaining(now_bucket) == 0 {
             limiters.speed =
                 WallBucketTimer::start(now_bucket, PauseEventLimiters::COOLDOWN_BUCKETS);
@@ -692,67 +1101,70 @@ pub(crate) fn internet_resume(
     out
 }
 
-/// Resume re-reads GameMode and Session+0x300 (4F1527..4F153B): a defeat
-/// while FF is open drops both events. Only FF holds the trackbars.
-fn resume_internet_events(state: &mut AppState) {
-    let local_defeated = state
-        .match_state
+/// Schedule any rate-limited online pause-menu latency/speed commands on Resume.
+pub fn resume_internet_events(
+    session: &mut MatchSession,
+    menus: &MatchMenusState,
+    bus: &mut CommandBus<'_>,
+    sounds: &mut UiSounds,
+) {
+    let local_defeated = bus
         .sim_runtime
         .runtime()
         .is_some_and(|runtime| runtime.simulation.local_player_defeated());
-    if current_template(state) != PauseMenuTemplate::Internet
-        || state.match_state.session_mode() != SessionMode::Wol
+    let mode = held_session_mode(
+        session,
+        bus.sim_runtime.runtime().map(|rt| rt.simulation.session()),
+    );
+    if current_template(menus) != PauseMenuTemplate::Internet
+        || mode != SessionMode::Wol
         || local_defeated
     {
         return;
     }
-    let controls = state.match_state.match_presentation.internet_pause;
-    let latency_fudge = state.match_state.session.latency_fudge();
-    let game_speed = current_game_speed(state);
+    let controls = *menus.internet_pause();
+    let latency_fudge = session.latency_fudge();
+    let game_speed = current_game_speed(bus.sim_runtime);
     let now_bucket = crate::app::match_runtime::frame_pacer::wall_clock_bucket();
-    let relay_paced = state
-        .match_state
+    let relay_paced = bus
         .live_network
-        .as_ref()
         .is_some_and(|live| live.relay_frames_per_second().is_some());
     let resume = internet_resume(
         &controls,
         latency_fudge,
         game_speed,
-        state.match_state.session.pause_event_limiters_mut(),
+        session.pause_event_limiters_mut(),
         now_bucket,
         relay_paced,
     );
-    let Some(owner) = crate::app::input::commands::preferred_local_owner(state) else {
+    let Some(owner) = crate::app::input::commands::preferred_local_owner(bus.sim_runtime) else {
         return;
     };
-    // Resume4F1595..4F167A emits latency first, then speed. The limiters above
-    // have already advanced even when OutList refuses either event.
     if let Some(value) = resume.latency_fudge {
-        crate::app::input::commands::schedule_command(
-            state,
+        bus.schedule(
+            sounds,
             &owner,
             crate::sim::command::Command::SetLatencyFudge { value },
         );
     }
     if let Some(speed) = resume.game_speed {
-        crate::app::input::commands::schedule_command(
-            state,
+        bus.schedule(
+            sounds,
             &owner,
             crate::sim::command::Command::LiveGameSpeed { speed: speed as u8 },
         );
     }
 }
 
-#[cfg(all(test, tests_app_input_d_z))]
+#[cfg(all(test, tests_app_menus))]
 mod tests {
     use super::*;
 
-    /// A menu opened and closed with nothing changed leaves VERA.INI alone: a
-    /// capture's stand-in options, for one, must never reach the file.
     #[test]
     fn only_a_moved_control_or_live_change_commits_the_page() {
-        use crate::ui::main_menu_dialogs::options::{LauncherOptionsLabels, LauncherTrackbarId};
+        use crate::ui::main_menu_dialogs::options::{
+            LauncherCheckboxId, LauncherOptionsLabels, LauncherTrackbarId,
+        };
         let profile = RetailOptionsProfile::default();
         let dialog = crate::app::persistence::options::launcher::launcher_dialog_from_profile(
             &profile,
@@ -773,23 +1185,20 @@ mod tests {
         assert!(page.untouched(&profile));
         assert_eq!(page.moved_speed_position(), None);
 
-        // A moved Game Speed applies on close, unless BBB's init hid the row.
         page.dialog
-            .set_in_game_controls(String::new(), Vec::new(), 6, String::new());
+            .set_in_game_controls(String::new(), Vec::new(), 6);
         assert_eq!(page.moved_speed_position(), Some(6));
         page.game_speed_shown = false;
         assert_eq!(page.moved_speed_position(), None);
         page.game_speed_shown = true;
         page.dialog
-            .set_in_game_controls(String::new(), Vec::new(), 0, String::new());
+            .set_in_game_controls(String::new(), Vec::new(), 0);
 
         page.dialog.select_category(Category::Display);
         assert!(page.untouched(&profile), "a page only shows other controls");
 
-        let live = RetailOptionsProfile {
-            shift_queue: !profile.shift_queue,
-            ..profile.clone()
-        };
+        let mut live = profile.clone();
+        live.tick_box(LauncherCheckboxId::ShiftQueue, !profile.shift_queue());
         assert!(!page.untouched(&live), "a list or box that applies at once");
 
         let row = |row| crate::ui::shell::geom::RectPx::new(653, 227 + row * 25, 125, 25);
@@ -798,9 +1207,9 @@ mod tests {
             (800, 600),
             &column,
             Category::Display,
+            PauseMenuTemplate::Offline,
             false,
             true,
-            false,
             (800, 600),
         );
         let detail = layout
@@ -813,8 +1222,68 @@ mod tests {
     }
 
     #[test]
+    fn gpu_hint_is_the_status_fallback_behind_control_help() {
+        use crate::ui::main_menu_dialogs::options::{LauncherOptionsLabels, LauncherTrackbarId};
+        let make_page = |category: Category| {
+            let profile = RetailOptionsProfile::default();
+            let mut dialog =
+                crate::app::persistence::options::launcher::launcher_dialog_from_profile(
+                    &profile,
+                    LauncherOptionsLabels::resolve(&|_| None),
+                    false,
+                    false,
+                    true,
+                    Vec::new(),
+                );
+            dialog.select_category(category);
+            let opened = dialog.pack();
+            InGameOptionsPage {
+                dialog,
+                opened,
+                opened_profile: profile,
+                game_speed_shown: true,
+                opened_speed_position: 0,
+            }
+        };
+
+        let mut menus = MatchMenusState::default();
+        menus.set_options_page(Some(make_page(Category::Display)));
+        assert_eq!(
+            options_status_help(&menus),
+            Some("VERA:GpuMemoryRiskHintHelp")
+        );
+
+        menus
+            .options_page_mut()
+            .expect("page open")
+            .dialog
+            .select_category(Category::Gameplay);
+        assert_eq!(options_status_help(&menus), None);
+
+        let mut page = make_page(Category::Display);
+        let row = |row| crate::ui::shell::geom::RectPx::new(653, 227 + row * 25, 125, 25);
+        let column: Vec<_> = (0..8).map(row).collect();
+        let layout = LauncherOptionsLayout::in_game(
+            (800, 600),
+            &column,
+            Category::Display,
+            PauseMenuTemplate::Offline,
+            false,
+            true,
+            (800, 600),
+        );
+        let detail = layout
+            .trackbar_rect(LauncherTrackbarId::Detail)
+            .expect("Visual Details is on this page");
+        page.dialog
+            .shell_mouse_move(detail.x + 5, detail.y + detail.h - 3, &layout);
+        menus.set_options_page(Some(page));
+        assert_eq!(options_status_help(&menus), Some("STT:MainOptSliderVisual"));
+    }
+
+    #[test]
     fn shared_pause_control_waits_for_confirmation_and_remains_resumable() {
-        let mut pause = crate::net::live_commands::MultiplayerPauseStatus {
+        let mut pause = MultiplayerPauseStatus {
             available: true,
             paused: false,
             frame: 42,
@@ -839,11 +1308,22 @@ mod tests {
         );
         pause.available = false;
         assert!(multiplayer_control_for(pause, true).is_none());
+        pause.pending = false;
+        assert_eq!(
+            multiplayer_status_notice_for(pause, false),
+            Some("VERA:FinishingPause")
+        );
+        assert_eq!(
+            multiplayer_status_notice_for(pause, true),
+            Some("VERA:PausedForAllPlayers")
+        );
+        pause.paused = false;
+        assert_eq!(multiplayer_status_notice_for(pause, true), None);
     }
 
     #[test]
     fn chat_pause_commands_ask_only_for_a_change_the_control_allows() {
-        let mut pause = crate::net::live_commands::MultiplayerPauseStatus {
+        let mut pause = MultiplayerPauseStatus {
             available: true,
             ..Default::default()
         };
@@ -852,7 +1332,6 @@ mod tests {
             chat_command_for(running, false, true),
             (true, Some("VERA:PauseRequested"))
         );
-        // `/resume` with nothing paused does nothing.
         assert_eq!(chat_command_for(running, false, false), (false, None));
         pause.paused = true;
         let stopped = multiplayer_control_for(pause, true);
@@ -864,7 +1343,6 @@ mod tests {
             chat_command_for(stopped, true, true),
             (false, Some("VERA:PausedForAllPlayers"))
         );
-        // The barrier frame is not finished here yet: no resume.
         assert_eq!(
             chat_command_for(multiplayer_control_for(pause, false), true, false),
             (false, Some("VERA:FinishingPause"))
@@ -879,7 +1357,6 @@ mod tests {
     fn ff_init_projects_latency_and_speed_onto_the_trackbars() {
         let controls = InternetPauseControls::open(1, 3);
         assert_eq!(controls.positions, [2, 3]);
-        // Init's range/position notifications set both labels at open.
         assert_eq!(
             controls.value_caption(InternetSlider::Connection).0,
             "TXT_GOOD_CONNECTION"
@@ -888,7 +1365,6 @@ mod tests {
             controls.value_caption(InternetSlider::Speed).0,
             "TXT_MEDIUM"
         );
-        // TBM_SETPOS ignores an out-of-range value.
         assert_eq!(InternetPauseControls::open(5, 9).positions, [0, 0]);
     }
 
@@ -909,10 +1385,27 @@ mod tests {
     }
 
     #[test]
+    fn resume_does_not_restore_stale_values_from_unedited_internet_sliders() {
+        let mut controls = InternetPauseControls::open(1, 3);
+        let mut limiters = PauseEventLimiters::default();
+        assert_eq!(
+            internet_resume(&controls, 2, 1, &mut limiters, 100, false),
+            InternetResume::default()
+        );
+        controls.set(InternetSlider::Connection, 3);
+        assert_eq!(
+            internet_resume(&controls, 2, 1, &mut limiters, 100, false),
+            InternetResume {
+                latency_fudge: Some(0),
+                game_speed: None
+            }
+        );
+    }
+
+    #[test]
     fn resume_rate_limits_each_event_for_900_buckets() {
         let mut limiters = PauseEventLimiters::default();
         let mut controls = InternetPauseControls::open(1, 3);
-        // Unchanged values emit nothing and arm nothing.
         assert_eq!(
             internet_resume(&controls, 1, 3, &mut limiters, 100, false),
             InternetResume::default()
@@ -926,7 +1419,6 @@ mod tests {
                 game_speed: Some(1),
             }
         );
-        // Within 900 buckets both changes are refused.
         assert_eq!(
             internet_resume(&controls, 2, 4, &mut limiters, 999, false),
             InternetResume::default()
@@ -950,7 +1442,6 @@ mod tests {
             internet_resume(&controls, 1, 3, &mut limiters, 100, true),
             InternetResume::default()
         );
-        // Nothing was sent, so no limiter was armed.
         assert_eq!(
             internet_resume(&controls, 1, 3, &mut limiters, 101, false),
             InternetResume {

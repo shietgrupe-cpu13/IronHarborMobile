@@ -24,17 +24,23 @@
 //!   the mission table (-128, 127).
 
 use super::MegaMission;
+use super::{ArrivalStep, foot_arrival_step};
 use crate::map::entities::EntityCategory;
 use crate::rules::ini_parser::IniFile;
 use crate::rules::locomotor_type::LocomotorKind;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::combat::gattling::GattlingState;
 use crate::sim::combat::{Health, TargetKind};
 use crate::sim::components::NavTargetRef;
 use crate::sim::game_entity::GameEntity;
+use crate::sim::mission::mega_mission::foot_assign_target_command;
+use crate::sim::mission::mega_mission::foot_continue_mega_mission;
+use crate::sim::mission::mega_mission::foot_refresh_mega_mission;
 use crate::sim::mission::state::MissionTestFixture;
 use crate::sim::mission::{MissionDispatchTimer, MissionId, MissionType};
 use crate::sim::movement::locomotor::LocomotorState;
-use crate::sim::world::{FrameEffects, Simulation};
+use crate::sim::world::ObjectAiCtx;
+use crate::sim::world::Simulation;
 use serde_json::Value;
 
 const OWNER: u64 = 1;
@@ -145,7 +151,7 @@ fn fixture(row: &Value, owner_type: &str, unread_mission: Option<i64>) -> Option
     let owner = sim.interner.intern("Owner");
     let enemy = sim.interner.intern("Enemy");
     let type_ref = sim.interner.intern(owner_type);
-    let mut entity = GameEntity::new_at_frame_zero_for_test(
+    let (mut entity, mut entity_hot) = GameEntity::new_at_frame_zero_for_test(
         OWNER,
         5,
         5,
@@ -157,37 +163,45 @@ fn fixture(row: &Value, owner_type: &str, unread_mission: Option<i64>) -> Option
         category,
         0,
         0,
-        category != EntityCategory::Infantry,
+        !category.is_infantry(),
     );
-    entity.mission.apply_test_fixture(MissionTestFixture {
-        current: mission(int(&state["mission"]))?,
-        suspended: MissionId::NONE,
-        queued: mission(int(&state["queued_mission"]))?,
-        movement_bypass_latch: 0,
-        handler_state: 0,
-        mission_start_frame: 0,
-        ai_counter: 0,
-        dispatch_timer: MissionDispatchTimer::at_frame(0),
-    });
+    entity_hot
+        .mission_mut_for_test()
+        .apply_test_fixture(MissionTestFixture {
+            current: mission(int(&state["mission"]))?,
+            suspended: MissionId::NONE,
+            queued: mission(int(&state["queued_mission"]))?,
+            movement_bypass_latch: 0,
+            handler_state: 0,
+            mission_start_frame: 0,
+            ai_counter: 0,
+            dispatch_timer: MissionDispatchTimer::at_frame(0),
+        });
     // Queue_Mission's readiness reads the Locomotor's moving state.
     let mut locomotor = LocomotorState::for_test_kind(match category {
         EntityCategory::Unit => LocomotorKind::Drive,
         _ => LocomotorKind::Walk,
     });
-    if category == EntityCategory::Unit {
+    if category.is_unit() {
         assert!(locomotor.install_drive_state_for_test(Some(Default::default())));
     }
     entity.locomotor = Some(locomotor);
-    entity
-        .attack_target
-        .set_for_test(target(int(&state["current_target"]))?);
-    entity.seldom.mega_mission = mega_mission(state, unread_mission)?;
-    sim.substrate.entities.insert(entity);
+    let current_target = target(int(&state["current_target"]))?;
+    *entity.seldom.mega_mission = mega_mission(state, unread_mission)?;
+    let entity_id = entity.stable_id();
+    sim.substrate
+        .entities
+        .insert_with_hot_for_test(entity, entity_hot);
+    sim.substrate
+        .entities
+        .attack_target_mut_for_test(entity_id)
+        .unwrap()
+        .set_for_test(current_target);
     let target_type = sim.interner.intern("U00");
     for id in 2..=4 {
         sim.substrate
             .entities
-            .insert(GameEntity::new_at_frame_zero_for_test(
+            .insert_pair(GameEntity::new_at_frame_zero_for_test(
                 id,
                 30 + id as u16,
                 30,
@@ -224,26 +238,31 @@ fn queued_mission(row: &Value) -> Option<MissionType> {
 fn compare_after(sim: &Simulation, row: &Value, unread_mission: Option<i64>, context: &str) {
     let expected = mega_mission(&row["after"], unread_mission)
         .unwrap_or_else(|| panic!("{context}: after state"));
-    assert_eq!(sim.mega_mission(OWNER), expected, "{context}: fields");
+    assert_eq!(
+        crate::sim::mission::mega_mission::mega_mission(&sim.substrate.entities, OWNER),
+        expected,
+        "{context}: fields"
+    );
     let state = &row["input"]["state"];
     let entity = sim.substrate.entities.get(OWNER).unwrap();
     let before = [
         mission(int(&state["mission"])).unwrap(),
         mission(int(&state["queued_mission"])).unwrap(),
     ];
+    let entity_mission = sim.substrate.entities.mission(OWNER).unwrap();
     match queued_mission(row) {
         // Queue_Mission(m, 1) leaves m queued or, ready, current.
         Some(queued) => {
             let queued = MissionId::from_known(queued);
             if !before.contains(&queued) {
                 assert!(
-                    entity.mission.queued() == queued || entity.mission.current() == queued,
+                    entity_mission.queued() == queued || entity_mission.current() == queued,
                     "{context}: queued {queued:?}"
                 );
             }
         }
         None => assert_eq!(
-            [entity.mission.current(), entity.mission.queued()],
+            [entity_mission.current(), entity_mission.queued()],
             before,
             "{context}: no queue"
         ),
@@ -265,7 +284,7 @@ fn compare_after(sim: &Simulation, row: &Value, unread_mission: Option<i64>, con
                 let target = target(int(&event["args"][0]))
                     .unwrap_or_else(|| panic!("{context}: target token"));
                 assert_eq!(
-                    entity.attack_target.target(),
+                    sim.substrate.entities.attack_target_of(OWNER),
                     target,
                     "{context}: Assign_Target"
                 );
@@ -305,26 +324,44 @@ fn mega_mission_bodies_match_the_original_rows() {
                 match entry {
                     "clear" => sim.substrate.foot_clear_all_tarcom(OWNER),
                     "has_saved_mission" | "is_attack_move" => assert_eq!(
-                        sim.mega_mission(OWNER).is_attack_move(),
+                        crate::sim::mission::mega_mission::mega_mission(
+                            &sim.substrate.entities,
+                            OWNER
+                        )
+                        .is_attack_move(),
                         answer != 0,
                         "{context}"
                     ),
                     "resume" => {
-                        assert_eq!(
-                            sim.foot_continue_mega_mission(
-                                OWNER,
-                                &rules,
-                                &mut FrameEffects::default(),
-                            ),
-                            answer != 0,
-                            "{context}"
-                        )
+                        let resumed = foot_continue_mega_mission(
+                            &mut sim.substrate,
+                            &sim.interner,
+                            &sim.terrain_objects,
+                            &sim.session,
+                            &sim.house_alliances,
+                            &sim.houses,
+                            &sim.map,
+                            OWNER,
+                            &rules,
+                        );
+                        sim.apply_call_follow_ups_for_test(&rules);
+                        assert_eq!(resumed, answer != 0, "{context}")
                     }
-                    _ => assert_eq!(
-                        sim.foot_refresh_mega_mission(OWNER, &rules, &mut FrameEffects::default()),
-                        answer != 0,
-                        "{context}"
-                    ),
+                    _ => {
+                        let refreshed = foot_refresh_mega_mission(
+                            &mut sim.substrate,
+                            &sim.interner,
+                            &sim.terrain_objects,
+                            &sim.session,
+                            &sim.house_alliances,
+                            &sim.houses,
+                            &sim.map,
+                            OWNER,
+                            &rules,
+                        );
+                        sim.apply_call_follow_ups_for_test(&rules);
+                        assert_eq!(refreshed, answer != 0, "{context}")
+                    }
                 }
                 compare_after(&sim, row, None, context);
             }
@@ -359,8 +396,8 @@ fn mega_mission_bodies_match_the_original_rows() {
                     // stands for an object MegaDestination, which the slice
                     // compares by pointer (`0x004D9B35..0x004D9B3D`).
                     DESTINATION_A => {
-                        if mega.destination == Some(TargetKind::Cell(CELL_A.0, CELL_A.1)) {
-                            mega.destination = Some(TargetKind::Entity(DESTINATION_OBJECT));
+                        if mega.destination() == Some(TargetKind::Cell(CELL_A.0, CELL_A.1)) {
+                            mega.head_for(Some(TargetKind::Entity(DESTINATION_OBJECT)));
                         }
                         DESTINATION_OBJECT
                     }
@@ -404,7 +441,11 @@ fn mega_mission_bodies_match_the_original_rows() {
                 let Some(mut sim) = fixture(row, &owner_type, unread) else {
                     continue;
                 };
-                let answered = sim.foot_assign_target_command(
+                let answered = foot_assign_target_command(
+                    &mut sim.substrate,
+                    &sim.interner,
+                    &sim.terrain_objects,
+                    sim.map.resolved_terrain.as_ref(),
                     OWNER,
                     event_mission,
                     event_target,
@@ -431,4 +472,107 @@ fn mega_mission_bodies_match_the_original_rows() {
     ]
     .map(|(entry, count)| (entry.to_owned(), count));
     assert_eq!(compared, std::collections::BTreeMap::from(expected));
+}
+
+/// Phobos `0x4DF3BA` / `0x4DF42A`: an extended mission aircraft holds its
+/// Arrival_Target_Handler target instead of running the auxiliary-range scan.
+/// `0x4DF3BA..0x4DF40D`: when the destination branch scans and finds nothing,
+/// it returns at `0x4DF4AB` without the `0x4DF4A5` bare target store, so the
+/// Phobos `RateDown.Reset` hook does not run.
+#[test]
+fn failed_destination_arrival_scan_without_a_target_write_keeps_rate_down_state() {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[General]\nPhobos=yes\n\
+         [VehicleTypes]\n0=GTNK\n[InfantryTypes]\n[BuildingTypes]\n[AircraftTypes]\n\
+         [GTNK]\nStrength=300\nArmor=light\nTurret=yes\n\
+         IsGattling=yes\nWeaponStages=3\nStage1=20\nStage2=40\nStage3=60\n\
+         RateUp=1\nRateDown=5\nAmmo=3\nRateDown.Reset=yes\n",
+    ))
+    .unwrap();
+    let mut sim = Simulation::new();
+    let id = sim
+        .spawn_object("GTNK", "Americans", 10, 10, 0, &rules)
+        .unwrap();
+    {
+        let entity = sim.substrate.entities.get_mut(id).unwrap();
+        *entity.seldom.mega_mission = MegaMission::attack_move(Some(TargetKind::Cell(20, 20)));
+    }
+    let mut state = GattlingState::from_fields(2, 100, false);
+    state.set_rate_down_state_for_test(3, true, 77);
+    sim.substrate.entities.set_gattling(id, state);
+    assert!(sim.substrate.entities.attack_target_of(id).is_none());
+
+    sim.foot_arrival_target_handler(id, &rules, &mut ObjectAiCtx::default());
+
+    assert!(sim.substrate.entities.attack_target_of(id).is_none());
+    let state = *sim.substrate.entities.gattling(id);
+    assert_eq!(
+        (
+            state.stage(),
+            state.value(),
+            state.rate_down_state_for_test()
+        ),
+        (2, 100, (3, true, 77))
+    );
+}
+
+#[test]
+fn extended_aircraft_holds_at_arrival_target_handler() {
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(
+            "[General]\nExtendedAircraftMissions=yes\n\
+             [AircraftTypes]\n0=ORCA\n\
+             [ORCA]\nStrength=150\nSpeed=8\nAmmo=1\nAirportBound=yes\n\
+             ExtendedAircraftMissions=yes\n",
+        ),
+        &IniFile::from_str(""),
+    )
+    .expect("aircraft rules");
+    rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(
+        &IniFile::from_str(""),
+    ));
+    let mut sim = Simulation::new();
+    let type_ref = sim.interner.intern("ORCA");
+    for destination in [Some(TargetKind::Cell(2, 0)), None] {
+        let mut entity = GameEntity::test_default_of_category(
+            1,
+            "ORCA",
+            "Americans",
+            0,
+            0,
+            EntityCategory::Aircraft,
+        );
+        entity.set_type_ref_for_test(type_ref);
+        *entity.seldom.mega_mission = MegaMission::attack_move(destination);
+        sim.substrate.entities.insert(entity);
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(1)
+            .unwrap()
+            .set_for_test(Some(TargetKind::Entity(99)));
+        let step = foot_arrival_step(
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.substrate.spawn_managers,
+            &sim.bombs,
+            &sim.substrate.voxel_anims,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.session,
+            &sim.fog,
+            &sim.house_alliances,
+            &sim.active_wave_links,
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            &sim.power_states,
+            1,
+            &rules,
+            None,
+        );
+        assert!(
+            matches!(step, Some(ArrivalStep::Hold)),
+            "extended aircraft with destination {destination:?}"
+        );
+    }
 }

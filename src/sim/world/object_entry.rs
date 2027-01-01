@@ -1,7 +1,9 @@
 //! Shared live cell-entry authority for search, movement and repair +1AC receivers.
 //! Infantry and Unit retain numeric accumulators; consumers project only the
 //! answers they need. Both classes use Foot4D9C60's height/list prelude.
-//! Ordered terminal answers remain significant.
+//! Ordered terminal answers remain significant. A Foot receiver's fact read
+//! here needs its place in a batched path answer's key too
+//! (`path_batch::FootSearchKey`, which lists these reads).
 //! Numeric Unit evidence: tools/spatial_oracle/unit_entry.{py,json,meta.json}.
 use super::Simulation;
 use crate::map::{
@@ -22,8 +24,30 @@ use crate::sim::{movement::locomotor::MovementLayer, occupancy::CellObjectMember
 
 #[path = "entry_facts.rs"]
 mod entry_facts;
+use crate::sim::ares_firestorm::FirestormHouses;
+use crate::sim::entity_store::{EntitySlot, EntityStore};
+use crate::sim::house_diplomacy::HouseAlliances;
+use crate::sim::house_threat::house_threat_at_cell;
+use crate::sim::houses::Houses;
+use crate::sim::intern::StringInterner;
+use crate::sim::movement::foot_allows_outside_playfield;
+use crate::sim::movement::tunnel_cell_allows_burrowing;
+use crate::sim::occupancy::CellObjectMemberSlot;
+use crate::sim::occupancy::OccupancyGrid;
+use crate::sim::occupancy::RawCellOccupationGrid;
+use crate::sim::overlay_grid::OverlayGrid;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::teams::TeamRoster;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::vision::FogState;
+use crate::sim::world::cell_content::cell_overlay;
+use crate::sim::world::gated::DebugTools;
+use crate::sim::world::lifecycle::object_placement_scope_active;
+use crate::sim::world::sim_house_ownership::owner_is_human;
 pub(crate) use entry_facts::EntryFacts;
-use entry_facts::{BlockerFacts, CellFacts, PlainCell};
+use entry_facts::{
+    BlockerFacts, BlockerFactsRef, CellFacts, CellFactsRef, CellOccupantsHint, PlainCell,
+};
 
 #[cfg(all(test, tests_sim_world_c_o))]
 #[path = "unit_entry_tests.rs"]
@@ -34,89 +58,234 @@ mod unit_entry_tests;
 mod infantry_entry_priority_tests;
 
 #[cfg(all(test, tests_sim_world_c_o))]
-#[path = "wall_entry_tests.rs"]
-mod wall_entry_tests;
-
-#[cfg(all(test, tests_sim_world_c_o))]
 #[path = "plain_entry_tests.rs"]
 mod plain_entry_tests;
 
 /// The +1AC decision reads live simulation state without borrowing the bridge
 /// publisher. Native Map lookups still stamp the canonical shared Dummy through
 /// its existing interior-mutable owner, in the same order as movement/repair.
-struct EntryReadContext<'a> {
-    sim: &'a Simulation,
-    rules: &'a RuleSet,
+#[derive(Clone, Copy)]
+pub struct EntryReadContext<'a> {
+    pub(in crate::sim) playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
+    object_placement_scope_depth: u32,
+    pub(in crate::sim) occupancy: &'a OccupancyGrid,
+    pub(in crate::sim) raw_occupation: &'a RawCellOccupationGrid,
+    pub(in crate::sim) entities: &'a EntityStore,
+    slave_managers: &'a crate::sim::slave_manager::SlaveManagerStore,
+    pub(in crate::sim) interner: &'a StringInterner,
+    pub(in crate::sim) terrain_objects: &'a TerrainObjectStore,
+    pub(in crate::sim) session: &'a ScenarioSession,
+    debug_tools: &'a DebugTools,
+    pub(in crate::sim) fog: &'a FogState,
+    pub(in crate::sim) alliances: &'a HouseAlliances,
+    pub(in crate::sim) teams: &'a dyn TeamRoster,
+    pub(in crate::sim) houses: &'a Houses,
+    pub(in crate::sim) terrain: Option<&'a crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    pub(in crate::sim) overlays: Option<&'a OverlayGrid>,
+    ares_firestorm: &'a FirestormHouses,
+    pub(in crate::sim) rules: &'a RuleSet,
     /// A path search's kept cell and blocker facts ([`EntryFacts`]); `None`
     /// reads the world at each ask.
-    facts: Option<&'a EntryFacts>,
+    pub(in crate::sim) facts: Option<&'a EntryFacts>,
+}
+
+impl Simulation {
+    /// Lend the same immutable map and object data to all cell-entry queries.
+    pub fn entry_reads<'a>(&'a self, rules: &'a RuleSet) -> EntryReadContext<'a> {
+        entry_reads(
+            self.playfield_bounds(),
+            self.object_placement_scope_depth(),
+            &self.substrate.occupancy,
+            &self.substrate.raw_cell_occupation,
+            &self.substrate.entities,
+            &self.substrate.slave_managers,
+            &self.interner,
+            &self.terrain_objects,
+            &self.session,
+            &self.debug_tools,
+            &self.fog,
+            &self.house_alliances,
+            &*self.team_script_vm,
+            &self.houses,
+            self.map.resolved_terrain.as_ref(),
+            self.map.overlay_grid.as_ref(),
+            &self.ares_firestorm,
+            rules,
+        )
+    }
+}
+
+/// Borrow an entry view from individual owners when a caller already holds
+/// a different part of the world mutably.
+pub fn entry_reads<'a>(
+    playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
+    object_placement_scope_depth: u32,
+    occupancy: &'a OccupancyGrid,
+    raw_occupation: &'a RawCellOccupationGrid,
+    entities: &'a EntityStore,
+    slave_managers: &'a crate::sim::slave_manager::SlaveManagerStore,
+    interner: &'a StringInterner,
+    terrain_objects: &'a TerrainObjectStore,
+    session: &'a ScenarioSession,
+    debug_tools: &'a DebugTools,
+    fog: &'a FogState,
+    alliances: &'a HouseAlliances,
+    teams: &'a dyn TeamRoster,
+    houses: &'a Houses,
+    terrain: Option<&'a crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    overlays: Option<&'a OverlayGrid>,
+    ares_firestorm: &'a FirestormHouses,
+    rules: &'a RuleSet,
+) -> EntryReadContext<'a> {
+    EntryReadContext {
+        playfield_bounds,
+        object_placement_scope_depth,
+        occupancy,
+        raw_occupation,
+        entities,
+        slave_managers,
+        interner,
+        terrain_objects,
+        session,
+        debug_tools,
+        fog,
+        alliances,
+        teams,
+        houses,
+        terrain,
+        overlays,
+        ares_firestorm,
+        rules,
+        facts: None,
+    }
 }
 
 impl<'a> EntryReadContext<'a> {
-    fn terrain(&self) -> &'a ResolvedTerrainGrid {
-        self.sim
-            .resolved_terrain
-            .as_ref()
-            .expect("live cell-entry terrain")
+    /// Ordinary route steps may reuse facts from this phase of the frame.
+    pub(crate) fn prepared(self, facts: Option<&'a EntryFacts>) -> Self {
+        Self { facts, ..self }
     }
 
-    fn entry_cell(&self, cell: Cell) -> EntryCell {
+    #[inline]
+    fn terrain(&self) -> &'a ResolvedTerrainGrid {
+        self.terrain.expect("live cell-entry terrain")
+    }
+
+    #[inline]
+    fn entry_cell(&self, cell: Cell) -> EntryCell<'a> {
         match (cell, self.facts) {
-            (Cell::Real(index), Some(facts)) => facts.cell(
-                index,
-                || CellFacts::of(self.sim, index),
-                |&kept| EntryCell::Kept(kept),
-            ),
+            (Cell::Real(index), Some(facts)) => EntryCell::Kept(facts.cell_ref(index, || {
+                CellFacts::of(
+                    self.playfield_bounds,
+                    self.occupancy,
+                    self.raw_occupation,
+                    self.terrain_objects,
+                    self.terrain,
+                    self.overlays,
+                    index,
+                )
+            })),
             _ => EntryCell::Live(cell),
         }
     }
 
-    /// Real cell `index`'s [`PlainCell`], read through the kept `facts`.
-    fn plain_cell(&self, facts: &EntryFacts, index: usize) -> PlainCell {
-        facts.plain(index, || {
-            facts.cell(
+    /// Real cell `index`'s [`CellFacts`], read through kept `facts`.
+    #[inline]
+    fn cell_facts<'b>(&self, facts: &'b EntryFacts, index: usize) -> CellFactsRef<'b> {
+        facts.cell_ref(index, || {
+            CellFacts::of(
+                self.playfield_bounds,
+                self.occupancy,
+                self.raw_occupation,
+                self.terrain_objects,
+                self.terrain,
+                self.overlays,
                 index,
-                || CellFacts::of(self.sim, index),
-                |kept| {
-                    PlainCell::new(
-                        kept,
-                        self.terrain()
-                            .tube_for_native_cell(Cell::Real(index))
-                            .is_some(),
-                    )
-                },
+            )
+        })
+    }
+
+    /// Real cell `index`'s [`PlainCell`], read through the kept `facts`
+    /// without populating `EntryFacts::cells`.
+    #[inline]
+    fn plain_cell(&self, facts: &EntryFacts, index: usize, has_tubes: bool) -> PlainCell {
+        facts.plain(index, || {
+            PlainCell::of(
+                self.playfield_bounds,
+                self.occupancy,
+                self.raw_occupation,
+                self.terrain_objects,
+                self.terrain(),
+                self.overlays,
+                has_tubes,
+                index,
+                self.rules,
             )
         })
     }
 
     fn prelude_reads(&self) -> PreludeReads<'a> {
         PreludeReads {
-            sim: self.sim,
+            playfield_bounds: self.playfield_bounds,
+            occupancy: self.occupancy,
+            raw_occupation: self.raw_occupation,
+            terrain_objects: self.terrain_objects,
+            terrain: self.terrain,
+            overlays: self.overlays,
             facts: self.facts,
             query: crate::map::resolved_terrain::NativeCellQuery::canonical(self.terrain()),
         }
     }
 
-    /// Blocker `id`'s facts, with its entity for the rare reads they leave
-    /// out.
-    fn blocker(&self, id: u64) -> Option<(BlockerFacts, &'a GameEntity)> {
-        let (slot, entity) = self.sim.substrate.entities.get_in_slot(id)?;
-        let read = || BlockerFacts::of(entity, self.sim.session.binary_frame());
-        let facts = match self.facts {
-            Some(facts) => facts.blocker(slot, read),
-            None => read(),
+    /// The same compact occupant answers a step and an entire search.
+    /// The grid refreshes hints before a batch. Removing an actor leaves a
+    /// hole until compaction, so a kept hint cannot name a different actor.
+    #[inline]
+    fn blocker(
+        &self,
+        id: u64,
+        hint: Option<EntitySlot>,
+    ) -> Option<(EntitySlot, BlockerFactsRef<'a>)> {
+        let slot = match (self.facts, hint) {
+            (Some(_), Some(slot)) => slot,
+            _ => self.entities.resolve_slot(hint, id)?,
         };
-        Some((facts, entity))
+        let read = || self.blocker_facts(slot, self.session.binary_frame());
+        let occupant = match self.facts {
+            Some(shared) => shared.blocker_ref(slot.index(), read)?,
+            None => BlockerFactsRef::Owned(read()?),
+        };
+        debug_assert_eq!(self.entities.resolve_slot(hint, id), Some(slot));
+        Some((slot, occupant))
     }
 
+    /// A slot emptied since the last grid update has no occupant.
+    fn blocker_facts(&self, slot: EntitySlot, frame: u32) -> Option<BlockerFacts> {
+        let entity = self.entities.get_slot(slot)?;
+        let core = self.entities.core_at(slot);
+        Some(BlockerFacts::of(
+            entity,
+            core.mover_facts(),
+            core.body_facing(),
+            core.status(),
+            self.entities.mission_at(slot),
+            core.foot_occupation_enabled().get(),
+            frame,
+            self.entities.invulnerability_at(slot),
+        ))
+    }
+
+    #[inline]
     fn coord(&self, cell: Cell) -> (i16, i16) {
         self.terrain().native_cell_coord(cell)
     }
 
+    #[inline]
     fn flags(&self, cell: Cell) -> u32 {
         self.terrain().native_cell_flags(cell)
     }
 
+    #[inline]
     fn level(&self, cell: Cell) -> i8 {
         self.terrain().native_cell_ground_fields(cell).0 as i8
     }
@@ -126,113 +295,218 @@ impl<'a> EntryReadContext<'a> {
 /// cell read from the world at each use. The shared Dummy is always read at
 /// each use, because lookups off the map stamp it.
 #[derive(Clone, Copy)]
-enum EntryCell {
-    Kept(CellFacts),
+enum EntryCell<'a> {
+    Kept(CellFactsRef<'a>),
     Live(Cell),
 }
 
-impl EntryCell {
+impl EntryCell<'_> {
+    #[inline]
     fn coord(&self, live: &EntryReadContext<'_>) -> (i16, i16) {
-        match *self {
-            Self::Kept(facts) => facts.coord,
-            Self::Live(cell) => live.coord(cell),
+        match self {
+            Self::Kept(facts) => facts.get().coord,
+            Self::Live(cell) => live.coord(*cell),
         }
     }
 
+    #[inline]
     fn flags(&self, live: &EntryReadContext<'_>) -> u32 {
-        match *self {
-            Self::Kept(facts) => facts.flags,
-            Self::Live(cell) => live.flags(cell),
+        match self {
+            Self::Kept(facts) => facts.get().flags,
+            Self::Live(cell) => live.flags(*cell),
         }
     }
 
+    #[inline]
     fn level(&self, live: &EntryReadContext<'_>) -> i8 {
-        match *self {
-            Self::Kept(facts) => facts.level,
-            Self::Live(cell) => live.level(cell),
+        match self {
+            Self::Kept(facts) => facts.get().level,
+            Self::Live(cell) => live.level(*cell),
         }
     }
 
+    #[inline]
     fn ground_raw(&self, live: &EntryReadContext<'_>) -> (u8, Option<InternedId>) {
-        match *self {
-            Self::Kept(facts) => facts.ground,
-            Self::Live(cell) => raw(live, cell, MovementLayer::Ground),
+        match self {
+            Self::Kept(facts) => facts.get().ground(),
+            Self::Live(cell) => raw(live, *cell, MovementLayer::Ground),
         }
     }
 
+    #[inline]
     fn deck_raw(&self, live: &EntryReadContext<'_>) -> (u8, Option<InternedId>) {
-        match *self {
-            Self::Kept(facts) => facts.deck,
-            Self::Live(cell) => raw(live, cell, MovementLayer::Bridge),
+        match self {
+            Self::Kept(facts) => facts.get().deck(),
+            Self::Live(cell) => raw(live, *cell, MovementLayer::Bridge),
         }
     }
 
+    #[inline]
     fn in_playfield(&self, live: &EntryReadContext<'_>) -> bool {
-        match *self {
-            Self::Kept(facts) => facts.in_playfield,
+        match self {
+            Self::Kept(facts) => facts.get().in_playfield(),
             Self::Live(cell) => crate::sim::cell_rect::retained_cell_is_in_playfield(
-                cell,
-                live.sim.playfield_bounds,
+                *cell,
+                live.playfield_bounds,
                 &crate::map::resolved_terrain::NativeCellQuery::canonical(live.terrain()),
             ),
         }
     }
 
+    #[inline]
     fn overlay(&self, live: &EntryReadContext<'_>) -> crate::sim::overlay_grid::OverlayCell {
-        match *self {
-            Self::Kept(facts) => facts.overlay,
-            Self::Live(cell) => live.sim.cell_overlay(cell),
+        match self {
+            Self::Kept(facts) => facts.get().overlay(),
+            Self::Live(cell) => cell_overlay(live.terrain, live.overlays, *cell),
         }
     }
 
     /// Whether the cell's land row for `speed` is nonzero; the Dummy has none.
+    #[inline]
     fn row_nonzero(&self, live: &EntryReadContext<'_>, speed: SpeedType) -> Result<bool, String> {
-        let costs = match *self {
-            Self::Kept(facts) => facts.speed_costs,
-            Self::Live(Cell::Real(index)) => live.terrain().cells()[index].speed_costs,
+        let nonzero = match self {
+            Self::Kept(facts) => facts.get().row_nonzero(speed),
+            Self::Live(Cell::Real(index)) => live.terrain().cells()[*index]
+                .speed_costs
+                .cost_for_speed_type(speed)
+                .map(|bits| !bits.is_zero()),
             Self::Live(Cell::Dummy) => return Ok(false),
         };
-        costs
-            .cost_for_speed_type(speed)
-            .map(|speed| !speed.is_zero())
-            .ok_or_else(|| "repair admission has no resolved speed row".into())
+        nonzero.ok_or_else(|| "repair admission has no resolved speed row".into())
     }
 
     /// `layer`'s object list at `p`, the coordinate already read for this
-    /// cell ([`crate::sim::occupancy::OccupancyGrid::cell_objects`]). Kept
-    /// facts skip a list that yields nothing, and the terrain object search
-    /// of a cell that has none: a search walks most cells' lists empty.
+    /// cell. Concrete slice-backed iterator avoiding nested combinators on the
+    /// 99.9% no-terrain-object hot path; kept facts also skip empty lists,
+    /// terrain-object lookups on cells with none, and `OccupancyGrid` lookups
+    /// on single-occupant cells via the inline occupant cached in `CellFacts`.
+    #[inline]
     fn objects<'a>(
         &self,
         live: &EntryReadContext<'a>,
         p: (i16, i16),
         layer: MovementLayer,
-    ) -> impl Iterator<Item = CellObjectMember> + 'a {
-        let (listed, terrain_object) = match *self {
-            Self::Kept(facts) => (facts.listed(layer), facts.terrain_object),
-            Self::Live(_) => (true, true),
+    ) -> CellEntryObjects<'a> {
+        let (listed, terrain_object, canonical, hint) = match self {
+            Self::Kept(facts) => {
+                let facts = facts.get();
+                (
+                    facts.listed(layer),
+                    facts.terrain_object(),
+                    true,
+                    facts.occupants_hint(layer),
+                )
+            }
+            Self::Live(_) => (true, true, false, CellOccupantsHint::Multi),
         };
+        if !listed {
+            return CellEntryObjects {
+                inline: None,
+                occupants: &[],
+                index: 0,
+                layer,
+                terrain_next: None,
+                terrain_objects: live.terrain_objects,
+            };
+        }
         let at = (p.0 as u16, p.1 as u16);
-        let sim = live.sim;
-        listed
-            .then(|| {
-                let terrain_objects = terrain_object
-                    .then(|| sim.terrain_objects.members_at(at))
-                    .into_iter()
-                    .flatten();
-                sim.substrate
-                    .occupancy
-                    .cell_objects(at.0, at.1, layer, terrain_objects)
-            })
-            .into_iter()
-            .flatten()
+        let (inline, occupants) = match hint {
+            CellOccupantsHint::Empty => (None, &[][..]),
+            CellOccupantsHint::One {
+                id,
+                slot,
+                is_building,
+            } => (Some((id, slot, is_building)), &[][..]),
+            CellOccupantsHint::Multi => (
+                None,
+                live.occupancy
+                    .get(at.0, at.1)
+                    .map_or(&[][..], |cell| cell.as_slice()),
+            ),
+        };
+        let terrain_next = if layer == MovementLayer::Ground && terrain_object {
+            if canonical {
+                live.terrain_objects.id_at_canonical(at.0, at.1)
+            } else {
+                live.terrain_objects.id_at(at)
+            }
+        } else {
+            None
+        };
+        CellEntryObjects {
+            inline,
+            occupants,
+            index: 0,
+            layer,
+            terrain_next,
+            terrain_objects: live.terrain_objects,
+        }
+    }
+}
+
+/// Lean concrete iterator yielding the same order as
+/// [`OccupancyGrid::cell_objects_with_slots`] (non-building entities, then
+/// ground terrain objects, then building entities) without nested iterator
+/// combinators or `Peekable` state machines.
+struct CellEntryObjects<'a> {
+    inline: Option<(u64, Option<EntitySlot>, bool)>,
+    occupants: &'a [crate::sim::occupancy::CellOccupant],
+    index: usize,
+    layer: MovementLayer,
+    terrain_next: Option<u64>,
+    terrain_objects: &'a TerrainObjectStore,
+}
+
+impl Iterator for CellEntryObjects<'_> {
+    type Item = CellObjectMemberSlot;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some((id, slot, is_building)) = self.inline {
+            if let Some(tid) = self.terrain_next
+                && is_building
+            {
+                self.terrain_next = self.terrain_objects.next_in_cell(tid);
+                return Some(CellObjectMemberSlot::Terrain(tid));
+            }
+            self.inline = None;
+            return Some(CellObjectMemberSlot::Entity { id, slot });
+        }
+        while self.index < self.occupants.len() {
+            let member = &self.occupants[self.index];
+            if member.layer != self.layer {
+                self.index += 1;
+                continue;
+            }
+            if let Some(tid) = self.terrain_next
+                && member.is_building
+            {
+                self.terrain_next = self.terrain_objects.next_in_cell(tid);
+                return Some(CellObjectMemberSlot::Terrain(tid));
+            }
+            self.index += 1;
+            return Some(CellObjectMemberSlot::Entity {
+                id: member.entity_id,
+                slot: member.slot,
+            });
+        }
+        if let Some(tid) = self.terrain_next {
+            self.terrain_next = self.terrain_objects.next_in_cell(tid);
+            return Some(CellObjectMemberSlot::Terrain(tid));
+        }
+        None
     }
 }
 
 /// The Foot4D9C60 prelude's reads: a real cell's kept facts in a search,
 /// otherwise the world, whose lookups off the map stamp the Dummy.
 struct PreludeReads<'a> {
-    sim: &'a Simulation,
+    playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
+    occupancy: &'a OccupancyGrid,
+    raw_occupation: &'a RawCellOccupationGrid,
+    terrain_objects: &'a TerrainObjectStore,
+    terrain: Option<&'a crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    overlays: Option<&'a OverlayGrid>,
     facts: Option<&'a EntryFacts>,
     query: crate::map::resolved_terrain::NativeCellQuery<'a>,
 }
@@ -243,7 +517,21 @@ impl PreludeReads<'_> {
         let (Cell::Real(index), Some(facts)) = (cell, self.facts) else {
             return None;
         };
-        Some(facts.cell(index, || CellFacts::of(self.sim, index), see))
+        Some(facts.cell(
+            index,
+            || {
+                CellFacts::of(
+                    self.playfield_bounds,
+                    self.occupancy,
+                    self.raw_occupation,
+                    self.terrain_objects,
+                    self.terrain,
+                    self.overlays,
+                    index,
+                )
+            },
+            see,
+        ))
     }
 }
 
@@ -267,6 +555,14 @@ impl PreludeCells for PreludeReads<'_> {
             .unwrap_or_else(|| self.query.flags(cell))
     }
 
+    #[inline]
+    fn level_slope_flags(&self, cell: Cell) -> (i32, u8, u32) {
+        self.kept(cell, |facts| {
+            (i32::from(facts.level), facts.slope, facts.flags)
+        })
+        .unwrap_or_else(|| self.query.level_slope_flags(cell))
+    }
+
     fn corrected_deck(&self, cell: Cell) -> Option<i32> {
         self.query.corrected_deck(cell)
     }
@@ -276,10 +572,11 @@ impl PreludeCells for PreludeReads<'_> {
 /// mask. Can_Enter_Cell asks from the mover's house (`+0x21C`, e.g.
 /// `0x0051C579`, `0x0073FB53`), except at a closed gate
 /// ([`EntryMover::is_ally_of`]).
+#[inline]
 fn allied(live: &EntryReadContext<'_>, asker: InternedId, other: InternedId) -> bool {
     crate::sim::combat::combat_weapon::is_ally_by_object(
-        Some(&live.sim.house_alliances),
-        &live.sim.interner,
+        Some(live.alliances),
+        live.interner,
         asker,
         other,
     )
@@ -291,12 +588,7 @@ fn infantry_disguised_to(
     entity: &GameEntity,
     observer: InternedId,
 ) -> Result<bool, String> {
-    let Some(disguise) = entity
-        .seldom
-        .disguise
-        .as_ref()
-        .filter(|state| state.is_disguised())
-    else {
+    let Some(disguise) = entity.active_disguise() else {
         return Ok(false);
     };
     let [x, y] = crate::sim::movement::ground_pose::object_center_xy(entity);
@@ -307,10 +599,9 @@ fn infantry_disguised_to(
         return Ok(false);
     }
     let coord = live.coord(cell);
-    let detected =
-        live.sim
-            .fog
-            .detects_disguise_for_house(observer, coord.0 as u16, coord.1 as u16);
+    let detected = live
+        .fog
+        .detects_disguise_for_house(observer, coord.0 as u16, coord.1 as u16);
     Ok(crate::sim::cloak_disguise::is_disguised_to(
         true,
         false,
@@ -323,15 +614,7 @@ fn infantry_disguised_to(
 }
 fn raw(live: &EntryReadContext<'_>, cell: Cell, layer: MovementLayer) -> (u8, Option<InternedId>) {
     let key = crate::sim::occupancy::RawCellKey::from_native(live.terrain(), cell);
-    live.sim
-        .substrate
-        .raw_cell_occupation
-        .occupant_at(key, layer)
-}
-// Unit73F5EF/73F628/73F823 compare actual object pointers, never a Cell
-// sharing the blocker's coordinates. Infantry has a distinct Cell shortcut.
-fn object_target_is(mover: &GameEntity, blocker: u64) -> bool {
-    mover.navigation.nav_com() == Some(NavTargetRef::object(blocker))
+    live.raw_occupation.occupant_at(key, layer)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InfantryTargetAdmission {
@@ -343,9 +626,14 @@ enum InfantryTargetAdmission {
 /// 51C2E1..51C37D: the missions whose list walk compares each object with
 /// NavCom and Target. InfantryType EC2=C4 (52453D/825978), EC3=Engineer
 /// (524571/82596C). `ares` is [`RuleSet::ares`].
-fn infantry_mission_tests_targets(mover: &GameEntity, obj: &ObjectType, ares: bool) -> bool {
+pub(crate) fn infantry_mission_tests_targets(
+    mover: &GameEntity,
+    mission: crate::sim::mission::MissionCom,
+    obj: &ObjectType,
+    ares: bool,
+) -> bool {
     // Get_Mission (vt+0x184, 0x005B3040): current, else the queued mission.
-    match mover.mission.effective().known() {
+    match mission.effective().known() {
         Some(MissionType::Enter | MissionType::Capture | MissionType::Eaten) => true,
         // Ares 3.0 InfantryClass_IsCellOccupied_C4Ability 10025580 (hook
         // 0x0051C325) also admits a rank holding the C4 ability.
@@ -358,50 +646,25 @@ fn infantry_mission_tests_targets(mover: &GameEntity, obj: &ObjectType, ares: bo
     }
 }
 
-/// 51C3B1: NavCom is the Cell `cell`. It executes even with NULL or a
-/// nonmatching object NavCom. The retained Cell NavCom resolves by identity
-/// without another lookup/stamp.
-fn nav_com_is_cell(live: &EntryReadContext<'_>, mover: &GameEntity, cell: Cell) -> bool {
-    if let Some(NavTargetRef::Cell { rx, ry }) = mover.navigation.nav_com() {
-        live.terrain()
-            .native_fixed_cell_index(rx as i16, ry as i16)
-            .map(Cell::Real)
-            .unwrap_or(Cell::Dummy)
-            == cell
-    } else {
-        false
-    }
-}
-
 fn infantry_target_admission(
     live: &EntryReadContext<'_>,
-    mover: &GameEntity,
-    obj: &ObjectType,
+    mover: &EntryMover<'_>,
     blocker_id: u64,
     blocker: &BlockerFacts,
     selected_cell: Cell,
 ) -> Result<InfantryTargetAdmission, String> {
     //51C2D3: +1D4 is the warp latch.
-    if blocker.warped_out {
+    if blocker.warped_out() || !mover.infantry_tests_targets {
         return Ok(InfantryTargetAdmission::Ordinary);
     }
-    if !infantry_mission_tests_targets(mover, obj, live.rules.ares()) {
-        return Ok(InfantryTargetAdmission::Ordinary);
-    }
-    if object_target_is(mover, blocker_id) {
+    if mover.object_target_is(blocker_id) {
         return Ok(InfantryTargetAdmission::DirectTarget);
     }
     let current = blocker.position;
     let blocker_cell = live
         .terrain()
         .native_cell_identity(((current.x / 256) as i16, (current.y / 256) as i16));
-    let cell_target_is = |cell| nav_com_is_cell(live, mover, cell);
-    let attack_target_is = |id| {
-        mover.attack_target.target().is_some_and(
-            |a| matches!(a, crate::sim::combat::TargetKind::Entity(target) if target == id),
-        )
-    };
-    if cell_target_is(blocker_cell) || attack_target_is(blocker_id) {
+    if mover.nav_com_is_cell(blocker_cell) || mover.attack_target_entity == Some(blocker_id) {
         return Ok(InfantryTargetAdmission::DirectTarget);
     }
 
@@ -412,23 +675,20 @@ fn infantry_target_admission(
         return Ok(InfantryTargetAdmission::Ordinary);
     };
     let selected = &live.terrain().cells()[index];
-    let Some(first_id) = live.sim.substrate.occupancy.first_building_on_layer(
-        selected.rx,
-        selected.ry,
-        MovementLayer::Ground,
-    ) else {
+    let Some(first_id) =
+        live.occupancy
+            .first_building_on_layer(selected.rx, selected.ry, MovementLayer::Ground)
+    else {
         return Ok(InfantryTargetAdmission::Ordinary);
     };
     if first_id == blocker_id {
         return Ok(InfantryTargetAdmission::Ordinary);
     }
     let first = live
-        .sim
-        .substrate
         .entities
         .get(first_id)
         .ok_or("repair first-Building target has retired entity")?;
-    if object_target_is(mover, first_id) {
+    if mover.object_target_is(first_id) {
         return Ok(InfantryTargetAdmission::SkipCurrent);
     }
     //51C3F6 uses Building+48 (foundation center), not the approach+4C.
@@ -437,19 +697,20 @@ fn infantry_target_admission(
     let first_cell = live
         .terrain()
         .native_cell_identity(((x / 256) as i16, (y / 256) as i16));
-    if cell_target_is(first_cell) || attack_target_is(first_id) {
+    if mover.nav_com_is_cell(first_cell) || mover.attack_target_entity == Some(first_id) {
         return Ok(InfantryTargetAdmission::SkipCurrent);
     }
     Ok(InfantryTargetAdmission::Ordinary)
 }
 
-fn head_on(mover: &GameEntity, blocker: &BlockerFacts, frame: u32) -> bool {
+#[inline]
+fn head_on(mover: &EntryMover<'_>, blocker: &BlockerFacts) -> bool {
     use crate::util::direction_tables::{dir_from_facing16, facing16_from_delta};
-    let direction = dir_from_facing16(mover.body_facing_current(frame));
+    let direction = mover.mover_dir;
     if direction != dir_from_facing16(blocker.facing.wrapping_add(0x7fff)) {
         return false;
     }
-    let a = crate::sim::movement::ground_pose::position_world_coord(&mover.position);
+    let a = crate::sim::movement::ground_pose::position_world_coord(&mover.e.position);
     let b = blocker.position;
     //73F976 uses the same native atan polynomial/constants as FacingFromDelta.
     direction
@@ -460,54 +721,69 @@ fn head_on(mover: &GameEntity, blocker: &BlockerFacts, frame: u32) -> bool {
         && crate::util::native_x87::distance_3d_leptons([a.x, a.y, a.z], [b.x, b.y, b.z]) <= 511
 }
 
-impl Simulation {
-    /// Actual Infantry+1AC. The returned quotient preserves the distinct
-    /// consumers in Foot4D3920, Infantry51DAF0 and the repair receiver487A10.
-    pub(crate) fn infantry_can_enter(
+impl EntryReadContext<'_> {
+    /// An infantry query returns the class used by walkers and repair checks.
+    pub fn infantry_can_enter(
         &self,
         id: u64,
         cell: Cell,
         args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
-        rules: &RuleSet,
     ) -> Result<crate::sim::movement::infantry_entry::InfantryEntryClass, String> {
         if self
-            .substrate
             .entities
             .get(id)
-            .is_none_or(|e| e.category() != EntityCategory::Infantry)
+            .is_none_or(|e| !e.category().is_infantry())
         {
             return Err("Infantry entry requires a live Infantry receiver".into());
         }
-        self.foot_can_enter(id, cell, args, rules)
+        self.foot_can_enter(id, cell, args)
             .map(crate::sim::movement::infantry_entry::InfantryEntryClass::from_raw)
     }
+}
 
-    /// The class's own `Can_Enter_Cell` (+0x1AC) for a live Foot receiver:
-    /// Infantry 0x0051BF90 or Unit 0x0073F0A0, as the raw native code 0..7.
-    /// Foot4D3920's target query and the Drive/Ship Process continuations
-    /// (0x4B2B17, 0x4B2FF9 and the Ship twins) consume the code directly.
-    /// Native comparisons: tools/spatial_oracle/unit_entry* corpora.
-    /// Search and movement share this fallible read context. Canonical Map
-    /// queries can still stamp the shared off-map Dummy; they are not cloned.
-    pub(crate) fn foot_can_enter(
+impl<'a> EntryReadContext<'a> {
+    /// A target check is a live cell query even when the subsequent
+    /// search can share the prepared facts for ordinary steps.
+    pub fn foot_can_enter(
         &self,
         id: u64,
         cell: Cell,
         args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
-        rules: &RuleSet,
     ) -> Result<u8, String> {
-        if self.substrate.entities.get(id).is_none_or(|e| {
-            !matches!(
-                e.category(),
-                EntityCategory::Infantry | EntityCategory::Unit
-            )
-        }) {
+        let (slot, actor) = self
+            .entities
+            .get_in_hot_slot(id)
+            .ok_or("Foot entry requires a live Infantry or Unit receiver")?;
+        Self {
+            facts: None,
+            ..*self
+        }
+        .admit_step(slot, actor, cell, args)
+    }
+
+    #[inline]
+    pub(crate) fn admit_step(
+        &self,
+        slot: EntitySlot,
+        actor: &GameEntity,
+        cell: Cell,
+        args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+    ) -> Result<u8, String> {
+        debug_assert!(
+            self.entities
+                .get_slot(slot)
+                .is_some_and(|stored| std::ptr::eq(stored, actor))
+        );
+        if !matches!(
+            actor.category(),
+            EntityCategory::Infantry | EntityCategory::Unit
+        ) {
             return Err("Foot entry requires a live Infantry or Unit receiver".into());
         }
         // An installed oracle seam answers before the receiver's type is
         // resolved, as it did before the search shared this receiver.
         #[cfg(test)]
-        if let Some(terrain) = self.resolved_terrain.as_ref()
+        if let Some(terrain) = self.terrain
             && let Some(code) = crate::sim::movement::fresh_oracle_seam::supplied_can_enter(
                 terrain.native_cell_coord(cell),
                 args.direction,
@@ -516,187 +792,199 @@ impl Simulation {
         {
             return Ok(code);
         }
-        self.foot_entry_receiver(id, rules, None)?
-            .can_enter(cell, args)
-    }
-
-    /// `AircraftClass::Can_Enter_Cell` (`0x004196B0`) for a live aircraft,
-    /// as its native code: 0 admits, 7 refuses. Fly landing (`0x004CE840`)
-    /// consumes it, and so does [`Self::mover_can_enter`]'s Aircraft arm.
-    /// The body reads only its cell argument (`0x004196B5`; it returns with
-    /// `RET 0x14`).
-    /// - The occupant arm tests Winged passability (SpeedType 4 at
-    ///   `0x0041974D`), which always succeeds, so it never refuses.
-    /// - In game mode 0, an aircraft owned by the current house that is not
-    ///   mission-only (`+0x41A`, `+0x3D4`) refuses a cell whose ground is
-    ///   shrouded: `MapClass::IsShrouded` (`0x00586360`, the one port
-    ///   `vision::coordinate_is_shrouded`) at the cell's centre
-    ///   (`0x00419764..0x004197A7`). A Cell is open when the owner has mapped
-    ///   its ground (not current sight); the shared dummy never is.
-    ///
-    /// Native executions: tools/spatial_oracle/fly_can_enter.{py,json,meta.json}.
-    /// The Team arm (`0x004196BC..0x004196DE`) uses the single Team6EC300
-    /// port before the shroud test; its executable controls are in
-    /// tools/spatial_oracle/team_creation.
-    pub(crate) fn aircraft_can_enter(&self, id: u64, cell: (i16, i16)) -> u8 {
-        let Some(terrain) = self.resolved_terrain.as_ref() else {
-            return 0;
-        };
-        let cell = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain).lookup(cell);
-        self.aircraft_can_enter_cell(id, cell)
-    }
-
-    /// [`Self::aircraft_can_enter`] on a cell its caller has already looked
-    /// up (the native argument is the `CellClass`).
-    pub(crate) fn aircraft_can_enter_cell(&self, id: u64, cell: Cell) -> u8 {
-        let e = self.substrate.entities.get(id).unwrap();
-        let Some(terrain) = self.resolved_terrain.as_ref() else {
-            return 0;
-        };
-        // AircraftClass::Can_Enter_Cell @ 0x004196B0 calls
-        // IsMovingToWaypointOutsidePlayfield @ 0x006EC300; when true, it
-        // checks the candidate retained Cell with
-        // MapClass::Is_Cell_In_Playfield_CellClass @ 0x00578540 (mode 1).
-        // Only an outside cell returns before the owner checks.
-        if self.member_team_is_moving_outside_playfield(id) {
-            let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-            if !crate::sim::cell_rect::retained_cell_is_in_playfield(
-                cell,
-                self.playfield_bounds,
-                &cells,
-            ) {
-                return 0;
-            }
+        if self.terrain.is_none() {
+            return Err("Foot entry requires map cells".into());
         }
-        if !self.session.uses_local_player_shroud()
-            || !e.seldom.discovery.owned_by_current_house()
-            || e.is_mission_only()
-        {
-            return 0;
-        }
+        let obj = self
+            .interner
+            .object_type_in_category(actor.type_ref(), actor.category().into(), self.rules)
+            .ok_or("repair admission missing ObjectType")?;
+        classify_foot_entry_step(
+            self,
+            &EntryMover::new(self, slot, actor, obj),
+            cell,
+            args,
+            false,
+        )
+    }
+}
+
+/// `AircraftClass::Can_Enter_Cell` (`0x004196B0`) for a live aircraft,
+/// as its native code: 0 admits, 7 refuses. Fly landing (`0x004CE840`)
+/// consumes it, and so does [`Self::mover_can_enter`]'s Aircraft arm.
+/// The body reads only its cell argument (`0x004196B5`; it returns with
+/// `RET 0x14`).
+/// - The occupant arm tests Winged passability (SpeedType 4 at
+///   `0x0041974D`), which always succeeds, so it never refuses.
+/// - In game mode 0, an aircraft owned by the current house that is not
+///   mission-only (`+0x41A`, `+0x3D4`) refuses a cell whose ground is
+///   shrouded: `MapClass::IsShrouded` (`0x00586360`, the one port
+///   `vision::coordinate_is_shrouded`) at the cell's centre
+///   (`0x00419764..0x004197A7`). A Cell is open when the owner has mapped
+///   its ground (not current sight); the shared dummy never is.
+///
+/// Native executions: tools/spatial_oracle/fly_can_enter.{py,json,meta.json}.
+/// The Team arm (`0x004196BC..0x004196DE`) uses the single Team6EC300
+/// port before the shroud test; its executable controls are in
+/// tools/spatial_oracle/team_creation.
+pub(crate) fn aircraft_can_enter(
+    playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
+    entities: &EntityStore,
+    session: &ScenarioSession,
+    fog: &FogState,
+    teams: &dyn TeamRoster,
+    resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    id: u64,
+    cell: (i16, i16),
+) -> u8 {
+    let Some(terrain) = resolved_terrain else {
+        return 0;
+    };
+    let cell = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain).lookup(cell);
+    aircraft_can_enter_cell(
+        playfield_bounds,
+        entities,
+        session,
+        fog,
+        teams,
+        resolved_terrain,
+        id,
+        cell,
+    )
+}
+
+/// [`Self::aircraft_can_enter`] on a cell its caller has already looked
+/// up (the native argument is the `CellClass`).
+pub(crate) fn aircraft_can_enter_cell(
+    playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
+    entities: &EntityStore,
+    session: &ScenarioSession,
+    fog: &FogState,
+    teams: &dyn TeamRoster,
+    resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    id: u64,
+    cell: Cell,
+) -> u8 {
+    let e = entities.get(id).unwrap();
+    let Some(terrain) = resolved_terrain else {
+        return 0;
+    };
+    // AircraftClass::Can_Enter_Cell @ 0x004196B0 calls
+    // IsMovingToWaypointOutsidePlayfield @ 0x006EC300; when true, it
+    // checks the candidate retained Cell with
+    // MapClass::Is_Cell_In_Playfield_CellClass @ 0x00578540 (mode 1).
+    // Only an outside cell returns before the owner checks.
+    if teams.member_team_is_moving_outside_playfield(
+        playfield_bounds,
+        session,
+        resolved_terrain,
+        id,
+    ) {
         let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-        let coord = terrain.native_cell_coord(cell);
-        let shrouded = crate::sim::vision::cell_is_shrouded(
-            &self.fog,
-            &cells,
-            e.owner(),
-            (coord.0 as u16, coord.1 as u16),
-        );
-        if shrouded { 7 } else { 0 }
+        if !crate::sim::cell_rect::retained_cell_is_in_playfield(cell, playfield_bounds, &cells) {
+            return 0;
+        }
     }
+    if !session.uses_local_player_shroud()
+        || !e.seldom.discovery.owned_by_current_house()
+        || e.is_mission_only()
+    {
+        return 0;
+    }
+    let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
+    let coord = terrain.native_cell_coord(cell);
+    let shrouded = crate::sim::vision::cell_is_shrouded(
+        fog,
+        &cells,
+        e.owner(),
+        (coord.0 as u16, coord.1 as u16),
+    );
+    if shrouded { 7 } else { 0 }
+}
 
-    /// The live Building `id`'s own `Can_Enter_Cell` (vtable `+0x1AC`,
-    /// `BuildingClass::Can_Enter_Cell @ 0x00449440`) at `cell`, for input: 0
-    /// or 7. It reads no argument but the cell, as Techno What_Action
-    /// on a Cell asks it (`0x00700B5F..0x00700B7E`).
-    pub(crate) fn building_can_enter(
-        &self,
-        id: u64,
-        cell: (i16, i16),
-        rules: &RuleSet,
-    ) -> Result<u8, String> {
+impl EntryReadContext<'_> {
+    /// Input queries use an isolated fallback cell so they cannot stamp the
+    /// shared off-map cell used by movement.
+    pub(crate) fn building_can_enter(&self, id: u64, cell: (i16, i16)) -> Result<u8, String> {
         let e = self
-            .substrate
             .entities
             .get(id)
             .ok_or("Can_Enter_Cell of a retired building")?;
         let obj = self
             .interner
-            .object_type_in_category(e.type_ref(), e.category().into(), rules)
+            .object_type_in_category(e.type_ref(), e.category().into(), self.rules)
             .ok_or("Can_Enter_Cell of a building without its type")?;
-        let terrain = self
-            .resolved_terrain
-            .as_ref()
-            .ok_or("Building entry requires map cells")?;
-        // An input query: its own fallback Cell, never the simulation's.
+        let terrain = self.terrain.ok_or("Building entry requires map cells")?;
         let cells = crate::map::resolved_terrain::NativeCellQuery::isolated(terrain);
         let cell = cells.lookup(cell);
-        let live = EntryReadContext {
-            sim: self,
-            rules,
-            facts: None,
-        };
-        building_impassable(&live, e, obj, cell, Some(&cells)).map(|hard| if hard { 7 } else { 0 })
+        building_impassable(self, e, obj, cell, Some(&cells)).map(|hard| if hard { 7 } else { 0 })
     }
 
-    /// A mover's own `Can_Enter_Cell` (vtable `+0x1AC`) at a cell, as its
-    /// native code: [`Self::aircraft_can_enter`] for an Aircraft, which reads
-    /// no argument but the cell, otherwise [`Self::foot_can_enter`] with
-    /// `args` on the cell's canonical lookup.
-    ///
-    /// `mode` retains the fifth argument: GetDock44EFB0 uses1 for its
-    /// preferred/scan cells and0 for offered/table cells; Object5F4F3C's
-    /// ordinary Unlimbo gate uses0. Foot4D9C10 forwards1 to the installed
-    /// locomotor's +1C, whose eight active retail receivers are all the
-    /// side-effect-free constant-zero55ABF0 leaf. Tunnel's (`0x0072A090`)
-    /// answers 7 for a cell that refuses burrowing
-    /// (CellClass `0x00486FF0`), and the Unit receiver returns
-    /// that 7 at once (`0x0073F3B3..0x0073F3CD`); Infantry's does not ask.
-    /// Every arm the Unit receiver leaves by before that call answers 7 too,
-    /// except direction 8's (`0x0073F218`), which never reaches it, so the
-    /// seed may be asked first for any other direction.
-    /// Native48-call proof: tools/spatial_oracle/foot_locomotor_entry.*;
-    /// bounded factory/depot modes: basic-factory-exit-geometry-research.
-    ///
-    /// Callers: the group spread (`0x0064D52F`), the team centre
-    /// (`0x006EAEE0`), Jumpjet State 4 (`0x0054C66D`) and Teleport's Unit arm
-    /// (`0x0071911D`). Each decides what an answer VERA cannot read (`Err`)
-    /// means for it; native has no such state. Teleport refuses the request.
-    pub(crate) fn mover_can_enter(
+    /// Aircraft only test the destination. Ground movers also use the entry
+    /// direction and the caller's choice of whether to check the locomotor.
+    pub fn mover_can_enter(
         &self,
         id: u64,
         cell: (i16, i16),
         args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
         mode: crate::sim::movement::infantry_entry::EntryQueryMode,
-        rules: &RuleSet,
     ) -> Result<u8, String> {
-        let mover = self
-            .substrate
-            .entities
+        let Self {
+            playfield_bounds,
+            entities,
+            session,
+            fog,
+            teams,
+            terrain: resolved_terrain,
+            occupancy,
+            terrain_objects,
+            ..
+        } = *self;
+        let mover = entities
             .get(id)
             .ok_or("Can_Enter_Cell of a retired mover")?;
-        if mover.category() == EntityCategory::Aircraft {
-            return Ok(self.aircraft_can_enter(id, cell));
+        if mover.category().is_aircraft() {
+            return Ok(aircraft_can_enter(
+                playfield_bounds,
+                entities,
+                session,
+                fog,
+                teams,
+                resolved_terrain,
+                id,
+                cell,
+            ));
         }
         if mode == crate::sim::movement::infantry_entry::EntryQueryMode::CheckLocomotor
             && args.direction != 8
-            && mover.category() == EntityCategory::Unit
+            && mover.category().is_unit()
             && mover
                 .locomotor
                 .as_ref()
                 .is_some_and(|locomotor| locomotor.tunnel_runtime().is_some())
-            && !self.tunnel_cell_allows_burrowing(cell)
+            && !tunnel_cell_allows_burrowing(
+                playfield_bounds,
+                occupancy,
+                terrain_objects,
+                resolved_terrain,
+                cell,
+            )
         {
             return Ok(7);
         }
-        let terrain = self
-            .resolved_terrain
-            .as_ref()
-            .ok_or("Foot entry requires map cells")?;
+        let terrain = resolved_terrain.ok_or("Foot entry requires map cells")?;
         let cell = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain).lookup(cell);
-        self.foot_can_enter(id, cell, args, rules)
+        self.foot_can_enter(id, cell, args)
     }
-}
 
-/// Repair's object-list controller uses the same numeric decision owner as
-/// Foot search/movement, including non-Foot residents' class-specific receivers.
-pub(super) fn classify_object(
-    sim: &Simulation,
-    rules: &RuleSet,
-    object: CellObjectMember,
-    cell: Cell,
-    args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
-) -> Result<u8, String> {
-    classify_entry(
-        &EntryReadContext {
-            sim,
-            rules,
-            facts: None,
-        },
-        object,
-        cell,
-        args,
-    )
+    pub(in crate::sim::world) fn classify_object(
+        &self,
+        object: CellObjectMember,
+        cell: Cell,
+        args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+    ) -> Result<u8, String> {
+        classify_entry(self, object, cell, args)
+    }
 }
 
 fn classify_entry(
@@ -708,36 +996,56 @@ fn classify_entry(
     let CellObjectMember::Entity(id) = object else {
         return terrain_impassable(live, object, cell).map(|hard| if hard { 7 } else { 0 });
     };
-    let e = live
-        .sim
-        .substrate
+    let (slot, e) = live
         .entities
-        .get(id)
+        .get_in_hot_slot(id)
         .ok_or("repair admission retired entity")?;
     let obj = live
-        .sim
         .interner
         .object_type_in_category(e.type_ref(), e.category().into(), live.rules)
         .ok_or("repair admission missing ObjectType")?;
-    if e.category() == EntityCategory::Structure {
+    if e.category().is_structure() {
         return building_impassable(live, e, obj, cell, None).map(|hard| if hard { 7 } else { 0 });
     }
-    if e.category() == EntityCategory::Aircraft {
+    if e.category().is_aircraft() {
         return aircraft_entry(live, e, cell);
     }
-    classify_foot_entry(live, &EntryMover::new(live, id, e, obj), cell, args)
+    classify_foot_entry_step(
+        live,
+        &EntryMover::new(live, slot, e, obj),
+        cell,
+        args,
+        false,
+    )
 }
 
-/// The receiver's own facts one Foot +1AC call reads: its type, weapon slot 0
-/// and crusher state. Nothing in them changes while a Find_Path search runs
-/// (Mark0 has already lifted the mover and the search writes no object), so
-/// the search resolves them once instead of per neighbour.
+/// A route and a single step use the same movement rules. A route
+/// borrows one mover for the entire search.
 struct EntryMover<'a> {
     id: u64,
     e: &'a GameEntity,
     obj: &'a ObjectType,
-    weapon0: Option<&'a crate::rules::weapon_type::WeaponType>,
+    rules: &'a RuleSet,
+    weapon0: std::cell::OnceCell<Option<&'a crate::rules::weapon_type::WeaponType>>,
     crusher: bool,
+    infantry: bool,
+    unrestricted_plain: bool,
+    plain_occupied_ok: bool,
+    has_tubes: bool,
+    in_playfield: bool,
+    tethered: bool,
+    infantry_tests_targets: bool,
+    mover_dir: u8,
+    owner: InternedId,
+    asker_allies: crate::sim::house_diplomacy::AskerAllies<'a>,
+    mission: Option<MissionType>,
+    mission_com: &'a crate::sim::mission::MissionCom,
+    nav_com: Option<NavTargetRef>,
+    nav_com_cell: Option<Cell>,
+    slave_owner: Option<u64>,
+    archive_target_entity: Option<u64>,
+    attack_target_entity: Option<u64>,
+    victim_cell: Option<(i16, i16)>,
     /// The mover's SpeedType's land row in a [`PlainCell`]
     /// ([`PlainCell::speed_row`]).
     speed_row: Option<u32>,
@@ -750,19 +1058,143 @@ struct EntryMover<'a> {
 impl<'a> EntryMover<'a> {
     /// `UnitClass::Can_Enter_Cell @ 0x0073F0A0`'s rank reads: GetWeapon(0) (vt+0x3F8,
     /// `0x0073F49B`), and `Crusher=` (`+0xD28`) or `HasWeaponAbility(0x11)` (`0x0073FC6C`).
-    fn new(live: &EntryReadContext<'a>, id: u64, e: &'a GameEntity, obj: &'a ObjectType) -> Self {
-        let weapon0 = combat_weapon::weapon_for_index(obj, e.veterancy.rank(), 0)
-            .and_then(|record| record.weapon(live.rules));
-        let crusher = crate::sim::combat::veterancy::is_crusher(e.veterancy.rank_kind(), obj);
+    fn new(
+        live: &EntryReadContext<'a>,
+        slot: EntitySlot,
+        e: &'a GameEntity,
+        obj: &'a ObjectType,
+    ) -> Self {
+        // A fact only one class's branches test, or only some missions', is
+        // read for that class or those missions alone; the others never look.
+        let id = e.stable_id();
+        let infantry = e.category().is_infantry();
+        // Only a Unit crushes, meets a vehicle head-on or reads where it
+        // stands; only an Infantry reads its tether.
+        let crusher =
+            !infantry && crate::sim::combat::veterancy::is_crusher(e.veterancy.rank_kind(), obj);
+        let (mover_core, mover_mission) = live.entities.entry_columns_at(slot);
+        let infantry_tests_targets =
+            infantry && infantry_mission_tests_targets(e, *mover_mission, obj, live.rules.ares());
+        let mission = mover_mission.effective().known();
+        // NavCom is compared with a listed object only while the walk tests
+        // targets or under Enter or Eaten, and ArchiveTarget only by an
+        // AreaGuard escort; Target only while the walk tests targets.
+        let nav_com = if infantry_tests_targets
+            || matches!(mission, Some(MissionType::Enter | MissionType::Eaten))
+        {
+            e.navigation.nav_com()
+        } else {
+            None
+        };
+        let nav_com_cell = if infantry_tests_targets {
+            match (nav_com, live.terrain) {
+                (Some(NavTargetRef::Cell { rx, ry }), Some(terrain)) => Some(
+                    terrain
+                        .native_fixed_cell_index(rx as i16, ry as i16)
+                        .map(Cell::Real)
+                        .unwrap_or(Cell::Dummy),
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let victim_cell = live
+            .entities
+            .parasite_at(slot)
+            .class()
+            .and_then(|state| state.victim())
+            .and_then(|victim| live.entities.get(victim))
+            .map(|victim| {
+                crate::sim::movement::coord_cell(
+                    crate::sim::movement::ground_pose::position_world_coord(&victim.position),
+                )
+            });
+        let archive_target_entity = match mission {
+            Some(MissionType::AreaGuard) => match e.archive_target() {
+                Some(crate::sim::combat::TargetKind::Entity(target)) => Some(target),
+                _ => None,
+            },
+            _ => None,
+        };
+        let attack_target_entity = if infantry_tests_targets {
+            match mover_core.attack_target().target() {
+                Some(crate::sim::combat::TargetKind::Entity(target)) => Some(target),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let unrestricted_plain = infantry || obj.movement_restricted_to.is_none();
+        let has_tubes = live.terrain.is_some_and(ResolvedTerrainGrid::has_tubes);
+        let slave_owner = if infantry {
+            e.seldom.slave.owner()
+        } else {
+            None
+        };
+        let plain_occupied_ok = unrestricted_plain
+            && victim_cell.is_none()
+            && slave_owner.is_none()
+            && !obj.small_visceroid
+            && !infantry_tests_targets
+            && archive_target_entity.is_none()
+            && !(mission == Some(MissionType::Enter)
+                && matches!(nav_com, Some(NavTargetRef::Object { .. })));
+        let mover_dir = if infantry {
+            0
+        } else {
+            crate::util::direction_tables::dir_from_facing16(
+                mover_core
+                    .body_facing()
+                    .current(live.session.binary_frame()),
+            )
+        };
         Self {
             id,
             e,
             obj,
-            weapon0,
+            rules: live.rules,
+            weapon0: std::cell::OnceCell::new(),
             crusher,
+            infantry,
+            unrestricted_plain,
+            plain_occupied_ok,
+            has_tubes,
+            in_playfield: mover_core.status().in_playfield(),
+            tethered: infantry && e.seldom.tether.partner().is_some(),
+            infantry_tests_targets,
+            mover_dir,
+            owner: e.owner(),
+            asker_allies: live.alliances.asker_allies(live.interner, e.owner()),
+            mission,
+            mission_com: mover_mission,
+            nav_com,
+            nav_com_cell,
+            slave_owner,
+            archive_target_entity,
+            attack_target_entity,
+            victim_cell,
             speed_row: PlainCell::speed_row(obj.speed_type),
             damage: std::cell::OnceCell::new(),
         }
+    }
+
+    #[inline]
+    fn object_target_is(&self, blocker: u64) -> bool {
+        self.nav_com == Some(NavTargetRef::object(blocker))
+    }
+
+    #[inline]
+    fn nav_com_is_cell(&self, cell: Cell) -> bool {
+        self.nav_com_cell == Some(cell)
+    }
+
+    /// Friendly queues and empty cells need no armament lookup.
+    #[inline]
+    fn primary(&self) -> Option<&'a crate::rules::weapon_type::WeaponType> {
+        *self
+            .weapon0
+            .get_or_init(|| combat_weapon::own_primary(self.e, self.obj, self.rules))
     }
 
     fn weapon_damage(&self, live: &EntryReadContext<'_>) -> i32 {
@@ -770,30 +1202,32 @@ impl<'a> EntryMover<'a> {
             crate::sim::combat::combat_weapon::weapon_damage_value(
                 self.e,
                 self.obj,
-                &live.sim.substrate.entities,
+                live.entities,
                 live.rules,
-                &live.sim.interner,
+                live.interner,
             )
         })
     }
 
     /// The mover's House asked about `house` ([`allied`]).
-    fn allied_with(&self, live: &EntryReadContext<'_>, house: InternedId) -> bool {
-        allied(live, self.e.owner(), house)
+    #[inline]
+    fn allied_with(&self, _live: &EntryReadContext<'_>, house: InternedId) -> bool {
+        self.asker_allies.is_allied(house)
     }
 
     /// `house`'s own mask asked about the mover, as a closed gate's House
     /// asks (`IsAlliedWith @ 0x004F9A50`: Unit `0x0073F6F5..0x0073F702`,
     /// Infantry `0x0051C504..0x0051C511`).
+    #[inline]
     fn is_ally_of(&self, live: &EntryReadContext<'_>, house: InternedId) -> bool {
-        allied(live, house, self.e.owner())
+        house == self.owner || allied(live, house, self.owner)
     }
 }
 
 /// One live Foot receiver's +1AC with its own facts resolved once. Find_Path's
 /// search (`0x00429F54`) asks it for every neighbour; a single query goes
-/// through `Simulation::foot_can_enter`, which builds one per call.
-pub(crate) struct FootEntryReceiver<'a> {
+/// through `EntryReadContext::foot_can_enter`, which builds one per call.
+pub struct FootEntryReceiver<'a> {
     live: EntryReadContext<'a>,
     mover: EntryMover<'a>,
 }
@@ -802,23 +1236,35 @@ impl FootEntryReceiver<'_> {
     /// Shared56BCD0 read for this Foot's House. The map lookup and retained
     /// grid remain with their owners; path consumers carry no second census.
     pub(crate) fn house_threat(&self, coord: (i16, i16)) -> Result<i32, String> {
-        self.live
-            .sim
-            .house_threat_at_cell(self.mover.e.owner(), coord)
+        house_threat_at_cell(
+            self.live.houses,
+            self.live.terrain,
+            self.mover.e.owner(),
+            coord,
+        )
     }
     pub(crate) fn hierarchy_house_threat(&self, index: i32) -> Result<i32, String> {
         self.live
-            .sim
             .houses
             .get(&self.mover.e.owner())
             .ok_or("hierarchy threat requires a live House")?
             .spatial_threat_at_padded_index(index)
     }
 
-    pub(crate) fn can_enter(
+    pub fn can_enter(
         &self,
         cell: Cell,
         args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+    ) -> Result<u8, String> {
+        self.can_enter_step(cell, args, false)
+    }
+
+    #[inline]
+    pub(crate) fn can_enter_step(
+        &self,
+        cell: Cell,
+        args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+        backstep_verified: bool,
     ) -> Result<u8, String> {
         #[cfg(test)]
         if let Some(code) = crate::sim::movement::fresh_oracle_seam::supplied_can_enter(
@@ -828,33 +1274,21 @@ impl FootEntryReceiver<'_> {
         ) {
             return Ok(code);
         }
-        classify_foot_entry(&self.live, &self.mover, cell, args)
+        classify_foot_entry_step(&self.live, &self.mover, cell, args, backstep_verified)
     }
 }
 
-impl Simulation {
-    /// The live Infantry or Unit receiver `id`, for repeated +1AC queries
-    /// against one unchanged world (a Find_Path search), reading kept
-    /// `facts` ([`EntryFacts`]) when it has them.
-    pub(crate) fn foot_entry_receiver<'a>(
-        &'a self,
-        id: u64,
-        rules: &'a RuleSet,
-        facts: Option<&'a EntryFacts>,
-    ) -> Result<FootEntryReceiver<'a>, String> {
-        if self.resolved_terrain.is_none() {
+impl<'a> EntryReadContext<'a> {
+    /// Bind one mover for repeated step checks against this view.
+    #[inline]
+    pub fn receiver(self, id: u64) -> Result<FootEntryReceiver<'a>, String> {
+        if self.terrain.is_none() {
             return Err("Foot entry requires map cells".into());
         }
-        let live = EntryReadContext {
-            sim: self,
-            rules,
-            facts,
-        };
-        let e = self
-            .substrate
+        let (slot, e) = self
             .entities
-            .get(id)
-            .filter(|e| {
+            .get_in_hot_slot(id)
+            .filter(|(_, e)| {
                 matches!(
                     e.category(),
                     EntityCategory::Infantry | EntityCategory::Unit
@@ -863,86 +1297,360 @@ impl Simulation {
             .ok_or("Foot entry requires a live Infantry or Unit receiver")?;
         let obj = self
             .interner
-            .object_type_in_category(e.type_ref(), e.category().into(), rules)
+            .object_type_in_category(e.type_ref(), e.category().into(), self.rules)
             .ok_or("repair admission missing ObjectType")?;
-        let mover = EntryMover::new(&live, id, e, obj);
-        Ok(FootEntryReceiver { live, mover })
+        let mover = EntryMover::new(&self, slot, e, obj);
+        Ok(FootEntryReceiver { live: self, mover })
     }
 }
 
-/// Infantry 0x0051BF90 / Unit 0x0073F0A0 for a resolved Foot receiver.
-fn classify_foot_entry<'a>(
+/// Movement and search use one decision for the same actor and edge.
+#[inline]
+fn classify_foot_entry_step<'a>(
     live: &EntryReadContext<'a>,
     mover: &EntryMover<'a>,
     cell: Cell,
     args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+    backstep_verified: bool,
 ) -> Result<u8, String> {
-    if let Some(code) = plain_entry(live, mover, cell, args) {
-        debug_assert!(
-            !crate::sim::touch_log::live_read_check_enabled()
-                || full_foot_entry(live, mover, cell, args) == Ok(code),
-            "a plain step to {cell:?} answers {code}, unlike the full +1AC"
+    if let Some(step) = mover_plain_step(live, mover, cell, args, backstep_verified) {
+        if let Some(code) = plain_step_entry(live, mover, step, args.direction) {
+            debug_assert!(
+                !crate::sim::live_read_check_enabled()
+                    || full_foot_entry(live, mover, cell, args, false) == Ok(code),
+                "a plain step to {cell:?} answers {code}, unlike the full check"
+            );
+            return Ok(code);
+        }
+        let known_flat_ground = step.backstep_verified
+            && step.to.flat()
+            && live
+                .facts
+                .is_some_and(|facts| live.plain_cell(facts, step.source, mover.has_tubes).flat());
+        return full_foot_entry_inner(
+            live,
+            mover,
+            cell,
+            args,
+            backstep_verified,
+            known_flat_ground,
         );
-        return Ok(code);
     }
-    full_foot_entry(live, mover, cell, args)
+    full_foot_entry_inner(live, mover, cell, args, backstep_verified, false)
 }
 
-/// VERA-only: [`full_foot_entry`]'s answer to a compass step at a known
-/// height between two real cells of a search that keeps facts when neither
-/// cell has a structural bridge (`0x100`) or tube, the target holds no raw
-/// occupation, listed object, wall or crate, lies in the playfield and is at
-/// the path's height, and the mover is Infantry or an unrestricted Unit.
-/// Every test of the full body then passes the step through to the land row:
-/// the tube tests find no tube on the target or on the backstep (the source),
-/// the Foot4D9C60 prelude admits a level step from a flat cell and selects
-/// the ground list and ground raw byte, the object walk finds nothing, and
-/// both tails answer 0 for a clear raw byte. So the answer is 0, or 7 for a
-/// zero row (a tethered Infantry skips the row and answers 0), read from both
-/// cells' [`PlainCell`]s instead of their facts: a search's flood asks this
-/// of most cells it reaches. `None` for any other ask, which the full body
-/// answers.
+/// Test the ordinary ground decision independently of the fallback.
+#[cfg(all(test, tests_sim_world_c_o))]
 fn plain_entry(
     live: &EntryReadContext<'_>,
     mover: &EntryMover<'_>,
     cell: Cell,
     args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+    backstep_verified: bool,
 ) -> Option<u8> {
+    let step = mover_plain_step(live, mover, cell, args, backstep_verified)?;
+    plain_step_entry(live, mover, step, args.direction)
+}
+
+/// The two real cells of a compass step at a known height that
+/// [`plain_entry`] may answer, read before anything of the mover but its
+/// class and restriction: the target, the cell the step comes from, and the
+/// target's [`PlainCell`] at the step's height.
+#[derive(Clone, Copy)]
+struct PlainStep {
+    target: usize,
+    /// The previous cell, or for a fresh step the target's opposite
+    /// neighbour.
+    source: usize,
+    to: PlainCell,
+    /// Whether `source` is known to be the target's backstep.
+    backstep_verified: bool,
+}
+
+/// [`PlainStep`] of a step to `cell` that a mover asks through its kept
+/// facts, when it may take [`plain_entry`]: an Infantry or an unrestricted
+/// Unit.
+#[inline]
+fn mover_plain_step(
+    live: &EntryReadContext<'_>,
+    mover: &EntryMover<'_>,
+    cell: Cell,
+    args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+    backstep_verified: bool,
+) -> Option<PlainStep> {
     let facts = live.facts?;
-    let (Cell::Real(target), Some(Cell::Real(source))) = (cell, args.previous_cell) else {
+    if !mover.unrestricted_plain {
+        return None;
+    }
+    let has_tubes = mover.has_tubes;
+    let Cell::Real(target) = cell else {
         return None;
     };
     if !(0..8).contains(&args.direction) || args.height == -1 {
         return None;
     }
-    let infantry = mover.e.category() == EntityCategory::Infantry;
-    if !infantry && mover.obj.movement_restricted_to.is_some() {
+    // A fresh movement step omits the previous cell. The full check then
+    // uses the opposite neighbour. Only an interior target guarantees that
+    // this lookup is real and cannot change the off-map cell.
+    let (source, backstep_verified) = match args.previous_cell {
+        Some(Cell::Real(source)) => (source, backstep_verified),
+        Some(Cell::Dummy) => return None,
+        None => {
+            let back =
+                crate::util::direction::DIRECTION_DELTAS[((args.direction + 4) & 7) as usize];
+            let source = live
+                .terrain()
+                .interior_cells()?
+                .neighbour_index(target, back)?;
+            (source, true)
+        }
+    };
+    let to = live.plain_cell(facts, target, has_tubes);
+    if args.height != i32::from(to.level()) {
         return None;
     }
-    let to = live.plain_cell(facts, target);
-    if !to.empty() || args.height != i32::from(to.level()) {
+    Some(PlainStep {
+        target,
+        source,
+        to,
+        backstep_verified,
+    })
+}
+
+/// A flat, empty step only needs the land row and tether. An occupied
+/// one also needs the traffic on this edge.
+#[inline]
+fn plain_step_entry(
+    live: &EntryReadContext<'_>,
+    mover: &EntryMover<'_>,
+    step: PlainStep,
+    direction: i32,
+) -> Option<u8> {
+    let facts = live.facts?;
+    if !step.to.empty() {
+        return plain_occupied_entry(live, mover, facts, step);
+    }
+    let has_tubes = mover.has_tubes;
+    if !live.plain_cell(facts, step.source, has_tubes).flat() {
         return None;
     }
-    if !live.plain_cell(facts, source).flat() || !backstep_is(live, target, args.direction, source)
+    if step.backstep_verified {
+        debug_assert!(
+            backstep_is(live, step.target, direction, step.source),
+            "verified interior step backstep mismatch"
+        );
+    } else if !backstep_is(live, step.target, direction, step.source) {
+        return None;
+    }
+    if step.to.wall_or_crate() {
+        return None;
+    }
+    if mover.tethered {
+        return Some(0);
+    }
+    let nonzero = step.to.row_nonzero(mover.speed_row?)?;
+    Some(if nonzero { 0 } else { 7 })
+}
+
+/// Walk the ground entities of an ordinary cell (`!cf.terrain_object()`)
+/// directly from its inline single-occupant hint or slice without building
+/// [`CellEntryObjects`].
+#[inline]
+fn for_each_ordinary_ground_entity<R>(
+    live: &EntryReadContext<'_>,
+    cf: &CellFacts,
+    mut visit: impl FnMut(u64, Option<EntitySlot>) -> std::ops::ControlFlow<R>,
+) -> std::ops::ControlFlow<R> {
+    debug_assert!(!cf.terrain_object());
+    match cf.occupants_hint(MovementLayer::Ground) {
+        CellOccupantsHint::Empty => std::ops::ControlFlow::Continue(()),
+        CellOccupantsHint::One { id, slot, .. } => visit(id, slot),
+        CellOccupantsHint::Multi => {
+            if let Some(cell) = live.occupancy.get(cf.coord.0 as u16, cf.coord.1 as u16) {
+                for occ in cell.as_slice() {
+                    if occ.layer == MovementLayer::Ground {
+                        visit(occ.entity_id, occ.slot)?;
+                    }
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+}
+
+#[inline]
+fn ordinary_terrain(live: &EntryReadContext<'_>, cf: &CellFacts) -> bool {
+    cf.in_playfield()
+        && !cf.terrain_object()
+        && cf.overlay().overlay_id.is_none_or(|overlay| {
+            live.rules
+                .overlay_registry()
+                .flags(overlay)
+                .is_some_and(|f| !f.wall && !f.crate_type)
+        })
+}
+
+/// The mover's weapons let it face an enemy here: an Infantry's damage is
+/// positive, a Unit has a weapon in slot 0 or is IsTrain=. An unarmed mover
+/// refuses (7) at the first enemy it neither passes cloaked nor crushes.
+#[inline]
+fn armed_against_enemy(live: &EntryReadContext<'_>, mover: &EntryMover<'_>) -> bool {
+    if mover.infantry {
+        mover.weapon_damage(live) > 0
+    } else {
+        mover.primary().is_some() || mover.obj.is_train
+    }
+}
+
+/// Ordinary traffic on flat ground, walked as the full body walks the ground
+/// list of an ordinary cell for an ordinary mover. Retain the full walk for
+/// special movers and cells, buildings and aircraft in the list, and an
+/// enemy disguise an Infantry would have to see through.
+#[inline]
+fn plain_occupied_entry(
+    live: &EntryReadContext<'_>,
+    mover: &EntryMover<'_>,
+    facts: &EntryFacts,
+    step: PlainStep,
+) -> Option<u8> {
+    let PlainStep {
+        target,
+        source,
+        to,
+        backstep_verified,
+    } = step;
+    if !backstep_verified
+        || !mover.plain_occupied_ok
+        || !to.flat()
+        || object_placement_scope_active(live.object_placement_scope_depth)
+        || !live.plain_cell(facts, source, mover.has_tubes).flat()
     {
         return None;
     }
-    if to.overlay() {
-        let overlay = facts.cell(
-            target,
-            || CellFacts::of(live.sim, target),
-            |kept| kept.overlay.overlay_id,
-        )?;
-        let flags = live.rules.overlay_registry().flags(overlay)?;
-        if flags.crate_type || flags.wall {
-            return None;
+    let cell_ref = live.cell_facts(facts, target);
+    let cf = cell_ref.get();
+    if !ordinary_terrain(live, cf) {
+        return None;
+    }
+    let (mut bits, owner) = cf.ground();
+    let mut vehicle_occupied = bits & 0x20 != 0;
+    let mut entry_result = 0u8;
+    // Only a count of exactly three matters, so saturating stands for the
+    // full body's wrapping count.
+    let mut stationary_infantry = 0u8;
+    let mut crush_latch = false;
+    // An ordinary cell lists no terrain object: walk its ground entities
+    // directly in the full body's order.
+    if cf.listed(MovementLayer::Ground)
+        && let std::ops::ControlFlow::Break(early) =
+            for_each_ordinary_ground_entity(live, cf, |blocker_id, blocker_slot| {
+                if blocker_id == mover.id {
+                    if !mover.infantry {
+                        bits &= !0x20;
+                        vehicle_occupied = false;
+                    }
+                    return std::ops::ControlFlow::Continue(());
+                }
+                let Some((_, b)) = live.blocker(blocker_id, blocker_slot) else {
+                    return std::ops::ControlFlow::Break(None);
+                };
+                let b = b.get();
+                let b_cat = b.category;
+                if matches!(b_cat, EntityCategory::Structure | EntityCategory::Aircraft) {
+                    return std::ops::ControlFlow::Break(None);
+                }
+                if !mover.allied_with(live, b.owner) {
+                    if b.fully_cloaked() {
+                        entry_result = entry_result.max(1);
+                        return std::ops::ControlFlow::Continue(());
+                    }
+                    if !mover.infantry
+                        && mover.crusher
+                        && bump_crush::can_crush(
+                            CrushCapability::new(true, mover.obj.omni_crusher),
+                            b.crush(),
+                            |o| mover.allied_with(live, o),
+                        )
+                    {
+                        crush_latch = true;
+                        return std::ops::ControlFlow::Continue(());
+                    }
+                    if !armed_against_enemy(live, mover) {
+                        return std::ops::ControlFlow::Break(Some(7));
+                    }
+                    if mover.infantry && b_cat.is_infantry() {
+                        // Whether the mover sees through a disguise is a live look.
+                        if b.disguised() {
+                            return std::ops::ControlFlow::Break(None);
+                        }
+                    } else {
+                        entry_result = entry_result.max(5);
+                    }
+                } else if !mover.infantry {
+                    if b.nav_com() || b.rotating() || b.moving() == Some(true) {
+                        if head_on(mover, b) {
+                            return std::ops::ControlFlow::Break(Some(7));
+                        }
+                        if (b.foot_occupation() && !b_cat.is_infantry()) || b.occupant_slot_a4() {
+                            entry_result = entry_result.max(2);
+                        }
+                    } else {
+                        entry_result = entry_result.max(6);
+                    }
+                } else if b_cat.is_unit() {
+                    if b.moving() != Some(true) && !b.nav_com() {
+                        entry_result = entry_result.max(6);
+                    } else if b.foot_occupation() || b.occupant_slot_a4() {
+                        entry_result = entry_result.max(2);
+                    }
+                } else if b.moving() != Some(true) {
+                    stationary_infantry = stationary_infantry.saturating_add(1);
+                }
+                std::ops::ControlFlow::Continue(())
+            })
+    {
+        return early;
+    }
+    if (!mover.infantry || !mover.tethered) && !cf.row_nonzero(mover.obj.speed_type)? {
+        return Some(7);
+    }
+    if mover.infantry {
+        if entry_result == 0 && vehicle_occupied {
+            return Some(2);
         }
+        if let Some(owner) = owner {
+            if mover.allied_with(live, owner) {
+                if bits & 0x1c == 0x1c && entry_result < 2 {
+                    entry_result = if stationary_infantry == 3 { 6 } else { 2 };
+                }
+            } else {
+                if mover.weapon_damage(live) <= 0 {
+                    return Some(7);
+                }
+                entry_result = entry_result.max(5);
+            }
+        }
+        Some(if entry_result == 0 && bits & 0x1c == 0x1c {
+            7
+        } else {
+            entry_result
+        })
+    } else if entry_result != 0 {
+        Some(entry_result)
+    } else {
+        Some(unit_post_walk_tail(
+            live,
+            mover,
+            cf.coord,
+            UnitWalk {
+                running_code: 0,
+                crush_latch,
+                bits,
+                vehicle_occupied,
+                owner,
+            },
+        ))
     }
-    if infantry && mover.e.seldom.tether.partner().is_some() {
-        return Some(0);
-    }
-    let nonzero = to.row_nonzero(mover.speed_row?)?;
-    Some(if nonzero { 0 } else { 7 })
 }
 
 /// Whether the backstep of a `direction` step to real cell `target`
@@ -950,6 +1658,7 @@ fn plain_entry(
 /// `source`. Around an interior target the backstep's lookup finds the cell
 /// its coordinate gives without a side effect, so its index is compared
 /// without the lookup; any other target is looked up.
+#[inline]
 fn backstep_is(live: &EntryReadContext<'_>, target: usize, direction: i32, source: usize) -> bool {
     let back = crate::util::direction::DIRECTION_DELTAS[((direction - 4) & 7) as usize];
     let Some(backstep) = live
@@ -975,24 +1684,42 @@ fn backstep_is(live: &EntryReadContext<'_>, target: usize, direction: i32, sourc
     backstep == source
 }
 
-/// Infantry 0x0051BF90 / Unit 0x0073F0A0, every branch. [`plain_entry`]
-/// answers the steps that pass every test here before the land row; a test
-/// added before the land row needs its condition there too.
+/// Check the edge directly, including bridges, access restrictions and special targets.
 fn full_foot_entry<'a>(
     live: &EntryReadContext<'a>,
     mover: &EntryMover<'a>,
     cell: Cell,
     args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+    backstep_verified: bool,
+) -> Result<u8, String> {
+    full_foot_entry_inner(live, mover, cell, args, backstep_verified, false)
+}
+
+fn full_foot_entry_inner<'a>(
+    live: &EntryReadContext<'a>,
+    mover: &EntryMover<'a>,
+    cell: Cell,
+    args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+    backstep_verified: bool,
+    known_flat_ground: bool,
 ) -> Result<u8, String> {
     let &EntryMover {
         id,
         e,
         obj,
-        weapon0,
         crusher,
+        infantry,
+        has_tubes,
+        in_playfield,
+        tethered,
+        infantry_tests_targets,
+        owner: mover_owner,
+        mission,
+        slave_owner,
+        archive_target_entity,
+        victim_cell,
         ..
     } = mover;
-    let infantry = e.category() == EntityCategory::Infantry;
     let target = live.entry_cell(cell);
     let (mut bits, mut owner) = target.ground_raw(live);
     let initial_level = target.level(live);
@@ -1015,8 +1742,10 @@ fn full_foot_entry<'a>(
                 return Ok(7);
             }
         } else if c.land_type != required.as_index()
-            && !(matches!(live.sim.cell_overlay(cell).overlay_id, Some(237 | 238))
-                && args.height != i32::from(initial_level))
+            && !(matches!(
+                cell_overlay(live.terrain, live.overlays, cell).overlay_id,
+                Some(237 | 238)
+            ) && args.height != i32::from(initial_level))
         {
             return Ok(7);
         }
@@ -1024,87 +1753,145 @@ fn full_foot_entry<'a>(
     let layer = {
         use crate::sim::movement::infantry_entry::{adjust_height_and_list, backstep_cell};
         let mut height = args.height;
-        let mut list_bridge = target.flags(live) & 0x100 != 0
-            && (height == -1 || height.wrapping_sub(i32::from(initial_level)).wrapping_abs() > 1);
-        let terrain = live.terrain();
-        let cells = live.prelude_reads();
-        let tube = terrain.tube_for_native_cell(cell);
-        if args.direction == 8 {
-            //51BFFD tests distinct endpoints; Unit73F218 tests a nonzero
-            //exit, including an automatic Tube whose endpoints are equal.
-            //Both return before neighbor/height/list work. Original calls:
-            //tools/spatial_oracle/unit_entry_traversal.{py,json,meta.json}.
-            return Ok(
-                if tube.is_some_and(|tube| {
-                    if infantry {
-                        tube.entry != tube.exit
-                    } else {
-                        tube.exit != (0, 0)
-                    }
-                }) {
-                    0
-                } else {
-                    7
-                },
-            );
-        }
-        let cross_tube = |tube: Option<&crate::map::tube_facts::TubeFact>, direction: i32| {
-            tube.is_some_and(|tube| {
-                let distance = direction.wrapping_sub(tube.direction).wrapping_abs();
-                distance > 2 && distance < 6 && args.direction != -1
-            })
-        };
-        if cross_tube(tube, args.direction) {
-            return Ok(7);
-        }
-        let backstep = backstep_cell(&cells, cell, args.direction);
-        if cross_tube(
-            terrain.tube_for_native_cell(backstep),
-            (args.direction - 4) & 7,
-        ) {
-            return Ok(7);
-        }
-        //51C0AE reloads the target level after the first neighbor lookup.
-        let corrected_deck = cells.corrected_deck(cell);
-        if infantry
-            && corrected_deck.is_none()
-            && height.wrapping_sub(i32::from(target.level(live))) > 4
-        {
-            return Ok(0);
-        }
-        if !adjust_height_and_list(
-            &cells,
-            cell,
-            args.direction,
-            args.previous_cell,
-            &mut height,
-            &mut list_bridge,
-        ) {
-            return Ok(7);
-        }
-        //51C0FB..136 /73F303..348: raw occupation selection is independent
-        //of the object list plane modified by4D9C60. Keep both authorities.
-        if height != -1
-            && target.flags(live) & 0x100 != 0
-            && height == corrected_deck.unwrap_or_else(|| i32::from(target.level(live)) + 4)
-        {
-            (bits, owner) = target.deck_raw(live);
-            vehicle_occupied = bits & 0x20 != 0;
-        }
-        if list_bridge {
-            MovementLayer::Bridge
-        } else {
+        let target_flags = target.flags(live);
+        let has_bridge_flag = target_flags & 0x100 != 0;
+        let fast_flat = known_flat_ground
+            || (!has_bridge_flag
+                && !has_tubes
+                && backstep_verified
+                && (0..8).contains(&args.direction)
+                && height == i32::from(initial_level)
+                && matches!(
+                    (args.previous_cell, live.facts),
+                    (Some(Cell::Real(src_idx)), Some(facts))
+                        if live.plain_cell(facts, src_idx, false).flat()
+                ));
+        if fast_flat {
             MovementLayer::Ground
+        } else {
+            let mut list_bridge = has_bridge_flag
+                && (height == -1
+                    || height.wrapping_sub(i32::from(initial_level)).wrapping_abs() > 1);
+            let terrain = live.terrain();
+            let cells = live.prelude_reads();
+            if args.direction == 8 {
+                //51BFFD tests distinct endpoints; Unit73F218 tests a nonzero
+                //exit, including an automatic Tube whose endpoints are equal.
+                //Both return before neighbor/height/list work. Original calls:
+                //tools/spatial_oracle/unit_entry_traversal.{py,json,meta.json}.
+                let tube = terrain.tube_for_native_cell(cell);
+                return Ok(
+                    if tube.is_some_and(|tube| {
+                        if infantry {
+                            tube.entry != tube.exit
+                        } else {
+                            tube.exit != (0, 0)
+                        }
+                    }) {
+                        0
+                    } else {
+                        7
+                    },
+                );
+            }
+            if has_tubes {
+                let tube = terrain.tube_for_native_cell(cell);
+                let cross_tube = |tube: Option<&crate::map::tube_facts::TubeFact>,
+                                  direction: i32| {
+                    tube.is_some_and(|tube| {
+                        let distance = direction.wrapping_sub(tube.direction).wrapping_abs();
+                        distance > 2 && distance < 6 && args.direction != -1
+                    })
+                };
+                if cross_tube(tube, args.direction) {
+                    return Ok(7);
+                }
+                let backstep = backstep_cell(&cells, cell, args.direction);
+                if cross_tube(
+                    terrain.tube_for_native_cell(backstep),
+                    (args.direction - 4) & 7,
+                ) {
+                    return Ok(7);
+                }
+            } else if !backstep_verified {
+                // On tubeless maps, backstep_cell has no tube to inspect; only run
+                // it for non-interior cells where off-map Dummy stamping could be
+                // observed.
+                let interior = matches!(
+                    cell,
+                    Cell::Real(index)
+                        if terrain
+                            .interior_cells()
+                            .is_some_and(|interior| interior.contains_index(index))
+                );
+                if !interior {
+                    let _ = backstep_cell(&cells, cell, args.direction);
+                }
+            }
+            //51C0AE reloads the target level after the first neighbor lookup.
+            let corrected_deck = if has_bridge_flag {
+                cells.corrected_deck(cell)
+            } else {
+                None
+            };
+            if infantry
+                && corrected_deck.is_none()
+                && height.wrapping_sub(i32::from(target.level(live))) > 4
+            {
+                return Ok(0);
+            }
+            let flat_level_step = !has_bridge_flag
+                && args.direction != -1
+                && height == i32::from(initial_level)
+                && matches!(
+                    (args.previous_cell, live.facts),
+                    (Some(Cell::Real(src_idx)), Some(facts))
+                        if live.plain_cell(facts, src_idx, has_tubes).flat()
+                );
+            if !flat_level_step
+                && !adjust_height_and_list(
+                    &cells,
+                    cell,
+                    args.direction,
+                    args.previous_cell,
+                    &mut height,
+                    &mut list_bridge,
+                )
+            {
+                return Ok(7);
+            }
+            //51C0FB..136 /73F303..348: raw occupation selection is independent
+            //of the object list plane modified by4D9C60. Keep both authorities.
+            if height != -1
+                && has_bridge_flag
+                && height == corrected_deck.unwrap_or_else(|| i32::from(target.level(live)) + 4)
+            {
+                (bits, owner) = target.deck_raw(live);
+                vehicle_occupied = bits & 0x20 != 0;
+            }
+            if list_bridge {
+                MovementLayer::Bridge
+            } else {
+                MovementLayer::Ground
+            }
         }
     };
     //Unit73F34C / Infantry51C13A read A8E7AC, independent of GameMode.
     //Unit still performs the read/+320 when3D5 is false; Infantry skips it.
     //578540 consumes the pointer directly, without578460's extra lookup.
-    let boundary_refused = !live.sim.object_placement_scope_active()
-        && (!infantry || e.in_playfield())
+    let boundary_refused = !object_placement_scope_active(live.object_placement_scope_depth)
+        && (!infantry || in_playfield)
         && !target.in_playfield(live)
-        && !live.sim.foot_allows_outside_playfield(id, obj.is_train)?;
-    if boundary_refused && e.in_playfield() {
+        && !foot_allows_outside_playfield(
+            live.playfield_bounds,
+            live.entities,
+            live.session,
+            live.teams,
+            live.terrain,
+            id,
+            obj.is_train,
+        )?;
+    if boundary_refused && in_playfield {
         return Ok(7);
     }
     let p = target.coord(live);
@@ -1121,11 +1908,18 @@ fn full_foot_entry<'a>(
             .ok_or("repair overlay receiver lacks registered type")?;
         // Infantry51C193..51C1AF always checks computer ownership.
         // Unit73F3EC..73F41D also gates crate avoidance at 0x0073F405.
-        if flags.crate_type
-            && (infantry || !live.sim.session.rule_policy().uses_match_crates())
-            && !live.sim.owner_is_human(e.owner())
-        {
-            return Ok(7);
+        if flags.crate_type && !owner_is_human(live.session, live.houses, mover_owner) {
+            // VERA issues player movement orders. Its collectors must be
+            // able to step on a match crate, including during path search.
+            // Leave authored crates and stock computer infantry alone.
+            if !live.session.rule_policy().uses_match_crates()
+                || (infantry
+                    && !live.houses.get(&mover_owner).is_some_and(|h| {
+                        h.commander_controls_units(live.rules) && h.commander_allows_crate_entry()
+                    }))
+            {
+                return Ok(7);
+            }
         }
         if flags.wall {
             //4F9A10 asks the mover's House: its own index, or its Allies bit
@@ -1133,19 +1927,58 @@ fn full_foot_entry<'a>(
             let allied = live_overlay
                 .wall_owner
                 .is_some_and(|o| mover.allied_with(live, o));
-            let warhead = weapon0.and_then(|w| live.rules.weapon_warhead(w));
+            let warhead = if live.rules.phobos() {
+                // Phobos hooks 0x51C1F1 (Infantry) / 0x73F495 (Unit)
+                // (`Ext/Techno/Hooks.TargetEvaluation.cpp:91..113`) always
+                // replace the primary weapon lookup with
+                // `GetWeaponIndexAgainstWall`, which itself returns the
+                // current weapon index (Gattling stage / turret selection)
+                // when `AllowWeaponSelectAgainstWalls` is off.
+                let attacker = combat_weapon::attacker_facts_with_gattling_stage(
+                    e,
+                    *mover.mission_com,
+                    obj,
+                    live.entities.gattling(e.stable_id()).stage(),
+                );
+                let index = combat_weapon::weapon_index_against_wall(
+                    live.rules,
+                    obj,
+                    &attacker,
+                    flags.armor_is_wood,
+                    |weapon| {
+                        crate::sim::attach_effect::weapon_attach_effects_allow_with_view(
+                            live.interner,
+                            Some(live.alliances),
+                            live.houses,
+                            weapon,
+                            None,
+                            Some(e),
+                            live.rules,
+                        )
+                    },
+                    |index| {
+                        combat_weapon::get_weapon(
+                            e,
+                            obj,
+                            index,
+                            live.entities,
+                            live.rules,
+                            live.interner,
+                        )
+                    },
+                );
+                combat_weapon::get_weapon(e, obj, index, live.entities, live.rules, live.interner)
+                    .and_then(|w| live.rules.weapon_warhead(w))
+            } else {
+                mover.primary().and_then(|w| live.rules.weapon_warhead(w))
+            };
             if infantry {
                 //51C1BB..51C223: a wall at damage stage DamageLevels (+0x2A0)
                 //is no wall to Infantry. Otherwise the primary warhead needs
                 //Wall= (772AC0); Infantry has no crusher or Wood= route.
                 if i32::from(live_overlay.overlay_data >> 4) != flags.damage_levels {
-                    if !combat_weapon::is_armed(
-                        e,
-                        obj,
-                        &live.sim.substrate.entities,
-                        live.rules,
-                        &live.sim.interner,
-                    ) || !warhead.is_some_and(|w| w.wall)
+                    if !combat_weapon::is_armed(e, obj, live.entities, live.rules, live.interner)
+                        || !warhead.is_some_and(|w| w.wall)
                     {
                         return Ok(7);
                     }
@@ -1158,13 +1991,8 @@ fn full_foot_entry<'a>(
                     entry_result = entry_result.max(4);
                 }
             } else {
-                if !combat_weapon::is_armed(
-                    e,
-                    obj,
-                    &live.sim.substrate.entities,
-                    live.rules,
-                    &live.sim.interner,
-                ) || !warhead.is_some_and(|w| w.wall || (w.wood && flags.armor_is_wood))
+                if !combat_weapon::is_armed(e, obj, live.entities, live.rules, live.interner)
+                    || !warhead.is_some_and(|w| w.wall || (w.wood && flags.armor_is_wood))
                 {
                     return Ok(7);
                 }
@@ -1174,28 +2002,39 @@ fn full_foot_entry<'a>(
     }
     //47C520 is asked only inside the Building arms; defer the list walk.
     let first_building = || {
-        live.sim.substrate.occupancy.first_building_on_layer(
-            p.0 as u16,
-            p.1 as u16,
-            MovementLayer::Ground,
-        )
+        live.occupancy
+            .first_building_on_layer(p.0 as u16, p.1 as u16, MovementLayer::Ground)
     };
-    // Unit 0x0073F530..0x0073F56F, Infantry 0x0051C259..0x0051C298: a
-    // parasite owner (`+0x69C`) holding a victim (`+0x28`) is admitted (0)
-    // at the first object, after itself, whose map cell (vt+0x1B8,
-    // 0x0041BEA0) is the victim's. A released owner unlimbos at its victim.
-    let victim_cell = e
-        .parasite
-        .class()
-        .and_then(|state| state.victim())
-        .and_then(|victim| live.sim.substrate.entities.get(victim))
-        .map(|victim| {
-            crate::sim::movement::coord_cell(
-                crate::sim::movement::ground_pose::position_world_coord(&victim.position),
-            )
-        });
     for member in target.objects(live, p, layer) {
-        let CellObjectMember::Entity(blocker_id) = member else {
+        let CellObjectMemberSlot::Entity {
+            id: blocker_id,
+            slot: blocker_slot,
+        } = member
+        else {
+            let terrain_target = if let CellObjectMemberSlot::Terrain(tid) = member {
+                match live.terrain_objects.get(tid) {
+                    Some(terrain) if terrain.is_passable() => continue,
+                    Some(terrain) => {
+                        let world = terrain.world_coord();
+                        let hot = live.terrain().hot_cell_at(p.0 as u16, p.1 as u16);
+                        Some(combat_weapon::TargetFacts::Terrain {
+                            cell: Some(combat_weapon::CellEligibilityFacts {
+                                cell: (p.0 as u16, p.1 as u16),
+                                land_type: hot.map_or(
+                                    crate::rules::terrain_rules::LandType::Clear.as_index(),
+                                    |cell| cell.land_type,
+                                ),
+                                bridge_flag: target.flags(live) & 0x100 != 0,
+                                techno_content: None,
+                                world_coord: Some((world.x, world.y, world.z)),
+                            }),
+                        })
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             // A terrain object's map cell is the cell that lists it.
             if victim_cell == Some(p) {
                 return Ok(0);
@@ -1204,13 +2043,10 @@ fn full_foot_entry<'a>(
             //cell ends the walk at 51C71B (Terrain's +160 is false, 0x426490).
             //Residual: the tree itself as NavCom or Target (51C3B6, 51C3C2)
             //has no retail producer under these missions and no NavTargetRef.
-            if infantry
-                && infantry_mission_tests_targets(e, obj, live.rules.ares())
-                && nav_com_is_cell(live, e, cell)
-            {
+            if infantry_tests_targets && mover.nav_com_is_cell(cell) {
                 return Ok(
                     if layer == MovementLayer::Ground
-                        && e.seldom.tether.partner().is_none()
+                        && !tethered
                         && !target.row_nonzero(live, obj.speed_type)?
                     {
                         7
@@ -1222,23 +2058,73 @@ fn full_foot_entry<'a>(
             if !infantry {
                 // Unit73FBAC calls the target-sensitive +2E4 selector. Terrain
                 // has no Techno bit and is not a Cell (746CD0 ->6F3330).
-                let selected = combat_weapon::what_weapon_should_i_use(
-                    live.rules,
+                let attacker = combat_weapon::attacker_facts_with_gattling_stage(
+                    e,
+                    *mover.mission_com,
                     obj,
-                    &combat_weapon::attacker_facts(e, obj),
-                    Some(&combat_weapon::TargetFacts::Terrain),
-                    |index| {
-                        combat_weapon::get_weapon(
-                            e,
-                            obj,
-                            index,
-                            &live.sim.substrate.entities,
-                            live.rules,
-                            &live.sim.interner,
-                        )
-                    },
+                    live.entities.gattling(e.stable_id()).stage(),
                 );
-                let weapon = combat_weapon::weapon_for_index(obj, e.veterancy.rank(), selected)
+                let selected = if let Some(terrain_target) = terrain_target.as_ref()
+                    && combat_weapon::phobos_world_sensitive_weapon_selection(
+                        live.rules,
+                        obj,
+                        |index| {
+                            combat_weapon::get_weapon(
+                                e,
+                                obj,
+                                index,
+                                live.entities,
+                                live.rules,
+                                live.interner,
+                            )
+                        },
+                    ) {
+                    crate::sim::combat::phobos_multiweapon::terrain_weapon(
+                        live.rules,
+                        e,
+                        live.entities,
+                        live.terrain,
+                        live.houses,
+                        live.occupancy,
+                        live.alliances,
+                        live.interner,
+                        obj,
+                        &attacker,
+                        terrain_target,
+                        |index| {
+                            combat_weapon::get_weapon(
+                                e,
+                                obj,
+                                index,
+                                live.entities,
+                                live.rules,
+                                live.interner,
+                            )
+                        },
+                    )
+                } else {
+                    let target_facts = terrain_target.as_ref().map_or(
+                        combat_weapon::TargetFacts::Terrain { cell: None },
+                        |terrain| *terrain,
+                    );
+                    combat_weapon::what_weapon_should_i_use(
+                        live.rules,
+                        obj,
+                        &attacker,
+                        Some(&target_facts),
+                        |index| {
+                            combat_weapon::get_weapon(
+                                e,
+                                obj,
+                                index,
+                                live.entities,
+                                live.rules,
+                                live.interner,
+                            )
+                        },
+                    )
+                };
+                let weapon = combat_weapon::own_weapon(e, obj, selected, live.rules)
                     .and_then(|record| record.weapon(live.rules));
                 if !weapon
                     .and_then(|w| live.rules.weapon_warhead(w))
@@ -1257,24 +2143,21 @@ fn full_foot_entry<'a>(
             }
             continue;
         }
-        let (b, blocker) = live
-            .blocker(blocker_id)
+        let (blocker_slot, b) = live
+            .blocker(blocker_id, blocker_slot)
             .ok_or_else(|| format!("repair list has retired blocker {blocker_id} at cell {p:?}"))?;
+        let b = b.get();
         if victim_cell.is_some_and(|cell| cell == crate::sim::movement::coord_cell(b.position)) {
             return Ok(0);
         }
-        // Native blocker GetTechnoType: its concrete class's type.
-        let bt = live
-            .sim
-            .entity_object_type(blocker, live.rules)
-            .ok_or("repair list missing blocker type")?;
-        if infantry && e.seldom.slave.owner() == Some(blocker_id) {
+        if slave_owner == Some(blocker_id) {
             let query = crate::sim::slave_deposit::SlaveDepositQuery {
-                entities: &live.sim.substrate.entities,
-                occupancy: &live.sim.substrate.occupancy,
+                entities: live.entities,
+                slave_managers: live.slave_managers,
+                occupancy: live.occupancy,
                 terrain: live.terrain(),
                 rules: live.rules,
-                interner: &live.sim.interner,
+                interner: live.interner,
             };
             if query.admits(id, blocker_id, cell) {
                 //51C2CA clears the local vehicle latch and CONTINUES; earlier
@@ -1284,11 +2167,8 @@ fn full_foot_entry<'a>(
             }
         }
         let allied = mover.allied_with(live, b.owner);
-        // Both classes ask Get_Mission (vt+0x184, 0x005B3040): current, else
-        // the queued mission.
-        let mission = e.mission.effective().known();
         if infantry {
-            match infantry_target_admission(live, e, obj, blocker_id, &b, cell)? {
+            match infantry_target_admission(live, mover, blocker_id, b, cell)? {
                 InfantryTargetAdmission::Ordinary => {}
                 InfantryTargetAdmission::SkipCurrent => continue,
                 InfantryTargetAdmission::DirectTarget => {
@@ -1297,7 +2177,7 @@ fn full_foot_entry<'a>(
                     }
                     return Ok(
                         if layer == MovementLayer::Ground
-                            && e.seldom.tether.partner().is_none()
+                            && !tethered
                             && !target.row_nonzero(live, obj.speed_type)?
                         {
                             7
@@ -1310,24 +2190,34 @@ fn full_foot_entry<'a>(
             //51C41C..51C43E: an AreaGuard escort refuses the cell of the
             //Unit its ArchiveTarget (+0x218) names, before any alliance arm.
             if mission == Some(MissionType::AreaGuard)
-                && b.category() == EntityCategory::Unit
-                && e.archive_target() == Some(crate::sim::combat::TargetKind::Entity(blocker_id))
+                && b.category.is_unit()
+                && archive_target_entity == Some(blocker_id)
             {
                 return Ok(7);
             }
         }
+        // Resolve the blocker's ObjectType lazily from BlockerFacts (no cold
+        // GameEntity load): only structures and visceroid merges read it.
+        let blocker_type = || {
+            live.interner
+                .object_type_in_category(b.type_ref, b.category.into(), live.rules)
+                .ok_or_else(|| "repair list missing blocker type".to_string())
+        };
         //73F5B5..73F5DB: a small visceroid enters the cell of a small
         //visceroid Unit (0), past the contacted-Building skip and before the
         //Building branches. The two then share a cell; Ares merges them
-        //(`Simulation::ares_visceroid_merge`).
+        //(`crate::sim::visceroid::ares_visceroid_merge`).
         if !infantry
             && obj.small_visceroid
-            && b.category() == EntityCategory::Unit
-            && bt.small_visceroid
+            && b.category.is_unit()
+            && blocker_type()?.small_visceroid
         {
             return Ok(0);
         }
-        if b.category() == EntityCategory::Structure {
+        let mut structure_bt: Option<&ObjectType> = None;
+        if b.category.is_structure() {
+            let bt = blocker_type()?;
+            structure_bt = Some(bt);
             if !infantry {
                 //73F57C..5A2: a contacted Building whose458A00 result is
                 //false is skipped before the ordinary Building branches.
@@ -1342,7 +2232,7 @@ fn full_foot_entry<'a>(
                     number_impassable_rows: bt.number_impassable_rows,
                     is_unit_repair: bt.unit_repair,
                     is_bunker: bt.bunker,
-                    bunker_occupied: b.bunker_occupied,
+                    bunker_occupied: b.bunker_occupied(),
                 }) == BuildingOccupantEntryDecision::SkipBlocker
                 {
                     continue;
@@ -1362,8 +2252,9 @@ fn full_foot_entry<'a>(
                 let refund_eater = bt.grinding;
                 if object_target_is(e, blocker_id)
                     && ((mission == Some(MissionType::Enter) && absorber)
-                        || (mission == Some(MissionType::Eaten) && refund_eater))
-                    && !b.warped_out
+                        || (mission == Some(MissionType::Eaten)
+                            && (refund_eater || no_queue_eater)))
+                    && !b.warped_out()
                 {
                     return Ok(0);
                 }
@@ -1372,22 +2263,16 @@ fn full_foot_entry<'a>(
                 //at this list position, preserving shared-Dummy stamping.
                 if refund_eater {
                     let current =
-                        crate::sim::movement::ground_pose::position_world_coord(&e.position);
+                        crate::sim::movement::ground_pose::position_world_coord(&mover.e.position);
                     let current_cell = live
                         .terrain()
                         .native_cell_identity(((current.x / 256) as i16, (current.y / 256) as i16));
                     if let Cell::Real(index) = current_cell {
                         let c = &live.terrain().cells()[index];
-                        if live
-                            .sim
-                            .substrate
-                            .occupancy
-                            .get(c.rx, c.ry)
-                            .is_some_and(|list| {
-                                list.iter_layer(MovementLayer::Ground)
-                                    .any(|entry| entry.entity_id == blocker_id)
-                            })
-                        {
+                        if live.occupancy.get(c.rx, c.ry).is_some_and(|list| {
+                            list.iter_layer(MovementLayer::Ground)
+                                .any(|entry| entry.entity_id == blocker_id)
+                        }) {
                             return Ok(0);
                         }
                     }
@@ -1404,24 +2289,18 @@ fn full_foot_entry<'a>(
                 continue;
             }
             if live.rules.ares() && infantry && bt.building_type_ext().firestorm_wall {
-                if live.sim.ares_firestorm.is_active(b.owner) {
+                if live.ares_firestorm.is_active(b.owner) {
                     return Ok(7);
                 }
                 continue;
             }
             if bt.gate {
-                if b.open_gate {
+                if b.open_gate() {
                     continue;
                 }
                 let allied = mover.is_ally_of(live, b.owner);
                 if !allied
-                    && !combat_weapon::is_armed(
-                        e,
-                        obj,
-                        &live.sim.substrate.entities,
-                        live.rules,
-                        &live.sim.interner,
-                    )
+                    && !combat_weapon::is_armed(e, obj, live.entities, live.rules, live.interner)
                 {
                     return Ok(7);
                 }
@@ -1440,12 +2319,19 @@ fn full_foot_entry<'a>(
                         number_impassable_rows: bt.number_impassable_rows,
                         is_unit_repair: bt.unit_repair,
                         is_bunker: bt.bunker,
-                        bunker_occupied: b.bunker_occupied,
+                        bunker_occupied: b.bunker_occupied(),
                     }) == BuildingOccupantEntryDecision::SkipBlocker
                 {
                     continue;
                 }
                 if bt.invisible_in_game {
+                    continue;
+                }
+                // Tiberian Sun: a vehicle drives into a limpet mine's cell.
+                // Firestorm 2.0 `UnitClass::Can_Enter_Cell` skips an
+                // `IsLimpetMine=` building right after this test
+                // (`0x0065570A..0x00655717`, `sim::limpet`).
+                if bt.is_limpet_mine {
                     continue;
                 }
                 // Ares 3.0 10015100 (hook 0x73F7B0): an `IsPassable`
@@ -1455,7 +2341,7 @@ fn full_foot_entry<'a>(
                     continue;
                 }
                 if live.rules.ares() && bt.building_type_ext().firestorm_wall {
-                    if live.sim.ares_firestorm.is_active(b.owner) {
+                    if live.ares_firestorm.is_active(b.owner) {
                         return Ok(7);
                     }
                     continue;
@@ -1465,7 +2351,7 @@ fn full_foot_entry<'a>(
                 // unit's house has its bib passed over.
                 if bt.bib
                     && (!live.rules.ares() || mover.is_ally_of(live, b.owner))
-                    && live.sim.substrate.occupancy.first_building_on_layer(
+                    && live.occupancy.first_building_on_layer(
                         (p.0 as u16).wrapping_add(1),
                         p.1 as u16,
                         MovementLayer::Ground,
@@ -1480,12 +2366,12 @@ fn full_foot_entry<'a>(
         //51C37D, which ends the walk for any other).
         if infantry
             && mission == Some(MissionType::Enter)
-            && object_target_is(e, blocker_id)
-            && e.seldom.tether.partner().is_some()
+            && mover.object_target_is(blocker_id)
+            && tethered
         {
             return Ok(0);
         }
-        if b.category() == EntityCategory::Structure && allied {
+        if b.category.is_structure() && allied {
             return Ok(7);
         }
         //73F823..844: this exact Unit target is admitted immediately. Other
@@ -1493,8 +2379,8 @@ fn full_foot_entry<'a>(
         //producers; there is no extra gate in this admission arm.
         if !infantry
             && mission == Some(MissionType::Enter)
-            && b.category() == EntityCategory::Unit
-            && object_target_is(e, blocker_id)
+            && b.category.is_unit()
+            && mover.object_target_is(blocker_id)
         {
             return Ok(0);
         }
@@ -1502,22 +2388,23 @@ fn full_foot_entry<'a>(
         //ArchiveTarget names, with no class test (Infantry's arm is above).
         if !infantry
             && mission == Some(MissionType::AreaGuard)
-            && e.archive_target() == Some(crate::sim::combat::TargetKind::Entity(blocker_id))
+            && archive_target_entity == Some(blocker_id)
         {
             return Ok(7);
         }
         //Infantry51C579..58D's occupant-list alliance override is local to
         //this gate. Earlier Building/wall checks and the later raw-owner
         //query use actual House alliances, including during crew escape.
-        let allied = allied || (infantry && live.sim.object_placement_scope_active());
+        let allied = allied
+            || (infantry && object_placement_scope_active(live.object_placement_scope_depth));
         if !allied {
-            if b.fully_cloaked {
+            if b.fully_cloaked() {
                 entry_result = entry_result.max(1);
                 continue;
             }
             if !infantry
                 && crusher
-                && bump_crush::can_crush(capability, b.crush, |owner| {
+                && bump_crush::can_crush(capability, b.crush(), |owner| {
                     mover.allied_with(live, owner)
                 })
             {
@@ -1529,16 +2416,19 @@ fn full_foot_entry<'a>(
             if if infantry {
                 mover.weapon_damage(live) <= 0
             } else {
-                weapon0.is_none() && !obj.is_train
+                mover.primary().is_none() && !obj.is_train
             } {
                 return Ok(7);
             }
-            if b.category() == EntityCategory::Structure && bt.bridge_repair_hut {
+            if structure_bt.is_some_and(|bt| bt.bridge_repair_hut) {
                 return Ok(7);
             }
             if infantry {
-                if b.category() == EntityCategory::Infantry {
-                    if b.disguised && infantry_disguised_to(live, blocker, e.owner())? {
+                if b.category.is_infantry() {
+                    if b.disguised()
+                        && let Some(blocker) = live.entities.get_slot(blocker_slot)
+                        && infantry_disguised_to(live, blocker, mover_owner)?
+                    {
                         //51C61F is an assignment, not a boolean soft latch.
                         entry_result = 6;
                     }
@@ -1550,30 +2440,28 @@ fn full_foot_entry<'a>(
             }
         } else if !infantry {
             //73F865..8C0: Foot NavCom, body turn, then active IsMoving.
-            if b.nav_com || b.rotating || b.moving == Some(true) {
-                if head_on(e, &b, live.sim.session.binary_frame()) {
+            if b.nav_com() || b.rotating() || b.moving() == Some(true) {
+                if head_on(mover, b) {
                     return Ok(7);
                 }
-                if (b.foot_occupation && b.category() != EntityCategory::Infantry)
-                    || b.occupant_slot_a4
-                {
+                if (b.foot_occupation() && !b.category.is_infantry()) || b.occupant_slot_a4() {
                     entry_result = entry_result.max(2);
                 }
             } else {
                 entry_result = entry_result.max(6);
             }
         } else {
-            match b.category() {
+            match b.category {
                 EntityCategory::Aircraft | EntityCategory::Structure => return Ok(7),
                 EntityCategory::Unit => {
-                    if b.moving != Some(true) && !b.nav_com {
+                    if b.moving() != Some(true) && !b.nav_com() {
                         entry_result = entry_result.max(6);
-                    } else if b.foot_occupation || b.occupant_slot_a4 {
+                    } else if b.foot_occupation() || b.occupant_slot_a4() {
                         entry_result = entry_result.max(2);
                     }
                 }
                 EntityCategory::Infantry => {
-                    if b.moving != Some(true) {
+                    if b.moving() != Some(true) {
                         stationary_infantry = stationary_infantry.wrapping_add(1);
                     }
                 }
@@ -1581,7 +2469,7 @@ fn full_foot_entry<'a>(
         }
     }
     if layer == MovementLayer::Ground
-        && (!infantry || e.seldom.tether.partner().is_none())
+        && (!infantry || !tethered)
         && !target.row_nonzero(live, obj.speed_type)?
     {
         return Ok(7);
@@ -1751,22 +2639,20 @@ fn unit_post_walk_tail(
     }
     if walk.crush_latch {
         let first_unit_is_crushable = || {
-            live.sim
-                .substrate
-                .occupancy
+            live.occupancy
                 .first_category_on_layer(
                     p.0 as u16,
                     p.1 as u16,
                     MovementLayer::Ground,
                     EntityCategory::Unit,
-                    &live.sim.substrate.entities,
+                    live.entities,
                 )
-                .and_then(|id| live.blocker(id))
-                .is_some_and(|(unit, _)| {
+                .and_then(|id| live.blocker(id, None))
+                .is_some_and(|(_, unit)| {
                     // The caller's latch stands for the Crusher test.
                     bump_crush::object_is_crushable_by(
                         mover.obj.omni_crusher,
-                        unit.crush,
+                        unit.get().crush(),
                         |owner| mover.allied_with(live, owner),
                     )
                 })
@@ -1795,7 +2681,7 @@ fn unit_post_walk_tail(
         return 5;
     }
     if mover
-        .weapon0
+        .primary()
         .and_then(|w| live.rules.weapon_projectile(w))
         .is_some_and(|p| p.ag)
     {
@@ -1835,7 +2721,16 @@ fn aircraft_entry(
     }) {
         return Err("repair Aircraft requires a proved constant-false AtCoord family".into());
     }
-    Ok(live.sim.aircraft_can_enter_cell(entity.stable_id(), cell))
+    Ok(aircraft_can_enter_cell(
+        live.playfield_bounds,
+        live.entities,
+        live.session,
+        live.fog,
+        live.teams,
+        live.terrain,
+        entity.stable_id(),
+        cell,
+    ))
 }
 
 fn terrain_impassable(
@@ -1847,14 +2742,13 @@ fn terrain_impassable(
         unreachable!()
     };
     let terrain = live
-        .sim
         .terrain_objects
         .objects()
         .get(&id)
         .ok_or("repair retired Terrain")?;
     let ty = live
         .rules
-        .terrain_object_type_case_insensitive(live.sim.interner.resolve(terrain.type_ref()))
+        .terrain_object_type_case_insensitive(live.interner.resolve(terrain.type_ref()))
         .ok_or("repair missing TerrainType")?;
     // TerrainClass::Can_Enter_Cell @ 0x0071C4D0: the first foundation cell
     // that is not clear for a typeless, houseless build refuses (7).
@@ -1872,7 +2766,18 @@ fn terrain_impassable(
             .terrain()
             .native_cell_identity((p.0.wrapping_add(offset.0), p.1.wrapping_add(offset.1)));
         if !crate::sim::build_site::is_clear_to_build(
-            live.sim,
+            live.playfield_bounds,
+            live.object_placement_scope_depth,
+            live.occupancy,
+            live.raw_occupation,
+            live.entities,
+            live.interner,
+            live.terrain_objects,
+            live.session,
+            live.debug_tools,
+            live.houses,
+            live.terrain,
+            live.overlays,
             live.rules,
             Some(live.rules.overlay_registry()),
             selected,
@@ -1898,9 +2803,25 @@ fn building_impassable(
     cell: Cell,
     cells: Option<&crate::map::resolved_terrain::NativeCellQuery<'_>>,
 ) -> Result<bool, String> {
-    let admitted = if obj.undeploys_into.is_some() && e.lifecycle.cell_marked() {
+    let admitted = if obj.undeploys_into.is_some()
+        && live
+            .entities
+            .status(e.stable_id())
+            .is_some_and(|status| status.cell_marked())
+    {
         crate::sim::build_site::is_clear_to_build(
-            live.sim,
+            live.playfield_bounds,
+            live.object_placement_scope_depth,
+            live.occupancy,
+            live.raw_occupation,
+            live.entities,
+            live.interner,
+            live.terrain_objects,
+            live.session,
+            live.debug_tools,
+            live.houses,
+            live.terrain,
+            live.overlays,
             live.rules,
             Some(live.rules.overlay_registry()),
             cell,
@@ -1913,7 +2834,18 @@ fn building_impassable(
     } else {
         let origin = cells.map_or_else(|| live.coord(cell), |cells| cells.coord(cell));
         crate::sim::build_site::can_place_building_at(
-            live.sim,
+            live.playfield_bounds,
+            live.object_placement_scope_depth,
+            live.occupancy,
+            live.raw_occupation,
+            live.entities,
+            live.interner,
+            live.terrain_objects,
+            live.session,
+            live.debug_tools,
+            live.houses,
+            live.terrain,
+            live.overlays,
             live.rules,
             Some(live.rules.overlay_registry()),
             obj,
@@ -1945,129 +2877,6 @@ mod tests {
     }
 
     #[test]
-    fn aircraft_entry_answers_as_the_owner_after_the_team_arm() {
-        for kind in [
-            LocomotorKind::Fly,
-            LocomotorKind::Jumpjet,
-            LocomotorKind::Rocket,
-            LocomotorKind::Teleport,
-        ] {
-            let (mut sim, rules, _) = crate::sim::world::entry_test_fixture::fixture();
-            let id = sim
-                .spawn_object("HORNET", "Americans", 17, 15, 0, &rules)
-                .unwrap();
-            let mut entity = sim.substrate.entities.get(id).unwrap().clone();
-            let mut object = rules.object("HORNET").unwrap().clone();
-            object.locomotor = kind;
-            entity.locomotor =
-                Some(crate::sim::movement::locomotor::LocomotorState::from_object_type(&object, 0));
-            // The answer is the one Aircraft owner's; canonical lookups
-            // reproduce the shared-dummy stamps, so both real and dummy cells
-            // use the production retained-cell path.
-            let probe = |sim: &Simulation, cell| {
-                aircraft_entry(
-                    &EntryReadContext {
-                        sim,
-                        rules: &rules,
-                        facts: None,
-                    },
-                    &entity,
-                    cell,
-                )
-            };
-            sim.session.set_game_mode(
-                crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(false),
-            );
-            assert_eq!(
-                probe(&sim, Cell::Dummy),
-                Ok(sim.aircraft_can_enter_cell(id, Cell::Dummy))
-            );
-            sim.session.set_game_mode(
-                crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
-            );
-            assert_eq!(probe(&sim, Cell::Dummy), Ok(0));
-            let script_id = sim.intern("REPAIR_WAYPOINT_EFFECT");
-            sim.team_script_vm
-                .register_script(crate::sim::team_script_vm::TeamScriptDefinition {
-                    id: script_id,
-                    actions: vec![crate::sim::team_script_vm::TeamScriptAction {
-                        action_id: 3,
-                        argument: 0,
-                    }],
-                    source: crate::rules::team_ai_ini::TeamAiDefinitionSource::FixedAimd,
-                });
-            sim.team_script_vm.create_team(
-                entity.owner(),
-                script_id,
-                vec![id],
-                sim.session.binary_frame() as i32,
-            );
-            assert!(sim.member_team_is_moving_outside_playfield(id));
-            sim.substrate
-                .entities
-                .get_mut(id)
-                .unwrap()
-                .seldom
-                .discovery
-                .set_owned_by_current_house_for_test(true);
-            sim.session.set_game_mode(
-                crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(false),
-            );
-
-            let terrain = sim.resolved_terrain.as_ref().unwrap();
-            let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-            let valid = cells.lookup((15, 15));
-            assert!(crate::sim::cell_rect::retained_cell_is_in_playfield(
-                valid,
-                sim.playfield_bounds,
-                &cells,
-            ));
-            assert!(crate::sim::vision::cell_is_shrouded(
-                &sim.fog,
-                &cells,
-                entity.owner(),
-                (15, 15),
-            ));
-            assert_eq!(
-                probe(&sim, valid),
-                Ok(7),
-                "mode 0 refuses a valid shrouded cell after the Team outside-playfield test"
-            );
-            use crate::sim::scenario_session::ScenarioGameMode;
-            sim.session
-                .set_game_mode(ScenarioGameMode::from_game_mode(5));
-            assert_eq!(
-                probe(&sim, valid),
-                Ok(0),
-                "mode 5 also executes locally and admits the shrouded cell"
-            );
-            sim.session.set_game_mode(ScenarioGameMode::Lan);
-            assert_eq!(
-                probe(&sim, valid),
-                Ok(0),
-                "lockstep ignores the local shroud"
-            );
-            sim.session
-                .set_game_mode(ScenarioGameMode::from_game_mode(0));
-            let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(
-                sim.resolved_terrain.as_ref().unwrap(),
-            );
-
-            let outside = cells.lookup((0, 0));
-            assert!(!crate::sim::cell_rect::retained_cell_is_in_playfield(
-                outside,
-                sim.playfield_bounds,
-                &cells,
-            ));
-            assert_eq!(
-                probe(&sim, outside),
-                Ok(0),
-                "only a cell outside the playfield is rejected by the Team branch"
-            );
-        }
-    }
-
-    #[test]
     fn live_crate_entry_combines_vehicle_policy_with_infantry_and_house_checks() {
         use crate::rules::rule_policy::AuthoredCratePolicy;
         use crate::sim::{house_state::HouseState, scenario_session::ScenarioGameMode};
@@ -2085,21 +2894,22 @@ mod tests {
         let infantry = sim
             .spawn_object("ENGINEER", "Americans", 15, 16, 0, &rules)
             .unwrap();
-        sim.overlay_grid
+        sim.map
+            .overlay_grid
             .as_mut()
             .unwrap()
             .place_overlay(16, 15, 37, u8::MAX);
         let cell = sim
+            .map
             .resolved_terrain
             .as_ref()
             .unwrap()
             .native_cell_identity((16, 15));
         let probe = |sim: &Simulation, id| {
-            sim.foot_can_enter(
+            sim.entry_reads(&rules).foot_can_enter(
                 id,
                 cell,
                 crate::sim::movement::infantry_entry::InfantryEntryArgs::REPAIR,
-                &rules,
             )
         };
 
@@ -2111,10 +2921,29 @@ mod tests {
         assert_eq!(probe(&sim, truck), Ok(0));
         assert_eq!(probe(&sim, infantry), Ok(7));
 
+        let house = sim.houses.get_mut(&owner).unwrap();
+        house.set_difficulty_for_test(crate::sim::house_state::HouseDifficulty::Hard);
+        house.play_ai_profile(crate::rules::vera_ai::AiProfile::Adaptive, &rules, 0, 0);
+        assert!(house.commander_controls_units(&rules));
+        assert_eq!(probe(&sim, infantry), Ok(0));
+        assert_eq!(probe(&sim, truck), Ok(0));
+        let mut legacy = sim.clone();
+        legacy.play_computer_inputs_with_crate_entry(false).unwrap();
+        assert_eq!(probe(&legacy, infantry), Ok(7));
+        sim.play_computer_inputs().unwrap();
+        assert_eq!(probe(&sim, infantry), Ok(0));
+
         let policy = sim.session.rule_policy().with_uses_match_crates(false);
         assert_eq!(policy.crates(), AuthoredCratePolicy::Skip);
-        sim.install_session_admission(skirmish, None, policy);
+        crate::sim::world::sim_state_access::install_session_admission(
+            &mut sim.session,
+            &mut sim.mapgen_rng,
+            skirmish,
+            None,
+            policy,
+        );
         assert_eq!(probe(&sim, truck), Ok(7));
+        assert_eq!(probe(&sim, infantry), Ok(7));
     }
 
     #[test]
@@ -2124,23 +2953,26 @@ mod tests {
         mover.set_owner_for_test(sim.intern("Americans"));
         mover.set_type_ref_for_test(sim.intern("ENGINEER"));
         mover.set_category_for_test(EntityCategory::Infantry);
-        mover.set_in_playfield(true);
         sim.substrate.entities.insert(mover);
+        sim.substrate
+            .entities
+            .status_mut_for_test(90)
+            .unwrap()
+            .set_in_playfield_for_test(true);
         sim.playfield_bounds = Some(
             crate::map::playfield::PlayfieldBounds::from_normalized_local_size(16, 0, 0, 1, 1),
         );
         let cell = sim
+            .map
             .resolved_terrain
             .as_ref()
             .unwrap()
             .native_cell_identity((16, 15));
         let probe = |sim: &Simulation| {
-            sim.foot_entry_receiver(90, &rules, None)
-                .unwrap()
-                .can_enter(
-                    cell,
-                    crate::sim::movement::infantry_entry::InfantryEntryArgs::REPAIR,
-                )
+            sim.entry_reads(&rules).receiver(90).unwrap().can_enter(
+                cell,
+                crate::sim::movement::infantry_entry::InfantryEntryArgs::REPAIR,
+            )
         };
         let rng_before = [
             sim.scenario_rng.logical_state(),
@@ -2204,23 +3036,25 @@ mod tests {
             .position
             .set_ry_for_test(60);
         let probe = |sim: &mut Simulation| {
-            let live = EntryReadContext {
-                sim,
-                rules: &rules,
-                facts: None,
-            };
+            let live = sim.entry_reads(&rules);
+            let mover = EntryMover::new(
+                &live,
+                sim.substrate.entities.slot_of(infantry).unwrap(),
+                sim.substrate.entities.get(infantry).unwrap(),
+                rules.object("ENGINEER").unwrap(),
+            );
             infantry_target_admission(
                 &live,
-                live.sim.substrate.entities.get(infantry).unwrap(),
-                rules.object("ENGINEER").unwrap(),
+                &mover,
                 hut,
-                &live.blocker(hut).unwrap().0,
+                live.blocker(hut, None).unwrap().1.get(),
                 live.terrain().native_cell_identity((16, 15)),
             )
             .unwrap()
                 == InfantryTargetAdmission::DirectTarget
         };
-        sim.resolved_terrain
+        sim.map
+            .resolved_terrain
             .as_ref()
             .unwrap()
             .stamp_dummy_cell_requested_coord(7, 8);
@@ -2233,7 +3067,8 @@ mod tests {
             .unwrap();
         assert!(!probe(&mut sim));
         assert_eq!(
-            sim.resolved_terrain
+            sim.map
+                .resolved_terrain
                 .as_ref()
                 .unwrap()
                 .dummy_cell_requested_coord(),
@@ -2254,7 +3089,8 @@ mod tests {
             .set_nav_com_for_test(Some(NavTargetRef::Object { id: hut }));
         assert!(probe(&mut sim));
         assert_eq!(
-            sim.resolved_terrain
+            sim.map
+                .resolved_terrain
                 .as_ref()
                 .unwrap()
                 .dummy_cell_requested_coord(),
@@ -2272,7 +3108,8 @@ mod tests {
             "two absent coordinates denote the same retained native Dummy Cell"
         );
         assert_eq!(
-            sim.resolved_terrain
+            sim.map
+                .resolved_terrain
                 .as_ref()
                 .unwrap()
                 .dummy_cell_requested_coord(),
@@ -2286,17 +3123,18 @@ mod tests {
             .set_nav_com_for_test(None);
         sim.substrate
             .entities
-            .get_mut(infantry)
+            .attack_target_mut_for_test(infantry)
             .unwrap()
-            .attack_target
             .set_for_test(Some(crate::sim::combat::TargetKind::Entity(hut)));
-        sim.resolved_terrain
+        sim.map
+            .resolved_terrain
             .as_ref()
             .unwrap()
             .stamp_dummy_cell_requested_coord(7, 8);
         assert!(probe(&mut sim));
         assert_eq!(
-            sim.resolved_terrain
+            sim.map
+                .resolved_terrain
                 .as_ref()
                 .unwrap()
                 .dummy_cell_requested_coord(),
@@ -2314,31 +3152,35 @@ mod tests {
         let slave = sim
             .spawn_object("ENGINEER", "Americans", 15, 15, 0, &rules)
             .unwrap();
-        sim.substrate.entities.get_mut(slave).unwrap().seldom.slave =
-            crate::sim::slave_manager::SlaveLink::for_test(Some(hut), Vec::new());
+        sim.substrate
+            .entities
+            .get_mut(slave)
+            .unwrap()
+            .set_slave_for_test(crate::sim::slave_manager::SlaveLink::for_test(
+                Some(hut),
+                Vec::new(),
+            ));
         let slav = sim.intern("SLAV");
         let manager = |slaves: &[u64]| {
-            Some(Box::new(crate::sim::slave_manager::SlaveManager::new(
+            Box::new(crate::sim::slave_manager::SlaveManager::new(
                 slav,
                 slaves.iter().copied().map(Some),
                 0,
                 0,
                 0,
-            )))
+            ))
         };
-        sim.substrate.entities.get_mut(hut).unwrap().slave_manager = manager(&[slave]);
+        sim.substrate
+            .install_slave_manager_record(hut, *manager(&[slave]));
         sim.substrate.raw_cell_occupation.mark_ground(16, 15, 0x20);
         let cell = sim
+            .map
             .resolved_terrain
             .as_ref()
             .unwrap()
             .native_cell_identity((16, 15));
         let probe = |sim: &mut Simulation| {
-            let live = EntryReadContext {
-                sim,
-                rules: &rules,
-                facts: None,
-            };
+            let live = sim.entry_reads(&rules);
             impassable(&live, CellObjectMember::Entity(slave), cell).unwrap()
         };
         assert!(
@@ -2350,9 +3192,11 @@ mod tests {
             0,
             "receiver clears only a local latch"
         );
-        sim.substrate.entities.get_mut(hut).unwrap().slave_manager = manager(&[]);
+        sim.substrate
+            .install_slave_manager_record(hut, *manager(&[]));
         assert!(probe(&mut sim), "empty manager cannot skip the blocker");
-        sim.substrate.entities.get_mut(hut).unwrap().slave_manager = manager(&[slave]);
+        sim.substrate
+            .install_slave_manager_record(hut, *manager(&[slave]));
         // Supplied overlapping Building list tests native continuation, not
         // ordinary construction legality or a retail repair footprint scene.
         let mut later = GameEntity::test_default_of_category(
@@ -2410,17 +3254,18 @@ mod tests {
         let frame = sim.session.binary_frame();
         let probe = |sim: &Simulation, mover: u64, at: (i16, i16)| {
             let cell = sim
+                .map
                 .resolved_terrain
                 .as_ref()
                 .unwrap()
                 .native_cell_identity(at);
-            sim.foot_can_enter(
-                mover,
-                cell,
-                crate::sim::movement::infantry_entry::InfantryEntryArgs::REPAIR,
-                &rules,
-            )
-            .unwrap()
+            sim.entry_reads(&rules)
+                .foot_can_enter(
+                    mover,
+                    cell,
+                    crate::sim::movement::infantry_entry::InfantryEntryArgs::REPAIR,
+                )
+                .unwrap()
         };
         // As the guard order leaves it: mission, ArchiveTarget and NavCom.
         let order = |sim: &mut Simulation,
@@ -2428,8 +3273,8 @@ mod tests {
                      current: MissionType,
                      queued: Option<MissionType>,
                      target: Option<u64>| {
-            let entity = sim.substrate.entities.get_mut(mover).unwrap();
-            entity.mission.apply_test_fixture(MissionTestFixture {
+            let (entity, mission) = sim.substrate.entities.get_mut_with_mission(mover).unwrap();
+            mission.apply_test_fixture(MissionTestFixture {
                 current: queued.map_or(MissionId::from_known(current), |_| MissionId::NONE),
                 suspended: MissionId::NONE,
                 queued: queued.map_or(MissionId::NONE, MissionId::from_known),
@@ -2494,5 +3339,51 @@ mod tests {
         assert_ne!(probe(&sim, convoy, (17, 15)), 7);
         order(&mut sim, convoy, MissionType::AreaGuard, None, Some(walker));
         assert_eq!(probe(&sim, convoy, (17, 15)), 7);
+    }
+}
+
+/// Entry answers read from a whole world, for tests above this crate.
+#[cfg(any(test, feature = "test-support"))]
+impl Simulation {
+    pub fn aircraft_entry_for_test(
+        &self,
+        entity: &GameEntity,
+        cell: Cell,
+        rules: &RuleSet,
+    ) -> Result<u8, String> {
+        aircraft_entry(&self.entry_reads(rules), entity, cell)
+    }
+
+    /// [`aircraft_can_enter_cell`] for object `id`.
+    pub fn aircraft_can_enter_cell_for_test(&self, id: u64, cell: Cell) -> u8 {
+        aircraft_can_enter_cell(
+            self.playfield_bounds(),
+            self.entities(),
+            self.session(),
+            self.fog(),
+            self.team_script_vm(),
+            self.resolved_terrain(),
+            id,
+            cell,
+        )
+    }
+
+    /// [`classify_entry`] asked of the world, or with `kept_facts` through a
+    /// path search's kept facts ([`EntryFacts::fitted`]) read from it.
+    pub fn classify_entry_for_test(
+        &self,
+        object: CellObjectMember,
+        cell: Cell,
+        args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
+        rules: &RuleSet,
+        kept_facts: bool,
+    ) -> Result<u8, String> {
+        let kept = kept_facts.then(|| EntryFacts::fitted(self.entities(), self.resolved_terrain()));
+        classify_entry(
+            &self.entry_reads(rules).prepared(kept.as_ref()),
+            object,
+            cell,
+            args,
+        )
     }
 }

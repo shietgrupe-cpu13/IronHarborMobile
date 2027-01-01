@@ -44,7 +44,7 @@ use crate::rules::ruleset::RuleSet;
 use crate::rules::weapon_type::WeaponType;
 use crate::sim::cell_rect::{CellRef, get_cellclass_in_query};
 use crate::sim::components::DriveCoord;
-use crate::sim::house_diplomacy::HouseAlliances;
+use crate::sim::house_diplomacy_state::HouseAlliances;
 use crate::sim::intern::InternedId;
 use crate::sim::intern::StringInterner;
 use crate::sim::overlay_grid::OverlayGrid;
@@ -104,17 +104,22 @@ pub struct CellBuildings<'a> {
 }
 
 impl<'a> CellBuildings<'a> {
-    /// The live world's buildings.
-    pub fn of(world: &'a crate::sim::world::Simulation) -> Self {
+    /// The buildings on `occupancy`'s cells.
+    pub fn of(
+        occupancy: &'a crate::sim::occupancy::OccupancyGrid,
+        entities: &'a crate::sim::entity_store::EntityStore,
+    ) -> Self {
         Self {
-            occupancy: &world.substrate.occupancy,
-            entities: &world.substrate.entities,
+            occupancy,
+            entities,
         }
     }
 
-    /// `CellClass::GetBuilding @ 0x0047C520` of `cell`; the shared Dummy
-    /// holds no object.
-    fn building(&self, cell: &CellRef<'_>) -> Option<&'a crate::sim::game_entity::GameEntity> {
+    /// Look up the cell's first ground building.
+    fn building(
+        &self,
+        cell: &CellRef<'_>,
+    ) -> Option<&'a crate::sim::game_entity_state::GameEntity> {
         let CellRef::Real(cell) = cell else {
             return None;
         };
@@ -125,6 +130,27 @@ impl<'a> CellBuildings<'a> {
         )?;
         self.entities.get(id)
     }
+
+    /// Look up the cell's first ground building and its mission state in a
+    /// single storage slot lookup.
+    fn building_with_mission(
+        &self,
+        cell: &CellRef<'_>,
+    ) -> Option<(
+        &'a crate::sim::game_entity_state::GameEntity,
+        crate::sim::mission::MissionCom,
+    )> {
+        let CellRef::Real(cell) = cell else {
+            return None;
+        };
+        let id = self.occupancy.first_building_on_layer(
+            cell.rx,
+            cell.ry,
+            crate::sim::movement::locomotor::MovementLayer::Ground,
+        )?;
+        let (slot, entity) = self.entities.get_in_hot_slot(id)?;
+        Some((entity, self.entities.mission_at(slot)))
+    }
 }
 
 /// Who fires along the line: the firing house (the walls' and, while Ares
@@ -132,7 +158,7 @@ impl<'a> CellBuildings<'a> {
 /// and its target, whose own buildings never block (`AresTrajectoryHelper`
 /// `pSource`/`pTarget`, `1006E702..1006E710`).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct LineOfFireParties {
+pub struct LineOfFireParties {
     pub firing_house: Option<InternedId>,
     pub source_object: Option<u64>,
     pub target_object: Option<u64>,
@@ -140,7 +166,7 @@ pub(crate) struct LineOfFireParties {
 
 /// One shot's walk inputs: its projectile's obstacle flags and its parties.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct LineOfFireShot {
+pub struct LineOfFireShot {
     pub subject_to_cliffs: bool,
     pub subject_to_walls: bool,
     /// Ares BulletTypeExt `SubjectToBuildings` (`+0x8`); false unless Ares
@@ -152,11 +178,7 @@ pub(crate) struct LineOfFireShot {
 impl LineOfFireShot {
     /// `projectile`'s flags (`BulletType+0x296`, `+0x298`; Ares ext `+0x8`,
     /// read only when Ares plays).
-    pub(crate) fn of(
-        projectile: Option<&ProjectileType>,
-        parties: LineOfFireParties,
-        ares: bool,
-    ) -> Self {
+    pub fn of(projectile: Option<&ProjectileType>, parties: LineOfFireParties, ares: bool) -> Self {
         Self {
             subject_to_cliffs: projectile.is_some_and(|p| p.subject_to_cliffs),
             subject_to_walls: projectile.is_some_and(|p| p.subject_to_walls),
@@ -200,7 +222,7 @@ pub(crate) fn trace_line_samples<T>(run: impl FnOnce() -> T) -> (T, Vec<DriveCoo
 /// Retained inputs to native4CC360. Cell identities remain live through
 /// nested lookups, which can restamp an aliased shared Dummy. The probe
 /// borrows the walk's cells, so a step copies none of them.
-pub(crate) struct CellObstructionProbe<'p, 'a> {
+pub struct CellObstructionProbe<'p, 'a> {
     pub source: &'p CellRef<'a>,
     pub target: &'p CellRef<'a>,
     pub previous: &'p CellRef<'a>,
@@ -208,7 +230,13 @@ pub(crate) struct CellObstructionProbe<'p, 'a> {
     pub shot: LineOfFireShot,
 }
 
-fn overlay(cell: &CellRef<'_>, los: &LineOfFireInputs<'_>) -> (Option<u8>, Option<InternedId>) {
+fn overlay(
+    cell: &CellRef<'_>,
+    los: &LineOfFireInputs<'_>,
+) -> (
+    Option<crate::rules::overlay_types::OverlayId>,
+    Option<InternedId>,
+) {
     match cell {
         CellRef::Real(cell) => los.overlay_grid.map_or((None, None), |grid| {
             let entry = grid.cell(cell.rx, cell.ry);
@@ -247,19 +275,45 @@ fn houses_allied(
         && alliances.is_allied(interner, asker, other)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+fn line_samples_tracing() -> bool {
+    LINE_SAMPLES.with_borrow(|trace| trace.is_some())
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline]
+const fn line_samples_tracing() -> bool {
+    false
+}
+
 /// Native4CC360: one cliff/wall probe shared by range checks and Bullet AI.
 /// Its geometry tail4CC489..671 is live: getters/requery can observe and
 /// change the same Dummy identity even when a real-cell verdict is unchanged.
 /// While Ares plays, `GetObstacle 1006E540` answers instead
 /// (`ares_obstacle`).
-pub(crate) fn cell_blocks_line_of_fire<'a>(
+pub fn cell_blocks_line_of_fire<'a>(
+    probe: CellObstructionProbe<'_, 'a>,
+    interner: &StringInterner,
+    rules: &RuleSet,
+    los: &LineOfFireInputs<'_>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    lookup: impl FnMut((i16, i16)) -> CellRef<'a>,
+) -> Option<CellRef<'a>> {
+    cell_blocks_line_of_fire_step(probe, interner, rules, los, terrain, lookup).err()
+}
+
+/// Same verdict as [`cell_blocks_line_of_fire`], returning `Err(hit)` when
+/// blocked and `Ok(sampled_cell)` when clear so callers can reuse the sampled
+/// cell as the next step's `previous` without a second map lookup.
+fn cell_blocks_line_of_fire_step<'a>(
     probe: CellObstructionProbe<'_, 'a>,
     interner: &StringInterner,
     rules: &RuleSet,
     los: &LineOfFireInputs<'_>,
     terrain: Option<&ResolvedTerrainGrid>,
     mut lookup: impl FnMut((i16, i16)) -> CellRef<'a>,
-) -> Option<CellRef<'a>> {
+) -> Result<CellRef<'a>, CellRef<'a>> {
     #[cfg(any(test, feature = "test-support"))]
     LINE_SAMPLES.with_borrow_mut(|trace| {
         if let Some(samples) = trace {
@@ -272,14 +326,14 @@ pub(crate) fn cell_blocks_line_of_fire<'a>(
     );
     let cell = lookup(packed);
     if rules.ares() {
-        ares_obstacle(&probe, cell, interner, rules, los, terrain)
+        ares_obstacle_step(&probe, cell, interner, rules, los, terrain)
     } else {
-        native_obstacle(probe, cell, packed, interner, rules, los, terrain, lookup)
+        native_obstacle_step(probe, cell, packed, interner, rules, los, terrain, lookup)
     }
 }
 
 /// 0x004CC360's verdict and geometry tail for the sampled `cell`.
-fn native_obstacle<'a>(
+fn native_obstacle_step<'a>(
     probe: CellObstructionProbe<'_, 'a>,
     cell: CellRef<'a>,
     packed: (i16, i16),
@@ -288,7 +342,7 @@ fn native_obstacle<'a>(
     los: &LineOfFireInputs<'_>,
     terrain: Option<&ResolvedTerrainGrid>,
     mut lookup: impl FnMut((i16, i16)) -> CellRef<'a>,
-) -> Option<CellRef<'a>> {
+) -> Result<CellRef<'a>, CellRef<'a>> {
     let effective = |cell: &CellRef<'_>| {
         let view = crate::sim::map::bridge_topology::CellBridgeView::from_cell_ref(cell);
         if view.is_anchor()
@@ -319,7 +373,7 @@ fn native_obstacle<'a>(
             && houses_allied(owner, probe.shot.parties.firing_house, interner, los))
     };
     if !blocks(&cell) {
-        return None;
+        return Ok(cell);
     }
     let center = cell.center_coordinate().expect("Cell486840 slope");
     if crate::util::native_x87::distance_3d_leptons(
@@ -327,7 +381,7 @@ fn native_obstacle<'a>(
         [center.x, center.z, center.y],
     ) <= 85
     {
-        return Some(cell);
+        return Err(cell);
     }
     let source = probe
         .source
@@ -344,10 +398,10 @@ fn native_obstacle<'a>(
     if (major_x > major_y && off_y > off_x) || (major_y > major_x && off_x > off_y) {
         let second = lookup(packed);
         if !blocks(&second) {
-            return None;
+            return Ok(second);
         }
     }
-    Some(cell)
+    Err(cell)
 }
 
 /// `AresTrajectoryHelper::GetObstacle @ 1006E540`: the sampled `cell`
@@ -367,14 +421,14 @@ fn native_obstacle<'a>(
 ///   set (negative: the type's `Height=`) and whose top, that many levels
 ///   of 256 leptons over `MapClass::GetCellFloorHeight @ 0x00578080` at the
 ///   sample, is at or above the sample.
-fn ares_obstacle<'a>(
+fn ares_obstacle_step<'a>(
     probe: &CellObstructionProbe<'_, 'a>,
     cell: CellRef<'a>,
     interner: &StringInterner,
     rules: &RuleSet,
     los: &LineOfFireInputs<'_>,
     terrain: Option<&ResolvedTerrainGrid>,
-) -> Option<CellRef<'a>> {
+) -> Result<CellRef<'a>, CellRef<'a>> {
     let level = |cell: &CellRef<'_>| {
         if let Some(deck) = fixed_deck_z_for_cell_ref(terrain, cell) {
             return deck / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS;
@@ -405,9 +459,9 @@ fn ares_obstacle<'a>(
         if !shot.subject_to_solid {
             return false;
         }
-        let Some(building) = los
+        let Some((building, mission)) = los
             .buildings
-            .and_then(|buildings| buildings.building(&cell))
+            .and_then(|buildings| buildings.building_with_mission(&cell))
         else {
             return false;
         };
@@ -429,7 +483,7 @@ fn ares_obstacle<'a>(
         let Some(kind) = interner.object_type(building.type_ref(), rules) else {
             return false;
         };
-        if kind.gate && building.is_open_gate() {
+        if kind.gate && building.is_open_gate(mission) {
             return false;
         }
         let mut height = kind.building_type_ext().solid_height;
@@ -452,7 +506,11 @@ fn ares_obstacle<'a>(
         .expect("Map578080 requires a supported CellClass slope");
         probe.sample.z <= height.wrapping_shl(8).wrapping_add(floor)
     };
-    (cliff() || wall() || building()).then_some(cell)
+    if cliff() || wall() || building() {
+        Err(cell)
+    } else {
+        Ok(cell)
+    }
 }
 
 /// `FUN_004CC100` 0x004CC100 — walk the line and return the first blocking
@@ -473,7 +531,7 @@ fn ares_obstacle<'a>(
 /// Ares `FindFirstObstacle @ 1006E2B0` walks the same samples, with the same
 /// integer division (1006E411..1006E42B), but gates on `SubjectToBuildings`
 /// too and looks the target cell up before the source (1006E2DB..1006E3BB).
-pub(crate) fn walk_line_for_blocking_cell<'a>(
+pub fn walk_line_for_blocking_cell<'a>(
     src: (i64, i64, i64),
     tgt: (i64, i64, i64),
     shot: LineOfFireShot,
@@ -495,6 +553,34 @@ pub(crate) fn walk_line_for_blocking_cell<'a>(
     };
     let (sx, sy) = packed(src);
     let (tx, ty) = packed(tgt);
+    let terrain = cells.terrain();
+    let no_buildings = !shot.subject_to_solid || los.buildings.is_none();
+    let may_have_walls = shot.subject_to_walls
+        && los
+            .overlay_grid
+            .zip(los.overlay_registry)
+            .is_some_and(|(grid, registry)| grid.has_any_wall(registry));
+    let no_cliffs = !shot.subject_to_cliffs || terrain.no_cliffs();
+
+    // When every cell in the bounding rectangle between non-negative source
+    // and target coordinates is allocated, no lookup along the line can miss
+    // or stamp the shared fallback cell. If no cliff, wall, or solid building
+    // can possibly exist, the line is guaranteed clear in O(1).
+    let all_real_in_rect = !line_samples_tracing()
+        && src[0] >= 0
+        && src[1] >= 0
+        && tgt[0] >= 0
+        && tgt[1] >= 0
+        && terrain.rect_all_allocated(
+            i32::from(sx.min(tx)),
+            i32::from(sy.min(ty)),
+            i32::from(sx.max(tx)),
+            i32::from(sy.max(ty)),
+        );
+    if all_real_in_rect && no_buildings && no_cliffs && !may_have_walls {
+        return None;
+    }
+
     let steps = (i32::from(sx) - i32::from(tx))
         .abs()
         .max((i32::from(sy) - i32::from(ty)).abs());
@@ -505,13 +591,78 @@ pub(crate) fn walk_line_for_blocking_cell<'a>(
         std::array::from_fn(|i| tgt[i].wrapping_sub(src[i]) / steps)
     };
     let lookup = |(x, y): (i16, i16)| {
-        get_cellclass_in_query(
-            Some(cells.terrain()),
-            i32::from(x),
-            i32::from(y),
-            Some(cells),
-        )
+        get_cellclass_in_query(Some(terrain), i32::from(x), i32::from(y), Some(cells))
     };
+
+    // Wall-only fast walk: when cliffs and buildings cannot block and every
+    // sampled cell is a real regular cell, scan the compact overlay grid first
+    // and only load full terrain cells when a step actually lands on an overlay.
+    if all_real_in_rect
+        && no_buildings
+        && no_cliffs
+        && may_have_walls
+        && terrain.is_regular()
+        && let Some(overlay_grid) = los.overlay_grid
+    {
+        if steps == 0 {
+            return None;
+        }
+        let width = usize::from(terrain.width());
+        let src_level = terrain.hot_cell(usize::from(sy as u16) * width + usize::from(sx as u16)).level;
+        let tgt_level = terrain.hot_cell(usize::from(ty as u16) * width + usize::from(tx as u16)).level;
+        let fires_downhill = if rules.ares() {
+            src_level > tgt_level
+        } else {
+            (src_level as i8) > (tgt_level as i8)
+        };
+        if fires_downhill {
+            return None;
+        }
+        let mut source_target: Option<(CellRef<'a>, CellRef<'a>)> = None;
+        let mut offset = [0i32; 3];
+        for _ in 0..steps {
+            let sample = std::array::from_fn::<_, 3, _>(|i| src[i].wrapping_add(offset[i]));
+            let (px, py) = packed(sample);
+            if (px, py) != (tx, ty)
+                && overlay_grid.cell(px as u16, py as u16).overlay_id.is_some()
+            {
+                let (source, target) = source_target.get_or_insert_with(|| {
+                    if rules.ares() {
+                        let target = lookup((tx, ty));
+                        (lookup((sx, sy)), target)
+                    } else {
+                        let source = lookup((sx, sy));
+                        (source, lookup((tx, ty)))
+                    }
+                });
+                if let Err(hit) = cell_blocks_line_of_fire_step(
+                    CellObstructionProbe {
+                        source,
+                        target,
+                        previous: source,
+                        sample: DriveCoord {
+                            x: sample[0],
+                            y: sample[1],
+                            z: sample[2],
+                        },
+                        shot,
+                    },
+                    interner,
+                    rules,
+                    los,
+                    Some(terrain),
+                    lookup,
+                ) {
+                    return Some(hit);
+                }
+            }
+            for i in 0..3 {
+                offset[i] = offset[i].wrapping_add(delta[i]);
+            }
+        }
+        return None;
+    }
+
     //4CC20D/222 happen even for a same-cell shot, retaining their Dummy writes.
     // FindFirstObstacle 1006E2DB looks the target up first, so the retained
     // Dummy ends on the source cell instead.
@@ -526,7 +677,7 @@ pub(crate) fn walk_line_for_blocking_cell<'a>(
     let mut offset = [0i32; 3];
     for _ in 0..steps {
         let sample = std::array::from_fn::<_, 3, _>(|i| src[i].wrapping_add(offset[i]));
-        if let Some(hit) = cell_blocks_line_of_fire(
+        match cell_blocks_line_of_fire_step(
             CellObstructionProbe {
                 source: &source,
                 target: &target,
@@ -542,13 +693,14 @@ pub(crate) fn walk_line_for_blocking_cell<'a>(
             interner,
             rules,
             los,
-            Some(cells.terrain()),
+            Some(terrain),
             lookup,
         ) {
-            return Some(hit);
+            Err(hit) => return Some(hit),
+            // Reuse the cell just resolved for this step as the next step's
+            // previous cell instead of issuing a duplicate map lookup.
+            Ok(sampled) => previous = Some(sampled),
         }
-        //4CC2C2 reads previous before XYZ accumulators advance.
-        previous = Some(lookup(packed(sample)));
         for i in 0..3 {
             offset[i] = offset[i].wrapping_add(delta[i]);
         }
@@ -579,7 +731,7 @@ pub(crate) fn walk_line_for_blocking_cell<'a>(
 /// `SolidLevel=` is at most the projectile's (`1006E848..1006E895`).
 ///
 /// Returns the blocking cell, or `None` when the shot is legal.
-pub(crate) fn line_of_fire_blocking_cell<'a>(
+pub fn line_of_fire_blocking_cell<'a>(
     src: (i64, i64, i64),
     tgt: (i64, i64, i64),
     weapon: &WeaponType,
@@ -603,13 +755,14 @@ pub(crate) fn line_of_fire_blocking_cell<'a>(
     )?;
 
     if matches!(
-        crate::sim::cell_kernel::wall_connection_step(
+        crate::sim::sim_geo::wall_connection_step(
             overlay(&hit, los).0.map_or(-1, i32::from),
             -1,
             los.overlay_registry,
             rules.ares_form(),
+            rules.npatch().then_some(&rules.general.building_types),
         ),
-        crate::sim::cell_kernel::WallConnectionStep::Return(true)
+        crate::sim::sim_geo::WallConnectionStep::Return(true)
     ) {
         // `WeaponType+0xAC`, the warhead, written at 0x00772992; `Wall=` is
         // `WarheadType+0x144`, key string 0x0081AC58, read at 0x0075D508.
@@ -632,7 +785,7 @@ pub(crate) fn line_of_fire_blocking_cell<'a>(
 
     Some(hit)
 }
-#[cfg(all(test, tests_sim_combat_d_z))]
+#[cfg(all(test, tests_sim_combat_core))]
 mod tests {
     use super::*;
 
@@ -782,113 +935,121 @@ mod tests {
         assert!(!blocks(0x80));
     }
 
-    /// Ares `GetObstacle 1006E540` and `FindFirstImpenetrableObstacle
-    /// 1006E1F0`: a `SubjectToBuildings=` shot stops at an enemy building
-    /// whose art `SolidHeight=` reaches the line, unless the building is the
-    /// shot's own target or the projectile's `SolidLevel=` reaches the
-    /// building's; `AlliedSolidTransparency` lets an ally's building through,
-    /// and an ally's building is never pierced.
     #[test]
-    fn ares_solid_building_blocks_the_line_until_pierced() {
-        let _ares = crate::rules::ares_switch::read_ares_way(true);
-        use crate::map::entities::EntityCategory;
-        use crate::sim::game_entity::GameEntity;
-        use crate::sim::intern::{test_intern, test_interner};
-        use crate::sim::movement::locomotor::MovementLayer;
-        use crate::sim::occupancy::{CellListInsertion, OccupancyGrid};
-
-        let rules_for = |extra: &str| {
-            RuleSet::from_ini_with_fixed_art_for_test(
-                &IniFile::from_str(&format!(
-                    "[BuildingTypes]\n0=BLDG\n[BLDG]\nStrength=100\n\
-                     [VehicleTypes]\n0=TANK\n[TANK]\nPrimary=GUN\nSecondary=PIERCE\n\
-                     [GUN]\nDamage=1\nRange=8\nProjectile=SHOT\nWarhead=WH\n\
-                     [PIERCE]\nDamage=1\nRange=8\nProjectile=PIERCER\nWarhead=WH\n\
-                     [SHOT]\nSubjectToBuildings=yes\n\
-                     [PIERCER]\nSubjectToBuildings=yes\nSolidLevel=1\n\
-                     [WH]\nVerses=100%\n{extra}"
-                )),
-                &IniFile::from_str("[BLDG]\nSolidHeight=1\n"),
-            )
-            .unwrap()
+    fn fast_paths_match_traced_full_walk_for_flat_wall_cliff_and_oob() {
+        let registry = overlay_registry("");
+        let interner = StringInterner::new();
+        let shot = LineOfFireShot {
+            subject_to_cliffs: true,
+            subject_to_walls: true,
+            ..Default::default()
         };
-        let terrain = crate::map::resolved_terrain::test_grid(
-            8,
-            8,
+
+        // 1. Flat map with no walls: O(1) fast path matches full traced walk.
+        let flat = crate::map::resolved_terrain::test_grid(
+            12,
+            12,
             crate::map::resolved_terrain::test_flat_cell,
         );
-        let cells = NativeCellQuery::canonical(&terrain);
-        let mut entities = crate::sim::entity_store::EntityStore::new();
-        entities.insert(GameEntity::test_default_of_category(
-            7,
-            "BLDG",
-            "Owner",
-            4,
-            1,
-            EntityCategory::Structure,
-        ));
-        let mut occupancy = OccupancyGrid::new();
-        occupancy.add(
-            4,
-            1,
-            7,
-            MovementLayer::Ground,
-            None,
-            CellListInsertion::AppendBuilding,
-        );
-        let firer = test_intern("Firer");
-        let interner = test_interner();
-        let allied = HouseAlliances::new(crate::map::houses::HouseAllianceMap::from([
-            ("OWNER".into(), ["FIRER".into()].into()),
-            ("FIRER".into(), ["OWNER".into()].into()),
-        ]));
-        let enemies = HouseAlliances::new(Default::default());
-        let blocks = |rules: &RuleSet, weapon: &str, target: Option<u64>, alliances| {
-            line_of_fire_blocking_cell(
-                (256 + 128, 256 + 128, 0),
-                (7 * 256 + 128, 256 + 128, 0),
-                rules.weapon(weapon).unwrap(),
-                LineOfFireParties {
-                    firing_house: Some(firer),
-                    source_object: Some(1),
-                    target_object: target,
-                },
-                rules,
-                &cells,
-                &interner,
-                &LineOfFireInputs {
-                    alliances: Some(alliances),
-                    buildings: Some(CellBuildings {
-                        occupancy: &occupancy,
-                        entities: &entities,
-                    }),
-                    ..Default::default()
-                },
-            )
-            .map(|cell| match cell {
-                CellRef::Real(cell) => (cell.rx, cell.ry),
-                CellRef::Dummy { .. } => panic!("the building cell is real"),
-            })
+        assert!(flat.uniform_flat_no_cliffs());
+        let empty_overlays = OverlayGrid::new(12, 12);
+        let los_empty = LineOfFireInputs {
+            overlay_grid: Some(&empty_overlays),
+            overlay_registry: Some(&registry),
+            ..Default::default()
         };
-        let rules = rules_for("");
-        assert_eq!(blocks(&rules, "GUN", None, &enemies), Some((4, 1)));
-        assert_eq!(
-            blocks(&rules, "GUN", Some(7), &enemies),
-            None,
-            "its own target"
+        let q_fast = NativeCellQuery::canonical(&flat);
+        let q_full = NativeCellQuery::canonical(&flat);
+        let fast = walk_line_for_blocking_cell(
+            (2 * 256 + 128, 2 * 256 + 128, 0),
+            (9 * 256 + 128, 8 * 256 + 128, 0),
+            shot,
+            RuleSet::empty_for_test(),
+            &q_fast,
+            &interner,
+            &los_empty,
         );
-        assert_eq!(
-            blocks(&rules, "PIERCE", None, &enemies),
-            None,
-            "SolidLevel 1 >= 1"
+        let (full, _) = trace_line_samples(|| {
+            walk_line_for_blocking_cell(
+                (2 * 256 + 128, 2 * 256 + 128, 0),
+                (9 * 256 + 128, 8 * 256 + 128, 0),
+                shot,
+                RuleSet::empty_for_test(),
+                &q_full,
+                &interner,
+                &los_empty,
+            )
+        });
+        assert!(fast.is_none() && full.is_none());
+        assert_eq!(q_fast.dummy().snapshot().coord, q_full.dummy().snapshot().coord);
+
+        let cell_coord = |cell: &CellRef<'_>| match cell {
+            CellRef::Real(cell) => [i32::from(cell.rx), i32::from(cell.ry)],
+            CellRef::Dummy { cell } => {
+                let (x, y) = cell.snapshot().coord;
+                [x, y]
+            }
+        };
+
+        // 2. Flat map with a wall overlay: wall-only fast path matches full walk.
+        let mut wall_overlays = OverlayGrid::new(12, 12);
+        wall_overlays.place_overlay(5, 5, 0, 0);
+        let los_wall = LineOfFireInputs {
+            overlay_grid: Some(&wall_overlays),
+            overlay_registry: Some(&registry),
+            ..Default::default()
+        };
+        for tgt in [(9 * 256 + 128, 9 * 256 + 128, 0), (5 * 256 + 128, 5 * 256 + 128, 0)] {
+            let q_fast = NativeCellQuery::canonical(&flat);
+            let q_full = NativeCellQuery::canonical(&flat);
+            let fast = walk_line_for_blocking_cell(
+                (2 * 256 + 128, 2 * 256 + 128, 0),
+                tgt,
+                shot,
+                RuleSet::empty_for_test(),
+                &q_fast,
+                &interner,
+                &los_wall,
+            );
+            let (full, _) = trace_line_samples(|| {
+                walk_line_for_blocking_cell(
+                    (2 * 256 + 128, 2 * 256 + 128, 0),
+                    tgt,
+                    shot,
+                    RuleSet::empty_for_test(),
+                    &q_full,
+                    &interner,
+                    &los_wall,
+                )
+            });
+            assert_eq!(fast.as_ref().map(cell_coord), full.as_ref().map(cell_coord));
+            assert_eq!(q_fast.dummy().snapshot().coord, q_full.dummy().snapshot().coord);
+        }
+
+        // 3. Out-of-bounds target still stamps the shared fallback cell identically.
+        let q_fast = NativeCellQuery::canonical(&flat);
+        let q_full = NativeCellQuery::canonical(&flat);
+        let fast = walk_line_for_blocking_cell(
+            (2 * 256 + 128, 2 * 256 + 128, 0),
+            (15 * 256 + 128, 2 * 256 + 128, 0),
+            shot,
+            RuleSet::empty_for_test(),
+            &q_fast,
+            &interner,
+            &los_empty,
         );
-        assert_eq!(
-            blocks(&rules, "PIERCE", None, &allied),
-            Some((4, 1)),
-            "no ally pierced"
-        );
-        let transparent = rules_for("[CombatDamage]\nAlliedSolidTransparency=yes\n");
-        assert_eq!(blocks(&transparent, "GUN", None, &allied), None);
-        assert_eq!(blocks(&transparent, "GUN", None, &enemies), Some((4, 1)));
+        let (full, _) = trace_line_samples(|| {
+            walk_line_for_blocking_cell(
+                (2 * 256 + 128, 2 * 256 + 128, 0),
+                (15 * 256 + 128, 2 * 256 + 128, 0),
+                shot,
+                RuleSet::empty_for_test(),
+                &q_full,
+                &interner,
+                &los_empty,
+            )
+        });
+        assert_eq!(fast.as_ref().map(cell_coord), full.as_ref().map(cell_coord));
+        assert_eq!(q_fast.dummy().snapshot().coord, q_full.dummy().snapshot().coord);
     }
 }

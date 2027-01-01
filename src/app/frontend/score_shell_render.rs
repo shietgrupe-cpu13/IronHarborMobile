@@ -9,142 +9,249 @@
 //! teardown slide starts with a full dialog repaint (`0x00622C4F`) whose
 //! shaded rectangle follows only once the slide has ended (the proc paints
 //! after the common handler returns), and pumps no messages: the art and the
-//! column. The panel, monitor, column, Continue, heading and status line are
-//! the family compositor's ([`encode_family_page`]).
+//! column. The panel, monitor, column, Continue and status line are the
+//! family compositor's ([`encode_family_page`]); the heading the proc sets,
+//! the table's statics, VERA's page counter and the band bars paint from
+//! their nodes ([`crate::ui::score_shell::nodes`]).
 
 use anyhow::Result;
+use vera20k_gui::Prop;
 
-use crate::app::AppState;
-use crate::app::frontend::main_menu_shell_render::shell_reveal_path_a;
+use crate::app::frontend::frontend_owners::ScorePagesOwner;
+use crate::app::frontend::main_menu_shell_render::{self as main_menu, shell_reveal_path_a};
 use crate::app::frontend::menu_page_render::{
     FamilyFrame, encode_family_page, family_art_ready, page_panel_state, page_tree,
 };
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_chrome::{ShellChromeOwner, ShellSlideKind};
+use crate::app::frontend::shell_cursor::ShellCursorContext;
+use crate::app::frontend::shell_layout::ShellLayout;
 use crate::app::frontend::shell_pass::TexturedDraw;
-use crate::app::frontend::shell_transition::ShellSlideKind;
+use crate::app::frontend::skirmish_shell_render::gui_paint::{GuiStyle, PageArt, paint_gui_into};
+use crate::app::input::state::MatchInputState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::state::MatchPresentationState;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::state::PlatformState;
+use crate::app::strings::Strings;
+use crate::render::hud_paint::{HudPaint, Material};
+use crate::render::movie_backdrop::WidePage;
 use crate::render::shell_paint::{
-    PARENT_BACKGROUND_DEPTH, PaintLabel, SHELL_TEXT_RGB_ENABLED, STATIC_IMAGE_DEPTH,
-    push_entry_crop, push_entry_native, push_entry_scaled, push_entry_window_crop,
+    PARENT_BACKGROUND_DEPTH, SHELL_TEXT_RGB_ENABLED, push_entry, push_entry_crop,
+    push_entry_native, push_entry_scaled, push_entry_window_crop,
 };
 use crate::render::shell_text_reveal::PathAReveal;
+use crate::ui::score_shell::ScorePage;
 use crate::ui::score_shell::{
-    BAND_IDS, CONTINUE_BUTTON, NEXT_PAGE, PREVIOUS_PAGE, SCORE_PAGE, ScoreStatics,
+    BAND_IDS, HEADING, NEXT_PAGE, PREVIOUS_PAGE, SCORE_PAGE, ScoreStatics, sync_static_texts,
 };
-use crate::ui::shell::geom::ShellAlign;
-use crate::ui::shell::geom::{RectPx, centred_in_window, dialog_origin};
-use crate::ui::shell::menu_page;
+use crate::ui::shell::controller::DialogController;
+use crate::ui::shell::geom::{RectPx, dialog_origin};
+use crate::ui::shell::slide::ShellFrameWave;
+use crate::ui::shell::{menu_page, paging};
 use crate::util::time::Instant;
 
 /// The shaded part of the art sits over the art.
 const SHADE_DEPTH: f32 = PARENT_BACKGROUND_DEPTH - 0.00001;
 
-/// A score dialog's kind-1 statics (`0x108`, `0x103`, `0xBC7`) as Path-A
-/// labels at `rect_of`'s windows: each in its `0x498` colour, else the
-/// shell's yellow, trailing the white highlight; hidden until its reveal
-/// starts.
-pub(crate) fn score_static_labels(
-    statics: &mut ScoreStatics,
-    now: Instant,
-    rect_of: impl Fn(u16) -> Option<RectPx>,
-    labels: &mut Vec<PaintLabel<'static>>,
-) {
-    for text in &mut statics.0 {
-        let (Some(window), Some(rect)) = (text.paint(now), rect_of(text.id)) else {
-            continue;
-        };
-        let base = text.rgb.unwrap_or([255, 255, 0]);
-        labels.push(PaintLabel {
-            text: text.text().to_owned().into(),
-            rect,
-            align: text.align,
-            rgb: base.map(|channel| f32::from(channel) / 255.0),
-            path_a_reveal: Some(PathAReveal {
-                count: window.count,
-                range: window.range,
-                base_rgb: base,
-                highlight_rgb: [255, 255, 255],
-            }),
-        });
-    }
+/// A score dialog's kind-1 static `id` (`0x108`, `0x103`, `0xBC7`) as it
+/// reveals this recomposition: in its `0x498` colour, else the shell's
+/// yellow, trailing the white highlight; `None` while it is hidden.
+pub fn static_reveal(statics: &ScoreStatics, id: u16) -> Option<PathAReveal> {
+    let (window, rgb) = statics.shown(id)?;
+    Some(PathAReveal {
+        count: window.count,
+        range: window.range,
+        base_rgb: rgb.unwrap_or([255, 255, 0]),
+        highlight_rgb: [255, 255, 255],
+    })
 }
 
 /// The heading `0x694` the proc sets (`0x005C9BEC..0x005C9C34`).
-pub(crate) fn score_title_text(state: &AppState) -> String {
-    state
-        .frontend
-        .score_page
-        .as_ref()
-        .map(|page| state.csf_text(page.model.title_key))
+pub fn score_title_text(score_page: Option<&ScorePage>, strings: &Strings) -> String {
+    score_page
+        .map(|page| strings.text(page.model.title_key))
         .unwrap_or_default()
 }
 
 /// Paint dialog `0x108`. Returns `false` when its chrome or art is missing.
-pub(crate) fn render_score_page(
-    state: &mut AppState,
+pub fn render_score_page(
+    platform: &mut PlatformState,
+    renderer: &RendererState,
+    shell_art: &mut ShellArt,
+    chrome: &mut ShellChromeOwner,
+    scores: &mut ScorePagesOwner,
+    has_replay: bool,
+    exit_wave: Option<&ShellFrameWave>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    input: &mut MatchInputState,
+    match_presentation: &MatchPresentationState,
+    cursor_ctx: ShellCursorContext,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> Result<bool> {
-    if state.frontend.score_page.is_none()
-        || state.frontend.score_art.is_none()
-        || !family_art_ready(state)
+    if scores.score_page().is_none()
+        || scores.score_art().is_none()
+        || !family_art_ready(renderer, shell_art, process_assets, settings)
     {
         return Ok(false);
     }
-    let layout = crate::app::frontend::shell_layout::score_layout(state);
+    let layout =
+        crate::app::frontend::shell_layout::score_layout(&renderer.gpu, shell_layout.wide());
     let (screen, scale, dialog) = (layout.page.screen, layout.page.scale, SCORE_PAGE.dialog);
-    let paged = state
-        .frontend
-        .score_page
-        .as_ref()
+    let paged = scores
+        .score_page()
         .is_some_and(|page| page.page_count() > 1);
-    let rect_of = |id| layout.control_rect(id, paged);
-    let tree = page_tree(state, dialog, crate::ui::score_shell::nodes, rect_of, &[]);
+    let rect_of = |id| layout.control_or_static(id, paged, has_replay);
+    let mut tree = page_tree(dialogs, dialog, crate::ui::score_shell::nodes, rect_of, &[]);
+    let heading = score_title_text(scores.score_page(), strings);
+    chrome
+        .page_title_mut()
+        .set_text(&heading, crate::util::time::Instant::now());
     // Only Continue has status help; the paging pair has none.
+    let status_key = {
+        let controller = &*dialogs;
+        (controller.top_id() == Some(dialog))
+            .then(|| menu_page::hovered_help(controller, dialog))
+            .flatten()
+    };
     let mut panel = page_panel_state(
-        state,
+        shell_art,
+        chrome,
+        exit_wave,
+        strings,
         ShellSlideKind::Score,
         true,
-        |state| {
-            let controller = &state.frontend.shell_controller;
-            (controller.top_id() == Some(dialog))
-                .then(|| menu_page::hovered_help(controller, dialog))
-                .flatten()
-        },
+        status_key.as_deref(),
         layout.page.status_help,
+        None,
+        None,
     );
     // Children paint until the teardown repaint covers them; the kind-1
-    // texts stay hidden until the entry slide's end starts them.
+    // texts stay hidden until the entry slide's end starts them. The
+    // heading reveals the proc's title in place of the family's.
     let leaving = panel.leaving;
-    let mut labels: Vec<PaintLabel<'static>> = Vec::new();
-    if let Some(window) = panel.title.take() {
-        labels.push(PaintLabel {
-            text: score_title_text(state).into(),
-            rect: layout.page.title,
-            align: ShellAlign::H_CENTER,
-            rgb: SHELL_TEXT_RGB_ENABLED,
-            path_a_reveal: Some(shell_reveal_path_a(window)),
-        });
+    let title = panel.title.take().map(shell_reveal_path_a);
+    let column = panel.column.is_some();
+    {
+        let page = scores.score_page_mut().expect("checked before render");
+        page.statics.paint(Instant::now(), !leaving);
+        let page = &*page;
+        // The statics carry the template windows `0x0060B950` keeps; on a
+        // stretched page they map onto the window with the table. A row
+        // past the result's shows nothing.
+        let text_of = |id: u16| match id {
+            HEADING => Some((Prop::Label, page.model.title_key)),
+            paging::COUNTER => None,
+            id => Some((Prop::Text, page.statics.text(id).unwrap_or_default())),
+        };
+        let controller = &mut *dialogs;
+        match tree.as_mut() {
+            Some((gui, root)) => sync_static_texts(gui, *root, text_of),
+            None => {
+                if let Some(root) = controller.root_in(dialog) {
+                    sync_static_texts(controller.gui_mut(), root, text_of);
+                }
+            }
+        }
     }
-    // The statics carry the template windows `0x0060B950` keeps; on a
-    // stretched page they map onto the window with the table.
-    if let Some(page) = state.frontend.score_page.as_mut().filter(|_| !leaving) {
-        let rect_of = |id| layout.table.get(id);
-        score_static_labels(&mut page.statics, Instant::now(), rect_of, &mut labels);
+    let page = scores.score_page().expect("checked before render");
+    let art = scores.score_art().expect("checked before render");
+    let rows = page.visible_range().len();
+
+    // The heading, the statics while they show, the page counter beside
+    // the paging pair (the slide engine draws the whole column while either
+    // slide runs, `0x006071E0`), and the bands: 0 and 1 always carry a bar,
+    // player bands only up to the row count (`0x005C9D82..0x005C9DD1`,
+    // `0x005C9E4C..0x005C9E7A`).
+    let bands = if leaving { 0 } else { 2 + rows };
+    let text_of = |id: i32| match u16::try_from(id).ok()? {
+        HEADING => title.is_none().then(String::new),
+        paging::COUNTER => Some(match column {
+            true => String::new(),
+            false => paging::counter_text(page.page_index(), page.page_count()),
+        }),
+        id => page.statics.shown(id).is_none().then(String::new),
+    };
+    let reveal_of = |id: i32| match u16::try_from(id).ok()? {
+        HEADING => title,
+        id => static_reveal(&page.statics, id),
+    };
+    let page_art_of = |id: i32| {
+        let band = BAND_IDS.iter().position(|band| i32::from(*band) == id)?;
+        art.bars[band].filter(|_| band < bands).map(PageArt::Pcx)
+    };
+    let style = GuiStyle {
+        text_of: Some(&text_of),
+        reveal_of: Some(&reveal_of),
+        page_art_of: Some(&page_art_of),
+        rgb: SHELL_TEXT_RGB_ENABLED,
+        ..Default::default()
+    };
+    let controller = &*dialogs;
+    let nodes = match &tree {
+        Some((gui, root)) => Some((gui, *root)),
+        None => controller
+            .root_in(dialog)
+            .map(|root| (controller.gui(), root)),
+    };
+    let mut paint = HudPaint::default();
+    if let Some((gui, root)) = nodes {
+        paint_gui_into(
+            &mut paint,
+            &platform.ime,
+            &renderer.bit_font,
+            shell_art,
+            dialogs,
+            rules,
+            strings,
+            None,
+            gui,
+            root,
+            scale,
+            &[],
+            style,
+        );
     }
-    let page = state
-        .frontend
-        .score_page
-        .as_ref()
-        .expect("checked before render");
-    let art = state
-        .frontend
-        .score_art
-        .as_ref()
-        .expect("checked before render");
+
+    // VERA's wide page has the player's picture for the side, or else the
+    // side's art in the middle and that blurred beside it. A country card
+    // keeps the page to itself.
+    let card = page.model.background.is_some();
+    let picture = if layout.page.is_wide() && !card {
+        let pages = WidePage::score(page.model.side, crate::util::ra2_launch::enabled());
+        main_menu::wide_score_draws(renderer, shell_art, &layout.page, pages)
+    } else {
+        None
+    };
+    let shaded = layout.shaded_rect(rows).filter(|_| !leaving);
+    let ground = (picture.as_ref().and(shaded))
+        .and_then(|rect| main_menu::wide_score_ground(shell_art, rect, SHADE_DEPTH));
+    let pictured = picture.is_some();
+    let wide = layout.page.is_wide().then(|| {
+        let blurred = || main_menu::wide_blurred_draws(&layout.page, art.wide_background.as_ref());
+        picture.unwrap_or_else(blurred)
+    });
+
     // Paint mode 1 (`0x00621E90`): the right panel, then the dialog's own
     // background at the dialog origin.
     let origin = dialog_origin(screen.w, screen.h);
     let mut art_sprites = Vec::new();
-    if let Some(background) = art.background {
+    if let Some(background) = art.background.filter(|_| wide.is_some() && !pictured) {
+        let [w, h] = background.pixel_size.map(|size| size as i32);
+        let place = layout.page.wide_content(RectPx::new(0, 0, w, h));
+        push_entry(&mut art_sprites, background, place, PARENT_BACKGROUND_DEPTH);
+        if let (Some(entry), Some(rect)) = (art.background_shaded, shaded) {
+            push_entry_window_crop(&mut art_sprites, entry, place, rect, SHADE_DEPTH);
+        }
+    }
+    if let Some(background) = art.background.filter(|_| wide.is_none()) {
         if scale.is_unscaled() {
             push_entry_native(
                 &mut art_sprites,
@@ -164,9 +271,8 @@ pub(crate) fn render_score_page(
             );
         }
     }
-    if !leaving {
-        let rows = page.visible_range().len();
-        match (art.background_shaded, layout.shaded_rect(rows)) {
+    if wide.is_none() {
+        match (art.background_shaded, shaded) {
             (Some(shaded), Some(rect)) if scale.is_unscaled() => {
                 push_entry_crop(&mut art_sprites, shaded, origin, rect, SHADE_DEPTH)
             }
@@ -176,33 +282,9 @@ pub(crate) fn render_score_page(
             }
             _ => {}
         }
-        // Bands 0 and 1 always carry a bar; player bands only up to the row
-        // count (`0x005C9D82..0x005C9DD1`, `0x005C9E4C..0x005C9E7A`). The bar
-        // image is centred by its authored window and stretched with it.
-        let bands = 2 + rows;
-        for (id, bar) in BAND_IDS.into_iter().zip(&art.bars).take(bands) {
-            let (Some(bar), Some(window)) = (*bar, layout.table.get(id)) else {
-                continue;
-            };
-            let (w, h) = bar.native_size();
-            let (x, y) = centred_in_window(scale.base_rect(window), w, h);
-            push_entry_scaled(&mut art_sprites, bar, x, y, scale, STATIC_IMAGE_DEPTH);
-        }
     }
-
-    // The slide engine draws the whole column while either slide runs
-    // (`0x006071E0`); otherwise Continue and VERA's paging pair paint.
-    if panel.column.is_none() && paged {
-        let (index, count) = (page.page_index() + 1, page.page_count());
-        labels.push(PaintLabel {
-            text: crate::i18n::tr_fill("VERA:PageOf", &[("page", &index), ("pages", &count)])
-                .into(),
-            rect: layout.page_label(),
-            align: ShellAlign::H_CENTER,
-            rgb: SHELL_TEXT_RGB_ENABLED,
-            path_a_reveal: None,
-        });
-    }
+    // The bars over the shade, on the art's texture.
+    art_sprites.extend(paint.lane(Material::PageArt).copied());
 
     // The shell pass draws in array order with depth off, so paint mode 1's
     // panel goes under the background. A country card (`[EndGameScreens]
@@ -214,14 +296,30 @@ pub(crate) fn render_score_page(
     };
     let title = SCORE_PAGE.title_key;
     let mut frame =
-        FamilyFrame::new("Score Shell", &layout.page, panel, title).on(state, dialog, &tree);
-    frame.ids = vec![CONTINUE_BUTTON, PREVIOUS_PAGE, NEXT_PAGE];
-    frame.labels = labels;
-    if page.model.background.is_some() {
+        FamilyFrame::new("Score Shell", &layout.page, panel, title).on(dialogs, dialog, &tree);
+    frame.ids.extend([PREVIOUS_PAGE, NEXT_PAGE]);
+    frame.over = paint;
+    frame.wide = wide;
+    frame.over_panel_art.extend(ground);
+    if card {
         frame.under.push(art_draw);
     } else {
         frame.over_panel_art.push(art_draw);
     }
-    encode_family_page(state, encoder, destination, frame);
+    encode_family_page(
+        platform,
+        renderer,
+        shell_art,
+        chrome,
+        dialogs,
+        input,
+        match_presentation,
+        cursor_ctx,
+        rules,
+        strings,
+        encoder,
+        destination,
+        frame,
+    );
     Ok(true)
 }

@@ -2,16 +2,14 @@
 //! action-line policies.
 
 use super::{
-    HELD_TYPE_SELECT_VOICE_POLICY, ORDINARY_SELECTION_ACTION_LINE_POLICY,
-    ORDINARY_SELECTION_VOICE_POLICY, TYPE_SELECT_TAP_ACTION_LINE_POLICY,
-    TYPE_SELECT_TAP_VOICE_POLICY, apply_selection_action_line_policy_at_frame,
-    insert_selected_id_by_role, selected_stable_ids_in_order, selection_membership_committed,
-    selection_voice_recipients,
+    ORDINARY_SELECTION_ACTION_LINE_POLICY, TYPE_SELECT_TAP_ACTION_LINE_POLICY,
+    apply_selection_action_line_policy_at_frame, insert_selected_id_by_role,
+    selected_stable_ids_in_order, selection_voice_recipients,
 };
-use crate::app::presentation::target_lines::TargetLineState;
-use crate::audio::events::GameSoundEvent;
+use crate::app::match_runtime::tactical_queries::TargetLineState;
 use crate::map::entities::EntityCategory;
 use crate::rules::ini_parser::IniFile;
+use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::Health;
 use crate::sim::game_entity::GameEntity;
@@ -19,7 +17,7 @@ use crate::sim::world::Simulation;
 use std::collections::VecDeque;
 
 #[test]
-fn item83_positive_damage_technos_prepend_and_noncombat_technos_append() {
+fn item83_only_actors_with_selection_priority_prepend() {
     let mut order = VecDeque::from([10]);
     insert_selected_id_by_role(&mut order, 20, true);
     insert_selected_id_by_role(&mut order, 30, true);
@@ -28,10 +26,15 @@ fn item83_positive_damage_technos_prepend_and_noncombat_technos_append() {
 }
 
 fn mixed_selection_fixture() -> (Simulation, RuleSet) {
-    let rules = RuleSet::from_ini(&IniFile::from_str(
+    let mut layers = RulesLayerStack::new(IniFile::from_str(
         "[VehicleTypes]\n0=ARMED\n1=PLAIN\n[ARMED]\nPrimary=GUN\n[GUN]\nDamage=10\n[PLAIN]\n",
-    ))
-    .unwrap();
+    ));
+    // The second actor read sees the gun's damage from the first pass.
+    layers.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str("[ARMED]\nStrength=100\n"),
+    );
+    let rules = RuleSet::from_rules_layers(&layers).unwrap();
     let mut sim = Simulation::new();
     for (id, type_name, selected) in [
         (10, "ARMED", true),
@@ -43,8 +46,9 @@ fn mixed_selection_fixture() -> (Simulation, RuleSet) {
         let mut entity = GameEntity::test_default(id, type_name, "Americans", 10, 20);
         entity.set_type_ref_for_test(sim.intern(type_name));
         entity.set_owner_for_test(sim.intern("Americans"));
-        entity.seldom.selection.set_selected_for_test(selected);
         sim.entities_mut_for_test().insert(entity);
+        sim.entities_mut_for_test()
+            .set_selected_for_test(id, selected);
     }
     (sim, rules)
 }
@@ -68,151 +72,173 @@ fn selection_read_keeps_pending_authority_and_native_recovery_order() {
     assert!(selected_stable_ids_in_order(None, Some(&rules), &[10], false).is_empty());
 }
 
-/// The per-draw read trusts the ledger only as a frame's reconciliation
-/// left it: an edited ledger, other rules, a later frame or another world
-/// end that.
-#[test]
-fn committed_selection_holds_for_its_ledger_rules_and_frame_only() {
-    let (mut sim, rules) = mixed_selection_fixture();
-    let mut input = crate::app::input::state::MatchInputState::new(Default::default());
-    super::reconcile_selection_order_for_sim(&mut input, &sim, Some(&rules), &[]);
-    let ledger = input.selection_order.clone();
-    assert_eq!(ledger, [30, 10, 20, 50]);
-    let committed = input.selection_committed.as_ref().unwrap();
-    assert!(committed.holds(&sim, Some(&rules), &ledger));
-    assert!(!committed.holds(&sim, Some(&rules), &ledger[1..]));
-    assert!(!committed.holds(&sim, None, &ledger));
-    sim.advance_app_frame(
-        &[],
-        RuleSet::empty_for_test(),
-        67,
-        crate::sim::world::TickLane::Ordinary,
-        &mut crate::sim::world::FrameEffects::empty(),
-    )
-    .unwrap();
-    assert!(!committed.holds(&sim, Some(&rules), &ledger));
-    super::selection_navigation::reset_for_world_replacement(&mut input);
-    assert!(input.selection_committed.is_none());
-}
-
-/// The game's own Selects (TechnoClass::Select vt+0x14C from Logic, e.g.
-/// a reselected escapee and its planning-node partners) reach the vector
-/// in call order through ObjectClass::Select's front/back rule
-/// (`0x005F468C`/`0x005F470E`), not in entity-store order. A ledger entry
-/// whose byte was cleared and set again left the vector at its Deselect
-/// (`0x005F44A0`) and re-enters at its last Select.
-#[test]
-fn logic_selects_enter_the_ledger_in_call_order() {
-    use super::selection_order_for_world;
-    use crate::sim::command::{Command, CommandEnvelope};
-    let (mut sim, rules) = mixed_selection_fixture();
-    let read = |sim: &Simulation, prior: &[u64], pending, selects: &[u64]| {
-        selection_order_for_world(sim, Some(&rules), prior, pending, selects)
-    };
-    // Store order would give [30, 10, 20, 50].
-    assert_eq!(read(&sim, &[20], false, &[50, 30, 10]).0, [10, 30, 20, 50]);
-    // The last of repeated Selects places the object; an object whose
-    // Select was undone (40) stays out.
-    assert_eq!(
-        read(&sim, &[20, 50], false, &[10, 30, 40, 10]).0,
-        [10, 30, 20, 50]
-    );
-    assert_eq!(
-        read(&sim, &[10, 20, 30, 50], false, &[20]).0,
-        [10, 30, 50, 20]
-    );
-    // A queued input Select keeps its provisional place; a logic Select
-    // joins the provisional ledger.
-    let owner = sim.intern("Americans");
-    sim.queue_command(CommandEnvelope::new(
-        owner,
-        2,
-        Command::Select {
-            entity_ids: vec![20],
-            additive: false,
-        },
+pub(super) fn tank_and_gi_rules() -> RuleSet {
+    let mut layers = RulesLayerStack::new(IniFile::from_str(
+        "[Countries]\n0=Americans\n1=Russians\n[VehicleTypes]\n0=MTNK\n[InfantryTypes]\n0=E1\n\
+         [MTNK]\nPrimary=Cannon\nStrength=300\n[E1]\nPrimary=Gun\nStrength=100\n\
+         [Cannon]\nDamage=65\n[Gun]\nDamage=15\n",
     ));
-    assert_eq!(read(&sim, &[20], true, &[30, 20]), (vec![30, 20], true));
+    layers.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str("[MTNK]\nCost=700\n"),
+    );
+    RuleSet::from_rules_layers(&layers).unwrap()
 }
 
 #[test]
-fn selection_pending_clears_only_when_committed_membership_matches() {
-    let (sim, _) = mixed_selection_fixture();
-    assert!(selection_membership_committed(&sim, &[50, 10, 30, 20]));
-    assert!(!selection_membership_committed(&sim, &[50, 10, 40, 20]));
-    assert!(!selection_membership_committed(&sim, &[50, 10, 20]));
-    assert!(!selection_membership_committed(&sim, &[50, 10, 30, 20, 40]));
-    assert!(!selection_membership_committed(&sim, &[50, 10, 30, 30]));
+fn center_team_keeps_an_added_unit_that_lacks_selection_priority() {
+    check_tank_and_gi_selection(tank_and_gi_rules());
 }
 
 #[test]
-fn item83_voice_policy_emits_every_tap_voice_in_candidate_order_only() {
-    let rules = RuleSet::from_ini_with_sounds_for_test(
-        &IniFile::from_str(
-            "[InfantryTypes]\n0=E1\n1=E2\n\n\
-             [VehicleTypes]\n\n[AircraftTypes]\n\n[BuildingTypes]\n\n\
-             [E1]\nStrength=100\nArmor=none\nSpeed=4\nVoiceSelect=VoiceOne\n\n\
-             [E2]\nStrength=100\nArmor=none\nSpeed=4\nVoiceSelect=VoiceTwo\n",
-        ),
-        &["VoiceOne", "VoiceTwo"],
-    )
-    .expect("item83 voice rules");
-    let mut sim = Simulation::new();
-    let owner = sim.intern("Americans");
-    sim.session_mut_for_test()
-        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+#[ignore = "requires retail archives with the Allied 6 campaign map"]
+fn centering_the_allied_tank_keeps_the_added_gi_for_the_next_order() {
+    use crate::rules::process_owner::NativeScenarioRulesPrefix;
+    use crate::rules::retail_ini_fixture::{retail_assets, retail_rules_owner};
+    use crate::rules::retail_sources::select_ini;
+
+    let Some((_, assets)) = retail_assets() else {
+        return;
+    };
+    let map = select_ini(&assets, "ALL06UMD.MAP").unwrap();
+    let named = assets
+        .resolve_ref("ALL06UMD.INI")
+        .map(|_| select_ini(&assets, "ALL06UMD.INI").unwrap().ini);
+    let (rules, _, _, _) = retail_rules_owner(&assets)
+        .load_scenario(
+            NativeScenarioRulesPrefix::Campaign(named.as_ref()),
+            &map.ini,
+        )
+        .unwrap()
+        .into_parts();
+    check_tank_and_gi_selection(rules);
+}
+
+fn check_tank_and_gi_selection(rules: RuleSet) {
+    use super::{
+        GroupPressAction, queue_stop_orders, resolve_selection_mutation,
+        schedule_control_group_assignment, team_selection,
+    };
+    use crate::sim::command::Command;
+
+    let tank_type = rules.object("MTNK").unwrap();
+    let gi_type = rules.object("E1").unwrap();
+    for object in [tank_type, gi_type] {
+        assert!(rules.weapon(object.primary().unwrap()).unwrap().damage > 0);
+    }
+    assert!(tank_type.select_at_front);
+    assert!(!gi_type.select_at_front);
+
+    // Spawn the GI first so rebuilding from selected bits also needs
+    // the tank's front insertion.
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 6);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    sim.set_input_delay_ticks(0);
+    let owner = sim.interner().get("Americans").unwrap();
     sim.session_mut_for_test()
         .set_current_house_for_test(Some(owner));
-    for (id, type_name) in [(1, "E1"), (2, "E2")] {
-        let type_ref = sim.intern(type_name);
-        sim.entities_mut_for_test()
-            .insert(GameEntity::new_at_frame_zero_for_test(
-                id,
-                10 + id as u16,
-                10,
-                0,
-                0,
-                owner,
-                Health::new(100),
-                type_ref,
-                EntityCategory::Infantry,
-                0,
-                5,
-                false,
-            ));
+    sim.houses_mut_for_test()
+        .get_mut(&owner)
+        .unwrap()
+        .set_player_control_for_test(true);
+    let gi = sim
+        .spawn_object("E1", "Americans", 10, 10, 0, &rules)
+        .unwrap();
+    let tank = sim
+        .spawn_object("MTNK", "Americans", 14, 10, 0, &rules)
+        .unwrap();
+    let mut ordered = vec![];
+    for id in [tank, gi] {
+        crate::sim::arena_fixture::discover(&mut sim, id);
+        let (x, y) = crate::render::locomotor_visual::screen_position(
+            sim.entities().get(id).unwrap(),
+            crate::render::locomotor_visual::HighTerrainLift::Native,
+        );
+        let mutation = crate::app::input::entity_pick::compute_click_selection_snapshot(
+            sim.entities(),
+            &[gi, tank],
+            &ordered,
+            None,
+            Some("Americans"),
+            x,
+            y,
+            id == gi,
+            Some(&rules),
+            Some(sim.interner()),
+        )
+        .expect("click a unit at its screen position");
+        assert_eq!(mutation.clear, id == tank);
+        let effects =
+            resolve_selection_mutation(&sim, Some(&rules), ordered, None, false, false, &mutation);
+        ordered = effects.ordered;
+        assert_eq!(effects.successful_adds, [id]);
+        assert!(sim.apply_command(
+            "Americans",
+            &Command::Select {
+                entity_ids: ordered.clone(),
+                additive: !mutation.clear,
+            },
+            Some(&rules)
+        ));
+        if id == tank {
+            schedule_control_group_assignment(&mut sim, "Americans", 0, ordered.clone()).unwrap();
+            let commands = sim.take_due_commands();
+            assert_eq!(commands.len(), 1);
+            assert!(sim.apply_command("Americans", &commands[0].payload, Some(&rules)));
+        }
     }
-    let candidate_order = [2, 1];
-    let mut emitted = |policy| {
-        selection_voice_recipients(policy, true, &candidate_order, 1, true)
-            .iter()
-            .filter_map(|id| {
-                crate::app::match_runtime::sound_dispatch::selection_voice_event(
-                    &mut sim, &rules, *id, true,
-                )
-            })
-            .map(|event| match event {
-                GameSoundEvent::UnitSelected { sound_id, .. } => {
-                    sound_id.name_in(&rules).to_string()
-                }
-                other => panic!("unexpected selection event: {other:?}"),
-            })
-            .collect::<Vec<_>>()
-    };
+    assert_eq!(ordered, [tank, gi]);
+    assert_eq!(
+        selected_stable_ids_in_order(Some(&sim), Some(&rules), &[], false),
+        ordered
+    );
+    let group = &sim.projected_control_groups()[0];
+    assert_eq!(*group, [tank]);
+    assert_eq!(
+        team_selection(Some(&sim), GroupPressAction::Center, group, &ordered),
+        None
+    );
+    let recall = team_selection(Some(&sim), GroupPressAction::Recall, group, &ordered).unwrap();
+    assert!(recall.clear);
+    assert_eq!(recall.select, [tank]);
 
-    assert_eq!(
-        emitted(TYPE_SELECT_TAP_VOICE_POLICY),
-        vec!["VoiceTwo".to_string(), "VoiceOne".to_string()],
-        "tap voices retain successful candidate/Select call order"
+    queue_stop_orders(&mut sim, &rules, ordered);
+    // Stop is transferred with the frame's orders after selection commits.
+    let commands = sim.take_frame_commands_for_test();
+    assert_eq!(commands.len(), 2);
+    for (order, entity_id) in commands.iter().zip([tank, gi]) {
+        assert_eq!(order.payload, Command::Stop { entity_id });
+        assert!(sim.apply_command("Americans", &order.payload, Some(&rules)));
+    }
+}
+
+#[test]
+fn replacing_or_clearing_an_order_invalidates_its_world_stamp() {
+    use crate::app::input::state::MatchInputState;
+    let (sim, rules) = mixed_selection_fixture();
+    let mut input = MatchInputState::new(Default::default());
+    let revision = sim.revision();
+    let serial = Some(rules.serial());
+    super::reconcile_selection_order_for_sim(
+        &mut input,
+        &sim,
+        Some(&rules),
+        &[10, 30, 10, 50, 20, 50],
     );
-    assert!(
-        emitted(HELD_TYPE_SELECT_VOICE_POLICY).is_empty(),
-        "held exact-type group-select suppresses the whole batch"
-    );
-    assert_eq!(
-        emitted(ORDINARY_SELECTION_VOICE_POLICY),
-        vec!["VoiceTwo".to_string()],
-        "ordinary band/click policy retains only the first success"
-    );
+    assert_eq!(input.selection_order(), [10, 30, 20, 50]);
+    assert!(input.selection_order_is_current(revision, serial));
+    assert!(!input.selection_order_is_current(revision.wrapping_add(1), serial));
+    assert!(!input.selection_order_is_current(revision, None));
+    input.replace_selection_order(input.selection_order().to_vec(), false);
+    assert!(!input.selection_order_is_current(revision, serial));
+    input.replace_selection_order(vec![20], true);
+    assert!(input.selection_order_pending());
+    assert!(!input.selection_order_is_current(revision, serial));
+    super::reconcile_selection_order_for_sim(&mut input, &sim, Some(&rules), &[]);
+    assert!(input.selection_order_is_current(revision, serial));
+    input.clear_selection_order();
+    assert!(!input.selection_order_is_current(revision, serial));
 }
 
 #[test]
@@ -268,7 +294,7 @@ fn a_planning_select_adds_the_tail_node_members_who_speak_with_it() {
     sim.session_mut_for_test()
         .set_current_house_for_test(Some(local));
     for id in [42, 43, 44] {
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+        let (entity, mut hot) = GameEntity::new_at_frame_zero_for_test(
             id,
             1,
             1,
@@ -282,8 +308,10 @@ fn a_planning_select_adds_the_tail_node_members_who_speak_with_it() {
             5,
             false,
         );
-        entity.lifecycle.set_in_limbo_for_test(false);
-        sim.entities_mut_for_test().insert(entity);
+        hot.status_mut_for_test()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
+        sim.entities_mut_for_test().insert_pair((entity, hot));
     }
     // Same-frame planned moves to one cell share the tail node.
     for id in [42, 43] {
@@ -355,7 +383,7 @@ fn a_planning_select_adds_the_tail_node_members_who_speak_with_it() {
 /// The current human house `Local` with units 42, 43 and 44 and a
 /// computer house `Enemy` with units 50 and 51, out of Limbo; the
 /// `discovered` enemy units have `+0x41B` set.
-fn two_house_fixture(discovered: &[u64]) -> (Simulation, RuleSet) {
+pub(super) fn two_house_fixture(discovered: &[u64]) -> (Simulation, RuleSet) {
     let rules = RuleSet::from_ini(&IniFile::from_str(
         "[VehicleTypes]\n0=TESTUNIT\n[TESTUNIT]\n",
     ))
@@ -379,7 +407,7 @@ fn two_house_fixture(discovered: &[u64]) -> (Simulation, RuleSet) {
         (50, enemy),
         (51, enemy),
     ] {
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+        let (mut entity, mut hot) = GameEntity::new_at_frame_zero_for_test(
             id,
             1,
             1,
@@ -393,21 +421,24 @@ fn two_house_fixture(discovered: &[u64]) -> (Simulation, RuleSet) {
             5,
             false,
         );
-        entity.lifecycle.set_in_limbo_for_test(false);
         entity
             .seldom
             .discovery
             .set_discovered_by_current_house_for_test(discovered.contains(&id));
-        sim.entities_mut_for_test().insert(entity);
+        hot.status_mut_for_test()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
+        sim.entities_mut_for_test().insert_pair((entity, hot));
     }
     (sim, rules)
 }
 
 /// Put each actor on the player's node at (5, 7) in turn: the player's
 /// by a planned move, another house's by a connect (`0x0063AD50`).
-fn plan_to_shared_node(sim: &mut Simulation, rules: &RuleSet, actors: &[u64]) {
+pub(super) fn plan_to_shared_node(sim: &mut Simulation, rules: &RuleSet, actors: &[u64]) {
     use crate::sim::command::Command;
-    let local = sim.intern("Local");
+    let local = sim.session().current_house().unwrap();
+    let owner = sim.interner().resolve(local).to_owned();
     for &actor in actors {
         let record = if sim.house_is_human_player(sim.entities().get(actor).unwrap().owner()) {
             sim.encode_planning_order_record(
@@ -424,44 +455,7 @@ fn plan_to_shared_node(sim: &mut Simulation, rules: &RuleSet, actors: &[u64]) {
         }
         .unwrap();
         let command = sim.decode_native_command_record(&record, 0).unwrap();
-        assert!(sim.apply_command("Local", &command.payload, Some(rules)));
-    }
-}
-
-/// A connect (`0x0063AD50`) can put another house's object on the
-/// player's node. Each partner Select passes TechnoClass::Select's gate
-/// (`0x006FBFA3..0x006FBFC3`: discovered `+0x41B` or the human player's)
-/// and ObjectClass::Select's Unselect_All against the first selected
-/// object (`0x005F45AF..0x005F45F8`), through the simulation's owners.
-#[test]
-fn a_planning_partner_of_another_house_passes_the_select_gate_and_unselects_all() {
-    use super::{SelectionMutation, resolve_selection_mutation};
-    for discovered in [true, false] {
-        let (mut sim, rules) = two_house_fixture(if discovered { &[50] } else { &[] });
-        plan_to_shared_node(&mut sim, &rules, &[42, 50, 43, 51]);
-        assert_eq!(sim.planning_select_partners(42, true), [42, 50, 43, 51]);
-        let effects = resolve_selection_mutation(
-            &sim,
-            Some(&rules),
-            vec![],
-            Some(42),
-            false,
-            true,
-            &SelectionMutation {
-                clear: true,
-                select: vec![42],
-                ..Default::default()
-            },
-        );
-        if discovered {
-            // 50 drains 42 (Follow with it); 43 drains 50; 51 is refused.
-            assert_eq!(effects.ordered, [43]);
-            assert_eq!(effects.successful_adds, [42, 50, 43]);
-            assert_eq!(effects.follow_target, None);
-        } else {
-            assert_eq!(effects.ordered, [42, 43]);
-            assert_eq!(effects.successful_adds, [42, 43]);
-        }
+        assert!(sim.apply_command(&owner, &command.payload, Some(rules)));
     }
 }
 
@@ -491,146 +485,6 @@ fn a_later_member_select_drains_another_houses_planning_partner() {
     );
     assert_eq!(effects.ordered, [44]);
     assert_eq!(effects.successful_adds, [42, 50, 44]);
-}
-
-/// The band callback (`0x004AC2B0`) Selects only the player's objects
-/// (vt+0x14C at `0x004AC2F1`), and a Shift drag skips the clear. A
-/// selected enemy is current-objects `[0]`, so the first Select runs
-/// Unselect_All (`0x005F45F8`), whose Deselect also releases Follow.
-#[test]
-fn undeployable_building_band_commits_and_tracks_bunker_occupancy() {
-    use super::resolve_selection_mutation;
-    use crate::app::input::entity_pick::compute_box_selection_snapshot;
-    use crate::rules::retail_ini_fixture::retail_battle_rules_for_map_with_patch;
-    use crate::sim::command::Command;
-    use crate::sim::docking::bunker_link::{can_auto_deploy_here, install_bunker_link};
-
-    let Some(retail) = retail_battle_rules_for_map_with_patch(
-        "Hills.mmx",
-        &IniFile::from_str("[GAPILL]\nUndeploysInto=AMCV\nBunker=yes\nNumberImpassableRows=0\n"),
-    ) else {
-        return;
-    };
-    let rules = &retail.rules;
-    assert!(rules.object("GAPILL").unwrap().is_1x1_with_undeploy());
-    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 1);
-    let owner = sim.interner().get("Americans").unwrap();
-    sim.session_mut_for_test()
-        .set_current_house_for_test(Some(owner));
-    sim.intern_rule_type_ids(rules);
-    sim.resolve_type_handles(rules);
-    let pill = sim
-        .spawn_object("GAPILL", "Americans", 16, 16, 0, rules)
-        .unwrap();
-    let tank = sim
-        .spawn_object("MTNK", "Americans", 12, 16, 0, rules)
-        .unwrap();
-    assert!(can_auto_deploy_here(&sim, tank, rules));
-    assert_eq!(
-        sim.unit_building_click_action(tank, pill, rules),
-        Some(crate::sim::world::EntryClickAction::Enter)
-    );
-    // Encounter order is supplied here; helpers' companion regression
-    // obtains it from the production Display/screen-registration owner.
-    let band = |sim: &Simulation, prior: &[u64]| {
-        compute_box_selection_snapshot(
-            sim.entities(),
-            &[pill],
-            &[pill],
-            prior,
-            None,
-            Some("Americans"),
-            -1.0e6,
-            -1.0e6,
-            1.0e6,
-            1.0e6,
-            false,
-            Some(rules),
-            Some(sim.houses()),
-            Some(sim.interner()),
-        )
-        .unwrap()
-    };
-    let mut prior = Vec::new();
-    for (phase, admitted) in [(0, true), (1, false), (2, true)] {
-        if phase == 1 {
-            // Production install-end seam, after real CAN_LOAD admission;
-            // this control does not claim the custom tank's walk to the pad.
-            install_bunker_link(&mut sim, pill, tank, rules);
-            let building = sim.entities().get(pill).unwrap();
-            assert_eq!(building.bunker.occupant(), Some(tank));
-            assert_eq!(building.bunker.link().installed_in(), None);
-            assert_eq!(
-                sim.entities()
-                    .get(tank)
-                    .unwrap()
-                    .bunker
-                    .link()
-                    .installed_in(),
-                Some(pill)
-            );
-        } else if phase == 2 {
-            // Phase 1 installed through the production install-end seam;
-            // clear the same two links for the post-release band. This
-            // control is about selection, not about the eject chain: the
-            // VERA-only opcode 0x31 now queues the Unload mission instead
-            // of releasing at command time (#3675).
-            {
-                let entities = sim.entities_mut_for_test();
-                entities
-                    .get_mut_for_test(pill)
-                    .unwrap()
-                    .bunker
-                    .set_bunker_occupant_for_test(None);
-                entities
-                    .get_mut_for_test(tank)
-                    .unwrap()
-                    .bunker
-                    .set_bunker_link_for_test(crate::sim::docking::bunker_link::BunkerLink::None);
-            }
-            assert_eq!(sim.entities().get(pill).unwrap().bunker.occupant(), None);
-            assert_eq!(
-                sim.entities()
-                    .get(tank)
-                    .unwrap()
-                    .bunker
-                    .link()
-                    .installed_in(),
-                None
-            );
-        }
-        let mutation = band(&sim, &prior);
-        assert_eq!(mutation.select.contains(&pill), admitted, "phase {phase}");
-        if phase == 0 {
-            let refused =
-                resolve_selection_mutation(&sim, Some(rules), vec![], None, true, false, &mutation);
-            assert!(
-                refused.ordered.is_empty(),
-                "pending placement retains final refusal"
-            );
-        }
-        let effects =
-            resolve_selection_mutation(&sim, Some(rules), prior, None, false, false, &mutation);
-        prior = effects.ordered;
-        assert_eq!(prior.contains(&pill), admitted);
-        sim.apply_command(
-            "Americans",
-            &Command::Select {
-                entity_ids: prior.clone(),
-                additive: false,
-            },
-            Some(rules),
-        );
-        assert_eq!(
-            sim.entities()
-                .get(pill)
-                .unwrap()
-                .seldom
-                .selection
-                .is_selected(),
-            admitted
-        );
-    }
 }
 
 #[test]
@@ -663,6 +517,7 @@ fn a_shift_band_over_own_units_drains_a_selected_enemy() {
         mutation,
         SelectionMutation {
             select: vec![42, 43, 44],
+            kind: crate::sim::command::SelectionKind::Band,
             ..Default::default()
         }
     );
@@ -690,8 +545,10 @@ fn a_shift_click_on_an_enemy_selects_it_through_select() {
     use super::{SelectionMutation, resolve_selection_mutation};
     let (sim, rules) = two_house_fixture(&[50]);
     for (enemy, ordered) in [(50, vec![50]), (51, vec![42, 43])] {
-        let (x, y) =
-            crate::render::locomotor_visual::screen_position(sim.entities().get(enemy).unwrap());
+        let (x, y) = crate::render::locomotor_visual::screen_position(
+            sim.entities().get(enemy).unwrap(),
+            crate::render::locomotor_visual::HighTerrainLift::Native,
+        );
         let mutation = crate::app::input::entity_pick::compute_click_selection_snapshot(
             sim.entities(),
             &[enemy],
@@ -724,4 +581,84 @@ fn a_shift_click_on_an_enemy_selects_it_through_select() {
         assert_eq!(effects.ordered, ordered, "enemy {enemy}");
         assert_eq!(effects.follow_target, (enemy == 51).then_some(42));
     }
+}
+
+#[test]
+fn accepted_planning_connections_change_the_next_stop_order() {
+    use super::queue_stop_orders;
+    use crate::app::input::state::MatchInputState;
+    use crate::sim::command::Command;
+    let mut cases = Vec::new();
+    for (close, join) in [(true, false), (false, true), (true, true)] {
+        let (mut sim, rules) = two_house_fixture(&[]);
+        let local = sim.session().current_house().unwrap();
+        // Member order differs from stable ID order. A scan of selection
+        // bits alone would send Stop to 42 before 44 after the open join.
+        plan_to_shared_node(&mut sim, &rules, &[44, 42]);
+        for target_rx in [9, 13] {
+            let record = sim
+                .encode_planning_order_record(
+                    local,
+                    &Command::Move {
+                        entity_id: 44,
+                        target_rx,
+                        target_ry: 7,
+                    },
+                    None,
+                )
+                .unwrap();
+            let command = sim.decode_native_command_record(&record, 0).unwrap();
+            assert!(sim.apply_command("Local", &command.payload, Some(&rules)));
+        }
+        let coord = sim.planning_draw_graph(local, None, None).nodes[0].coord;
+        let (x, y) = crate::util::lepton::absolute_leptons_to_screen(coord.x, coord.y, coord.z);
+        let point = [x as i32, y as i32];
+        let connect = |sim: &mut Simulation, actor| {
+            assert!(sim.planning_hover_node(local, &[actor], point).is_some());
+            let record = sim
+                .encode_plan_connect_record_at_screen(local, actor, point)
+                .unwrap();
+            let command = sim.decode_native_command_record(&record, 0).unwrap();
+            assert!(sim.apply_command("Local", &command.payload, Some(&rules)));
+        };
+        if close {
+            sim.entities_mut_for_test().set_selected_for_test(44, true);
+            sim.entities_mut_for_test().set_selected_for_test(42, true);
+            // Each member has its own path. A join copies the first member.
+            connect(&mut sim, 44);
+            connect(&mut sim, 42);
+        }
+        if join {
+            sim.entities_mut_for_test().set_selected_for_test(43, true);
+            connect(&mut sim, 43);
+        }
+        let prior = if join { vec![43] } else { vec![44, 42] };
+        let mut input = MatchInputState::new(Default::default());
+        input.replace_selection_order(prior, false);
+        let selects = super::frame_selects(&sim.take_lifecycle_outputs_for_test());
+        super::reconcile_selection_order_for_sim(&mut input, &sim, Some(&rules), &selects);
+        let selected = input.selection_order().to_vec();
+        queue_stop_orders(&mut sim, &rules, selected.clone());
+        let sent: Vec<_> = sim
+            .take_frame_commands_for_test()
+            .into_iter()
+            .map(|order| order.payload)
+            .collect();
+        cases.push((selected, sent));
+    }
+    assert_eq!(
+        cases,
+        [
+            (vec![], vec![]),
+            (
+                vec![43, 44, 42],
+                vec![
+                    Command::Stop { entity_id: 43 },
+                    Command::Stop { entity_id: 44 },
+                    Command::Stop { entity_id: 42 }
+                ]
+            ),
+            (vec![], vec![])
+        ]
+    );
 }

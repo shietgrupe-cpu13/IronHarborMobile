@@ -56,6 +56,14 @@ impl DiplomacyHeader {
 
 pub const TITLE_LABEL: (&str, &str) = ("GUI:DiplomacyMenu", "Diplomacy");
 pub const RETURN_LABEL: (&str, &str) = ("GUI:Return", "Return");
+/// 0x730's caption, drawn by the checkbox proc beside its box.
+pub const TAUNTS_LABEL: (&str, &str) = ("GUI:TauntsOn", "Taunts On");
+/// VERA: the caption beside the list of who plays the player's own base.
+pub const PLAYED_BY_LABEL: &str = "VERA:BasePlayedBy";
+const PLAYED_BY_HELP: &str = "VERA:BasePlayedByHelp";
+
+/// VERA: a Chat box's help while the chat box is on.
+const CHAT_MUTES_HELP: &str = "VERA:DiplomacyChatHelp";
 
 /// A child the pointer can rest on, for the status-line help.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +82,9 @@ pub enum DiplomacyControl {
     Taunts,
     ModeName,
     MapName,
+    /// VERA: who plays the player's own base, its caption and its list.
+    PlayedByCaption,
+    PlayedBy,
 }
 
 impl DiplomacyControl {
@@ -87,6 +98,7 @@ impl DiplomacyControl {
             Self::Allies(_) => Some("STT:DiplomacyCBoxAllies"),
             Self::Chat(_) => Some("STT:DiplomacyCBoxListeners"),
             Self::Taunts => Some("STT:TauntsOn"),
+            Self::PlayedByCaption | Self::PlayedBy => Some(PLAYED_BY_HELP),
             Self::Header(_)
             | Self::Insignia(_)
             | Self::ModeName
@@ -113,6 +125,7 @@ impl DiplomacyControl {
             }))
             .chain(DiplomacyHeader::ALL.map(Self::Header))
             .chain([Self::ModeName, Self::MapName, Self::Taunts])
+            .chain([Self::PlayedByCaption, Self::PlayedBy])
     }
 
     pub fn from_id(id: u16) -> Option<Self> {
@@ -123,8 +136,8 @@ impl DiplomacyControl {
     pub fn id(self) -> u16 {
         match self {
             Self::Return => 0x423,
-            Self::PreviousPage => 0xF201,
-            Self::NextPage => 0xF202,
+            Self::PreviousPage => super::paging::PREVIOUS,
+            Self::NextPage => super::paging::NEXT,
             Self::Header(DiplomacyHeader::Player) => 0x421,
             Self::Header(DiplomacyHeader::Allies) => 0x597,
             Self::Header(DiplomacyHeader::Chat) => 0x425,
@@ -139,6 +152,8 @@ impl DiplomacyControl {
             Self::Taunts => 0x730,
             Self::ModeName => 0x426,
             Self::MapName => 0x71B,
+            Self::PlayedByCaption => 0xF205,
+            Self::PlayedBy => 0xF206,
         }
     }
 }
@@ -160,6 +175,8 @@ pub struct DiplomacyLayout {
     pub taunts: RectPx,
     pub mode_name: RectPx,
     pub map_name: RectPx,
+    /// VERA: the caption, then the list.
+    pub played_by: [RectPx; 2],
 }
 
 pub fn diplomacy_layout(
@@ -187,6 +204,10 @@ pub fn diplomacy_layout(
         taunts: rect(DiplomacyControl::Taunts),
         mode_name: rect(DiplomacyControl::ModeName),
         map_name: rect(DiplomacyControl::MapName),
+        played_by: [
+            rect(DiplomacyControl::PlayedByCaption),
+            rect(DiplomacyControl::PlayedBy),
+        ],
     }
 }
 
@@ -205,6 +226,8 @@ impl DiplomacyLayout {
             DiplomacyControl::Taunts => self.taunts,
             DiplomacyControl::ModeName => self.mode_name,
             DiplomacyControl::MapName => self.map_name,
+            DiplomacyControl::PlayedByCaption => self.played_by[0],
+            DiplomacyControl::PlayedBy => self.played_by[1],
         }
     }
 }
@@ -249,6 +272,14 @@ pub struct DiplomacyChatBox {
     pub enabled: bool,
 }
 
+/// VERA: who can play the player's own base, and who does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiplomacyPlayedBy {
+    /// The list's rows.
+    pub names: Vec<String>,
+    pub selected: usize,
+}
+
 /// The dialog's resolved contents.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiplomacyView {
@@ -261,6 +292,8 @@ pub struct DiplomacyView {
     pub allies_header: bool,
     /// 0x425, hidden when no row is human-controlled.
     pub chat_header: bool,
+    /// VERA: the chat box is on, where an unticked Chat box mutes too.
+    pub chat_mutes: bool,
     /// 0x426 MPGameMode title, set only in LAN/WOL; otherwise `GUI:Blank`.
     pub mode_name: Option<String>,
     /// 0x730 TauntsOn: shown, never disabled, with the mode's check in
@@ -268,13 +301,18 @@ pub struct DiplomacyView {
     pub taunts: Option<bool>,
     /// 0x71B: the selected scenario's description (Session+0xEA).
     pub map_name: String,
+    /// VERA: `None` (hidden) where the player's own base can't change hands.
+    pub played_by: Option<DiplomacyPlayedBy>,
 }
 
 /// Every child: Return and the paging buttons, the boxes (taking their
-/// press, `0x00616700`; the row boxes anywhere in their window) and the
-/// statics, each with its status help. Disabled children still hover.
+/// press, `0x00616700`; the row boxes anywhere in their window), the
+/// insignia pictures and the left-aligned statics, each with its status
+/// help, then VERA's page counter, the title and the status line. Disabled
+/// children still hover.
 pub fn spec() -> NodeSpec {
-    NodeSpec::new(NodeKind::Dialog).children(DiplomacyControl::all().map(|control| {
+    let left = Value::Int(i32::from(crate::ui::shell::geom::ShellAlign::NONE.0));
+    let controls = DiplomacyControl::all().map(|control| {
         let kind = match control {
             DiplomacyControl::Return
             | DiplomacyControl::PreviousPage
@@ -282,16 +320,27 @@ pub fn spec() -> NodeSpec {
             DiplomacyControl::Allies(_) | DiplomacyControl::Chat(_) | DiplomacyControl::Taunts => {
                 NodeKind::Checkbox
             }
+            DiplomacyControl::PlayedBy => NodeKind::Combo,
+            DiplomacyControl::Insignia(_) => NodeKind::Image,
             _ => NodeKind::Text,
         };
         let node = NodeSpec::new(kind)
             .id(control.id().into())
             .tooltip(control.help_key().unwrap_or_default());
-        match kind {
-            NodeKind::Checkbox => node,
+        match control {
+            DiplomacyControl::PreviousPage => node.label(super::paging::PREVIOUS_LABEL),
+            DiplomacyControl::NextPage => node.label(super::paging::NEXT_LABEL),
+            DiplomacyControl::PlayedByCaption => {
+                node.label(PLAYED_BY_LABEL).with(Prop::Align, left.clone())
+            }
+            _ if kind == NodeKind::Text => node.with(Prop::Align, left.clone()),
             _ => node,
         }
-    }))
+    });
+    NodeSpec::new(NodeKind::Dialog)
+        .children(controls)
+        .child(super::paging::counter_node())
+        .children(in_game_shell::panel_statics())
 }
 
 impl DiplomacyView {
@@ -311,42 +360,86 @@ impl DiplomacyView {
             DiplomacyControl::Header(DiplomacyHeader::Chat) => self.chat_header,
             DiplomacyControl::Header(_) => true,
             DiplomacyControl::Taunts => self.taunts.is_some(),
+            DiplomacyControl::PlayedByCaption | DiplomacyControl::PlayedBy => {
+                self.played_by.is_some()
+            }
         }
     }
 
     /// Control `id`'s rect; `None` while it is hidden.
     pub fn rect(&self, layout: &DiplomacyLayout, id: u16) -> Option<RectPx> {
+        match id {
+            super::paging::COUNTER => {
+                return (self.page_count > 1).then(|| super::paging::counter_rect(layout.paging));
+            }
+            in_game_shell::TITLE => return Some(layout.title),
+            in_game_shell::FOOTER => return Some(layout.status_line),
+            _ => {}
+        }
         let control = DiplomacyControl::from_id(id)?;
         self.shows(control).then(|| layout.control_rect(control))
     }
 
-    /// The boxes' states on their nodes under `root`.
+    /// The rows on their nodes under `root`: the boxes' states (an Allies
+    /// box's partner flag in `Selected`, its dual-state face), the insignia
+    /// PCX in `Art`, names and kills in the row's colour, the mode and map.
+    /// Texts allocate only when they change.
     pub fn sync(&self, layout: &DiplomacyLayout, gui: &mut Gui, root: NodeId) {
-        let mut set = |control: DiplomacyControl, checked: bool, enabled: bool| {
+        use super::page::{set, set_text};
+        let boxed = |gui: &mut Gui, control: DiplomacyControl, checked: bool, enabled: bool| {
             let id = control.id();
-            super::page::set(gui, root, id, Prop::Checked, Value::Bool(checked));
-            super::page::set(gui, root, id, Prop::Enabled, Value::Bool(enabled));
+            set(gui, root, id, Prop::Checked, Value::Bool(checked));
+            set(gui, root, id, Prop::Enabled, Value::Bool(enabled));
             let rect = layout.control_rect(control);
             if control != DiplomacyControl::Taunts {
-                super::page::set(gui, root, id, Prop::HitRect, Value::Rect(rect));
+                set(gui, root, id, Prop::HitRect, Value::Rect(rect));
             }
         };
         for (index, row) in self.rows.iter().enumerate() {
             let Some(row) = row else { continue };
+            let insignia = row.insignia.as_deref().unwrap_or_default();
+            set_text(gui, root, DiplomacyControl::Insignia(index).id(), Prop::Art, insignia);
+            let [r, g, b] = row.rgb;
+            let rgb = Value::Rgba(vera20k_gui::Rgba(r, g, b, 255));
+            let name = DiplomacyControl::Name(index).id();
+            set_text(gui, root, name, Prop::Text, &row.name);
+            set(gui, root, name, Prop::Color, rgb.clone());
+            let kills = DiplomacyControl::Kills(index).id();
+            match row.kills {
+                Some(count) => set_text(gui, root, kills, Prop::Text, &count.to_string()),
+                None => set_text(gui, root, kills, Prop::Text, ""),
+            }
+            set(gui, root, kills, Prop::Color, rgb);
             if let Some(allies) = row.allies {
-                set(
-                    DiplomacyControl::Allies(index),
-                    allies.checked,
-                    allies.enabled,
-                );
+                let control = DiplomacyControl::Allies(index);
+                boxed(gui, control, allies.checked, allies.enabled);
+                let partner = Value::Int(i32::from(allies.partner));
+                set(gui, root, control.id(), Prop::Selected, partner);
             }
             if let Some(chat) = row.chat {
-                set(DiplomacyControl::Chat(index), chat.checked, chat.enabled);
+                let control = DiplomacyControl::Chat(index);
+                boxed(gui, control, chat.checked, chat.enabled);
+                let help = if self.chat_mutes {
+                    CHAT_MUTES_HELP
+                } else {
+                    control.help_key().unwrap_or_default()
+                };
+                set_text(gui, root, control.id(), Prop::Tooltip, help);
             }
         }
         if let Some(on) = self.taunts {
-            set(DiplomacyControl::Taunts, on, true);
+            boxed(gui, DiplomacyControl::Taunts, on, true);
         }
+        if let Some(played_by) = &self.played_by {
+            let list = DiplomacyControl::PlayedBy.id();
+            let names = Value::Items(played_by.names.clone());
+            set(gui, root, list, Prop::Items, names);
+            let selected = Value::Int(played_by.selected as i32);
+            set(gui, root, list, Prop::Selected, selected);
+        }
+        let mode = self.mode_name.as_deref().unwrap_or_default();
+        set_text(gui, root, DiplomacyControl::ModeName.id(), Prop::Text, mode);
+        set_text(gui, root, DiplomacyControl::MapName.id(), Prop::Text, &self.map_name);
     }
 }
 
@@ -465,6 +558,91 @@ mod tests {
                 control.help_key().map(str::to_owned),
                 native["help"].as_str().map(str::to_owned),
                 "{control:?}"
+            );
+        }
+    }
+
+    /// The painter's props: the insignia picture, the row texts in the row
+    /// colour, the Allies box's partner flag, the mode and map texts.
+    #[test]
+    fn sync_puts_the_rows_on_their_nodes() {
+        use crate::ui::shell::page::get;
+        let layout = diplomacy_layout(800, 600, shell(800, 600), [125, 25]);
+        let mut view = DiplomacyView {
+            map_name: "Dustbowl".into(),
+            ..DiplomacyView::default()
+        };
+        view.rows[1] = Some(DiplomacyRow {
+            insignia: Some("usai.pcx".into()),
+            name: "Peer".into(),
+            rgb: [10, 20, 30],
+            kills: Some(7),
+            allies: Some(DiplomacyAlliesBox {
+                checked: true,
+                partner: true,
+                enabled: false,
+            }),
+            chat: None,
+        });
+        let mut gui = Gui::new(256);
+        let root = gui.create(NodeKind::Dialog, None).unwrap();
+        crate::ui::shell::page::ensure_built(&mut gui, root, spec);
+        view.sync(&layout, &mut gui, root);
+        let text = |gui: &Gui, control: DiplomacyControl| {
+            match get(gui, root, control.id(), Prop::Text) {
+                Some(Value::Text(text)) => text.clone(),
+                _ => String::from("<none>"),
+            }
+        };
+        let insignia = gui.find_id(root, DiplomacyControl::Insignia(1).id().into()).unwrap();
+        assert_eq!(gui.tree().kind(insignia).unwrap(), NodeKind::Image);
+        assert_eq!(
+            get(&gui, root, DiplomacyControl::Insignia(1).id(), Prop::Art),
+            Some(&Value::Text("usai.pcx".into()))
+        );
+        assert_eq!(text(&gui, DiplomacyControl::Name(1)), "Peer");
+        assert_eq!(text(&gui, DiplomacyControl::Kills(1)), "7");
+        assert_eq!(
+            get(&gui, root, DiplomacyControl::Kills(1).id(), Prop::Color),
+            Some(&Value::Rgba(vera20k_gui::Rgba(10, 20, 30, 255)))
+        );
+        let allies = DiplomacyControl::Allies(1).id();
+        assert_eq!(get(&gui, root, allies, Prop::Selected), Some(&Value::Int(1)));
+        assert_eq!(get(&gui, root, allies, Prop::Enabled), Some(&Value::Bool(false)));
+        assert_eq!(text(&gui, DiplomacyControl::ModeName), "");
+        assert_eq!(text(&gui, DiplomacyControl::MapName), "Dustbowl");
+    }
+
+    /// VERA: the Chat boxes' help says what a tick does with the chat box on.
+    #[test]
+    fn a_chat_box_says_when_it_mutes_too() {
+        use crate::ui::shell::page::get;
+        let layout = diplomacy_layout(800, 600, shell(800, 600), [125, 25]);
+        let mut view = DiplomacyView::default();
+        view.rows[1] = Some(DiplomacyRow {
+            insignia: None,
+            name: "Peer".into(),
+            rgb: [0; 3],
+            kills: None,
+            allies: None,
+            chat: Some(DiplomacyChatBox {
+                checked: true,
+                enabled: true,
+            }),
+        });
+        let mut gui = Gui::new(256);
+        let root = gui.create(NodeKind::Dialog, None).unwrap();
+        crate::ui::shell::page::ensure_built(&mut gui, root, spec);
+        for (mutes, help) in [
+            (false, "STT:DiplomacyCBoxListeners"),
+            (true, CHAT_MUTES_HELP),
+            (false, "STT:DiplomacyCBoxListeners"),
+        ] {
+            view.chat_mutes = mutes;
+            view.sync(&layout, &mut gui, root);
+            assert_eq!(
+                get(&gui, root, DiplomacyControl::Chat(1).id(), Prop::Tooltip),
+                Some(&Value::Text(help.into()))
             );
         }
     }

@@ -24,8 +24,6 @@ use crate::rules::superweapon_targeting::AresSuperWeaponTargetingState;
 use crate::rules::superweapon_type::AresSuperWeaponAvailability;
 use crate::rules::superweapon_type::AresSuperWeaponCharge;
 use crate::rules::superweapon_type::AresSuperWeaponPresentation;
-#[cfg(feature = "phobos")]
-use crate::rules::superweapon_type::PhobosSuperWeaponAvailability;
 use crate::rules::superweapon_type::SuperWeaponBuildingRequirements;
 use crate::rules::superweapon_type::UnitDeliveryRules;
 use crate::util::native_x87::NativeF64Bits;
@@ -35,14 +33,14 @@ use std::hash::Hasher;
 
 /// The type arrays the Ares `[Urban]` lists name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UrbanTypeKind {
+pub enum UrbanTypeKind {
     Building,
     Infantry,
     Vehicle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(super) enum RulesTypeFamily {
+pub enum RulesTypeFamily {
     Country,
     Side,
     Overlay,
@@ -170,6 +168,63 @@ pub(super) struct WarheadAnimReadState {
     /// `DebrisTypes=` (+18C, `0x0075DAF5`): ReadString128, then each `strtok`
     /// token's non-null VoxelAnimType replaces the list.
     pub(super) debris_types: Vec<String>,
+    /// Firestorm's web keys (`WarheadWeb::read_pass`); `None` until a pass
+    /// gives them other values than the constructor's.
+    pub(super) web: Option<crate::rules::warhead_type::WarheadWeb>,
+}
+
+/// Phobos `WarheadTypeExt::Parasite.*` fields (`Body.cpp:350..353`) after the
+/// reached Rules passes, retaining each earlier valid value when a later layer
+/// omits the key or gives a value the Phobos reader rejects.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct WarheadParasiteReadState {
+    pub(super) particle_system: Option<String>,
+    pub(super) disable_particle_system: Option<bool>,
+    pub(super) culling_target: crate::rules::phobos_crit::AffectedTarget,
+    pub(super) grapple_anim: Option<Option<String>>,
+}
+
+impl Default for WarheadParasiteReadState {
+    fn default() -> Self {
+        Self {
+            particle_system: None,
+            disable_particle_system: None,
+            culling_target: crate::rules::phobos_crit::AffectedTarget::INFANTRY,
+            grapple_anim: None,
+        }
+    }
+}
+
+impl WarheadParasiteReadState {
+    pub(super) fn read_pass(
+        &mut self,
+        raw: &IniSection,
+        mut find_particle_system: impl FnMut(&str) -> Option<String>,
+        mut find_anim: impl FnMut(&str) -> Option<String>,
+    ) {
+        self.particle_system = raw.read_phobos_nullable_with(
+            "Parasite.ParticleSystem",
+            self.particle_system.take(),
+            |name| find_particle_system(name),
+        );
+        self.disable_particle_system = raw.read_phobos_nullable_bool(
+            "Parasite.DisableParticleSystem",
+            self.disable_particle_system,
+        );
+        self.culling_target = raw.read_string_with(
+            "Parasite.CullingTarget",
+            2048,
+            self.culling_target,
+            |current, value| {
+                crate::rules::phobos_crit::AffectedTarget::parse(value).unwrap_or(current)
+            },
+        );
+        self.grapple_anim = raw.read_phobos_nullable_index(
+            "Parasite.GrappleAnim",
+            self.grapple_anim.take(),
+            |name| find_anim(name),
+        );
+    }
 }
 
 /// Installed Ares TechnoTypeExt ctor1003CB1D..1003CB41: empty Country
@@ -180,7 +235,7 @@ pub(super) struct WarheadAnimReadState {
 /// Bounded qualification execution and reader limits:
 /// tools/rules_oracle/ares_factory_owners.md (reader expectations are instructions).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(crate) struct AresFactoryOwners {
+pub struct AresFactoryOwners {
     pub(super) phase: i32,
     /// TechnoTypeExt+2D8, constructor1003CAC2..1003CACE: stable Building ordinal.
     pub(super) built_at: Vec<i32>,
@@ -191,23 +246,23 @@ pub(crate) struct AresFactoryOwners {
 }
 
 impl AresFactoryOwners {
-    pub(crate) fn built_at(&self) -> &[i32] {
+    pub fn built_at(&self) -> &[i32] {
         &self.built_at
     }
 
-    pub(crate) fn allowed(&self) -> &[crate::rules::ruleset::CountryIdx] {
+    pub fn allowed(&self) -> &[crate::rules::ruleset::CountryIdx] {
         &self.allowed
     }
 
-    pub(crate) fn forbidden(&self) -> &[crate::rules::ruleset::CountryIdx] {
+    pub fn forbidden(&self) -> &[crate::rules::ruleset::CountryIdx] {
         &self.forbidden
     }
 
-    pub(crate) fn permanent(&self) -> bool {
+    pub fn permanent(&self) -> bool {
         self.permanent
     }
 
-    pub(crate) fn has_all_plans(&self) -> bool {
+    pub fn has_all_plans(&self) -> bool {
         self.has_all_plans
     }
 
@@ -253,7 +308,7 @@ impl AresFactoryOwners {
 /// BuildingExt+126, ctor1000CC98=false; separate dispatcher1000DCF0 and
 /// common reader1000DD40. Its first-phase100105A0 leaves this field alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(crate) struct AresExplicitFactory {
+pub struct AresExplicitFactory {
     pub(super) phase: i32,
     pub(super) explicit_only: bool,
 }
@@ -281,7 +336,7 @@ impl AresExplicitFactory {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(super) struct ProcessedType {
+pub struct ProcessedType {
     /// TechnoType ctor710B6A..710BA0 starts all five at zero. Preserve the
     /// admitted-read history on save; a missing section must not apply defaults.
     pub(super) threat_coefficients: super::threat_coefficients::ThreatCoefficients,
@@ -289,7 +344,7 @@ pub(super) struct ProcessedType {
     pub(super) body: IniSection,
     // Mandatory on load: a missing Arctic latch cannot be reconstructed from
     // a flattened Image key or inferred from whether its name ends in A.
-    pub(super) object_image: ObjectImageState,
+    pub object_image: ObjectImageState,
     /// ObjectTypeCtor5F713A starts +1F0 at -1. Each successful inherited
     /// ObjectTypeRead5F938B..5F93D5 retains a fixed Voc binding on bad input.
     pub(super) object_crush_sound: Option<String>,
@@ -314,7 +369,7 @@ pub(super) struct ProcessedType {
     pub(super) tech_level: i32,
     /// HouseType ctor51141C starts Color+C0 at0; each reached ReadINI
     /// passes the current index to the shared ReadColor474A90.
-    pub(super) country_color_scheme: i32,
+    pub country_color_scheme: i32,
     /// TiberiumCtor72171F/721731: Color0 and an empty Debris vector;
     /// ReadINI721B20..721C1E retains these on the same live Tiberium object.
     pub(super) tiberium_color_scheme: i32,
@@ -355,7 +410,7 @@ pub(super) struct ProcessedType {
         Option<crate::rules::terrain_object_type::TerrainTypeReadState>,
     /// BuildingType45DF13 initializes +EF0 to zero; ReadINI461225..46125D
     /// updates it from fixed ART after ObjectType5F933B reads effective Image.
-    pub(super) building_foundation: crate::rules::foundation::Foundation,
+    pub building_foundation: crate::rules::foundation::Foundation,
     /// Constructor45DEBC..45DEC8 clears BuildingType+EBC/EC0/EC4.
     pub(super) building_target_coord_offset: [i32; 3],
     /// BuildingTypeClass ctor45DD90 clears both triples; reached
@@ -418,9 +473,25 @@ pub(super) struct ProcessedType {
     pub(super) prerequisite: Vec<Prerequisite>,
     pub(super) prerequisite_override: Vec<Prerequisite>,
     pub(super) weapon_slots: WeaponSlots,
+    /// Original RA2's BuildingType AntiAir, AntiArmor and AntiInfantry
+    /// (`+0x11D8/+0x11DC/+0x11E0`): the constructor's 0
+    /// (`0x00457C84..0x00457C92`), then what `0x0045EAA0` writes after each
+    /// Rules pass in RA2 Mode (`RulesPassProcessor::derive_ra2_base_defense_values`).
+    #[serde(default)]
+    pub(super) ra2_base_defense: [i32; 3],
     pub(super) techno_references: TechnoTypeReferences,
-    pub(super) weapon: WeaponReadState,
+    pub weapon: WeaponReadState,
     pub(super) warhead_anim: WarheadAnimReadState,
+    /// Phobos `WarheadTypeExt::Parasite.*` retained across the ordered Rules
+    /// passes. The fields are read again in every pass that names the warhead
+    /// section, with the prior state as the reader's current value.
+    #[serde(default)]
+    pub(super) warhead_parasite: WarheadParasiteReadState,
+    /// Phobos `WarheadTypeExt::Jumpjet*` overrides retained across the ordered
+    /// Rules passes. Absent and rejected tokens keep the prior pass's value;
+    /// `<default>`/`none` clears it back to the target type's block.
+    #[serde(default)]
+    pub(super) warhead_jumpjet: crate::rules::jumpjet_params::JumpjetOverride,
     /// WarheadTypeClass+0x140 `Particle=`. Constructor75CF4D starts null;
     /// ReadINI75D4BE uses ReadString's empty default and then
     /// ParticleSystemTypeClass::FindOrAllocate @0x00644890, so empty keeps
@@ -533,21 +604,18 @@ pub(super) struct ProcessedType {
     /// SWTypeExt launch fields and the Protect/Battery payloads.
     #[serde(default)]
     pub(super) super_weapon_launch: crate::rules::superweapon_type::AresSuperWeaponLaunch,
-    /// Phobos `SW.TechLevel`/`SW.AuxTechnos`/`SW.NegTechnos`, read by the same
-    /// ordered Process owner as the Ares gates and keyed the same way.
-    #[cfg(feature = "phobos")]
+    /// Phobos `SWTypeExt` fields read by the same ordered Process owner as
+    /// the Ares gates and keyed the same way.
     #[serde(default)]
-    pub(super) super_weapon_phobos_availability: PhobosSuperWeaponAvailability,
+    pub(super) super_weapon_phobos: crate::rules::phobos_superweapon::PhobosSuperWeaponMetadata,
     pub(super) additional_super_weapons: Vec<String>,
     /// Phobos `UnitTypeExt`'s three `OreGathering.*` vectors.
-    #[cfg(feature = "phobos")]
     #[serde(default)]
     pub(super) ore_gathering: crate::rules::object_type::PhobosOreGathering,
     /// Phobos `TechnoTypeExt::LoadFromINIFile`'s insignia block. Its
     /// `InsigniaType=` resolution and direct keys are read per reached pass on
     /// the same live TechnoType, so this accumulates instead of projecting a
     /// final merged section.
-    #[cfg(feature = "phobos")]
     #[serde(default)]
     pub(super) phobos_insignia: crate::rules::insignia_type::PhobosInsignia,
     /// Ares `TechnoTypeExt`'s insignia keys, read on every reached pass of
@@ -579,6 +647,15 @@ pub(super) struct ProcessedType {
     /// existing pointer on empty input, else stores the Weapon factory result.
     #[serde(default)]
     pub(super) airburst_weapon: Option<String>,
+    /// Phobos `DroppodTypeClass` values, created for every non-Building
+    /// TechnoType and read after the stock body.
+    #[serde(default)]
+    pub(super) phobos_drop_pod: crate::rules::object_type::PhobosDropPod,
+    /// Phobos `TechnoTypeExt::InitialStrength` retained per reached Rules pass,
+    /// including its per-pass clamp against that pass's `Strength`.
+    #[serde(default)]
+    pub(super) phobos_initial_strength:
+        crate::rules::phobos_initial_strength::PhobosInitialStrengthState,
 }
 
 /// The ObjectType `Image` and TechnoType pointer fields each reached ReadINI
@@ -590,9 +667,14 @@ pub(super) struct ProcessedType {
 /// `0x007480D0`, AnimTypes `0x00428B80`, ParticleSystemTypes `0x00644890`).
 /// Each list is a ReadString into 0x80 bytes whose nonempty read replaces the
 /// list with the non-null answers for its `strtok` tokens. The constructors
+/// `serde(default = "yes")` for Phobos keys that default on.
+fn yes() -> bool {
+    true
+}
+
 /// leave every pointer null and every list empty.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct TechnoTypeReferences {
+pub struct TechnoTypeReferences {
     /// Last nonempty fixed ART Palette request bound by717820. Constructor
     /// store711680 clears DF0;71582B reads DD0 with empty default/capacity32.
     ///717820..71783E keeps DF0 on an empty read, and otherwise replaces it
@@ -621,6 +703,27 @@ pub(crate) struct TechnoTypeReferences {
     /// AnimTypes.
     pub(super) explosion: Vec<String>,
     pub(super) destroy_anim: Vec<String>,
+    /// Phobos `DestroyAnim.Random=` (`Nullable<bool>`,
+    /// `Ext/TechnoType/Body.cpp:878`): `None` follows
+    /// `[General] DestroyAnim.Random`.
+    #[serde(default)]
+    pub(super) destroy_anim_random: Option<bool>,
+    /// Phobos `AutoTargetOwnPosition=` (`Valueable<bool>`, default false;
+    /// legacy alias `AutoFire=` read first).
+    #[serde(default)]
+    pub(super) auto_target_own_position: bool,
+    /// Phobos `AutoTargetOwnPosition.Self=` (`Valueable<bool>`, default false;
+    /// legacy alias `AutoFire.TargetSelf=` read first).
+    #[serde(default)]
+    pub(super) auto_target_own_position_self: bool,
+    /// Phobos `RevengeWeapon=` (`Valueable<WeaponTypeClass*>`, default null).
+    #[serde(default)]
+    pub(super) revenge_weapon: Option<String>,
+    /// Phobos `RevengeWeapon.AffectsHouse=` (`Valueable<AffectedHouse>`,
+    /// default All; legacy alias `RevengeWeapon.AffectsHouses=` read first).
+    /// `None` keeps the default All.
+    #[serde(default)]
+    pub(super) revenge_weapon_affects_house: Option<crate::rules::phobos_shields::AffectedHouse>,
     /// `NaturalParticleSystem=` (+764, `0x00713B9A..0x00713BD5`) and
     /// `RefinerySmokeParticleSystem=` (+774, `0x00713BCD..0x00713C05`), then the
     /// `DamageParticleSystems=` (`0x00713C2C`) and `DestroyParticleSystems=`
@@ -668,6 +771,42 @@ pub(crate) struct TechnoTypeReferences {
     pub(super) convert_water: Option<crate::rules::superweapon_type::DeliveryType>,
     #[serde(default)]
     pub(super) convert_land: Option<crate::rules::superweapon_type::DeliveryType>,
+    /// Phobos `[VehicleType] DeployingAnims=`; a present key replaces the list.
+    #[serde(default)]
+    pub(super) deploying_anims: Vec<String>,
+    /// Phobos `DeployingAnim.KeepUnitVisible=`; default no.
+    #[serde(default)]
+    pub(super) deploying_anim_keep_unit_visible: bool,
+    /// Phobos `DeployingAnim.ReverseForUndeploy=`; default yes.
+    #[serde(default = "yes")]
+    pub(super) deploying_anim_reverse_for_undeploy: bool,
+    /// Phobos `DeployingAnim.UseUnitDrawer=`; default yes.
+    #[serde(default = "yes")]
+    pub(super) deploying_anim_use_unit_drawer: bool,
+    /// Phobos `DeployingAnim.AllowAnyDirection=`; default no.
+    #[serde(default)]
+    pub(super) deploying_anim_allow_any_direction: bool,
+    /// Phobos `[VehicleType] DeployDir=`: `0..7`, or `-1` to disable it.
+    #[serde(default)]
+    pub(super) deploy_dir: Option<i32>,
+    /// Phobos `[VehicleType] IsSimpleDeployer.ConsiderPathfinding=`.
+    #[serde(default)]
+    pub(super) is_simple_deployer_consider_pathfinding: bool,
+    /// Phobos `IsSimpleDeployer.DisallowedLandTypes=`: `LandType` bits.
+    #[serde(default)]
+    pub(super) is_simple_deployer_disallowed_land_types: Option<u16>,
+    /// Phobos `WarpInWeapon=` / `WarpOutWeapon=` (`Valueable`) and
+    /// `WarpInMinRangeWeapon=` (`Nullable`): an explicit `none` clears the
+    /// retained ID.
+    #[serde(default)]
+    pub(super) warp_in_weapon: Option<String>,
+    #[serde(default)]
+    pub(super) warp_in_min_range_weapon: Option<String>,
+    #[serde(default)]
+    pub(super) warp_out_weapon: Option<String>,
+    /// Phobos `WarpInWeapon.UseDistanceAsDamage=`; default no.
+    #[serde(default)]
+    pub(super) warp_in_weapon_use_distance_as_damage: bool,
 }
 
 impl TechnoTypeReferences {
@@ -683,6 +822,11 @@ impl TechnoTypeReferences {
             powers_unit: None,
             explosion: Vec::new(),
             destroy_anim: Vec::new(),
+            destroy_anim_random: None,
+            auto_target_own_position: false,
+            auto_target_own_position_self: false,
+            revenge_weapon: None,
+            revenge_weapon_affects_house: None,
             natural_particle_system: None,
             refinery_smoke_particle_system: None,
             damage_particle_systems: Vec::new(),
@@ -690,6 +834,14 @@ impl TechnoTypeReferences {
             unloading_class: None,
             water_image: None,
             deploying_anim: None,
+            deploying_anims: Vec::new(),
+            deploying_anim_keep_unit_visible: false,
+            deploying_anim_reverse_for_undeploy: true,
+            deploying_anim_use_unit_drawer: true,
+            deploying_anim_allow_any_direction: false,
+            deploy_dir: None,
+            is_simple_deployer_consider_pathfinding: false,
+            is_simple_deployer_disallowed_land_types: None,
             enslaves: None,
             spawns: None,
             occupy_weapon: None,
@@ -700,12 +852,16 @@ impl TechnoTypeReferences {
             convert_script: None,
             convert_water: None,
             convert_land: None,
+            warp_in_weapon: None,
+            warp_in_min_range_weapon: None,
+            warp_out_weapon: None,
+            warp_in_weapon_use_distance_as_damage: false,
         }
     }
 
     /// Publish every retained reference onto the type's `ObjectType`, as
     /// stored IDs.
-    pub(crate) fn apply_to(&self, object: &mut crate::rules::object_type::ObjectType) {
+    pub fn apply_to(&self, object: &mut crate::rules::object_type::ObjectType) {
         object.project_custom_palette(self.palette_binding.as_deref());
         object.death_weapon.clone_from(&self.death_weapon);
         object.debris_types.clone_from(&self.debris_types);
@@ -716,6 +872,13 @@ impl TechnoTypeReferences {
         object.powers_unit.clone_from(&self.powers_unit);
         object.explosion_anims.clone_from(&self.explosion);
         object.destroy_anims.clone_from(&self.destroy_anim);
+        object.phobos_destroy_anim_random = self.destroy_anim_random;
+        object.auto_target_own_position = self.auto_target_own_position;
+        object.auto_target_own_position_self = self.auto_target_own_position_self;
+        object.revenge_weapon.clone_from(&self.revenge_weapon);
+        object.revenge_weapon_affects_house = self
+            .revenge_weapon_affects_house
+            .unwrap_or(crate::rules::phobos_shields::AffectedHouse::ALL);
         object
             .natural_particle_system
             .clone_from(&self.natural_particle_system);
@@ -731,6 +894,16 @@ impl TechnoTypeReferences {
         object.unloading_class.clone_from(&self.unloading_class);
         object.bind_water_image(self.water_image.as_deref());
         object.deploying_anim.clone_from(&self.deploying_anim);
+        object.deploying_anims.clone_from(&self.deploying_anims);
+        object.deploying_anim_keep_unit_visible = self.deploying_anim_keep_unit_visible;
+        object.deploying_anim_reverse_for_undeploy = self.deploying_anim_reverse_for_undeploy;
+        object.deploying_anim_use_unit_drawer = self.deploying_anim_use_unit_drawer;
+        object.deploying_anim_allow_any_direction = self.deploying_anim_allow_any_direction;
+        object.deploy_dir = self.deploy_dir;
+        object.is_simple_deployer_consider_pathfinding =
+            self.is_simple_deployer_consider_pathfinding;
+        object.is_simple_deployer_disallowed_land_types =
+            self.is_simple_deployer_disallowed_land_types;
         object.enslaves.clone_from(&self.enslaves);
         object.spawns.clone_from(&self.spawns);
         object.occupy_weapon.clone_from(&self.occupy_weapon);
@@ -743,6 +916,12 @@ impl TechnoTypeReferences {
         // Ares' Convert.* targets; only a read the Ares way sets them.
         object.bind_script_conversion(self.convert_script.as_ref());
         object.bind_surface_conversions(self.convert_water.as_ref(), self.convert_land.as_ref());
+        object.warp_in_weapon.clone_from(&self.warp_in_weapon);
+        object
+            .warp_in_min_range_weapon
+            .clone_from(&self.warp_in_min_range_weapon);
+        object.warp_out_weapon.clone_from(&self.warp_out_weapon);
+        object.warp_in_weapon_use_distance_as_damage = self.warp_in_weapon_use_distance_as_damage;
     }
 }
 
@@ -760,7 +939,7 @@ impl TechnoTypeReferences {
 /// and stores ParticleType FindOrCreate's answer (`0x00645430`), which is
 /// null only for `<none>`. The constructor leaves each one null.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct AnimTypeReferences {
+pub struct AnimTypeReferences {
     pub(super) next: Option<String>,
     pub(super) spawns: Option<String>,
     pub(super) tiberium_spawn_type: Option<String>,
@@ -774,7 +953,7 @@ pub(crate) struct AnimTypeReferences {
     /// `none` clears it; an unknown name keeps it. Only a read the Ares way
     /// sets it.
     #[serde(default)]
-    pub(super) weapon: Option<String>,
+    pub weapon: Option<String>,
     /// The one sound slot (+2F8, constructor -1) `AnimTypeClass::Start @
     /// 0x00424CE0` plays: `StartSound=` resolved through VocClass::FindIndex
     /// (`0x007514D0`), else `Report=` (`0x00428344..0x004283BC`).
@@ -783,10 +962,27 @@ pub(crate) struct AnimTypeReferences {
     /// constructor -1): `StopSound=` read the same way, without a fallback
     /// (`0x004283C2..0x00428415`).
     pub(super) stop_sound: Option<String>,
+    /// Tiberian Sun's `BounceSound=` and `ExpireSound=`, which gamemd no
+    /// longer reads: Firestorm 2.0's AnimTypeClass::Read_INI reads them after
+    /// `StartSound=` the way StopSound= is read here (`0x00419181..
+    /// 0x00419216`, AnimType +180/+184, constructor -1). See
+    /// docs/en/ts-anim-sounds.md.
+    #[serde(default)]
+    pub(super) bounce_sound: Option<String>,
+    #[serde(default)]
+    pub(super) expire_sound: Option<String>,
+    /// Phobos `AnimTypeExt::DetachedReport` (`ValueableIdx<VocClass>`):
+    /// ReadString2048 through `VocClass::FindIndex (0x007514D0)`; a
+    /// registered name sets the ID, `none`/`<none>` clears it unless that
+    /// literal name is registered, and missing, empty or unknown names
+    /// retain the prior signed ID (constructor -1).
+    /// Presentation-only, so it stays out of the simulation hash.
+    #[serde(default)]
+    pub(super) detached_report: Option<String>,
 }
 
-// A stock-way read never sets `weapon`, so a stock game's hash folds the
-// stock references alone, as before.
+// A stock-way read never sets `weapon`, and no retail ART sets the Tiberian
+// Sun sounds, so a stock game's hash folds the stock references alone.
 impl Hash for AnimTypeReferences {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.next.hash(state);
@@ -802,13 +998,17 @@ impl Hash for AnimTypeReferences {
         if self.weapon.is_some() {
             self.weapon.hash(state);
         }
+        if self.bounce_sound.is_some() || self.expire_sound.is_some() {
+            self.bounce_sound.hash(state);
+            self.expire_sound.hash(state);
+        }
     }
 }
 
 impl AnimTypeReferences {
     /// Publish onto the ART registry's runtime record, whose lookups key
     /// every name in upper case.
-    pub(crate) fn apply_to(&self, config: &mut crate::rules::art_data::AnimTypeRuntimeConfig) {
+    pub fn apply_to(&self, config: &mut crate::rules::art_data::AnimTypeRuntimeConfig) {
         let upper = |name: &Option<String>| name.as_deref().map(str::to_ascii_uppercase);
         config.next = upper(&self.next);
         config.spawns = upper(&self.spawns);
@@ -822,6 +1022,9 @@ impl AnimTypeReferences {
         config.ares_weapon = self.weapon.clone();
         config.start_sound = upper(&self.start_sound);
         config.stop_sound = upper(&self.stop_sound);
+        config.bounce_sound = upper(&self.bounce_sound);
+        config.expire_sound = upper(&self.expire_sound);
+        config.phobos_detached_report = upper(&self.detached_report);
     }
 }
 
@@ -835,7 +1038,7 @@ impl AnimTypeReferences {
 /// through ParticleSystemType's (`0x00644890`). Each factory answers null for
 /// `none` and `<none>`; the constructor leaves each pointer null.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct VoxelAnimTypeReferences {
+pub struct VoxelAnimTypeReferences {
     pub(super) spawns: Option<String>,
     pub(super) bounce_anim: Option<String>,
     pub(super) expire_anim: Option<String>,
@@ -845,7 +1048,7 @@ pub(crate) struct VoxelAnimTypeReferences {
 }
 
 impl VoxelAnimTypeReferences {
-    pub(crate) fn apply_to(&self, voxel_anim: &mut crate::rules::voxel_anim_type::VoxelAnimType) {
+    pub fn apply_to(&self, voxel_anim: &mut crate::rules::voxel_anim_type::VoxelAnimType) {
         voxel_anim.spawns.clone_from(&self.spawns);
         voxel_anim.bounce_anim.clone_from(&self.bounce_anim);
         voxel_anim.expire_anim.clone_from(&self.expire_anim);
@@ -879,11 +1082,47 @@ impl VoxelAnimTypeReferences {
 /// ClearAllWeapons (`0x0071137B`) and both 18-entry arrays
 /// (`0x007116E6..0x0071173A`); see `ObjectType::weapon_count` for
 /// WeaponCount's.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct WeaponSlots {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WeaponSlots {
     pub(super) turret_count: i32,
     pub(super) weapon_count: i32,
     pub(super) clear_all_weapons: bool,
+    /// Phobos `MultiWeapon=` (`Valueable<bool>`, default `false`): enables
+    /// `Weapon1..WeaponCount` / `EliteWeapon1..WeaponCount` and numbered
+    /// `Weapon%dFLH` / `Weapon%dFLH.BurstN` without requiring `TurretCount > 0`.
+    #[serde(default)]
+    pub(super) multi_weapon: bool,
+    /// Phobos `MultiWeapon.SelectCount=` (`Valueable<int>`, default `2`):
+    /// number of leading weapon slots evaluated by automatic weapon selection
+    /// and multi-weapon guard range. `None` means omitted (resolves to `2`).
+    #[serde(default)]
+    pub(super) multi_weapon_select_count: Option<i32>,
+    /// Phobos `MultiWeapon.IsSecondary=` (`ValueableVector<int>`): zero-based
+    /// weapon slot indices treated as secondary weapons during selection.
+    #[serde(default)]
+    pub(super) multi_weapon_is_secondary: Vec<i32>,
+    /// Phobos `ForceWeapon*`, `ForceAAWeapon*` and
+    /// `NoSecondaryWeaponFallback*` retained across Rules passes.
+    #[serde(default)]
+    pub(super) phobos_weapon_selection: crate::rules::object_type::PhobosWeaponSelection,
+    /// Phobos `ReadMultiWeapon`: the last pass's `HasMultipleTurrets() ||
+    /// MultiWeapon`, whose changes clear Weapon[0/1].
+    #[serde(default)]
+    pub(super) read_multi_weapon: bool,
+    /// Phobos `ParseVoiceWeaponAttacks` retained voice state across passes
+    /// (`VoiceWeaponNAttack` / `VoiceEliteWeaponNAttack`).
+    #[serde(default)]
+    pub(super) phobos_voice_weapon_attacks: Vec<Option<String>>,
+    #[serde(default)]
+    pub(super) phobos_voice_elite_weapon_attacks: Vec<Option<String>>,
+    /// Whether a successful selection puts this actor first. A missing value
+    /// means the type has never been read or the save predates this flag.
+    #[serde(default)]
+    pub(super) select_at_front: Option<bool>,
+    /// Keep the exact binding across live passes. Stored IDs can collide
+    /// after truncation. Saved games already carry the sampled decision.
+    #[serde(skip)]
+    pub(super) primary_index: Option<usize>,
     /// Base (+898) and elite (+A94) arrays, as stored WeaponType IDs.
     pub(super) base: [Option<String>; WEAPON_SLOT_COUNT],
     pub(super) elite: [Option<String>; WEAPON_SLOT_COUNT],
@@ -898,20 +1137,83 @@ pub(crate) struct WeaponSlots {
     pub(super) offsets: crate::rules::weapon_offsets::WeaponOffsets,
 }
 
+impl Default for WeaponSlots {
+    fn default() -> Self {
+        Self {
+            turret_count: 0,
+            weapon_count: 0,
+            clear_all_weapons: false,
+            multi_weapon: false,
+            multi_weapon_select_count: None,
+            multi_weapon_is_secondary: Vec::new(),
+            phobos_weapon_selection: Default::default(),
+            read_multi_weapon: false,
+            phobos_voice_weapon_attacks: Vec::new(),
+            phobos_voice_elite_weapon_attacks: Vec::new(),
+            select_at_front: None,
+            primary_index: None,
+            base: [const { None }; WEAPON_SLOT_COUNT],
+            elite: [const { None }; WEAPON_SLOT_COUNT],
+            extra_base: Vec::new(),
+            extra_elite: Vec::new(),
+            offsets: Default::default(),
+        }
+    }
+}
+
 impl WeaponSlots {
-    pub(crate) fn offsets(&self) -> &crate::rules::weapon_offsets::WeaponOffsets {
+    pub fn phobos_weapon_selection(&self) -> &crate::rules::object_type::PhobosWeaponSelection {
+        &self.phobos_weapon_selection
+    }
+
+    pub fn phobos_voice_weapon_attacks(&self) -> &[Option<String>] {
+        &self.phobos_voice_weapon_attacks
+    }
+
+    pub fn phobos_voice_elite_weapon_attacks(&self) -> &[Option<String>] {
+        &self.phobos_voice_elite_weapon_attacks
+    }
+
+    pub(crate) fn select_at_front(&self, rules: &crate::rules::ruleset::RuleSet) -> bool {
+        // An old save has only the final damage. Preserve its original order
+        // policy once on load. A type never read has no primary.
+        self.select_at_front.unwrap_or_else(|| {
+            self.base[0]
+                .as_deref()
+                .and_then(|id| rules.weapon(id))
+                .is_some_and(|weapon| weapon.damage > 0)
+        })
+    }
+
+    pub fn offsets(&self) -> &crate::rules::weapon_offsets::WeaponOffsets {
         &self.offsets
     }
 
-    pub(crate) fn turret_count(&self) -> i32 {
+    pub fn turret_count(&self) -> i32 {
         self.turret_count
     }
 
-    pub(crate) fn weapon_count(&self) -> i32 {
+    pub fn weapon_count(&self) -> i32 {
         self.weapon_count
     }
 
-    pub(crate) fn base(&self) -> Vec<Option<String>> {
+    pub fn multi_weapon(&self) -> bool {
+        self.multi_weapon
+    }
+
+    pub fn multi_weapon_select_count(&self) -> i32 {
+        self.multi_weapon_select_count.unwrap_or(2)
+    }
+
+    pub fn multi_weapon_is_secondary(&self) -> &[i32] {
+        &self.multi_weapon_is_secondary
+    }
+
+    pub(crate) fn uses_numbered_weapons(&self) -> bool {
+        self.turret_count > 0 || (self.multi_weapon && self.weapon_count > 0)
+    }
+
+    pub fn base(&self) -> Vec<Option<String>> {
         self.base.iter().chain(&self.extra_base).cloned().collect()
     }
 
@@ -920,7 +1222,7 @@ impl WeaponSlots {
         !self.extra_base.is_empty() || !self.extra_elite.is_empty()
     }
 
-    pub(crate) fn elite(&self) -> Vec<Option<String>> {
+    pub fn elite(&self) -> Vec<Option<String>> {
         self.elite
             .iter()
             .chain(&self.extra_elite)
@@ -959,30 +1261,30 @@ impl WeaponSlots {
 
 /// One WeaponType's retained reads ([`WeaponReadState`]) with its references
 /// as stored IDs, for `RuleSet`.
-pub(crate) struct WeaponState<'a> {
-    pub(crate) id: &'a str,
-    pub(crate) damage: i32,
-    pub(crate) speed: i32,
-    pub(crate) range_leptons: i32,
-    pub(crate) projectile: Option<&'a str>,
-    pub(crate) warhead: Option<&'a str>,
-    pub(crate) anim: &'a [String],
-    pub(crate) assault_anim: Option<&'a str>,
-    pub(crate) occupant_anim: Option<&'a str>,
-    pub(crate) open_topped_anim: Option<&'a str>,
-    pub(crate) attached_particle_system: Option<&'a str>,
+pub struct WeaponState<'a> {
+    pub id: &'a str,
+    pub damage: i32,
+    pub speed: i32,
+    pub range_leptons: i32,
+    pub projectile: Option<&'a str>,
+    pub warhead: Option<&'a str>,
+    pub anim: &'a [String],
+    pub assault_anim: Option<&'a str>,
+    pub occupant_anim: Option<&'a str>,
+    pub open_topped_anim: Option<&'a str>,
+    pub attached_particle_system: Option<&'a str>,
     pub(crate) ares_bolt_particle_system: &'a Option<Option<String>>,
     pub(crate) ares_ivan_bomb_warhead: &'a Option<Option<String>>,
     pub(crate) ares_abductor_anim: Option<&'a str>,
-    pub(crate) ares_cursors: crate::rules::ares_mouse_cursor::WeaponCursors,
+    pub ares_cursors: crate::rules::ares_mouse_cursor::WeaponCursors,
 }
 
 /// Fields needed by Weapon7729F0, retained on the same live Weapon object.
 /// The projectile handle is an allocation index, not a relookup of a truncated
 /// name: repeated names longer than 24 bytes can allocate distinct native types.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(super) struct WeaponReadState {
-    pub(super) speed: i32,
+pub struct WeaponReadState {
+    pub speed: i32,
     /// +B4, ReadRange (`0x00474620`) at `0x00772331` with the retained value
     /// as its default, over the constructor's zero (`0x00771CB6`): leptons,
     /// `-1` keeps the field.
@@ -1073,6 +1375,8 @@ impl ProcessedType {
             tiberium_debris: Vec::new(),
             tiberium_image: Default::default(),
             tiberium_ext: Default::default(),
+            phobos_drop_pod: Default::default(),
+            phobos_initial_strength: Default::default(),
             country_side_index: -1,
             country_parent: String::new(),
             country_veterancy: CountryVeterancyState::default(),
@@ -1110,8 +1414,11 @@ impl ProcessedType {
             prerequisite: Vec::new(),
             prerequisite_override: Vec::new(),
             weapon_slots: WeaponSlots::default(),
+            ra2_base_defense: [0; 3],
             weapon: WeaponReadState::default(),
             warhead_anim: WarheadAnimReadState::default(),
+            warhead_parasite: WarheadParasiteReadState::default(),
+            warhead_jumpjet: crate::rules::jumpjet_params::JumpjetOverride::default(),
             warhead_particle: None,
             warhead_verses: [NativeF64Bits::ONE; 11],
             ares_verses: None,
@@ -1155,12 +1462,9 @@ impl ProcessedType {
             super_weapon_targeting: AresSuperWeaponTargetingState::default(),
             super_weapon_charge: AresSuperWeaponCharge::default(),
             super_weapon_launch: Default::default(),
-            #[cfg(feature = "phobos")]
-            super_weapon_phobos_availability: PhobosSuperWeaponAvailability::default(),
+            super_weapon_phobos: Default::default(),
             additional_super_weapons: Vec::new(),
-            #[cfg(feature = "phobos")]
             ore_gathering: crate::rules::object_type::PhobosOreGathering::default(),
-            #[cfg(feature = "phobos")]
             phobos_insignia: Default::default(),
             ares_insignia: Default::default(),
             generic_super_weapon_warhead: None,
@@ -1221,6 +1525,11 @@ pub(super) fn find_or_construct_type(
     let native_stored_id = abstract_type_stored_id(incoming);
     let index = members.len();
     members.push(ProcessedType::new(native_stored_id.clone()));
+    if family == RulesTypeFamily::Animation && crate::util::ra2_launch::enabled() {
+        members[index]
+            .object_image
+            .load_ra2_anim_constructor(&native_stored_id);
+    }
     if family == RulesTypeFamily::Infantry {
         members[index].infantry_sequence_bank = Some(Default::default());
     }

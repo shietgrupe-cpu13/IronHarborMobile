@@ -28,29 +28,73 @@
 //! ([`tests`]); `tools/spatial_oracle/jumpjet_infantry_crash.py` runs its kill
 //! and fall (`world::jumpjet_infantry_tests`).
 
-use crate::map::entities::EntityCategory;
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
+use crate::map::resolved_terrain::SharedCellDummy;
 use crate::rules::infantry_sequence::{action_kind, action_record};
 use crate::rules::locomotor_type::MovementZone;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::ares_firestorm::FirestormHouses;
+use crate::sim::building_upgrades::BuildingUpgradeArtNames;
+use crate::sim::cell_rect::PlayfieldBounds;
+use crate::sim::deploy::infantry_deploy_completion;
+use crate::sim::dirty_cells::DirtyCells;
+use crate::sim::entity_store::EntityStore;
+use crate::sim::ext_modules::ModuleEvent;
 use crate::sim::game_entity::GameEntity;
+use crate::sim::house_diplomacy::HouseAlliances;
+use crate::sim::houses::Houses;
+use crate::sim::movement::foot_coordinate::foot_navigation_coordinate;
+use crate::sim::movement::foot_path::foot_can_reach_navigation_cell;
+use crate::sim::movement::ground_pose::set_object_height;
+use crate::sim::movement::ground_pose::set_object_z;
+use crate::sim::movement::walk_path::infantry_stop_driver;
+use crate::sim::overlay_grid::OverlayGrid;
+use crate::sim::pathfinding::PathGrid;
+use crate::sim::pathfinding::zone_map::ZoneGrid;
+use crate::sim::power_system::PowerStates;
+use crate::sim::rng::SimRng;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::slave_manager::slave_is_full;
+use crate::sim::teams::TeamRoster;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::trigger_runtime::TriggerRuntime;
+use crate::sim::vision::FogState;
+use crate::sim::world::FrameChannel;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::Simulation;
-use crate::sim::world::damage_consequences::DamageCommitReceipt;
+use crate::sim::world::WorldMap;
+use crate::sim::world::effective_shared_cell_dummy;
+use crate::sim::world::gated::DebugTools;
+use crate::sim::world::gated::LifecycleTestEvents;
+use crate::sim::world::leave_dead_body;
+use crate::sim::world::object_ai_post_movement_promote_one;
+pub(crate) use vera20k_sim_world::sim::movement::infantry_action_state::doing_owns_sequence;
 
-pub(crate) const DO_READY: i32 = 0;
-pub(crate) const DO_GUARD: i32 = 1;
+pub const DO_READY: i32 = 0;
+pub const DO_GUARD: i32 = 1;
 pub(crate) const DO_PRONE: i32 = 2;
-pub(crate) const DO_WALK: i32 = 3;
-pub(crate) const DO_DOWN: i32 = 5;
+pub const DO_WALK: i32 = 3;
+pub const DO_DOWN: i32 = 5;
 pub(crate) const DO_CRAWL: i32 = 6;
 pub(crate) const DO_UP: i32 = 7;
-pub(crate) const DO_IDLE1: i32 = 9;
-pub(crate) const DO_IDLE2: i32 = 0x0A;
+pub const DO_IDLE1: i32 = 9;
+pub const DO_IDLE2: i32 = 0x0A;
 pub(crate) const DO_TREAD: i32 = 0x10;
 pub(crate) const DO_SWIM: i32 = 0x11;
-pub(crate) const DO_HOVER: i32 = 0x17;
-pub(crate) const DO_FLY: i32 = 0x18;
-pub(crate) const DO_FIRE_FLY: i32 = 0x1A;
+/// `WetAttack`, action id 22: the sequence a swimming infantryman plays when
+/// he fires.
+pub(crate) const DO_WET_ATTACK: i32 = 0x16;
+/// YR's secondary weapon sequences, action ids 40 and 41. They are land
+/// sequences; a swimmer plays them only while
+/// `SecondaryFireSequenceLandOnly` resolves false.
+pub const DO_SECONDARY_FIRE: i32 = 0x28;
+pub const DO_SECONDARY_PRONE: i32 = 0x29;
+/// `InfantryClass::Do_Action @ 0x0051D6F0`: `DO_WALK` remaps to `DO_PANIC`
+/// once fear reaches this threshold.
+pub(crate) const PANIC_FEAR_THRESHOLD: u16 = 200;
+pub const DO_HOVER: i32 = 0x17;
+pub const DO_FLY: i32 = 0x18;
+pub const DO_FIRE_FLY: i32 = 0x1A;
 pub(crate) const DO_DEPLOY: i32 = 0x1B;
 pub(crate) const DO_DEPLOYED: i32 = 0x1C;
 pub(crate) const DO_DEPLOYED_IDLE: i32 = 0x1E;
@@ -59,26 +103,57 @@ pub(crate) const DO_CHEER: i32 = 0x20;
 pub(crate) const DO_PARADROP: i32 = 0x21;
 pub(crate) const DO_AIR_DEATH_START: i32 = 0x22;
 pub(crate) const DO_AIR_DEATH_FALLING: i32 = 0x23;
-pub(crate) const DO_AIR_DEATH_FINISH: i32 = 0x24;
+pub const DO_AIR_DEATH_FINISH: i32 = 0x24;
 pub(crate) const DO_PANIC: i32 = 0x25;
 pub(crate) const DO_CARRY: i32 = 0x27;
+/// Firestorm 2.0's Struggle (its DoType 20), VERA's action record 42.
+pub(crate) const DO_STRUGGLE: i32 = crate::rules::infantry_sequence::DO_STRUGGLE;
+
+/// `InfantryClass::Do_Action`'s water remap (`0x0051D7DE..0x0051D83D`), the
+/// block Phobos hooks at `0x51D7E0`: only the records listed here change, and
+/// native does not recheck the mapped record's count before admission.
+///
+/// Phobos' `InfantryClass_DoAction_Water` adds `SecondaryFire` /
+/// `SecondaryProne` to the `WetAttack` target while
+/// `SecondaryFireSequenceLandOnly` resolves true (its default), so a swimming
+/// man fires his secondary weapon with the water sequence; `false` keeps
+/// Yuri's Revenge's own behaviour of playing the land sequence above water.
+/// The same hook's `OnlyUseLandSequences` early-out is a separate residual.
+pub(crate) fn remap_water_action(
+    requested: i32,
+    npatch_fixes: bool,
+    secondary_fire_sequence_land_only: bool,
+) -> i32 {
+    match requested {
+        0 | 2 => DO_TREAD,
+        // NPatch (NPExt item 69, #2983): the native table leaves Down out of
+        // the water remap, so a hero on water lies down. NPatch remaps it to
+        // Tread like Walk/Stop.
+        DO_DOWN if npatch_fixes => DO_TREAD,
+        3 | 6 => DO_SWIM,
+        9 => 18,
+        10 => 19,
+        11 => 20,
+        12 => 21,
+        4 | 8 => DO_WET_ATTACK,
+        DO_SECONDARY_FIRE | DO_SECONDARY_PRONE if secondary_fire_sequence_land_only => {
+            DO_WET_ATTACK
+        }
+        other => other,
+    }
+}
 
 /// `InfantryClass::IsInDeathSequence @ 0x00522CB0`: Die1..5, WetDie1/2 and the
 /// three AirDeath actions. Assign_Target refuses such an infantryman as a
 /// target (`0x006FCF2D`), and its AI keeps Health 0 in them (`0x0051BC5E`).
-pub(crate) fn in_death_sequence(doing: i32) -> bool {
+pub fn in_death_sequence(doing: i32) -> bool {
     matches!(doing, 0x0B..=0x0F | 0x14 | 0x15 | 0x22..=0x24)
-}
-
-/// Infantry's Doing/Stage owns its pose and completion for every locomotor.
-pub(crate) fn doing_owns_sequence(entity: &GameEntity) -> bool {
-    entity.category() == EntityCategory::Infantry
 }
 
 /// The native Infantry locomotor-class test, independent of which families
 /// have migrated their presentation to Doing/Stage.
 pub(crate) fn uses_jumpjet_locomotor(entity: &GameEntity) -> bool {
-    entity.category() == EntityCategory::Infantry
+    entity.category().is_infantry()
         && entity
             .locomotor
             .as_ref()
@@ -109,7 +184,14 @@ pub(crate) fn takes_default_arm(action: i32) -> bool {
     )
 }
 
-fn is_prone(entity: &GameEntity) -> bool {
+/// Whether [`Simulation::infantry_sequencer`] ends completed `action` in
+/// the default arm: [`takes_default_arm`], but for Firestorm 2.0's
+/// Struggle, which ends in its own arm (`0x004D8A92`).
+pub(crate) fn sequencer_takes_default_arm(action: i32) -> bool {
+    action != DO_STRUGGLE && takes_default_arm(action)
+}
+
+pub(crate) fn is_prone(entity: &GameEntity) -> bool {
     entity
         .infantry
         .as_ref()
@@ -120,331 +202,824 @@ fn deploy_action(doing: i32) -> bool {
     (DO_DEPLOY..=DO_DEPLOYED_IDLE).contains(&doing)
 }
 
+/// Infantry virtual388 at522C00. Its argument bypasses CanCheer522BC0,
+/// not DoAction's interruption gate: both paths call51D6F0(32,0,0).
+/// House50C8C0 passes0; SlaveManager6B0BD1 passes1. GetMission5B3040
+/// reads the current selector, falling back to the queued selector.
+/// Steam gamemd; tools/spatial_oracle/infantry_action_callback
+/// --cheer records admission, retained Doing/Stage and RNG boundaries.
+pub(crate) fn infantry_cheer(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    object_placement_scope_depth: u32,
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &mut crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    zone_grid: Option<&ZoneGrid>,
+    path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    shared_cell_dummy: &SharedCellDummy,
+    overlays: Option<&OverlayGrid>,
+    ares_firestorm: &FirestormHouses,
+    triggers: &TriggerRuntime,
+    id: u64,
+    bypass_admission: bool,
+    rules: &RuleSet,
+) {
+    let Some((actor, hot)) = substrate.entities.get_with_hot(id) else {
+        return;
+    };
+    let Some(infantry) = actor.mission_leaf.as_infantry() else {
+        return; // Other Techno classes' virtual388 is the no-op receiver.
+    };
+    if !bypass_admission
+        && (!matches!(hot.mission().effective().raw(), 5 | 11)
+            || !matches!(infantry.doing(), DO_READY | DO_IDLE1 | DO_IDLE2 | DO_CHEER))
+    {
+        return;
+    }
+    if let Err(cause) = infantry_do_action(
+        playfield_bounds,
+        playfield_size_height,
+        object_placement_scope_depth,
+        substrate,
+        interner,
+        terrain_objects,
+        session,
+        debug_tools,
+        rng,
+        fog,
+        alliances,
+        lifecycle_test_events,
+        sounds,
+        teams,
+        houses,
+        zone_grid,
+        path_grid_slot,
+        resolved_terrain,
+        shared_cell_dummy,
+        overlays,
+        ares_firestorm,
+        triggers,
+        id,
+        DO_CHEER,
+        false,
+        rules,
+    ) {
+        log::debug!("infantry {id} Cheer: {cause}");
+    }
+}
+
+/// gamemd.exe InfantryClass::PlayIdleAnim521C60 (Foot virtual520).
+/// Argument1 requests Idle2; every other value requests Idle1, with
+/// force0/random-stage0. Do_Action owns admission and the retained clock.
+/// Unit/Aircraft inherit the empty Foot41C120 receiver. No idle-action
+/// timer rearm or VoiceComment selection belongs to this receiver.
+pub fn foot_play_idle_animation(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    object_placement_scope_depth: u32,
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &mut crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    map: &WorldMap,
+    ares_firestorm: &FirestormHouses,
+    triggers: &TriggerRuntime,
+    id: u64,
+    variant: i32,
+    rules: &RuleSet,
+) {
+    if !substrate
+        .entities
+        .get(id)
+        .is_some_and(|actor| actor.category().is_infantry())
+    {
+        return;
+    }
+    let action = if variant == 1 { DO_IDLE2 } else { DO_IDLE1 };
+    let answer = infantry_do_action(
+        playfield_bounds,
+        playfield_size_height,
+        object_placement_scope_depth,
+        &mut *substrate,
+        &mut *interner,
+        terrain_objects,
+        session,
+        debug_tools,
+        &mut *rng,
+        fog,
+        alliances,
+        &mut *lifecycle_test_events,
+        &mut *sounds,
+        teams,
+        houses,
+        map.zone_grid.as_ref(),
+        &map.path_grid,
+        &map.resolved_terrain,
+        &map.shared_cell_dummy,
+        map.overlay_grid.as_ref(),
+        ares_firestorm,
+        triggers,
+        id,
+        action,
+        false,
+        rules,
+    );
+    if let Err(cause) = answer {
+        log::debug!("infantry {id} PlayIdleAnim: {cause}");
+    }
+}
+
 impl Simulation {
-    /// Infantry virtual388 at522C00. Its argument bypasses CanCheer522BC0,
-    /// not DoAction's interruption gate: both paths call51D6F0(32,0,0).
-    /// House50C8C0 passes0; SlaveManager6B0BD1 passes1. GetMission5B3040
-    /// reads the current selector, falling back to the queued selector.
-    /// Steam gamemd; tools/spatial_oracle/infantry_action_callback
-    /// --cheer records admission, retained Doing/Stage and RNG boundaries.
-    pub(crate) fn infantry_cheer(
-        &mut self,
-        id: u64,
-        bypass_admission: bool,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) {
-        let Some(actor) = self.substrate.entities.get(id) else {
-            return;
-        };
-        let Some(infantry) = actor.mission_leaf.as_infantry() else {
-            return; // Other Techno classes' virtual388 is the no-op receiver.
-        };
-        if !bypass_admission
-            && (!matches!(actor.mission.effective().raw(), 5 | 11)
-                || !matches!(infantry.doing(), DO_READY | DO_IDLE1 | DO_IDLE2 | DO_CHEER))
-        {
-            return;
-        }
-        if let Err(cause) = self.infantry_do_action(id, DO_CHEER, false, rules, effects) {
-            log::debug!("infantry {id} Cheer: {cause}");
-        }
-    }
-
-    /// gamemd.exe InfantryClass::PlayIdleAnim521C60 (Foot virtual520).
-    /// Argument1 requests Idle2; every other value requests Idle1, with
-    /// force0/random-stage0. Do_Action owns admission and the retained clock.
-    /// Unit/Aircraft inherit the empty Foot41C120 receiver. No idle-action
-    /// timer rearm or VoiceComment selection belongs to this receiver.
-    pub(crate) fn foot_play_idle_animation(
-        &mut self,
-        id: u64,
-        variant: i32,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) {
-        if !self
-            .substrate
-            .entities
-            .get(id)
-            .is_some_and(|actor| actor.category() == EntityCategory::Infantry)
-        {
-            return;
-        }
-        let action = if variant == 1 { DO_IDLE2 } else { DO_IDLE1 };
-        if let Err(cause) = self.infantry_do_action(id, action, false, rules, effects) {
-            log::debug!("infantry {id} PlayIdleAnim: {cause}");
-        }
-    }
-
     /// `InfantryClass::Do_Action` 0x0051D6F0 for `requested` with the
     /// caller's `force` and a random-frame argument 0, as the class's own
-    /// receivers request it. Answers whether the action was accepted.
-    pub(crate) fn infantry_do_action(
+    /// receivers request it. Answers whether the action was accepted. Out
+    /// of line: the applier's
+    /// [`CallFollowUp::PendingDeploy`](crate::sim::world::CallFollowUp::PendingDeploy)
+    /// arm calls it, whose frame the 2 MB Tag chain test bounds in
+    /// unoptimized builds.
+    #[inline(never)]
+    pub fn infantry_do_action(
         &mut self,
         id: u64,
         requested: i32,
         force: bool,
         rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
     ) -> Result<bool, String> {
-        let actor = self
-            .substrate
-            .entities
-            .get(id)
-            .ok_or("retired Do_Action receiver")?;
-        let facts = DoActionType::of(&self.interner, actor.type_ref(), rules)
-            .ok_or("Do_Action requires the Infantry type")?;
-        self.apply_infantry_do_action(id, requested, force, &facts, rules, effects)
-    }
-
-    /// `InfantryClass::Do_Action` 0x0051D6F0 with a random-frame argument 0.
-    ///
-    /// In order:
-    /// - The requested action's record must have frames (`0x0051D70F`, Type
-    ///   `+0xE3C`).
-    /// - A falling paradropper keeps its Paradrop (`0x0051D722..0x0051D733`).
-    /// - A full slave's Walk becomes Carry (`0x0051D739..0x0051D773`),
-    ///   before water, air and fear remaps.
-    /// - Down needs `Crawls=` (`0x0051D77A..0x0051D78D`).
-    /// - Water remap: an AmphibiousDestroyer type on a Water or Beach cell off
-    ///   a bridge (`0x0051D793..0x0051D8B8`) remaps the raw action. It reads
-    ///   the physical cell even on a bridge, requests a transition sound
-    ///   against the old `+0x6E8`, then stores the new water state before
-    ///   unchanged/noninterruptible admission. The constructor's sentinel2
-    ///   requests no sound on the first transition.
-    /// - Airborne remap: Ready becomes Hover (`0x0051D8BF..0x0051D8EE`) while
-    ///   high flying (vtable `+0x54`), off a bridge, when the type's Hover
-    ///   record starts past frame 0.
-    /// - Walk becomes Panic at fear 200 (`0x0051D8F5..0x0051D906`).
-    /// - Then admission ([`do_action_admits`]), the Doing write
-    ///   (`0x0051D9D2`), at Health exactly 0 the re-entry into Stop_Driver
-    ///   (`0x0051DA96`), and
-    ///   the prone byte: Down lies down, Up and Deploy stand up
-    ///   (`0x0051DAA7..0x0051DAC8`).
-    ///
-    /// Not represented:
-    /// - the random first stage a caller's third argument asks for
-    ///   (`0x0051DA4A..0x0051DA84`, a Scenario draw): the crash latch, the
-    ///   impact notice, the AirDeath arm and the idle fidgets pass 0, and the
-    ///   native corpora's restarted stages show it for the other callers VERA
-    ///   ports.
-    ///
-    /// Every accepted action restarts the shared native stage and timer.
-    pub(super) fn apply_infantry_do_action(
-        &mut self,
-        id: u64,
-        requested: i32,
-        force: bool,
-        facts: &DoActionType,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) -> Result<bool, String> {
-        //51D701: -1 returns before the type record or water-state reads.
-        if requested == -1 {
-            return Ok(false);
-        }
-        if action_record(requested).is_none() {
-            return Err(format!(
-                "Do_Action request {requested} has no native action record"
-            ));
-        }
-        // Raw WetDie20/21 and Guard1 have native records even though the
-        // presentation vocabulary has no corresponding SequenceKind.
-        let kind = action_kind(requested);
-        let sequences = rules.animation_sequence_by_handle(facts.handle);
-        // The type's native records (Type `+0xE3C`), signed as the reader
-        // stores them; a type without them answers from its draw layout.
-        let record = |action: i32| sequences.and_then(|set| set.infantry_action(action));
-        //0x51D70F: a zero requested-sequence count refuses before any state.
-        let has_sequence = match record(requested) {
-            Some(record) => record.frames_per_facing != 0,
-            None => kind
-                .and_then(|kind| sequences.and_then(|set| set.get(&kind)))
-                .is_some_and(|sequence| sequence.frame_count != 0),
-        };
-        if !has_sequence {
-            return Ok(false);
-        }
-        let actor = self
-            .substrate
-            .entities
-            .get(id)
-            .ok_or("retired Do_Action receiver")?;
-        let current = actor
-            .mission_leaf
-            .as_infantry()
-            .ok_or("Do_Action requires Infantry Doing")?
-            .doing();
-        let on_bridge = actor.on_bridge();
-        if current == DO_PARADROP && actor.is_falling_down() {
-            return Ok(false);
-        }
-        if requested == DO_DOWN && !facts.crawls {
-            return Ok(false);
-        }
-        // Steam gamemd51D739..51D773: SlaveOwner, nonzero Storage and
-        //Tiberium_Load exactly1 remap Walk before the later water/fear arms.
-        //The original requested sequence was checked above; do not recheck
-        //Carry's count after remapping. The slave owner retains the only cargo.
-        let mut requested = if requested == DO_WALK
-            && actor.seldom.slave.owner().is_some()
-            && self.slave_is_full(id, rules)
-        {
-            DO_CARRY
-        } else {
-            requested
-        };
-        if facts.movement_zone == MovementZone::AmphibiousDestroyer {
-            //51D7B0: virtual+1B8 is Abstract41BEA0, signed physical XYZ/256
-            // packed to two WORDs. Map5657A0 retains one canonical Cell,
-            // including Dummy land/type and stamping on an off-map lookup.
-            let physical = super::ground_pose::position_world_coord(&actor.position);
-            let packed = ((physical.x / 256) as i16, (physical.y / 256) as i16);
-            let land = if let Some(terrain) = self.resolved_terrain.as_ref() {
-                let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-                cells.land_type(cells.lookup(packed))
-            } else {
-                let dummy = self.effective_shared_cell_dummy();
-                dummy.stamp_coord(i32::from(packed.0), i32::from(packed.1));
-                dummy.land_type()
-            };
-            let on_land = !matches!(land, 2 | 6) || on_bridge;
-            if !on_land {
-                //51D7DE..51D83D: only these requested records remap. Native
-                // does not recheck the mapped record's count before admission.
-                requested = match requested {
-                    0 | 2 => DO_TREAD,
-                    3 | 6 => DO_SWIM,
-                    9 => 18,
-                    10 => 19,
-                    11 => 20,
-                    12 => 21,
-                    4 | 8 => 22,
-                    other => other,
-                };
-            }
-            let old_water_state = actor.mission_leaf.as_infantry().unwrap().water_state();
-            let object = rules.object_by_handle(facts.handle);
-            let sound_id = match (old_water_state, on_land) {
-                (0, true) => object.leave_water_sound.as_ref(),
-                (1, false) => object.enter_water_sound.as_ref(),
-                _ => None,
-            };
-            if let Some(sound_id) = sound_id {
-                //51D842..51D8B3: PlayAt7509E0 uses Location and context0.
-                // Queue the original request before the6E8 store/admission;
-                // the app's audio gate and playback own audible output.
-                self.sound_events
-                    .emit(crate::sim::world::SimSoundEvent::voc_at_location(
-                        rules.sound_name(sound_id),
-                        actor,
-                        self.resolved_terrain.as_ref(),
-                    ));
-            }
-            //51D8B8 precedes both unchanged and interruptibility refusals.
-            // Every other MovementZone retains its constructor/load state.
-            self.substrate
-                .entities
-                .get_mut(id)
-                .unwrap()
-                .mission_leaf
-                .set_infantry_water_state(on_land);
-        }
-        let actor = self
-            .substrate
-            .entities
-            .get(id)
-            .ok_or("retired Do_Action receiver")?;
-        //0x51D8E0: the Hover record's start frame, signed.
-        let hover_frames = match record(DO_HOVER) {
-            Some(record) => record.start_frame > 0,
-            None => sequences
-                .and_then(|set| set.get(&crate::sim::animation::SequenceKind::Hover))
-                .is_some_and(|sequence| sequence.start_frame > 0),
-        };
-        if requested == DO_READY
-            && crate::sim::movement::air_movement::is_high_flying(
-                actor,
-                self.resolved_terrain.as_ref(),
-                Some((rules, &self.interner)),
-            )
-            && !on_bridge
-            && hover_frames
-        {
-            requested = DO_HOVER;
-        }
-        let fear = actor
-            .infantry
-            .as_ref()
-            .map_or(0, |infantry| infantry.fear_level());
-        if requested == DO_WALK && fear >= 200 {
-            requested = DO_PANIC;
-        }
-        if !do_action_admits(current, requested, force) {
-            return Ok(false);
-        }
-        //51D9CF..51DA44: rate is the original action-table byte, with
-        // SpeedNormalize only for these six actions. Capture it at restart;
-        // a later speed change does not retime the retained countdown.
-        let mut rate = i32::from(
-            action_record(requested)
-                .ok_or("Do_Action has no native action record")?
-                .frame_delay,
-        );
-        if matches!(requested, 9 | 10 | 18 | 19 | 23 | 32) {
-            rate = self.session.game_options().speed_normalize(rate);
-        }
-        //51D939/51D981: the admitted Deploy/Undeploy sound observes the
-        // previous Doing and Stage. Refused actions do not emit this cue.
-        let previous_sound_count = self.sound_events.len();
-        Self::emit_deploy_action_sound(
+        infantry_do_action(
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            self.object_placement_scope_depth(),
+            &mut self.substrate,
             &mut self.interner,
-            &self.substrate,
-            self.resolved_terrain.as_ref(),
+            &self.terrain_objects,
+            &self.session,
+            &self.debug_tools,
+            &mut self.scenario_rng,
+            &self.fog,
+            &self.house_alliances,
+            &mut self.lifecycle_test_events,
             &mut self.sound_events,
+            &*self.team_script_vm,
+            &self.houses,
+            self.map.zone_grid.as_ref(),
+            &self.map.path_grid,
+            &self.map.resolved_terrain,
+            &self.map.shared_cell_dummy,
+            self.map.overlay_grid.as_ref(),
+            &self.ares_firestorm,
+            &self.trigger_runtime,
             id,
             requested,
+            force,
             rules,
-        )?;
-        if self.sound_events.len() != previous_sound_count {
-            // DoAction51D94F..51D9CA submits PlayAt before the Doing store.
-            effects.flush_sound(self, rules);
+        )
+    }
+}
+
+/// `InfantryClass::Do_Action` 0x0051D6F0 for `requested` with the
+/// caller's `force` and a random-frame argument 0, as the class's own
+/// receivers request it. Answers whether the action was accepted.
+pub fn infantry_do_action(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    object_placement_scope_depth: u32,
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &mut crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    zone_grid: Option<&ZoneGrid>,
+    path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    shared_cell_dummy: &SharedCellDummy,
+    overlays: Option<&OverlayGrid>,
+    ares_firestorm: &FirestormHouses,
+    triggers: &TriggerRuntime,
+    id: u64,
+    requested: i32,
+    force: bool,
+    rules: &RuleSet,
+) -> Result<bool, String> {
+    infantry_do_action_from(
+        playfield_bounds,
+        playfield_size_height,
+        object_placement_scope_depth,
+        substrate,
+        interner,
+        terrain_objects,
+        session,
+        debug_tools,
+        rng,
+        fog,
+        alliances,
+        lifecycle_test_events,
+        sounds,
+        teams,
+        houses,
+        zone_grid,
+        path_grid_slot,
+        resolved_terrain,
+        shared_cell_dummy,
+        overlays,
+        ares_firestorm,
+        triggers,
+        id,
+        requested,
+        force,
+        false,
+        rules,
+    )
+}
+
+/// `InfantryClass::Do_Action` 0x0051D6F0 with the random-frame argument
+/// 1: an accepted action starts at a random stage. Firestorm 2.0's web
+/// (`InfantryClass::Take_Damage` `0x004D2465..0x004D2493`) asks Struggle
+/// this way.
+pub(crate) fn infantry_do_action_random_start(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    object_placement_scope_depth: u32,
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &mut crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    zone_grid: Option<&ZoneGrid>,
+    path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    shared_cell_dummy: &SharedCellDummy,
+    overlays: Option<&OverlayGrid>,
+    ares_firestorm: &FirestormHouses,
+    triggers: &TriggerRuntime,
+    id: u64,
+    requested: i32,
+    force: bool,
+    rules: &RuleSet,
+) -> Result<bool, String> {
+    infantry_do_action_from(
+        playfield_bounds,
+        playfield_size_height,
+        object_placement_scope_depth,
+        substrate,
+        interner,
+        terrain_objects,
+        session,
+        debug_tools,
+        rng,
+        fog,
+        alliances,
+        lifecycle_test_events,
+        sounds,
+        teams,
+        houses,
+        zone_grid,
+        path_grid_slot,
+        resolved_terrain,
+        shared_cell_dummy,
+        overlays,
+        ares_firestorm,
+        triggers,
+        id,
+        requested,
+        force,
+        true,
+        rules,
+    )
+}
+
+fn infantry_do_action_from(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    object_placement_scope_depth: u32,
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &mut crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    zone_grid: Option<&ZoneGrid>,
+    path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    shared_cell_dummy: &SharedCellDummy,
+    overlays: Option<&OverlayGrid>,
+    ares_firestorm: &FirestormHouses,
+    triggers: &TriggerRuntime,
+    id: u64,
+    requested: i32,
+    force: bool,
+    random_start: bool,
+    rules: &RuleSet,
+) -> Result<bool, String> {
+    let actor = substrate
+        .entities
+        .get(id)
+        .ok_or("retired Do_Action receiver")?;
+    let facts = DoActionType::of(&*interner, actor.type_ref(), rules)
+        .ok_or("Do_Action requires the Infantry type")?;
+    apply_infantry_do_action(
+        playfield_bounds,
+        playfield_size_height,
+        object_placement_scope_depth,
+        substrate,
+        interner,
+        terrain_objects,
+        session,
+        debug_tools,
+        rng,
+        fog,
+        alliances,
+        lifecycle_test_events,
+        sounds,
+        teams,
+        houses,
+        zone_grid,
+        path_grid_slot,
+        resolved_terrain,
+        shared_cell_dummy,
+        overlays,
+        ares_firestorm,
+        triggers,
+        id,
+        requested,
+        force,
+        random_start,
+        &facts,
+        rules,
+    )
+}
+
+/// Prefer the action's own entry. Older draw layouts can supply frame
+/// counts for the actions that have a draw sequence.
+fn sequence_frames(
+    sequences: Option<&crate::rules::animation_sequence::SequenceSet>,
+    action: i32,
+) -> i32 {
+    match sequences.and_then(|set| set.infantry_action(action)) {
+        Some(record) => record.frames_per_facing,
+        None => action_kind(action)
+            .and_then(|kind| sequences.and_then(|set| set.get(&kind)))
+            .map_or(0, |sequence| i32::from(sequence.frame_count)),
+    }
+}
+
+/// A missing initial action can enter the normal default sequence right
+/// away. Webs hold living actors even after their last frame.
+pub(crate) fn sequence_complete(
+    sequences: Option<&crate::rules::animation_sequence::SequenceSet>,
+    doing: i32,
+    stage: i32,
+    webbed: bool,
+) -> bool {
+    (doing == -1 || stage >= sequence_frames(sequences, doing))
+        && !(webbed && !in_death_sequence(doing))
+}
+
+/// Whether the Hover record starts past frame 0, signed (`0x0051D8E0`),
+/// which an airborne Ready needs to become Hover.
+fn hover_starts_past_zero(
+    sequences: Option<&crate::rules::animation_sequence::SequenceSet>,
+) -> bool {
+    match sequences.and_then(|set| set.infantry_action(DO_HOVER)) {
+        Some(record) => record.start_frame > 0,
+        None => sequences
+            .and_then(|set| set.get(&crate::sim::animation::SequenceKind::Hover))
+            .is_some_and(|sequence| sequence.start_frame > 0),
+    }
+}
+
+/// Admission before remapping for cargo, water, flight or panic.
+fn can_leave_action(
+    actor: &GameEntity,
+    current: i32,
+    requested: i32,
+    crawls: bool,
+    ra2: bool,
+) -> bool {
+    !(current == DO_PARADROP && actor.is_falling_down()) && (requested != DO_DOWN || crawls || ra2)
+}
+
+fn resolved_action(
+    mut requested: i32,
+    on_bridge: bool,
+    sequences: Option<&crate::rules::animation_sequence::SequenceSet>,
+    fear: u16,
+    high_flying: impl FnOnce() -> bool,
+) -> i32 {
+    if requested == DO_READY && high_flying() && !on_bridge && hover_starts_past_zero(sequences) {
+        requested = DO_HOVER;
+    }
+    if requested == DO_WALK && fear >= PANIC_FEAR_THRESHOLD {
+        requested = DO_PANIC;
+    }
+    requested
+}
+
+fn action_rate(action: i32, options: &crate::sim::game_options::GameOptions) -> Option<i32> {
+    let delay = i32::from(action_record(action)?.frame_delay);
+    Some(if matches!(action, 9 | 10 | 18 | 19 | 23 | 32) {
+        options.speed_normalize(delay)
+    } else {
+        delay
+    })
+}
+
+/// A worker can discard a refused request. Changes to water state or a
+/// slave's load need a live visit even if the resulting action is refused.
+#[derive(Clone, Copy)]
+pub(crate) struct ActionInput<'a> {
+    pub actor: &'a GameEntity,
+    pub on_bridge: bool,
+    pub sequences: Option<&'a crate::rules::animation_sequence::SequenceSet>,
+    pub movement_zone: MovementZone,
+    pub crawls: bool,
+    pub ra2: bool,
+    pub fear: u16,
+}
+
+impl ActionInput<'_> {
+    fn choice(
+        self,
+        current: i32,
+        requested: i32,
+        force: bool,
+        high_flying: impl FnOnce() -> bool,
+    ) -> Option<Option<i32>> {
+        if requested == -1 {
+            return Some(None);
         }
-        let actor = self
-            .substrate
-            .entities
-            .get_mut(id)
-            .ok_or("retired Do_Action receiver")?;
-        actor
-            .mission_leaf
-            .set_infantry_doing_verified(requested)
-            .map_err(|error| format!("Do_Action wrote an invalid Doing: {error:?}"))?;
-        //51D9D2..51DA44: every accepted class action writes Doing and
-        // restarts its stage. The sequencer and draw share this exact state.
-        actor.restart_native_stage(0, self.session.binary_frame() as i32, rate);
-        // `0x0051DA96..0x0051DAA1`: an accepted action at Health exactly 0
-        // re-enters Stop_Driver, whose own Do_Action finds the action it
-        // just wrote. The Can_Enter_Cell it runs reads no overlay here.
-        if actor.health.current() == 0
-            && let Err(cause) =
-                self.infantry_stop_driver(id, rules, Some(rules.overlay_registry()), effects)
+        action_record(requested)?;
+        if sequence_frames(self.sequences, requested) == 0
+            || !can_leave_action(self.actor, current, requested, self.crawls, self.ra2)
         {
-            log::debug!("infantry {id} Do_Action Stop_Driver: {cause}");
+            return Some(None);
         }
-        let Some(actor) = self.substrate.entities.get_mut(id) else {
-            return Ok(true);
-        };
-        if let Some(infantry) = actor.infantry.as_mut() {
-            match requested {
-                DO_DOWN => infantry.lie_down(),
-                DO_UP | DO_DEPLOY => infantry.stand_up(),
-                _ => {}
-            }
+        if (requested == DO_WALK && self.actor.seldom.slave.owner().is_some())
+            || self.movement_zone == MovementZone::AmphibiousDestroyer
+        {
+            return None;
         }
-        Ok(true)
+        let action = resolved_action(
+            requested,
+            self.on_bridge,
+            self.sequences,
+            self.fear,
+            high_flying,
+        );
+        Some(do_action_admits(current, action, force).then_some(action))
     }
 
+    /// The local result holds the action and its frame delay. An outer
+    /// None means the request needs posture, sound or driver work.
+    pub(crate) fn plan(
+        self,
+        current: i32,
+        requested: i32,
+        force: bool,
+        health: crate::sim::combat::Health,
+        options: &crate::sim::game_options::GameOptions,
+        high_flying: impl FnOnce() -> bool,
+    ) -> Option<Option<(i32, i32)>> {
+        let Some(action) = self.choice(current, requested, force, high_flying)? else {
+            return Some(None);
+        };
+        if health.current() == 0 || matches!(action, DO_DOWN | DO_UP | DO_DEPLOY | DO_UNDEPLOY) {
+            return None;
+        }
+        Some(Some((action, action_rate(action, options)?)))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn forced_do_action_refused(
+    actor: &GameEntity,
+    on_bridge: bool,
+    sequences: Option<&crate::rules::animation_sequence::SequenceSet>,
+    movement_zone: MovementZone,
+    crawls: bool,
+    ra2: bool,
+    fear: u16,
+    high_flying: impl FnOnce() -> bool,
+    requested: i32,
+) -> Option<bool> {
+    let current = actor.mission_leaf.as_infantry()?.doing();
+    ActionInput {
+        actor,
+        on_bridge,
+        sequences,
+        movement_zone,
+        crawls,
+        ra2,
+        fear,
+    }
+    .choice(current, requested, true, high_flying)
+    .map(|action| action.is_none())
+}
+
+/// `InfantryClass::Do_Action` 0x0051D6F0.
+///
+/// In order:
+/// - The requested action's record must have frames (`0x0051D70F`, Type
+///   `+0xE3C`).
+/// - A falling paradropper keeps its Paradrop (`0x0051D722..0x0051D733`).
+/// - A full slave's Walk becomes Carry (`0x0051D739..0x0051D773`),
+///   before water, air and fear remaps.
+/// - Down needs `Crawls=` (`0x0051D77A..0x0051D78D`) in YR mode; RA2's
+///   `Do_Action` (game.exe `0x00504740`) has no such test.
+/// - Water remap: an AmphibiousDestroyer type on a Water or Beach cell off
+///   a bridge (`0x0051D793..0x0051D8B8`) remaps the raw action. It reads
+///   the physical cell even on a bridge, requests a transition sound
+///   against the old `+0x6E8`, then stores the new water state before
+///   unchanged/noninterruptible admission. The constructor's sentinel2
+///   requests no sound on the first transition.
+/// - Airborne remap: Ready becomes Hover (`0x0051D8BF..0x0051D8EE`) while
+///   high flying (vtable `+0x54`), off a bridge, when the type's Hover
+///   record starts past frame 0.
+/// - Walk becomes Panic at fear 200 (`0x0051D8F5..0x0051D906`).
+/// - Then admission ([`do_action_admits`]), the Doing write
+///   (`0x0051D9D2`), at Health exactly 0 the re-entry into Stop_Driver
+///   (`0x0051DA96`), and
+///   the prone byte: Down lies down, Up and Deploy stand up
+///   (`0x0051DAA7..0x0051DAC8`).
+///
+/// Every accepted action restarts the shared native stage and timer.
+/// With `random_start` (the third argument) the stage starts at a
+/// Scenario draw in `0..count` of the action's record (`0x0051DA4A..
+/// 0x0051DA84`, at least one frame); otherwise at 0. Only Firestorm's
+/// web passes it; gamemd's own callers that VERA ports pass 0.
+/// Residual: Firestorm 2.0's Do_Action draws this from the generator at
+/// `0x0074BE20` (`0x004D6643..0x004D6673`), not Scenario; this one port
+/// keeps gamemd's Scenario draw.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_infantry_do_action(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    object_placement_scope_depth: u32,
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &mut crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    zone_grid: Option<&ZoneGrid>,
+    path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    shared_cell_dummy: &SharedCellDummy,
+    overlays: Option<&OverlayGrid>,
+    ares_firestorm: &FirestormHouses,
+    triggers: &TriggerRuntime,
+    id: u64,
+    requested: i32,
+    force: bool,
+    random_start: bool,
+    facts: &DoActionType,
+    rules: &RuleSet,
+) -> Result<bool, String> {
+    //51D701: -1 returns before the type record or water-state reads.
+    if requested == -1 {
+        return Ok(false);
+    }
+    if action_record(requested).is_none() {
+        return Err(format!(
+            "Do_Action request {requested} has no native action record"
+        ));
+    }
+    let sequences = rules.animation_sequence_by_handle(facts.handle);
+    // The type's native records (Type `+0xE3C`), signed as the reader
+    // stores them; a type without them answers from its draw layout.
+    //0x51D70F: a zero requested-sequence count refuses before any state.
+    if sequence_frames(sequences, requested) == 0 {
+        return Ok(false);
+    }
+    let (actor, status) = substrate
+        .entities
+        .get_with_status(id)
+        .ok_or("retired Do_Action receiver")?;
+    let current = actor
+        .mission_leaf
+        .as_infantry()
+        .ok_or("Do_Action requires Infantry Doing")?
+        .doing();
+    let on_bridge = status.on_bridge();
+    if !can_leave_action(actor, current, requested, facts.crawls, rules.ra2()) {
+        return Ok(false);
+    }
+    let mut requested = if requested == DO_WALK
+        && actor.seldom.slave.owner().is_some()
+        && slave_is_full(substrate, &*interner, id, rules)
+    {
+        DO_CARRY
+    } else {
+        requested
+    };
+    if facts.movement_zone == MovementZone::AmphibiousDestroyer {
+        //51D7B0: virtual+1B8 is Abstract41BEA0, signed physical XYZ/256
+        // packed to two WORDs. Map5657A0 retains one canonical Cell,
+        // including Dummy land/type and stamping on an off-map lookup.
+        let physical = super::ground_pose::position_world_coord(&actor.position);
+        let packed = ((physical.x / 256) as i16, (physical.y / 256) as i16);
+        let land = if let Some(terrain) = resolved_terrain.as_ref() {
+            let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
+            cells.land_type(cells.lookup(packed))
+        } else {
+            let dummy = effective_shared_cell_dummy(resolved_terrain.as_ref(), shared_cell_dummy);
+            dummy.stamp_coord(i32::from(packed.0), i32::from(packed.1));
+            dummy.land_type()
+        };
+        let on_land = !matches!(land, 2 | 6) || on_bridge;
+        if !on_land {
+            let land_only =
+                rules.secondary_fire_sequence_land_only_for(rules.object_by_handle(facts.handle));
+            requested = remap_water_action(requested, rules.npatch_fixes(), land_only);
+        }
+        let old_water_state = actor.mission_leaf.as_infantry().unwrap().water_state();
+        let object = rules.object_by_handle(facts.handle);
+        let sound_id = match (old_water_state, on_land) {
+            (0, true) => object.leave_water_sound.as_ref(),
+            (1, false) => object.enter_water_sound.as_ref(),
+            _ => None,
+        };
+        if let Some(sound_id) = sound_id {
+            //51D842..51D8B3: PlayAt7509E0 uses Location and context0.
+            // Queue the original request before the6E8 store/admission;
+            // the app's audio gate and playback own audible output.
+            sounds.emit(crate::sim::world::SimSoundEvent::voc_at_location(
+                rules.sound_name(sound_id),
+                actor,
+                substrate.entities.on_bridge(id),
+                resolved_terrain.as_ref(),
+            ));
+        }
+        //51D8B8 precedes both unchanged and interruptibility refusals.
+        // Every other MovementZone retains its constructor/load state.
+        substrate
+            .entities
+            .get_mut(id)
+            .unwrap()
+            .mission_leaf
+            .set_infantry_water_state(on_land);
+    }
+    let (actor, status) = substrate
+        .entities
+        .get_with_status(id)
+        .ok_or("retired Do_Action receiver")?;
+    let fear = actor
+        .infantry
+        .as_ref()
+        .map_or(0, |infantry| infantry.fear_level());
+    let requested = resolved_action(requested, on_bridge, sequences, fear, || {
+        crate::sim::movement::air_movement::is_high_flying(
+            actor,
+            status,
+            resolved_terrain.as_ref(),
+            Some((rules, &*interner)),
+        )
+    });
+    if !do_action_admits(current, requested, force) {
+        return Ok(false);
+    }
+    let rate = action_rate(requested, session.game_options())
+        .ok_or("Do_Action has no native action record")?;
+    Simulation::emit_deploy_action_sound(
+        &mut *interner,
+        &*substrate,
+        resolved_terrain.as_ref(),
+        &mut *sounds,
+        id,
+        requested,
+        rules,
+    )?;
+    //51DA4A..51DA84: the random first stage reads the stored action's
+    // signed count (Type+0xE3C record +4), at least 1, and draws once
+    // from Scenario+0x218 (no draw for a single frame).
+    let first_stage = if random_start {
+        let count = sequence_frames(sequences, requested);
+        rng.next_range_i32_inclusive(0, count.max(1) - 1)
+    } else {
+        0
+    };
+    let (actor, mut hot) = substrate
+        .entities
+        .hot_slot_mut(id)
+        .ok_or("retired Do_Action receiver")?;
+    actor
+        .mission_leaf
+        .set_infantry_doing_verified(requested)
+        .map_err(|error| format!("Do_Action wrote an invalid Doing: {error:?}"))?;
+    //51D9D2..51DA44: every accepted class action writes Doing and
+    // restarts its stage. The sequencer and draw share this exact state.
+    hot.stage_mut()
+        .restart(first_stage, session.binary_frame() as i32, rate);
+    // `0x0051DA96..0x0051DAA1`: an accepted action at Health exactly 0
+    // re-enters Stop_Driver, whose own Do_Action finds the action it
+    // just wrote. The Can_Enter_Cell it runs reads no overlay here.
+    let health_zero = hot.health().current() == 0;
+    if health_zero
+        && let Err(cause) = infantry_stop_driver(
+            playfield_bounds,
+            playfield_size_height,
+            object_placement_scope_depth,
+            substrate,
+            interner,
+            terrain_objects,
+            session,
+            debug_tools,
+            rng,
+            fog,
+            alliances,
+            lifecycle_test_events,
+            sounds,
+            teams,
+            houses,
+            zone_grid,
+            path_grid_slot,
+            resolved_terrain,
+            shared_cell_dummy,
+            overlays,
+            ares_firestorm,
+            triggers,
+            id,
+            rules,
+        )
+    {
+        log::debug!("infantry {id} Do_Action Stop_Driver: {cause}");
+    }
+    let Some(actor) = substrate.entities.get_mut(id) else {
+        return Ok(true);
+    };
+    if let Some(infantry) = actor.infantry.as_mut() {
+        match requested {
+            DO_DOWN => infantry.lie_down(),
+            DO_UP | DO_DEPLOY => infantry.stand_up(),
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
+/// Guard checks the actual position against the full map. A packed cell
+/// lookup can resolve a different row, and the local playfield is smaller.
+#[inline]
+pub(crate) fn guard_outside_map(
+    actor: &GameEntity,
+    mission: crate::sim::mission::MissionCom,
+    bounds: Option<PlayfieldBounds>,
+    size_height: Option<i32>,
+    terrain: Option<&ResolvedTerrainGrid>,
+) -> bool {
+    if mission.effective().known() != Some(crate::sim::mission::MissionType::Guard) {
+        return false;
+    }
+    let [x, y] = super::ground_pose::position_world_xy(&actor.position);
+    !crate::sim::world::map_coordinates_legal(bounds, size_height, x, y)
+        && terrain.is_some_and(ResolvedTerrainGrid::has_size_diamond)
+}
+
+impl Simulation {
     /// What `InfantryClass::AI` does with an infantryman's action after its
     /// `Process`: the first Doing=-1 dispatch also reaches this owner for an
     /// ordinary walker, so construction/Unlimbo keeps the native -1 and the
@@ -458,20 +1033,23 @@ impl Simulation {
         rules: &RuleSet,
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
-    ) -> Result<DamageCommitReceipt, String> {
-        let Some(actor) = self.substrate.entities.get(id) else {
-            return Ok(DamageCommitReceipt::default());
+    ) -> Result<(), String> {
+        let Some((slot, actor)) = self.substrate.entities.get_in_hot_slot(id) else {
+            return Ok(());
         };
         // Original51BCA4/51BCAC and51BF5E/51BF66 test Object+90, not
         // Health or the presentation death flag. Retained death sequences
         // still reach Fear -> Fire -> Sequencer until actual UnInit.
-        if actor.category() != EntityCategory::Infantry || !actor.is_object_alive() {
-            return Ok(DamageCommitReceipt::default());
+        if !actor.category().is_infantry()
+            || !self.substrate.entities.status_at(slot).is_object_alive()
+        {
+            return Ok(());
         }
         //51BDE7..51BE3E precedes the second Ready/Commence and Fear. A
         // rate-zero clock cancels+68D, then unforced Deployed/Ready. Prone
         // is deliberately absent from this caller's action ladder.
-        if actor.mission_leaf.foot_firing_sequence_latch() != 0 && actor.native_stage().rate() == 0
+        if actor.mission_leaf.foot_firing_sequence_latch() != 0
+            && self.substrate.entities.stage_at(slot).rate() == 0
         {
             let requested = if actor.infantry_deploy_doing() {
                 DO_DEPLOYED
@@ -484,59 +1062,70 @@ impl Simulation {
                 .expect("retained action receiver")
                 .mission_leaf
                 .set_foot_firing_sequence(0);
-            self.infantry_do_action(id, requested, false, rules, effects)?;
+            let answer = self.infantry_do_action(id, requested, false, rules);
+            self.apply_call_follow_ups(rules, effects);
+            answer?;
         }
         // InfantryClass::AI @0x0051BAB0, retail gamemd.exe instructions:
         //51BE3E..51BE52 latches Team+82 from the retained playfield byte+3D5.
         // A fresh bounds query would discard ordinary movement's hysteresis.
-        if self
-            .substrate
-            .entities
-            .get(id)
-            .is_some_and(|actor| actor.in_playfield())
+        // A team that holds the latch already is only read (`util::forked`).
+        let Some((actor, core, mission)) = self.substrate.entities.get_with_core_and_mission(id)
+        else {
+            return Ok(());
+        };
+        if core.status().in_playfield()
+            && self.team_script_vm.member_team_leaving_map(id) == Some(false)
         {
             self.team_script_vm.mark_member_team_leaving_map(id);
         }
-        // Not ported: 51BE59..51BEBE removes a teamless infantryman on Guard
-        // whose Location fails MapClass::CoordinatesLegal 568350 (vt+0x3A0,
-        // then UnInit, returning before the thief capture). UNREACHABLE: the
-        // test is the map Size diamond that every cell lies in, as for the
-        // Unit's Guard map exit (movement/per_cell.rs), and an infantryman
-        // running AI always stands or flies over a map cell.
+        if guard_outside_map(
+            actor,
+            *mission,
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            self.map.resolved_terrain.as_ref(),
+        ) && self.team_script_vm.member_team_leaving_map(id).is_none()
+        {
+            let mut context = crate::sim::world::UninitContext::new(rules).with_effects(effects);
+            self.stun(id, context.reborrow());
+            self.uninit_with_context(id, context);
+            return Ok(());
+        }
         // InfantryClass::AI51BEC0 calls TryThiefVehicleCapture5202F0 before
         // the second Ready/Commence. Success returns before Fear/Fire/Doing.
         let capture = self.infantry_try_thief_capture(id, rules, registry, effects)?;
         if capture.consumed {
-            let mut receipt = DamageCommitReceipt::default();
-            receipt.bridge_state_changed = capture.bridge_state_changed;
-            return Ok(receipt);
+            return Ok(());
         }
-        self.object_ai_post_movement_promote_one(id, rules);
+        object_ai_post_movement_promote_one(
+            &mut self.substrate,
+            &self.interner,
+            &self.houses,
+            self.map.resolved_terrain.as_ref(),
+            self.session.binary_frame(),
+            id,
+            rules,
+        );
         //51BF0B is after Process and the second Ready/Commence, including a
         // retained death sequence. Shared DoAction decides stance refusal.
-        let bridge_changed = self.infantry_fear_turn(id, rules, registry, effects)?;
+        self.infantry_fear_turn(id, rules, registry, effects)?;
         //51BF59 owns all Infantry firing; its new Bullet/Anim objects join
         // the current dynamic Logic suffix before the next actor visit.
-        let mut receipt = self.commit_fire_visit(
+        self.commit_fire_visit(
             crate::sim::combat::world_fire::FireVisit::InfantryTarget(id),
             rules,
             registry,
             effects,
         );
-        receipt.bridge_state_changed |= bridge_changed || capture.bridge_state_changed;
-        if self
-            .substrate
-            .entities
-            .get(id)
-            .is_none_or(|actor| !actor.is_object_alive())
-        {
-            return Ok(receipt);
+        if !self.substrate.entities.is_object_alive(id) {
+            return Ok(());
         }
         if self.infantry_sequencer(id, rules, effects) {
-            return Ok(receipt);
+            return Ok(());
         }
         self.infantry_movement_actions(id, rules, registry, effects);
-        Ok(receipt)
+        Ok(())
     }
 
     /// `InfantryClass::DoType_Sequencer @ 0x00520AE0` for an infantryman
@@ -544,7 +1133,7 @@ impl Simulation {
     /// default arm every frame (`0x00520AEF`); otherwise once the stage
     /// reaches the action's frame count (`0x00520B09`), it dispatches through
     /// the byte table at `0x00520F1C`:
-    /// - the default arm ([`Self::infantry_default_action`]), after the
+    /// - the default arm ([`default_arm_request`]), after the
     ///   completed action's facing hint (`0x00520CEB..0x00520D16`), refused
     ///   while the action it asks for is the one playing, so a held Hover's
     ///   stage keeps growing and its draw wraps;
@@ -560,36 +1149,40 @@ impl Simulation {
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) -> bool {
-        let Some(actor) = self.substrate.entities.get(id) else {
+        let Some((slot, actor)) = self.substrate.entities.get_in_hot_slot(id) else {
             return false;
         };
         let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
             return false;
         };
         let actor_type = actor.type_ref();
-        let complete = if doing != -1 {
-            let stage = actor.native_stage().value();
-            let sequences = self.interner.animation_sequence_in_category(
-                actor.type_ref(),
-                crate::rules::object_type::ObjectCategory::Infantry,
-                rules,
-            );
-            let count = match sequences.and_then(|set| set.infantry_action(doing)) {
-                Some(record) => record.frames_per_facing,
-                None => action_kind(doing)
-                    .and_then(|kind| sequences.and_then(|set| set.get(&kind)))
-                    .map_or(0, |def| i32::from(def.frame_count)),
-            };
-            stage >= count
-        } else {
-            true
-        };
+        let sequences = self.interner.animation_sequence_in_category(
+            actor_type,
+            crate::rules::object_type::ObjectCategory::Infantry,
+            rules,
+        );
+        let complete = sequence_complete(
+            sequences,
+            doing,
+            self.substrate.entities.stage_at(slot).value(),
+            actor.is_webbed(self.session.binary_frame() as i32),
+        );
         let uninitialized = if complete {
             match doing {
+                DO_STRUGGLE => {
+                    // `0x004D8A92`: the web is over; the man ends it lying in
+                    // the Prone sequence. The prone byte is not written.
+                    let answer = self.infantry_do_action(id, DO_PRONE, true, rules);
+                    self.apply_call_follow_ups(rules, effects);
+                    if let Err(cause) = answer {
+                        log::debug!("infantry {id} Struggle completion: {cause}");
+                    }
+                    false
+                }
                 DO_AIR_DEATH_START => {
-                    if let Err(cause) =
-                        self.infantry_do_action(id, DO_AIR_DEATH_FALLING, true, rules, effects)
-                    {
+                    let answer = self.infantry_do_action(id, DO_AIR_DEATH_FALLING, true, rules);
+                    self.apply_call_follow_ups(rules, effects);
+                    if let Err(cause) = answer {
                         log::debug!("infantry {id} AirDeathFalling: {cause}");
                     }
                     false
@@ -605,36 +1198,98 @@ impl Simulation {
                 action if takes_default_arm(action) => {
                     // `0x00520CE6..0x00520D16`: a completed action (not -1) turns
                     // the body to its record's facing hint first.
-                    if let Some(facing) = self
-                        .interner
-                        .animation_sequence_in_category(
-                            actor_type,
-                            crate::rules::object_type::ObjectCategory::Infantry,
-                            rules,
-                        )
+                    if let Some(facing) = sequences
                         .and_then(|set| set.infantry_action(action))
                         .and_then(|record| {
                             crate::rules::infantry_sequence::completion_facing(record.facing_hint)
                         })
-                        && let Some(actor) = self.substrate.entities.get_mut(id)
+                        && let Some(body_facing) = self.substrate.entities.body_facing_mut(id)
                     {
                         crate::sim::animation::snap_completion_facing(
-                            &mut actor.body_facing,
+                            body_facing,
                             facing,
                             self.session.binary_frame(),
                         );
                     }
-                    self.infantry_default_action(id, action, rules, effects);
+                    if let Some((actor, hot)) = self.substrate.entities.get_with_hot(id) {
+                        let arm = default_arm_request(
+                            actor,
+                            hot.attack_target().target().is_some(),
+                            action,
+                        );
+                        let (DefaultArm::Designation(requested) | DefaultArm::Request(requested)) =
+                            arm;
+                        if let Err(cause) = self.infantry_do_action(id, requested, true, rules) {
+                            log::debug!("infantry {id} action {action} completion: {cause}");
+                        }
+                        if matches!(arm, DefaultArm::Designation(_))
+                            && let Some(actor) = self.substrate.entities.get_mut(id)
+                        {
+                            actor.mission_leaf.set_foot_firing_sequence(0);
+                        }
+                    }
+                    self.apply_call_follow_ups(rules, effects);
                     false
                 }
                 DO_DEPLOY | 31 => {
-                    if let Err(cause) = self.infantry_deploy_completion(id, doing, rules, effects) {
+                    let completion = infantry_deploy_completion(
+                        self.playfield_bounds(),
+                        self.playfield_size_height(),
+                        &mut self.substrate,
+                        &mut self.interner,
+                        &self.terrain_objects,
+                        &self.session,
+                        &self.debug_tools,
+                        &self.object_placement_scope,
+                        &mut self.scenario_rng,
+                        &self.fog,
+                        &self.house_alliances,
+                        &mut self.lifecycle_test_events,
+                        &mut self.sound_events,
+                        &*self.team_script_vm,
+                        &self.houses,
+                        &self.map,
+                        &self.ares_firestorm,
+                        &self.trigger_runtime,
+                        id,
+                        doing,
+                        rules,
+                    );
+                    // Wasm module `Deployed` (1 deployed, 0 undeployed).
+                    if let Ok(deployed) = completion {
+                        let event = ModuleEvent::deployed(id, None, deployed);
+                        self.raise_module_event(rules, effects, event);
+                    }
+                    self.apply_call_follow_ups(rules, effects);
+                    if let Err(cause) = completion {
                         log::debug!("infantry {id} deployment completion: {cause}");
                     }
                     false
                 }
                 11..=15 => {
-                    self.leave_dead_body(id, rules);
+                    leave_dead_body(
+                        self.object_placement_scope_depth(),
+                        &mut self.substrate,
+                        &mut self.interner,
+                        &mut self.terrain_objects,
+                        &self.ore_growth_config,
+                        &mut self.ore_growth_state,
+                        &self.session,
+                        &mut self.scenario_rng,
+                        &mut self.native_unique_ids,
+                        &mut self.lifecycle_test_events,
+                        &mut self.sound_events,
+                        &mut self.projectiles,
+                        &mut self.houses,
+                        &mut self.map.resolved_terrain,
+                        &self.map.shared_cell_dummy,
+                        &mut self.map.overlay_grid,
+                        &mut self.map.smudge_grid,
+                        &mut self.dirty_cells,
+                        &mut self.alpha_shapes,
+                        id,
+                        rules,
+                    );
                     self.uninit_with_context(
                         id,
                         crate::sim::world::UninitContext::new(rules).with_effects(effects),
@@ -646,16 +1301,17 @@ impl Simulation {
                     // `0x005B3040`, current or else queued) == Harvest asks
                     // a forced Shovel; anything else takes the forced Ready
                     // at `0x00520E42`.
-                    let requested = if self.substrate.entities.get(id).is_some_and(|actor| {
-                        actor.mission.effective().known()
+                    let requested = if self.substrate.entities.mission(id).is_some_and(|mission| {
+                        mission.effective().known()
                             == Some(crate::sim::mission::MissionType::Harvest)
                     }) {
                         38
                     } else {
                         DO_READY
                     };
-                    if let Err(cause) = self.infantry_do_action(id, requested, true, rules, effects)
-                    {
+                    let answer = self.infantry_do_action(id, requested, true, rules);
+                    self.apply_call_follow_ups(rules, effects);
+                    if let Err(cause) = answer {
                         log::debug!("infantry {id} Shovel completion: {cause}");
                     }
                     false
@@ -672,222 +1328,370 @@ impl Simulation {
                 .as_infantry()
                 .is_some_and(|leaf| leaf.doing() == DO_PARADROP)
                 && !actor.is_falling_down()
-        }) && let Err(cause) = self.infantry_do_action(id, DO_READY, true, rules, effects)
-        {
-            log::debug!("infantry {id} Paradrop completion: {cause}");
+        }) {
+            let answer = self.infantry_do_action(id, DO_READY, true, rules);
+            self.apply_call_follow_ups(rules, effects);
+            if let Err(cause) = answer {
+                log::debug!("infantry {id} Paradrop completion: {cause}");
+            }
         }
-        self.infantry_sequence_sounds(id, rules);
+        infantry_sequence_sounds(
+            &self.substrate.entities,
+            &self.interner,
+            &mut self.sound_events,
+            self.map.resolved_terrain.as_ref(),
+            id,
+            rules,
+        );
         // Health zero is a retained death sequence, not UnInit. Keep its
         // native count boundary distinct from ordinary AI eligibility.
-        uninitialized
-            || self
-                .substrate
-                .entities
-                .get(id)
-                .is_none_or(|actor| !actor.lifecycle.object_alive())
+        uninitialized || !self.substrate.entities.is_object_alive(id)
     }
+}
 
-    /// The sequencer's sound tail (`0x00520E75..0x00520EF2`), after any
-    /// completion action: each sound of the current Doing's record plays
-    /// through PlayAt (`0x007509E0`, Location `+0x9C`, context 0) when this
-    /// frame's stage step passed (`+0xFC`) and the stage modulo the record's
-    /// count (at least 1) is its frame. It runs after UnInit too while the
-    /// infantryman's state remains.
-    fn infantry_sequence_sounds(&mut self, id: u64, rules: &RuleSet) {
-        let Some(actor) = self.substrate.entities.get(id) else {
-            return;
-        };
-        let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
-            return;
-        };
-        if doing == -1 || !actor.native_stage().changed() {
-            return;
-        }
-        let Some(object) = self.interner.object_type_in_category(
+/// The sequencer's sound tail (`0x00520E75..0x00520EF2`), after any
+/// completion action: each sound of the current Doing's record plays
+/// through PlayAt (`0x007509E0`, Location `+0x9C`, context 0) when this
+/// frame's stage step passed (`+0xFC`) and the stage modulo the record's
+/// count (at least 1) is its frame. It runs after UnInit too while the
+/// infantryman's state remains.
+fn infantry_sequence_sounds(
+    entities: &EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    sound_events: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    rules: &RuleSet,
+) {
+    let Some((slot, actor)) = entities.get_in_hot_slot(id) else {
+        return;
+    };
+    let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
+        return;
+    };
+    let stage = entities.stage_at(slot);
+    if doing == -1 || !stage.changed() {
+        return;
+    }
+    let Some(object) = interner.object_type_in_category(
+        actor.type_ref(),
+        crate::rules::object_type::ObjectCategory::Infantry,
+        rules,
+    ) else {
+        return;
+    };
+    let mut sounds = object.sequence_sounds(doing).peekable();
+    if sounds.peek().is_none() {
+        return;
+    }
+    let count = interner
+        .animation_sequence_in_category(
             actor.type_ref(),
             crate::rules::object_type::ObjectCategory::Infantry,
             rules,
-        ) else {
-            return;
-        };
-        let mut sounds = object.sequence_sounds(doing).peekable();
-        if sounds.peek().is_none() {
-            return;
-        }
-        let count = self
-            .interner
-            .animation_sequence_in_category(
-                actor.type_ref(),
-                crate::rules::object_type::ObjectCategory::Infantry,
-                rules,
-            )
-            .and_then(|set| set.infantry_action(doing))
-            .map_or(0, |record| record.frames_per_facing);
-        let frame = actor.native_stage().value() % count.max(1);
-        for sound in sounds.filter(|sound| sound.frame == frame) {
-            self.sound_events
-                .emit(crate::sim::world::SimSoundEvent::voc_at_location(
-                    rules.sound_name(&sound.sound_id),
-                    actor,
-                    self.resolved_terrain.as_ref(),
-                ));
-        }
+        )
+        .and_then(|set| set.infantry_action(doing))
+        .map_or(0, |record| record.frames_per_facing);
+    let frame = stage.value() % count.max(1);
+    let on_bridge = entities.status_at(slot).on_bridge();
+    for sound in sounds.filter(|sound| sound.frame == frame) {
+        sound_events.emit(crate::sim::world::SimSoundEvent::voc_at_location(
+            rules.sound_name(&sound.sound_id),
+            actor,
+            on_bridge,
+            terrain,
+        ));
     }
+}
 
-    /// The Infantry `INoticeSink` answer to the Jumpjet crash impact
-    /// (`0x00522A60` -> `0x00522AF7..0x00522BA1`, notice `0x117C`), for a
-    /// `Crashable=` type: settle onto the bridge deck or ground, then force
-    /// AirDeathFinish (`0x00522B9B`). The infantryman stays until the sequencer
-    /// UnInits it after playing AirDeathFinish.
-    pub(crate) fn infantry_crash_impact(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) {
-        let Some(actor) = self.substrate.entities.get(id) else {
-            return;
-        };
-        let crashable = self
-            .interner
-            .object_type_in_category(
-                actor.type_ref(),
-                crate::rules::object_type::ObjectCategory::Infantry,
-                rules,
+/// The Infantry `INoticeSink` answer to the Jumpjet crash impact
+/// (`0x00522A60` -> `0x00522AF7..0x00522BA1`, notice `0x117C`), for a
+/// `Crashable=` type: settle onto the bridge deck or ground, then force
+/// AirDeathFinish (`0x00522B9B`). The infantryman stays until the sequencer
+/// UnInits it after playing AirDeathFinish.
+pub(crate) fn infantry_crash_impact(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    object_placement_scope_depth: u32,
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &mut crate::sim::intern::StringInterner,
+    building_upgrade_art_names: &BuildingUpgradeArtNames,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    teams: &dyn TeamRoster,
+    houses: &mut Houses,
+    map: &mut WorldMap,
+    dirty_cells: &mut DirtyCells,
+    power_states: &mut PowerStates,
+    ares_firestorm: &FirestormHouses,
+    triggers: &TriggerRuntime,
+    id: u64,
+    rules: &RuleSet,
+    effects: &mut FrameEffects<'_>,
+) {
+    let Some(actor) = substrate.entities.get(id) else {
+        return;
+    };
+    let crashable = interner
+        .object_type_in_category(
+            actor.type_ref(),
+            crate::rules::object_type::ObjectCategory::Infantry,
+            rules,
+        )
+        .is_some_and(|object| object.crashable);
+    if !crashable {
+        return;
+    }
+    // GetCoords (`0x00522B24`), its truncated cell (`0x00522B29..0x00522B4F`)
+    // and that cell's flags through Map[cell] (`0x00522B62`).
+    let [x, y] = crate::sim::movement::ground_pose::object_center_xy(actor);
+    let (high_bridge, deck_z) = map
+        .resolved_terrain
+        .as_ref()
+        .map_or((false, None), |terrain| {
+            let cell = terrain.native_cell_identity((
+                crate::util::lepton::lepton_to_cell_packed(x),
+                crate::util::lepton::lepton_to_cell_packed(y),
+            ));
+            (
+                terrain.native_cell_flags(cell) & 0x100 != 0,
+                super::ground_pose::corrected_deck_z(terrain, cell),
             )
-            .is_some_and(|object| object.crashable);
-        if !crashable {
-            return;
-        }
-        // GetCoords (`0x00522B24`), its truncated cell (`0x00522B29..0x00522B4F`)
-        // and that cell's flags through Map[cell] (`0x00522B62`).
-        let [x, y] = crate::sim::movement::ground_pose::object_center_xy(actor);
-        let (high_bridge, deck_z) =
-            self.resolved_terrain
-                .as_ref()
-                .map_or((false, None), |terrain| {
-                    let cell = terrain.native_cell_identity((
-                        crate::util::lepton::lepton_to_cell_packed(x),
-                        crate::util::lepton::lepton_to_cell_packed(y),
-                    ));
-                    (
-                        terrain.native_cell_flags(cell) & 0x100 != 0,
-                        super::ground_pose::corrected_deck_z(terrain, cell),
-                    )
-                });
-        if let Some(z) = deck_z {
-            // SetHeight at 0x00522B7D uses a relative lift. A fixed deck is
-            // absolute and an ordinary crash may still have OnBridge clear.
-            self.set_object_z(id, z, rules, Some(rules.overlay_registry()), effects);
+        });
+    if let Some(z) = deck_z {
+        // SetHeight at 0x00522B7D uses a relative lift. A fixed deck is
+        // absolute and an ordinary crash may still have OnBridge clear.
+        set_object_z(
+            playfield_bounds,
+            object_placement_scope_depth,
+            &mut *substrate,
+            &*interner,
+            session,
+            fog,
+            &mut *lifecycle_test_events,
+            &mut *houses,
+            &mut map.zone_grid,
+            &mut map.path_grid,
+            &map.structure_navigation_cells,
+            &mut map.resolved_terrain,
+            &mut map.overlay_grid,
+            &mut *power_states,
+            triggers,
+            id,
+            z,
+            rules,
+            Some(rules.overlay_registry()),
+        );
+    } else {
+        let height = if high_bridge {
+            crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS
         } else {
-            let height = if high_bridge {
-                crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS
-            } else {
-                0
-            };
-            self.set_object_height(id, height, rules, effects);
-        }
-        if let Err(cause) = self.infantry_do_action(id, DO_AIR_DEATH_FINISH, true, rules, effects) {
-            log::debug!("infantry {id} AirDeathFinish: {cause}");
-        }
+            0
+        };
+        set_object_height(
+            playfield_bounds,
+            object_placement_scope_depth,
+            &mut *substrate,
+            &*interner,
+            building_upgrade_art_names,
+            session,
+            fog,
+            &mut *lifecycle_test_events,
+            &mut *houses,
+            &mut map.zone_grid,
+            &mut map.path_grid,
+            &mut map.structure_navigation_cells,
+            &mut map.resolved_terrain,
+            map.bridge_state.as_ref(),
+            &mut map.overlay_grid,
+            &mut map.smudge_grid,
+            &mut *dirty_cells,
+            &mut *power_states,
+            triggers,
+            id,
+            height,
+            rules,
+            effects,
+        );
     }
+    let answer = infantry_do_action(
+        playfield_bounds,
+        playfield_size_height,
+        object_placement_scope_depth,
+        &mut *substrate,
+        &mut *interner,
+        terrain_objects,
+        session,
+        debug_tools,
+        &mut *rng,
+        fog,
+        alliances,
+        &mut *lifecycle_test_events,
+        &mut *sounds,
+        teams,
+        &*houses,
+        map.zone_grid.as_ref(),
+        &map.path_grid,
+        &map.resolved_terrain,
+        &map.shared_cell_dummy,
+        map.overlay_grid.as_ref(),
+        ares_firestorm,
+        triggers,
+        id,
+        DO_AIR_DEATH_FINISH,
+        true,
+        rules,
+    );
+    if let Err(cause) = answer {
+        log::debug!("infantry {id} AirDeathFinish: {cause}");
+    }
+}
 
-    /// `InfantryClass::Movement_Actions`' recovery (`0x00520FAF..0x00521144`),
-    /// after the stopped Move prefix. An infantryman whose NavCom (`+0x5A4`)
-    /// lies in a zone he cannot reach drops it with Assign_Destination(NULL,
-    /// 1) (vt+0x480). The NavCom's cell comes from its vt+0x4C coordinate for
-    /// him. The test is `MapClass::Can_Reach_Zone @ 0x0056D100` from his
-    /// navigation cell ([`Self::foot_can_reach_navigation_cell`]).
-    ///
-    /// He keeps the NavCom when:
-    /// - his failed-path byte (`+0x6DC`) is set and his Can_Enter_Cell
-    ///   (`0x0051BF90`) answers 7 for the cell of his navigation coordinate
-    ///   (vt+0x1C4 `0x005F6A10`), with no direction, level or source cell;
-    /// - his locomotor is moving (ILocomotion `+0x10`);
-    /// - he is tethered (`+0x418`);
-    /// - he is outside the playfield (`+0x3D5`);
-    /// - his type has `Infiltrate=` (`+0xEBE`);
-    /// - his Get_Mission is Enter.
-    ///
-    /// The arm reads in that order and draws no RNG.
-    fn infantry_drop_unreachable_nav_com(
-        &mut self,
+impl crate::sim::world::ActorView<'_> {
+    /// Resolve the order against the current map. Only the owning turn
+    /// actually cancels the destination and runs follow-up orders.
+    pub(crate) fn drops_destination(
+        &self,
         id: u64,
-        rules: &RuleSet,
-        registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-        effects: &mut FrameEffects<'_>,
-    ) -> Result<(), String> {
-        let Some(actor) = self.substrate.entities.get(id) else {
-            return Ok(());
+        actor: &GameEntity,
+        in_playfield: bool,
+        mission: crate::sim::mission::MissionCom,
+    ) -> Result<bool, String> {
+        let world = &self.world;
+        let Some(nav) = actor.navigation.nav_com() else {
+            return Ok(false);
         };
-        let Some(nav_com) = actor.navigation.nav_com() else {
-            return Ok(());
-        };
+        // Preserve the order of off-map queries. A worker that touches
+        // the shared dummy must repeat this visit in order.
         let destination = super::navcom::nav_target_coordinate(
-            nav_com,
+            nav,
             Some(id),
-            self,
-            self.resolved_terrain.as_ref(),
-            Some((rules, &self.interner)),
+            world.entities,
+            world.voxel_anims,
+            world.terrain_objects,
+            world.terrain,
+            Some((self.rules, world.interner)),
         )?;
         if actor
             .infantry
             .as_ref()
-            .is_some_and(|infantry| infantry.cell_entry_blocked())
+            .is_some_and(|i| i.cell_entry_blocked())
+            && self.stuck_at_origin(id)?
         {
-            let terrain = self
-                .resolved_terrain
-                .as_ref()
-                .ok_or("the recovery requires map cells")?;
-            let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-            let here = super::foot_path::coord_cell(self.foot_navigation_coordinate(id)?);
-            let answer = self.infantry_can_enter(
-                id,
-                cells.lookup(here),
-                super::infantry_entry::InfantryEntryArgs {
-                    direction: -1,
-                    height: -1,
-                    previous_cell: None,
-                },
-                rules,
-            )?;
-            if answer == super::infantry_entry::InfantryEntryClass::Impassable7 {
-                return Ok(());
-            }
+            return Ok(false);
         }
-        let actor = self
-            .substrate
-            .entities
-            .get(id)
-            .ok_or("the recovery's infantryman disappeared")?;
         if super::motion_query::is_moving(actor) != Some(false)
-            || actor.seldom.tether.partner().is_some()
-            || !actor.in_playfield()
-            || self.foot_can_reach_navigation_cell(id, destination, rules)?
+            || actor.is_tethered()
+            || !in_playfield
+            || foot_can_reach_navigation_cell(
+                world.playfield_bounds,
+                world.playfield_size_height,
+                world.entities,
+                world.interner,
+                world.session,
+                world.teams,
+                world.zone_grid,
+                world.terrain,
+                id,
+                destination,
+                self.rules,
+            )?
         {
-            return Ok(());
+            return Ok(false);
         }
-        let actor = self
-            .substrate
-            .entities
-            .get(id)
-            .ok_or("the recovery's infantryman disappeared")?;
-        if self
+        let infiltrator = world
             .interner
             .object_type_in_category(
                 actor.type_ref(),
                 crate::rules::object_type::ObjectCategory::Infantry,
-                rules,
+                self.rules,
             )
-            .is_some_and(|object| object.infiltrate)
-            || actor.mission.effective().known() == Some(crate::sim::mission::MissionType::Enter)
-        {
-            return Ok(());
-        }
-        self.assign_null_destination(id, rules, registry, effects);
-        Ok(())
+            .is_some_and(|object| object.infiltrate);
+        Ok(!infiltrator
+            && mission.effective().known() != Some(crate::sim::mission::MissionType::Enter))
     }
 
+    fn stuck_at_origin(&self, id: u64) -> Result<bool, String> {
+        let world = &self.world;
+        let terrain = world.terrain.ok_or("the recovery requires map cells")?;
+        let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
+        let here = super::foot_path::coord_cell(foot_navigation_coordinate(
+            world.entities,
+            world.terrain,
+            id,
+        )?);
+        let answer = crate::sim::world::entry_reads(
+            world.playfield_bounds,
+            self.placement_depth,
+            world.occupancy,
+            world.raw_occupation,
+            world.entities,
+            self.slave_managers,
+            world.interner,
+            world.terrain_objects,
+            world.session,
+            self.debug_tools,
+            self.fog,
+            world.alliances,
+            world.teams,
+            world.houses,
+            world.terrain,
+            world.overlays,
+            self.ares_firestorm,
+            self.rules,
+        )
+        .infantry_can_enter(
+            id,
+            cells.lookup(here),
+            super::infantry_entry::InfantryEntryArgs {
+                direction: -1,
+                height: -1,
+                previous_cell: None,
+            },
+        )?;
+        Ok(answer == super::infantry_entry::InfantryEntryClass::Impassable7)
+    }
+}
+
+/// Select the action after the sequencer. The worker passes its proposed
+/// action and latch while the ordered turn passes the committed ones.
+pub(crate) fn movement_request(
+    actor: &GameEntity,
+    doing: i32,
+    jumpjet: bool,
+    firing: bool,
+    facing: super::FacingClass,
+    speed: super::SpeedRules<'_>,
+    frame: u32,
+) -> Option<i32> {
+    if !doing_owns_sequence(actor) {
+        return None;
+    }
+    if !super::motion_query::is_really_moving_now(actor, facing, speed, frame) {
+        return match doing {
+            DO_WALK | DO_FLY | DO_HOVER => Some(DO_READY),
+            DO_CRAWL => Some(DO_PRONE),
+            DO_SWIM => Some(DO_TREAD),
+            _ => None,
+        };
+    }
+    if jumpjet && uses_jumpjet_locomotor(actor) {
+        return (!firing).then_some(if actor.foot_speed.above_eight_tenths() {
+            DO_FLY
+        } else {
+            DO_HOVER
+        });
+    }
+    Some(if is_prone(actor) { DO_CRAWL } else { DO_WALK })
+}
+
+impl Simulation {
     /// The locomotion action tail of `0x00520F40` (`0x00521144..0x0052130F`),
     /// which `InfantryClass::AI` runs after the sequencer (`0x0051BF7B`), for
     /// an infantryman whose Doing owns its sequence.
@@ -912,7 +1716,7 @@ impl Simulation {
     /// The stopped Move prefix520F40..520FAF reuses the class destination
     /// and idle owners. Its NavNULL arm consumes the archived factory rally
     /// after Walk has released the barracks contact. The unreachable-NavCom
-    /// recovery follows it ([`Self::infantry_drop_unreachable_nav_com`]).
+    /// recovery follows it ([`crate::sim::world::ActorView::drops_destination`]).
     ///
     /// Nothing here tests Health: a corpse reaches the tail, and Do_Action
     /// refuses its unforced requests for the death action
@@ -927,11 +1731,16 @@ impl Simulation {
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) {
-        let stopped_move = self.substrate.entities.get(id).is_some_and(|actor| {
-            actor.category() == EntityCategory::Infantry
-                && actor.mission.effective().known() == Some(crate::sim::mission::MissionType::Move)
-                && super::motion_query::is_moving(actor) == Some(false)
-        });
+        let stopped_move = self
+            .substrate
+            .entities
+            .get_with_hot(id)
+            .is_some_and(|(actor, hot)| {
+                actor.category().is_infantry()
+                    && hot.mission().effective().known()
+                        == Some(crate::sim::mission::MissionType::Move)
+                    && super::motion_query::is_moving(actor) == Some(false)
+            });
         if stopped_move {
             let destination = self
                 .substrate
@@ -953,201 +1762,278 @@ impl Simulation {
                 self.infantry_enter_idle_mode(id, rules, registry, effects);
             }
         }
-        if let Err(cause) = self.infantry_drop_unreachable_nav_com(id, rules, registry, effects) {
-            log::debug!("Infantry {id} unreachable NavCom recovery: {cause}");
+        if let Some((actor, hot)) = self.substrate.entities.get_with_hot(id) {
+            match self
+                .actor_view(rules, &self.effective_shared_cell_dummy(), None, false)
+                .drops_destination(id, actor, hot.status().in_playfield(), hot.mission())
+            {
+                Ok(true) => self.substrate.call_follow_ups.null_destination(id),
+                Ok(false) => {}
+                Err(cause) => log::debug!("Infantry {id} unreachable NavCom recovery: {cause}"),
+            }
         }
-        let Some(actor) = self.substrate.entities.get(id) else {
+        self.apply_call_follow_ups(rules, effects);
+        let Some((actor, hot)) = self.substrate.entities.get_with_hot(id) else {
             return;
         };
-        if !doing_owns_sequence(actor) {
-            return;
-        }
-        let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
+        let Some(leaf) = actor.mission_leaf.as_infantry() else {
             return;
         };
-        let moving_now = super::motion_query::is_really_moving_now(
+        let jumpjet = self
+            .interner
+            .object_type_in_category(
+                actor.type_ref(),
+                crate::rules::object_type::ObjectCategory::Infantry,
+                rules,
+            )
+            .is_some_and(|object| object.jumpjet);
+        let Some(requested) = movement_request(
             actor,
+            leaf.doing(),
+            jumpjet,
+            leaf.firing_sequence_latch() != 0,
+            hot.body_facing(),
             super::SpeedRules::new(rules, &self.interner, &self.houses),
             self.session.binary_frame(),
-        );
-        let requested = if moving_now {
-            let jumpjet_type = self
-                .interner
-                .object_type_in_category(
-                    actor.type_ref(),
-                    crate::rules::object_type::ObjectCategory::Infantry,
-                    rules,
-                )
-                .is_some_and(|object| object.jumpjet);
-            if jumpjet_type && uses_jumpjet_locomotor(actor) {
-                let firing = actor.mission_leaf.foot_firing_sequence_latch() != 0;
-                if firing {
-                    return;
-                }
-                if actor.foot_speed.above_eight_tenths() {
-                    DO_FLY
-                } else {
-                    DO_HOVER
-                }
-            } else if is_prone(actor) {
-                DO_CRAWL
-            } else {
-                DO_WALK
-            }
-        } else {
-            match doing {
-                DO_WALK | DO_FLY | DO_HOVER => DO_READY,
-                DO_CRAWL => DO_PRONE,
-                DO_SWIM => DO_TREAD,
-                _ => return,
-            }
+        ) else {
+            return;
         };
-        if let Err(cause) = self.infantry_do_action(id, requested, false, rules, effects) {
+        let answer = self.infantry_do_action(id, requested, false, rules);
+        self.apply_call_follow_ups(rules, effects);
+        if let Err(cause) = answer {
             log::debug!("infantry {id} locomotion action: {cause}");
         }
     }
+}
 
-    /// `InfantryClass::Assign_Target @ 0x0051B1F0` handed a target other than
-    /// the one it holds (`0x0051B1FB`), on a live receiver (`0x0051B203`):
-    /// the firing latch drops (`0x0051B20E`, VERA's leaf copy) and the
-    /// infantryman returns to an idle action, unforced: Deployed after a
-    /// deploy action, else Prone when prone, else Ready (`0x0051B214..
-    /// 0x0051B24F`). The class setter calls this before its DeployFire gate
-    /// and before the Techno base target write. All Infantry families take
-    /// the same action admission; a refused action retains Doing and stage.
-    pub(crate) fn infantry_target_change_action(&mut self, id: u64, rules: &RuleSet) {
-        let Some(actor) = self.substrate.entities.get(id) else {
-            return;
-        };
-        if actor.category() != EntityCategory::Infantry || actor.health.current() <= 0 {
-            return;
-        }
-        let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
-            return;
-        };
-        let requested = if deploy_action(doing) {
-            DO_DEPLOYED
-        } else if is_prone(actor) {
-            DO_PRONE
-        } else {
-            DO_READY
-        };
-        self.substrate
+/// `InfantryClass::Assign_Target @ 0x0051B1F0` handed a target other than
+/// the one it holds (`0x0051B1FB`), on a live receiver (`0x0051B203`):
+/// the firing latch drops (`0x0051B20E`, VERA's leaf copy) and the
+/// infantryman returns to an idle action, unforced: Deployed after a
+/// deploy action, else Prone when prone, else Ready (`0x0051B214..
+/// 0x0051B24F`). The class setter calls this before its DeployFire gate
+/// and before the Techno base target write. All Infantry families take
+/// the same action admission; a refused action retains Doing and stage.
+/// Phobos `InfantryClass_AssignTarget_FireOnce` (`Ext/Techno/Hooks.Misc.cpp:884`,
+/// hook `0x51B20E`, `SkipGameCode=0x51B255`): when a null-target assignment
+/// finds `SkipTargetChangeResetSequence` set, it clears the firing latch and
+/// the flag, skips `Do_Action`, and continues at the target-chain clear.
+/// Returns whether Do_Action ran: what it left is for the caller, which
+/// applies it when the call returns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn infantry_target_change_action(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    object_placement_scope_depth: u32,
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &mut crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    map: &WorldMap,
+    ares_firestorm: &FirestormHouses,
+    triggers: &TriggerRuntime,
+    id: u64,
+    rules: &RuleSet,
+    target_is_none: bool,
+) -> bool {
+    let Some((actor, core)) = substrate.entities.get_with_core(id) else {
+        return false;
+    };
+    if !actor.category().is_infantry() || core.health().current() <= 0 {
+        return false;
+    }
+    let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
+        return false;
+    };
+    if target_is_none
+        && actor
+            .mission_leaf
+            .infantry_skip_target_change_reset_sequence()
+    {
+        let receiver = substrate
             .entities
             .get_mut(id)
-            .expect("target-change receiver was borrowed above")
+            .expect("target-change receiver was borrowed above");
+        receiver.mission_leaf.set_foot_firing_sequence(0);
+        receiver
             .mission_leaf
-            .set_foot_firing_sequence(0);
-        // This target receiver admits only positive Health above, so the
-        // health-zero Stop_Driver callback cannot run here.
-        if let Err(cause) = self.infantry_do_action(
-            id,
-            requested,
-            false,
-            rules,
-            &mut crate::sim::world::FrameEffects::default(),
-        ) {
-            log::debug!("infantry {id} target change action: {cause}");
-        }
+            .consume_infantry_skip_target_change_reset_sequence();
+        return false;
     }
+    let requested = if deploy_action(doing) {
+        DO_DEPLOYED
+    } else if is_prone(actor) {
+        DO_PRONE
+    } else {
+        DO_READY
+    };
+    substrate
+        .entities
+        .get_mut(id)
+        .expect("target-change receiver was borrowed above")
+        .mission_leaf
+        .set_foot_firing_sequence(0);
+    // This target receiver admits only positive Health above, so the
+    // health-zero Stop_Driver callback cannot run here.
+    let answer = infantry_do_action(
+        playfield_bounds,
+        playfield_size_height,
+        object_placement_scope_depth,
+        &mut *substrate,
+        &mut *interner,
+        terrain_objects,
+        session,
+        debug_tools,
+        &mut *rng,
+        fog,
+        alliances,
+        &mut *lifecycle_test_events,
+        &mut *sounds,
+        teams,
+        houses,
+        map.zone_grid.as_ref(),
+        &map.path_grid,
+        &map.resolved_terrain,
+        &map.shared_cell_dummy,
+        map.overlay_grid.as_ref(),
+        ares_firestorm,
+        triggers,
+        id,
+        requested,
+        false,
+        rules,
+    );
+    if let Err(cause) = answer {
+        log::debug!("infantry {id} target change action: {cause}");
+    }
+    true
+}
 
-    /// The firing AI's refusal at the fire frame (`0x005209FD..0x00520A51`):
-    /// GetFireError is not OK, so the latch drops and the infantryman returns
-    /// to an idle action, unforced: Prone when prone, else Deployed after a
-    /// deploy action, else Ready. Run for an infantryman whose Doing owns its
-    /// sequence, through the same Do_Action admission as its other callers.
-    pub(crate) fn infantry_fire_refused_action(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) {
-        let Some(actor) = self.substrate.entities.get(id) else {
-            return;
-        };
-        if !doing_owns_sequence(actor) {
-            return;
-        }
-        let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
-            return;
-        };
-        let requested = if is_prone(actor) {
-            DO_PRONE
-        } else if deploy_action(doing) {
-            DO_DEPLOYED
-        } else {
-            DO_READY
-        };
-        self.substrate
-            .entities
-            .get_mut(id)
-            .expect("retained refused-fire receiver")
-            .mission_leaf
-            .set_foot_firing_sequence(0);
-        if let Err(cause) = self.infantry_do_action(id, requested, false, rules, effects) {
-            log::debug!("infantry {id} refused fire action: {cause}");
-        }
+/// The firing AI's refusal at the fire frame (`0x005209FD..0x00520A51`):
+/// GetFireError is not OK, so the latch drops and the infantryman returns
+/// to an idle action, unforced: Prone when prone, else Deployed after a
+/// deploy action, else Ready. Run for an infantryman whose Doing owns its
+/// sequence, through the same Do_Action admission as its other callers.
+pub(crate) fn infantry_fire_refused_action(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    object_placement_scope_depth: u32,
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &mut crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    zone_grid: Option<&ZoneGrid>,
+    path_grid_slot: &Option<std::sync::Arc<PathGrid>>,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    shared_cell_dummy: &SharedCellDummy,
+    overlays: Option<&OverlayGrid>,
+    ares_firestorm: &FirestormHouses,
+    triggers: &TriggerRuntime,
+    id: u64,
+    rules: &RuleSet,
+) {
+    let Some(actor) = substrate.entities.get(id) else {
+        return;
+    };
+    if !doing_owns_sequence(actor) {
+        return;
     }
+    let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
+        return;
+    };
+    let requested = if is_prone(actor) {
+        DO_PRONE
+    } else if deploy_action(doing) {
+        DO_DEPLOYED
+    } else {
+        DO_READY
+    };
+    substrate
+        .entities
+        .get_mut(id)
+        .expect("retained refused-fire receiver")
+        .mission_leaf
+        .set_foot_firing_sequence(0);
+    if let Err(cause) = infantry_do_action(
+        playfield_bounds,
+        playfield_size_height,
+        object_placement_scope_depth,
+        substrate,
+        interner,
+        terrain_objects,
+        session,
+        debug_tools,
+        rng,
+        fog,
+        alliances,
+        lifecycle_test_events,
+        sounds,
+        teams,
+        houses,
+        zone_grid,
+        path_grid_slot,
+        resolved_terrain,
+        shared_cell_dummy,
+        overlays,
+        ares_firestorm,
+        triggers,
+        id,
+        requested,
+        false,
+        rules,
+    ) {
+        log::debug!("infantry {id} refused fire action: {cause}");
+    }
+}
 
-    /// The sequencer's default arm (`0x00520D1B..0x00520E4A`), for an action
-    /// with no arm of its own, as a forced Do_Action:
-    /// - moving (locomotor `Is_Moving`, vtable `+0x10` at `0x00520D38`: the
-    ///   active locomotor's query) faster than a tenth: Crawl when prone,
-    ///   else Walk;
-    /// - a deploy action: Deployed;
-    /// - prone: Prone;
-    /// - otherwise Ready.
-    ///
-    /// The sequencer applies the completion facing hint first. An Airstrike
-    /// owner instead repeats stationary secondary fire at520D7E..520E00.
-    fn infantry_default_action(
-        &mut self,
-        id: u64,
-        action: i32,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) {
-        let Some(actor) = self.substrate.entities.get(id) else {
-            return;
-        };
-        //520D38 dispatches ILocomotion+10 for every family, including
-        //ordinary Teleport requests. Keep Rocket's existing false fallback
-        //until its destination producer/lifecycle supplies the common query.
-        //Evidence: jumpjet_infantry_actions --default-motion (54 original
-        //Teleport/Infantry sequencer controls) and existing Walk/Jumpjet rows.
-        let is_moving = super::motion_query::is_moving(actor) == Some(true);
-        let moving = is_moving && actor.foot_speed.above_tenth();
-        // Infantry520D7E..520E00 repeats a stationary designation action
-        // while TarCom and the Airstrike link remain. This uses Is_Moving,
-        // without the default walk arm's speed threshold.
-        if matches!(action, 40 | 41)
-            && actor.airstrike_link().is_some()
-            && actor.attack_target.target().is_some()
-            && !is_moving
-        {
-            let requested = if is_prone(actor) { 41 } else { 40 };
-            if let Err(cause) = self.infantry_do_action(id, requested, true, rules, effects) {
-                log::debug!("infantry {id} designation repeat: {cause}");
-            }
-            if let Some(actor) = self.substrate.entities.get_mut(id) {
-                actor.mission_leaf.set_foot_firing_sequence(0);
-            }
-            return;
-        }
-        let requested = if moving {
-            if is_prone(actor) { DO_CRAWL } else { DO_WALK }
-        } else if deploy_action(action) {
-            DO_DEPLOYED
-        } else if is_prone(actor) {
-            DO_PRONE
-        } else {
-            DO_READY
-        };
-        let result = self.infantry_do_action(id, requested, true, rules, effects);
-        if let Err(cause) = result {
-            log::debug!("infantry {id} action {action} completion: {cause}");
-        }
+/// The next action after an ordinary sequence runs to completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DefaultArm {
+    /// `0x00520D7E..0x00520E00`: a stationary designator repeats his
+    /// designation (40, or 41 lying down) while TarCom and the Airstrike
+    /// link remain, then clears his firing latch.
+    Designation(i32),
+    /// Walk or Crawl while he moves above a tenth of his speed, Deployed
+    /// after a deploy action, Prone lying down, Ready otherwise.
+    Request(i32),
+}
+
+/// The default arm's request for an infantryman whose `action` completed.
+/// `0x00520D38` dispatches `ILocomotion+10` for every family, including
+/// ordinary Teleport requests; Rocket keeps its false fallback until its
+/// destination producer supplies the common query. The designation repeat
+/// uses Is_Moving alone, without the walk arm's speed threshold.
+pub(crate) fn default_arm_request(actor: &GameEntity, has_target: bool, action: i32) -> DefaultArm {
+    let is_moving = super::motion_query::is_moving(actor) == Some(true);
+    if matches!(action, 40 | 41) && actor.airstrike_link().is_some() && has_target && !is_moving {
+        return DefaultArm::Designation(if is_prone(actor) { 41 } else { 40 });
     }
+    let moving = is_moving && actor.foot_speed.above_tenth();
+    DefaultArm::Request(if moving {
+        if is_prone(actor) { DO_CRAWL } else { DO_WALK }
+    } else if deploy_action(action) {
+        DO_DEPLOYED
+    } else if is_prone(actor) {
+        DO_PRONE
+    } else {
+        DO_READY
+    })
 }
 
 impl crate::sim::world::ObjectSubstrate {
@@ -1158,14 +2044,18 @@ impl crate::sim::world::ObjectSubstrate {
     /// Health 0; a death whose `Do_Action` was refused (a sequence with no
     /// frames, `0x0051D70F`) left the previous action, and is raised here.
     pub(crate) fn infantry_health_reset(&mut self, id: u64) {
-        if let Some(actor) = self.entities.get_mut_if(id, |actor| {
-            actor.health.current() <= 0
-                && actor
-                    .mission_leaf
-                    .as_infantry()
-                    .is_some_and(|leaf| !in_death_sequence(leaf.doing()))
-        }) {
-            actor.health.set(1);
+        let needs_reset = self
+            .entities
+            .get_with_core(id)
+            .is_some_and(|(actor, core)| {
+                core.health().current() <= 0
+                    && actor
+                        .mission_leaf
+                        .as_infantry()
+                        .is_some_and(|leaf| !in_death_sequence(leaf.doing()))
+            });
+        if needs_reset && let Some(health) = self.entities.health_mut(id) {
+            health.set(1);
         }
     }
 }

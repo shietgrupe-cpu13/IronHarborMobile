@@ -38,7 +38,7 @@ use crate::util::native_x87::{
 
 /// Transient meteor launch values (Steam gamemd): Anim4222FF..422433 and
 /// VoxelAnim749668..749787 take the same prefix.
-pub(crate) struct MeteorLaunch {
+pub struct MeteorLaunch {
     pub start: IVec3,
     pub velocity: [NativeF32Bits; 3],
     /// The shortened lifetime. Anim's literal 70 (4223D8) only places the
@@ -52,7 +52,7 @@ pub(crate) struct MeteorLaunch {
 /// signed remainder20, unlike the first two: INT_MIN shortens by8, not -8.
 /// Original constructor/prefix controls pin axis pairing, reflection,
 /// ftol, signed origins, duration0 and constrained INT_MIN draws.
-pub(crate) fn meteor_launch(
+pub fn meteor_launch(
     origin: IVec3,
     lifetime: i32,
     min_z: NativeF64Bits,
@@ -153,7 +153,7 @@ impl BounceState {
     /// A fixture's body from the native BounceClass fields, in their
     /// layout order (`+0x00`..`+0x40`).
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_native_for_test(
+    pub fn from_native_for_test(
         elasticity: NativeF64Bits,
         gravity: NativeF64Bits,
         angular_velocity_magnitude: NativeF64Bits,
@@ -204,7 +204,7 @@ impl BounceState {
     /// Meteor tails42395C..423962 /74A7C8..74A7D4 add gravity BACK after
     /// Update. Retain both float stores; bypassing gravity in the integrator
     /// would lose the subtraction/addition rounding of the original.
-    pub(crate) fn compensate_meteor_gravity(&mut self) -> Result<(), NativeX87Error> {
+    pub fn compensate_meteor_gravity(&mut self) -> Result<(), NativeX87Error> {
         self.velocity[2] = X87Chop53::store_f32(X87Chop53::add(
             X87Chop53::load_f32(self.velocity[2])?,
             X87Chop53::load_f64(self.gravity)?,
@@ -215,7 +215,7 @@ impl BounceState {
     /// Fold the whole body, field bits in store order per axis. Every field
     /// is simulation state: the quaternions come off the shared stream in
     /// `Init` even though the physics never reads them back.
-    pub(crate) fn hash_bits(&self, hasher: &mut impl std::hash::Hasher) {
+    pub fn hash_bits(&self, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         self.elasticity.bits().hash(hasher);
         self.gravity.bits().hash(hasher);
@@ -582,7 +582,8 @@ pub trait BounceTerrain {
     /// `CellClass+0x11B`, the cell's height level. Only the difference between
     /// the pre- and post-move cells is read.
     fn cell_height_level(&self, coord: IVec3) -> i32;
-    /// The cell's ramp index, which selects the reflection matrix.
+    /// The cell's ramp index (`voxel_slope::ramp_row`), which selects the
+    /// reflection matrix.
     fn ramp(&self, coord: IVec3) -> u8;
     /// Bounce439FF1/4848B0: independently select the post-snap Cell and query
     /// its cliff direction against the previous world coordinate. None is the
@@ -634,42 +635,22 @@ impl BounceState {
     /// (`0x0C`/`0x1C`/`0x2C`) is never touched, so `M2 ≡ M1ᵀ` here and the block
     /// is a rotate-into-surface-space, reflect, rotate-back round trip.
     ///
-    /// RESIDUAL (GSI-05.14) — only the FLAT ramp is modelled. On ramp 0 the
-    /// table entry is the identity, so both transforms drop out and the whole
-    /// block collapses to `Velocity = (e·Vx, e·Vy, -e·Vz)` — which this
-    /// function computes directly rather than through two identity matrices.
-    /// - Trigger: debris bouncing on a sloped cell.
-    /// - Player effect: it would rebound along the slope's normal in retail and
-    ///   rebounds vertically here, so a chunk landing on a hillside runs
-    ///   downhill in retail and hops in place here.
-    /// - Frequency: `[TIRE]` is the only stock `[VoxelAnims]` entry with a
-    ///   non-zero `Elasticity` (0.8), and `Elasticity = 0` zeroes the velocity
-    ///   whatever the matrix — but all 36 stock `DebrisTypes=` lines name
-    ///   `TIRE`, so every stock section that throws VOXEL debris throws exactly
-    ///   the bouncing type. (Most stock vehicles throw SHP debris instead and
-    ///   never reach this code.) The remaining bound is terrain alone: debris
-    ///   lands on flat ground far more often than on a ramp.
-    /// - Downstream risk: closing it needs the runtime contents of
-    ///   `MATRIX_TABLE_0x00B45188`, which `VXL_MasterLighting_Init` builds from
-    ///   `Matrix3x4_BuildFromRotateXAndFacing` — the eight facings and two
-    ///   slope constants are known, the matrices themselves are UNCHECKED. The
-    ///   `FUN_005AF4D0` row associations differ per row (row 0 pairs the y/z
-    ///   terms first, rows 1 and 2 pair y/x first), so they must be read from
-    ///   disassembly rather than written naturally.
-    ///
-    /// Returns the reflected velocity, or `None` for a ramp this does not
-    /// model.
+    /// The flat matrix reduces to three scalar products. Other stock ramps
+    /// use the same original matrix and f32 transform as Spark and Bullet.
+    /// An out-of-range terrain index has no captured native matrix.
     pub fn reflect_off_ground(
         velocity: [NativeF32Bits; 3],
         elasticity: NativeF64Bits,
         ramp: u8,
     ) -> Result<Option<[NativeF32Bits; 3]>, NativeX87Error> {
+        let scale = X87Chop53::store_f32(X87Chop53::load_f64(elasticity)?)?;
         if ramp != FLAT_RAMP {
-            return Ok(None);
+            let Some(matrix) = crate::map::voxel_slope::slope_matrix(ramp) else {
+                return Ok(None);
+            };
+            return reflect_slope_vector_with_elasticity(velocity, matrix, scale).map(Some);
         }
-        // The elasticity multiplier is the f32 narrowing of the stored double,
-        // not the double itself — `FLD double [ESP+0x64]` / `FSTP float [ESP]`.
-        let scale = X87Chop53::load_f32(X87Chop53::store_f32(X87Chop53::load_f64(elasticity)?)?)?;
+        let scale = X87Chop53::load_f32(scale)?;
 
         let mut out = [NativeF32Bits::POSITIVE_ZERO; 3];
         for (axis, component) in velocity.iter().enumerate() {
@@ -685,9 +666,7 @@ impl BounceState {
         Ok(Some(out))
     }
 
-    /// Pre-existing GSI-05.14 slope response remains a flat approximation.
-    /// Ordinary slopes were already selected before the Phase 3 query repair;
-    /// their reflection is separate physics work, not completed by this slice.
+    /// Retain the flat fallback for an invalid slope read from outside data.
     fn reflect_off_ground_or_flat(
         velocity: [NativeF32Bits; 3],
         elasticity: NativeF64Bits,
@@ -1004,7 +983,127 @@ fn ranged_i32(rng: &mut SimRng, low: i32, high: i32) -> i32 {
     (low as i64 + drawn as i64) as i32
 }
 
-#[cfg(all(test, tests_sim_a_b))]
+/// Reflect a 3D f32 velocity vector off an orthonormal slope matrix with scalar elasticity.
+pub fn reflect_slope_vector_with_elasticity(
+    probe_velocity: [NativeF32Bits; 3],
+    slope_matrix: [NativeF32Bits; 12],
+    elasticity: NativeF32Bits,
+) -> Result<[NativeF32Bits; 3], NativeX87Error> {
+    let axis_probe = [
+        probe_velocity[0],
+        negate_f32_bits(probe_velocity[1])?,
+        probe_velocity[2],
+    ];
+    let inverse = inverse_orthonormal_matrix(slope_matrix)?;
+    let inverse_result = matrix_vector(inverse, axis_probe)?;
+    let mut local = [
+        multiply_store_f32_bits(inverse_result[0], elasticity)?,
+        multiply_store_f32_bits(inverse_result[1], elasticity)?,
+        multiply_store_f32_bits(inverse_result[2], elasticity)?,
+    ];
+    local[2] = negate_f32_bits(local[2])?;
+    let mut reflected = matrix_vector(slope_matrix, local)?;
+    reflected[1] = negate_f32_bits(reflected[1])?;
+    Ok(reflected)
+}
+
+fn inverse_orthonormal_matrix(
+    matrix: [NativeF32Bits; 12],
+) -> Result<[NativeF32Bits; 12], NativeX87Error> {
+    let zero = NativeF32Bits::POSITIVE_ZERO;
+    let mut inverse = [zero; 12];
+    inverse[0] = matrix[0];
+    inverse[1] = matrix[4];
+    inverse[2] = matrix[8];
+    inverse[4] = matrix[1];
+    inverse[5] = matrix[5];
+    inverse[6] = matrix[9];
+    inverse[8] = matrix[2];
+    inverse[9] = matrix[6];
+    inverse[10] = matrix[10];
+    inverse[3] = negative_ordered_product_sum([
+        (matrix[0], matrix[3]),
+        (matrix[8], matrix[11]),
+        (matrix[4], matrix[7]),
+    ])?;
+    inverse[7] = negative_ordered_product_sum([
+        (matrix[1], matrix[3]),
+        (matrix[9], matrix[11]),
+        (matrix[5], matrix[7]),
+    ])?;
+    inverse[11] = negative_ordered_product_sum([
+        (matrix[2], matrix[3]),
+        (matrix[10], matrix[11]),
+        (matrix[6], matrix[7]),
+    ])?;
+    Ok(inverse)
+}
+
+fn negative_ordered_product_sum(
+    pairs: [(NativeF32Bits, NativeF32Bits); 3],
+) -> Result<NativeF32Bits, NativeX87Error> {
+    let first = multiply_f32_value(pairs[0].0, pairs[0].1)?;
+    let second = multiply_f32_value(pairs[1].0, pairs[1].1)?;
+    let third = multiply_f32_value(pairs[2].0, pairs[2].1)?;
+    let partial = X87Chop53::add(first, second);
+    X87Chop53::store_f32(X87Chop53::neg(X87Chop53::add(partial, third)))
+}
+
+pub fn matrix_vector(
+    matrix: [NativeF32Bits; 12],
+    vector: [NativeF32Bits; 3],
+) -> Result<[NativeF32Bits; 3], NativeX87Error> {
+    Ok([
+        ordered_product_sum([
+            (matrix[1], vector[1]),
+            (matrix[2], vector[2]),
+            (matrix[0], vector[0]),
+        ])?,
+        ordered_product_sum([
+            (matrix[5], vector[1]),
+            (matrix[4], vector[0]),
+            (matrix[6], vector[2]),
+        ])?,
+        ordered_product_sum([
+            (matrix[9], vector[1]),
+            (matrix[8], vector[0]),
+            (matrix[10], vector[2]),
+        ])?,
+    ])
+}
+
+fn ordered_product_sum(
+    pairs: [(NativeF32Bits, NativeF32Bits); 3],
+) -> Result<NativeF32Bits, NativeX87Error> {
+    let first = multiply_f32_value(pairs[0].0, pairs[0].1)?;
+    let second = multiply_f32_value(pairs[1].0, pairs[1].1)?;
+    let third = multiply_f32_value(pairs[2].0, pairs[2].1)?;
+    let partial = X87Chop53::add(first, second);
+    X87Chop53::store_f32(X87Chop53::add(partial, third))
+}
+
+fn multiply_f32_value(
+    lhs: NativeF32Bits,
+    rhs: NativeF32Bits,
+) -> Result<crate::util::native_x87::X87Value, NativeX87Error> {
+    Ok(X87Chop53::mul(
+        X87Chop53::load_f32(lhs)?,
+        X87Chop53::load_f32(rhs)?,
+    ))
+}
+
+fn multiply_store_f32_bits(
+    lhs: NativeF32Bits,
+    rhs: NativeF32Bits,
+) -> Result<NativeF32Bits, NativeX87Error> {
+    X87Chop53::store_f32(multiply_f32_value(lhs, rhs)?)
+}
+
+fn negate_f32_bits(value: NativeF32Bits) -> Result<NativeF32Bits, NativeX87Error> {
+    X87Chop53::store_f32(X87Chop53::neg(X87Chop53::load_f32(value)?))
+}
+
+#[cfg(all(test, tests_sim_world))]
 mod tests {
     use super::*;
 
@@ -1069,19 +1168,14 @@ mod tests {
     }
 
     #[test]
-    fn gsi_05_14_sloped_ramps_are_refused_rather_than_approximated() {
-        // The matrix table's runtime contents are UNCHECKED, so a sloped ramp
-        // returns None instead of silently reusing the flat collapse. A caller
-        // that ignored this would rebound vertically off a hillside.
-        let v = [f32bits(3.0), f32bits(-4.0), f32bits(12.0)];
-        for ramp in 1..=16u8 {
-            assert!(
-                BounceState::reflect_off_ground(v, f64bits(0.8), ramp)
-                    .expect("in domain")
-                    .is_none(),
-                "ramp {ramp} must be refused, not approximated by the flat case"
-            );
-        }
+    fn a_tire_rebounds_down_a_sloped_cell() {
+        // BounceClass::Update 439D91..439E89, executed on ramp 1 with a
+        // stock TIRE moving at (5, 4, -25) before gravity.
+        let velocity = [f32bits(5.0), f32bits(4.0), f32bits(-26.4)];
+        let reflected = BounceState::reflect_off_ground(velocity, f64bits(f64::from(0.8_f32)), 1)
+            .unwrap()
+            .expect("stock ramp");
+        assert_eq!(raw(reflected), [0xc17f_2e14, 0x404c_cccb, 0x4166_958a]);
     }
 
     #[test]

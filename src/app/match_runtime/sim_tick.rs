@@ -1,102 +1,117 @@
-//! In-game update phase — advances fixed-step simulation, triggers, path grids, and atlases.
+//! Pure match-layer simulation tick helpers: pass admission decisions,
+//! exact-step receipts, replay recording/sealing, verdict/campaign score
+//! models, pacing inputs, house colour lookups, and tactical world/cell
+//! coordinate conversion.
 //!
-//! Camera control lives in `input::camera`. Building animations, damage fires, sidebar
-//! UI tick, and sound playback live in `presentation::building_anim`.
-//!
-//! ## Dependency rules
-//! - Part of the app layer — may depend on everything.
+//! Full-client tick orchestration lives in [`super::sim_tick_driver`].
 
-#[cfg(feature = "telemetry-dashboard")]
-use crate::util::time::Instant;
 use std::path::Path;
 
-use crate::app::AppState;
-use crate::app::input::commands::{preferred_local_owner, preferred_local_owner_name};
-use crate::app::match_runtime::session::SessionMode;
-
+use crate::app::audio_runtime::AppAudioRuntime;
+use crate::app::match_diagnostics::MatchDiagnosticsState;
+use crate::app::match_runtime::session::{MatchSession, SessionMode};
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::match_runtime::startup::MatchStartup;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::strings::Strings;
 use crate::app::types::SIM_TICK_MS;
 use crate::map::terrain;
-use crate::sim::production;
-use crate::sim::replay::{ReplayLog, ScenarioServiceInput};
-use crate::sim::trigger_runtime::TriggerEffect;
-use crate::sim::world::{FrameEffects, LifecycleOutput, SimFrameOutput, TickLane};
-use crate::ui::game_screen::GameScreen;
+use crate::net::live_commands::LiveCommandSession;
+use crate::sim::replay::{ReplayLog, ReplayStartup};
+use crate::sim::world::{FrameEffects, SimFrameOutput, TickLane};
 
 /// Directory for Rust-only deterministic diagnostic logs.
-const REPLAYS_DIR: &str = "replays";
+pub use crate::app::recent_replays::REPLAYS_DIR;
 
-/// Persist and consume the in-memory deterministic diagnostic log.
-///
-/// The log lives on the app-owned diagnostics owner (F10) and is appended
-/// every recorded tick. Call this at every segment-closing lifecycle point —
-/// match teardown, new match install, in-scenario load before commit, and app
-/// exit — so every timeline leaves a rich command+hash trace for desync
-/// diagnosis. This JSON artifact is separate from the fixed native recording
-/// stream in `sim::replay`. No-op when nothing was recorded. A successful
-/// write consumes the log so repeated teardown hooks do not duplicate it; any
-/// failure restores it for a later retry. Writes
-/// `replays/replay_tick{tick}_{unix_secs}.json`, taking an incrementing
-/// `_n` suffix instead of replacing a segment already published under the
-/// same `(tick, unix second)`.
-pub(crate) fn flush_replay_log(state: &mut AppState) {
-    let can_finish_queue = state.match_state.live_network.is_some();
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-    let can_finish_queue = can_finish_queue && state.frontend.graphics_lost.is_none();
-    let active = &mut state.match_state;
-    let session_tick = match replay_flush_facts(
-        &mut active.sim_runtime,
-        active.match_diagnostics.replay_log.as_mut(),
-        active.frame_stopped,
-        can_finish_queue,
-    ) {
-        ReplayFlush::Sealed(tick) => tick,
-        ReplayFlush::QueueHandoff(pending) => {
-            // The worker stopped before the network queue. Use the same
-            // live completion as an ordinary pass before sealing.
-            finish_threaded_output(state, pending, None);
-            let active = &mut state.match_state;
-            seal_replay_log(
-                &active.sim_runtime,
-                active.match_diagnostics.replay_log.as_mut(),
-                active.frame_stopped,
-            )
+/// A score page only needs an early flush when it can offer Watch Replay.
+/// Other diagnostic segments still flush when their match is retired.
+pub fn offers_result_replay(external: bool, diagnostics: &MatchDiagnosticsState) -> bool {
+    !external
+        && diagnostics
+            .replay_log()
+            .and_then(|log| log.startup.as_deref())
+            .and_then(recent_replay_map)
+            .is_some()
+}
+
+pub fn recent_replay_map(startup: &ReplayStartup) -> Option<&str> {
+    (!cfg!(all(target_arch = "wasm32", target_os = "unknown"))
+        && crate::app::recent_replays::records_mode(startup.recorded_game_mode()))
+    .then(|| startup.map_name())
+}
+
+pub fn write_replay_log(
+    match_diagnostics: &mut MatchDiagnosticsState,
+    session_tick: u64,
+) -> Option<std::path::PathBuf> {
+    match match_diagnostics.flush_to(session_tick, Path::new(REPLAYS_DIR), replay_flush_time()) {
+        Ok(Some(flush)) => {
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            crate::util::crash::record_replay_reference(&flush.path);
+            log::info!(
+                "Deterministic diagnostic log flushed: {} ticks -> {}",
+                flush.tick_count,
+                flush.path.display()
+            );
+            Some(flush.path)
         }
-    };
-    write_replay_log(state, session_tick);
+        Ok(None) => None,
+        Err(e) => {
+            log::error!("Diagnostic-log flush failed: {e}");
+            None
+        }
+    }
 }
 
-/// A panicked frame may have written only a prefix. Keep the recorded
-/// diagnostic journal without resuming that frame or sealing its world.
-pub(crate) fn preserve_replay_after_panic(state: &mut AppState) {
-    let session_tick = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map_or(0, |rt| rt.simulation.session().tick());
-    write_replay_log(state, session_tick);
-}
-
-fn write_replay_log(state: &mut AppState, session_tick: u64) {
-    match state.match_state.match_diagnostics.flush_to(
-        session_tick,
-        Path::new(REPLAYS_DIR),
-        replay_flush_time(),
-    ) {
-        Ok(Some(flush)) => log::info!(
-            "Deterministic diagnostic log flushed: {} ticks -> {}",
-            flush.tick_count,
-            flush.path.display()
-        ),
-        Ok(None) => {}
-        Err(e) => log::error!("Diagnostic-log flush failed: {e}"),
+/// An offline match records what its bots and computer players do from its
+/// first frame on, so its replay needs neither. Network peers keep the hashes
+/// they agree on.
+fn record_offline_actions(sim_runtime: &mut SimHost) {
+    let starts_offline = sim_runtime.runtime().is_some_and(|rt| {
+        let session = rt.simulation.session();
+        session.is_offline_skirmish()
+            && session.started()
+            && session.tick() == 0
+            && !rt.simulation.records_actions()
+    });
+    if starts_offline
+        && let Some(rt) = sim_runtime.write_sim(super::sim_host::SimWrite::Lifecycle)
+        && let Err(reason) = rt.simulation.begin_action_recording()
+    {
+        log::info!("This match's replay will run its computer players again: {reason:#}");
     }
 }
 
 /// Capture the initial world before either a frame or a skirmish cheat can change it.
-pub(crate) fn prepare_replay_recording(state: &mut AppState) {
-    if let Some(rt) = state.match_state.sim_runtime.runtime() {
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_replay_recording(
+    sim_runtime: &mut SimHost,
+    session: &MatchSession,
+    startup: &MatchStartup,
+    match_diagnostics: &mut MatchDiagnosticsState,
+    loaded_map_source: Option<&crate::map::source::LoadedMapSource>,
+    loaded_map_hash: Option<u64>,
+    every_frame_network: bool,
+    process_assets: &ProcessAssets,
+) {
+    if startup.offline_launch().is_some() && match_diagnostics.replay_startup_needed() {
+        record_offline_actions(sim_runtime);
+    }
+    if match_diagnostics.resumes_replay()
+        && let Some(rt) = sim_runtime.write_sim(super::sim_host::SimWrite::Lifecycle)
+    {
+        match_diagnostics.resume_replay(rt, every_frame_network);
+    }
+    if let Some(rt) = sim_runtime.runtime() {
+        let _ = match_diagnostics.get_or_begin_replay(rt);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        match_diagnostics.begin_match_file(loaded_map_source, process_assets.manager());
+        if !match_diagnostics.replay_startup_needed() {
+            return;
+        }
         use crate::sim::replay::ReplayLaunchInput;
-        let campaign = state.match_state.session.network_authored_start();
+        let campaign = session.network_authored_start();
         let launch = campaign
             .map(|campaign| ReplayLaunchInput::MapHouses(&campaign.authored))
             .or_else(|| {
@@ -107,57 +122,57 @@ pub(crate) fn prepare_replay_recording(state: &mut AppState) {
                     .or_else(|| state.match_state.startup.offline_launch())
                     .map(ReplayLaunchInput::Slots)
             });
-        let _ = state.match_state.match_diagnostics.get_or_begin_replay(rt);
-        state.match_state.match_diagnostics.retain_replay_startup(
+        match_diagnostics.retain_replay_startup(
             rt,
             launch,
-            state.match_state.loaded_map_source.as_ref(),
-            state.match_state.loaded_map_hash,
+            loaded_map_source,
+            loaded_map_hash,
             crate::sim::replay::ReplayStartOptions {
-                every_frame_network: state
-                    .match_state
-                    .live_network
-                    .as_ref()
-                    .is_some_and(|live| live.dispatches_every_frame()),
-                quick_coop_starts: state
-                    .match_state
-                    .session
+                every_frame_network,
+                quick_coop_starts: session
                     .network_wol_start()
                     .is_some_and(|start| start.quick_coop),
-                personal_rules: state
-                    .process_assets
+                personal_rules: process_assets
                     .native_rules()
                     .map(|owner| owner.personal_rules().clone())
                     .unwrap_or_default(),
-                campaign_carry_over: state.match_state.session.network_campaign_carry_over(),
+                phobos_setting: Some(process_assets.active_phobos_setting()),
+                campaign_carry_over: session.network_campaign_carry_over(),
+                continuation_locals: session.network_continuation_locals(),
             },
+            session,
         );
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        match_diagnostics.begin_match_file(loaded_map_source, process_assets.manager());
     }
 }
 
-/// Timeline-boundary close (new match install, in-scenario load): a write
-/// failure discards the segment instead of retaining it, so the next
-/// timeline can never append under the previous timeline's header.
-pub(crate) fn close_replay_segment_for_new_timeline(state: &mut AppState) {
-    // The client can continue in this scenario after a developer closes its
-    // replay. Deliver the frame's presentation and network tail as usual.
-    finish_threaded_tick(state, None);
-    let active = &mut state.match_state;
+/// Close and flush the active replay segment when the simulation is already
+/// home (no threaded tick in flight).
+pub fn close_home_replay_segment_for_new_timeline(
+    sim_runtime: &SimHost,
+    match_diagnostics: &mut MatchDiagnosticsState,
+    frame_stopped: bool,
+) {
     let session_tick = seal_replay_log(
-        &active.sim_runtime,
-        active.match_diagnostics.replay_log.as_mut(),
-        active.frame_stopped,
+        sim_runtime,
+        match_diagnostics.replay_log_mut(),
+        frame_stopped,
     );
-    match state
-        .match_state
-        .match_diagnostics
-        .close_segment_for_new_timeline(session_tick, Path::new(REPLAYS_DIR), replay_flush_time())
-    {
-        Ok(Some(flush)) => log::info!(
-            "Deterministic diagnostic log flushed: {} ticks -> {}",
-            flush.tick_count,
-            flush.path.display()
-        ),
+    match match_diagnostics.close_segment_for_new_timeline(
+        session_tick,
+        Path::new(REPLAYS_DIR),
+        replay_flush_time(),
+    ) {
+        Ok(Some(flush)) => {
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            crate::util::crash::record_replay_reference(&flush.path);
+            log::info!(
+                "Deterministic diagnostic log flushed: {} ticks -> {}",
+                flush.tick_count,
+                flush.path.display()
+            )
+        }
         Ok(None) => {}
         Err(e) => {
             log::error!("Diagnostic-log close failed at timeline boundary; segment discarded: {e}")
@@ -165,35 +180,8 @@ pub(crate) fn close_replay_segment_for_new_timeline(state: &mut AppState) {
     }
 }
 
-enum ReplayFlush {
-    Sealed(u64),
-    QueueHandoff(ThreadedTick),
-}
-
-fn replay_flush_facts(
-    host: &mut super::sim_host::SimHost,
-    mut replay_log: Option<&mut ReplayLog>,
-    mut frame_stopped: bool,
-    can_finish_queue: bool,
-) -> ReplayFlush {
-    // A lifecycle write may already have reclaimed the world. The result
-    // still belongs in the journal before the endpoint is read from it.
-    if let Some(pending) = take_threaded_tick(host, replay_log.as_deref_mut()) {
-        if can_finish_queue
-            && pending
-                .output
-                .as_ref()
-                .is_ok_and(|output| output.network_waiting)
-        {
-            return ReplayFlush::QueueHandoff(pending);
-        }
-        frame_stopped |= pending.output.is_err();
-    }
-    ReplayFlush::Sealed(seal_replay_log(host, replay_log, frame_stopped))
-}
-
-fn seal_replay_log(
-    host: &super::sim_host::SimHost,
+pub fn seal_replay_log(
+    host: &SimHost,
     replay_log: Option<&mut ReplayLog>,
     frame_stopped: bool,
 ) -> u64 {
@@ -206,7 +194,7 @@ fn seal_replay_log(
     rt.simulation.session().tick()
 }
 
-fn replay_flush_time() -> u64 {
+pub fn replay_flush_time() -> u64 {
     crate::util::time::SystemTime::now()
         .duration_since(crate::util::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -385,13 +373,17 @@ pub(crate) fn drive_local_player_outcome_exit(state: &mut AppState, wall_ms: u64
 /// The local player's own `[EndGameScreens]` entry for the result just
 /// admitted: its picture and music, or `None` when the rules set names nothing
 /// for this country and half.
-fn local_end_game_entry(
-    state: &AppState,
+pub fn local_end_game_entry<'a>(
+    sim_runtime: &'a SimHost,
+    rules: Option<&'a crate::rules::ruleset::RuleSet>,
     outcome: crate::sim::house_state::HouseOutcomeKind,
-) -> Option<crate::rules::end_game::EndGamePresentation<'_>> {
-    let sim = &state.match_state.sim_runtime.runtime()?.simulation;
+) -> Option<crate::rules::end_game::EndGamePresentation<'a>> {
+    let sim = &sim_runtime.runtime()?.simulation;
     // A mission owns its own result screens; the match card is a match's.
-    if sim.session().uses_campaign_world() {
+    // Someone who watched only AI play has no result of their own.
+    if sim.session().uses_campaign_world()
+        || crate::app::match_runtime::scenario_exit::watching_only_ai(sim)
+    {
         return None;
     }
     let house = sim
@@ -407,33 +399,34 @@ fn local_end_game_entry(
         }
     };
     let country = sim.resolve(house.country()?);
-    state
-        .rules()?
-        .end_game_screens()
-        .presentation(country, kind)
+    rules?.end_game_screens().presentation(country, kind)
 }
 
 /// The battlefield's own theme for the result (`[EndGameScreens] *Music=`).
 ///
 /// It runs when the verdict is taken, after any clip the result waited for,
 /// one beat before the score page asks for its own `Score*` half.
-pub(crate) fn start_verdict_theme(
-    state: &mut AppState,
+pub fn start_verdict_theme(
+    sim_runtime: &SimHost,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    profile: &RetailOptionsProfile,
     outcome: crate::sim::house_state::HouseOutcomeKind,
     wall_ms: u64,
 ) {
-    if !state.persistence.options_profile.custom_end_game_banner {
+    if !profile.custom_end_game_banner() {
         return;
     }
-    let theme = local_end_game_entry(state, outcome)
+    let theme = local_end_game_entry(sim_runtime, rules, outcome)
         .and_then(|entry| entry.banner_music().map(str::to_owned));
     let Some(theme) = theme else {
         return;
     };
-    let Some(assets) = state.process_assets.manager() else {
+    let Some(assets) = process_assets.manager() else {
         return;
     };
-    state.audio.play_theme(&theme, assets, wall_ms);
+    audio.play_theme(&theme, assets, wall_ms);
     log::info!("Match end: the battlefield theme switches to '{theme}'");
 }
 
@@ -442,22 +435,21 @@ pub(crate) fn start_verdict_theme(
 /// `HouseClass::Flag_To_Win 0x004FCBA9` / `Flag_To_Lose 0x004FCDA1` say it with
 /// `EDX = -1`; [`crate::app::match_runtime::sound_dispatch::outcome_eva_event`]
 /// owns that selection for the simulation's event, and this replays the same
-/// selection when the frame's delivery withheld the original for a clip
-/// ([`crate::app::commander_feedback::withholds_verdict_line`]).
-pub(crate) fn play_outcome_eva(
-    state: &mut AppState,
+/// selection when the frame's delivery withheld the original for a clip.
+pub fn play_outcome_eva(
+    sim_runtime: &SimHost,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
     outcome: crate::sim::house_state::HouseOutcomeKind,
 ) {
-    let campaign = state
-        .match_state
-        .sim_runtime
+    let campaign = sim_runtime
         .runtime()
         .is_none_or(|runtime| runtime.simulation.session().uses_campaign_world());
     let event = crate::app::match_runtime::sound_dispatch::outcome_eva_event(outcome, campaign);
     let (Some(sfx), Some(catalog), Some(assets)) = (
-        state.audio.sfx_player.as_mut(),
-        state.process_assets.audio_catalog(),
-        state.process_assets.manager(),
+        audio.sfx_player.as_mut(),
+        process_assets.audio_catalog(),
+        process_assets.manager(),
     ) else {
         return;
     };
@@ -468,67 +460,7 @@ pub(crate) fn play_outcome_eva(
     }
 }
 
-fn build_campaign_score_screen_model(
-    state: &AppState,
-    elapsed_score_ticks: i32,
-) -> crate::ui::campaign_score_shell::CampaignScoreScreenModel {
-    let difficulty = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .and_then(|runtime| {
-            runtime
-                .simulation
-                .session()
-                .campaign_house_difficulties()
-                // Retain the raw campaign selector index: GameExit copies
-                // OptionsClass::Difficulty into Scenario+0x60C (0=Easy,
-                // 1=Medium, 2=Hard) before the standalone score lookup.
-                .map(|(player, _)| player as i32)
-        })
-        .unwrap_or(state.persistence.options_profile.difficulty);
-    let houses = state.match_state.sim_runtime.runtime().map(|runtime| {
-        runtime
-            .simulation
-            .houses()
-            .values()
-            .map(|house| (house.player_control(), house.stats().kills()))
-            .collect::<Vec<_>>()
-    });
-    let side = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .and_then(|runtime| {
-            runtime
-                .simulation
-                .session()
-                .current_house()
-                .and_then(|owner| runtime.simulation.houses().get(&owner))
-                .map(|house| house.side_index())
-        })
-        .unwrap_or(0);
-    let mut model = build_campaign_score_screen_model_from_sources(
-        elapsed_score_ticks,
-        difficulty,
-        &state.match_state.map_ranking,
-        houses.unwrap_or_default(),
-        side,
-        |key| resolve_campaign_score_label(state, key),
-    );
-    model.theme = state
-        .process_assets
-        .side_score_theme(
-            side,
-            crate::rules::ruleset::ScoreTheme::Campaign {
-                over_par: model.over_par,
-            },
-        )
-        .map(str::to_owned);
-    model
-}
-
-fn build_campaign_score_screen_model_from_sources(
+pub fn build_campaign_score_screen_model_from_sources(
     elapsed_score_ticks: i32,
     difficulty: i32,
     ranking: &crate::map::ranking::RankingSection,
@@ -571,8 +503,8 @@ fn build_campaign_score_screen_model_from_sources(
     model
 }
 
-fn resolve_campaign_score_label(state: &AppState, native_key: &str) -> String {
-    state.csf_text(native_key)
+pub fn resolve_campaign_score_label(strings: &Strings, native_key: &str) -> String {
+    strings.text(native_key)
 }
 
 fn format_campaign_score_time(total_seconds: i32) -> String {
@@ -634,32 +566,9 @@ mod campaign_score_model_tests {
     }
 }
 
-/// The dialog's rows from the sim's snapshot, in its order (`0x005C9D7A`).
-fn resolve_score_rows(
-    sim: &crate::sim::world::Simulation,
-    snapshot: &crate::sim::score::TerminalScoreSnapshot,
-    sources: &crate::app::presentation::house_ui::HouseUiSources<'_>,
-    country_name: impl Fn(crate::sim::intern::InternedId) -> Option<String>,
-) -> Vec<crate::ui::score_shell::ScoreRow> {
-    let mut rows: Vec<_> = snapshot
-        .rows
-        .iter()
-        .map(|raw| crate::ui::score_shell::ScoreRow {
-            name: sources.ui_name(sim, raw.owner, raw.country, &country_name),
-            rgb: sources.text_rgb(sim, raw.owner),
-            kills: raw.kills,
-            losses: raw.losses,
-            built: raw.built,
-            score: raw.score,
-        })
-        .collect();
-    crate::ui::score_shell::sort_rows(&mut rows);
-    rows
-}
-
 /// The 0x108 title: the proc writes `GUI:SkirmishScore` for GameMode 5 and
 /// `GUI:MultiplayerScore` otherwise (`0x005C9BDF..0x005C9C34`).
-fn score_title_key(mode: SessionMode) -> &'static str {
+pub fn score_title_key(mode: SessionMode) -> &'static str {
     if mode == SessionMode::Skirmish {
         "GUI:SkirmishScore"
     } else {
@@ -667,169 +576,10 @@ fn score_title_key(mode: SessionMode) -> &'static str {
     }
 }
 
-/// Resolve the end-of-match score presentation from a sim-owned raw snapshot.
-///
-/// Simulation owns contender admission, raw statistics, displayed-score bonus
-/// calculation, and its Scenario RNG draws. This app helper resolves names,
-/// colours, the local side, the title, elapsed wall time, and display order;
-/// the traversal itself is `sim::score`'s.
-fn build_score_screen_model(
-    state: &AppState,
-    elapsed_seconds: i32,
-    aborted: bool,
-) -> crate::ui::score_shell::ScoreScreenModel {
-    use crate::ui::score_shell::ScoreScreenModel;
-
-    let Some(sim) = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map(|rt| &rt.simulation)
-    else {
-        return ScoreScreenModel::default();
-    };
-    // A natural exit reads the snapshot the terminal edge latched. An aborted
-    // match never reached that edge, so it reads the live rows instead: the
-    // page still shows what the player earned, and leaving consumes none of
-    // the Scenario RNG draws the latch owns.
-    let snapshot = if aborted {
-        sim.live_score_snapshot()
-    } else {
-        let Some(snapshot) = sim.terminal_score_snapshot() else {
-            log::error!("Natural match exit reached the score screen without a sim snapshot");
-            return ScoreScreenModel::default();
-        };
-        snapshot.clone()
-    };
-    let raw_snapshot = &snapshot;
-    let computer = state.csf_text("TXT_COMPUTER");
-    let rows = resolve_score_rows(
-        sim,
-        raw_snapshot,
-        &crate::app::presentation::house_ui::HouseUiSources::from_state(state, &computer),
-        |country| crate::app::presentation::house_ui::country_display_name(state, sim, country),
-    );
-    // Scenario +0x34B8: the side of session player 0's country, the local
-    // player in a skirmish (0x0068779A..0x0068782D).
-    let local_owner = crate::app::input::commands::preferred_local_owner_name(state)
-        .as_deref()
-        .and_then(|owner| sim.interner().get(owner));
-    let local_house = local_owner.and_then(|owner| sim.houses().get(&owner));
-    let side = local_house.map_or(0, |house| house.side_index());
-    // Leaving the match is a defeat: the player ended it, so the lose half of
-    // the side's theme and of `[EndGameScreens]` is the one that fits. A match
-    // that ended by itself keeps its own flag.
-    let defeated = aborted || local_house.is_some_and(|house| house.is_defeated());
-    // `Global_DrawScoreScreen_ScoreTheme` (0x1002F4B0, patch site 0x5C9B75)
-    // selects the side's win or lose theme on the local player's
-    // HouseClass+0x1F5 defeated flag; the literal it otherwise pushes is
-    // 0x0082FEBC "SCORE". It keeps that literal when the local player is the
-    // Observer house (`Player [0xA83D4C] == Observer [0xAC1198]`,
-    // 0x1002F4B8..0x1002F4C7).
-    let observing = local_owner.is_some_and(|owner| sim.session().is_observer_house(owner));
-    let theme = (!observing)
-        .then(|| {
-            state.process_assets.side_score_theme(
-                side,
-                crate::rules::ruleset::ScoreTheme::Multiplayer { defeated },
-            )
-        })
-        .flatten()
-        .map(str::to_owned);
-    // `[EndGameScreens]`: the local country's own music and picture, when the
-    // rules set names one. The music replaces the side's theme; the picture
-    // replaces the side art in `open_score_page`. The defeat flag that picks
-    // the half is the same one the native theme selection reads, so an observer
-    // — which has no result of its own — keeps the retail page.
-    //
-    // This is the *score page's* switch (`[VERA] CustomEndGameScore=`,
-    // Options' Custom End Game Score Screen): its background and its theme
-    // move together. The battlefield verdict — a picture over the tactical
-    // view a beat earlier — answers to its own switch and its own keys
-    // (`VictoryArt=`/`VictoryMusic=`), resolved in
-    // `drive_local_player_outcome_exit`, so a player can keep one and drop the
-    // other.
-    //
-    // The score page reads the `Score*` half of the same entry, and borrows
-    // nothing from the banner half: that half is a *battlefield* picture (the
-    // RA3 end-game cards are banners there too), so showing it behind the
-    // score columns is exactly the mix-up this split undoes. A rules set that
-    // wrote only the banner half therefore leaves `background` empty and
-    // `theme` on the side's, which is the retail page.
-    let custom_score = state.persistence.options_profile.custom_end_game_score;
-    let (country_music, background) = (!observing)
-        .then(|| {
-            let house = local_house?;
-            let kind = if defeated {
-                crate::rules::end_game::EndGameKind::Defeat
-            } else {
-                crate::rules::end_game::EndGameKind::Victory
-            };
-            let country = sim.resolve(house.country()?);
-            let presentation = state
-                .rules()?
-                .end_game_screens()
-                .presentation(country, kind)?;
-            let background = if custom_score {
-                presentation
-                    .score_art()
-                    .map(|art| crate::ui::score_shell::ScoreBackground {
-                        shape: art.shape,
-                        palette: art.palette,
-                    })
-            } else {
-                None
-            };
-            let music = if custom_score {
-                presentation.score_music().map(str::to_owned)
-            } else {
-                None
-            };
-            Some((music, background))
-        })
-        .flatten()
-        .unwrap_or_default();
-
-    ScoreScreenModel {
-        title_key: score_title_key(state.match_state.session_mode()),
-        game_number: state.frontend.finished_game_count,
-        // The clock performs native's signed division first. The existing UI
-        // model is unsigned and applies the native 99:59:59 ceiling, so keep
-        // the pathological rollover representation local to this boundary.
-        elapsed_seconds: elapsed_seconds as u32,
-        side,
-        // The country's own music outranks the side's theme; the country's
-        // picture replaces the side art in `open_score_page`.
-        theme: country_music.or(theme),
-        background,
-        rows,
-    }
-}
-
-/// The score page for a match the player left on purpose.
-///
-/// Retail returns to the shell; the score a skirmish has earned up to that
-/// point is still meaningful, and the games this mode follows (RA3, SC2, AoE2)
-/// show it after a resign. The rows come from [`Simulation::live_score_snapshot`]
-/// — the raw counters, no survivor bonus — because an abandoned match has no
-/// terminal edge to latch and leaving must not advance the Scenario RNG.
-pub(crate) fn build_aborted_score_screen_model(
-    state: &AppState,
-    elapsed_seconds: i32,
-) -> crate::ui::score_shell::ScoreScreenModel {
-    build_score_screen_model(state, elapsed_seconds, true)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RuntimeAdvanceMode {
-    WallClock { now_ms: u64 },
-    ExactOneStep,
-}
-
 /// App-local evidence that one tactical diagnostic pump advanced exactly one
 /// gameplay frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ExactStepReceipt {
+pub struct ExactStepReceipt {
     pub tick_before: u64,
     pub tick_after: u64,
     pub binary_frame_before: u32,
@@ -837,7 +587,7 @@ pub(crate) struct ExactStepReceipt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum ExactStepError {
+pub enum ExactStepError {
     #[error(
         "exact tactical step requires an accepted match, installed campaign or committed saved world"
     )]
@@ -852,126 +602,36 @@ pub(crate) enum ExactStepError {
     FrameDelta { actual: u32 },
 }
 
-/// One `AudioSystem::Pump @ 0x00406F70` service pass. It runs once per pass
-/// on the shell, menu, wait and network paths, and at Main_Tick's own points
-/// in a running offline match ([`main_tick_owns_audio_pump`]).
-///
-/// Native reaches the pump from `Network_ServiceLoop @ 0x0048D080`, not from
-/// the game frame, so `SoundSystem::UpdateTick @ 0x004041D0` keeps reaping
-/// finished events, enforcing `Limit=`, ranking and servicing the EVA queue
-/// during a pause, an open menu, a modal dialog and a loading screen. The
-/// `> 33 ms` gate lives inside `SfxPlayer::pump`, as it does in native. The
-/// EVA *dequeue* is the one part a pause does stop: `VoxClass::PlayNextQueued
-/// @ 0x00752780` gates its whole body on `DAT_00b1d428 == 0`, which
-/// `VoxClass::PauseEVA @ 0x007535B0` raises.
-///
-/// Pause is the explicit `GamePause::Enter @ 0x00406F00` path: suspend every
-/// event, stop the playing channels, and pause the EVA/speech stream.
-///
-/// `MatchState::paused` includes VERA's in-game-menu state, the developer
-/// pause and the synchronized online pause. The menu uses gamemd's pause:
-/// `State_Machine @ 0x0048C8B0` brackets its entire
-/// dialog switch — case 5 `OptionsClass::ShowInGameDialog`, case 8
-/// `Show_Diplomacy_Menu`, case 9 `ScenarioClass::ShowMissionRestateBriefing`
-/// — between `StateMachine::EnterPause @ 0x00683EB0`, whose first statement
-/// is `GamePause::Enter`, and `StateMachine::ExitPause @ 0x00683FB0`, whose
-/// last is `GamePause::Exit`. `get_function_callers` on `0x00683EB0` returns
-/// only `State_Machine`, and on `0x00406F00` only that path plus
-/// `ScenarioPause::Enter @ 0x00684060` (the nuke-flash / in-game-movie /
-/// trigger route, not a menu).
-///
-/// So opening the in-game menu in gamemd is a full game pause: the SFX
-/// channels stop and the EVA stream is cut mid-word. Passing `paused`
-/// straight into `set_paused` is the correct behaviour — do **not** add a
-/// "menu open is not really a pause" carve-out here; that would be a
-/// regression against the binary.
-///
-/// Movies are separate owners: every movie takes the hold of
-/// `Audio__PauseForMovie @ 0x005BF580` (guard `0x00ABF35C`: EVA and the
-/// stream players pause, the masters halve), and only full-screen
-/// `Play_Movie @ 0x005BED40` also suspends the sound events (`0x00406EA0`,
-/// resumed by `0x00406EC0`). The movie routes apply both through
-/// `AppAudioRuntime`; the SFX player combines their reasons with this pause.
-pub(crate) fn pump_audio_service(state: &mut AppState, now_ms: u64) {
-    // `Play_Movie @ 0x005BED40`'s Bink loop (`0x00432C70`) never reaches
-    // `Network_ServiceLoop`, so a full-screen movie runs no pump: Theme AI
-    // does not move on past the held song, and only the outputs run.
-    if state.frontend.fullscreen_movie.is_some() {
-        service_audio_outputs(state, now_ms);
-        return;
+pub fn validate_exact_step_receipt(receipt: ExactStepReceipt) -> Result<(), ExactStepError> {
+    let tick_delta = receipt.tick_after.saturating_sub(receipt.tick_before);
+    if tick_delta != 1 {
+        return Err(ExactStepError::TickDelta { actual: tick_delta });
     }
-    crate::app::presentation::building_anim::refresh_coordinate_sound_gains(state);
-    // The process audio service remains live while the loading job holds the
-    // asset-manager lease. Retained simulations still own Main on the shell;
-    // only the process before its first scenario uses the frontend cursor.
-    //Full-screen5BED40 acquires its own shared movie hold synchronously.
-    //It does not also call the scenario/menu pause path684140.
-    let paused = state
-        .match_state
-        .presentation_paused(&state.frontend.screen);
-    let assets = crate::app::loading::pump::audio_service_asset_manager(
-        &state.process_assets,
-        state.frontend.loading_session.as_ref(),
-    );
-    let mut main = crate::app::state::process_main_draws(&state.frontend.frontend_main_rng);
-    state.audio.service_audio(
-        now_ms,
-        paused,
-        assets,
-        state.process_assets.audio_catalog(),
-        &mut main,
-    );
+    let frame_delta = receipt
+        .binary_frame_after
+        .wrapping_sub(receipt.binary_frame_before);
+    if frame_delta != 1 {
+        return Err(ExactStepError::FrameDelta {
+            actual: frame_delta,
+        });
+    }
+    Ok(())
 }
 
-/// The per-pass audio work outside the pump, for the passes whose pump belongs
-/// to Main_Tick: the pause state, the master fades and the device queues.
-/// Native applies the pause synchronously (`GamePause::Enter @ 0x00406F00` /
-/// `Exit`) and ticks the master InterpGroups on its own audio thread
-/// (`0x004095B0`), neither through the pump.
-pub(crate) fn service_audio_outputs(state: &mut AppState, now_ms: u64) {
-    let paused = state
-        .match_state
-        .presentation_paused(&state.frontend.screen);
-    state.audio.service_audio_outputs(now_ms, paused);
-}
-
-/// Whether this pass's audio pump belongs to Main_Tick. In campaign and
-/// skirmish (`g_GameMode` 0 and 5) `Main::ThrottleFrame @ 0x0055E160` only
-/// sleeps, so `Network_ServiceLoop @ 0x0048D080`, and with it
-/// `AudioSystem::Pump`, runs once per `Main_Tick @ 0x0055D360`: after Logic
-/// (`0x0055DE4A`) or on the scenario-pause path (`0x0055D835`). An offline
-/// window parked by focus loss (`0x0055D39B..0x0055D3AE`: `Sleep(500)` and
-/// the Win32 message pump `0x005D4D50`) runs neither, so it is not pumped.
-/// Network modes also pump in the throttle spin, and the in-game menu's
-/// modal pump (`0x00623120`) and the exit and outcome waits pump from their
-/// own loops, so those passes keep the per-pass pump. So does a published
-/// result the exit router leaves waiting for a commander clip: no Main_Tick
-/// runs while it waits (`App::service_match_runtime_once`).
-pub(crate) fn main_tick_owns_audio_pump(state: &AppState, simulation_allowed: bool) -> bool {
-    let match_state = &state.match_state;
-    audio_pump_follows_main_tick(
-        match_state.session_mode(),
-        state.frontend.screen == GameScreen::InGame
-            && simulation_allowed
-            && match_state.startup.admits_ordinary_tick(),
-        match_state.match_presentation.in_game_menu.is_open()
-            || match_state.debug_pause
-            || match_state.scenario_exit.is_some()
-            || match_state.scenario_outcome.is_some()
-            || crate::app::App::local_outcome_exit_ready(state),
-    )
-}
-
-/// [`main_tick_owns_audio_pump`]'s decision: an admitted match in
+/// `main_tick_owns_audio_pump`'s decision: an admitted match in
 /// `g_GameMode` 0 or 5, on a pass no loop of its own pumps.
-fn audio_pump_follows_main_tick(mode: SessionMode, match_admitted: bool, own_loop: bool) -> bool {
+pub fn audio_pump_follows_main_tick(
+    mode: SessionMode,
+    match_admitted: bool,
+    own_loop: bool,
+) -> bool {
     mode.is_single_player() && match_admitted && !own_loop
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WallClockServiceAdmission {
-    simulation: bool,
-    tactical_mutation: bool,
+pub struct WallClockServiceAdmission {
+    pub simulation: bool,
+    pub tactical_mutation: bool,
 }
 
 /// Map the app's two pause sources onto their distinct production effects.
@@ -986,7 +646,7 @@ struct WallClockServiceAdmission {
 /// the counter `0x00A8DAB4` and Main_Tick's reentrancy byte `0x00ABCD58`
 /// (read by `0x0055CBF0`), stay clear here: VERA's in-game modal pass never
 /// runs inside Main_Tick, event execution or the lobby.
-fn wall_clock_service_admission(
+pub fn wall_clock_service_admission(
     paused: bool,
     modal_open: bool,
     mode: SessionMode,
@@ -1006,52 +666,53 @@ fn wall_clock_service_admission(
 /// exact-step entries fill every field from live state, so the freeze matrix
 /// can be exercised from the same predicates production consults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RuntimePassInputs {
-    pub(crate) exact_step: bool,
+pub struct RuntimePassInputs {
+    pub exact_step: bool,
     /// The window owns the foreground; gates input polling.
-    pub(crate) window_active: bool,
+    pub window_active: bool,
     /// The deactivated window freezes the world
-    /// (`AppState::focus_freeze_active`).
-    pub(crate) focus_frozen: bool,
-    pub(crate) startup_admitted: bool,
-    pub(crate) frame_stepping: bool,
-    pub(crate) paused: bool,
-    pub(crate) scenario_paused: bool,
-    pub(crate) menu_open: bool,
-    pub(crate) session_mode: SessionMode,
+    /// (`app::state::focus_freeze_active`).
+    pub focus_frozen: bool,
+    pub startup_admitted: bool,
+    pub frame_stepping: bool,
+    pub paused: bool,
+    pub scenario_paused: bool,
+    pub menu_open: bool,
+    pub session_mode: SessionMode,
     /// The frame pacer's pure timing answer (`should_admit` with no pause
     /// block). Pause/menu service blocking is applied by the decision, not by
     /// the pacer consult.
-    pub(crate) pacer_timing_admits: bool,
+    pub pacer_timing_admits: bool,
     /// `Wait_For_Players` is waiting for a peer's frames: no frame commits.
-    pub(crate) network_wait: bool,
+    pub network_wait: bool,
     /// Its dialog 0xEA is open: the wait loop stops servicing tactical input
     /// and drawing (`0x006497EC` needs `!bVar2`).
-    pub(crate) network_dialog_open: bool,
+    pub network_dialog_open: bool,
 }
 
 /// The admission outcome of one runtime pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RuntimePassDecision {
-    pub(crate) run_sim: bool,
-    pub(crate) tick_lane: TickLane,
-    pub(crate) admitted_by_pacer: bool,
-    pub(crate) tactical_mutation: bool,
+pub struct RuntimePassDecision {
+    pub run_sim: bool,
+    pub tick_lane: TickLane,
+    pub admitted_by_pacer: bool,
+    pub tactical_mutation: bool,
     /// Main_Tick's input poll, which writes the right-drag latch.
-    pub(crate) scroll_input: bool,
+    pub scroll_input: bool,
     /// The camera may take the scroll steps its own clock owes this pass
     /// (`input::camera`): `scroll_input`'s lifecycle without the pacer's timing.
-    pub(crate) camera_scroll: bool,
+    pub camera_scroll: bool,
     /// Game frames are running, whatever this pass's timing. Only then do
     /// Follow and a cinematic pan rewrite the view.
-    pub(crate) frames_running: bool,
-    /// GScreen Input 4F4320 reaches Sidebar Action 6A7780 this pass.
-    /// Main_Tick polls it (55D8AB) only with the window active (A8ED80) and no
-    /// in-game menu (A8EDA0), online too, and returns before it while the
-    /// scenario pauses (55D82E..55D877); Wait_For_Players polls it until
-    /// dialog 0xEA opens (6497EC). Unlike `scroll_input`, no VERA policy
-    /// widens it.
-    pub(crate) sidebar_action: bool,
+    pub frames_running: bool,
+    /// Sidebar Action 6A7780 visits this pass, driving the credits counter,
+    /// strip scroll, tab flash and power-bar animation. VERA runs these UI
+    /// clocks with the world: a deactivated window keeps them going unless the
+    /// configured focus freeze holds, so they follow production progress
+    /// instead of gamemd's unconditional `A8ED80` input poll (55D8AB). The
+    /// menu (A8EDA0), scenario pause (55D82E..55D877) and Wait_For_Players
+    /// dialog (6497EC) still stop them.
+    pub sidebar_action: bool,
 }
 
 /// Decide one in-game runtime pass from raw predicates. This is the single
@@ -1060,7 +721,7 @@ pub(crate) struct RuntimePassDecision {
 /// closed pacer windows all resolve to `run_sim: false`, and a committed
 /// network-modal frame keeps its non-`Ordinary` lane. `sidebar_action_gate_matrix`
 /// pins the matrix through this function.
-pub(crate) fn decide_runtime_pass(inputs: RuntimePassInputs) -> RuntimePassDecision {
+pub fn decide_runtime_pass(inputs: RuntimePassInputs) -> RuntimePassDecision {
     if inputs.exact_step && !inputs.network_wait {
         // Exact diagnostic stepping is an explicit request, not a wall-clock
         // modal pump: it advances exactly one Ordinary frame even while the
@@ -1111,7 +772,11 @@ pub(crate) fn decide_runtime_pass(inputs: RuntimePassInputs) -> RuntimePassDecis
         // stop that remains: Main_Tick returns before input (0x55D830..0x55D859).
         camera_scroll: input_gate && (!scenario_blocks || input_between_frames),
         frames_running: frame_gate && !inputs.paused,
-        sidebar_action: inputs.window_active
+        // The Sidebar Action UI clocks run with the world, not with input
+        // focus: only a configured focus freeze stops them on deactivation
+        // (the same gate as `frame_gate`). Production progress keeps counting
+        // in a visible background window, so credits must not stand still.
+        sidebar_action: !inputs.focus_frozen
             && inputs.startup_admitted
             && !inputs.menu_open
             && !inputs.network_dialog_open
@@ -1738,18 +1403,25 @@ fn after_simulation_pass(
 }
 
 /// Whether an admitted frame ticks on this thread instead of going to the
-/// simulation thread (docs/sim-thread.md). A frame goes only when that saves
+/// simulation thread (docs/en/sim-thread.md). A frame goes only when that saves
 /// this thread time: one expected to cost less here than the last lent one
 /// did (`lend_cost`: its copy, drop and any wait) ticks inline. A frame that
 /// another pass of the service follows (`another_pass_follows`) ticks inline
-/// too unless lending it is measured cheaper. A frame that hashes its state
+/// too unless lending it is measured cheaper. An online frame that another
+/// must run after, before the next picture (`online_frame_first`,
+/// [`LocalFramePacer::another_online_frame_first`]), ticks inline even then:
+/// lending it saves this thread the tick but costs the match a draw, and
+/// with VSync a wait for the screen. A frame that hashes its state
 /// for the replay log always goes: it costs far more than the frames around
 /// it, whose cost the estimate follows, and its tick is known before it runs.
-fn frame_ticks_inline(
+///
+/// [`LocalFramePacer::another_online_frame_first`]: super::frame_pacer::LocalFramePacer::another_online_frame_first
+pub fn frame_ticks_inline(
     must_tick_inline: bool,
     always_lend: bool,
     hashes_state: bool,
     another_pass_follows: bool,
+    online_frame_first: bool,
     lend_cost: Option<std::time::Duration>,
     expected_cost: std::time::Duration,
 ) -> bool {
@@ -1757,7 +1429,21 @@ fn frame_ticks_inline(
     let worth_lending = always_lend || hashes_state || lend_cost.is_none() || lending_is_cheaper;
     must_tick_inline
         || !worth_lending
+        || (online_frame_first && !hashes_state)
         || (another_pass_follows && !(lending_is_cheaper || hashes_state))
+}
+
+/// How many frames a pass of the match service completed, from the world's
+/// tick and frame before and after it: two when it finished the tick lent
+/// before it and ran another here. Zero for a frame still blocked, whose two
+/// counts part.
+pub fn frames_completed(before: (u64, u32), after: (u64, u32)) -> u32 {
+    let frames = after.1.wrapping_sub(before.1);
+    if after.0.wrapping_sub(before.0) == u64::from(frames) {
+        frames
+    } else {
+        0
+    }
 }
 
 /// How often an offline match hashes its state for the replay log: every
@@ -1766,10 +1452,11 @@ fn frame_ticks_inline(
 /// replay verification compares only the ticks the log recorded; on a large
 /// map with many houses one hash costs more than a frame's budget. Network
 /// matches keep [`crate::sim::replay::PLAY_HASH_INTERVAL`].
-const OFFLINE_REPLAY_HASH_INTERVAL: std::num::NonZeroU64 = std::num::NonZeroU64::new(300).unwrap();
+pub const OFFLINE_REPLAY_HASH_INTERVAL: std::num::NonZeroU64 =
+    std::num::NonZeroU64::new(300).unwrap();
 
 /// The replay-log hash interval of normal play: offline or `network`.
-fn play_hash_interval(network: bool) -> std::num::NonZeroU64 {
+pub fn play_hash_interval(network: bool) -> std::num::NonZeroU64 {
     if network {
         crate::sim::replay::PLAY_HASH_INTERVAL
     } else {
@@ -1779,114 +1466,55 @@ fn play_hash_interval(network: bool) -> std::num::NonZeroU64 {
 
 /// Game speed and network FPS for the local frame timer.
 /// Relay-sequenced play uses the online pacer.
-pub(crate) fn local_pacing_inputs(state: &AppState) -> (u8, Option<u16>) {
-    let game_speed = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map(|rt| &rt.simulation)
-        .map_or_else(
-            || {
-                crate::sim::game_options::clamp_game_speed(
-                    state
-                        .match_state
-                        .match_presentation
-                        .in_game_options
-                        .game_speed as i32,
-                )
-            },
-            |sim| {
-                crate::sim::game_options::clamp_game_speed(sim.session().game_options().game_speed)
-            },
-        );
-    (game_speed, super::network_match::frame_budget(state))
-}
-
-/// The online pacer's inputs for canonical `frame`: the relay's timing and
-/// whether `frame` is being recovered. `None` while the match is held
-/// (paused, focus-frozen, scenario-paused, replaying or frame-stepping) or
-/// before the relay's timing arrives; the committed frontier alone then
-/// admits frames (`LocalFramePacer::admits_canonical_frame`). The pass, the
-/// lend decision, the catch-up service and the render continuation all ask
-/// this; each keeps its own policy for a terminal network error.
-pub(crate) fn online_pacing_inputs(
-    state: &AppState,
-    frame: u32,
-    now_ms: u64,
-) -> Option<(crate::net::live_commands::SequencedTiming, bool)> {
-    let live = state.match_state.live_network.as_ref()?;
-    let session = state
-        .match_state
-        .sim_runtime
-        .runtime()?
-        .simulation
-        .session();
-    if state.match_state.paused()
-        || state.focus_freeze_active()
-        || session.scenario_paused()
-        || state.match_state.match_diagnostics.is_replay_playback()
-        || state.diag.debug_frame_step_requested
-    {
-        return None;
-    }
-    let timing = live.sequenced_timing()?;
-    Some((timing, live.recovery_status(now_ms as u32, frame).is_some()))
+pub fn local_pacing_inputs(
+    sim_runtime: &SimHost,
+    live_network: Option<&LiveCommandSession>,
+    fallback_game_speed: i32,
+) -> (u8, Option<u16>) {
+    let game_speed = sim_runtime.runtime().map(|rt| &rt.simulation).map_or_else(
+        || crate::sim::game_options::clamp_game_speed(fallback_game_speed),
+        |sim| crate::sim::game_options::clamp_game_speed(sim.session().game_options().game_speed),
+    );
+    (
+        game_speed,
+        super::network_match::frame_budget(live_network, sim_runtime),
+    )
 }
 
 /// Debug speed is limited to an offline Skirmish; online, LAN and campaign
 /// play keep one frame per paced interval.
-pub(crate) fn debug_speed_allowed(state: &AppState) -> bool {
-    state.match_state.session_mode() == super::session::SessionMode::Skirmish
-        && state.match_state.live_network.is_none()
+pub fn debug_speed_allowed(mode: SessionMode, has_live_network: bool) -> bool {
+    mode == SessionMode::Skirmish && !has_live_network
 }
 
-fn should_record_replay_tick(tick_result: &crate::sim::world::TickResult) -> bool {
+pub fn should_record_replay_tick(tick_result: &crate::sim::world::TickResult) -> bool {
     // The frame tail always emits a hash on a completed terminal frame,
     // including Cooperative's result without a score snapshot. Suspended
     // prefixes leave both the frame commit and hash for the resumed tail.
     tick_result.frame_committed || tick_result.state_hash.is_some()
 }
 
-fn record_replay_frame(log: Option<&mut ReplayLog>, output: &mut SimFrameOutput) {
+pub fn record_replay_frame(log: Option<&mut ReplayLog>, output: &mut SimFrameOutput) {
     if let Some(log) = log
         && should_record_replay_tick(&output.tick)
     {
-        log.record_tick(
-            output.tick.tick,
-            output.take_admitted_commands(),
-            output.tick.state_hash,
-        );
+        log.record_frame(output);
     }
 }
 
-/// Complete the exact frame suspended by ExecuteDoList's message box. Reuse
-/// every output consumer below; neither input admission nor Logic runs again.
-pub(crate) fn resume_after_network_failure(state: &mut AppState) -> bool {
-    advance_one_simulation_frame(
-        state,
-        TickLane::Ordinary,
-        None,
-        FrameResume::ChecksumModal,
-        false,
-    )
-}
-
-pub(crate) fn leave_network_wait(state: &mut AppState) -> bool {
-    advance_one_simulation_frame(
-        state,
-        TickLane::Ordinary,
-        None,
-        FrameResume::NetworkLeave,
-        false,
-    )
+/// Client boundaries that return to an interrupted simulation frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InterruptedFrame {
+    ChecksumModal,
+    NetworkLeave,
+    TriggerMovie,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameResume {
+pub enum FrameResume {
     None,
-    ChecksumModal,
+    Client(InterruptedFrame),
     NetworkWait,
-    NetworkLeave,
     OutcomeWait,
     /// Queue_AI of a network frame whose Logic ran on the simulation thread
     /// (`DeferredClientEffects::hands_off_queue`). It resumes as a network
@@ -1896,7 +1524,7 @@ enum FrameResume {
 
 impl FrameResume {
     /// Run the frame this resume names with the caller's effects.
-    fn run(
+    pub fn run(
         self,
         rt: &mut crate::sim::runtime::SimRuntime,
         due_commands: &[crate::sim::command::CommandEnvelope],
@@ -1904,10 +1532,13 @@ impl FrameResume {
         effects: &mut FrameEffects<'_>,
     ) -> Result<SimFrameOutput, crate::sim::world::FrameAdvanceError> {
         match self {
-            Self::ChecksumModal => rt.resume_after_network_failure(effects),
+            Self::Client(InterruptedFrame::ChecksumModal) => {
+                rt.resume_after_network_failure(effects)
+            }
             Self::NetworkWait | Self::QueueHandoff => rt.resume_network_wait(effects),
-            Self::NetworkLeave => rt.leave_network_wait(effects),
+            Self::Client(InterruptedFrame::NetworkLeave) => rt.leave_network_wait(effects),
             Self::OutcomeWait => rt.resume_outcome_wait(effects),
+            Self::Client(InterruptedFrame::TriggerMovie) => rt.resume_after_trigger_movie(effects),
             Self::None => rt.advance_frame(due_commands, SIM_TICK_MS, tick_lane, effects),
         }
     }
@@ -1916,7 +1547,7 @@ impl FrameResume {
 /// House+56F9, the House colour an Ares `Beam.IsHouseColor` birth keeps
 /// (TechnoClass_FireRadBeam1, Ares.dll 10056010), through the shared
 /// colour-map lookup the other House+56F9 readers use.
-fn house_rgb(
+pub fn house_rgb(
     runtime: Option<&crate::sim::runtime::SimRuntime>,
     colors: &crate::map::houses::HouseColorMap,
     owner: crate::sim::intern::InternedId,
@@ -1934,7 +1565,7 @@ fn house_rgb(
 
 /// House+56FC, the laser color a `LaserColor::House` or `Beam.IsHouseColor`
 /// birth resolves through.
-fn house_laser_rgb(
+pub fn house_laser_rgb(
     runtime: Option<&crate::sim::runtime::SimRuntime>,
     colors: &crate::map::houses::HouseColorMap,
     owner: crate::sim::intern::InternedId,
@@ -2420,137 +2051,33 @@ fn take_threaded_tick(
 /// box's Stop returns to the shell, which saves the replay. A checksum
 /// mismatch never arrives here (it suspends the frame instead), so neither
 /// the log nor the box (`network_failure::vera_body`) calls this a desync.
-fn stop_failed_frame(state: &mut AppState, network: bool, error: &dyn std::fmt::Display) {
+pub fn stop_failed_frame(frame_stopped: &mut bool, network: bool, error: &dyn std::fmt::Display) {
     if network {
         log::error!("Network match stopped by an error, not a desync: {error}");
     } else {
         log::error!("Match stopped by a simulation error: {error}");
     }
-    state.match_state.frame_stopped = true;
+    *frame_stopped = true;
 }
 
-/// Finish the tick the simulation thread ran, waiting for it if it still
-/// runs. `None` when no tick was out; else whether it committed.
-fn finish_threaded_tick(state: &mut AppState, mouse_scroll: Option<(f32, f32)>) -> Option<bool> {
-    let active = &mut state.match_state;
-    let tick = take_threaded_tick(
-        &mut active.sim_runtime,
-        active.match_diagnostics.replay_log.as_mut(),
-    )?;
-    Some(finish_threaded_output(state, tick, mouse_scroll))
-}
-
-fn finish_threaded_output(
-    state: &mut AppState,
-    tick: ThreadedTick,
-    mouse_scroll: Option<(f32, f32)>,
-) -> bool {
-    let ThreadedTick {
-        finish,
-        output,
-        tick_cost,
-        logic_ms: (logic_started_ms, logic_finished_ms),
-    } = tick;
-    let network = finish
-        .deferred
-        .as_ref()
-        .is_some_and(|deferred| deferred.hands_off_queue());
-    let output = match output {
-        Ok(output) => output,
-        Err(error) => {
-            stop_failed_frame(state, network, &error);
-            return false;
-        }
-    };
-    // MainTick55D3DA/55DE0D times the Logic visit up to Queue_AI. It ran on
-    // the simulation thread, not until this thread resumes the exchange,
-    // whose own finish then finds the sample taken.
-    if output.network_waiting
-        && let Some(live) = state.match_state.live_network.as_mut()
-    {
-        live.begin_processing(logic_started_ms as u32);
-        live.finish_processing(logic_finished_ms as u32);
-    }
-    state
-        .platform
-        .frame_pacer
-        .record_frame_cost(tick_cost, true);
-    let committed = finish_simulation_frame(state, finish, output, Some(tick_cost), mouse_scroll);
-    // The draw left this tick's radar-terrain marks with it
-    // (`App::drain_radar_terrain_marks`); they go to the minimap now.
-    drain_radar_terrain_marks(&mut state.match_state);
-    // A network frame stopped at Queue_AI on the simulation thread; its
-    // exchange, dispatch and commit continue here, with the live session.
-    if !pending_network_wait(state) {
-        return committed;
-    }
-    advance_one_simulation_frame(
-        state,
-        TickLane::Ordinary,
-        None,
-        FrameResume::QueueHandoff,
-        true,
-    ) | committed
-}
-
-fn pending_network_wait(state: &AppState) -> bool {
-    state
-        .match_state
-        .sim_runtime
+pub fn pending_network_wait(sim_runtime: &SimHost) -> bool {
+    sim_runtime
         .runtime()
         .is_some_and(|rt| rt.simulation.pending_network_wait())
 }
 
-/// A frame whose client writes are recorded ([`super::deferred_effects`]):
-/// it borrows no app state, so it can run on the simulation thread.
-fn run_deferred_tick(
-    rt: &mut crate::sim::runtime::SimRuntime,
-    deferred: &mut super::deferred_effects::DeferredClientEffects,
-    production_visits: &[production::ProductionFactoryVisit],
-    due_commands: &[crate::sim::command::CommandEnvelope],
-    tick_lane: TickLane,
-    resume: FrameResume,
-) -> Result<SimFrameOutput, crate::sim::world::FrameAdvanceError> {
-    // Sound plays from the frame tail; replay, the initial save and command
-    // logs never reach this path, and a network frame stops at Queue_AI.
-    let mut effects = FrameEffects::for_client(deferred).with_production_strip(production_visits);
-    resume.run(rt, due_commands, tick_lane, &mut effects)
+pub fn pending_trigger_movie(sim_runtime: &SimHost) -> bool {
+    sim_runtime
+        .runtime()
+        .is_some_and(|rt| rt.simulation.trigger_movie_waiting())
 }
 
-/// Collect the HUD facts carried by this visit's sound batch, independently
-/// of whether its audio was already delivered by the synchronous boundary.
-fn frame_hud_messages(
-    output: &SimFrameOutput,
-    sim: &crate::sim::world::Simulation,
-    rules: &crate::rules::ruleset::RuleSet,
-    local_owner: Option<&str>,
-) -> Vec<crate::app::input::messages::HudMessage> {
-    let events = &output.sound_events;
-    let mut messages = super::sound_dispatch::hud_messages(events, sim.interner(), local_owner);
-    if rules.ares_form() {
-        messages.extend(super::sound_dispatch::ares_superweapon_messages(
-            events,
-            sim,
-            rules,
-            local_owner,
-        ));
-    }
-    // The sim fills these labels only when Ares plays.
-    messages.extend(super::sound_dispatch::ares_tech_capture_messages(
-        events,
-        sim,
-        local_owner,
-    ));
-    messages
-}
-
-/// The frame tail on the main thread: the client takes the tick's output.
-fn finish_simulation_frame(
-    state: &mut AppState,
-    finish: FrameFinish,
-    mut output: SimFrameOutput,
-    tick_cost: Option<crate::util::time::Duration>,
-    mouse_scroll: Option<(f32, f32)>,
+/// Whether the running match is blocked on a network failure, interruption, or
+/// fatal frame stop (`network_failure::pending` delegates here).
+pub fn network_failure_pending(
+    screen: &crate::ui::game_screen::GameScreen,
+    frame_stopped: bool,
+    sim_runtime: &SimHost,
 ) -> bool {
     let FrameFinish {
         native_frame,
@@ -3337,7 +2864,7 @@ pub(crate) fn apply_trigger_effects(state: &mut AppState, effects: &[TriggerEffe
 /// Where `DisplayClass::UpdateFoundationCenter @ 0x004A91B0` takes an armed
 /// building's foundation centre from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FoundationCentre {
+pub enum FoundationCentre {
     /// The Cell under the cursor wherever it is. The Home view
     /// (`0x0073181A`), the four view bookmarks (`0x005373C3`, `0x005374B3`,
     /// `0x005375A3`, `0x00537693`) and the radar event jump (`0x00734200`)
@@ -3357,7 +2884,7 @@ pub(crate) enum FoundationCentre {
 impl FoundationCentre {
     /// The centre Cell this call takes, or `None` where the latched centre
     /// (`has_centre`) stays; `cursor` answers the Cell under the cursor.
-    fn cell(
+    pub fn cell(
         self,
         has_centre: bool,
         over_battlefield: bool,
@@ -3371,252 +2898,9 @@ impl FoundationCentre {
     }
 }
 
-/// Re-centre the foundation ([`FoundationCentre`]) through its latch
-/// ([`crate::app::input::state::FoundationLatch`]) and refresh the armed
-/// building's preview there.
-pub(crate) fn update_building_placement_preview(state: &mut AppState, centre: FoundationCentre) {
-    let cursor_cell = |state: &AppState| {
-        screen_point_to_world_cell(
-            state,
-            state.match_state.input.cursor_x,
-            state.match_state.input.cursor_y,
-        )
-    };
-    let Some(type_id) = state.armed_building_type() else {
-        state.match_state.input.building_placement_preview = None;
-        // The world copy beside a lent tick has no Cell heights to pick with.
-        if !state.match_state.sim_runtime.is_lent()
-            && let Some(cell) = centre.cell(
-                state.match_state.input.foundation_latch.origin().is_some(),
-                crate::app::input::camera::cursor_over_battlefield(state),
-                || cursor_cell(state),
-            )
-        {
-            state.match_state.input.foundation_latch.follow(cell);
-        }
-        return;
-    };
-    if state
-        .match_state
-        .input
-        .building_placement_issuer()
-        .is_none()
-    {
-        // Product-only pointer expiry retains the current type/foundation;
-        // it is neither an abandon nor a permission to emit another PLACE.
-        // RESIDUAL: `0x004A91B0` reads only the foundation (+0x117C), not the
-        // product (+0x11A4), so natively the grid keeps following the cursor
-        // after the product expires; here it stays where it was.
-        return;
-    }
-    // The owner's buildings bound the build area (`is_within_build_area`),
-    // and the world copy beside a lent tick has no objects: the preview
-    // answered before the tick left stands until it is back.
-    if state.match_state.sim_runtime.is_lent() {
-        return;
-    }
-    let owner = preferred_local_owner(state);
-    let (Some(owner), Some(sim), Some(rules)) = (
-        owner,
-        state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .map(|rt| &rt.simulation),
-        state.rules(),
-    ) else {
-        state.match_state.input.building_placement_preview = None;
-        return;
-    };
-    let (fw, fh, foundation_str) = rules
-        .object(type_id)
-        .map(|obj| {
-            let (w, h) = obj.foundation.dimensions();
-            (w, h, obj.foundation.clone())
-        })
-        .unwrap_or((1, 1, crate::rules::foundation::Foundation::default()));
-    // Log at info level once per type_id change so it's visible in console.
-    // Process-wide, like the log it throttles.
-    static LAST_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let hash: u64 = type_id
-        .as_bytes()
-        .iter()
-        .fold(0u64, |acc, &b| acc.wrapping_mul(31).wrapping_add(b as u64));
-    if LAST_LOG.swap(hash, std::sync::atomic::Ordering::Relaxed) != hash {
-        log::info!(
-            "Placement preview: type={} foundation=\"{}\" → {}x{}",
-            type_id,
-            foundation_str,
-            fw,
-            fh,
-        );
-    }
-    let mut latch = state.match_state.input.foundation_latch;
-    // UpdateFoundationCenter4A91B0 takes the cursor's Cell from
-    // `RadarClass::Click_Cell_Calc @ 0x00653760` (`0x004A9251`): the
-    // tactical ScreenPixelToCell answer this shared inverse ports.
-    // UpdateFoundationCenter4A91B0 uses center + the type's active offset.
-    // Resolve it before admission/ground/shroud, through the shared owner
-    // also used by a fresh LeftUp; rendering consumes the resulting Cells.
-    let origin = centre
-        .cell(
-            latch.origin().is_some(),
-            crate::app::input::camera::cursor_over_battlefield(state),
-            || cursor_cell(state),
-        )
-        .map(|cell| foundation_str.placement_origin_at_cursor(cell));
-    let overlays = state.overlay_registry();
-    let preview = latch.place(origin, |(rx, ry)| {
-        production::placement_preview_for_owner_with_overlays(
-            sim, rules, &owner, type_id, rx, ry, overlays,
-        )
-    });
-    state.match_state.input.foundation_latch = latch;
-    state.match_state.input.building_placement_preview = preview;
-}
-
-/// Admit the voxel models and grow the SHP atlas when the atlas check finds a
-/// changed look they lack, and again after a growth publishes. A new voxel
-/// model's pictures are drawn the first time a frame shows them
-/// ([`crate::render::unit_atlas::admit_world_models`]); the SHP raster runs on
-/// a worker ([`EntityAtlasGrowth::start`]) and [`publish_entity_atlas_growth`]
-/// completes it. Reuses the process asset manager instead of creating a new
-/// one (avoids re-opening all MIX archives from disk).
-///
-/// [`EntityAtlasGrowth::start`]: crate::render::entity_atlas_growth::EntityAtlasGrowth::start
-pub(crate) fn refresh_entity_atlases(state: &mut AppState) {
-    // The refresh asks the live world's objects, which the world copy beside
-    // a lent tick lacks: a refresh asked then (a growth published beside the
-    // tick) waits for the tick's tail.
-    let lent = state.match_state.sim_runtime.is_lent();
-    state.match_state.match_presentation.atlas_refresh_owed = lent;
-    if lent {
-        return;
-    }
-    let Some(rt) = state.match_state.sim_runtime.runtime() else {
-        return;
-    };
-    let Some(asset_manager) = state.process_assets.manager() else {
-        log::warn!("Atlas refresh skipped: no asset manager available");
-        return;
-    };
-    let presentation = &mut state.match_state.match_presentation;
-    crate::render::unit_atlas::admit_world_models(
-        &mut presentation.unit_atlas,
-        rt.simulation.entities(),
-        asset_manager,
-        Some(&rt.resources.rules),
-        Some(rt.simulation.interner()),
-        state.renderer.gpu.device.limits().max_texture_dimension_2d,
-    );
-    let house_colors = presentation
-        .relation_color_map
-        .as_ref()
-        .unwrap_or(&presentation.house_color_map);
-    presentation.atlas_growth.start(
-        &crate::render::entity_atlas_growth::GrowthSource {
-            sim: &rt.simulation,
-            rules: Some(&rt.resources.rules),
-            asset_manager,
-            house_colors,
-            theater_name: &presentation.theater_name,
-            theater_ext: &presentation.theater_ext,
-            max_texture_dimension_2d: state.renderer.gpu.device.limits().max_texture_dimension_2d,
-        },
-        presentation.sprite_atlas.as_ref(),
-    );
-    // A growth this found running checks the whole world again once it
-    // publishes (`publish_entity_atlas_growth`).
-    presentation
-        .atlas_check
-        .checked(&rt.simulation, house_colors);
-}
-
-/// Publish the finished atlas growths before a picture is judged, then start
-/// the growths the world still needs. `wait` blocks until none runs, so
-/// captures draw complete atlases and never depend on worker timing.
-pub(crate) fn publish_entity_atlas_growth(state: &mut AppState, wait: bool) {
-    loop {
-        let gpu = &state.renderer.gpu;
-        let presentation = &mut state.match_state.match_presentation;
-        if !presentation.atlas_growth.publish(
-            &gpu.device,
-            &gpu.queue,
-            &state.renderer.batch_renderer,
-            &mut presentation.sprite_atlas,
-            wait,
-        ) {
-            return;
-        }
-        refresh_entity_atlases(state);
-        if !wait {
-            return;
-        }
-    }
-}
-
-/// Upsert authoritative occupied-overlay entries into `state.overlays`.
-///
-/// Background: the overlay renderer iterates `state.overlays`, the static list
-/// loaded from the map's `[OverlayPack]`. Sim-side mutations that create new
-/// overlay cells (TIBTRE ore spawn, ore_growth spread) update `OverlayGrid`
-/// but never touched `state.overlays`, so the new cells were invisible even
-/// though their sim state and pathfinding were correct. A coordinate can also
-/// be cleared and later receive a different overlay variant; the renderer only
-/// accepts live data when the cached identity matches. This sync therefore
-/// inserts absent coordinates and updates identity plus frame in place for
-/// existing coordinates. Candidates may be one frame's delta or the full live
-/// occupied set returned after snapshot restoration.
-///
-/// Cleared cached entries are render-inert because the renderer treats live
-/// `OverlayGrid` state as authoritative; a later occupied update or post-load
-/// snapshot replaces their stale identity. Unrelated entries retain their order
-/// and fields.
-pub(crate) fn upsert_occupied_overlay_render_entries(
-    state: &mut AppState,
-    candidates: Vec<crate::map::overlay::OverlayEntry>,
-) {
-    let synced = state
-        .match_state
-        .match_presentation
-        .overlays
-        .upsert_occupied(candidates);
-    if synced != 0 {
-        log::trace!(
-            "Synced {} occupied cells from OverlayGrid to state.overlays",
-            synced
-        );
-    }
-}
-
-// The slot-retaining coordinate upsert lives on OverlayRenderIndex (F08);
-// its contract tests moved with it. Tests here drive the index directly.
-#[cfg(test)]
-fn upsert_overlay_entries(
-    existing: &mut Vec<crate::map::overlay::OverlayEntry>,
-    candidates: Vec<crate::map::overlay::OverlayEntry>,
-) -> usize {
-    let mut index = crate::app::presentation::overlay_index::OverlayRenderIndex::default();
-    index.replace_from_source(std::mem::take(existing));
-    let synced = index.upsert_occupied(candidates);
-    *existing = index.as_slice().to_vec();
-    synced
-}
-
-pub(crate) fn screen_point_to_world(state: &AppState, screen_x: f32, screen_y: f32) -> (f32, f32) {
-    screen_point_to_world_with_camera(
-        (screen_x, screen_y),
-        (
-            state.match_state.input.camera_x,
-            state.match_state.input.camera_y,
-        ),
-        state.match_state.input.zoom_level,
-    )
-}
-
 /// Undo the current view transform before resolving a tactical click. Keep
 /// subpixels here: the shared tactical inverse owns pixel quantization.
-pub(crate) fn screen_point_to_world_with_camera(
+pub fn screen_point_to_world_with_camera(
     screen: (f32, f32),
     camera: (f32, f32),
     zoom: f32,
@@ -3629,7 +2913,7 @@ pub(crate) fn screen_point_to_world_with_camera(
 /// projection to invalidate after collapse, tile changes or world replacement.
 /// Native 6D674C resolves the current cell before reading level/0x100/0x800; see
 /// tools/bridge_click_state_oracle/README.md.
-pub(crate) fn tactical_cells(
+pub fn tactical_cells(
     sim: &crate::sim::world::Simulation,
 ) -> Option<&dyn terrain::TacticalCellLookup> {
     sim.resolved_terrain()
@@ -3640,7 +2924,7 @@ pub(crate) fn tactical_cells(
 ///
 /// Any app code that already has world coordinates should use this instead of
 /// re-calling the tactical inverse inline.
-pub(crate) fn world_point_to_cell(
+pub fn world_point_to_cell(
     world_x: f32,
     world_y: f32,
     cells: Option<&dyn terrain::TacticalCellLookup>,
@@ -3666,73 +2950,43 @@ pub(crate) fn world_point_to_cell(
     )
 }
 
-/// Shared owner for screen-space cursor -> map-cell resolution in the app layer.
-///
-/// This is the entry point UI/input code should use when starting from screen
-/// coordinates and the current camera.
-pub(crate) fn screen_point_to_world_cell(
-    state: &AppState,
-    screen_x: f32,
-    screen_y: f32,
-) -> (u16, u16) {
-    let (world_x, world_y) = screen_point_to_world(state, screen_x, screen_y);
-    world_point_to_cell(
-        world_x,
-        world_y,
-        state
-            .sim_view()
-            .and_then(|view| tactical_cells(view.simulation())),
-    )
-}
-
 #[cfg(all(test, tests_app_match))]
 mod tests {
     use super::{
-        ExactStepError, ExactStepReceipt, frame_ticks_inline, upsert_overlay_entries,
+        ExactStepError, ExactStepReceipt, frame_ticks_inline, frames_completed,
         validate_exact_step_receipt, world_point_to_cell,
     };
-    use crate::map::overlay::OverlayEntry;
-    use crate::map::resolved_terrain::{ResolvedTerrainCell, ResolvedTerrainGrid, zone_class};
-    use crate::rules::terrain_rules::{LandType, SpeedCostProfile};
-    use crate::sim::intern::StringInterner;
-    use crate::sim::terrain_object::{
-        TerrainObjectState, mark_terrain_occupation, unmark_terrain_occupation,
+    use crate::app::match_runtime::frame_pacer::{LocalFramePacer, OnlinePacingInputs};
+    use crate::app::match_runtime::redraw_gate::{
+        DrawLimits, NextPass, ProbeVerdict, RedrawGate, screen_picture_interval,
     };
+    use crate::app::persistence::options_profile::RetailOptionsProfile;
+    use crate::map::resolved_terrain::{ResolvedTerrainCell, ResolvedTerrainGrid};
+    use crate::net::live_commands::{SequencedTiming, turn_frames};
+    use crate::util::time::{Duration, Instant};
     use std::collections::BTreeMap;
-
-    fn entry(rx: u16, ry: u16, overlay_id: u8, frame: u8) -> OverlayEntry {
-        OverlayEntry {
-            rx,
-            ry,
-            overlay_id,
-            frame,
-        }
-    }
+    use vera20k_app_leaf::app::spawn_screen::SpawnScreen;
 
     #[test]
-    fn large_skirmish_outcome_wait_keeps_defeat_notices() {
-        use crate::app::input::messages::HudMessage;
-        use crate::rules::ini_parser::IniFile;
-        use crate::sim::house_state::{HouseOutcomeKind, HouseState};
-        use crate::sim::intern::InternedId;
-        use crate::sim::runtime::SimRuntime;
+    fn only_a_fresh_offline_skirmish_records_its_controllers() {
+        use crate::app::match_runtime::sim_host::SimHost;
         use crate::sim::scenario_session::ScenarioGameMode;
-        use crate::sim::world::{FrameEffects, OutcomeWaitBoundary, Simulation, TickLane};
-
-        struct HoldVoice;
-        impl OutcomeWaitBoundary for HoldVoice {
-            fn wait_complete(&mut self, _: InternedId, _: HouseOutcomeKind) -> bool {
-                false
+        let records = |mode, started: bool, frames: u32| {
+            let mut sim = crate::sim::world::Simulation::with_seed(5);
+            sim.install_session_mode(mode);
+            if started {
+                sim.session_mut_for_test().publish_started();
             }
-        }
-
-        // Make the last elimination and the start of the voice wait share a frame.
-        let patch = IniFile::from_str("[AudioVisual]\nSavourDelay=0\n");
-        let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map_with_patch(
-            "Hills.mmx",
-            &patch,
-        ) else {
-            return;
+            let mut runtime = crate::sim::runtime::SimRuntime::from_simulation(sim);
+            for _ in 0..frames {
+                let lane = crate::sim::world::TickLane::Ordinary;
+                let mut effects = crate::sim::world::FrameEffects::empty();
+                runtime.advance_frame(&[], 66, lane, &mut effects).unwrap();
+            }
+            let mut host = SimHost::without_drivers_for_test();
+            host.install(Some(runtime));
+            super::record_offline_actions(&mut host);
+            host.runtime().unwrap().simulation.records_actions()
         };
         let rules = retail.rules;
         assert_eq!(rules.general.savour_delay_minutes, 0.0);
@@ -3999,6 +3253,320 @@ mod tests {
         );
     }
 
+    /// An online player on a simulated clock whose frames take `tick` each.
+    /// The real pacer decides.
+    struct OnlinePlayer {
+        rate: u16,
+        tick: Duration,
+        start: Instant,
+        now: Instant,
+        pacer: LocalFramePacer,
+        /// The next frame to run.
+        frame: u32,
+        /// When the frame on the simulation thread ends.
+        lent: Option<Instant>,
+    }
+
+    impl OnlinePlayer {
+        /// What lending a frame costs the main thread.
+        const LEND: Duration = Duration::from_micros(1200);
+
+        fn span(&self, frames: u32) -> Duration {
+            Duration::from_secs(frames.into()) / self.rate.into()
+        }
+
+        /// The frames the relay has sent, a turn's when its last is due.
+        fn relay(&self) -> (u32, OnlinePacingInputs) {
+            let turn = turn_frames(self.rate);
+            let turns = (self.now - self.start).as_nanos() / self.span(turn).as_nanos();
+            let frame = turns as u32 * turn;
+            let timing = SequencedTiming {
+                frame,
+                received_at: self.start + self.span(frame),
+                frames_per_second: self.rate,
+                clock_epoch: 0,
+                turn_frames: turn,
+            };
+            let inputs = OnlinePacingInputs {
+                timing,
+                recovery: None,
+                frame_received_at: None,
+            };
+            (frame, inputs)
+        }
+
+        fn waiting(&self) -> u32 {
+            (self.relay().0 + 1).saturating_sub(self.frame)
+        }
+
+        /// `App::service_match_runtime`: returns the frames completed.
+        fn service(&mut self) -> u32 {
+            let (started, mut completed, mut passes) = (self.now, 0, 0);
+            while self.lent.is_none_or(|ends| self.now >= ends) {
+                let before = self.frame;
+                if self.lent.take().is_some() {
+                    self.pacer.record_frame_cost(self.tick, true);
+                    self.frame += 1;
+                }
+                self.pacer.begin_service_pass(started, passes, false);
+                let (now, frame, (frontier, inputs)) = (self.now, self.frame, self.relay());
+                if !self
+                    .pacer
+                    .admits_online_frame(now, frame, frontier, Some(inputs), false)
+                {
+                    break;
+                }
+                let inline = frame_ticks_inline(
+                    false,
+                    false,
+                    frame.is_multiple_of(15),
+                    false,
+                    self.pacer
+                        .another_online_frame_first(now, frame + 1, frontier, Some(inputs)),
+                    Some(Self::LEND),
+                    self.pacer.expected_frame_cost(),
+                );
+                if inline {
+                    self.now += self.tick;
+                    self.pacer.record_frame_cost(self.tick, false);
+                    self.frame += 1;
+                } else {
+                    self.now += Self::LEND;
+                    self.lent = Some(self.now + self.tick);
+                }
+                completed += self.frame - before;
+                passes += 1;
+                if !LocalFramePacer::permits_catch_up(passes, self.now - started, false) {
+                    break;
+                }
+            }
+            self.pacer.end_service();
+            completed
+        }
+
+        /// Whether the next frame runs before a draw (`App::render_frame`).
+        fn defers_draw(&mut self, completed: u32) -> bool {
+            let (now, frame, (frontier, inputs)) = (self.now, self.frame, self.relay());
+            let due = self.lent.is_none()
+                && self
+                    .pacer
+                    .online_frame_due(now, frame, frontier, inputs.timing, false);
+            let next = due.then_some((frame, frontier));
+            self.pacer
+                .defer_online_render(now, completed, completed > 0, next)
+        }
+    }
+
+    /// One second of [`play`]: the frames waiting at its end, and the frames
+    /// and pictures in it.
+    #[derive(Debug, Clone, Copy)]
+    struct Second {
+        waiting: u32,
+        frames: u32,
+        pictures: u32,
+    }
+
+    /// Twenty seconds of an [`OnlinePlayer`] in a battle whose picture always
+    /// changes and takes 4 ms to draw. With VSync the screen refreshes `hz`
+    /// times a second, and a view that scrolls is drawn as often; without,
+    /// draws wait for nothing. The first draw after five seconds takes a
+    /// second longer.
+    fn play(rate: u16, tick: Duration, hz: Option<f64>, scrolls: bool) -> Vec<Second> {
+        const DRAW: Duration = Duration::from_millis(4);
+        let profile = RetailOptionsProfile::default();
+        let start = Instant::now();
+        let mut screen = hz.map(|hz| SpawnScreen::refreshing(hz, start).unwrap());
+        let mut gate = RedrawGate::default();
+        let mut pacer = LocalFramePacer::new();
+        pacer.follow_screen(start, screen.is_some(), || {
+            Some(screen.as_ref()?.millihertz())
+        });
+        let mut player = OnlinePlayer {
+            rate,
+            tick,
+            start,
+            now: start,
+            pacer,
+            frame: 1,
+            lent: None,
+        };
+        let mut stall = Some(Duration::from_secs(1));
+        let (mut seconds, mut pictures, mut frame) = (Vec::new(), 0, player.frame);
+        while seconds.len() < 20 {
+            // A frame that ended on the simulation thread wakes the service.
+            if player.lent.is_some_and(|ends| player.now >= ends) {
+                let completed = player.service();
+                player.pacer.count_frames_without_present(completed);
+            }
+            let probe =
+                !player.pacer.render_deferred() && gate.next_pass(player.now) == NextPass::Probe;
+            let completed = if probe && !gate.probe_due(player.now) {
+                0
+            } else {
+                player.service()
+            };
+            if probe && gate.probe_verdict(None, player.now, false) == ProbeVerdict::DrawWaits {
+                let wake = gate.probe_wake(player.now, None);
+                let wake = player.lent.map_or(wake, |ends| ends.min(wake));
+                player.now = player.now.max(wake);
+            } else if !player.defers_draw(completed) {
+                let asked = player.now;
+                let free = screen
+                    .as_mut()
+                    .map_or(asked, |screen| screen.picture_free(asked));
+                player.now = free + DRAW;
+                if asked - start >= Duration::from_secs(5) {
+                    player.now += stall.take().unwrap_or_default();
+                }
+                if let Some(screen) = &mut screen {
+                    screen.present(player.now);
+                }
+                player
+                    .pacer
+                    .record_presented(player.now, Some(asked), free - asked);
+                let picture =
+                    screen_picture_interval(&profile, scrolls, player.pacer.draw_work(), || {
+                        Some(screen.as_ref()?.millihertz())
+                    });
+                let limits = DrawLimits {
+                    picture,
+                    pointer: None,
+                };
+                gate.record_presented(None, asked, limits);
+                pictures += 1;
+            }
+            while player.now - start >= Duration::from_secs(seconds.len() as u64 + 1) {
+                seconds.push(Second {
+                    waiting: player.waiting(),
+                    frames: player.frame - std::mem::replace(&mut frame, player.frame),
+                    pictures: std::mem::take(&mut pictures),
+                });
+            }
+        }
+        seconds
+    }
+
+    /// One frame beside each draw is one a refresh with VSync: a player whose
+    /// match runs as fast as the screen or faster never made up a stall, and
+    /// the relay slowed the match for everyone.
+    #[test]
+    fn an_online_player_catches_up_after_a_stall_and_keeps_showing_the_match() {
+        for (rate, tick) in [
+            (30, 13),
+            (30, 21),
+            (45, 6),
+            (45, 13),
+            (60, 3),
+            (60, 9),
+            (90, 3),
+            (90, 6),
+        ] {
+            for hz in [Some(59.94), Some(60.0), Some(144.0), None] {
+                let seconds = play(rate, Duration::from_millis(tick), hz, false);
+                let case = format!("{rate} FPS, {tick} ms, {hz:?} Hz: {seconds:?}");
+                let on_time = |seconds: &[Second]| {
+                    seconds
+                        .iter()
+                        .all(|second| second.waiting <= turn_frames(rate) + 2)
+                };
+                let shown = |seconds: &[Second], pictures| {
+                    seconds.iter().all(|second| second.pictures >= pictures)
+                };
+                assert!(on_time(&seconds[..5]), "behind before the stall, {case}");
+                // The stall ends with the sixth second. The relay may slow a
+                // match whose player is still behind two seconds later.
+                assert!(seconds[5].waiting >= u32::from(rate), "no stall, {case}");
+                assert!(on_time(&seconds[7..]), "still behind, {case}");
+                assert!(shown(&seconds[6..8], 28), "{case}");
+                assert!(shown(&seconds[8..], 55), "{case}");
+            }
+        }
+    }
+
+    /// A frame can outlast two refreshes of a fast screen, and a view that
+    /// scrolls is drawn at every one. With only one frame beside each draw, a
+    /// player whose frames take 17 ms falls behind a 45 FPS match even without
+    /// a stall.
+    #[test]
+    fn an_online_player_whose_view_scrolls_on_a_fast_screen_catches_up() {
+        for (rate, tick) in [(30, 24), (45, 17), (60, 12), (90, 6)] {
+            let seconds = play(rate, Duration::from_millis(tick), Some(120.0), true);
+            let case = format!("{rate} FPS, {tick} ms: {seconds:?}");
+            let on_time = |second: &Second| second.waiting <= turn_frames(rate) + 2;
+            assert!(seconds[..5].iter().all(on_time), "before the stall, {case}");
+            // The relay slows no match for a player who gains on it.
+            assert!(
+                seconds[6..]
+                    .iter()
+                    .all(|second| on_time(second) || second.frames > u32::from(rate)),
+                "{case}"
+            );
+            assert!(seconds[13..].iter().all(on_time), "still behind, {case}");
+            assert!(
+                seconds[6..].iter().all(|second| second.pictures >= 55),
+                "{case}"
+            );
+        }
+    }
+
+    /// A PC too slow for its match stays behind: it spends its time on the
+    /// frames and still shows them, on any screen.
+    #[test]
+    fn an_online_player_who_stays_behind_keeps_showing_the_match() {
+        for tick in [18, 25, 40] {
+            for hz in [Some(59.94), Some(144.0), None] {
+                let seconds = play(60, Duration::from_millis(tick), hz, false);
+                let case = format!("{tick} ms, {hz:?} Hz: {seconds:?}");
+                for second in &seconds[6..] {
+                    assert!(second.waiting > 8, "{case}");
+                    assert!(second.frames * tick as u32 >= 850, "{case}");
+                    assert!(second.pictures >= 45, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Only the frame a draw goes beside is lent, and a hashing one always.
+    #[test]
+    fn an_overdue_online_frame_ticks_here_even_where_lending_is_cheaper() {
+        let ms = Duration::from_millis;
+        let inline = |hashes, first| {
+            frame_ticks_inline(false, false, hashes, false, first, Some(ms(1)), ms(9))
+        };
+        assert!(!inline(false, false));
+        assert!(inline(false, true));
+        assert!(!inline(true, true));
+        // The first frame of a match is lent to learn what lending costs.
+        assert!(!frame_ticks_inline(
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            ms(9)
+        ));
+        assert!(frame_ticks_inline(
+            false,
+            false,
+            false,
+            false,
+            true,
+            None,
+            ms(9)
+        ));
+    }
+
+    #[test]
+    fn a_pass_counts_the_lent_frame_it_finished_and_the_one_it_ran() {
+        assert_eq!(frames_completed((9, 20), (9, 20)), 0);
+        assert_eq!(frames_completed((9, 20), (10, 21)), 1);
+        assert_eq!(frames_completed((9, u32::MAX), (11, 1)), 2);
+        // A frame blocked on the network leaves the two counts apart.
+        assert_eq!(frames_completed((9, 20), (10, 20)), 0);
+        assert_eq!(frames_completed((9, 20), (9, 21)), 0);
+    }
+
     #[test]
     fn world_point_to_cell_round_trips_ground_iso_anchor() {
         let (rx, ry, z) = (10_u16, 5_u16, 4_u8);
@@ -4043,50 +3611,6 @@ mod tests {
         assert_eq!(
             world_point_to_cell(world.0, world.1, Some(&terrain)),
             (16, 16)
-        );
-    }
-
-    #[test]
-    fn world_point_to_cell_forwards_bridge_lookup() {
-        let (world_x, world_y) = (150.0, 180.0);
-        let height_map = BTreeMap::new();
-        let bridge_cells = BTreeMap::from([(
-            (10, 5),
-            crate::map::terrain::TacticalBridgeCell {
-                structural: true,
-                direction_zero: true,
-            },
-        )]);
-        let expected = crate::map::terrain::screen_to_cell_tactical_inverse(
-            world_x,
-            world_y,
-            crate::map::terrain::TacticalInverseContext {
-                cells: Some(&crate::map::terrain::TacticalCellFixture {
-                    levels: &height_map,
-                    bridges: Some(&bridge_cells),
-                }),
-                viewport_offset_x: 0.0,
-                viewport_offset_y: 0.0,
-            },
-        );
-        let (expected_rx, expected_ry) = match expected {
-            crate::map::terrain::TacticalInverseResult::Cell { rx, ry }
-            | crate::map::terrain::TacticalInverseResult::Fallback { rx, ry } => (rx, ry),
-        };
-
-        assert_eq!(
-            world_point_to_cell(
-                world_x,
-                world_y,
-                Some(&crate::map::terrain::TacticalCellFixture {
-                    levels: &height_map,
-                    bridges: Some(&bridge_cells)
-                })
-            ),
-            (
-                expected_rx.round().max(0.0) as u16,
-                expected_ry.round().max(0.0) as u16,
-            )
         );
     }
 

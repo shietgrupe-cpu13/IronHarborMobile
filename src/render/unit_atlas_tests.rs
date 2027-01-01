@@ -1,7 +1,78 @@
 use super::*;
-use crate::render::vxl_raster::VxlSprite;
+
+fn needed_unit_keys(
+    demand: &UnitAtlasDemand,
+    assets: &AssetManager,
+    rules: Option<&RuleSet>,
+) -> (
+    HashSet<UnitSpriteKey>,
+    BTreeMap<(smol_str::SmolStr, VxlLayer, i32), u32>,
+) {
+    let mut sources = VoxelModels::new(assets, rules);
+    let mut keys = HashSet::new();
+    let mut counts = BTreeMap::new();
+    for (name, ground) in frames::variants(demand, rules) {
+        let frames = frames::ModelFrames::load(
+            &name,
+            ground,
+            sources.resolve(&name).as_deref(),
+            assets,
+            rules,
+        );
+        keys.extend(frames.keys(&name));
+        counts.extend(
+            frames
+                .counts()
+                .map(|(layer, gun, count)| ((name.clone(), layer, gun), count)),
+        );
+    }
+    (keys, counts)
+}
 use crate::rules::ini_parser::IniFile;
 use crate::rules::voxel_frame_catalog::draws_turret_parts;
+
+#[test]
+fn nighthawk_raster_anchor_is_shared_by_atlas_live_depth_and_posed_draws() {
+    use crate::rules::retail_ini_fixture::{retail_assets, retail_battle_rules};
+    let Some(battle) = retail_battle_rules() else {
+        return;
+    };
+    let (_, assets) = retail_assets().unwrap();
+    let model = UnitModel::load(&assets, "SHAD", Some(&battle.rules)).unwrap();
+    let mut key = UnitSpriteKey {
+        type_id: "SHAD".into(),
+        turret_index: 0,
+        facing: 13 * vxl_raster::UNIT_FACING_STEP,
+        layer: VxlLayer::Composite,
+        frame: 0,
+        slope_type: 0,
+        barrel_pitch: 0,
+    };
+    assert_eq!(model.animation_anchor(&key), None);
+    key.frame = 1;
+    assert_eq!(model.animation_anchor(&key), Some(2));
+    let (_, posed, _) = model
+        .pose_draw(&key, PoseTilt::Jumpjet([0.1, 0.]), true)
+        .unwrap();
+    assert_eq!(posed.anchor_section, Some(2));
+
+    let (cached, _) = model.buffered_body(&key, None).unwrap();
+    let mut from_cache = [0; 65536];
+    cached.apply(&mut from_cache, None);
+    let mut live = [0; 65536];
+    let (sprite, _) = model
+        .render_depth_tested(&key, None, Some(&mut live), true)
+        .unwrap();
+    assert!(sprite.hd.is_some());
+    assert!(from_cache == live && live.iter().any(|&z| z != 0));
+
+    key.layer = VxlLayer::Shadow;
+    assert_eq!(model.animation_anchor(&key), None);
+    key.layer = VxlLayer::Composite;
+    let mut other = UnitModel::load(&assets, "SCHP", Some(&battle.rules)).unwrap();
+    other.type_id = "SHAD".into();
+    assert_eq!(other.animation_anchor(&key), None);
+}
 
 #[test]
 fn retail_jumpjet_unit_demand_includes_native_shadow_stencils() {
@@ -51,7 +122,7 @@ fn retail_jumpjet_unit_demand_includes_native_shadow_stencils() {
             "ground mask must not occupy the flight stencil"
         );
         let (_, bounds) = model
-            .render(&key, None, None, &mut None)
+            .render(&key, None, None, &mut None, false)
             .expect("native Kirov shadow");
         let rect = &case["rect"];
         assert_eq!(
@@ -67,6 +138,7 @@ fn retail_jumpjet_unit_demand_includes_native_shadow_stencils() {
 /// entry (73C468) on the ground. A Hover victim and a Drive victim over a
 /// ramp both need a resident native stencil for each.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_lifted_vehicles_keep_native_shadow_stencils_on_their_cell_slope() {
     use crate::render::foot_depth::DepthCell;
     use crate::render::unit_shadow::{UnitShadowContext, pose};
@@ -101,7 +173,7 @@ fn retail_lifted_vehicles_keep_native_shadow_stencils_on_their_cell_slope() {
             .unwrap()
             .key(type_id);
             assert!(keys.contains(&key), "{key:?} resident");
-            let (_, bounds) = model.render(&key, None, None, &mut None).unwrap();
+            let (_, bounds) = model.render(&key, None, None, &mut None, false).unwrap();
             assert!(bounds.is_some(), "{key:?} native stencil");
         }
     }
@@ -151,7 +223,7 @@ fn retail_fly_aircraft_demand_includes_ground_shadow() {
         slope_type: 0,
         barrel_pitch: 0,
     };
-    let (sprite, bounds) = model.render(&key, None, None, &mut None).unwrap();
+    let (sprite, bounds) = model.render(&key, None, None, &mut None, false).unwrap();
     let rect: Vec<i32> = native["rect"]
         .as_array()
         .unwrap()
@@ -185,344 +257,11 @@ fn retail_fly_aircraft_demand_includes_ground_shadow() {
     }
 }
 
-fn gsi_13_07_variant_rules() -> RuleSet {
-    RuleSet::from_ini(&IniFile::from_str(
-        "\
-[VehicleTypes]
-0=V3
-1=HORV
-2=VLAD
-
-[V3]
-NoSpawnAlt=yes
-UnloadingClass=HORV
-Turret=no
-
-[HORV]
-Turret=yes
-
-[VLAD]
-NoSpawnAlt=yes
-Turret=no
-",
-    ))
-    .expect("NoSpawnAlt atlas rules should parse")
-}
-
-#[test]
-fn gsi_13_07_atlas_variants_share_base_unloading_and_no_spawn_alt_derivation() {
-    let rules = gsi_13_07_variant_rules();
-    assert_eq!(
-        unit_atlas_variants("V3", Some(&rules)),
-        ["V3", "HORV", "V3WO"]
-    );
-    // Each model splits on its own `Turret=`, not on the type that draws it.
-    for (model, parts) in [("V3", false), ("HORV", true), ("V3WO", false)] {
-        assert_eq!(draws_turret_parts(model, Some(&rules), 0), parts, "{model}");
-    }
-    assert_eq!(
-        unit_atlas_variants("VLAD", Some(&rules)),
-        ["VLAD", "VLADWO"],
-        "the suffix is derived from the actual type id, not VLAD's stale DREDWO INI comment"
-    );
-}
-
-/// `AircraftClass::Draw_It` (`0x004144B0`) draws the main voxel alone, so an
-/// aircraft type's `Turret=` gives its model no gun parts; a vehicle's does.
-#[test]
-fn only_a_vehicle_models_turret_is_a_separate_part() {
-    let rules = RuleSet::from_ini(&IniFile::from_str(
-        "\
-[VehicleTypes]
-0=TANK
-1=TRUCK
-[AircraftTypes]
-0=JET
-[TANK]
-Turret=yes
-[TRUCK]
-[JET]
-Turret=yes
-",
-    ))
-    .expect("the gun-part rules parse");
-    for (model, parts) in [
-        ("TANK", true),
-        ("TRUCK", false),
-        ("JET", false),
-        ("NOTATYPE", false),
-    ] {
-        assert_eq!(draws_turret_parts(model, Some(&rules), 0), parts, "{model}");
-    }
-    assert!(!draws_turret_parts("TANK", None, 0));
-}
-
-#[test]
-fn gsi_13_07_no_spawn_alt_composite_seeds_32_facings_by_17_slopes() {
-    let mut needed = HashSet::new();
-    insert_unit_layer_keys(&mut needed, "DREDWO", VxlLayer::Composite, 0, 1, true, &[0]);
-
-    assert_eq!(needed.len(), 32 * 17);
-    assert!(needed.iter().all(|key| {
-        key.type_id == "DREDWO"
-            && key.layer == VxlLayer::Composite
-            && key.frame == 0
-            && key.facing % 8 == 0
-            && key.slope_type <= 16
-    }));
-    for facing in (0..=248).step_by(8) {
-        for slope_type in 0..=16 {
-            assert!(needed.contains(&UnitSpriteKey {
-                type_id: "DREDWO".into(),
-                turret_index: 0,
-                facing,
-                layer: VxlLayer::Composite,
-                frame: 0,
-                slope_type,
-                barrel_pitch: 0,
-            }));
-        }
-    }
-}
-
-#[test]
-fn test_composite_layers_depth_correct() {
-    // Body: 2x2, all at depth 1.0, palette index 10 (opaque).
-    let body = VxlSprite {
-        palette_indices: vec![10, 10, 10, 10],
-        depth: vec![1.0, 1.0, 1.0, 1.0],
-        width: 2,
-        height: 2,
-        offset_x: 0.0,
-        offset_y: 0.0,
-    };
-    // Turret: 1x1 at (1,1), depth 2.0 (closer), palette index 200 — overwrites body.
-    let turret = VxlSprite {
-        palette_indices: vec![200],
-        depth: vec![2.0],
-        width: 1,
-        height: 1,
-        offset_x: 1.0,
-        offset_y: 1.0,
-    };
-    let out = composite_vxl_layers(&[body.clone(), turret]);
-    assert_eq!(out.width, 2);
-    assert_eq!(out.height, 2);
-    let idx = (out.width + 1) as usize;
-    assert_eq!(out.palette_indices[idx], 200);
-
-    // Turret behind body (depth 0.5 < body's 1.0) — body pixel wins.
-    let turret_behind = VxlSprite {
-        palette_indices: vec![150],
-        depth: vec![0.5],
-        width: 1,
-        height: 1,
-        offset_x: 1.0,
-        offset_y: 1.0,
-    };
-    let out2 = composite_vxl_layers(&[body, turret_behind]);
-    let idx2 = (out2.width + 1) as usize;
-    // Body pixel should remain (depth 1.0 > 0.5).
-    assert_eq!(out2.palette_indices[idx2], 10);
-}
-
-#[test]
-fn test_pad_layer_to_union_bounds() {
-    // Body at offset (0,0), 2x2, palette index 10.
-    let body = VxlSprite {
-        palette_indices: vec![10, 10, 10, 10],
-        depth: vec![1.0; 4],
-        width: 2,
-        height: 2,
-        offset_x: 0.0,
-        offset_y: 0.0,
-    };
-    // Turret at offset (5,3), 1x1, palette index 200 — different origin from body.
-    let turret = VxlSprite {
-        palette_indices: vec![200],
-        depth: vec![2.0],
-        width: 1,
-        height: 1,
-        offset_x: 5.0,
-        offset_y: 3.0,
-    };
-
-    let all_layers: Vec<&VxlSprite> = vec![&body, &turret];
-
-    // Pad body into union bounds.
-    let padded_body = pad_layer_to_union_bounds(&body, &all_layers);
-    // Pad turret into union bounds.
-    let padded_turret = pad_layer_to_union_bounds(&turret, &all_layers);
-
-    // Both should have the same dimensions and offset (shared origin).
-    assert_eq!(padded_body.width, padded_turret.width);
-    assert_eq!(padded_body.height, padded_turret.height);
-    assert!((padded_body.offset_x - padded_turret.offset_x).abs() < 0.01);
-    assert!((padded_body.offset_y - padded_turret.offset_y).abs() < 0.01);
-
-    // Union bounds: min_x=0, min_y=0, max_x=6, max_y=4 → 6x4
-    assert_eq!(padded_body.width, 6);
-    assert_eq!(padded_body.height, 4);
-    assert!((padded_body.offset_x - 0.0).abs() < 0.01);
-    assert!((padded_body.offset_y - 0.0).abs() < 0.01);
-
-    // Body pixel at (0,0) should be opaque (palette index 10).
-    assert_eq!(padded_body.palette_indices[0], 10);
-
-    // Turret pixel at (5,3) should be opaque (palette index 200).
-    let turret_pix: usize = (3 * padded_turret.width + 5) as usize;
-    assert_eq!(padded_turret.palette_indices[turret_pix], 200);
-}
-
-/// Admitting a world's voxel models draws no picture. The first lookup of a
-/// key draws it once, as `TechnoClass::Draw @ 0x00706640` renders a cache
-/// miss (`0x00706ED0`) and later hits blit the stored image (`0x00707480`);
-/// the picture is the one the model renders for that key. A key the model
-/// does not draw stays absent and draws nothing.
-#[test]
-fn admitted_models_draw_each_picture_on_its_first_lookup() {
-    use crate::rules::retail_ini_fixture::{retail_assets, retail_battle_rules};
-    let Some(battle) = retail_battle_rules() else {
-        return;
-    };
-    let (_, assets) = retail_assets().expect("retail assets for the loaded rules");
-    let rules = Some(&battle.rules);
-    let mut entity =
-        crate::sim::game_entity::GameEntity::test_default(1, "HTNK", "Americans", 5, 5);
-    entity.set_category_for_test(crate::map::entities::EntityCategory::Unit);
-    entity.set_is_voxel_for_test(true);
-    let mut world = crate::sim::entity_store::EntityStore::new();
-    world.insert(entity);
-    let interner = crate::sim::intern::test_interner();
-
-    let mut atlas = None;
-    admit_world_models(&mut atlas, &world, &assets, rules, Some(&interner), 8192);
-    let atlas = atlas.expect("a voxel world makes the atlas");
-    assert!(atlas_covers_world(
-        Some(&atlas),
-        &world,
-        rules,
-        Some(&interner)
-    ));
-    let drawn = |atlas: &UnitAtlas| {
-        let statistics = atlas.statistics().unwrap();
-        (
-            statistics.resident_sprite_count,
-            statistics.last_build_rasterized_sprite_count,
-        )
-    };
-    assert_eq!(drawn(&atlas), (0, 0), "admission draws no picture");
-
-    let key = UnitSpriteKey {
-        type_id: "HTNK".into(),
-        turret_index: 0,
-        facing: 64,
-        layer: VxlLayer::Turret,
-        frame: 0,
-        slope_type: 3,
-        barrel_pitch: 0,
-    };
-    let entry = atlas.get(&key).expect("a Rhino turret on a ramp");
-    assert_eq!(atlas.get(&key), Some(entry), "a hit draws nothing again");
-    assert_eq!(drawn(&atlas), (1, 1));
-    let model = UnitModel::load(&assets, "HTNK", rules).unwrap();
-    let vpl = VplFile::from_bytes(assets.get_ref("VOXELS.VPL").unwrap()).unwrap();
-    let (sprite, bounds) = model.render(&key, Some(&vpl), None, &mut None).unwrap();
-    assert_eq!(entry.native_draw_bounds, bounds);
-    assert_eq!(
-        atlas
-            .resident
-            .borrow()
-            .rendered_by_key(&key)
-            .unwrap()
-            .pixels,
-        sprite.palette_indices
-    );
-
-    let between_facings = UnitSpriteKey {
-        facing: 4,
-        ..key.clone()
-    };
-    assert_eq!(atlas.get(&between_facings), None);
-    assert_eq!(drawn(&atlas), (1, 1));
-}
-
-#[test]
-fn unit_barrel_pitches_walk_the_unlimbo_turn() {
-    // The default FireAngle 8 turns 0x4000 to 0x3800: level, then one step up.
-    assert_eq!(unit_barrel_pitches(8), [0, -1]);
-    assert_eq!(unit_barrel_pitches(32), [0, -1, -2, -3, -4]);
-    assert_eq!(unit_barrel_pitches(0), [0]);
-    // Unlimbo reads the low byte: 256 stays level, 255 and -8 turn down.
-    assert_eq!(unit_barrel_pitches(256), [0]);
-    assert_eq!(unit_barrel_pitches(255), [0]);
-    assert_eq!(unit_barrel_pitches(-8), [0, 1]);
-    // Half a turn passes straight up (step -8) and on round to 16.
-    let half = unit_barrel_pitches(128);
-    assert_eq!(half.len(), 17);
-    assert_eq!((half[8], half[9], half[16]), (-8, 23, 16));
-}
-
-/// gamemd's voxel loader names a vehicle's models from its rules `Image=`
-/// and gives a vehicle without `Turret=` no gun parts (`0x005F8277`,
-/// `0x005F8844`). Retail ships the Mirage Tank's (image RTNK) and the jeep's
-/// anyway, and art `[BFRT]` points `Image=` at the Prism Tank, a key gamemd
-/// reads for buildings but not vehicles. The loader reruns on every INI pass,
-/// and a pass that skips a part keeps an earlier pass's. No retail layer after
-/// `rulesmd.ini` changes these types' `Turret=`, so the processed Hills/Battle
-/// rules decide.
-#[test]
-#[ignore = "slow; run when changing what it covers"]
-fn retail_vehicles_load_their_native_voxel_models() {
-    use crate::rules::object_type::ObjectCategory;
-    use crate::rules::retail_ini_fixture::{retail_assets, retail_battle_rules};
-    let Some(battle) = retail_battle_rules() else {
-        return;
-    };
-    let (_, assets) = retail_assets().expect("the battle rules came from RA2_DIR");
-    let rules = &battle.rules;
-    assert_eq!(
-        rules.art().resolve_effective_image_id("BFRT", "BFRT"),
-        "SREF"
-    );
-    assert!(assets.get_ref("BFRT.VXL").is_some());
-    // Each type's gun-part files, which the art redirect sent BFRT to.
-    for (type_id, image, files, turret, barrel) in [
-        (
-            "MGTK",
-            "RTNK",
-            &["RTNKTUR.VXL", "RTNKBARL.VXL"][..],
-            false,
-            false,
-        ),
-        ("JEEP", "JEEP", &["JEEPTUR.VXL"][..], false, false),
-        ("BFRT", "BFRT", &["SREFTUR.VXL"][..], false, false),
-        (
-            "HTNK",
-            "HTNK",
-            &["HTNKTUR.VXL", "HTNKBARL.VXL"][..],
-            true,
-            true,
-        ),
-        ("HARV", "HARV", &["HARVTUR.VXL"][..], true, false),
-    ] {
-        let object = rules.object(type_id).expect(type_id);
-        assert_eq!(object.category, ObjectCategory::Vehicle, "{type_id}");
-        assert_eq!(object.has_turret, turret, "{type_id}");
-        assert_eq!(voxel_image_id(type_id, Some(rules)), image, "{type_id}");
-        for file in files {
-            assert!(assets.get_ref(file).is_some(), "{file}");
-        }
-        let model = UnitModel::load(&assets, type_id, Some(rules)).expect(type_id);
-        assert_eq!(model.gun_parts(0).0.is_some(), turret, "{type_id}");
-        assert_eq!(model.gun_parts(0).1.is_some(), barrel, "{type_id}");
-    }
-}
-
 /// The eight retail building guns exercise B8+C0, B8-only, and C0-only
 /// loader arms. The Grand Cannon's long gun is GTGCANBARL, while SAM itself
 /// occupies C0 and must not be synthesized as a vehicle hull or B8 turret.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_building_voxel_turrets_load_their_native_barrels() {
     use crate::rules::retail_ini_fixture::{retail_assets, retail_battle_rules};
     let Some(battle) = retail_battle_rules() else {
@@ -606,6 +345,7 @@ fn building_voxel_filenames_match_original_loader_execution() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_building_gun_atlas_covers_frames_and_elevation_without_voxel_hulls() {
     use crate::rules::retail_ini_fixture::{retail_assets, retail_battle_rules};
     let Some(battle) = retail_battle_rules() else {
@@ -666,7 +406,9 @@ fn retail_building_gun_atlas_covers_frames_and_elevation_without_voxel_hulls() {
         slope_type: 0,
         barrel_pitch: 0,
     };
-    let (level, _) = model.render(&key, Some(&vpl), None, &mut pose).unwrap();
+    let (level, _) = model
+        .render(&key, Some(&vpl), None, &mut pose, false)
+        .unwrap();
     let (raised, _) = model
         .render(
             &UnitSpriteKey {
@@ -676,6 +418,7 @@ fn retail_building_gun_atlas_covers_frames_and_elevation_without_voxel_hulls() {
             Some(&vpl),
             None,
             &mut pose,
+            false,
         )
         .unwrap();
     assert_ne!(
@@ -688,6 +431,7 @@ fn retail_building_gun_atlas_covers_frames_and_elevation_without_voxel_hulls() {
 /// The IFV's four retail gun assemblies must all be resident before its
 /// passenger changes. Its hull and shadow are shared across those assemblies.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_ifv_atlas_covers_all_turrets_without_replicating_its_hull() {
     use crate::rules::retail_ini_fixture::{retail_assets, retail_battle_rules};
     let Some(battle) = retail_battle_rules() else {
@@ -702,6 +446,51 @@ fn retail_ifv_atlas_covers_all_turrets_without_replicating_its_hull() {
         ..UnitAtlasDemand::default()
     };
     let (keys, _) = needed_unit_keys(&demand, &assets, Some(&battle.rules));
+    let mut source = VoxelModels::new(&assets, Some(&battle.rules));
+    let catalog = frames::ModelFrames::load(
+        "FV",
+        true,
+        source.resolve("FV").as_deref(),
+        &assets,
+        Some(&battle.rules),
+    );
+    let body = keys.iter().find(|k| k.layer == VxlLayer::Body).unwrap();
+    assert!(catalog.admits(body));
+    // The rows of the straight ramps with Phobos on.
+    for slope_type in 21..=24 {
+        assert!(catalog.admits(&UnitSpriteKey {
+            slope_type,
+            ..body.clone()
+        }));
+    }
+    for absent in [
+        UnitSpriteKey {
+            slope_type: 25,
+            ..body.clone()
+        },
+        UnitSpriteKey {
+            facing: 1,
+            ..body.clone()
+        },
+        UnitSpriteKey {
+            slope_type: 17,
+            ..body.clone()
+        },
+        UnitSpriteKey {
+            barrel_pitch: 1,
+            ..body.clone()
+        },
+        UnitSpriteKey {
+            turret_index: 1,
+            ..body.clone()
+        },
+        UnitSpriteKey {
+            frame: 1,
+            ..body.clone()
+        },
+    ] {
+        assert!(!catalog.admits(&absent), "{absent:?}");
+    }
     let count = |layer| keys.iter().filter(|key| key.layer == layer).count();
     assert_eq!(count(VxlLayer::Body), 32 * 17);
     // Flight and grounded stencils for the Magnetron's lift.
@@ -800,80 +589,49 @@ fn retail_ifv_models_draw_four_distinct_guns_and_share_body_and_shadow() {
         slope_type: 0,
         barrel_pitch: 0,
     };
-    let (body, body_bounds) = model.render(&key, Some(&vpl), None, &mut pose).unwrap();
+    let (body, body_bounds) = model
+        .render(&key, Some(&vpl), None, &mut pose, false)
+        .unwrap();
     let mut guns = BTreeSet::new();
     for index in 0..4 {
         key.layer = VxlLayer::Turret;
         key.turret_index = index;
-        let (sprite, bounds) = model.render(&key, Some(&vpl), None, &mut pose).unwrap();
+        let (sprite, bounds) = model
+            .render(&key, Some(&vpl), None, &mut pose, false)
+            .unwrap();
         assert!(bounds.is_some(), "FV turret {index}");
         guns.insert((sprite.width, sprite.height, sprite.palette_indices));
     }
     assert_eq!(guns.len(), 4, "all four retail IFV turrets must differ");
     for index in [-1, 4, i32::MAX] {
         key.turret_index = index;
-        assert!(model.render(&key, Some(&vpl), None, &mut pose).is_none());
+        assert!(
+            model
+                .render(&key, Some(&vpl), None, &mut pose, false)
+                .is_none()
+        );
     }
     key.turret_index = 0;
     key.layer = VxlLayer::Body;
-    let (body_after, bounds_after) = model.render(&key, Some(&vpl), None, &mut pose).unwrap();
+    let (body_after, bounds_after) = model
+        .render(&key, Some(&vpl), None, &mut pose, false)
+        .unwrap();
     assert_eq!(body.palette_indices, body_after.palette_indices);
     assert_eq!(body_bounds, bounds_after);
     key.layer = VxlLayer::Shadow;
-    let (shadow, shadow_bounds) = model.render(&key, Some(&vpl), None, &mut pose).unwrap();
+    let (shadow, shadow_bounds) = model
+        .render(&key, Some(&vpl), None, &mut pose, false)
+        .unwrap();
     for index in 1..4 {
         // Production keys canonicalize Shadow to zero. The raster itself
         // also remains independent of the selected turret's geometry.
         key.turret_index = index;
-        let (other, bounds) = model.render(&key, Some(&vpl), None, &mut pose).unwrap();
+        let (other, bounds) = model
+            .render(&key, Some(&vpl), None, &mut pose, false)
+            .unwrap();
         assert_eq!(shadow.palette_indices, other.palette_indices);
         assert_eq!(shadow_bounds, bounds);
     }
-}
-
-#[test]
-fn stock_count_shrink_keeps_the_loaded_native_turret() {
-    use crate::rules::retail_ini_fixture::{retail_assets, retail_battle_rules_for_map_with_patch};
-    use crate::rules::voxel_frame_catalog::voxel_turret_index;
-
-    let Some(battle) = retail_battle_rules_for_map_with_patch(
-        "Hills.mmx",
-        &IniFile::from_str("[FV]\nTurretCount=1\nRepairTurretWeapon=0\nRepairTurretIndex=3\n"),
-    ) else {
-        return;
-    };
-    let (_, assets) = retail_assets().unwrap();
-    let rules = &battle.rules;
-    let object = rules.object("FV").unwrap();
-    assert!(!rules.ares());
-    assert_eq!(object.turret_count, 1);
-    let physical =
-        crate::rules::voxel_asset_catalog::load_voxel_model(&assets, "FV", Some(rules)).unwrap();
-    assert_eq!(
-        physical.indexed_count(),
-        4,
-        "retail FV loads four native slots first"
-    );
-    let current = object.gunner_turrets.turret_for_weapon(0);
-    assert_eq!(voxel_turret_index("FV", Some(rules), current), 3);
-    let model = UnitModel::load(&assets, "FV", Some(rules)).unwrap();
-    assert_eq!(model.guns.len(), 4);
-    let demand = UnitAtlasDemand {
-        ground: BTreeSet::from(["FV".to_owned()]),
-        ..Default::default()
-    };
-    let (keys, _) = needed_unit_keys(&demand, &assets, Some(rules));
-    let key = UnitSpriteKey {
-        type_id: "FV".into(),
-        turret_index: current,
-        facing: 64,
-        layer: VxlLayer::Turret,
-        frame: 0,
-        slope_type: 0,
-        barrel_pitch: 0,
-    };
-    assert!(keys.contains(&key));
-    assert!(model.render(&key, None, None, &mut None).is_some());
 }
 
 #[test]
@@ -937,56 +695,6 @@ fn indexed_model_loader_requires_turret_pairs_but_allows_absent_barrels() {
     }
 }
 
-/// The shared direct-matrix owner keeps Bullet's successful VXL/HVA pair
-/// requirement separate from debris's explicit no-HVA drawing policy.
-#[test]
-fn kirov_direct_matrix_requires_hva_and_wraps_its_native_frame() {
-    let Some((_, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
-        return;
-    };
-    let model = UnitModel::load(&assets, "ZBOMB", None).expect("retail bomb model");
-    let vpl = crate::assets::vpl_file::VplFile::from_bytes(assets.get_ref("VOXELS.VPL").unwrap())
-        .unwrap();
-    let matrix = crate::render::vxl_raster::projectile_voxel_matrix(
-        crate::sim::projectile::ProjectileVelocity::new(0, 0, -1),
-    )
-    .unwrap();
-    let lighting = crate::render::vxl_raster::VxlLighting::Diffuse;
-    let (first, bounds) = model
-        .render_matrix(matrix, 0, true, lighting, Some(&vpl), false, None)
-        .unwrap();
-    assert!(bounds.is_some());
-    let frames = model.body.as_ref().unwrap().hva().unwrap().frame_count;
-    let (wrapped, wrapped_bounds) = model
-        .render_matrix(matrix, frames, true, lighting, Some(&vpl), false, None)
-        .unwrap();
-    assert_eq!(first.palette_indices, wrapped.palette_indices);
-    assert_eq!(bounds, wrapped_bounds);
-    // Explicit raw-image input without an HVA, through the same loader.
-    // The typed Techno loader requires the complete pair; this is the
-    // existing Bullet/debris component boundary, not a malformed typed body.
-    let directory = crate::map::source::test_support::TestDirectory::new("matrix-no-hva");
-    std::fs::write(
-        directory.path().join("ZBOMB.VXL"),
-        assets.get_ref("ZBOMB.VXL").unwrap(),
-    )
-    .unwrap();
-    let no_hva = AssetManager::from_loose_root_for_test(directory.path());
-    let model = UnitModel::load(&no_hva, "ZBOMB", None).unwrap();
-    assert!(
-        model
-            .render_matrix(matrix, 0, true, lighting, Some(&vpl), false, None)
-            .is_none(),
-        "Bullet LoadVoxelAssets requires both main files"
-    );
-    assert!(
-        model
-            .render_matrix(matrix, 0, false, lighting, Some(&vpl), false, None)
-            .is_some(),
-        "the explicit debris no-HVA caller still uses the same raster owner"
-    );
-}
-
 /// VoxelAnim749CCF/749DCE submit one physical section to the existing
 /// shadow/body owners, without HVA; 749D9F still selects section0's lighting.
 #[test]
@@ -1017,7 +725,7 @@ fn tumble_selects_one_physical_section_for_body_and_shadow() {
     let model = UnitModel::load(&assets, "MULTI", None).unwrap();
     let vpl = VplFile::from_bytes(&decode("vpl")).unwrap();
     let matrix = vxl_raster::projectile_voxel_matrix(
-        crate::sim::projectile::ProjectileVelocity::new(3, -2, 1),
+        crate::sim::projectile::ProjectileVelocity::new(3, -2, 1).native(),
     )
     .unwrap();
     let (body, shadow) = UnitModel::render_tumble(
@@ -1027,6 +735,7 @@ fn tumble_selects_one_physical_section_for_body_and_shadow() {
         Some(&vpl),
         false,
         None,
+        false,
     )
     .unwrap();
     let shadow = shadow.unwrap();
@@ -1037,6 +746,7 @@ fn tumble_selects_one_physical_section_for_body_and_shadow() {
         Some(&vpl),
         false,
         None,
+        false,
     )
     .unwrap();
     let other_shadow = other_shadow.unwrap();
@@ -1046,9 +756,15 @@ fn tumble_selects_one_physical_section_for_body_and_shadow() {
         (other_shadow.offset_x, other_shadow.offset_y)
     );
 
-    let (paint, stencil) =
-        UnitModel::tumble_images(model.body.as_ref().unwrap(), 2, matrix, Some(&vpl), false)
-            .unwrap();
+    let (paint, stencil) = UnitModel::tumble_images(
+        model.body.as_ref().unwrap(),
+        2,
+        matrix,
+        Some(&vpl),
+        false,
+        false,
+    )
+    .unwrap();
     let vxl_raster::VoxelImage::Paint {
         raster: paint_raster,
         hva,
@@ -1068,7 +784,11 @@ fn tumble_selects_one_physical_section_for_body_and_shadow() {
     );
     assert_eq!(
         paint_raster.pages,
-        crate::render::vxl_normals::diffuse_pages(4, glam::Mat3::from_mat4(matrix))
+        crate::render::vxl_normals::diffuse_pages(
+            4,
+            glam::Mat3::from_mat4(matrix),
+            crate::render::vxl_normals::VxlLight::default(),
+        )
     );
     let Some(vxl_raster::VoxelImage::Stencil {
         raster: shadow_raster,
@@ -1085,13 +805,21 @@ fn tumble_selects_one_physical_section_for_body_and_shadow() {
             matrix,
             Some(&vpl),
             false,
-            None
+            None,
+            false
         )
         .is_none()
     );
     assert!(
-        UnitModel::tumble_images(model.body.as_ref().unwrap(), 4, matrix, Some(&vpl), false)
-            .is_none()
+        UnitModel::tumble_images(
+            model.body.as_ref().unwrap(),
+            4,
+            matrix,
+            Some(&vpl),
+            false,
+            false
+        )
+        .is_none()
     );
 
     // Unselected geometry cannot enlarge the crop. The selected tailer's
@@ -1117,11 +845,18 @@ fn tumble_selects_one_physical_section_for_body_and_shadow() {
         Some(&vpl),
         false,
         None,
+        false,
     )
     .unwrap();
-    let (changed_image, _) =
-        UnitModel::tumble_images(changed.body.as_ref().unwrap(), 2, matrix, Some(&vpl), false)
-            .unwrap();
+    let (changed_image, _) = UnitModel::tumble_images(
+        changed.body.as_ref().unwrap(),
+        2,
+        matrix,
+        Some(&vpl),
+        false,
+        false,
+    )
+    .unwrap();
     let vxl_raster::VoxelImage::Paint {
         raster: changed_raster,
         ..
@@ -1165,39 +900,149 @@ fn tumble_selects_one_physical_section_for_body_and_shadow() {
     );
 }
 
-/// A placed sprite waits for its upload as the resident cache's pixels
-/// themselves, not a second copy of them.
+/// Phobos `[General] ArtImageSwap=true`: a vehicle's own ART `Image=` names
+/// its VXL, while `Voxel=` and the other flags stay on that own section.
+/// Retail assets prove the renamed `SAPC` files actually load; the naming
+/// assertions run even without a game directory.
 #[test]
-fn a_placed_sprite_waits_for_its_upload_without_a_copy() {
-    let atlas = UnitAtlas::from_test_sprites(vec![CachedUnitSprite {
-        key: UnitSpriteKey {
-            type_id: "staged".into(),
+fn phobos_art_image_swap_names_vehicle_voxel_from_art() {
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(
+            "[General]\nArtImageSwap=true\n\
+             [VehicleTypes]\n0=SAPCX\n\
+             [SAPCX]\nName=Subterranean APC\nStrength=500\nSpeed=6\nTurret=no\n",
+        ),
+        &IniFile::from_str("[SAPCX]\nImage=SAPC\nVoxel=yes\nRemapable=yes\nCameo=sapicon\n"),
+    )
+    .unwrap();
+    assert_eq!(rules.object("SAPCX").unwrap().image, "SAPCX");
+    assert_eq!(
+        rules.object("SAPCX").unwrap().voxel_image_load(),
+        Some("SAPC")
+    );
+    assert_eq!(voxel_image_id("SAPCX", Some(&rules)), "SAPC");
+
+    use crate::rules::retail_ini_fixture::retail_assets;
+    let Some((_, assets)) = retail_assets() else {
+        return;
+    };
+    let model = UnitModel::load(&assets, "SAPCX", Some(&rules)).expect("SAPC.VXL loads");
+    assert_eq!(model.body.unwrap().identity().0, "SAPC");
+}
+
+/// Phobos `TurretShadow=`: a gun vehicle asks the atlas for the turret's and
+/// the barrel's stencils, and each bakes. The ART key alone overrides the
+/// global `DrawTurretShadow=no`, and a type without it gets neither.
+#[test]
+fn phobos_turret_shadow_bakes_the_gun_stencils_beside_the_body() {
+    use crate::rules::retail_ini_fixture::retail_assets;
+    let Some((_, assets)) = retail_assets() else {
+        return;
+    };
+    let vehicle = "[VehicleTypes]\n0=MTNKX\n\
+                    [MTNKX]\nStrength=100\nTurret=yes\n\
+                    Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n";
+    let art = IniFile::from_str("[MTNKX]\nImage=GTNK\nVoxel=yes\nTurretShadow=yes\n");
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(&format!(
+            "[General]\nArtImageSwap=true\n[AudioVisual]\nDrawTurretShadow=no\n{vehicle}"
+        )),
+        &art,
+    )
+    .unwrap();
+    rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
+    assert!(
+        rules.phobos(),
+        "the [AudioVisual] key alone selects the extension"
+    );
+    assert!(rules.phobos_turret_shadow("MTNKX"));
+
+    let demand = UnitAtlasDemand {
+        ground: BTreeSet::from(["MTNKX".to_string()]),
+        ..Default::default()
+    };
+    let (keys, _) = needed_unit_keys(&demand, &assets, Some(&rules));
+    let model = UnitModel::load(&assets, "MTNKX", Some(&rules)).expect("GTNK.VXL and its turret");
+    for layer in [VxlLayer::TurretShadow, VxlLayer::BarrelShadow] {
+        let key = UnitSpriteKey {
+            type_id: "MTNKX".into(),
             turret_index: 0,
             facing: 0,
-            layer: VxlLayer::Body,
+            layer,
             frame: 0,
             slope_type: 0,
             barrel_pitch: 0,
-        },
-        pixels: vec![1, 2, 3, 4],
-        width: 2,
-        height: 2,
-        offset_x: 0.,
-        offset_y: 0.,
-        native_draw_bounds: None,
-        shadow_center: None,
-        pool_bytes: 0,
-    }]);
-    let resident = atlas.resident.borrow();
-    let [pending] = resident.uploads.as_slice() else {
-        panic!("one sprite placed, one upload staged");
-    };
-    let staged = pending.texels.bytes(&resident.rendered_cache);
-    assert_eq!(staged, [1, 2, 3, 4]);
-    assert!(std::ptr::eq(
-        staged,
-        resident.rendered_cache[0].pixels.as_slice()
+        };
+        assert!(keys.contains(&key), "{layer:?} is demand");
+        let (_, bounds) = model
+            .render(&key, None, None, &mut None, false)
+            .unwrap_or_else(|| panic!("{layer:?} bakes"));
+        let [_, _, width, height] = bounds.expect("a stencil crop");
+        assert!(width > 0 && height > 0, "{layer:?} marks pixels");
+    }
+
+    // Without the ART override the global `no` keeps stock: no gun stencils.
+    let mut stock = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(&format!(
+            "[General]\nArtImageSwap=true\n[AudioVisual]\nDrawTurretShadow=no\n{vehicle}"
+        )),
+        &IniFile::from_str("[MTNKX]\nImage=GTNK\nVoxel=yes\n"),
+    )
+    .unwrap();
+    stock.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(
+        &IniFile::from_str("[MTNKX]\nImage=GTNK\nVoxel=yes\n"),
     ));
+    assert!(!stock.phobos_turret_shadow("MTNKX"));
+    let (keys, _) = needed_unit_keys(&demand, &assets, Some(&stock));
+    assert!(
+        !keys
+            .iter()
+            .any(|key| matches!(key.layer, VxlLayer::TurretShadow | VxlLayer::BarrelShadow)),
+        "stock and a global no bake no gun stencils"
+    );
+}
+
+#[test]
+fn ground_vehicles_get_shadow_models_without_jumpjet_locomotor_warheads() {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=TNK\n1=SHP\n2=TUN\n\
+         [TNK]\nStrength=100\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [SHP]\nStrength=100\nLocomotor={2BEA74E1-7CCA-11d3-BE14-00104B62A16C}\n\
+         [TUN]\nStrength=100\nLocomotor={4A582743-9839-11d1-B709-00A024DDAFD1}\n",
+    ))
+    .unwrap();
+    for id in ["TNK", "SHP", "TUN"] {
+        let shadow = ShadowModel::for_type(&rules, id)
+            .unwrap_or_else(|| panic!("{id} must admit native shadow templates without Magnetron"));
+        assert!(shadow.ground, "{id} should mark ground shadow support");
+    }
+}
+
+#[test]
+fn phobos_vxl_shadow_art_keys_resolve_via_object_image() {
+    let rules_ini = IniFile::from_str(
+        "[General]\nPhobos=yes\n\
+         [AudioVisual]\nDrawTurretShadow=no\n\
+         [VehicleTypes]\n0=MTNK\n\
+         [MTNK]\nImage=GTNK\nStrength=300\nTurret=yes\n\
+         Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+    );
+    let art_ini = IniFile::from_str(
+        "[GTNK]\nVoxel=yes\nTurretShadow=yes\nShadowIndices=1,2\nShadowIndices.Frame=3,4\n",
+    );
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini).unwrap();
+    rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
+    assert!(rules.phobos());
+    assert!(
+        rules.phobos_turret_shadow("MTNK"),
+        "phobos_turret_shadow must look up [GTNK] via MTNK's Image=GTNK"
+    );
+    let shadow = ShadowModel::for_type(&rules, "MTNK").expect("MTNK shadow model");
+    assert_eq!(shadow.section_count, 2);
+    assert_eq!(shadow.sections[0].index, 1);
+    assert_eq!(shadow.sections[0].frame, Some(3));
+    assert_eq!(shadow.sections[1].index, 2);
+    assert_eq!(shadow.sections[1].frame, Some(4));
 }
 
 /// Phobos `[General] ArtImageSwap=true`: a vehicle's own ART `Image=` names

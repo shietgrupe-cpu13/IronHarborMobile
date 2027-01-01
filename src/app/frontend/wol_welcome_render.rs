@@ -11,33 +11,51 @@
 
 use anyhow::Result;
 
-use crate::app::AppState;
-use crate::app::diagnostics::shell_capture::PresentedShell;
-use crate::app::frontend::main_menu_shell_render::shell_reveal_path_a;
+use crate::app::audio_runtime::AppAudioRuntime;
+use crate::app::frontend::main_menu_shell_render as main_menu;
+use crate::app::frontend::menu_page_render::{PanelStatic, paint_panel_statics};
+use crate::app::frontend::online_owners::{WolAccountOwner, WolArtOwner};
+use crate::app::frontend::online_shell_render::WolLobbyPaint;
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_chrome::ShellChromeOwner;
+use crate::app::frontend::shell_cursor::{ShellCursorContext, shell_cursor_sprite};
+use crate::app::frontend::shell_layout::ShellLayout;
 use crate::app::frontend::shell_pass::{
-    ShellComposition, TexturedDraw, encode_shell_pass, software_cursor,
+    ShellComposition, TexturedDraw, encode_shell_pass,
 };
-use crate::app::frontend::shell_transition::ShellSlideKind;
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
 use crate::app::frontend::skirmish_shell_render::gui_paint::{
-    ButtonArt, GuiPaint, GuiStyle, paint_gui_styled,
+    ButtonArt, FrameArt, GuiStyle, Picture, paint_gui_ids, paint_gui_into, paint_gui_styled,
 };
-use crate::app::frontend::skirmish_shell_render::{BoxLook, paint_shell_box};
-use crate::app::frontend::skirmish_shell_render::{WolLobbyPaint, paint_list_frame};
-use crate::app::shell_wol::WolPage;
-use crate::render::shell_paint::{
-    self, CHROME_DEPTH, CURSOR_DEPTH, PARENT_BACKGROUND_DEPTH, PaintLabel, SHELL_TEXT_RGB_ENABLED,
-    push_entry_scaled,
-};
+use crate::app::frontend::skirmish_shell_render::{BoxLook, controller_tree, paint_shell_box};
+use crate::app::input::state::MatchInputState;
+use crate::app::maps::Maps;
+use crate::app::match_runtime::session::{MatchSession, SessionMode};
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::state::MatchPresentationState;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::shell_network_setup::NetworkSetupProtocol;
+use crate::app::shell_wol::buddies::WolBuddies;
+use crate::app::shell_wol::lobby::WolLobbyGlobals;
+use crate::app::shell_wol::login_info::LoginInfo;
+use crate::app::shell_wol::{WolPage, WolVisit};
+use crate::app::state::PlatformState;
+use crate::app::strings::Strings;
+use crate::app::types::ImeState;
+use crate::render::gpu::GpuContext;
+use crate::render::hud_paint::{HudPaint, Material};
+use crate::render::movie_backdrop::WidePage;
+use crate::render::shell_paint::{self, CURSOR_DEPTH, PARENT_BACKGROUND_DEPTH, push_entry_scaled};
+use crate::rules::ruleset::RuleSet;
+use crate::ui::shell::controller::DialogController;
 use crate::ui::shell::descriptor::DialogResourceId;
+use crate::ui::shell::geom::RectPx;
 use crate::ui::shell::geom::ShellAlign;
-use crate::ui::shell::geom::{RectPx, centred_in_window};
 use crate::ui::shell::menu_page::{MenuPageLayout, MenuPageSpec};
-use crate::ui::shell::slide::PanelArt;
+use crate::ui::shell::slide::{PanelArt, ShellFrameWave};
 use crate::ui::shell::sound::SHELL_SOUND_PAGE;
 use crate::ui::wol_shell::{WOL_LOBBY_TITLE_KEY, WOL_WELCOME_DIALOG};
-
-/// Icon and group-box children sit over the background, under the text.
-const CHILD_DEPTH: f32 = CHROME_DEPTH - 0.00002;
 
 const BOX_DEPTHS: shell_paint::ModalDepths = shell_paint::ModalDepths {
     background: 0.00050,
@@ -45,38 +63,53 @@ const BOX_DEPTHS: shell_paint::ModalDepths = shell_paint::ModalDepths {
     text: 0.00040,
 };
 
-/// Which shell the capture driver saw for the visit's current page.
-pub(crate) fn presented_wol_page(state: &AppState) -> PresentedShell {
-    match state.frontend.wol.as_ref().map(|visit| &visit.page) {
-        Some(WolPage::Login(_)) => PresentedShell::WolLogin,
-        Some(WolPage::Lobby) => PresentedShell::WolLobby,
-        Some(WolPage::Options(page)) if page.sound.is_some() => PresentedShell::WolSoundOptions,
-        Some(WolPage::Options(_)) => PresentedShell::WolOptions,
-        Some(WolPage::AutoLoginQuery) => PresentedShell::WolAutoLoginQuery,
-        Some(WolPage::Locale(_)) => PresentedShell::WolLocale,
-        Some(WolPage::MyInformation(_)) => PresentedShell::WolMyInformation,
-        Some(WolPage::Buddy(_)) => PresentedShell::WolBuddyList,
-        Some(WolPage::QuickMatch(_)) => PresentedShell::WolQuickMatch,
-        Some(WolPage::AddBuddyQuery(_)) => PresentedShell::WolAddBuddyQuery,
-        _ => PresentedShell::WolWelcome,
-    }
-}
-
 /// `0xCF` or `0x11E` over whatever the page shows, and where it sits.
-pub(crate) fn page_dialogs_paint(state: &AppState) -> Option<(RectPx, WolLobbyPaint)> {
-    use crate::app::frontend::skirmish_shell_render::{
+pub fn page_dialogs_paint(
+    ime: &ImeState,
+    renderer: &RendererState,
+    shell_art: &ShellArt,
+    wol: Option<&crate::app::shell_wol::WolVisit>,
+    sidebar_theme: Option<crate::ui::sidebar::SidebarTheme>,
+    dialogs: &DialogController,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+) -> Option<(RectPx, WolLobbyPaint)> {
+    use crate::app::frontend::online_shell_render::{
         paint_wol_page_dialog, paint_wol_page_received,
     };
     use crate::app::shell_wol::page;
-    if let Some(dialog) = page::page_dialog(state) {
-        let layout = page::page_layout(state);
-        return Some((layout.dialog, paint_wol_page_dialog(state, dialog, &layout)));
+    if let Some(dialog) = page::page_dialog(wol) {
+        let layout = page::page_layout(renderer);
+        return Some((
+            layout.dialog,
+            paint_wol_page_dialog(
+                ime,
+                &renderer.bit_font,
+                shell_art,
+                sidebar_theme,
+                dialogs,
+                rules,
+                strings,
+                dialog,
+                &layout,
+            ),
+        ));
     }
-    let received = page::page_received(state)?;
-    let layout = page::received_layout(state);
+    let received = page::page_received(wol)?;
+    let layout = page::received_layout(renderer);
     Some((
         layout.dialog,
-        paint_wol_page_received(state, received, &layout),
+        paint_wol_page_received(
+            ime,
+            &renderer.bit_font,
+            shell_art,
+            sidebar_theme,
+            dialogs,
+            rules,
+            strings,
+            received,
+            &layout,
+        ),
     ))
 }
 
@@ -87,7 +120,7 @@ enum Body {
     Login(crate::ui::wol_login::WolLoginLayout),
     Lobby(crate::ui::wol_lobby::WolLobbyLayout),
     /// `0x114`'s group box, under its widgets.
-    MyInfo(RectPx),
+    MyInfo,
     /// `0x116`.
     Buddy(crate::ui::wol_buddy::WolBuddyLayout),
     /// `0x117`.
@@ -110,27 +143,31 @@ struct Painted {
 /// The shell's Sound Options over WOL Options.
 const SOUND_DIALOG: DialogResourceId = SHELL_SOUND_PAGE.dialog;
 
-/// The WOL pages' slides.
-const SLIDES: [ShellSlideKind; 11] = [
-    ShellSlideKind::WolWelcome,
-    ShellSlideKind::WolLogin,
-    ShellSlideKind::WolLobby,
-    ShellSlideKind::WolOptions,
-    ShellSlideKind::WolSoundOptions,
-    ShellSlideKind::WolAutoLoginQuery,
-    ShellSlideKind::WolLocale,
-    ShellSlideKind::WolMyInformation,
-    ShellSlideKind::WolBuddyList,
-    ShellSlideKind::WolQuickMatch,
-    ShellSlideKind::WolAddBuddyQuery,
-];
-
 impl Painted {
-    fn kind(&self) -> ShellSlideKind {
-        let kind = SLIDES
-            .into_iter()
-            .find(|kind| kind.dialog_id() == self.dialog);
-        kind.expect("every painted WOL page slides")
+    /// VERA: whose picture the page shows where it is wide.
+    fn wide_page(&self) -> WidePage {
+        match self.dialog {
+            crate::ui::wol_login::DIALOG => WidePage::OnlineLogin,
+            crate::ui::wol_lobby::DIALOG => WidePage::OnlineLobby,
+            crate::ui::wol_options::DIALOG => WidePage::OnlineOptions,
+            crate::ui::wol_quick_match::DIALOG => WidePage::OnlineQuickMatch,
+            _ => WidePage::OnlineWait,
+        }
+    }
+
+    /// VERA: the one ground behind its controls where it is wide.
+    fn wide_ground(&self, wol: Option<&WolVisit>, gpu: &GpuContext) -> Option<RectPx> {
+        let scale = self.page.scale;
+        match &self.body {
+            Body::Login(layout) => layout.rects.wide_ground(scale),
+            Body::Lobby(layout) => layout.rects.wide_ground(scale),
+            Body::QuickMatch(layout) => layout.rects.wide_ground(scale),
+            Body::Widgets if self.dialog == crate::ui::wol_options::DIALOG => {
+                let layout = crate::app::shell_wol::options::layout(wol, gpu);
+                layout.rects.wide_ground(scale)
+            }
+            _ => None,
+        }
     }
 
     /// The heading's key: `0x113` keeps its own; `0x122` has none.
@@ -145,30 +182,44 @@ impl Painted {
 
 /// The visit's page with its art loaded and its widgets placed; `None` for
 /// the empty backdrop (a dialog has closed, under a box or the wait box).
-fn painted(state: &mut AppState) -> Option<Painted> {
+fn painted(
+    shell_art: &ShellArt,
+    wol: &mut Option<WolVisit>,
+    wol_art: &mut WolArtOwner,
+    account: &WolAccountOwner,
+    buddies: &WolBuddies,
+    lobby_globals: &WolLobbyGlobals,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    renderer: &RendererState,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    options_profile: &RetailOptionsProfile,
+    audio: &AppAudioRuntime,
+) -> Option<Painted> {
     use crate::app::shell_wol::{buddy, leaf, lobby, my_info, options, persona, quick_match};
     use crate::ui::{wol_buddy, wol_lobby, wol_login, wol_my_info, wol_options, wol_quick_match};
     // 0x11E opens over the empty backdrop (0x0052FEC0), except from 0x116's
     // Page, which runs it over the Buddy List.
-    let received = crate::app::shell_wol::page::page_received(state);
+    let received = crate::app::shell_wol::page::page_received(wol.as_ref());
     if received.is_some_and(|received| !received.modal) {
         return None;
     }
-    let dialog = match &state.frontend.wol.as_ref()?.page {
+    let dialog = match wol.as_ref()?.page() {
         WolPage::Welcome => WOL_WELCOME_DIALOG,
         WolPage::Login(_) => wol_login::DIALOG,
         WolPage::Lobby => wol_lobby::DIALOG,
         WolPage::Options(page) if page.sound.is_some() => SOUND_DIALOG,
         WolPage::Options(_) => wol_options::DIALOG,
         WolPage::AutoLoginQuery | WolPage::Locale(_) | WolPage::AddBuddyQuery(_) => {
-            persona::dialog(state)?
+            persona::dialog(wol.as_ref())?
         }
         WolPage::MyInformation(_) => wol_my_info::DIALOG,
         WolPage::Buddy(_) => wol_buddy::DIALOG,
         WolPage::QuickMatch(_) => wol_quick_match::DIALOG,
         WolPage::Backdrop { .. } | WolPage::Message { .. } => return None,
     };
-    leaf::open_art(state, dialog);
+    leaf::open_art(wol_art, shell_layout, process_assets, renderer, dialog);
     let painted = |page, status_help, spec, body| Painted {
         dialog,
         page,
@@ -178,8 +229,8 @@ fn painted(state: &mut AppState) -> Option<Painted> {
     };
     Some(match dialog {
         WOL_WELCOME_DIALOG => {
-            crate::app::App::wol_welcome_sync(state, &[]);
-            let layout = crate::app::frontend::shell_layout::wol_welcome_layout(state);
+            crate::app::shell_wol::wol_welcome_sync(dialogs, renderer, &[]);
+            let layout = crate::app::frontend::shell_layout::wol_welcome_layout(&renderer.gpu);
             let spec = layout.page_spec();
             painted(
                 layout.page.clone(),
@@ -189,7 +240,7 @@ fn painted(state: &mut AppState) -> Option<Painted> {
             )
         }
         wol_login::DIALOG => {
-            let layout = crate::app::shell_wol::login_layout(state);
+            let layout = crate::app::shell_wol::login_layout(wol.as_ref(), &renderer.gpu);
             let spec = layout.page_spec();
             painted(
                 layout.page.clone(),
@@ -201,13 +252,22 @@ fn painted(state: &mut AppState) -> Option<Painted> {
         wol_lobby::DIALOG => {
             // Hidden (created hidden, or slid out for a join) or covered by
             // the empty backdrop for a popup: only the backdrop shows.
-            let lobby_ui = state.frontend.wol.as_ref().and_then(|visit| visit.lobby());
+            let lobby_ui = wol.as_ref().and_then(|visit| visit.lobby());
             if !lobby_ui.is_some_and(|lobby| lobby.shown && !lobby.covered) {
                 return None;
             }
             let spec = lobby_ui.map_or(&wol_lobby::PAGE, |lobby| lobby.ui.page_spec());
-            lobby::sync(state);
-            let layout = lobby::layout(state);
+            lobby::sync(
+                shell_art,
+                wol.as_mut(),
+                account,
+                buddies,
+                lobby_globals,
+                wol_art,
+                strings,
+                renderer,
+            );
+            let layout = lobby::layout(wol.as_ref(), &renderer.gpu);
             painted(
                 layout.page.clone(),
                 layout.page.status_help,
@@ -216,9 +276,16 @@ fn painted(state: &mut AppState) -> Option<Painted> {
             )
         }
         wol_options::DIALOG => {
-            let spec = options::menu_spec(state);
-            let layout = options::layout(state);
-            options::sync_gui(state);
+            let spec = options::menu_spec(wol.as_ref());
+            let layout = options::layout(wol.as_ref(), &renderer.gpu);
+            options::sync_gui(
+                wol.as_ref(),
+                dialogs,
+                strings,
+                &renderer.gpu,
+                options_profile,
+                audio,
+            );
             painted(
                 layout.page.clone(),
                 layout.page.status_help,
@@ -227,8 +294,15 @@ fn painted(state: &mut AppState) -> Option<Painted> {
             )
         }
         SOUND_DIALOG => {
-            let layout = options::sound_layout(state);
-            options::sync_gui(state);
+            let layout = options::sound_layout(&renderer.gpu);
+            options::sync_gui(
+                wol.as_ref(),
+                dialogs,
+                strings,
+                &renderer.gpu,
+                options_profile,
+                audio,
+            );
             painted(
                 layout.page.clone(),
                 layout.page.status_help,
@@ -237,20 +311,14 @@ fn painted(state: &mut AppState) -> Option<Painted> {
             )
         }
         wol_my_info::DIALOG => {
-            my_info::sync(state);
-            let layout = my_info::layout(state);
-            let group_box = layout.rect_of(wol_my_info::GROUP_BOX).unwrap_or_default();
+            my_info::sync(dialogs, renderer);
+            let layout = my_info::layout(&renderer.gpu);
             let help = layout.page.status_help;
-            painted(
-                layout.page.clone(),
-                help,
-                &wol_my_info::PAGE,
-                Body::MyInfo(group_box),
-            )
+            painted(layout.page.clone(), help, &wol_my_info::PAGE, Body::MyInfo)
         }
         wol_buddy::DIALOG => {
-            buddy::sync(state);
-            let layout = buddy::layout(state);
+            buddy::sync(wol.as_ref(), dialogs, renderer);
+            let layout = buddy::layout(&renderer.gpu);
             painted(
                 layout.page.clone(),
                 layout.page.status_help,
@@ -259,8 +327,8 @@ fn painted(state: &mut AppState) -> Option<Painted> {
             )
         }
         wol_quick_match::DIALOG => {
-            quick_match::sync(state);
-            let layout = quick_match::layout(state);
+            quick_match::sync(wol.as_ref(), dialogs, renderer);
+            let layout = quick_match::layout(wol.as_ref(), &renderer.gpu);
             let spec = &wol_quick_match::PAGE;
             painted(
                 layout.page.clone(),
@@ -270,8 +338,8 @@ fn painted(state: &mut AppState) -> Option<Painted> {
             )
         }
         _ => {
-            persona::sync(state);
-            let layout = persona::layout(state)?;
+            persona::sync(wol.as_ref(), dialogs, renderer);
+            let layout = persona::layout(wol.as_ref(), &renderer.gpu)?;
             let spec = crate::ui::wol_persona::WolPersonaLayout::spec(dialog);
             painted(
                 layout.page.clone(),
@@ -284,59 +352,131 @@ fn painted(state: &mut AppState) -> Option<Painted> {
 }
 
 /// Paint the visit's page. Returns `false` when the shell chrome is missing.
-pub(crate) fn render_wol_page(
-    state: &mut AppState,
+pub fn render_wol_page(
+    platform: &mut PlatformState,
+    renderer: &RendererState,
+    shell_art: &ShellArt,
+    chrome: &mut ShellChromeOwner,
+    wol: &mut Option<WolVisit>,
+    wol_art: &mut WolArtOwner,
+    account: &WolAccountOwner,
+    buddies: &WolBuddies,
+    lobby_globals: &WolLobbyGlobals,
+    login_info: &LoginInfo,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    network_setup_protocol: &mut Option<NetworkSetupProtocol>,
+    exiting_dialog: Option<(DialogResourceId, &ShellFrameWave)>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    input: &mut MatchInputState,
+    match_presentation: &MatchPresentationState,
+    rules: Option<&RuleSet>,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
+    audio: &AppAudioRuntime,
+    cursor_ctx: ShellCursorContext,
+    slide_running: bool,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> Result<bool> {
-    if state.frontend.main_menu_shell_chrome.is_none() || state.frontend.wol.is_none() {
+    if shell_art.main_menu_chrome().is_none() || wol.is_none() {
         return Ok(false);
     }
-    let painted = painted(state);
-    let kind = painted.as_ref().map(Painted::kind);
+    crate::app::shell_network_setup::verify_sync(
+        &renderer.gpu,
+        wol.as_ref(),
+        network_setup_protocol,
+        shell_layout,
+        session,
+        session_mode,
+    );
+    let painted = painted(
+        shell_art,
+        wol,
+        wol_art,
+        account,
+        buddies,
+        lobby_globals,
+        dialogs,
+        shell_layout,
+        renderer,
+        process_assets,
+        strings,
+        settings,
+        audio,
+    );
+    let painted_dialog = painted.as_ref().map(|painted| painted.dialog);
     let page = match &painted {
         Some(painted) => painted.page.clone(),
         // The right panel's geometry is the family's on every WOL page.
-        None => crate::app::frontend::shell_layout::wol_welcome_layout(state).page,
+        None => {
+            let wide = crate::app::shell_wol::wide_pages(wol.as_ref());
+            crate::app::frontend::shell_layout::wol_backdrop_page(&renderer.gpu, wide)
+        }
     };
     let screen_w = page.screen.w;
     let screen_h = page.screen.h;
     let scale = page.scale;
-    let visit = state.frontend.wol.as_ref().expect("checked");
+    let visit = wol.as_ref().expect("checked");
     let message = visit.message().cloned();
     let wait = visit.wait_box().filter(|wait| wait.shown).cloned();
+    // The box over the page, on its widgets before they paint.
+    let open = message.or(wait.map(|wait| wait.shell_box));
+    let box_parts = open.as_ref().map(|shell_box| {
+        // The boxes stay centred where the page is wide, as the pointer has
+        // them (`shell_layout::shell_box_parts`).
+        let parts = shell_box.parts(screen_w, screen_h, scale.centred());
+        let controller = &mut *dialogs;
+        crate::ui::shell::menu_page::sync_box(controller, shell_box, &parts);
+        parts
+    });
 
     // The teardown slide starts with a full dialog repaint (`0x00622C4F`)
     // and pumps no messages until it ends: every child stays blank.
-    let exit_wave = kind.and_then(|kind| {
-        crate::app::frontend::shell_transition::shell_exit_wave(state, kind).cloned()
+    let exit_wave = painted_dialog.and_then(|dialog| {
+        exiting_dialog
+            .filter(|(exiting, _)| *exiting == dialog)
+            .map(|(_, wave)| wave.clone())
     });
     let leaving = exit_wave.is_some();
-    let wave =
-        exit_wave.or_else(|| kind.and_then(|_| state.frontend.shell_first_paint_slide.clone()));
-    let page_statics = kind.is_some() && !leaving;
+    let wave = exit_wave.or_else(|| painted_dialog.and_then(|_| chrome.first_paint_slide().cloned()));
+    let page_statics = painted_dialog.is_some() && !leaving;
     let body = painted.as_ref().map(|painted| &painted.body);
     // The chat lobby 0x113 has no warning monitor (template static 0x71C;
     // 0x60AB71..0x60AC9E lists the family dialogs carrying it) but has the
     // +0xD5 top panel instead; every other painted WOL page is the reverse,
     // as is the online lobby, which has no lobby list.
     let top_panel = matches!(body, Some(Body::Lobby(_)))
-        && state
-            .frontend
-            .wol
+        && wol
             .as_ref()
             .and_then(|visit| visit.lobby())
             .is_none_or(|lobby| crate::ui::wol_lobby::keeps_top_panel(lobby.ui.page_spec()));
     let monitor_frame = if page_statics && !top_panel {
-        crate::app::frontend::menu_page_render::paint_shell_monitor(state)
+        crate::app::frontend::menu_page_render::paint_shell_monitor(
+            shell_art,
+            chrome,
+            slide_running,
+        )
     } else {
         None
     };
     let (title_window, status_label) = if page_statics {
-        let title_window = state
-            .frontend
-            .shell_page_title
-            .paint(crate::util::time::Instant::now());
+        let now = crate::util::time::Instant::now();
+        let title_window = match painted.as_ref().and_then(Painted::title_key) {
+            Some(key) => {
+                let heading = strings.text(key);
+                crate::app::frontend::menu_page_render::paint_shell_page_title(
+                    chrome.page_title_mut(),
+                    &heading,
+                    now,
+                )
+            }
+            None => chrome.page_title_mut().paint(now),
+        };
         use crate::app::shell_wol::{leaf, options, quick_match};
         let status_rect = painted
             .as_ref()
@@ -344,23 +484,32 @@ pub(crate) fn render_wol_page(
         let status_key = match painted.as_ref().map(|painted| painted.dialog) {
             // The lobby writes its own line.
             _ if matches!(body, Some(Body::Lobby(_))) => None,
-            Some(crate::ui::wol_login::DIALOG) => crate::app::shell_wol::login_status_key(state),
-            Some(crate::ui::wol_options::DIALOG) => options::status_key(state),
-            Some(crate::ui::wol_quick_match::DIALOG) => quick_match::status_key(state),
+            Some(crate::ui::wol_login::DIALOG) => {
+                crate::app::shell_wol::login_status_key(dialogs, input)
+            }
+            Some(crate::ui::wol_options::DIALOG) => options::status_key(wol.as_ref(), dialogs),
+            Some(crate::ui::wol_quick_match::DIALOG) => quick_match::status_key(wol.as_ref()),
             Some(SOUND_DIALOG) => None,
             // The control the last move hovered (none arrives while a button
             // holds the mouse).
-            Some(dialog) => leaf::status_key(state, dialog),
+            Some(dialog) => leaf::status_key(dialogs, dialog),
             None => None,
         };
         let status_text = match body {
-            Some(Body::Lobby(_)) => crate::app::shell_wol::lobby::status_help(state),
-            _ => status_key
-                .map(|key| state.csf_text(key))
-                .unwrap_or_default(),
+            Some(Body::Lobby(_)) => crate::app::shell_wol::lobby::status_help(
+                wol.as_ref(),
+                lobby_globals,
+                buddies,
+                account,
+                multiplayer_shell_runtime,
+                maps,
+                input,
+                strings,
+            ),
+            _ => status_key.map(|key| strings.text(key)).unwrap_or_default(),
         };
         let status_label = crate::app::frontend::menu_page_render::paint_shell_status_line(
-            state,
+            chrome.status_line_mut(),
             status_text,
             status_rect,
         );
@@ -369,20 +518,33 @@ pub(crate) fn render_wol_page(
         (None, None)
     };
 
-    let chrome = state
-        .frontend
-        .main_menu_shell_chrome
-        .as_ref()
-        .expect("checked before render");
+    let main_chrome = shell_art.main_menu_chrome().expect("checked before render");
     // 0xFE and 0x122 load no art of their own.
     let art = painted
         .as_ref()
-        .and_then(|painted| crate::app::shell_wol::leaf::art(state, painted.dialog));
+        .and_then(|painted| crate::app::shell_wol::leaf::art(wol_art, painted.dialog));
     let mut sprites = Vec::new();
+    // VERA: a wide page's picture, or its blurred background, takes the
+    // place of the background below.
+    let wide_page = painted.as_ref().map_or(WidePage::OnlineWait, Painted::wide_page);
+    let own_wide_background = match wide_page {
+        WidePage::OnlineLogin => crate::app::shell_wol::leaf::art(wol_art, crate::ui::wol_login::DIALOG),
+        WidePage::OnlineLobby => crate::app::shell_wol::leaf::art(wol_art, crate::ui::wol_lobby::DIALOG),
+        WidePage::OnlineOptions => crate::app::shell_wol::leaf::art(wol_art, crate::ui::wol_options::DIALOG),
+        WidePage::OnlineQuickMatch => crate::app::shell_wol::leaf::art(wol_art, crate::ui::wol_quick_match::DIALOG),
+        _ => None,
+    }
+    .and_then(|art| art.wide_background.as_ref());
+    let wide = main_menu::wide_still_draws(renderer, shell_art, own_wide_background, &page, wide_page);
+    let is_wide = wide.is_some();
+    let ground = (painted.as_ref())
+        .filter(|_| is_wide && page_statics)
+        .and_then(|painted| painted.wide_ground(wol.as_ref(), &renderer.gpu));
     // The dialog's own background exists only at 800 wide; elsewhere, and
     // behind the boxes, the empty shell backdrop shows (`0x0052FEC0`).
     let mut background_sprites = Vec::new();
     match art.and_then(|art| art.background) {
+        _ if is_wide => {}
         // The background canvas is the authored 800x600 dialog; a scaled
         // page scales it with the dialog, as the parent backdrop does.
         Some(entry) => push_entry_scaled(
@@ -395,74 +557,136 @@ pub(crate) fn render_wol_page(
         ),
         None => sprites.extend(
             crate::app::frontend::main_menu_shell_render::shell_parent_background_instances(
-                chrome, screen_w, screen_h, scale,
+                main_chrome,
+                screen_w,
+                screen_h,
+                scale,
             ),
         ),
     }
     sprites.extend(shell_paint::paint_chrome(
-        chrome,
+        main_chrome,
         page.right_panel,
-        Some(page.lower_strip),
+        (!is_wide).then_some(page.lower_strip),
         screen_w,
     ));
+    if is_wide {
+        sprites.extend(shell_paint::paint_wide_lower_strip(
+            main_chrome.lower_side_large_lwscrnl,
+            page.lower_strip,
+            scale,
+            shell_paint::CHROME_DEPTH,
+        ));
+    }
     if top_panel {
         let art = match &wave {
             Some(wave) => wave.panel_art(),
             None => vec![PanelArt::Sdtp(1)],
         };
-        sprites.extend(shell_paint::paint_top_panel(chrome, page.right_panel, &art));
+        sprites.extend(shell_paint::paint_top_panel(
+            main_chrome,
+            page.right_panel,
+            &art,
+        ));
     }
     sprites.extend(monitor_frame.and_then(|frame| {
-        shell_paint::paint_warning_monitor(chrome, page.warning_monitor, frame, scale)
+        shell_paint::paint_warning_monitor(main_chrome, page.warning_monitor, frame, scale)
     }));
 
     // Children of the page: blank while the teardown slide runs and gone
     // once the page closed; the entry slide leaves the left side painted.
     let children = page_statics;
     let mut icon_sprites = Vec::new();
-    let mut labels = Vec::new();
     let mut welcome_texts = None;
-    // `BS_GROUPBOX` frames (`0x0061E700`): the list's two rings, the top
-    // edge eight pixels below the window top, on the window's last column
-    // and row.
-    let mut group_boxes = Vec::new();
-    let mut group_box = |window: RectPx| {
-        if let Some(atlas) = state.frontend.skirmish_shell_chrome.as_ref() {
-            let frame = scale.derive_rect(window, |window| {
-                RectPx::new(window.x + 1, window.y + 9, window.w - 3, window.h - 11)
-            });
-            paint_list_frame(&mut group_boxes, atlas, frame);
-        }
+    // `BS_GROUPBOX` frames (`0x0061E700`) from the page's widgets: the
+    // list's two rings, the top edge eight pixels below the window top, on
+    // the window's last column and row.
+    let welcome_boxes: &'static [u16] = &crate::ui::wol_shell::GROUP_BOXES;
+    let my_info_box = std::slice::from_ref(&crate::ui::wol_my_info::GROUP_BOX);
+    let buddy_box = std::slice::from_ref(&crate::ui::wol_buddy::GROUP_BOX);
+    let frames = match body.filter(|_| children) {
+        Some(Body::Welcome(_)) => Some((WOL_WELCOME_DIALOG, welcome_boxes)),
+        Some(Body::MyInfo) => Some((crate::ui::wol_my_info::DIALOG, my_info_box)),
+        Some(Body::Buddy(_)) => Some((crate::ui::wol_buddy::DIALOG, buddy_box)),
+        _ => None,
     };
-    match body.filter(|_| children) {
-        Some(Body::Welcome(layout)) => {
-            layout.group_boxes().into_iter().for_each(&mut group_box);
-            let icons = art.iter().flat_map(|art| &art.icons);
-            for (file, window) in layout.icons() {
-                let Some((_, entry)) = icons.clone().find(|(name, _)| name == file) else {
-                    continue;
+    let controller = &*dialogs;
+    let group_boxes =
+        match frames.and_then(|(dialog, ids)| Some((controller.root_in(dialog)?, ids))) {
+            Some((root, ids)) => {
+                let inset = RectPx::new(1, 9, 2, 2);
+                let frame_of = |id: i32| {
+                    ids.iter()
+                        .any(|frame| i32::from(*frame) == id)
+                        .then_some(FrameArt::ListRings { inset })
                 };
-                let (w, h) = entry.native_size();
-                let (x, y) = centred_in_window(scale.base_rect(window), w, h);
-                push_entry_scaled(&mut icon_sprites, *entry, x, y, scale, CHILD_DEPTH);
+                let style = GuiStyle {
+                    frame_of: Some(&frame_of),
+                    ..Default::default()
+                };
+                let gui = controller.gui();
+                let mut paint = paint_gui_ids(
+                    &platform.ime,
+                    &renderer.bit_font,
+                    shell_art,
+                    dialogs,
+                    rules,
+                    strings,
+                    gui,
+                    root,
+                    ids.iter().copied(),
+                    scale,
+                    style,
+                );
+                paint.take_lane(Material::Controls)
             }
-            welcome_texts =
-                Some(crate::app::shell_wol::leaf::paint(state, WOL_WELCOME_DIALOG, scale).texts);
-        }
-        Some(Body::MyInfo(window)) => group_box(*window),
-        Some(Body::Buddy(layout)) => group_box(
-            layout
-                .rect_of(crate::ui::wol_buddy::GROUP_BOX)
-                .unwrap_or_default(),
-        ),
-        _ => {}
+            None => Vec::new(),
+        };
+    // The glossary's icons and the page's texts from its widgets.
+    if let (Some(Body::Welcome(_)), Some(root)) = (
+        body.filter(|_| children),
+        controller.root_in(WOL_WELCOME_DIALOG),
+    ) {
+        let picture_of = |id: i32| {
+            let icon = crate::ui::wol_shell::WOL_ICONS.iter();
+            let mut icon = icon.filter(|icon| i32::from(icon.id) == id);
+            icon.next().map(|icon| Picture::Glyph(icon.file))
+        };
+        let style = GuiStyle {
+            art,
+            picture_of: Some(&picture_of),
+            ..Default::default()
+        };
+        let mut welcome = paint_gui_styled(
+            &platform.ime,
+            &renderer.bit_font,
+            shell_art,
+            dialogs,
+            rules,
+            strings,
+            controller.gui(),
+            root,
+            scale,
+            &[],
+            style,
+        );
+        icon_sprites = welcome.take_lane(Material::Icons);
+        welcome_texts = Some(welcome.texts);
     }
     let shown = body.filter(|_| children);
-    let buddy_page = crate::app::shell_wol::buddy::page(state);
+    let buddy_page = crate::app::shell_wol::buddy::page(wol.as_ref());
     let buddy_children = match (shown, buddy_page) {
         (Some(Body::Buddy(layout)), Some(dialog)) => Some(
-            crate::app::frontend::skirmish_shell_render::paint_wol_buddy_children(
-                state, &dialog.ui, layout, art,
+            crate::app::frontend::online_shell_render::paint_wol_buddy_children(
+                &platform.ime,
+                &renderer.bit_font,
+                shell_art,
+                dialogs,
+                rules,
+                strings,
+                &dialog.ui,
+                layout,
+                art,
             ),
         ),
         _ => None,
@@ -470,8 +694,14 @@ pub(crate) fn render_wol_page(
     let add_buddy = buddy_page
         .and_then(|dialog| dialog.ui.add.as_ref())
         .map(|_| {
-            crate::app::frontend::skirmish_shell_render::paint_wol_add_buddy(
-                state,
+            crate::app::frontend::online_shell_render::paint_wol_add_buddy(
+                &platform.ime,
+                &renderer.bit_font,
+                shell_art,
+                None,
+                dialogs,
+                rules,
+                strings,
                 &crate::ui::shell::modal::wol_add_buddy_layout(screen_w, screen_h),
             )
         });
@@ -484,16 +714,33 @@ pub(crate) fn render_wol_page(
     };
     // The pages drawn by their widgets alone.
     let widget_children = match (&painted, shown) {
-        (Some(painted), Some(Body::MyInfo(_) | Body::Widgets)) => Some(
-            crate::app::shell_wol::leaf::paint(state, painted.dialog, painted.page.scale),
-        ),
+        (Some(painted), Some(Body::MyInfo | Body::Widgets)) => {
+            Some(crate::app::shell_wol::leaf::paint(
+                shell_art,
+                dialogs,
+                &platform.ime,
+                rules,
+                strings,
+                &renderer.bit_font,
+                painted.dialog,
+                painted.page.scale,
+            ))
+        }
         _ => None,
     };
-    let login = state.frontend.wol.as_ref().and_then(|visit| visit.login());
+    let login = wol.as_ref().and_then(|visit| visit.login());
     let login_children = match (shown, login) {
         (Some(Body::Login(layout)), Some(login)) => Some(
-            crate::app::frontend::skirmish_shell_render::paint_wol_login_children(
-                state, login, layout,
+            crate::app::frontend::online_shell_render::paint_wol_login_children(
+                &platform.ime,
+                &renderer.bit_font,
+                shell_art,
+                login_info,
+                dialogs,
+                rules,
+                strings,
+                login,
+                layout,
             ),
         ),
         _ => None,
@@ -501,11 +748,16 @@ pub(crate) fn render_wol_page(
     // VERA online's account popup over the login page.
     let account_form = match (shown, login.and_then(|login| login.account.as_ref())) {
         (Some(Body::Login(layout)), Some(form)) => {
-            crate::app::shell_wol::account_form_layout(state).map(|rects| {
+            crate::app::shell_wol::account_form_layout(wol.as_ref(), &renderer.gpu).map(|rects| {
                 (
                     rects.dialog,
-                    crate::app::frontend::skirmish_shell_render::paint_wol_account_form(
-                        state,
+                    crate::app::frontend::online_shell_render::paint_wol_account_form(
+                        &platform.ime,
+                        &renderer.bit_font,
+                        shell_art,
+                        dialogs,
+                        rules,
+                        strings,
                         form,
                         &rects,
                         layout.page.scale,
@@ -515,13 +767,18 @@ pub(crate) fn render_wol_page(
         }
         _ => None,
     };
-    let lobby = state.frontend.wol.as_ref().and_then(|visit| visit.lobby());
+    let lobby = wol.as_ref().and_then(|visit| visit.lobby());
     let lobby_children = match (shown, lobby) {
         (Some(Body::Lobby(layout)), Some(lobby)) => {
-            let base_names = crate::app::shell_wol::lobby::base_names(state);
+            let base_names = crate::app::shell_wol::lobby::base_names(wol.as_ref(), strings);
             Some(
-                crate::app::frontend::skirmish_shell_render::paint_wol_lobby_children(
-                    state,
+                crate::app::frontend::online_shell_render::paint_wol_lobby_children(
+                    &platform.ime,
+                    &renderer.bit_font,
+                    shell_art,
+                    dialogs,
+                    rules,
+                    strings,
                     &lobby.ui,
                     layout,
                     art,
@@ -533,18 +790,41 @@ pub(crate) fn render_wol_page(
     };
     // VERA's player card over the modern lobby.
     let player_card = match shown {
-        Some(Body::Lobby(layout)) => crate::app::shell_wol::player_card::view(state).map(|view| {
-            let scale = layout.page.scale;
+        Some(Body::Lobby(layout)) => crate::app::shell_wol::player_card::view(
+            wol.as_ref(),
+            account,
+            buddies,
+            lobby_globals,
+            strings,
+            &renderer.gpu,
+        )
+        .map(|view| {
+            let scale = layout.page.scale.centred();
             (
                 view.layout.dialog,
-                crate::app::frontend::skirmish_shell_render::paint_wol_player_card(
-                    state, &view, art, scale,
+                crate::app::frontend::online_shell_render::paint_wol_player_card(
+                    &platform.ime,
+                    &renderer.bit_font,
+                    shell_art,
+                    wol.as_ref(),
+                    dialogs,
+                    rules,
+                    strings,
+                    &view,
+                    scale,
                 ),
                 view.countries.as_ref().map(|list| {
                     (
                         list.popup.rect,
-                        crate::app::frontend::skirmish_shell_render::paint_wol_card_countries(
-                            state, scale,
+                        crate::app::frontend::online_shell_render::paint_wol_card_countries(
+                            &platform.ime,
+                            &renderer.bit_font,
+                            shell_art,
+                            wol.as_ref(),
+                            dialogs,
+                            rules,
+                            strings,
+                            scale,
                         ),
                     )
                 }),
@@ -555,44 +835,87 @@ pub(crate) fn render_wol_page(
     let lobby_popup = lobby.and_then(|lobby| {
         lobby.ui.popup.as_ref()?;
         let status = if page_statics || painted.is_none() {
-            crate::app::shell_wol::lobby::status_help(state)
+            crate::app::shell_wol::lobby::status_help(
+                wol.as_ref(),
+                lobby_globals,
+                buddies,
+                account,
+                multiplayer_shell_runtime,
+                maps,
+                input,
+                strings,
+            )
         } else {
             String::new()
         };
         Some(
-            crate::app::frontend::skirmish_shell_render::paint_wol_lobby_popup(
-                state,
+            crate::app::frontend::online_shell_render::paint_wol_lobby_popup(
+                &platform.ime,
+                &renderer.bit_font,
+                shell_art,
+                dialogs,
+                rules,
+                strings,
                 &lobby.ui,
                 screen_w,
                 screen_h,
-                crate::app::shell_wol::lobby::popup_scale(state),
+                crate::app::shell_wol::lobby::popup_scale(wol.as_ref(), &renderer.gpu),
                 &status,
             ),
         )
     });
 
-    let quick_match_page = crate::app::shell_wol::quick_match::dialog(state);
+    let quick_match_page = crate::app::shell_wol::quick_match::dialog(wol.as_ref());
     let quick_match_children = match (shown, quick_match_page) {
         (Some(Body::QuickMatch(layout)), Some(dialog)) => Some(
-            crate::app::frontend::skirmish_shell_render::paint_wol_quick_match_children(
-                state, &dialog.ui, layout,
+            crate::app::frontend::online_shell_render::paint_wol_quick_match_children(
+                &platform.ime,
+                &renderer.bit_font,
+                shell_art,
+                dialogs,
+                rules,
+                strings,
+                &dialog.ui,
+                layout,
             ),
         ),
         _ => None,
     };
     // Start Game Now's 0x130 over Quick Match's backdrop (0x117 closed at
     // OnGameStart; no C2/C9 exists).
-    let verify = crate::app::shell_network_setup::verify(state)
-        .filter(|_| crate::app::shell_network_setup::quick_match(state))
+    let verify = crate::app::shell_network_setup::verify(network_setup_protocol.as_ref())
+        .filter(|_| crate::app::shell_network_setup::quick_match(network_setup_protocol.as_ref()))
         .map(|verify| {
-            crate::app::frontend::skirmish_shell_render::paint_wol_verify(
-                state,
+            crate::app::frontend::online_shell_render::paint_wol_verify(
+                &platform.ime,
+                renderer,
+                shell_art,
+                None,
+                dialogs,
+                rules,
+                strings,
                 verify,
-                &crate::app::shell_network_setup::verify_layout(state),
+                &crate::app::shell_network_setup::verify_layout(
+                    &renderer.gpu,
+                    wol.as_ref(),
+                    network_setup_protocol.as_ref(),
+                    shell_layout,
+                    session,
+                    session_mode,
+                ),
             )
         });
 
-    let page_dialogs = page_dialogs_paint(state);
+    let page_dialogs = page_dialogs_paint(
+        &platform.ime,
+        renderer,
+        shell_art,
+        wol.as_ref(),
+        None,
+        dialogs,
+        rules,
+        strings,
+    );
 
     // The column: the slide engine draws it while a slide runs, the empty
     // backdrop draws it shut, otherwise the page's buttons paint from their
@@ -603,19 +926,21 @@ pub(crate) fn render_wol_page(
         (None, None) => Some(shell_paint::shuttered_column(page.right_panel)),
         (Some(_), None) => None,
     };
-    let mut buttons = GuiPaint::default();
+    let mut buttons = HudPaint::default();
     match (&painted, column) {
         (_, Some(draws)) => sprites.extend(shell_paint::paint_slide_column(
-            chrome,
+            main_chrome,
             page.right_panel,
             &draws,
         )),
         (Some(painted), None) => {
-            let controller = &state.frontend.shell_controller;
+            let controller = &*dialogs;
             let ids: Vec<u16> = match &painted.body {
                 Body::Welcome(layout) => {
                     let active = controller.top_id() == Some(painted.dialog);
-                    let pressed = active.then(|| crate::app::App::wol_held(state)).flatten();
+                    let pressed = active
+                        .then(|| crate::app::shell_wol::wol_held(dialogs))
+                        .flatten();
                     let shown = layout.painted_buttons(pressed);
                     shown.iter().map(|button| button.id).collect()
                 }
@@ -631,7 +956,7 @@ pub(crate) fn render_wol_page(
                     return Some(ui.view_caption());
                 }
                 let button = painted.spec.button(id)?;
-                Some(state.csf_text(button.csf_key))
+                Some(strings.text(button.csf_key))
             };
             let enabled_of = |id: i32| Some(lobby_ui?.enabled(u16::try_from(id).ok()?));
             let style = GuiStyle {
@@ -646,42 +971,72 @@ pub(crate) fn render_wol_page(
                     None => (controller.control(painted.dialog, id))
                         .map(|node| (controller.gui(), node)),
                 };
-                if let Some((gui, node)) = node {
-                    buttons.extend(paint_gui_styled(state, gui, node, scale, &[], style));
+                let atlas = shell_art.skirmish_chrome();
+                if let (Some((gui, node)), Some(atlas)) = (node, atlas) {
+                    let atlas = Some(atlas);
+                    paint_gui_into(
+                        &mut buttons,
+                        &platform.ime,
+                        &renderer.bit_font,
+                        shell_art,
+                        dialogs,
+                        rules,
+                        strings,
+                        atlas,
+                        gui,
+                        node,
+                        scale,
+                        &[],
+                        style,
+                    );
                 }
             }
         }
         (None, None) => {}
     }
     let title_key = painted.as_ref().and_then(Painted::title_key);
-    if let (Some(window), Some(key)) = (title_window, title_key) {
-        labels.push(PaintLabel {
-            text: state.csf_text(key).into(),
-            rect: page.title,
-            align: ShellAlign::PANEL_TITLE,
-            rgb: SHELL_TEXT_RGB_ENABLED,
-            path_a_reveal: Some(shell_reveal_path_a(window)),
-        });
-    }
-    labels.extend(status_label);
-    let mut text =
-        shell_paint::paint_labels_scaled(&state.renderer.bit_font, &labels, scale.factor());
+    let title = title_window.zip(title_key).map(|(window, key)| {
+        let text = strings.text(key);
+        PanelStatic::title(text, page.title, ShellAlign::PANEL_TITLE, window)
+    });
+    let status = status_label.map(PanelStatic::status);
+    let mut text = paint_panel_statics(
+        &platform.ime,
+        &renderer.bit_font,
+        shell_art,
+        chrome.panel_statics_mut(),
+        dialogs,
+        rules,
+        strings,
+        [title, status],
+        scale,
+        page.lower_strip,
+    );
     text.extend(welcome_texts.into_iter().flatten());
 
     // The boxes over the backdrop: PUDLGBGN with MNBTTN buttons.
     let mut box_sprites = Vec::new();
     let mut box_dialog = None;
-    let open = message.or(wait.map(|wait| wait.shell_box));
-    if let (Some(shell_box), Some(atlas)) = (open, state.frontend.skirmish_shell_chrome.as_ref()) {
-        let parts = shell_box.parts(screen_w, screen_h, scale);
+    if let (Some(shell_box), Some(parts), Some(atlas)) = (
+        open.as_ref(),
+        box_parts.as_ref(),
+        shell_art.skirmish_chrome(),
+    ) {
         box_dialog = Some(parts.dialog);
-        let held = crate::app::App::wol_held(state);
+        let held = crate::app::shell_wol::wol_held(dialogs);
         let look = BoxLook::new(atlas.mode_two_dialog_background(None), BOX_DEPTHS);
+        let tree = controller_tree(dialogs, shell_box.dialog);
         let draw = paint_shell_box(
-            state,
+            &platform.ime,
+            &renderer.bit_font,
+            shell_art,
+            dialogs,
+            rules,
+            strings,
             Some(atlas),
-            &shell_box,
-            &parts,
+            tree,
+            shell_box,
+            parts,
             |id| held == Some(id),
             look,
         );
@@ -691,7 +1046,8 @@ pub(crate) fn render_wol_page(
 
     // Draw order is paint order: the dialog background, the backdrop and
     // chrome, the icons, the buttons, the login's controls, then the boxes.
-    let mut draws = Vec::new();
+    let mut draws = wide.unwrap_or_default();
+    draws.extend(ground.and_then(|ground| main_menu::wide_grounds(shell_art, &[ground])));
     if let Some(art) = art {
         draws.push(TexturedDraw {
             texture: &art.texture,
@@ -699,10 +1055,10 @@ pub(crate) fn render_wol_page(
         });
     }
     draws.push(TexturedDraw {
-        texture: &chrome.texture,
+        texture: &main_chrome.texture,
         instances: sprites,
     });
-    if let Some(atlas) = state.frontend.skirmish_shell_chrome.as_ref() {
+    if let Some(atlas) = shell_art.skirmish_chrome() {
         draws.push(TexturedDraw {
             texture: &atlas.texture,
             instances: group_boxes,
@@ -714,10 +1070,10 @@ pub(crate) fn render_wol_page(
             instances: icon_sprites,
         });
     }
-    if let Some(atlas) = state.frontend.skirmish_shell_chrome.as_ref() {
+    if let Some(atlas) = shell_art.skirmish_chrome() {
         draws.push(TexturedDraw {
             texture: &atlas.texture,
-            instances: buttons.controls,
+            instances: buttons.take_lane(Material::Controls),
         });
     }
     text.extend(buttons.texts);
@@ -725,9 +1081,9 @@ pub(crate) fn render_wol_page(
     // its icons on the page art: a dialog over the page hides the glyphs
     // painted before it under it (`cover`), and the boxes hide a layer's
     // own (`own`).
-    let gui = |paint: GuiPaint| {
-        let (mut controls, mut texts) = (paint.controls, paint.texts);
-        controls.extend(paint.popup);
+    let gui = |mut paint: HudPaint| {
+        let controls = paint.take_lanes(&[Material::Controls, Material::Popup]);
+        let mut texts = paint.texts;
         texts.extend(paint.popup_texts);
         WolLobbyPaint {
             controls,
@@ -735,9 +1091,8 @@ pub(crate) fn render_wol_page(
             texts,
         }
     };
-    let translate = crate::app::shell_wol::options::translate_popup(state).filter(|_| {
-        painted.as_ref().map(|painted| painted.dialog) == Some(crate::ui::wol_options::DIALOG)
-    });
+    let translate = crate::app::shell_wol::options::translate_popup(wol.as_ref(), dialogs)
+        .filter(|_| painted_dialog == Some(crate::ui::wol_options::DIALOG));
     let widget_children = widget_children.map(|mut widgets| {
         if let Some(list) = translate {
             hide_glyphs_under(&mut widgets.texts, list.rect);
@@ -766,7 +1121,7 @@ pub(crate) fn render_wol_page(
         cover(countries),
         cover(page_dialogs),
     ];
-    let controls_atlas = state.frontend.skirmish_shell_chrome.as_ref();
+    let controls_atlas = shell_art.skirmish_chrome();
     for (cover, own, paint) in layers {
         let (Some(atlas), Some(mut paint)) = (controls_atlas, paint) else {
             continue;
@@ -789,26 +1144,35 @@ pub(crate) fn render_wol_page(
         }
         text.extend(paint.texts);
     }
-    if let (Some(atlas), Some(_)) = (state.frontend.skirmish_shell_chrome.as_ref(), box_dialog) {
+    if let (Some(atlas), Some(_)) = (shell_art.skirmish_chrome(), box_dialog) {
         draws.push(TexturedDraw {
             texture: &atlas.texture,
             instances: box_sprites,
         });
     }
     encode_shell_pass(
-        state,
+        renderer,
         encoder,
         destination,
         "Westwood Online",
         ShellComposition {
             draws: &draws,
             text: &text,
-            cursor: software_cursor(state, CURSOR_DEPTH),
+            cursor: shell_cursor_sprite(
+                platform,
+                renderer,
+                chrome.screen(),
+                input,
+                match_presentation,
+                cursor_ctx,
+                false,
+                CURSOR_DEPTH,
+            ),
             effects: None,
-            smooth_art: state.smooth_online_menus(),
+            smooth_art: settings.draws_smooth_online_menus(shell_layout.native_controls()),
         },
     );
-    state.platform.window.request_redraw();
+    platform.window.request_redraw();
     Ok(true)
 }
 

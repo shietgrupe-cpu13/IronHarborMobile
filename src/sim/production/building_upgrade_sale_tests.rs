@@ -6,7 +6,10 @@ use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::sim::house_state::HouseState;
 use crate::sim::intern::InternedId;
+use crate::sim::native_identity::native_identity_cursor;
 use crate::sim::power_system::PowerState;
+use crate::sim::world::clone_scenario_rng;
+use crate::sim::world::intern_rule_type_ids;
 
 fn sale_world() -> (Simulation, RuleSet, InternedId) {
     let mut rules = RuleSet::from_ini(&IniFile::from_str(
@@ -19,7 +22,7 @@ fn sale_world() -> (Simulation, RuleSet, InternedId) {
     .unwrap();
     rules.set_buildup_control_for_test("HOST", [0, 4, 1]);
     let mut sim = Simulation::new();
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     sim.session
         .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
@@ -32,9 +35,8 @@ fn sale_world() -> (Simulation, RuleSet, InternedId) {
     // upgrade visits retain it; the ordinary host-sale tail clears it.
     sim.substrate
         .entities
-        .get_mut(1)
+        .damage_fires_mut(1)
         .unwrap()
-        .damage_fires
         .set_slot_for_test(0, Some(99));
     *sim.power_states.house_mut(owner) = PowerState::settled_for_test();
     (sim, rules, owner)
@@ -51,29 +53,36 @@ fn selling_visits_refund_one_upgrade_each_before_the_host_sale_tail() {
         .unwrap()
         .set_building_upgrades_for_test(2, [Some(a), Some(b), None]);
     begin_selling(
-        &mut sim,
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.sound_events,
+        &sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        sim.session.binary_frame(),
         &rules,
         1,
         crate::sim::building_construction::BuildingDown::commenced(0, false),
     );
     let next_id = sim.next_stable_object_id();
-    let native_id = sim.native_identity_cursor().unwrap();
-    let mut constructor_rng = sim.clone_scenario_rng();
+    let native_id = native_identity_cursor(sim.native_unique_ids.as_ref()).unwrap();
+    let mut constructor_rng = clone_scenario_rng(&sim.scenario_rng);
     for (frame, count, credits, types) in
         [(1, 1, 1200, [Some(a), None, None]), (2, 0, 1300, [None; 3])]
     {
         constructor_rng.next_u32();
         sim.session.set_binary_frame_for_test(frame);
         sim.visit_building_down(1, &rules, None, &mut FrameEffects::default());
-        let host = sim.entities().get(1).unwrap();
+        let (host, host_hot) = sim.entities().get_with_hot(1).unwrap();
+        let host_status = host_hot.status();
+        let host_mission = host_hot.mission();
         assert_eq!(host.building_upgrades().count(), count);
         assert_eq!(*host.building_upgrades().types(), types);
-        assert_eq!(host.health.current(), 1000);
-        assert!(host.is_object_alive() && !host.lifecycle.in_limbo());
-        assert_eq!(host.mission.current().known(), Some(MissionType::Selling));
-        assert_eq!(host.mission.queued(), MissionId::NONE);
-        assert_eq!(host.mission.handler_state(), 0, "Guard Queue is refused");
-        assert_eq!(host.damage_fires.anim_ids()[0], Some(99));
+        assert_eq!(host_hot.health().current(), 1000);
+        assert!(host_status.is_object_alive() && !host_status.in_limbo());
+        assert_eq!(host_mission.current().known(), Some(MissionType::Selling));
+        assert_eq!(host_mission.queued(), MissionId::NONE);
+        assert_eq!(host_mission.handler_state(), 0, "Guard Queue is refused");
+        assert_eq!(sim.entities().damage_fires(1).anim_ids()[0], Some(99));
         assert_eq!(sim.houses[&owner].economy().credits(), credits);
         assert_eq!(
             sim.sound_events
@@ -83,7 +92,10 @@ fn selling_visits_refund_one_upgrade_each_before_the_host_sale_tail() {
             frame as usize
         );
         assert_eq!(sim.next_stable_object_id(), next_id + u64::from(frame));
-        assert_eq!(sim.native_identity_cursor(), Some(native_id + frame));
+        assert_eq!(
+            native_identity_cursor(sim.native_unique_ids.as_ref()),
+            Some(native_id + frame)
+        );
         assert_eq!(
             sim.scenario_rng().logical_state(),
             constructor_rng.logical_state()
@@ -114,13 +126,13 @@ fn selling_visits_refund_one_upgrade_each_before_the_host_sale_tail() {
     *sim.power_states.house_mut(owner) = PowerState::settled_for_test();
     sim.session.set_binary_frame_for_test(3);
     sim.visit_building_down(1, &rules, None, &mut FrameEffects::default());
-    let host = sim.entities().get(1).unwrap();
+    let (_, host_hot) = sim.entities().get_with_hot(1).unwrap();
     assert_eq!(
-        host.mission.handler_state(),
+        host_hot.mission().handler_state(),
         1,
         "empty stack reaches the ordinary tail"
     );
-    assert_eq!(host.damage_fires.anim_ids()[0], None);
+    assert_eq!(sim.entities().damage_fires(1).anim_ids()[0], None);
     assert_eq!(sim.houses[&owner].economy().credits(), 1300);
     assert_eq!(sim.next_stable_object_id(), next_id + 2);
     assert!(!sim.power_states[&owner].power_recheck_for_test());
@@ -137,26 +149,34 @@ fn selling_a_sparse_top_slot_stays_safe_without_compacting_or_refunding() {
         .unwrap()
         .set_building_upgrades_for_test(3, [Some(a), None, None]);
     begin_selling(
-        &mut sim,
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.sound_events,
+        &sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        sim.session.binary_frame(),
         &rules,
         1,
         crate::sim::building_construction::BuildingDown::commenced(0, false),
     );
     let next_id = sim.next_stable_object_id();
-    let native_id = sim.native_identity_cursor();
+    let native_id = native_identity_cursor(sim.native_unique_ids.as_ref());
     let rng = sim.scenario_rng().logical_state();
     for frame in [1, 2] {
         sim.session.set_binary_frame_for_test(frame);
         sim.visit_building_down(1, &rules, None, &mut FrameEffects::default());
     }
-    let host = sim.entities().get(1).unwrap();
+    let (host, host_hot) = sim.entities().get_with_hot(1).unwrap();
     assert_eq!(host.building_upgrades().count(), 3);
     assert_eq!(*host.building_upgrades().types(), [Some(a), None, None]);
-    assert_eq!(host.mission.handler_state(), 0);
-    assert_eq!(host.damage_fires.anim_ids()[0], Some(99));
+    assert_eq!(host_hot.mission().handler_state(), 0);
+    assert_eq!(sim.entities().damage_fires(1).anim_ids()[0], Some(99));
     assert_eq!(sim.houses[&owner].economy().credits(), 1000);
     assert_eq!(sim.next_stable_object_id(), next_id);
-    assert_eq!(sim.native_identity_cursor(), native_id);
+    assert_eq!(
+        native_identity_cursor(sim.native_unique_ids.as_ref()),
+        native_id
+    );
     assert_eq!(sim.scenario_rng().logical_state(), rng);
     assert!(!sim.power_states[&owner].power_recheck_for_test());
     assert!(!sim.power_states[&owner].radar_recheck_for_test());
@@ -171,7 +191,12 @@ fn ares_pack_up_starts_at_the_bound_sale_rate() {
     let (mut sim, mut rules, _) = sale_world();
     rules.set_buildup_sell_rate_for_test("HOST", 3);
     begin_selling(
-        &mut sim,
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.sound_events,
+        &sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        sim.session.binary_frame(),
         &rules,
         1,
         crate::sim::building_construction::BuildingDown::commenced(0, false),
@@ -180,15 +205,16 @@ fn ares_pack_up_starts_at_the_bound_sale_rate() {
         sim.session.set_binary_frame_for_test(frame);
         sim.visit_building_down(1, &rules, None, &mut FrameEffects::default());
     }
-    let host = sim.entities().get(1).unwrap();
-    assert_eq!(host.mission.handler_state(), 2);
+    let (host, host_hot) = sim.entities().get_with_hot(1).unwrap();
+    assert_eq!(host_hot.mission().handler_state(), 2);
     assert_eq!(host.building_body_state(), Some(0));
-    assert_eq!(host.native_stage().rate(), 3);
+    assert_eq!(host_hot.stage().rate(), 3);
 }
 
 /// Building451690's turret arm terminates the counted stack. Use two actual
 /// ReadScenarioBuildings -> Unlimbo installations, rather than seeding slots.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn selling_installed_turret_upgrade_drops_the_counted_stack_after_one_refund() {
     let map = IniFile::from_str(
         "[GAPILL]\nPowersUpBuilding=GAPOWR\nTurret=yes\n[Structures]\n\
@@ -216,8 +242,8 @@ fn selling_installed_turret_upgrade_drops_the_counted_stack_after_one_refund() {
         *host.building_upgrades().types(),
         [Some(turret), Some(turret), None]
     );
-    assert!(!sim.entities().get(2).unwrap().is_object_alive());
-    assert!(!sim.entities().get(3).unwrap().is_object_alive());
+    assert!(!sim.entities().is_object_alive(2));
+    assert!(!sim.entities().is_object_alive(3));
 
     sim.apply_command(
         "Americans",
@@ -225,7 +251,7 @@ fn selling_installed_turret_upgrade_drops_the_counted_stack_after_one_refund() {
         Some(&rules),
     );
     assert_eq!(
-        sim.entities().get(1).unwrap().mission.current().known(),
+        sim.entities().mission(1).unwrap().current().known(),
         Some(MissionType::Selling)
     );
     sim.session.set_binary_frame_for_test(1);
@@ -245,10 +271,34 @@ fn selling_installed_turret_upgrade_drops_the_counted_stack_after_one_refund() {
     sim.session.set_binary_frame_for_test(2);
     sim.visit_building_down(1, &rules, None, &mut FrameEffects::default());
     assert_eq!(
-        sim.entities().get(1).unwrap().mission.handler_state(),
+        sim.entities().mission(1).unwrap().handler_state(),
         1,
         "the next visit starts the host sale instead of refunding another upgrade"
     );
     assert_eq!(sim.houses[&owner].economy().credits(), credited);
     assert_eq!(sim.next_stable_object_id(), next_id);
+}
+
+#[test]
+fn phobos_restricted_plant_multiplies_the_refund_factory_factor() {
+    use crate::rules::ruleset::HouseCostFactors;
+    use crate::util::native_x87::NativeF32Bits;
+
+    let (sim, rules, owner) = sale_world();
+    let object = rules.object("HOST").unwrap();
+    let factors = HouseCostFactors {
+        country: [NativeF32Bits::ONE; 5],
+        factory_plant: [NativeF32Bits::from_bits(0.5_f32.to_bits()); 5],
+        // A restricted plant that halves this target's cost.
+        restricted_factory_plant: NativeF32Bits::from_bits(0.5_f32.to_bits()),
+    };
+    let refund = super::type_refund(
+        &rules,
+        object,
+        &sim.houses[&owner],
+        &factors,
+        sim.session.rule_policy(),
+        true,
+    );
+    assert_eq!(refund, 200, "800 cost * 0.5 plant * 0.5 restricted plant");
 }

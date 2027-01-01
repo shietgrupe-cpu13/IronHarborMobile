@@ -22,6 +22,8 @@ use crate::sim::rng::SimRng;
 use crate::sim::slave_manager::{ManagerState, SlaveManager};
 use crate::sim::timer::CdTimer;
 use crate::sim::world::Simulation;
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_type_handles;
 use crate::util::fixed_math::SimFixed;
 
 const ACTOR: u64 = 1;
@@ -57,8 +59,8 @@ fn fixture(row: &Value, corpus: &Value) -> (Simulation, RuleSet) {
     )))
     .unwrap();
     let mut sim = Simulation::with_seed(input["seed"].as_u64().unwrap());
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
     let now = signed(&input["frame"]);
     sim.session.set_binary_frame_for_test(now as u32);
     sim.session.set_game_mode(
@@ -95,19 +97,8 @@ fn fixture(row: &Value, corpus: &Value) -> (Simulation, RuleSet) {
     let mut actor = GameEntity::test_default(ACTOR, "MOVER", "Russians", x, y);
     actor.set_type_ref_for_test(sim.intern("MOVER"));
     actor.set_owner_for_test(owner);
-    actor.lifecycle.set_in_limbo_for_test(false);
     actor.position.set_sub_x_for_test(SimFixed::from_num(128));
     actor.position.set_sub_y_for_test(SimFixed::from_num(128));
-    actor.mission.apply_test_fixture(MissionTestFixture {
-        current: MissionId::from_raw(signed(&before["mission"])),
-        queued: MissionId::from_raw(signed(&before["queued"])),
-        suspended: MissionId::NONE,
-        movement_bypass_latch: u8::from(before["ready"] == true),
-        handler_state: 0,
-        mission_start_frame: 0,
-        ai_counter: 0,
-        dispatch_timer: MissionDispatchTimer::at_frame(now as u32),
-    });
     actor
         .mission_leaf
         .set_unit_deploy_begin_active(u8::from(input["deploying"] == true));
@@ -139,15 +130,31 @@ fn fixture(row: &Value, corpus: &Value) -> (Simulation, RuleSet) {
             vec![],
             CdTimer::from_raw(-1, 0),
         );
-        actor.slave_manager = Some(Box::new(manager));
+        sim.substrate
+            .slave_managers
+            .install_record_for_test(ACTOR, manager);
     }
     sim.substrate.entities.insert(actor);
+    let (_, mut hot) = sim.substrate.entities.hot_slot_mut_for_test(ACTOR).unwrap();
+    hot.mission_mut().apply_test_fixture(MissionTestFixture {
+        current: MissionId::from_raw(signed(&before["mission"])),
+        queued: MissionId::from_raw(signed(&before["queued"])),
+        suspended: MissionId::NONE,
+        movement_bypass_latch: u8::from(before["ready"] == true),
+        handler_state: 0,
+        mission_start_frame: 0,
+        ai_counter: 0,
+        dispatch_timer: MissionDispatchTimer::at_frame(now as u32),
+    });
+    hot.status_mut()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
     sim.scenario_rng = SimRng::from_native_state_hex_for_test(row["rng_before"].as_str().unwrap());
     (sim, rules)
 }
 
 fn state(sim: &Simulation) -> Value {
-    let actor = sim.entities().get(ACTOR).unwrap();
+    let (actor, actor_hot) = sim.entities().get_with_hot(ACTOR).unwrap();
     let drive = actor
         .locomotor
         .as_ref()
@@ -163,13 +170,13 @@ fn state(sim: &Simulation) -> Value {
         [coord.x, coord.y, coord.z]
     };
     json!({
-        "mission": actor.mission.current().raw(),
-        "queued": actor.mission.queued().raw(),
-        "ready": actor.mission.movement_bypass_latch() != 0,
+        "mission": actor_hot.mission().current().raw(),
+        "queued": actor_hot.mission().queued().raw(),
+        "ready": actor_hot.mission().movement_bypass_latch() != 0,
         "nav": nav,
         "destination": xyz(drive.destination()),
         "head": xyz(drive.head_to()),
-        "manager": actor.slave_manager.as_ref().map(|manager| json!({
+        "manager": sim.substrate.slave_managers.get(ACTOR).map(|manager| json!({
             "state": manager.state() as i32,
             "frame": manager.frame(),
         })),
@@ -194,14 +201,7 @@ fn campaign_hunt_no_target_join_matches_original_destination_queue_and_cadence()
         let mapgen = sim.mapgen_rng.state();
         let result = super::evaluate_foot_hunt(&mut sim, ACTOR, &rules, &mut Default::default());
         assert_eq!(state(&sim), row["after"], "{name}: branch effects");
-        assert!(
-            sim.entities()
-                .get(ACTOR)
-                .unwrap()
-                .attack_target
-                .target()
-                .is_none()
-        );
+        assert!(sim.entities().attack_target_of(ACTOR).is_none());
         if row["idle_boundary"] == false {
             assert_eq!(result.delay(), signed(&row["returned"]), "{name}: cadence");
             assert_eq!(

@@ -20,7 +20,10 @@ fn selected_campaign_death_sounds(
     main_rng: &mut SimRng,
 ) -> Vec<String> {
     let mut entities = EntityStore::new();
-    entities.insert(make_entity_owned(2, "E1", 8, 5, 1, "Americans"));
+    insert_live(
+        &mut entities,
+        make_entity_owned(2, "E1", 8, 5, 1, "Americans"),
+    );
     let mut interner = test_interner();
     let owner = test_intern("Americans");
     let mut house = HouseState::new(owner, 0, Some(owner), is_human, 5_000, 10);
@@ -59,6 +62,103 @@ fn selected_campaign_death_sounds(
         .collect()
 }
 
+/// Authored receiver inputs for the building damage-sound tests: one
+/// `commit_damage_events` transaction with MTNK hitting entity 2. These
+/// health values and coordinates are not claimed as executed native goldens.
+fn plain_warhead_strike(
+    rules: &RuleSet,
+    coordinate: crate::sim::components::DriveCoord,
+    victim_type: &str,
+    victim_category: EntityCategory,
+    damage: i32,
+    ignore_defenses: bool,
+) -> (Vec<SimSoundEvent>, i32) {
+    // `GameEntity::test_default` interns through the thread-local test
+    // interner, and `test_interner()` snapshots it — so the entities must
+    // exist before the snapshot or their type ids resolve to whatever the
+    // clone happens to hold at that index.
+    let mut entities = EntityStore::new();
+    let attacker = GameEntity::test_default(1, "MTNK", "Americans", 10, 10);
+    insert_live(&mut entities, attacker);
+    entities
+        .status_mut_for_test(1)
+        .unwrap()
+        .set_in_playfield_for_test(true);
+    let mut victim = GameEntity::test_default(2, victim_type, "Soviet", 4, 7);
+    victim.set_category_for_test(victim_category);
+    victim.position.put_location(coordinate);
+    insert_live(&mut entities, victim);
+    entities
+        .status_mut_for_test(2)
+        .unwrap()
+        .set_in_playfield_for_test(true);
+
+    let mut interner = test_interner();
+    let allies = interner.intern("Americans");
+    let soviet = interner.intern("Soviet");
+    let warhead_ref = interner.intern("PlainWH");
+
+    let mut houses = computer_houses(&[soviet, allies]);
+    let mut occupancy = OccupancyGrid::new();
+    let mut main_rng = SimRng::new(11);
+    let mut scenario_rng = SimRng::new(13);
+    let mut handled_deaths = Vec::new();
+    let mut hooks = None;
+    let mut collected: Vec<SimSoundEvent> = Vec::new();
+    let mut sound_sink: Option<&mut Vec<SimSoundEvent>> = Some(&mut collected);
+
+    let records = [EntityDamageEvent::direct_receiver(
+        2,
+        damage,
+        0,
+        1,
+        Some(allies),
+        warhead_ref,
+        ReceiverCallFlags {
+            ignore_defenses,
+            arg6: false,
+        },
+    )];
+    let _ = commit_damage_events(
+        &records,
+        &mut entities,
+        &mut occupancy,
+        rules,
+        &mut interner,
+        &mut houses,
+        &HouseAllianceMap::new(),
+        &mut main_rng,
+        &mut scenario_rng,
+        &mut handled_deaths,
+        None,
+        None,
+        None,
+        100,
+        &mut hooks,
+        &mut sound_sink,
+    );
+    let hp = entities.health(2).map_or(0, Health::current);
+    (collected, hp)
+}
+
+fn sounds_named_at(
+    rules: &RuleSet,
+    sounds: &[SimSoundEvent],
+    name: &str,
+) -> Vec<crate::sim::components::DriveCoord> {
+    sounds
+        .iter()
+        .filter_map(|sound| match sound {
+            SimSoundEvent::VocAtCoord {
+                sound_id,
+                coordinate,
+                flags: 0,
+            } if sound_id.name_in(rules) == name => Some(*coordinate),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `BuildingClass::DestructionEffects`: a dying building whose type has no
 /// `DieSound=` of its own falls back to `[AudioVisual] BuildingDieSound`
 /// (`0x0044173F` reads the type's `DieSound` vector count at `+0x520`,
@@ -92,9 +192,11 @@ fn a_building_with_no_die_sound_falls_back_to_the_global_building_die_sound() {
         let building = sim
             .spawn_object(kind, "Americans", 12, 12, 0, &rules)
             .unwrap();
+        let (entity, status) = sim.entities().get_with_status(building).unwrap();
         let location = crate::sim::movement::ground_pose::object_location(
-            sim.entities().get(building).unwrap(),
-            sim.resolved_terrain.as_ref(),
+            entity,
+            status.on_bridge(),
+            sim.map.resolved_terrain.as_ref(),
         );
         sim.take_sound_events_for_test();
         let before = sim.main_rng.state();
@@ -153,12 +255,14 @@ fn a_struck_building_sounds_the_global_damage_cue_only_on_a_state_crossing() {
 [InfantryTypes]\n0=E1\n\n\
 [VehicleTypes]\n0=MTNK\n\n\
 [AircraftTypes]\n\n\
-[BuildingTypes]\n0=GAPOWR\n1=GAWEAP\n2=CABAD\n\n\
+[BuildingTypes]\n0=GAPOWR\n1=GAWEAP\n2=CABAD\n3=CADIS\n4=CAWAR\n\n\
 [E1]\nStrength=100\nArmor=none\n\n\
 [MTNK]\nStrength=300\nArmor=none\nSpeed=6\nPrimary=Plain\n\n\
 [GAPOWR]\nStrength=100\nArmor=none\n\n\
 [GAWEAP]\nStrength=100\nArmor=none\nDamageSound=BuildingMetalDamaged\n\n\
 [CABAD]\nStrength=100\nArmor=none\nDamageSound=UnknownDamage\n\n\
+[CADIS]\nStrength=100\nArmor=none\nDamageSound=BuildingMetalDamaged\nDisableDamageSound=yes\n\n\
+[CAWAR]\nStrength=100\nArmor=none\nDisableDamageSound=yes\n\n\
 [Plain]\nDamage=10\nROF=20\nRange=6\nWarhead=PlainWH\n\n\
 [PlainWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
     );
@@ -177,103 +281,27 @@ fn a_struck_building_sounds_the_global_damage_cue_only_on_a_state_crossing() {
         z: 42,
     };
 
-    // One `commit_damage_events` transaction: entity 1 (MTNK) hits entity 2
-    // for `damage`. `victim_type`/`victim_category` shape the receiver.
+    // `victim_type`/`victim_category` shape the receiver.
     let hit = |victim_type: &str,
                victim_category: EntityCategory,
                damage: i32,
                ignore_defenses: bool|
      -> (Vec<SimSoundEvent>, i32) {
-        // `GameEntity::test_default` interns through the thread-local test
-        // interner, and `test_interner()` snapshots it — so the entities must
-        // exist before the snapshot or their type ids resolve to whatever the
-        // clone happens to hold at that index.
-        let mut entities = EntityStore::new();
-        let mut attacker = GameEntity::test_default(1, "MTNK", "Americans", 10, 10);
-        attacker.lifecycle.set_in_limbo_for_test(false);
-        attacker.set_in_playfield(true);
-        entities.insert(attacker);
-        let mut victim = GameEntity::test_default(2, victim_type, "Soviet", 4, 7);
-        victim.set_category_for_test(victim_category);
-        victim.health = Health::new(100);
-        victim.position.put_location(coordinate);
-        victim.lifecycle.set_in_limbo_for_test(false);
-        victim.set_in_playfield(true);
-        entities.insert(victim);
-
-        let mut interner = test_interner();
-        let allies = interner.intern("Americans");
-        let soviet = interner.intern("Soviet");
-        let warhead_ref = interner.intern("PlainWH");
-
-        let mut houses = computer_houses(&[soviet, allies]);
-        let mut occupancy = OccupancyGrid::new();
-        let mut main_rng = SimRng::new(11);
-        let mut scenario_rng = SimRng::new(13);
-        let mut handled_deaths = Vec::new();
-        let mut hooks = None;
-        let mut collected: Vec<SimSoundEvent> = Vec::new();
-        let mut sound_sink: Option<&mut Vec<SimSoundEvent>> = Some(&mut collected);
-
-        let records = [EntityDamageEvent::direct_receiver(
-            2,
-            damage,
-            0,
-            1,
-            Some(allies),
-            warhead_ref,
-            ReceiverCallFlags {
-                ignore_defenses,
-                arg6: false,
-            },
-        )];
-        let _ = commit_damage_events(
-            &records,
-            &mut entities,
-            &mut occupancy,
+        plain_warhead_strike(
             &rules,
-            &mut interner,
-            &mut houses,
-            &HouseAllianceMap::new(),
-            &mut main_rng,
-            &mut scenario_rng,
-            &mut handled_deaths,
-            None,
-            None,
-            None,
-            100,
-            &mut hooks,
-            &mut sound_sink,
-        );
-        let hp = entities.get(2).map_or(0, |victim| victim.health.current());
-        (collected, hp)
+            coordinate,
+            victim_type,
+            victim_category,
+            damage,
+            ignore_defenses,
+        )
     };
 
     let damage_cues = |sounds: &[SimSoundEvent]| -> Vec<crate::sim::components::DriveCoord> {
-        sounds
-            .iter()
-            .filter_map(|sound| match sound {
-                SimSoundEvent::VocAtCoord {
-                    sound_id,
-                    coordinate,
-                    flags: 0,
-                } if sound_id.name_in(&rules) == "BuildingDamaged" => Some(*coordinate),
-                _ => None,
-            })
-            .collect()
+        sounds_named_at(&rules, sounds, "BuildingDamaged")
     };
     let type_cues = |sounds: &[SimSoundEvent]| -> Vec<crate::sim::components::DriveCoord> {
-        sounds
-            .iter()
-            .filter_map(|sound| match sound {
-                SimSoundEvent::VocAtCoord {
-                    sound_id,
-                    coordinate,
-                    flags: 0,
-                } if sound_id.name_in(&rules) == "BuildingMetalDamaged" => Some(*coordinate),
-                _ => None,
-            })
-            .collect()
+        sounds_named_at(&rules, sounds, "BuildingMetalDamaged")
     };
 
     // 100 -> 40 crosses `Strength >> 1` = 50: result 2, entry 0 of the table,
@@ -317,6 +345,55 @@ fn a_struck_building_sounds_the_global_damage_cue_only_on_a_state_crossing() {
     assert_eq!(hp, 40);
     assert_eq!(damage_cues(&sounds), [coordinate]);
 
+    // Phobos `DisableDamageSound`: a crossing hit skips the global cue, and a
+    // result-1 hit skips the type's own two requests as well.
+    let (sounds, hp) = hit("CADIS", EntityCategory::Structure, 60, false);
+    assert_eq!(hp, 40);
+    assert!(damage_cues(&sounds).is_empty());
+    assert!(type_cues(&sounds).is_empty());
+    let (sounds, hp) = hit("CADIS", EntityCategory::Structure, 20, false);
+    assert_eq!(hp, 80);
+    assert!(type_cues(&sounds).is_empty());
+    assert!(damage_cues(&sounds).is_empty());
+
+    // CAWAR authors no `DamageSound=`, so a crossing hit can reach the global
+    // request; only the `DisableDamageSound` gate keeps it quiet.
+    let (sounds, hp) = hit("CAWAR", EntityCategory::Structure, 60, false);
+    assert_eq!(hp, 40);
+    assert!(damage_cues(&sounds).is_empty());
+
+    // With the data master switch off, the same authored key leaves both the
+    // global fallback and the building's own cue stock.
+    let mut stock_rules = rules.clone();
+    stock_rules.set_phobos_for_test(false);
+    assert!(!stock_rules.phobos());
+    let (sounds, hp) = plain_warhead_strike(
+        &stock_rules,
+        coordinate,
+        "CAWAR",
+        EntityCategory::Structure,
+        60,
+        false,
+    );
+    assert_eq!(hp, 40);
+    assert_eq!(
+        sounds_named_at(&stock_rules, &sounds, "BuildingDamaged"),
+        [coordinate]
+    );
+    let (sounds, hp) = plain_warhead_strike(
+        &stock_rules,
+        coordinate,
+        "CADIS",
+        EntityCategory::Structure,
+        20,
+        false,
+    );
+    assert_eq!(hp, 80);
+    assert_eq!(
+        sounds_named_at(&stock_rules, &sounds, "BuildingMetalDamaged"),
+        [coordinate, coordinate]
+    );
+
     // Original7019D8 raises defended zero to1 before Object's Verses kernel.
     // The executed retail AP/concrete control reduces that1 back to0; this
     // authored PlainWH100% fixture does not. Use the executed raw-zero entry
@@ -338,6 +415,23 @@ fn a_struck_building_sounds_the_global_damage_cue_only_on_a_state_crossing() {
     let (sounds, hp) = hit("E1", EntityCategory::Infantry, 60, false);
     assert_eq!(hp, 40);
     assert!(damage_cues(&sounds).is_empty());
+}
+
+/// `DisableDamageSound` belongs to `BuildingTypeExt`; a same-named key on a
+/// unit type is not read and must not decide the Phobos switch.
+#[test]
+fn a_non_building_disable_damage_sound_key_is_ignored() {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=100\nArmor=none\nDisableDamageSound=yes\n",
+    ))
+    .expect("non-building damage-sound rules parse");
+    assert!(!rules.phobos());
+    assert!(
+        !rules
+            .object("MTNK")
+            .expect("MTNK parsed")
+            .disable_damage_sound()
+    );
 }
 
 /// `TechnoClass::ReceiveDamage @ 0x00701900` arm `0x00702695` — index 2 of the
@@ -374,16 +468,19 @@ fn a_techno_speaks_its_voice_feedback_only_on_the_half_strength_crossing() {
                damage: i32|
      -> (Vec<SimSoundEvent>, i32) {
         let mut entities = EntityStore::new();
-        let mut attacker = GameEntity::test_default(1, "MTNK", "Americans", 10, 10);
-        attacker.lifecycle.set_in_limbo_for_test(false);
-        attacker.set_in_playfield(true);
-        entities.insert(attacker);
+        let attacker = GameEntity::test_default(1, "MTNK", "Americans", 10, 10);
+        insert_live(&mut entities, attacker);
+        entities
+            .status_mut_for_test(1)
+            .unwrap()
+            .set_in_playfield_for_test(true);
         let mut victim = GameEntity::test_default(2, victim_type, "Soviet", 4, 7);
         victim.set_category_for_test(victim_category);
-        victim.health = Health::new(100);
-        victim.lifecycle.set_in_limbo_for_test(false);
-        victim.set_in_playfield(true);
-        entities.insert(victim);
+        insert_live(&mut entities, victim);
+        entities
+            .status_mut_for_test(2)
+            .unwrap()
+            .set_in_playfield_for_test(true);
 
         let mut interner = test_interner();
         let allies = interner.intern("Americans");
@@ -455,7 +552,7 @@ fn a_techno_speaks_its_voice_feedback_only_on_the_half_strength_crossing() {
                 "other damage results and empty lists are silent"
             );
         }
-        let hp = entities.get(2).map_or(0, |victim| victim.health.current());
+        let hp = entities.health(2).map_or(0, Health::current);
         (collected, hp)
     };
 
@@ -548,8 +645,14 @@ fn fatal_sound_selection_uses_human_voice_then_die_sound_main_draws() {
     .expect("death-sound rules parse");
 
     let mut entities = EntityStore::new();
-    entities.insert(make_entity_owned(1, "MTNK", 5, 5, 100, "Soviet"));
-    entities.insert(make_entity_owned(2, "E1", 8, 5, 1, "Americans"));
+    insert_live(
+        &mut entities,
+        make_entity_owned(1, "MTNK", 5, 5, 100, "Soviet"),
+    );
+    insert_live(
+        &mut entities,
+        make_entity_owned(2, "E1", 8, 5, 1, "Americans"),
+    );
     const HERE: crate::sim::anim_class::AnimWorldCoord = crate::sim::anim_class::AnimWorldCoord {
         x: 2176,
         y: 1408,
@@ -692,221 +795,6 @@ fn fatal_sound_empty_lists_skip_draws_but_single_choices_still_draw() {
     assert_eq!(single_rng.state(), two_draw_reference.state());
 }
 
-#[test]
-fn under_attack_events_fire_for_sourced_structures_and_harvester_types() {
-    use crate::sim::world::SimSoundEvent;
-    // The damage-apply producer, per `BuildingClass::ReceiveDamage @
-    // 0x00442230` (sourced, non-zero result, `Insignificant=` clear — no
-    // attacker-house test) and `UnitClass::ReceiveDamage 0x007384B9`
-    // (`Harvester=` type flag, any source).
-    let rules = RuleSet::from_ini(&IniFile::from_str(
-        "[InfantryTypes]\n0=E1\n\n\
-         [VehicleTypes]\n0=HARV\n1=MTNK\n\n\
-         [AircraftTypes]\n\n\
-         [BuildingTypes]\n0=CAGAS\n1=CATREE\n2=YAREFN\n\n\
-         [CAGAS]\nStrength=800\nArmor=wood\n\n\
-         [CATREE]\nStrength=800\nArmor=wood\nInsignificant=yes\n\n\
-         [YAREFN]\nStrength=800\nArmor=wood\nUndeploysInto=HARV\nResourceGatherer=yes\n\n\
-         [HARV]\nStrength=1000\nArmor=heavy\nSpeed=4\nHarvester=yes\n\n\
-         [MTNK]\nStrength=1000\nArmor=heavy\nSpeed=4\n\n\
-         [E1]\nStrength=125\nArmor=flak\nSpeed=4\nPrimary=M60\n\n\
-         [M60]\nDamage=25\nROF=20\nRange=5\nWarhead=SA\n\n\
-         [SA]\nVerses=100%,100%,100%,90%,70%,25%,100%,25%,25%,0%,0%\n",
-    ))
-    .expect("rules parse");
-
-    let mut main_rng = SimRng::new(1);
-    let mut run_attack = |victim: GameEntity| {
-        let mut store = EntityStore::new();
-        store.insert(victim);
-        let mut attacker = make_infantry_entity(1, "E1", 5, 5, 125);
-        attacker.set_owner_for_test(test_intern("Attacker"));
-        store.insert(attacker);
-        let mut interner = test_interner();
-        install_entity_attack_target_for_test(&mut store, 1, 10);
-        let mut sounds = Vec::new();
-        let result = tick_combat_with_fog(
-            &mut store,
-            &mut OccupancyGrid::new(),
-            &rules,
-            &mut interner,
-            None,
-            &BTreeMap::new(),
-            Some(&mut sounds),
-            None,
-            None,
-            None,
-            0,
-            100,
-            0,
-            &[],
-            None,
-            &mut main_rng,
-        );
-        let warnings: Vec<_> = sounds
-            .into_iter()
-            .filter_map(|event| match event {
-                SimSoundEvent::UnderAttack {
-                    owner,
-                    miner,
-                    rx,
-                    ry,
-                    ..
-                } => Some((owner, miner, rx, ry)),
-                _ => None,
-            })
-            .collect();
-        (result, warnings)
-    };
-
-    // Enemy-owned Structure → one base ping for the VICTIM's owner.
-    let mut building = make_entity_owned(10, "CAGAS", 8, 5, 800, "Defender");
-    building.set_category_for_test(EntityCategory::Structure);
-    let (result, warnings) = run_attack(building);
-    assert!(
-        result.consequences.effects().under_attack_events.is_empty(),
-        "building warning is already submitted inline"
-    );
-    assert_eq!(warnings, [(test_intern("Defender"), false, 8, 5)]);
-
-    // `Harvester=` vehicle → miner ping (the type flag, `UnitType+0xE0E`,
-    // not the Rust miner component).
-    let harv = make_entity_owned(10, "HARV", 8, 5, 1000, "Defender");
-    let (result, warnings) = run_attack(harv);
-    assert!(result.consequences.effects().under_attack_events.is_empty());
-    assert_eq!(warnings, [(test_intern("Defender"), true, 8, 5)]);
-
-    // SAME-owner structure damage → still pings: `BuildingClass::
-    // ReceiveDamage` never compares the source's house before
-    // `NotifyUnderAttack` (force-fire on an own building announces).
-    let mut friendly = make_entity_owned(10, "CAGAS", 8, 5, 800, "Attacker");
-    friendly.set_category_for_test(EntityCategory::Structure);
-    let (_, warnings) = run_attack(friendly);
-    assert_eq!(
-        warnings,
-        [(test_intern("Attacker"), false, 8, 5)],
-        "own-fire pings"
-    );
-
-    // `Insignificant=yes` building → `BuildingType+0x232` skip.
-    let mut prop = make_entity_owned(10, "CATREE", 8, 5, 800, "Defender");
-    prop.set_category_for_test(EntityCategory::Structure);
-    let (result, warnings) = run_attack(prop);
-    assert!(warnings.is_empty());
-    assert!(
-        result.consequences.effects().under_attack_events.is_empty(),
-        "insignificant buildings never ping"
-    );
-
-    // A 1x1 building with `UndeploysInto=` (this Foundation-less slave miner)
-    // never pings: vt+0x80 (`0x00465D40`) gates NotifyUnderAttack
-    // (`0x00442956`). Retail's 2x2 YAREFN takes the ore-miner line
-    // (`building_retaliation`'s tests).
-    let mut slave = make_entity_owned(10, "YAREFN", 8, 5, 800, "Defender");
-    slave.set_category_for_test(EntityCategory::Structure);
-    let (result, warnings) = run_attack(slave);
-    assert!(warnings.is_empty());
-    assert!(
-        result.consequences.effects().under_attack_events.is_empty(),
-        "1x1 UndeploysInto buildings never ping"
-    );
-
-    // Plain vehicle (not `Harvester=`, not a structure) → no ping.
-    let plain = make_entity_owned(10, "MTNK", 8, 5, 1000, "Defender");
-    let (result, warnings) = run_attack(plain);
-    assert!(warnings.is_empty());
-    assert!(
-        result.consequences.effects().under_attack_events.is_empty(),
-        "plain unit hits do not ping"
-    );
-}
-
-/// AreaDamage489AB6 completes each ReceiveDamage before its next receiver.
-/// Unit73851D/738530 must finish its warning before Building44297B reaches
-/// HouseNotify4F93E0. Both fresh radar types can admit; stock STANDARD/NORMAL
-/// EVA entries share one pending slot: with an unrelated line playing and an
-/// empty pending slot, reversing these warnings changes the next cue.
-#[test]
-fn retail_area_damage_delivers_miner_warning_before_neighboring_base_warning() {
-    use crate::sim::world::{FrameEffects, SimSoundEvent, SoundBoundary};
-    use std::cell::{Cell, RefCell};
-
-    struct Warnings {
-        delivered: Cell<usize>,
-        seen: RefCell<Vec<(bool, i32)>>,
-        building: u64,
-    }
-    impl SoundBoundary for Warnings {
-        fn consume(&mut self, sim: &Simulation, _: &RuleSet, events: &[SimSoundEvent]) {
-            for event in &events[self.delivered.get()..] {
-                if let SimSoundEvent::UnderAttack { miner, .. } = event {
-                    let hp = sim.entities().get(self.building).unwrap().health.current();
-                    self.seen.borrow_mut().push((*miner, hp));
-                }
-            }
-            self.delivered.set(events.len());
-        }
-        fn delivered(&self) -> usize {
-            self.delivered.get()
-        }
-    }
-
-    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")
-    else {
-        return;
-    };
-    let rules = retail.rules;
-    let weapon = rules.weapon("BlimpBomb").unwrap();
-    let warhead = rules.warhead("BlimpHE").unwrap();
-    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7385_1D);
-    sim.session
-        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
-    let local = sim.intern("Americans");
-    sim.session.set_current_house_for_test(Some(local));
-    let miner = sim
-        .spawn_object("HARV", "Americans", 12, 12, 0, &rules)
-        .unwrap();
-    let building = sim
-        .spawn_object("NAFLAK", "Americans", 13, 12, 0, &rules)
-        .unwrap();
-    let source = sim
-        .spawn_object("ZEP", "Russians", 24, 24, 0, &rules)
-        .unwrap();
-    let source_owner = sim.entities().get(source).unwrap().owner();
-    let before_building = sim.entities().get(building).unwrap().health.current();
-    let position = crate::sim::movement::ground_pose::position_world_coord(
-        &sim.entities().get(miner).unwrap().position,
-    );
-    let warhead_id = sim.intern("BlimpHE");
-    let mut warnings = Warnings {
-        delivered: Cell::new(0),
-        seen: RefCell::new(Vec::new()),
-        building,
-    };
-    let mut effects = FrameEffects::for_sound(&mut warnings);
-    crate::sim::combat::world_receiver::apply_area_damage(
-        &mut sim,
-        &rules,
-        None,
-        crate::sim::projectile::ProjectileCoord::new(position.x, position.y, position.z),
-        weapon.damage,
-        warhead,
-        true,
-        (source, Some(source_owner), warhead_id),
-        &mut effects,
-    );
-    effects.flush_sound(&sim, &rules);
-    let after_building = sim.entities().get(building).unwrap().health.current();
-    assert!(0 < after_building && after_building < before_building);
-    assert_eq!(
-        *warnings.seen.borrow(),
-        [(true, before_building), (false, after_building)],
-        "the miner warning must reach the client before the later building receiver"
-    );
-}
-
 /// `TechnoClass::Death_Announcement @ 0x004D98C0` inputs: a damage kill of a
 /// non-building emits one `UnitLostEvent`; a `Spawned=` type (`0x004D98DD`)
 /// and a building (no `+0x3B8` caller in `BuildingClass`) emit none.
@@ -927,12 +815,12 @@ fn unit_lost_events_come_from_damage_kills_of_unspawned_non_buildings() {
     .expect("rules parse");
 
     let mut main_rng = SimRng::new(1);
-    let mut run_kill = |victim: GameEntity| -> CombatTickResult {
+    let mut run_kill = |victim: TestEntity| -> CombatTickResult {
         let mut store = EntityStore::new();
-        store.insert(victim);
+        insert_live(&mut store, victim);
         let mut attacker = make_infantry_entity(1, "E1", 5, 5, 125);
         attacker.set_owner_for_test(test_intern("Attacker"));
-        store.insert(attacker);
+        insert_live(&mut store, attacker);
         let mut interner = test_interner();
         install_entity_attack_target_for_test(&mut store, 1, 10);
         tick(&mut store, &rules, &mut interner, 0, &mut main_rng)
@@ -976,92 +864,5 @@ fn unit_lost_events_come_from_damage_kills_of_unspawned_non_buildings() {
     assert!(
         result.consequences.effects().unit_lost_events.is_empty(),
         "buildings have no Death_Announcement caller"
-    );
-}
-
-/// `UnitClass::ReceiveDamage @ 0x00737C90`: `0x00737D69 CMP EAX,4` splits the
-/// result. The `Harvester=` ping (`0x007384B9..0x00738530`) lives only in the
-/// `result != 4` arm; a killing blow takes the death arm, where only
-/// `Death_Announcement` (`+0x3B8`) speaks. So a one-shot miner kill is "Unit
-/// lost" alone, never "Ore miner under attack" as well.
-#[test]
-fn harvester_killing_blow_announces_unit_lost_without_the_miner_ping() {
-    use crate::sim::world::SimSoundEvent;
-    let rules = RuleSet::from_ini(&IniFile::from_str(
-        "[InfantryTypes]\n0=E1\n\n\
-         [VehicleTypes]\n0=HARV\n\n\
-         [AircraftTypes]\n\n\
-         [BuildingTypes]\n\n\
-         [HARV]\nStrength=1000\nArmor=heavy\nSpeed=4\nHarvester=yes\n\n\
-         [E1]\nStrength=125\nArmor=flak\nSpeed=4\nPrimary=M60\n\n\
-         [M60]\nDamage=250\nROF=20\nRange=5\nWarhead=SA\n\n\
-         [SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
-    ))
-    .expect("rules parse");
-
-    let mut main_rng = SimRng::new(1);
-    let mut run_attack = |victim: GameEntity| {
-        let mut store = EntityStore::new();
-        store.insert(victim);
-        let mut attacker = make_infantry_entity(1, "E1", 5, 5, 125);
-        attacker.set_owner_for_test(test_intern("Attacker"));
-        store.insert(attacker);
-        let mut interner = test_interner();
-        install_entity_attack_target_for_test(&mut store, 1, 10);
-        let mut sounds = Vec::new();
-        let result = tick_combat_with_fog(
-            &mut store,
-            &mut OccupancyGrid::new(),
-            &rules,
-            &mut interner,
-            None,
-            &BTreeMap::new(),
-            Some(&mut sounds),
-            None,
-            None,
-            None,
-            0,
-            100,
-            0,
-            &[],
-            None,
-            &mut main_rng,
-        );
-        let warnings = sounds
-            .into_iter()
-            .filter(|event| matches!(event, SimSoundEvent::UnderAttack { .. }))
-            .collect::<Vec<_>>();
-        (result, warnings)
-    };
-
-    // Non-lethal hit: the `result != 4` arm pings and nothing dies.
-    let (result, warnings) = run_attack(make_entity_owned(10, "HARV", 8, 5, 1000, "Defender"));
-    assert!(result.consequences.effects().under_attack_events.is_empty());
-    assert!(matches!(warnings.as_slice(), [SimSoundEvent::UnderAttack {
-        owner, miner: true, rx: 8, ry: 5, ..
-    }] if *owner == test_intern("Defender")));
-    assert!(
-        result.consequences.effects().unit_lost_events.is_empty(),
-        "nothing died"
-    );
-
-    // One-shot kill: result 4 skips the ping; only the death arm speaks.
-    let (result, warnings) = run_attack(make_entity_owned(10, "HARV", 8, 5, 10, "Defender"));
-    assert!(
-        warnings.is_empty(),
-        "a killing blow never submits a miner warning"
-    );
-    assert!(
-        result.consequences.effects().under_attack_events.is_empty(),
-        "a killing blow never reaches the miner ping"
-    );
-    assert_eq!(
-        result.consequences.effects().unit_lost_events.len(),
-        1,
-        "the kill announces once"
-    );
-    assert_eq!(
-        result.consequences.effects().unit_lost_events[0].owner,
-        test_intern("Defender")
     );
 }

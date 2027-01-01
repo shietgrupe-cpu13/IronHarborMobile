@@ -32,7 +32,6 @@ use crate::sim::world::FrameEffects;
 #[cfg(test)]
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::rules::overlay_types::TiberiumImageError;
@@ -57,139 +56,80 @@ use crate::util::fixed_math::SimFixed;
 use crate::util::native_x87::NativeF64Bits;
 use crate::util::native_x87::NativeX87Error;
 
-pub type AnimId = u64;
+pub use vera20k_sim_world::sim::anim_class::AnimId;
+use vera20k_sim_world::sim::anim_class::{DAMAGE_FIRE_SLOT_COUNT, TRAILER_DRAW_FLAGS};
 
 mod ai;
 mod bounce;
 mod damage_fire;
+mod firing_anim;
 mod flaming_guy;
+mod follow_ups;
+pub(crate) mod kratos_damage;
 mod lifecycle;
 mod object;
-mod spawn;
+pub(crate) mod parallel_anim;
+mod phobos_fire;
+pub(crate) mod spawn;
 mod store;
 
 #[cfg(test)]
 pub(crate) use ai::ANIM_MIDDLE_MAX_HEIGHT;
-pub(crate) use damage_fire::DamageFires;
+pub(crate) use bounce::bounce_landing_deck_z;
+pub(crate) use damage_fire::update_building_damage_fire;
+pub(crate) use follow_ups::AnimFollowUp;
+pub(crate) use lifecycle::anim_absolute_coord;
+#[cfg(test)]
+pub(crate) use lifecycle::anim_display_layer;
+pub(crate) use lifecycle::anim_owner_coords;
+pub(crate) use lifecycle::destroy_anim;
+pub use lifecycle::destroy_anim_with_context;
+pub(crate) use lifecycle::presentation_anim_orphaned;
+#[cfg(test)]
+pub(crate) use lifecycle::presentation_anims;
+pub(crate) use lifecycle::scalar_delete_anim;
+pub(crate) use lifecycle::set_anim_owner_object;
+pub(crate) use lifecycle::submit_anim_display;
 #[cfg(test)]
 pub(crate) use object::anim_own_sort_term;
 pub(crate) use object::{AnimDisplayState, anim_display_sort_key, anim_world_coords};
-pub use object::{AnimDrawRuntime, AnimObject, AnimRemap, AnimRuntime};
+pub use object::{AnimDrawRuntime, AnimObject, AnimRemap, AnimRuntime, anim_kratos_visible_to};
 pub use spawn::AnimConstructorDraws;
+pub(crate) use spawn::anim_stage_and_frames;
+pub(crate) use spawn::assign_combat_explosion_owner_house;
+pub(crate) use spawn::effect_anim_constructor;
+pub(crate) use spawn::phobos_water_splash;
+pub(crate) use spawn::phobos_water_wake;
+pub(crate) use spawn::pick_random_anim_type;
+pub(crate) use spawn::refresh_animated_tiberium_after_load;
+pub(crate) use spawn::scalar_delete_load_terrain_anims;
+pub use spawn::spawn_anim_at_world;
+pub(crate) use spawn::spawn_anim_at_world_with_constructor;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use spawn::spawn_anim_object;
+pub(crate) use spawn::spawn_bullet_warning;
+pub(crate) use spawn::spawn_combat_explosion_anim;
+pub(crate) use spawn::spawn_combat_explosion_anim_with_z_adjust;
+pub(crate) use spawn::spawn_move_flash;
+pub(crate) use spawn::spawn_named_anim;
+pub(crate) use spawn::spawn_owned_anim;
+pub(crate) use spawn::trigger_drop_zone_flare;
+pub(crate) use spawn::trigger_meteor_shower;
+pub(crate) use spawn::trigger_play_anim_at_waypoint;
 pub(crate) use spawn::{AnimConstructorInput, anim_constructor_draws};
 pub use store::AnimStore;
-pub(crate) use store::{AnimTouchReader, EffectAnims, is_local_anim_id};
+pub(crate) use store::EffectAnims;
+pub(crate) use store::effect_anims_presented;
+pub use store::present_effect_anims;
+pub(crate) use vera20k_sim_order::sim::is_local_anim_id;
 
 #[cfg(all(test, tests_sim_a_b))]
 #[path = "anim_animated_tiberium_tests.rs"]
 mod animated_tiberium_tests;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AnimWorldCoord {
-    pub x: i32,
-    pub y: i32,
-    pub z: i32,
-}
-
-impl From<crate::sim::components::DriveCoord> for AnimWorldCoord {
-    fn from(coord: crate::sim::components::DriveCoord) -> Self {
-        Self {
-            x: coord.x,
-            y: coord.y,
-            z: coord.z,
-        }
-    }
-}
-
-impl From<crate::sim::projectile::ProjectileCoord> for AnimWorldCoord {
-    fn from(coord: crate::sim::projectile::ProjectileCoord) -> Self {
-        Self {
-            x: coord.x,
-            y: coord.y,
-            z: coord.z,
-        }
-    }
-}
-
-impl AnimWorldCoord {
-    /// Decompose the absolute lepton coordinate into (cell, sub-cell,
-    /// height level). The level is the floor of Z over the native level height
-    /// and is for consumers that key on a level (depth rows, lighting); a
-    /// screen position comes from the exact `z` field, which may sit between
-    /// levels (a muzzle, an airburst).
-    pub fn to_cell_sub_z(
-        self,
-    ) -> (
-        u16,
-        u16,
-        crate::util::fixed_math::SimFixed,
-        crate::util::fixed_math::SimFixed,
-        u8,
-    ) {
-        let (rx, sub_x) = crate::util::lepton::split_lepton_axis(self.x);
-        let (ry, sub_y) = crate::util::lepton::split_lepton_axis(self.y);
-        let z = self
-            .z
-            .div_euclid(LEVEL_HEIGHT_LEPTONS)
-            .clamp(0, i32::from(u8::MAX)) as u8;
-        (rx, ry, sub_x, sub_y, z)
-    }
-
-    /// Compose the absolute lepton coordinate a producer's (cell, sub-cell,
-    /// height-level) triple names: `Level * LevelHeight`, the product the
-    /// native level-keyed producers form (`MOVSX (Level); IMUL [0x00ABDE88]`
-    /// in `MapClass::CollapseBridge_EW_Low`, `0x00575391`). A producer that
-    /// knows its exact Z builds the coordinate directly instead.
-    pub(crate) fn from_cell_sub_z(
-        rx: u16,
-        ry: u16,
-        sub_x: crate::util::fixed_math::SimFixed,
-        sub_y: crate::util::fixed_math::SimFixed,
-        z: u8,
-    ) -> Self {
-        Self {
-            x: crate::util::lepton::absolute_lepton_axis(rx, sub_x),
-            y: crate::util::lepton::absolute_lepton_axis(ry, sub_y),
-            z: i32::from(z).wrapping_mul(LEVEL_HEIGHT_LEPTONS),
-        }
-    }
-}
-
-/// `AnimClass` constructor `drawFlags` for a combat explosion.
-///
-/// gamemd-derived: `BulletClass::DetonateAtCoord` pushes the literal `0x2600`
-/// at `0x00469C82`, and identically at `0x0046A2E5`. The individual bits are
-/// UNCHECKED — only the `| 0x2000` that `AnimClass::DrawIt @ 0x0042304B` adds
-/// before `CC_Draw_Shape`, and the `AnimClass::SaveExtras` round trip, were
-/// read — so the word is carried verbatim, exactly as every other producer in
-/// this engine carries it.
-pub const COMBAT_EXPLOSION_DRAW_FLAGS: u32 = 0x2600;
-
-/// `AnimClass` constructor `zAdjust` for a combat explosion.
-///
-/// gamemd-derived: the argument at `0x00469C81` is the return of
-/// `0x0048ACE0`, whose whole body is `MOV EAX,0xFFFFFFF1; RET 0xC`
-/// (`disassemble_bytes 0x0048ACE0`) — it takes the impact `CoordStruct` by
-/// value and ignores it, always yielding `-15`.
-pub const COMBAT_EXPLOSION_Z_ADJUST: i32 = -15;
-
-#[cfg(any(test, feature = "test-support"))]
-const LEPTONS_PER_CELL: i32 = crate::util::lepton::LEPTONS_PER_CELL_I32;
-/// The native level height. `AnimClass` coordinates are ordinary world
-/// `CoordStruct` leptons, so a producer that places an anim by height level
-/// multiplies by the level step, 104 (`util::lepton::LEPTONS_PER_LEVEL` records
-/// the runtime captures of the per-module level globals; the image holds
-/// zeroes). The one such producer read in the binary is MapClass's: the bridge
-/// walkers form `Level * [0x00ABDE88]`, a Map-module scalar written only by
-/// the static initialiser `0x005617E0` and otherwise read by other Map-module
-/// code (shroud reveal, bridge edge tiles); its
-/// value is taken from those captures, not re-proved here. No native 128 was
-/// found, though the `AnimClass` constructor and `AI` bodies were not audited
-/// for one. This store used to keep a private 128-per-level Z while half its
-/// producers already wrote 104-frame leptons.
-const LEVEL_HEIGHT_LEPTONS: i32 = crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS;
-const TRAILER_DRAW_FLAGS: u32 = 0x600;
-const DAMAGE_FIRE_SLOT_COUNT: usize = 8;
+pub use vera20k_sim_world::sim::anim_class::{
+    AnimWorldCoord, COMBAT_EXPLOSION_DRAW_FLAGS, COMBAT_EXPLOSION_Z_ADJUST,
+};
 
 /// `AnimClass_Update` @ 0x00423f37: landing consumes two inclusive rolls.
 pub(crate) fn bounce_spawn_count(
@@ -204,6 +144,28 @@ pub(crate) fn bounce_spawn_count(
     assert!((0..=spawn_count).contains(&roll_a));
     assert!((0..=spawn_count).contains(&roll_b));
     roll_a.wrapping_add(roll_b)
+}
+
+/// Physical SHP frame for a preview of an installed building animation.
+/// Building slots request one cycle of the type's own loop count. Use the
+/// restart frame to skip a construction lead-in. A one-shot or ping-pong
+/// animation has no regular restart, so show its initial frame.
+pub fn building_anim_preview_frame(config: &crate::rules::art_data::AnimTypeRuntimeConfig) -> i32 {
+    let restarts = !config.ping_pong && ai::native_loop_remaining(config.loop_count, 1) > 1;
+    if config.reverse {
+        // Reverse playback starts one stage before the loop end and
+        // restarts at the end itself. The building draws stages relative
+        // to Start. Unbound art has no reliable end yet.
+        let Some((_, end)) = spawn::effective_bounds(config) else {
+            return config.start;
+        };
+        let stage = if restarts { end } else { end.wrapping_sub(1) };
+        config.start.wrapping_add(stage)
+    } else if restarts {
+        config.loop_start
+    } else {
+        config.start
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +205,10 @@ pub struct AnimTranslucencyInput {
     pub end_frame: i32,
     pub explicit_translucency: i32,
     pub instance_ramp: i32,
+    /// Phobos `AnimClass_DrawIt_Translucency` (`0x00423183` hook): the
+    /// effective `Animatable<TranslucencyLevel>` value (0/25/50/75) when the
+    /// Phobos switch is active. `None` keeps stock DrawIt selection.
+    pub phobos_translucency: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +261,26 @@ pub fn anim_translucency_selection(input: AnimTranslucencyInput) -> AnimTransluc
         } else {
             0
         };
+        return AnimTranslucencyResult { draw: true, flags };
+    }
+    if let Some(level) = input.phobos_translucency {
+        // Phobos' hook replaces the stock `Translucency=` arm and fallback
+        // with `Animatable<TranslucencyLevel>::Get`: a mapped level (25/50/75)
+        // ORs its flag and stops when the building fade passed 15; a `None`
+        // level (0 or no usable value) falls back to the instance ramp mapping.
+        if level == 0 {
+            match input.instance_ramp {
+                16.. => return AnimTranslucencyResult { draw: false, flags },
+                6..=15 => flags |= 4,
+                1..=5 => flags |= 2,
+                _ => {}
+            }
+            return AnimTranslucencyResult { draw: true, flags };
+        }
+        if input.instance_ramp >= 15 {
+            return AnimTranslucencyResult { draw: false, flags };
+        }
+        flags |= translucency_flag(level);
         return AnimTranslucencyResult { draw: true, flags };
     }
     if input.explicit_translucency > 0 {
@@ -388,6 +374,10 @@ mod tests;
 #[path = "anim_move_flash_tests.rs"]
 mod move_flash_tests;
 
+#[cfg(all(test, tests_sim_a_b))]
+#[path = "anim_ts_sound_tests.rs"]
+mod ts_sound_tests;
+
 #[cfg(all(test, any(tests_sim_a_b, tests_sim_trigger, tests_sim_world_t_z)))]
 #[path = "anim_meteor_tests.rs"]
 pub(in crate::sim) mod meteor_tests;
@@ -395,3 +385,7 @@ pub(in crate::sim) mod meteor_tests;
 #[cfg(all(test, tests_sim_a_b))]
 #[path = "anim_damage_tests.rs"]
 mod damage_tests;
+
+#[cfg(all(test, tests_sim_a_b))]
+#[path = "anim_kratos_damage_tests.rs"]
+mod kratos_damage_tests;

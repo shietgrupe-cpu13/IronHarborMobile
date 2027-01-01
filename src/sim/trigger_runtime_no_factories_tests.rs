@@ -2,6 +2,11 @@
 use super::*;
 use crate::map::entities::EntityCategory;
 use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
+use crate::sim::trigger_runtime::events::has_occurred;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::append_house_base_building_for_test;
+use crate::sim::world::house_by_country_index;
+use crate::sim::world::intern_rule_type_ids;
 use crate::sim::{
     combat::Health, game_entity::GameEntity, house_state::HouseState, intern::InternedId,
 };
@@ -31,7 +36,7 @@ fn fixture(countries: &[i32]) -> (Simulation, RuleSet, [InternedId; 3]) {
     text.push_str("[F0]\n[F1]\nFactory=Unit\n[F15]\nFactory=Infantry\n[F16]\nFactory=InfantryType\n[VehicleTypes]\n0=ACTOR\n[ACTOR]\nStrength=100\n");
     let rules = RuleSet::from_ini(&IniFile::from_str(&text)).unwrap();
     let mut sim = Simulation::with_seed(31);
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     let houses = std::array::from_fn(|index| {
         let owner = sim.interner.intern(&format!("House{index}"));
@@ -127,7 +132,7 @@ fn no_factories_event_matches_original_incoming_house_list_and_raw_class() {
                     .interner
                     .get(&format!("F{}", int(&building["factory_rtti"])))
                     .unwrap();
-                let mut entity = GameEntity::new_at_frame_zero_for_test(
+                let (entity, mut hot) = GameEntity::new_at_frame_zero_for_test(
                     id,
                     10,
                     10,
@@ -141,14 +146,15 @@ fn no_factories_event_matches_original_incoming_house_list_and_raw_class() {
                     0,
                     false,
                 );
-                entity
-                    .lifecycle
+                let status = hot.status_mut_for_test();
+                status
+                    .lifecycle_mut_for_test()
                     .set_in_limbo_for_test(building["limbo"].as_bool().unwrap());
-                entity
-                    .lifecycle
+                status
+                    .lifecycle_mut_for_test()
                     .set_object_alive_for_test(building["ai_alive"].as_bool().unwrap());
-                sim.substrate.entities.insert(entity);
-                sim.append_house_base_building_for_test(id);
+                sim.substrate.entities.insert_pair((entity, hot));
+                append_house_base_building_for_test(&sim.substrate, &mut sim.houses, id);
             }
             sim.houses
                 .get_mut(&houses[index])
@@ -174,8 +180,9 @@ fn no_factories_event_matches_original_incoming_house_list_and_raw_class() {
         );
         let live = sim.trigger_runtime.trigger_order[0];
         let typ = sim.trigger_runtime.trigger(live).unwrap().type_index;
-        sim.trigger_runtime.definitions.trigger_types[typ].events[0].retained_house =
-            Some(houses[2]);
+        sim.trigger_runtime
+            .definitions
+            .retain_house(typ, 0, Some(houses[2]));
         let timer = CdTimer::from_raw(int(&case["timer_before"][0]), int(&case["timer_before"][2]));
         sim.trigger_runtime.triggers[live].as_mut().unwrap().timer = timer;
         let actor = case["actor_owner"].as_u64().map(|slot| {
@@ -184,7 +191,7 @@ fn no_factories_event_matches_original_incoming_house_list_and_raw_class() {
             let typ = sim.interner.get("ACTOR").unwrap();
             sim.substrate
                 .entities
-                .insert(GameEntity::new_at_frame_zero_for_test(
+                .insert_pair(GameEntity::new_at_frame_zero_for_test(
                     id,
                     10,
                     10,
@@ -203,7 +210,16 @@ fn no_factories_event_matches_original_incoming_house_list_and_raw_class() {
         seed_native(&mut sim, &native["rng_before"]);
         let mut persistence = int(&case["initial_persistence"]) != 0;
         let mut predicate = |sim: &mut Simulation| {
-            sim.has_occurred(
+            has_occurred(
+                sim.buildup_bypass_active(),
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.session,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                &sim.power_states,
+                &mut sim.trigger_runtime,
                 0,
                 TagEventInput {
                     kind: int(&case["raised"]),
@@ -227,7 +243,7 @@ fn no_factories_event_matches_original_incoming_house_list_and_raw_class() {
         assert_eq!(persistence, int(&case["persistence"]) != 0, "{case}");
         assert_eq!(sim.trigger_runtime.trigger(live).unwrap().timer, timer);
         assert_eq!(
-            sim.trigger_runtime.definitions.trigger_types[typ].events[0].retained_house,
+            sim.trigger_runtime.tables().trigger_types[typ].events[0].retained_house,
             Some(houses[2])
         );
         assert_rng_state(&sim, &native["rng_after"]);
@@ -298,7 +314,7 @@ fn fire_sale_action_matches_original_selector_state_and_unchanged_timer() {
             .map(|owner| serde_json::to_value(&sim.houses[owner]).unwrap())
             .collect();
         seed_native(&mut sim, &case["rng_before"]);
-        let action = sim.trigger_runtime.definitions.trigger_types[typ].actions[0].clone();
+        let action = sim.trigger_runtime.tables().trigger_types[typ].actions[0].clone();
         let actual = sim.apply_live_trigger_action(
             &action,
             TriggerActionContext {
@@ -328,6 +344,7 @@ fn fire_sale_action_matches_original_selector_state_and_unchanged_timer() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn no_factories_retail_sov02_delay_reaches_existing_sale_and_hunt_after_restore() {
     use crate::rules::process_owner::NativeScenarioRulesPrefix;
     use crate::sim::{snapshot::GameSnapshot, world::UninitContext};
@@ -361,7 +378,7 @@ fn no_factories_retail_sov02_delay_reaches_existing_sale_and_hunt_after_restore(
     let roster =
         crate::map::houses::parse_house_roster(&map.ini, &rules.color_schemes, Some(&rules));
     let (mut sim, _, _) = crate::sim::world::entry_test_fixture::fixture();
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     sim.session
         .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(false));
@@ -375,7 +392,12 @@ fn no_factories_retail_sov02_delay_reaches_existing_sale_and_hunt_after_restore(
     let house_name = retail["house_name"].as_str().unwrap();
     let house = sim.interner.get(house_name).unwrap();
     assert_eq!(
-        sim.house_by_country_index(crate::rules::ruleset::CountryIdx(19), &rules),
+        house_by_country_index(
+            &sim.interner,
+            &sim.houses,
+            crate::rules::ruleset::CountryIdx(19),
+            &rules
+        ),
         Some(house)
     );
     let other = sim
@@ -432,8 +454,7 @@ fn no_factories_retail_sov02_delay_reaches_existing_sale_and_hunt_after_restore(
         .unwrap();
     let delayed_type = sim
         .trigger_runtime
-        .definitions
-        .trigger_type("043A9BBC")
+        .trigger_type_for_test("043A9BBC")
         .unwrap();
     let delayed = *sim
         .trigger_runtime
@@ -483,11 +504,10 @@ fn no_factories_retail_sov02_delay_reaches_existing_sale_and_hunt_after_restore(
         sim.advance_triggers(&rules, None, &mut FrameEffects::default());
         assert_eq!(sim.houses[&house].strategy_emergency().mode(), mode);
         assert_eq!(*sim.houses[&house].strategy_timer(), timer);
-        assert!(
-            plain
-                .iter()
-                .all(|&id| !sim.substrate.entities.get(id).unwrap().building_down())
-        );
+        assert!(plain.iter().all(|&id| {
+            let (e, hot) = sim.substrate.entities.get_with_hot(id).unwrap();
+            !e.building_down(hot.mission())
+        }));
     }
     let native = &corpus["strategy"]["genuine_rng_strategy"];
     seed_native(&mut sim, &native["native_rng"]["before"]);
@@ -521,17 +541,15 @@ fn no_factories_retail_sov02_delay_reaches_existing_sale_and_hunt_after_restore(
         CdTimer::started(1109, int(&native["delay"]))
     );
     assert!(sim.houses[&house].strategy_emergency().all_to_hunt_bias());
-    assert!(
-        plain
-            .iter()
-            .all(|&id| sim.substrate.entities.get(id).unwrap().building_down())
-    );
+    assert!(plain.iter().all(|&id| {
+        let (e, hot) = sim.substrate.entities.get_with_hot(id).unwrap();
+        e.building_down(hot.mission())
+    }));
     assert_eq!(
         sim.substrate
             .entities
-            .get(foot)
+            .mission(foot)
             .unwrap()
-            .mission
             .queued()
             .known(),
         Some(crate::sim::mission::MissionType::Hunt)

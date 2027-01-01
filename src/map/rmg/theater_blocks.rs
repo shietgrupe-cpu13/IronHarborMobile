@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 
 use crate::assets::tmp_file::TmpFile;
+use crate::map::retail_asset_fixes::parse_terrain_tmp;
 use crate::map::theater::TilesetLookup;
 
 use super::phases::cliff_variants::CLIFF_SET_TILES;
@@ -77,7 +78,32 @@ impl TheaterTileBlocks {
             let Some(bytes) = load(filename) else {
                 continue;
             };
-            let Ok(tmp) = TmpFile::from_bytes(bytes) else {
+            let Ok(tmp) = parse_terrain_tmp(filename, bytes) else {
+                continue;
+            };
+            blocks.insert(tile_id as i32, tile_block_from_tmp(&tmp));
+        }
+        Self { blocks }
+    }
+
+    /// The browser build's [`Self::build`], `load` handing each TMP over in
+    /// storage of its own (`AssetManager::get_shared`), dropped once its
+    /// block is read: a borrow would have its archive keep every TMP of the
+    /// theater in wasm memory, which never shrinks.
+    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+    pub fn build_shared<T: std::ops::Deref<Target = [u8]>>(
+        lookup: &TilesetLookup,
+        mut load: impl FnMut(&str) -> Option<T>,
+    ) -> Self {
+        let mut blocks = HashMap::new();
+        for tile_id in 0..lookup.len() {
+            let Some(filename) = lookup.filename(tile_id as i32) else {
+                continue;
+            };
+            let Some(bytes) = load(filename) else {
+                continue;
+            };
+            let Ok(tmp) = parse_terrain_tmp(filename, &bytes) else {
                 continue;
             };
             blocks.insert(tile_id as i32, tile_block_from_tmp(&tmp));
@@ -111,7 +137,7 @@ impl TheaterTileBlocks {
         self.blocks.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }

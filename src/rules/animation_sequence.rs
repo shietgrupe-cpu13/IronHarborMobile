@@ -285,7 +285,7 @@ pub struct ShpVehicleDeathFrames {
 }
 
 impl ShpVehicleDeathFrames {
-    pub(crate) const fn new(start: i32, frames: i32, rate: i32) -> Self {
+    pub const fn new(start: i32, frames: i32, rate: i32) -> Self {
         Self {
             start,
             frames,
@@ -318,7 +318,7 @@ pub struct ShpVehicleFireFrames {
 }
 
 impl ShpVehicleFireFrames {
-    pub(crate) const fn new(start: i32, frames: i32) -> Self {
+    pub const fn new(start: i32, frames: i32) -> Self {
         Self { start, frames }
     }
 
@@ -386,11 +386,13 @@ impl SequenceSet {
         }
     }
 
+    /// gamemd's 42 records, plus Firestorm's Struggle as record 42 when the
+    /// type's art gives it frames.
     pub(crate) fn set_infantry_actions(
         &mut self,
         actions: Vec<crate::rules::infantry_sequence::InfantrySequenceEntry>,
     ) {
-        assert_eq!(actions.len(), 42);
+        assert!(matches!(actions.len(), 42 | 43));
         self.infantry_actions = Some(actions);
     }
 
@@ -465,7 +467,7 @@ impl SequenceSet {
     }
 
     /// Whether no sequences are defined.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_empty(&self) -> bool {
         self.sequences.is_empty()
     }

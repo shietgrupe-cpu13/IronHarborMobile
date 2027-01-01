@@ -6,6 +6,7 @@ use super::{ObjectKeyAction, context_actor_viewer, object_key_action_with, shot_
 use crate::map::entities::EntityCategory;
 use crate::sim::combat::TargetKind;
 use crate::sim::command::Command;
+use crate::sim::game_entity::GameEntityRuntime;
 use crate::sim::intern::InternedId;
 use crate::sim::world::ControlProjection;
 
@@ -33,7 +34,7 @@ use crate::sim::world::ControlProjection;
 ///   ordinary immediate move that every Foot's Cell resolver receives. Retail
 ///   Planning Mode uses its existing shared path owner and separate event opcodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OrderModifier {
+pub enum OrderModifier {
     /// No modifier held — the object/cell context action stands.
     Normal,
     /// Ctrl — force fire.
@@ -49,6 +50,18 @@ pub(crate) enum OrderModifier {
     Shift,
 }
 
+impl OrderModifier {
+    /// A plain contact order fires at the estimated ground cell. Existing
+    /// movement commands and explicit modifier keys keep their meaning.
+    pub fn at_contact(self, mode: crate::app::types::OrderMode) -> Self {
+        if self == Self::Normal && mode == crate::app::types::OrderMode::Move {
+            Self::ForceFire
+        } else {
+            self
+        }
+    }
+}
+
 /// Resolve the retail modifier verb from the three held-key states.
 ///
 /// Ordering mirrors the binary: the Ctrl+Shift chord is tested against the raw
@@ -56,7 +69,7 @@ pub(crate) enum OrderModifier {
 /// single-modifier branches. Shift outranks Alt because the cell path returns on
 /// Shift before it ever reaches the Alt test, and the object path returns the
 /// add-to-selection action before the Alt branch.
-pub(crate) fn resolve_order_modifiers(ctrl: bool, shift: bool, alt: bool) -> OrderModifier {
+pub fn resolve_order_modifiers(ctrl: bool, shift: bool, alt: bool) -> OrderModifier {
     if ctrl && shift {
         OrderModifier::AttackMove
     } else if ctrl && alt {
@@ -78,7 +91,7 @@ pub(crate) fn resolve_order_modifiers(ctrl: bool, shift: bool, alt: bool) -> Ord
 /// player may select and has not, select that object instead
 /// (`DisplayClass::BandBox_LeftUp` `0x004ABDD3..0x004ABE11`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttackAction {
+pub enum AttackAction {
     None,
     Select,
     Attack,
@@ -119,7 +132,9 @@ pub(super) fn object_attack_is_admitted(
         // returns false. Neither restriction applies to a real Terrain.
         return crate::sim::movement::ground_pose::target_get_coords(
             TargetKind::Entity(target_id),
-            sim,
+            sim.entities(),
+            sim.voxel_anims(),
+            sim.terrain_objects(),
             None,
         )
         .is_some();
@@ -131,30 +146,29 @@ pub(super) fn object_attack_is_admitted(
         target.owner(),
     );
     //70025D..70030F: this is the firing blink, not the reacquisition timer.
-    let disguise_admitted =
-        rules.general.attack_cursor_on_disguise
-            || sim
-                .interner()
-                .object_type(target.type_ref(), rules)
-                .is_some_and(|target_type| target_type.perma_disguise)
-            || target.seldom.disguise.as_ref().is_some_and(|disguise| {
-                disguise.blink_remaining(sim.session().binary_frame()) != 0
-            })
-            || !target.is_disguised_to(
-                actor.owner(),
-                Some(sim.fog()),
-                Some(sim.house_alliances()),
-                sim.interner(),
-            )
-            || (target
-                .disguise_house(true, sim.session().current_house(), false)
-                .is_none()
-                && sim.fires_at_terrain(
-                    actor_id,
-                    &TargetKind::Entity(target_id),
-                    rules,
-                    Some(rules.overlay_registry()),
-                ));
+    let disguise_admitted = rules.general.attack_cursor_on_disguise
+        || sim
+            .interner()
+            .object_type(target.type_ref(), rules)
+            .is_some_and(|target_type| target_type.perma_disguise)
+        || target
+            .disguise_state()
+            .is_some_and(|disguise| disguise.blink_remaining(sim.session().binary_frame()) != 0)
+        || !target.is_disguised_to(
+            actor.owner(),
+            Some(sim.fog()),
+            Some(sim.house_alliances()),
+            sim.interner(),
+        )
+        || (target
+            .disguise_house(true, sim.session().current_house(), false)
+            .is_none()
+            && sim.fires_at_terrain(
+                actor_id,
+                &TargetKind::Entity(target_id),
+                rules,
+                Some(rules.overlay_registry()),
+            ));
     if !allied && disguise_admitted {
         return true;
     }
@@ -167,16 +181,32 @@ pub(super) fn object_attack_is_admitted(
     let cells = sim
         .resolved_terrain()
         .map(crate::map::resolved_terrain::NativeCellQuery::isolated);
-    let weapon = combat_weapon::select_weapon_against_in_query(
+    let world = crate::sim::combat::phobos_multiweapon::WeaponSelectionWorld {
+        houses: sim.houses(),
+        bombs: sim.bombs(),
+        occupancy: Some(sim.occupancy()),
+    };
+    let weapon = crate::sim::combat::phobos_multiweapon::select_weapon_against_in_query_with_world(
         rules,
         actor,
         kind,
-        &combat_weapon::attacker_facts(actor, kind),
+        &combat_weapon::attacker_facts_with_gattling_stage(
+            actor,
+            sim.entities()
+                .mission(actor.stable_id())
+                .unwrap_or_default(),
+            kind,
+            sim.entities().gattling(actor.stable_id()).stage(),
+        ),
         Some(&TargetKind::Entity(target_id)),
-        sim,
+        sim.entities(),
+        sim.terrain_objects(),
+        sim.overlay_grid(),
+        sim.session().binary_frame(),
         sim.interner(),
         cells.as_ref(),
         Some(sim.house_alliances()),
+        Some(&world),
     )
     .and_then(|(_, weapon)| weapon);
     let ivan_transport = weapon
@@ -188,8 +218,8 @@ pub(super) fn object_attack_is_admitted(
             .is_some_and(|target| target.passengers > 0);
     (kind.attack_cursor_on_friendlies && !ivan_transport)
         || (weapon.as_ref().is_some_and(|weapon| weapon.warhead.sonic)
-            && target.category() != EntityCategory::Structure
-            && target.parasite.is_infested())
+            && !target.category().is_structure()
+            && sim.entities().parasite(target.stable_id()).is_infested())
 }
 
 /// What_Action_OnObject's attack rung without Ctrl (`0x00700400..0x0070043E`)
@@ -206,6 +236,14 @@ fn object_target_is_legal(
     actor_id: u64,
     target_id: u64,
 ) -> bool {
+    // VERA: a Wasm module's `Targetable` 0 (`ext_state::modifiers`).
+    if sim
+        .entities()
+        .get(target_id)
+        .is_some_and(|target| !target.module_targetable())
+    {
+        return false;
+    }
     let legal_target = match sim.terrain_objects().get(target_id) {
         Some(terrain) => rules
             .terrain_object_type_case_insensitive(sim.interner().resolve(terrain.type_ref()))
@@ -268,7 +306,7 @@ fn object_target_is_legal(
 /// [`object_attack_is_admitted`]. Both cursor and click use that answer.
 ///
 /// [`Simulation::cell_attack_rung_admits`]: crate::sim::world::Simulation::cell_attack_rung_admits
-pub(crate) fn attack_action(
+pub fn attack_action(
     sim: &crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
     actor_id: u64,
@@ -287,7 +325,7 @@ pub(crate) fn attack_action(
     )
 }
 
-pub(super) fn attack_action_with(
+pub(in crate::app::input) fn attack_action_with(
     sim: &crate::sim::world::Simulation,
     control: &ControlProjection<'_>,
     rules: &crate::rules::ruleset::RuleSet,
@@ -324,16 +362,7 @@ pub(super) fn attack_action_with(
         if target_id == actor_id && sim.infantry_healer_guards_itself(control, actor_id, rules) {
             return AttackAction::GuardArea;
         }
-        if sim.terrain_objects().get(target_id).is_some()
-            && sim.infantry_heal_action_with(
-                control,
-                actor_id,
-                target_id,
-                actor.owner(),
-                Default::default(),
-                rules,
-            ) == Some(crate::sim::world::InfantryHealAction::AttackSupport)
-        {
+        if healer_supports_over_terrain(sim, control, rules, actor_id, target_id) {
             return AttackAction::AttackSupport;
         }
     }
@@ -345,7 +374,7 @@ pub(super) fn attack_action_with(
         rules,
         sim.interner(),
     );
-    let infiltrator = actor.category() == EntityCategory::Infantry && kind.infiltrate;
+    let infiltrator = actor.category().is_infantry() && kind.infiltrate;
     let healing_weapon = human
         && matches!(
             actor.category(),
@@ -358,7 +387,7 @@ pub(super) fn attack_action_with(
             rules,
             sim.interner(),
         ) < 0;
-    let healing_unit = actor.category() == EntityCategory::Unit && healing_weapon;
+    let healing_unit = actor.category().is_unit() && healing_weapon;
     // UnitClass::What_Action_OnCell 0x007404FD..0x00740522: a player's Unit
     // whose GetWeaponDamageValue(-1) (0x006F3970) is negative, an IFV with an
     // Engineer, turns Foot's Attack on a Cell into AttackSupport (0x3B), which
@@ -370,7 +399,7 @@ pub(super) fn attack_action_with(
     // the same negative GetWeaponDamageValue(-1) instead answers GuardArea,
     // before the deploy-fire rungs. Object healing has its own class ladder.
     if action == AttackAction::Attack
-        && actor.category() == EntityCategory::Infantry
+        && actor.category().is_infantry()
         && healing_weapon
         && matches!(target, TargetKind::Cell(..))
     {
@@ -392,7 +421,7 @@ pub(super) fn attack_action_with(
     // an object into Move where it may crush it (a crusher, and
     // Is_Crushable_By 0x005F6CD0), otherwise Select (0x0073FE3B).
     if action == AttackAction::Attack
-        && actor.category() == EntityCategory::Unit
+        && actor.category().is_unit()
         && let TargetKind::Entity(target_id) = *target
         && !sim.local_techno_is_active_with(control, actor_id, rules)
     {
@@ -408,7 +437,7 @@ pub(super) fn attack_action_with(
     // SimpleDeployer repeats SelectWeapon(NULL), then range. This returns
     // Action2, unlike the Techno control/range Action0 branch above.
     if action == AttackAction::Attack
-        && actor.category() == EntityCategory::Unit
+        && actor.category().is_unit()
         && kind.is_simple_deployer
         && actor.is_fully_deployed()
         && (!kind.deploy_fire
@@ -431,7 +460,7 @@ pub(super) fn attack_action_with(
     // IsCloseEnough3D (vt+0x164 0x6F7970, which asks CanFireAt on the Cell
     // under the Cell's centre; Infantry51F8BB..51F94E).
     if action == AttackAction::Attack
-        && actor.category() == EntityCategory::Infantry
+        && actor.category().is_infantry()
         && human
         && kind.deployer
         && actor.infantry_deploy_doing()
@@ -473,6 +502,7 @@ pub(super) fn attack_action_with(
             rules,
             actor_id,
             target_id,
+            forced && armed,
             overlay_registry,
         ) {
             AttackAction::Attack
@@ -523,10 +553,13 @@ pub(super) fn attack_action_with(
     {
         action = AttackAction::NoMove;
     }
-    if actor.category() == EntityCategory::Structure {
+    if actor.category().is_structure() {
         // Building447366..4473C7 /4476F3..447749 inspect GetWeapon(0),
         // irrespective of SelectWeapon. These are class post-processing of
-        // Attack, not a replacement range owner.
+        // Attack, not a replacement range owner. A Tiberian Sun limpet mine
+        // takes no attack order either: Firestorm 2.0 `BuildingClass::
+        // What_Action` tests `IsLimpetMine=` in the same list (object
+        // `0x0042ECC6`, cell `0x0042EF65`; `sim::limpet`).
         if action == AttackAction::Attack
             && let Some(weapon) = crate::sim::combat::combat_weapon::get_weapon(
                 actor,
@@ -536,12 +569,16 @@ pub(super) fn attack_action_with(
                 rules,
                 sim.interner(),
             )
-            && (rules
-                .weapon_projectile(weapon)
-                .is_some_and(|projectile| !projectile.ag)
+            // Retail tests AG even over aircraft (447394). Let the building
+            // use its AA projectile when the clicked object is in flight.
+            && (rules.weapon_projectile(weapon).is_some_and(|projectile| {
+                !projectile.ag && !(projectile.aa && airborne_object(sim, rules, target))
+            })
                 || kind.emp_pulse_cannon
-                || actor.mission.current().known()
-                    == Some(crate::sim::mission::MissionType::Selling))
+                || kind.is_limpet_mine
+                || sim.entities().mission(actor.stable_id()).is_some_and(|mission| {
+                    mission.current().known() == Some(crate::sim::mission::MissionType::Selling)
+                }))
         {
             action = AttackAction::None;
         }
@@ -561,6 +598,19 @@ pub(super) fn attack_action_with(
     action
 }
 
+/// Object depth only restricts new manual attacks on units and buildings.
+/// Terrain objects keep their separate targeting rules.
+pub(super) fn below_attack_depth(sim: &crate::sim::world::Simulation, id: u64) -> bool {
+    let Some((target, status)) = sim.entities().get_with_status(id) else {
+        return false;
+    };
+    !crate::sim::movement::air_movement::above_manual_attack_cutoff(
+        target,
+        status.on_bridge(),
+        sim.resolved_terrain(),
+    )
+}
+
 /// [`attack_action`] before the class rungs: Techno's rung and tail and,
 /// over an object, Foot's shroud rung. It is the answer each class
 /// What_Action over an object starts from (Unit `0x0073FD62`, Infantry
@@ -576,13 +626,13 @@ fn base_action(
     forced: bool,
     overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
 ) -> AttackAction {
-    let Some(actor) = sim.entities().get(actor_id) else {
+    let Some((actor, actor_status)) = sim.entities().get_with_status(actor_id) else {
         return AttackAction::None;
     };
     // gamemd.exe TechnoClass::What_Action_OnCell @0x00700600 (700609)
     // and What_Action_OnObject @0x006FFEC0 (6FFEC9) refuse berserk before
     // modifier and weapon checks. The class wrappers own action 0's fallback.
-    if actor.berserk.is_active() {
+    if sim.entities().berserk_is_active(actor_id) {
         return AttackAction::None;
     }
     let Some(kind) = sim.interner().object_type(actor.type_ref(), rules) else {
@@ -596,11 +646,14 @@ fn base_action(
         rules,
         sim.interner(),
     );
-    let infiltrator = actor.category() == EntityCategory::Infantry && kind.infiltrate;
+    let infiltrator = actor.category().is_infantry() && kind.infiltrate;
     let admitted = match target {
         TargetKind::Entity(target_id) => {
             human
                 && (armed || infiltrator)
+                // Ctrl may override shot legality, but it cannot attack a
+                // deeply submerged unit. Keep the normal class fallback.
+                && !below_attack_depth(sim, *target_id)
                 && (forced
                     || (object_attack_is_admitted(sim, rules, actor_id, *target_id)
                         && object_target_is_legal(sim, rules, actor_id, *target_id)))
@@ -613,13 +666,15 @@ fn base_action(
     // own loaner. The warp arm (`0x006FFF03..0x006FFF8A`) asks the same
     // without the target's own warp test (`0x007005CD`).
     let selects = |target_id: u64, warp_test: bool| {
-        sim.entities().get(target_id).is_some_and(|object| {
-            !(armed && human && object.owner() != actor.owner())
-                && !(actor.is_mission_only() && actor.seldom.discovery.owned_by_current_house())
-                && sim.object_is_selectable(target_id, rules)
-                && !object.seldom.selection.is_selected()
-                && !(warp_test && object.is_warped_out())
-        })
+        sim.entities()
+            .get_with_status(target_id)
+            .is_some_and(|(object, object_status)| {
+                !(armed && human && object.owner() != actor.owner())
+                    && !(actor.is_mission_only() && actor.seldom.discovery.owned_by_current_house())
+                    && sim.object_is_selectable(target_id, rules)
+                    && !sim.entities().is_selected(target_id)
+                    && !(warp_test && object_status.is_warped_out())
+            })
     };
     // An object being warped out (vt+0x1D4) answers before the attack rung:
     // 0 on a Cell (`0x00700731`; warping in too, `0x00700743`), and over an
@@ -627,8 +682,17 @@ fn base_action(
     // the answer; none turns its 0 into NoMove, as the object is not
     // controllable (vt+0xA0, `0x00700C40`), but a Building's Cell tail still
     // answers its rally.
-    let warping =
-        actor.is_warped_out() || (actor.is_warping_in() && matches!(target, TargetKind::Cell(..)));
+    // NPATCH (NPExt bug-fix changelog item 28, issue #2979): the warp rung
+    // also catches a still-warping-in actor over an entity target. Native
+    // limits the warp-in arm to Cell targets, so a pre-emergence chrono
+    // legionnaire fell through to the attack rung, whose pure weapon-range
+    // alternative showed a force-attack cursor over friendlies.
+    let warping = if rules.npatch_fixes() {
+        actor_status.is_warped_out() || actor.is_warping_in()
+    } else {
+        actor_status.is_warped_out()
+            || (actor.is_warping_in() && matches!(target, TargetKind::Cell(..)))
+    };
     let mut action = if warping {
         match *target {
             TargetKind::Entity(target_id) if selects(target_id, false) => AttackAction::Select,
@@ -762,6 +826,9 @@ pub(super) fn infantry_arm_attacks_with(
         ) == AttackAction::Attack
 }
 
+/// An armed aircraft keeps Ctrl when it tries the cell beneath the object.
+/// In that case even a plain, visible cell can yield an attack on the object.
+///
 /// Whether an Aircraft's 0 over the object `target_id` becomes Attack. The
 /// Aircraft wrapper asks its own What_Action on the Cell under the object
 /// (`0x00417D7C..0x00417DCB`, [`Simulation::object_coords_cell`]): Aircraft
@@ -790,12 +857,13 @@ fn aircraft_cell_attack_under_object(
     rules: &crate::rules::ruleset::RuleSet,
     actor_id: u64,
     target_id: u64,
+    armed_force_fire: bool,
     overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
 ) -> bool {
     let Some(actor) = sim
         .entities()
         .get(actor_id)
-        .filter(|actor| actor.category() == EntityCategory::Aircraft)
+        .filter(|actor| actor.category().is_aircraft())
     else {
         return false;
     };
@@ -806,7 +874,8 @@ fn aircraft_cell_attack_under_object(
         return false;
     };
     sim.clicked_cell_is_shrouded(viewer, cell) == Ok(false)
-        && sim.cell_attack_rung_admits_with(control, actor_id, cell, rules, overlay_registry)
+        && (armed_force_fire
+            || sim.cell_attack_rung_admits_with(control, actor_id, cell, rules, overlay_registry))
         && attack_action_with(
             sim,
             control,
@@ -838,7 +907,28 @@ pub(in crate::app::input) fn object_action_answers_friendly(
     target_id: u64,
 ) -> bool {
     sim.entities().get(actor_id).is_some_and(|actor| {
-        actor.category() != EntityCategory::Aircraft || selected != [target_id]
+        !actor.category().is_aircraft() || selected != [target_id]
+    })
+}
+
+fn airborne_object(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    target: &TargetKind,
+) -> bool {
+    let TargetKind::Entity(id) = *target else {
+        return false;
+    };
+    let Some((unit, status)) = sim.entities().get_with_status(id) else {
+        return false;
+    };
+    sim.resolved_terrain().is_some_and(|terrain| {
+        crate::sim::movement::air_movement::is_high_flying_in_query(
+            unit,
+            status,
+            &crate::map::resolved_terrain::NativeCellQuery::isolated(terrain),
+            Some((rules, sim.interner())),
+        )
     })
 }
 
@@ -872,7 +962,7 @@ pub(super) fn target_is_immune(
 /// ordinary action paths. Cell7008BD reads GetCurrentWeapon, which also
 /// resolves an occupied building's firing occupant; Object700468 asks
 /// virtual IsArmed.
-pub(crate) fn armed_action(
+pub fn armed_action(
     sim: &crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
     actor_id: u64,
@@ -936,7 +1026,7 @@ pub(super) fn armed_action_with(
 /// either slot's longest range. The query domain is private to input, across
 /// target flight, fire source and InRange, so nested misses never stamp the
 /// simulation's canonical Dummy.
-pub(crate) fn resolved_unit_in_range(
+pub fn resolved_unit_in_range(
     sim: &crate::sim::world::Simulation,
     actor_id: u64,
     target: &TargetKind,
@@ -950,8 +1040,16 @@ pub(crate) fn resolved_unit_in_range(
     };
     if let Some(terrain) = terrain {
         let cells = crate::map::resolved_terrain::NativeCellQuery::isolated(terrain);
-        return crate::sim::combat::can_fire_at_target_in_query(
-            sim,
+        let selection_world = crate::sim::combat::phobos_multiweapon::WeaponSelectionWorld {
+            houses: sim.houses(),
+            bombs: sim.bombs(),
+            occupancy: Some(sim.occupancy()),
+        };
+        return crate::sim::combat::in_range::can_fire_at_target_in_query_with_world(
+            sim.entities(),
+            sim.terrain_objects(),
+            sim.overlay_grid(),
+            sim.session().binary_frame(),
             rules,
             sim.interner(),
             actor_id,
@@ -962,39 +1060,60 @@ pub(crate) fn resolved_unit_in_range(
                 overlay_grid: sim.overlay_grid(),
                 overlay_registry,
                 alliances: Some(sim.house_alliances()),
-                buildings: Some(crate::sim::combat::line_of_fire::CellBuildings::of(sim)),
+                buildings: Some(crate::sim::combat::line_of_fire::CellBuildings::of(
+                    sim.occupancy(),
+                    sim.entities(),
+                )),
             },
             selection_target,
+            Some(&selection_world),
         );
     }
     // A world without resolved terrain takes the shared mapless answer;
     // production maps take the native owner above.
-    let Some(actor) = sim.entities().get(actor_id) else {
+    let Some((actor, actor_hot)) = sim.entities().get_with_hot(actor_id) else {
         return false;
     };
     let Some(object) = sim.interner().object_type(actor.type_ref(), rules) else {
         return false;
     };
-    let Some((index, _)) = crate::sim::combat::combat_weapon::select_weapon_against_in_query(
-        rules,
-        actor,
-        object,
-        &crate::sim::combat::combat_weapon::attacker_facts(actor, object),
-        selection_target,
-        sim,
-        sim.interner(),
-        None,
-        Some(sim.house_alliances()),
-    ) else {
+    let selection_world = crate::sim::combat::phobos_multiweapon::WeaponSelectionWorld {
+        houses: sim.houses(),
+        bombs: sim.bombs(),
+        occupancy: Some(sim.occupancy()),
+    };
+    let Some((index, _)) =
+        crate::sim::combat::phobos_multiweapon::select_weapon_against_in_query_with_world(
+            rules,
+            actor,
+            object,
+            &crate::sim::combat::combat_weapon::attacker_facts_with_gattling_stage(
+                actor,
+                actor_hot.mission(),
+                object,
+                sim.entities().gattling(actor_id).stage(),
+            ),
+            selection_target,
+            sim.entities(),
+            sim.terrain_objects(),
+            sim.overlay_grid(),
+            sim.session().binary_frame(),
+            sim.interner(),
+            None,
+            Some(sim.house_alliances()),
+            Some(&selection_world),
+        )
+    else {
         return false;
     };
-    let Some(weapon) = crate::sim::combat::combat_weapon::get_weapon(
+    let Some(weapon) = crate::sim::combat::combat_weapon::get_weapon_against(
         actor,
         object,
         index,
         sim.entities(),
         rules,
         sim.interner(),
+        selection_target.copied(),
     ) else {
         return false;
     };
@@ -1004,7 +1123,13 @@ pub(crate) fn resolved_unit_in_range(
     };
     let target = match techno {
         Some(entity) => crate::sim::combat::MaplessTarget::Techno(entity),
-        None => match crate::sim::movement::ground_pose::target_get_coords(*target, sim, None) {
+        None => match crate::sim::movement::ground_pose::target_get_coords(
+            *target,
+            sim.entities(),
+            sim.voxel_anims(),
+            sim.terrain_objects(),
+            None,
+        ) {
             Some(point) => crate::sim::combat::MaplessTarget::Point(point),
             None => return false,
         },
@@ -1032,13 +1157,16 @@ pub(super) struct AttackDispatch {
 }
 
 /// The keys a healer's object action reads ([`crate::sim::world::HealArmKeys`]):
-/// Alt, the ForceMove binding (held for Ctrl+Alt too), and the base action
-/// Techno's key rungs answer ([`object_key_action`]): Ctrl+Alt's admitted
-/// GuardArea or Alt's Move.
+/// Alt, the ForceMove binding (held for Ctrl+Alt too), and the Foot answer
+/// the infantry tail keeps (`0x0051E776..0x0051E782`): Ctrl+Alt's admitted
+/// GuardArea or a Move, which Alt's key rung ([`object_key_action`]) or, in
+/// a campaign, Foot's shroud rung over a shrouded object gives
+/// (`shroud_moves`, [`base_action`]).
 fn heal_arm_keys(
     key_action: Option<ObjectKeyAction>,
     modifier: OrderModifier,
     force_move_key: bool,
+    shroud_moves: bool,
 ) -> crate::sim::world::HealArmKeys {
     crate::sim::world::HealArmKeys {
         force_move: matches!(
@@ -1046,7 +1174,7 @@ fn heal_arm_keys(
             OrderModifier::ForceMove | OrderModifier::GuardArea
         ) || (modifier == OrderModifier::AttackMove && force_move_key),
         guard_area: key_action == Some(ObjectKeyAction::GuardArea),
-        moves: key_action == Some(ObjectKeyAction::Move),
+        moves: key_action == Some(ObjectKeyAction::Move) || shroud_moves,
     }
 }
 
@@ -1083,6 +1211,33 @@ pub(in crate::app::input) fn healer_guards_itself(
         forced,
         None,
     ) == AttackAction::GuardArea
+}
+
+/// Infantry What_Action's healer arm over a Terrain object (`0x0051E797`):
+/// the object has no House, so the ally test (`0x004F9A90`) refuses it and a
+/// human player's healer answers AttackSupport. The arm comes after Foot's
+/// What_Action, so it replaces the key rungs' Move, NoMove or GuardArea
+/// too; only Shift's ToggleSelect returns before it (`0x0051E453`), and
+/// the Engineer's refusal (`0x0051E6B4`) tests only an Attack answer, which
+/// no key rung gives. The cursor and the click share it.
+pub(in crate::app::input) fn healer_supports_over_terrain(
+    sim: &crate::sim::world::Simulation,
+    control: &ControlProjection<'_>,
+    rules: &crate::rules::ruleset::RuleSet,
+    actor: u64,
+    terrain: u64,
+) -> bool {
+    sim.terrain_objects().get(terrain).is_some()
+        && sim.entities().get(actor).is_some_and(|entity| {
+            sim.infantry_heal_action_with(
+                control,
+                actor,
+                terrain,
+                entity.owner(),
+                Default::default(),
+                rules,
+            ) == Some(crate::sim::world::InfantryHealAction::AttackSupport)
+        })
 }
 
 /// A healer's action over another Techno, which the cursor and the click
@@ -1141,8 +1296,20 @@ pub(super) fn healer_object_action_with(
         modifier,
         force_move_key,
     );
-    let keys = heal_arm_keys(key_action, modifier, force_move_key);
-    if sim.entities().get(actor)?.category() != EntityCategory::Infantry {
+    // Without a key answer Foot's is the base action, which the shroud rung
+    // makes Move or NoMove (`0x004DDED0`).
+    let shroud_moves = key_action.is_none()
+        && base_action(
+            sim,
+            control,
+            rules,
+            actor,
+            &TargetKind::Entity(target),
+            ctrl_forces_attack_rung(modifier, key_action),
+            None,
+        ) == AttackAction::Move;
+    let keys = heal_arm_keys(key_action, modifier, force_move_key, shroud_moves);
+    if !sim.entities().get(actor)?.category().is_infantry() {
         return sim
             .unit_repair_action_with(control, actor, target, issuing_house, keys, rules)
             .map(HealerAction::Unit);

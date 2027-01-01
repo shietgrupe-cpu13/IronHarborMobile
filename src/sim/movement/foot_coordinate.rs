@@ -7,55 +7,23 @@
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::locomotor_type::LocomotorKind;
 use crate::sim::components::DriveCoord;
+use crate::sim::entity_store::EntityStore;
 use crate::sim::game_entity::GameEntity;
+use vera20k_sim_world::sim::movement::state::LowBridgeTubeMovementState;
 use crate::sim::world::Simulation;
 
-pub(super) const NULL_COORD: DriveCoord = DriveCoord { x: 0, y: 0, z: 0 };
-
-pub(super) fn head_or_current(stored: Option<DriveCoord>, current: DriveCoord) -> DriveCoord {
-    stored
-        .filter(|coord| *coord != NULL_COORD)
-        .unwrap_or(current)
-}
-
-/// Physical Object+9C projection: retained XY and the object's world Z,
-/// without resampling changed terrain (an object without an exact coordinate
-/// uses its stored level plus its altitude source).
-pub(super) fn current_coordinate(entity: &GameEntity) -> DriveCoord {
-    let [x, y] = super::ground_pose::position_world_xy(&entity.position);
-    DriveCoord {
-        x,
-        y,
-        z: super::ground_pose::object_world_z_leptons(entity, None),
-    }
-}
-
-/// Stored head, before the Head_To null fallback. AtCoord's handoff transform
-/// needs these original XY values even when Head_To resolves to current XYZ.
-pub(super) fn stored_head(entity: &GameEntity) -> Option<DriveCoord> {
-    match entity.locomotor.as_ref()?.active_kind() {
-        LocomotorKind::Drive => entity
-            .locomotor
-            .as_ref()?
-            .track_head(super::track_process::TrackFamily::Drive),
-        LocomotorKind::Ship => entity
-            .locomotor
-            .as_ref()?
-            .track_head(super::track_process::TrackFamily::Ship),
-        LocomotorKind::Walk | LocomotorKind::Mech | LocomotorKind::Hover => {
-            entity.locomotor.as_ref()?.step_head()
-        }
-        _ => None,
-    }
-}
+pub(super) use vera20k_sim_movement_core::sim::movement::foot_coordinate_core::{
+    NULL_COORD, current_coordinate, head_or_current, stored_head,
+};
 
 pub(super) fn navigation_coordinate(
     entity: &GameEntity,
+    active_tube: Option<LowBridgeTubeMovementState>,
     terrain: Option<&ResolvedTerrainGrid>,
 ) -> Result<DriveCoord, String> {
     // Foot+684 is tested before dereferencing the locomotor, even on a row
     // awaiting Uninit. Tube+28 is the exit, not the retained transit target.
-    if let Some(state) = entity.active_tube() {
+    if let Some(state) = active_tube {
         let tube = terrain
             .and_then(|grid| grid.tube(state.tube_id()))
             .ok_or("Foot coordinate references a missing active TubeClass")?;
@@ -97,56 +65,67 @@ pub(super) fn navigation_coordinate(
     }
 }
 
+/// `FootClass::ShouldBeOnBridge @ 0x004DDC40` with false: in a Tube the
+/// Location itself, otherwise the navigation coordinate (vt+0x4C)
+/// against the Location ([`super::ground_pose::navigation_should_be_on_bridge`]).
+pub(crate) fn foot_should_be_on_bridge(
+    entities: &EntityStore,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+) -> Result<bool, String> {
+    let in_tube = entities.active_tube(id).is_some();
+    let (entity, status) = entities
+        .get_with_status(id)
+        .ok_or("Foot bridge owner disappeared")?;
+    let terrain = resolved_terrain.ok_or("ShouldBeOnBridge requires map cells")?;
+    let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
+    let current = super::ground_pose::position_world_coord(&entity.position);
+    let navigation = if in_tube {
+        current
+    } else {
+        foot_navigation_coordinate(entities, resolved_terrain, id)?
+    };
+    super::ground_pose::navigation_should_be_on_bridge(
+        &cells,
+        navigation,
+        current,
+        status.on_bridge(),
+        in_tube,
+    )
+}
+
 impl Simulation {
-    /// `FootClass::ShouldBeOnBridge @ 0x004DDC40` with false: in a Tube the
-    /// Location itself, otherwise the navigation coordinate (vt+0x4C)
-    /// against the Location ([`super::ground_pose::navigation_should_be_on_bridge`]).
-    pub(crate) fn foot_should_be_on_bridge(&self, id: u64) -> Result<bool, String> {
-        let entity = self
-            .substrate
-            .entities
-            .get(id)
-            .ok_or("Foot bridge owner disappeared")?;
-        let terrain = self
-            .resolved_terrain
-            .as_ref()
-            .ok_or("ShouldBeOnBridge requires map cells")?;
-        let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-        let current = super::ground_pose::position_world_coord(&entity.position);
-        let in_tube = entity.active_tube().is_some();
-        let navigation = if in_tube {
-            current
-        } else {
-            self.foot_navigation_coordinate(id)?
-        };
-        super::ground_pose::navigation_should_be_on_bridge(
-            &cells,
-            navigation,
-            current,
-            entity.on_bridge(),
-            in_tube,
+    pub fn foot_navigation_coordinate(&self, id: u64) -> Result<DriveCoord, String> {
+        foot_navigation_coordinate(
+            &self.substrate.entities,
+            self.map.resolved_terrain.as_ref(),
+            id,
         )
     }
+}
 
-    pub fn foot_navigation_coordinate(&self, id: u64) -> Result<DriveCoord, String> {
-        let entity = self
-            .substrate
-            .entities
-            .get(id)
-            .ok_or("Foot coordinate owner disappeared")?;
-        navigation_coordinate(entity, self.resolved_terrain.as_ref())
-    }
+pub fn foot_navigation_coordinate(
+    entities: &EntityStore,
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+) -> Result<DriveCoord, String> {
+    let active_tube = entities.active_tube(id);
+    let entity = entities
+        .get(id)
+        .ok_or("Foot coordinate owner disappeared")?;
+    navigation_coordinate(entity, active_tube, terrain)
+}
 
-    /// The object's own coordinate ([`current_coordinate`]), altitude
-    /// included.
-    pub(crate) fn foot_current_coordinate(&self, id: u64) -> Result<DriveCoord, String> {
-        let entity = self
-            .substrate
-            .entities
-            .get(id)
-            .ok_or("Foot coordinate owner disappeared")?;
-        Ok(current_coordinate(entity))
-    }
+/// The object's own coordinate ([`current_coordinate`]), altitude
+/// included.
+pub fn foot_current_coordinate(
+    entities: &EntityStore,
+    id: u64,
+) -> Result<DriveCoord, String> {
+    let entity = entities
+        .get(id)
+        .ok_or("Foot coordinate owner disappeared")?;
+    Ok(current_coordinate(entity))
 }
 
 #[cfg(all(test, tests_sim_movement))]

@@ -42,7 +42,18 @@
 use std::collections::BTreeMap;
 
 use crate::map::entities::EntityCategory;
+#[cfg(feature = "debug-tools")]
+use crate::sim::cheats::cheat_flags;
+#[cfg(feature = "debug-tools")]
+use crate::sim::cheats::trainer_available;
+#[cfg(feature = "debug-tools")]
+use crate::sim::cheats::trainer_owner;
+#[cfg(feature = "debug-tools")]
+use crate::sim::cheats::trainer_power_forced;
+#[cfg(feature = "debug-tools")]
+use crate::sim::cheats::trainer_unavailable_reason;
 use crate::sim::intern::InternedId;
+use crate::sim::movement::path_batch::path_batch_stats;
 use crate::sim::production::PRODUCTION_STEPS;
 use crate::sim::world::Simulation;
 
@@ -624,6 +635,11 @@ pub struct CheatReport {
     pub tech_all: bool,
     pub tech_boost: bool,
     pub build_anywhere: bool,
+    pub instant_superweapons: bool,
+    pub infinite_ore: bool,
+    #[serde(default)]
+    pub auto_repair: bool,
+    pub ai_income_pct: Option<u16>,
     pub owner: Option<String>,
     pub power_forced: bool,
 }
@@ -647,6 +663,24 @@ pub struct SessionContext {
     pub local_outcome: Option<crate::sim::house_state::HouseOutcomeKind>,
     /// The running binary's version stamp, from `CARGO_PKG_VERSION`.
     pub build_stamp: String,
+    /// The match is loaded and rendered but waiting for a dashboard's start
+    /// request, so the tick stays where it loaded. The console shows its
+    /// start button only while this is true; a match already running reports
+    /// `false` and the button stays out of the way.
+    pub held: bool,
+    /// The match is paused by a dashboard (`vera-match.pause`). The console
+    /// shows "resume" while this is true and "pause" otherwise; a pause taken
+    /// in the game's own menu is not reported here.
+    pub paused: bool,
+    /// The world is not advancing, for any reason: this console's pause, the
+    /// game's own menu, a debug pause or a network hold. The console couples
+    /// its recording to this, so a frozen picture is never filmed.
+    pub world_paused: bool,
+    /// The match is the screen: the in-game screen, not merely a started
+    /// session. False on the score page and in the shell, which the retained
+    /// runtime outlives. The console shows its end button only while this is
+    /// true and closes its recording when it turns false.
+    pub live: bool,
 }
 
 /// One dashboard sample: the whole wire payload per snapshot.
@@ -764,12 +798,12 @@ impl Simulation {
                 crate::sim::house_state::HouseDifficulty::Easy => "easy",
             };
             houses.push(HousePopulation {
-                name: bounded_name(self.interner.resolve(house.name())),
+                name: bounded_name(self.house_display_name(*owner)),
                 side_index: house.side_index(),
                 side_name: None,
                 difficulty: difficulty.to_owned(),
                 is_human: house.is_human(),
-                passive: house.multiplay_passive(),
+                passive: telemetry_house_passive(&self.session, *owner, house),
                 counts: CategoryCounts::default(),
                 color: None,
                 credits: house.economy().credits(),
@@ -925,7 +959,7 @@ impl Simulation {
             debug: None,
             process: None,
             profile: self.frame_profile().report(),
-            path_batch: self.path_batch_stats(),
+            path_batch: path_batch_stats(self.path_batch.as_ref()),
             history: None,
             report_points: None,
             report_point: None,
@@ -934,27 +968,40 @@ impl Simulation {
             network: None,
             #[cfg(feature = "debug-tools")]
             debug_tools: {
-                let flags = self.cheat_flags();
+                let flags = cheat_flags(&self.debug_tools);
                 DebugToolsReport {
-                    enabled: self.trainer_available(),
-                    unavailable_reason: self.trainer_unavailable_reason().map(str::to_owned),
+                    enabled: trainer_available(&self.session, &self.debug_tools, &self.houses),
+                    unavailable_reason: trainer_unavailable_reason(
+                        &self.session,
+                        &self.debug_tools,
+                        &self.houses,
+                    )
+                    .map(str::to_owned),
                     session: None,
-                    cheats: self.trainer_available().then(|| CheatReport {
-                        infinite_money: flags.infinite_money,
-                        money_target: flags.money_target,
-                        infinite_power: flags.infinite_power,
-                        instant_build: flags.instant_build,
-                        invincible: flags.invincible,
-                        damage_scale: flags.damage_scale,
-                        reveal_map: flags.reveal_map,
-                        tech_all: flags.tech_all,
-                        tech_boost: flags.tech_boost,
-                        build_anywhere: flags.build_anywhere,
-                        owner: self
-                            .trainer_owner()
-                            .map(|owner| bounded_name(self.interner.resolve(owner))),
-                        power_forced: self.trainer_power_forced(),
-                    }),
+                    cheats: trainer_available(&self.session, &self.debug_tools, &self.houses).then(
+                        || CheatReport {
+                            infinite_money: flags.infinite_money,
+                            money_target: flags.money_target,
+                            infinite_power: flags.infinite_power,
+                            instant_build: flags.instant_build,
+                            invincible: flags.invincible,
+                            damage_scale: flags.damage_scale,
+                            reveal_map: flags.reveal_map,
+                            tech_all: flags.tech_all,
+                            tech_boost: flags.tech_boost,
+                            build_anywhere: flags.build_anywhere,
+                            instant_superweapons: flags.instant_superweapons,
+                            infinite_ore: flags.infinite_ore,
+                            auto_repair: flags.auto_repair,
+                            ai_income_pct: flags.ai_income_pct,
+                            owner: trainer_owner(&self.debug_tools)
+                                .map(|owner| bounded_name(self.house_display_name(owner))),
+                            power_forced: trainer_power_forced(
+                                &self.debug_tools,
+                                &self.power_states,
+                            ),
+                        },
+                    ),
                 }
             },
         }
@@ -968,10 +1015,10 @@ impl Simulation {
             .houses
             .iter()
             .take(TELEMETRY_MAX_HOUSES)
-            .map(|(_, house)| ReportHouseRow {
-                name: bounded_name(self.interner.resolve(house.name())),
+            .map(|(owner, house)| ReportHouseRow {
+                name: bounded_name(self.house_display_name(*owner)),
                 is_human: house.is_human(),
-                passive: house.multiplay_passive(),
+                passive: telemetry_house_passive(&self.session, *owner, house),
                 structures: 0,
                 credits: house.economy().credits(),
                 score: house.economy().score(),
@@ -988,7 +1035,7 @@ impl Simulation {
         let mut entities_total = 0u32;
         for entity in self.entities().values() {
             entities_total = entities_total.saturating_add(1);
-            if entity.category() == EntityCategory::Structure
+            if entity.category().is_structure()
                 && let Some(&row) = index.get(&entity.owner())
             {
                 rows[row].structures = rows[row].structures.saturating_add(1);
@@ -1003,9 +1050,20 @@ impl Simulation {
             timing: None,
             profile: self.frame_profile().report(),
             render: None,
-            path_batch: self.path_batch_stats(),
+            path_batch: path_batch_stats(self.path_batch.as_ref()),
         }
     }
+}
+
+/// Non-combatant houses for telemetry tables and cards: `MultiplayPassive`
+/// houses and seated lobby observers (which enter `MPlayer_Defeated` on frame 1
+/// without playing).
+fn telemetry_house_passive(
+    session: &crate::sim::scenario_session::ScenarioSession,
+    owner: InternedId,
+    house: &crate::sim::house_state::HouseState,
+) -> bool {
+    house.multiplay_passive() || session.is_observer_house(owner)
 }
 
 /// Sub-cell units per cell: the `Position` sub-cell range is 0..256 with 128

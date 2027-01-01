@@ -3,6 +3,14 @@
 use super::*;
 use crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art;
 use crate::sim::occupancy::OccupancyGrid;
+use crate::sim::occupancy::OccupancyGridFixtures;
+use crate::sim::trigger_runtime::attach_object_trigger_tag;
+use crate::sim::trigger_runtime::classify_map_triggers;
+use crate::sim::trigger_runtime::initialize_trigger_definitions;
+use crate::sim::trigger_runtime::object_has_trigger_tag;
+use crate::sim::world::house_by_trigger_selector;
+use crate::sim::world::intern_rule_type_ids;
+use crate::sim::world::path_grid_snapshot;
 
 #[test]
 fn crush_sound_uses_the_victims_concrete_type() {
@@ -78,7 +86,7 @@ fn retail_crush_releases_captives_before_destroyed_tag_changes_house() {
     crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
     sim.fog = crate::sim::vision::FogState::new(32, 32);
     sim.set_input_delay_ticks(0);
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     sim.resolve_rule_animation_lists(&rules);
     let original_owner = sim.interner.intern("Americans");
@@ -114,7 +122,7 @@ fn retail_crush_releases_captives_before_destroyed_tag_changes_house() {
     ));
     for _ in 0..180 {
         let commands = sim.take_due_commands();
-        let grid = sim.path_grid_snapshot().unwrap();
+        let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
         sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
         if sim
             .substrate
@@ -134,19 +142,29 @@ fn retail_crush_releases_captives_before_destroyed_tag_changes_house() {
         captured.seldom.mind_control.controller(),
         Some(controller),
         "ordinary weapon captures; controller={:?}, captive={:?}",
-        sim.substrate.entities.get(controller).map(|entity| (
-            entity.lifecycle.object_alive(),
-            entity.health.current(),
-            entity.mission.current(),
-            entity.attack_target.target(),
-            entity.position
-        )),
-        sim.substrate.entities.get(captive).map(|entity| (
-            entity.lifecycle.object_alive(),
-            entity.health.current(),
-            entity.mission.current(),
-            entity.position
-        ))
+        sim.substrate
+            .entities
+            .get_with_hot(controller)
+            .map(|(entity, hot)| {
+                (
+                    hot.status().is_object_alive(),
+                    hot.health().current(),
+                    hot.mission().current(),
+                    hot.attack_target().target(),
+                    entity.position,
+                )
+            }),
+        sim.substrate
+            .entities
+            .get_with_hot(captive)
+            .map(|(entity, hot)| {
+                (
+                    hot.status().is_object_alive(),
+                    hot.health().current(),
+                    hot.mission().current(),
+                    entity.position,
+                )
+            })
     );
     assert_eq!(captured.owner(), controller_owner);
     let manager = sim
@@ -154,8 +172,7 @@ fn retail_crush_releases_captives_before_destroyed_tag_changes_house() {
         .entities
         .get(controller)
         .unwrap()
-        .capture_manager
-        .as_ref()
+        .capture_manager()
         .unwrap();
     assert_eq!(manager.victims().collect::<Vec<_>>(), [captive]);
     assert_eq!(manager.original_owner(captive), Some(original_owner));
@@ -181,7 +198,13 @@ fn retail_crush_releases_captives_before_destroyed_tag_changes_house() {
     // a claim that a stock map already authors this Tag association.
     let country = rules.trigger_house_type_index("Russians").unwrap().0;
     assert_eq!(
-        sim.house_by_trigger_selector(i32::from(country), &rules),
+        house_by_trigger_selector(
+            &sim.interner,
+            &sim.session,
+            &sim.houses,
+            i32::from(country),
+            &rules
+        ),
         Some(controller_owner)
     );
     let map = crate::map::map_file::MapFile::from_bytes(
@@ -196,12 +219,39 @@ fn retail_crush_releases_captives_before_destroyed_tag_changes_house() {
         .as_bytes(),
     )
     .unwrap();
-    sim.initialize_trigger_definitions(&map, &Default::default(), None, None, None);
-    sim.classify_map_triggers(&rules);
-    sim.attach_object_trigger_tag(controller, Some("TAG"));
-    sim.attach_object_trigger_tag(captive, Some("TAG"));
-    assert!(sim.object_has_trigger_tag(controller));
-    assert!(sim.object_has_trigger_tag(captive));
+    initialize_trigger_definitions(
+        &sim.session,
+        &mut sim.trigger_runtime,
+        &map,
+        &Default::default(),
+        None,
+        None,
+        None,
+    );
+    classify_map_triggers(
+        &sim.interner,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.houses,
+        &mut sim.trigger_runtime,
+        &rules,
+    );
+    attach_object_trigger_tag(
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.trigger_runtime,
+        controller,
+        Some("TAG"),
+    );
+    attach_object_trigger_tag(
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.trigger_runtime,
+        captive,
+        Some("TAG"),
+    );
+    assert!(object_has_trigger_tag(&sim.trigger_runtime, controller));
+    assert!(object_has_trigger_tag(&sim.trigger_runtime, captive));
     sim.queue_command(CommandEnvelope::new(
         original_owner,
         sim.session.tick() + 1,
@@ -213,14 +263,9 @@ fn retail_crush_releases_captives_before_destroyed_tag_changes_house() {
     ));
     for _ in 0..1200 {
         let commands = sim.take_due_commands();
-        let grid = sim.path_grid_snapshot().unwrap();
+        let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
         sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
-        if sim
-            .substrate
-            .entities
-            .get(controller)
-            .is_none_or(|entity| !entity.lifecycle.object_alive())
-        {
+        if !sim.substrate.entities.is_object_alive(controller) {
             assert!(sim.sound_events().iter().any(|event| matches!(event,
                 crate::sim::world::SimSoundEvent::EntityCrushed { crush_sound_id, .. }
                     if sim.interner.resolve(*crush_sound_id) == rules.object("YURI").unwrap().crush_sound.as_deref().unwrap())),
@@ -236,12 +281,12 @@ fn retail_crush_releases_captives_before_destroyed_tag_changes_house() {
                     > 0,
                 "the fortress receives kill credit"
             );
-            if let Some(controller) = sim.substrate.entities.get(controller) {
+            if let Some((controller, core)) = sim.substrate.entities.get_with_core(controller) {
                 assert!(
-                    controller.health.current() > 0,
+                    core.health().current() > 0,
                     "crushing retires without a fatal HP store"
                 );
-                assert_eq!(controller.capture_manager.as_ref().unwrap().count(), 0);
+                assert_eq!(controller.capture_manager().unwrap().count(), 0);
             }
             assert!(
                 sim.anim(ring).is_none(),
@@ -259,16 +304,14 @@ fn retail_crush_releases_captives_before_destroyed_tag_changes_house() {
     }
     panic!(
         "ordinary Move must crush the hostile controller: crusher={:?}, controller={:?}",
-        sim.substrate.entities.get(crusher).map(|entity| (
-            &entity.position,
-            entity.owner(),
-            entity.mission.current()
-        )),
-        sim.substrate.entities.get(controller).map(|entity| (
-            &entity.position,
-            entity.owner(),
-            entity.mission.current()
-        ))
+        sim.substrate
+            .entities
+            .get_with_hot(crusher)
+            .map(|(entity, hot)| (&entity.position, entity.owner(), hot.mission().current())),
+        sim.substrate
+            .entities
+            .get_with_hot(controller)
+            .map(|(entity, hot)| (&entity.position, entity.owner(), hot.mission().current()))
     );
 }
 
@@ -317,13 +360,7 @@ fn a_battle_fortress_crushing_a_tank_plays_its_death_explosion() {
         &mut FrameEffects::default(),
     )
     .unwrap();
-    assert!(
-        sim.substrate
-            .entities
-            .get(tank)
-            .is_none_or(|tank| !tank.lifecycle.object_alive()),
-        "crushed"
-    );
+    assert!(!sim.substrate.entities.is_object_alive(tank), "crushed");
     let played: Vec<_> = sim
         .substrate
         .anims
@@ -339,13 +376,7 @@ fn a_battle_fortress_crushing_a_tank_plays_its_death_explosion() {
     assert_eq!(played, [(expected, (location.x, location.y, location.z))]);
     assert_eq!(sim.scenario_rng.state(), replay.state());
     // The crush tail (`0x00741939..0x00741954`): the level fortress tilts.
-    let rocking = sim
-        .substrate
-        .entities
-        .get(fortress)
-        .unwrap()
-        .rocking
-        .unwrap();
+    let rocking = sim.substrate.entities.rocking(fortress).unwrap();
     assert_eq!(rocking.native_bits()[3], 0xbd4c_cccd);
 }
 
@@ -386,14 +417,10 @@ fn ares_crush_damage_hurts_the_crusher() {
             &mut FrameEffects::default(),
         )
         .unwrap();
-        let crushed = sim
-            .substrate
-            .entities
-            .get(spike)
-            .is_none_or(|spike| !spike.lifecycle.object_alive());
+        let crushed = !sim.substrate.entities.is_object_alive(spike);
         (
             crushed,
-            sim.substrate.entities.get(tank).unwrap().health.current(),
+            sim.substrate.entities.health(tank).unwrap().current(),
         )
     };
     assert_eq!(crush("SPIKEWH"), (true, 260));

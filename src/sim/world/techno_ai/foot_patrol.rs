@@ -5,33 +5,46 @@
 
 use super::{ObjectAiCtx, Simulation, target_scan};
 use crate::map::cell_index::NativeCellIdentity;
-use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::NativeCellQuery;
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::combat::{ScanMission, TargetKind};
 use crate::sim::components::{DriveCoord, NavTargetRef};
+use crate::sim::entity_store::EntityStore;
+use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
+use crate::sim::house_diplomacy::HouseAlliances;
+use crate::sim::houses::Houses;
+use crate::sim::intern::StringInterner;
 use crate::sim::mission::MissionType;
+use crate::sim::movement::estimate_zone_cost_in_query;
 use crate::sim::movement::ground_pose;
+use crate::sim::movement::ground_pose::object_navigation_cell_identity;
+use crate::sim::movement::navcom::navigation_target_coordinate;
+use crate::sim::occupancy::OccupancyGrid;
+use crate::sim::occupancy::RawCellOccupationGrid;
+use crate::sim::overlay_grid::OverlayGrid;
+use crate::sim::pathfinding::PathGrid;
+use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::pathfinding::zone_map::ZoneQueryCell;
+use crate::sim::power_system::PowerStates;
+use crate::sim::rng::SimRng;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::teams::TeamRoster;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::vision::FogState;
+use crate::sim::voxel_anim::VoxelAnimStore;
+use crate::sim::wave::ActiveWaveLinks;
+use crate::sim::world::CallFollowUp;
+use crate::sim::world::CallFollowUps;
+use crate::sim::world::ObjectSubstrate;
+use crate::sim::world::TypeTechLevels;
+use crate::sim::world::techno_ai::target_scan::greatest_threat_represented;
 
 #[cfg(all(test, tests_sim_world_techno))]
 #[path = "foot_patrol_tests.rs"]
 mod tests;
-
-/// Foot+5DC. Constructor4D3314 stores NULL; Load4DB5DA swizzles the saved
-/// Cell pointer. A mission change alone never clears it. The shared Dummy
-/// remains the same allocation when later map queries change its coordinates.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PatrolPost {
-    cell: Option<NativeCellIdentity>,
-}
-
-impl PatrolPost {
-    pub(crate) const fn cell(self) -> Option<NativeCellIdentity> {
-        self.cell
-    }
-}
 
 pub(super) fn mission_patrol(
     sim: &mut Simulation,
@@ -40,7 +53,7 @@ pub(super) fn mission_patrol(
     ctx: &mut ObjectAiCtx<'_>,
 ) -> i32 {
     let actor = sim.substrate.entities.get(id).expect("Patrol receiver");
-    if actor.category() == EntityCategory::Unit {
+    if actor.category().is_unit() {
         let ticks = sim
             .object_type(actor.type_ref(), rules)
             .map_or(0, |t| t.deploy_time_ticks);
@@ -51,49 +64,145 @@ pub(super) fn mission_patrol(
             .close_door(ticks, sim.session.binary_frame());
         // Unit740B13's harvesting clear is owned by UnitAI, as for Move.
     }
-    let range = threat_range(sim, id, rules);
+    let range = threat_range(&sim.substrate.entities, &sim.interner, id, rules);
     let limit = (range / 256).wrapping_add(6);
     //4D429D also sets the legacy Techno430 planning hint. Its sole literal
     //reader4DC8C9 belongs to the old WaypointPath producer502160, for which
     //no enabled fresh-skirmish call has been established. That separate
     //legacy planning chain remains outside this handler's represented state.
-    let state = sim
-        .substrate
-        .entities
-        .get(id)
-        .unwrap()
-        .mission
-        .handler_state();
+    let state = sim.substrate.entities.mission(id).unwrap().handler_state();
     match state {
         0 => {
+            let (entity, status) = sim.substrate.entities.get_with_status(id).unwrap();
             let point = ground_pose::object_location(
-                sim.substrate.entities.get(id).unwrap(),
-                sim.resolved_terrain.as_ref(),
+                entity,
+                status.on_bridge(),
+                sim.map.resolved_terrain.as_ref(),
             );
-            let candidate = scan(sim, id, rules, ctx, point);
-            let weapon = target_scan::select_weapon(sim, rules, id, candidate);
+            let candidate = scan(
+                sim.playfield_bounds(),
+                sim.playfield_size_height(),
+                &mut sim.substrate,
+                &sim.bombs,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.terrain_objects,
+                &sim.session,
+                &mut sim.scenario_rng,
+                &sim.fog,
+                &sim.house_alliances,
+                &sim.active_wave_links,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.zone_grid.as_ref(),
+                sim.map.path_grid.as_deref(),
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                &sim.power_states,
+                id,
+                rules,
+                ctx,
+                point,
+            );
+            let weapon = target_scan::select_weapon(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.terrain_objects,
+                &sim.house_alliances,
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                sim.session.binary_frame(),
+                rules,
+                id,
+                candidate,
+                Some(
+                    &crate::sim::combat::phobos_multiweapon::WeaponSelectionWorld {
+                        houses: &sim.houses,
+                        bombs: &sim.bombs,
+                        occupancy: Some(&sim.substrate.occupancy),
+                    },
+                ),
+            );
             if let Some(candidate) = candidate
-                && qualifies(sim, id, candidate, weapon, None, limit, rules)
+                && qualifies(
+                    sim.playfield_bounds(),
+                    &sim.substrate.occupancy,
+                    &sim.substrate.entities,
+                    &sim.substrate.spawn_managers,
+                    &sim.bombs,
+                    &sim.substrate.voxel_anims,
+                    &sim.interner,
+                    &sim.terrain_objects,
+                    &sim.session,
+                    &sim.fog,
+                    &sim.house_alliances,
+                    &sim.active_wave_links,
+                    &*sim.team_script_vm,
+                    &sim.houses,
+                    sim.map.zone_grid.as_ref(),
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
+                    &sim.power_states,
+                    id,
+                    candidate,
+                    weapon,
+                    None,
+                    limit,
+                    rules,
+                )
             {
-                let mut post = sim
-                    .object_navigation_cell_identity(id, rules)
-                    .expect("Patrol post requires its navigation cell");
+                let mut post = object_navigation_cell_identity(
+                    &sim.substrate.entities,
+                    &sim.substrate.voxel_anims,
+                    &sim.interner,
+                    &sim.terrain_objects,
+                    sim.map.resolved_terrain.as_ref(),
+                    id,
+                    rules,
+                )
+                .expect("Patrol post requires its navigation cell");
                 sim.substrate
                     .entities
                     .get_mut(id)
                     .unwrap()
                     .seldom
                     .patrol_post
-                    .cell = Some(post);
-                if cell_bridge(sim, post) && !should_bridge(sim, id, rules) {
-                    let Some(found) = bridge_post(sim, id, post, rules) else {
+                    .take_post(post);
+                if cell_bridge(sim.map.resolved_terrain.as_ref(), post)
+                    && !should_bridge(
+                        &sim.substrate.entities,
+                        &sim.substrate.voxel_anims,
+                        &sim.interner,
+                        &sim.terrain_objects,
+                        sim.map.resolved_terrain.as_ref(),
+                        id,
+                        rules,
+                    )
+                {
+                    let Some(found) = bridge_post(
+                        sim.playfield_bounds(),
+                        sim.playfield_size_height(),
+                        &sim.substrate.occupancy,
+                        &sim.substrate.raw_cell_occupation,
+                        &sim.substrate.entities,
+                        &sim.interner,
+                        &sim.terrain_objects,
+                        sim.map.zone_grid.as_ref(),
+                        sim.map.path_grid.as_deref(),
+                        sim.map.resolved_terrain.as_ref(),
+                        sim.map.overlay_grid.as_ref(),
+                        sim.session.binary_frame(),
+                        id,
+                        post,
+                        rules,
+                    ) else {
                         sim.substrate
                             .entities
                             .get_mut(id)
                             .unwrap()
                             .seldom
                             .patrol_post
-                            .cell = None;
+                            .leave_post();
                         return 60;
                     };
                     post = found;
@@ -103,7 +212,7 @@ pub(super) fn mission_patrol(
                         .unwrap()
                         .seldom
                         .patrol_post
-                        .cell = Some(post);
+                        .take_post(post);
                 }
                 let actor = sim.substrate.entities.get(id).unwrap();
                 if actor.archive_target().is_none() {
@@ -114,150 +223,358 @@ pub(super) fn mission_patrol(
                         .copied()
                         .or(actor.navigation.nav_com())
                         .map(TargetKind::from)
-                        .unwrap_or_else(|| cell_target(sim, post));
+                        .unwrap_or_else(|| cell_target(sim.map.resolved_terrain.as_ref(), post));
                     sim.substrate
                         .entities
                         .get_mut(id)
                         .unwrap()
                         .set_archive_target(Some(archive));
                 }
-                destination(sim, id, None, rules, ctx);
-                target(sim, id, Some(candidate), rules, ctx);
-                set_state(sim, id, 1);
+                let _ = sim.assign_destination_represented(id, None, rules, &mut ctx.effects);
+                let _ = sim.assign_target_represented(id, Some(candidate), rules, &mut ctx.effects);
+                set_state(&mut sim.substrate.entities, id, 1);
             } else {
                 let actor = sim.substrate.entities.get(id).unwrap();
                 if actor.navigation.nav_com().is_none()
                     || crate::sim::movement::motion_query::is_moving(actor) != Some(true)
                 {
-                    return idle(sim, id, rules, ctx);
+                    let delay = idle(&mut sim.substrate.call_follow_ups, id);
+                    sim.apply_call_follow_ups(rules, &mut ctx.effects);
+                    return delay;
                 }
             }
         }
         1 => {
-            let held = sim
-                .substrate
-                .entities
-                .get(id)
-                .unwrap()
-                .attack_target
-                .target();
-            let object = held.filter(|target| is_object(sim, *target));
-            let weapon = target_scan::select_weapon(sim, rules, id, object);
+            let held = sim.substrate.entities.attack_target_of(id);
+            let object = held
+                .filter(|target| is_object(&sim.substrate.entities, &sim.terrain_objects, *target));
+            let weapon = target_scan::select_weapon(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.terrain_objects,
+                &sim.house_alliances,
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                sim.session.binary_frame(),
+                rules,
+                id,
+                object,
+                Some(
+                    &crate::sim::combat::phobos_multiweapon::WeaponSelectionWorld {
+                        houses: &sim.houses,
+                        bombs: &sim.bombs,
+                        occupancy: Some(&sim.substrate.occupancy),
+                    },
+                ),
+            );
             if let Some(object) = object {
-                if healthy_allied_building_for_engineer(sim, id, object, rules) {
-                    target(sim, id, None, rules, ctx);
-                } else if qualifies(sim, id, object, weapon, Some(post(sim, id)), limit, rules) {
+                if healthy_allied_building_for_engineer(
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    &sim.house_alliances,
+                    id,
+                    object,
+                    rules,
+                ) {
+                    let _ = sim.assign_target_represented(id, None, rules, &mut ctx.effects);
+                } else if qualifies(
+                    sim.playfield_bounds(),
+                    &sim.substrate.occupancy,
+                    &sim.substrate.entities,
+                    &sim.substrate.spawn_managers,
+                    &sim.bombs,
+                    &sim.substrate.voxel_anims,
+                    &sim.interner,
+                    &sim.terrain_objects,
+                    &sim.session,
+                    &sim.fog,
+                    &sim.house_alliances,
+                    &sim.active_wave_links,
+                    &*sim.team_script_vm,
+                    &sim.houses,
+                    sim.map.zone_grid.as_ref(),
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
+                    &sim.power_states,
+                    id,
+                    object,
+                    weapon,
+                    Some(post_of(&sim.substrate.entities, id)),
+                    limit,
+                    rules,
+                ) {
                     sim.approach_target(id, rules, ctx.overlay_registry, &mut ctx.effects);
-                    if sim
-                        .substrate
-                        .entities
-                        .get(id)
-                        .unwrap()
-                        .attack_target
-                        .target()
-                        .is_none()
-                    {
+                    if sim.substrate.entities.attack_target_of(id).is_none() {
                         let archive = sim.substrate.entities.get(id).unwrap().archive_target();
-                        destination(sim, id, archive.map(NavTargetRef::from), rules, ctx);
-                        let actor = sim.substrate.entities.get_mut(id).unwrap();
+                        let _ = sim.assign_destination_represented(
+                            id,
+                            archive.map(NavTargetRef::from),
+                            rules,
+                            &mut ctx.effects,
+                        );
+                        let (actor, mission) =
+                            sim.substrate.entities.get_mut_with_mission(id).unwrap();
                         actor.set_archive_target(None);
-                        actor.seldom.patrol_post.cell = None;
-                        actor.mission.set_handler_state(0);
+                        actor.seldom.patrol_post.leave_post();
+                        mission.set_handler_state(0);
                         return 45;
                     }
-                    return cadence(sim, id, rules);
+                    return cadence(&sim.substrate, &mut sim.scenario_rng, id, rules);
                 }
             }
             //4D465F rereads the raw pointer: an out-of-leash held target
             //does not scan, but an engineer setter which cleared it does.
-            if sim
-                .substrate
-                .entities
-                .get(id)
-                .unwrap()
-                .attack_target
-                .target()
-                .is_none()
-            {
-                let point = post_coords(sim, id);
-                let candidate = scan(sim, id, rules, ctx, point);
-                let weapon = target_scan::select_weapon(sim, rules, id, candidate);
+            if sim.substrate.entities.attack_target_of(id).is_none() {
+                let point = post_coords(
+                    &sim.substrate.entities,
+                    sim.map.resolved_terrain.as_ref(),
+                    id,
+                );
+                let candidate = scan(
+                    sim.playfield_bounds(),
+                    sim.playfield_size_height(),
+                    &mut sim.substrate,
+                    &sim.bombs,
+                    &sim.interner,
+                    &sim.type_tech_levels,
+                    &sim.terrain_objects,
+                    &sim.session,
+                    &mut sim.scenario_rng,
+                    &sim.fog,
+                    &sim.house_alliances,
+                    &sim.active_wave_links,
+                    &*sim.team_script_vm,
+                    &sim.houses,
+                    sim.map.zone_grid.as_ref(),
+                    sim.map.path_grid.as_deref(),
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
+                    &sim.power_states,
+                    id,
+                    rules,
+                    ctx,
+                    point,
+                );
+                let weapon = target_scan::select_weapon(
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    &sim.terrain_objects,
+                    &sim.house_alliances,
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
+                    sim.session.binary_frame(),
+                    rules,
+                    id,
+                    candidate,
+                    Some(
+                        &crate::sim::combat::phobos_multiweapon::WeaponSelectionWorld {
+                            houses: &sim.houses,
+                            bombs: &sim.bombs,
+                            occupancy: Some(&sim.substrate.occupancy),
+                        },
+                    ),
+                );
                 if let Some(candidate) = candidate
                     && qualifies(
-                        sim,
+                        sim.playfield_bounds(),
+                        &sim.substrate.occupancy,
+                        &sim.substrate.entities,
+                        &sim.substrate.spawn_managers,
+                        &sim.bombs,
+                        &sim.substrate.voxel_anims,
+                        &sim.interner,
+                        &sim.terrain_objects,
+                        &sim.session,
+                        &sim.fog,
+                        &sim.house_alliances,
+                        &sim.active_wave_links,
+                        &*sim.team_script_vm,
+                        &sim.houses,
+                        sim.map.zone_grid.as_ref(),
+                        sim.map.resolved_terrain.as_ref(),
+                        sim.map.overlay_grid.as_ref(),
+                        &sim.power_states,
                         id,
                         candidate,
                         weapon,
-                        Some(post(sim, id)),
+                        Some(post_of(&sim.substrate.entities, id)),
                         limit,
                         rules,
                     )
                 {
-                    target(sim, id, Some(candidate), rules, ctx);
-                    destination(sim, id, None, rules, ctx);
+                    let _ =
+                        sim.assign_target_represented(id, Some(candidate), rules, &mut ctx.effects);
+                    let _ = sim.assign_destination_represented(id, None, rules, &mut ctx.effects);
                     return 1;
                 }
             }
-            set_state(sim, id, 2);
-            target(sim, id, None, rules, ctx);
+            set_state(&mut sim.substrate.entities, id, 2);
+            let _ = sim.assign_target_represented(id, None, rules, &mut ctx.effects);
             let Some(archive) = sim.substrate.entities.get(id).unwrap().archive_target() else {
-                set_state(sim, id, 0);
-                return idle(sim, id, rules, ctx);
+                set_state(&mut sim.substrate.entities, id, 0);
+                let delay = idle(&mut sim.substrate.call_follow_ups, id);
+                sim.apply_call_follow_ups(rules, &mut ctx.effects);
+                return delay;
             };
-            let current = sim
-                .object_navigation_cell_identity(id, rules)
-                .expect("Patrol return navigation cell");
-            let current_bridge = should_bridge(sim, id, rules);
-            let terrain = sim.resolved_terrain.as_ref().expect("Patrol return map");
+            let current = object_navigation_cell_identity(
+                &sim.substrate.entities,
+                &sim.substrate.voxel_anims,
+                &sim.interner,
+                &sim.terrain_objects,
+                sim.map.resolved_terrain.as_ref(),
+                id,
+                rules,
+            )
+            .expect("Patrol return navigation cell");
+            let current_bridge = should_bridge(
+                &sim.substrate.entities,
+                &sim.substrate.voxel_anims,
+                &sim.interner,
+                &sim.terrain_objects,
+                sim.map.resolved_terrain.as_ref(),
+                id,
+                rules,
+            );
+            let terrain = sim
+                .map
+                .resolved_terrain
+                .as_ref()
+                .expect("Patrol return map");
             let cells = NativeCellQuery::canonical(terrain);
-            let archive_coord = ground_pose::target_get_coords(archive, sim, Some(&cells))
-                .expect("Patrol archive exists");
+            let archive_coord = ground_pose::target_get_coords(
+                archive,
+                &sim.substrate.entities,
+                &sim.substrate.voxel_anims,
+                &sim.terrain_objects,
+                Some(&cells),
+            )
+            .expect("Patrol archive exists");
             let archive_cell = cells.lookup_world(archive_coord.x, archive_coord.y);
-            let post = post(sim, id);
+            let post = post_of(&sim.substrate.entities, id);
             let post_cost = zone_cost(
-                sim,
+                sim.playfield_bounds(),
+                &sim.substrate.entities,
+                &sim.interner,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.zone_grid.as_ref(),
+                sim.map.resolved_terrain.as_ref(),
                 id,
                 ZoneQueryCell::Retained(current),
                 ZoneQueryCell::Retained(post),
                 current_bridge,
-                cell_bridge(sim, post),
+                cell_bridge(sim.map.resolved_terrain.as_ref(), post),
                 rules,
             );
             let archive_cost = zone_cost(
-                sim,
+                sim.playfield_bounds(),
+                &sim.substrate.entities,
+                &sim.interner,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.zone_grid.as_ref(),
+                sim.map.resolved_terrain.as_ref(),
                 id,
                 ZoneQueryCell::Retained(current),
                 ZoneQueryCell::Retained(archive_cell),
                 current_bridge,
-                cell_bridge(sim, archive_cell),
+                cell_bridge(sim.map.resolved_terrain.as_ref(), archive_cell),
                 rules,
             );
             let chosen = if archive_cost <= post_cost {
                 archive
             } else {
-                cell_target(sim, post)
+                cell_target(sim.map.resolved_terrain.as_ref(), post)
             };
-            destination(sim, id, Some(chosen.into()), rules, ctx);
+            let _ = sim.assign_destination_represented(
+                id,
+                Some(chosen.into()),
+                rules,
+                &mut ctx.effects,
+            );
             return 1;
         }
         2 => {
-            let point = post_coords(sim, id);
-            let candidate = scan(sim, id, rules, ctx, point);
-            let weapon = target_scan::select_weapon(sim, rules, id, candidate);
+            let point = post_coords(
+                &sim.substrate.entities,
+                sim.map.resolved_terrain.as_ref(),
+                id,
+            );
+            let candidate = scan(
+                sim.playfield_bounds(),
+                sim.playfield_size_height(),
+                &mut sim.substrate,
+                &sim.bombs,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.terrain_objects,
+                &sim.session,
+                &mut sim.scenario_rng,
+                &sim.fog,
+                &sim.house_alliances,
+                &sim.active_wave_links,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.zone_grid.as_ref(),
+                sim.map.path_grid.as_deref(),
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                &sim.power_states,
+                id,
+                rules,
+                ctx,
+                point,
+            );
+            let weapon = target_scan::select_weapon(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.terrain_objects,
+                &sim.house_alliances,
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                sim.session.binary_frame(),
+                rules,
+                id,
+                candidate,
+                Some(
+                    &crate::sim::combat::phobos_multiweapon::WeaponSelectionWorld {
+                        houses: &sim.houses,
+                        bombs: &sim.bombs,
+                        occupancy: Some(&sim.substrate.occupancy),
+                    },
+                ),
+            );
             if let Some(candidate) = candidate
                 && qualifies(
-                    sim,
+                    sim.playfield_bounds(),
+                    &sim.substrate.occupancy,
+                    &sim.substrate.entities,
+                    &sim.substrate.spawn_managers,
+                    &sim.bombs,
+                    &sim.substrate.voxel_anims,
+                    &sim.interner,
+                    &sim.terrain_objects,
+                    &sim.session,
+                    &sim.fog,
+                    &sim.house_alliances,
+                    &sim.active_wave_links,
+                    &*sim.team_script_vm,
+                    &sim.houses,
+                    sim.map.zone_grid.as_ref(),
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
+                    &sim.power_states,
                     id,
                     candidate,
                     weapon,
-                    Some(post(sim, id)),
+                    Some(post_of(&sim.substrate.entities, id)),
                     limit,
                     rules,
                 )
             {
-                target(sim, id, Some(candidate), rules, ctx);
-                destination(sim, id, None, rules, ctx);
-                set_state(sim, id, 1);
+                let _ = sim.assign_target_represented(id, Some(candidate), rules, &mut ctx.effects);
+                let _ = sim.assign_destination_represented(id, None, rules, &mut ctx.effects);
+                set_state(&mut sim.substrate.entities, id, 1);
             } else if sim
                 .substrate
                 .entities
@@ -267,16 +584,23 @@ pub(super) fn mission_patrol(
                 .nav_com()
                 .is_none()
             {
-                target(sim, id, None, rules, ctx);
+                let _ = sim.assign_target_represented(id, None, rules, &mut ctx.effects);
                 let Some(archive) = sim.substrate.entities.get(id).unwrap().archive_target() else {
-                    set_state(sim, id, 0);
-                    return idle(sim, id, rules, ctx);
+                    set_state(&mut sim.substrate.entities, id, 0);
+                    let delay = idle(&mut sim.substrate.call_follow_ups, id);
+                    sim.apply_call_follow_ups(rules, &mut ctx.effects);
+                    return delay;
                 };
-                destination(sim, id, Some(archive.into()), rules, ctx);
-                let actor = sim.substrate.entities.get_mut(id).unwrap();
+                let _ = sim.assign_destination_represented(
+                    id,
+                    Some(archive.into()),
+                    rules,
+                    &mut ctx.effects,
+                );
+                let (actor, mission) = sim.substrate.entities.get_mut_with_mission(id).unwrap();
                 actor.set_archive_target(None);
-                actor.seldom.patrol_post.cell = None;
-                actor.mission.set_handler_state(0);
+                actor.seldom.patrol_post.leave_post();
+                mission.set_handler_state(0);
             }
         }
         3 => {
@@ -289,69 +613,104 @@ pub(super) fn mission_patrol(
                 .nav_com()
                 .is_some()
             {
-                set_state(sim, id, 0);
+                set_state(&mut sim.substrate.entities, id, 0);
                 return 1;
             }
         }
         _ => {}
     }
-    cadence(sim, id, rules)
+    cadence(&sim.substrate, &mut sim.scenario_rng, id, rules)
 }
 
-fn post(sim: &Simulation, id: u64) -> NativeCellIdentity {
-    sim.substrate
-        .entities
+fn post_of(entities: &EntityStore, id: u64) -> NativeCellIdentity {
+    entities
         .get(id)
         .unwrap()
         .seldom
         .patrol_post
-        .cell
+        .cell()
         .expect("Patrol states1/2 require the retained post")
 }
 
-fn post_coords(sim: &Simulation, id: u64) -> DriveCoord {
-    let cells = NativeCellQuery::canonical(sim.resolved_terrain.as_ref().expect("Patrol post map"));
-    crate::sim::cell_rect::native_cell_ref(&cells, post(sim, id)).get_coords()
+fn post_coords(
+    entities: &EntityStore,
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+) -> DriveCoord {
+    let cells = NativeCellQuery::canonical(terrain.expect("Patrol post map"));
+    crate::sim::cell_rect::native_cell_ref(&cells, post_of(entities, id)).get_coords()
 }
 
-fn cell_bridge(sim: &Simulation, cell: NativeCellIdentity) -> bool {
-    sim.resolved_terrain
-        .as_ref()
-        .expect("Patrol map")
-        .native_cell_flags(cell)
-        & 0x100
-        != 0
+fn cell_bridge(terrain: Option<&ResolvedTerrainGrid>, cell: NativeCellIdentity) -> bool {
+    terrain.expect("Patrol map").native_cell_flags(cell) & 0x100 != 0
 }
 
 /// Convert a retained pointer without a Map query. The impossible fixed-stride
 /// coordinate(-1,-1) names Dummy even when Dummy's current coordinate is real.
-fn cell_target(sim: &Simulation, cell: NativeCellIdentity) -> TargetKind {
+fn cell_target(terrain: Option<&ResolvedTerrainGrid>, cell: NativeCellIdentity) -> TargetKind {
     let (x, y) = match cell {
-        NativeCellIdentity::Real(_) => sim
-            .resolved_terrain
-            .as_ref()
-            .unwrap()
-            .native_cell_coord(cell),
+        NativeCellIdentity::Real(_) => terrain.unwrap().native_cell_coord(cell),
         NativeCellIdentity::Dummy => (-1, -1),
     };
     TargetKind::Cell(x as u16, y as u16)
 }
 
-fn is_object(sim: &Simulation, target: TargetKind) -> bool {
-    matches!(target, TargetKind::Entity(id) if sim.substrate.entities.contains(id) || sim.terrain_objects.objects().contains_key(&id))
+fn is_object(
+    entities: &EntityStore,
+    terrain_objects: &TerrainObjectStore,
+    target: TargetKind,
+) -> bool {
+    matches!(target, TargetKind::Entity(id) if entities.contains(id) || terrain_objects.objects().contains_key(&id))
 }
 
 /// Each of Mission_Patrol's three scans (`0x004D4314`, `0x004D4686`,
 /// `0x004D49A3`) casts its pick to an object (`0x004D4326`, `0x004D4787`,
 /// `0x004D49B7`), so a wall cell reads as no candidate.
 fn scan(
-    sim: &mut Simulation,
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    substrate: &mut ObjectSubstrate,
+    bombs: &crate::sim::bomb::BombList,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    active_wave_links: &ActiveWaveLinks,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    zone_grid: Option<&ZoneGrid>,
+    path_grid: Option<&PathGrid>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    overlays: Option<&OverlayGrid>,
+    power_states: &PowerStates,
     id: u64,
     rules: &RuleSet,
     ctx: &mut ObjectAiCtx<'_>,
     point: DriveCoord,
 ) -> Option<TargetKind> {
-    sim.greatest_threat_represented(
+    greatest_threat_represented(
+        playfield_bounds,
+        playfield_size_height,
+        substrate,
+        bombs,
+        interner,
+        type_tech_levels,
+        terrain_objects,
+        session,
+        rng,
+        fog,
+        alliances,
+        active_wave_links,
+        teams,
+        houses,
+        zone_grid,
+        path_grid,
+        terrain,
+        overlays,
+        power_states,
         rules,
         ctx.overlay_registry,
         id,
@@ -362,44 +721,70 @@ fn scan(
     .map(TargetKind::Entity)
 }
 
-fn threat_range(sim: &Simulation, id: u64, rules: &RuleSet) -> i32 {
-    let actor = sim.substrate.entities.get(id).unwrap();
-    let object = sim
+fn threat_range(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    id: u64,
+    rules: &RuleSet,
+) -> i32 {
+    let actor = entities.get(id).unwrap();
+    let object = interner
         .object_type(actor.type_ref(), rules)
         .expect("Patrol type");
-    let ranges = if object.guard_range.is_none_or(|range| range.to_bits() == 0) {
-        std::array::from_fn(|index| {
-            crate::sim::combat::combat_weapon::weapon_range(
-                actor,
-                object,
-                index as i32,
-                &sim.substrate.entities,
-                rules,
-                &sim.interner,
-            )
-        })
+    let weapon_range = if crate::sim::combat::threat_range::guard_range_leptons(object, false) == 0
+    {
+        crate::sim::combat::threat_range::guard_weapon_range(
+            actor, object, entities, rules, interner,
+        )
     } else {
-        [0, 0]
+        0
     };
-    crate::sim::combat::threat_range::threat_range_leptons(object, 2, ranges)
+    crate::sim::combat::threat_range::threat_range_leptons(
+        object,
+        2,
+        weapon_range,
+        Some(crate::sim::mission::MissionType::Patrol),
+    )
 }
 
 /// Virtual+BC with null requester: a tube Foot returns before either ground
 /// query; otherwise Object5F6A70 samples +4C then raw Object+9C Location.
-fn should_bridge(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
-    let actor = sim.substrate.entities.get(id);
-    if actor.is_some_and(|a| a.category().is_foot() && a.active_tube().is_some()) {
+fn should_bridge(
+    entities: &EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    rules: &RuleSet,
+) -> bool {
+    let in_tube = entities.active_tube(id).is_some();
+    let actor = entities.get(id);
+    if actor.is_some_and(|a| a.category().is_foot()) && in_tube {
         return false;
     }
-    let navigation = sim
-        .navigation_target_coordinate(NavTargetRef::object(id), None, rules)
-        .expect("Patrol bridge navigation");
-    let cells =
-        NativeCellQuery::canonical(sim.resolved_terrain.as_ref().expect("Patrol bridge map"));
+    let navigation = navigation_target_coordinate(
+        entities,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        terrain,
+        NavTargetRef::object(id),
+        None,
+        rules,
+    )
+    .expect("Patrol bridge navigation");
+    let cells = NativeCellQuery::canonical(terrain.expect("Patrol bridge map"));
     let current = actor.map_or_else(
         || {
-            ground_pose::target_get_coords(TargetKind::Entity(id), sim, Some(&cells))
-                .expect("Patrol bridge Terrain")
+            ground_pose::target_get_coords(
+                TargetKind::Entity(id),
+                entities,
+                voxel_anims,
+                terrain_objects,
+                Some(&cells),
+            )
+            .expect("Patrol bridge Terrain")
         },
         |actor| ground_pose::position_world_coord(&actor.position),
     );
@@ -407,14 +792,31 @@ fn should_bridge(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
         &cells,
         navigation,
         current,
-        actor.is_some_and(|a| a.on_bridge()),
+        entities.on_bridge(id),
         false,
     )
     .expect("Patrol bridge ground")
 }
 
 fn qualifies(
-    sim: &Simulation,
+    playfield_bounds: Option<PlayfieldBounds>,
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    spawn_managers: &crate::sim::spawn_manager::SpawnManagerStore,
+    bombs: &crate::sim::bomb::BombList,
+    voxel_anims: &VoxelAnimStore,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    active_wave_links: &ActiveWaveLinks,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    zone_grid: Option<&ZoneGrid>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    overlays: Option<&OverlayGrid>,
+    power_states: &PowerStates,
     id: u64,
     candidate: TargetKind,
     weapon: i32,
@@ -422,35 +824,109 @@ fn qualifies(
     limit: i32,
     rules: &RuleSet,
 ) -> bool {
-    if target_scan::can_fire_at(sim, rules, id, candidate, weapon) {
+    if target_scan::can_fire_at(
+        occupancy,
+        entities,
+        spawn_managers,
+        bombs,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        session,
+        fog,
+        alliances,
+        active_wave_links,
+        houses,
+        terrain,
+        overlays,
+        power_states,
+        rules,
+        id,
+        candidate,
+        weapon,
+    ) {
         return true;
     }
     let TargetKind::Entity(candidate) = candidate else {
         return false;
     };
-    let goal = sim
-        .navigation_target_coordinate(NavTargetRef::object(candidate), None, rules)
-        .expect("Patrol candidate navigation");
+    let goal = navigation_target_coordinate(
+        entities,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        terrain,
+        NavTargetRef::object(candidate),
+        None,
+        rules,
+    )
+    .expect("Patrol candidate navigation");
     let goal = ZoneQueryCell::Copied(((goal.x / 256) as i16, (goal.y / 256) as i16));
     let start = post.map_or_else(
         || {
-            let own = sim
-                .navigation_target_coordinate(NavTargetRef::object(id), None, rules)
-                .expect("Patrol actor navigation");
+            let own = navigation_target_coordinate(
+                entities,
+                voxel_anims,
+                interner,
+                terrain_objects,
+                terrain,
+                NavTargetRef::object(id),
+                None,
+                rules,
+            )
+            .expect("Patrol actor navigation");
             ZoneQueryCell::Copied(((own.x / 256) as i16, (own.y / 256) as i16))
         },
         ZoneQueryCell::Retained,
     );
-    let goal_bridge = should_bridge(sim, candidate, rules);
-    let start_bridge = post.map_or_else(
-        || should_bridge(sim, id, rules),
-        |post| cell_bridge(sim, post),
+    let goal_bridge = should_bridge(
+        entities,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        terrain,
+        candidate,
+        rules,
     );
-    zone_cost(sim, id, start, goal, start_bridge, goal_bridge, rules) < limit
+    let start_bridge = post.map_or_else(
+        || {
+            should_bridge(
+                entities,
+                voxel_anims,
+                interner,
+                terrain_objects,
+                terrain,
+                id,
+                rules,
+            )
+        },
+        |post| cell_bridge(terrain, post),
+    );
+    zone_cost(
+        playfield_bounds,
+        entities,
+        interner,
+        teams,
+        houses,
+        zone_grid,
+        terrain,
+        id,
+        start,
+        goal,
+        start_bridge,
+        goal_bridge,
+        rules,
+    ) < limit
 }
 
 fn zone_cost(
-    sim: &Simulation,
+    playfield_bounds: Option<PlayfieldBounds>,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    zone_grid: Option<&ZoneGrid>,
+    terrain: Option<&ResolvedTerrainGrid>,
     id: u64,
     start: ZoneQueryCell,
     goal: ZoneQueryCell,
@@ -458,64 +934,98 @@ fn zone_cost(
     goal_bridge: bool,
     rules: &RuleSet,
 ) -> i32 {
-    sim.estimate_zone_cost_in_query(id, start, goal, start_bridge, goal_bridge, rules, None)
-        .expect("Patrol zone-cost topology")
+    estimate_zone_cost_in_query(
+        playfield_bounds,
+        entities,
+        interner,
+        teams,
+        houses,
+        zone_grid,
+        terrain,
+        id,
+        start,
+        goal,
+        start_bridge,
+        goal_bridge,
+        rules,
+        None,
+    )
+    .expect("Patrol zone-cost topology")
 }
 
 fn bridge_post(
-    sim: &Simulation,
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    occupancy: &OccupancyGrid,
+    raw_occupation: &RawCellOccupationGrid,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    zone_grid: Option<&ZoneGrid>,
+    path_grid: Option<&PathGrid>,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    overlays: Option<&OverlayGrid>,
+    binary_frame: u32,
     id: u64,
     post: NativeCellIdentity,
     rules: &RuleSet,
 ) -> Option<NativeCellIdentity> {
-    let actor = sim.substrate.entities.get(id).unwrap();
-    let object = sim
+    let actor = entities.get(id).unwrap();
+    let object = interner
         .object_type(actor.type_ref(), rules)
         .expect("Patrol FNPC type");
-    let terrain = sim.resolved_terrain.as_ref().expect("Patrol FNPC map");
+    let terrain = resolved_terrain.expect("Patrol FNPC map");
     let seed = terrain.native_cell_coord(post);
-    let zone = sim
-        .zone_grid
-        .as_ref()
-        .expect("Patrol FNPC zones")
-        .get_zone_id_native(
-            terrain,
-            (seed.0 as u16, seed.1 as u16),
-            object.movement_zone,
-            false,
-        );
+    let zone = zone_grid.expect("Patrol FNPC zones").get_zone_id_native(
+        terrain,
+        (seed.0 as u16, seed.1 as u16),
+        object.movement_zone,
+        false,
+    );
     //GetZoneID can stamp Dummy before FNPC reads the retained seed.
     let seed = terrain.native_cell_coord(post);
-    let found = sim
-        .nearby_passable_cell(
-            (i32::from(seed.0), i32::from(seed.1)),
-            NearbyArgs {
-                allow_bridge_cells: false,
-                check_height: true,
-                ..NearbyArgs::plain(
-                    PassabilityArgs {
-                        speed_type: object.speed_type,
-                        required_zone_id: zone,
-                        movement_zone: object.movement_zone,
-                        bridge_aware_zone: false,
-                    },
-                    NearbyFootprint::SINGLE,
-                )
-            },
-        )
-        .filter(|cell| *cell != (0, 0))?;
+    let found = nearby_passable_cell(
+        playfield_bounds,
+        playfield_size_height,
+        occupancy,
+        raw_occupation,
+        entities,
+        terrain_objects,
+        zone_grid,
+        path_grid,
+        resolved_terrain,
+        overlays,
+        binary_frame,
+        (i32::from(seed.0), i32::from(seed.1)),
+        NearbyArgs {
+            allow_bridge_cells: false,
+            check_height: true,
+            ..NearbyArgs::plain(
+                PassabilityArgs {
+                    speed_type: object.speed_type,
+                    required_zone_id: zone,
+                    movement_zone: object.movement_zone,
+                    bridge_aware_zone: false,
+                },
+                NearbyFootprint::SINGLE,
+            )
+        },
+    )
+    .filter(|cell| *cell != (0, 0))?;
     Some(NativeCellQuery::canonical(terrain).lookup((found.0 as i16, found.1 as i16)))
 }
 
 fn healthy_allied_building_for_engineer(
-    sim: &Simulation,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    alliances: &HouseAlliances,
     id: u64,
     target: TargetKind,
     rules: &RuleSet,
 ) -> bool {
-    let actor = sim.substrate.entities.get(id).unwrap();
-    if actor.category() != EntityCategory::Infantry
-        || !sim
+    let actor = entities.get(id).unwrap();
+    if !actor.category().is_infantry()
+        || !interner
             .object_type(actor.type_ref(), rules)
             .is_some_and(|t| t.engineer)
     {
@@ -524,73 +1034,44 @@ fn healthy_allied_building_for_engineer(
     let TargetKind::Entity(target) = target else {
         return false;
     };
-    let Some(building) = sim
-        .substrate
-        .entities
-        .get(target)
-        .filter(|t| t.category() == EntityCategory::Structure)
+    let Some((building, building_core)) = entities
+        .get_with_core(target)
+        .filter(|(t, _)| t.category().is_structure())
     else {
         return false;
     };
     if !crate::sim::combat::combat_weapon::is_ally_by_object(
-        Some(&sim.house_alliances),
-        &sim.interner,
+        Some(alliances),
+        interner,
         actor.owner(),
         building.owner(),
     ) {
         return false;
     }
-    let strength = sim
+    let strength = interner
         .object_type(building.type_ref(), rules)
         .expect("Patrol building type")
         .strength;
-    building
-        .health
+    building_core
+        .health()
         .compare_ratio(strength, rules.general.condition_red)
         == crate::util::native_x87::MaskedX87Ordering::Greater
 }
 
-fn set_state(sim: &mut Simulation, id: u64, state: u32) {
-    sim.substrate
-        .entities
-        .get_mut(id)
-        .unwrap()
-        .mission
-        .set_handler_state(state);
+fn set_state(entities: &mut EntityStore, id: u64, state: u32) {
+    entities.mission_mut(id).unwrap().set_handler_state(state);
 }
 
-fn target(
-    sim: &mut Simulation,
-    id: u64,
-    target: Option<TargetKind>,
-    rules: &RuleSet,
-    ctx: &mut ObjectAiCtx<'_>,
-) {
-    let _ = sim.assign_target_represented(id, target, rules, &mut ctx.effects);
-}
-
-fn destination(
-    sim: &mut Simulation,
-    id: u64,
-    target: Option<NavTargetRef>,
-    rules: &RuleSet,
-    ctx: &mut ObjectAiCtx<'_>,
-) {
-    let _ = sim.assign_destination_represented(id, target, rules, &mut ctx.effects);
-}
-
-fn idle(sim: &mut Simulation, id: u64, rules: &RuleSet, ctx: &mut ObjectAiCtx<'_>) -> i32 {
-    crate::sim::world::enter_idle_mode(sim, id, rules, ctx.overlay_registry, &mut ctx.effects);
-    set_state(sim, id, 3);
+/// Enter_Idle_Mode, then state 3 on whatever mission it leaves, left for
+/// the world caller in that order ([`CallFollowUp::Idle`],
+/// [`CallFollowUp::MissionState`]).
+fn idle(call_follow_ups: &mut CallFollowUps, id: u64) -> i32 {
+    let notes = &mut *call_follow_ups;
+    notes.idle(id);
+    notes.push(CallFollowUp::MissionState { id, state: 3 });
     1
 }
 
-fn cadence(sim: &mut Simulation, id: u64, rules: &RuleSet) -> i32 {
-    Simulation::mission_rate_epilogue_for(
-        &mut sim.scenario_rng,
-        &sim.substrate,
-        rules,
-        id,
-        MissionType::Patrol,
-    )
+fn cadence(substrate: &ObjectSubstrate, rng: &mut SimRng, id: u64, rules: &RuleSet) -> i32 {
+    Simulation::mission_rate_epilogue_for(&mut *rng, substrate, rules, id, MissionType::Patrol)
 }

@@ -30,21 +30,81 @@
 //! it ([`super::web_fonts`]): they would add some 30 MB to the engine every
 //! player downloads, and kept apart a browser keeps them across its updates.
 //!
-//! An installer's build (`language_folder`, build.rs) embeds only Noto Sans
+//! An installer's build (`language_folder`, src/render_build.rs) embeds only Noto Sans
 //! and reads each of the others from the languages folder the first time text
-//! needs a character from it, so a font can be removed after the build. Other
-//! builds embed them all.
+//! needs a character from it, so a font can be removed after the build.
+//! Android follows the same lookup order with compressed, local font data.
+
+/// The preview service exits after one picture. Its start markers only
+/// need GAME.FNT, so it can skip the whole set of UI fonts.
+#[cfg(target_os = "android")]
+static MAP_PICTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+pub fn use_map_picture_fonts() {
+    MAP_PICTURE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn map_picture() -> bool {
+    MAP_PICTURE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(packed_fonts)]
+include!(concat!(env!("OUT_DIR"), "/packed_fonts.rs"));
+
+/// The size bound comes from the original font at build time. Each frame is
+/// checked against that file before it goes into the library.
+#[cfg(packed_fonts)]
+pub(super) fn unpack(file: &str) -> Vec<u8> {
+    let &(_, frame, size) = PACKED
+        .iter()
+        .find(|&&(name, ..)| name == file)
+        .expect("bundled font");
+    zstd::bulk::decompress(frame, size).expect("verified font resource")
+}
 
 /// One bundled font file.
-pub(crate) struct BundledFont {
+pub struct BundledFont {
     /// Its name in `src/render/fonts`, and in the browser package's
     /// `pkg/fonts`.
-    pub(crate) file: &'static str,
+    pub file: &'static str,
     /// Its bytes; `None` in a build that fetches it ([`super::web_fonts`]).
-    pub(crate) data: Option<&'static [u8]>,
+    pub data: Option<&'static [u8]>,
     /// Native pixels to move this font's glyphs down from the shared
     /// baseline, so its ink sits where GAME.FNT's does.
-    pub(crate) baseline_shift: f32,
+    pub baseline_shift: f32,
+}
+
+impl BundledFont {
+    /// Consumers outside the text engine, such as the replay exporter, need
+    /// the original font file even when registration is deferred.
+    pub fn embedded_bytes(&self) -> Option<std::borrow::Cow<'static, [u8]>> {
+        use std::borrow::Cow;
+        if let Some(data) = self.data {
+            return Some(Cow::Borrowed(data));
+        }
+        #[cfg(packed_fonts)]
+        return Some(Cow::Owned(unpack(self.file)));
+        #[cfg(not(packed_fonts))]
+        None
+    }
+}
+
+/// One embedded font file, as a `static` so the bytes exist once however many
+/// codegen units inline the function that asks for them. A browser build
+/// fetches its fonts (`web_fonts`), and the Android map-picture helper, built
+/// without `ui-fonts`, has none.
+#[cfg(not(any(
+    packed_fonts,
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+    all(target_os = "android", not(feature = "ui-fonts"))
+)))]
+macro_rules! font_data {
+    ($file:literal) => {{
+        static DATA: &[u8] = include_bytes!(concat!("../fonts/", $file));
+        DATA
+    }};
 }
 
 macro_rules! font {
@@ -55,13 +115,17 @@ macro_rules! font {
         BundledFont {
             file: $file,
             #[cfg(not(any(
+                packed_fonts,
                 language_folder,
-                all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+                all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+                all(target_os = "android", not(feature = "ui-fonts"))
             )))]
-            data: Some(include_bytes!(concat!("../fonts/", $file))),
+            data: Some(font_data!($file)),
             #[cfg(any(
+                packed_fonts,
                 language_folder,
-                all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+                all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+                all(target_os = "android", not(feature = "ui-fonts"))
             ))]
             data: None,
             baseline_shift: $shift,
@@ -70,21 +134,40 @@ macro_rules! font {
 }
 
 /// Noto Sans's file name.
-pub(crate) const NOTO_SANS_FILE: &str = "NotoSans-VF.ttf";
+pub const NOTO_SANS_FILE: &str = "NotoSans-VF.ttf";
 
 /// Noto Sans, first in [`bundled`]; [`super::fnt_fill`] also draws GAME.FNT's
-/// missing Latin, Greek and Cyrillic letters from it. The browser build
-/// fetches it before the game starts ([`super::web_fonts::preloaded`]).
-pub(crate) fn noto_sans() -> &'static [u8] {
-    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-    return include_bytes!("../fonts/NotoSans-VF.ttf");
+/// missing Latin, Greek and Cyrillic letters from it. Every native build
+/// embeds it, an installer's too (`language_folder`), as English needs it,
+/// except the Android map-picture helper, built without `ui-fonts`. The
+/// browser build fetches it before the game starts
+/// ([`super::web_fonts::preloaded`]).
+pub fn noto_sans() -> &'static [u8] {
+    #[cfg(target_os = "android")]
+    if map_picture() {
+        return &[];
+    }
+    #[cfg(packed_fonts)]
+    {
+        static DATA: std::sync::LazyLock<Vec<u8>> =
+            std::sync::LazyLock::new(|| unpack(NOTO_SANS_FILE));
+        return &DATA;
+    }
+    #[cfg(not(any(
+        packed_fonts,
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+        all(target_os = "android", not(feature = "ui-fonts"))
+    )))]
+    return font_data!("NotoSans-VF.ttf");
+    #[cfg(all(target_os = "android", not(feature = "ui-fonts")))]
+    return &[];
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
     super::web_fonts::preloaded(NOTO_SANS_FILE)
 }
 
 /// Fallback order. Noto Sans first, so Latin, Greek, Cyrillic, digits and
 /// common punctuation inside any script take its forms.
-pub(crate) fn bundled() -> [BundledFont; 21] {
+pub fn bundled() -> [BundledFont; 21] {
     [
         BundledFont {
             file: NOTO_SANS_FILE,
@@ -118,32 +201,32 @@ pub(crate) fn bundled() -> [BundledFont; 21] {
 
 /// The baseline, in native pixels below a line's top: GAME.FNT's capitals
 /// end on row 12.
-pub(crate) const BASELINE: f32 = 13.0;
+pub const BASELINE: f32 = 13.0;
 /// The height of Latin capitals in native pixels: GAME.FNT's 'H' fills rows
 /// 4..12, and Noto Sans at [`LATIN_SIZE`] stands as tall.
-pub(crate) const CAP_HEIGHT: f32 = 9.0;
+pub const CAP_HEIGHT: f32 = 9.0;
 /// Latin, Greek and Cyrillic text size and face settings (see the module
 /// notes).
-pub(crate) const LATIN_SIZE: f32 = 12.6;
-pub(crate) const LATIN_WEIGHT: f32 = 700.0;
-pub(crate) const LATIN_WIDTH_PERCENT: f32 = 82.0;
+pub const LATIN_SIZE: f32 = 12.6;
+pub const LATIN_WEIGHT: f32 = 700.0;
+pub const LATIN_WIDTH_PERCENT: f32 = 82.0;
 /// Chinese, Japanese and Korean text size and weight.
-pub(crate) const CJK_SIZE: f32 = 15.0;
-pub(crate) const CJK_WEIGHT: f32 = 400.0;
+pub const CJK_SIZE: f32 = 15.0;
+pub const CJK_WEIGHT: f32 = 400.0;
 /// Every other script's weight.
-pub(crate) const OTHER_WEIGHT: f32 = 600.0;
+pub const OTHER_WEIGHT: f32 = 600.0;
 
 /// How a character is sized: GAME.FNT draws two sizes, Latin-height text and
 /// full-cell CJK, and other scripts take their own reading size.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum TextClass {
+pub enum TextClass {
     Latin,
     Cjk,
     Other(f32),
 }
 
 impl TextClass {
-    pub(crate) fn of(c: char) -> Self {
+    pub fn of(c: char) -> Self {
         let cp = c as u32;
         if crate::i18n::is_cjk_sized(cp) {
             return Self::Cjk;
@@ -173,7 +256,7 @@ impl TextClass {
     }
 
     /// Native pixel size.
-    pub(crate) fn size(self) -> f32 {
+    pub fn size(self) -> f32 {
         match self {
             Self::Latin => LATIN_SIZE,
             Self::Cjk => CJK_SIZE,

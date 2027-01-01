@@ -5,7 +5,6 @@
 use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::sim::intern::InternedId;
-use crate::sim::snapshot::GameSnapshot;
 use crate::sim::world::FrameEffects;
 
 fn fixture(extra: &str) -> (Simulation, RuleSet, InternedId) {
@@ -86,7 +85,7 @@ fn factory_qualification_matches_executed_ares_suffix_controls() {
         )))
         .unwrap();
         let mut sim = Simulation::new();
-        sim.intern_rule_type_ids(&rules);
+        intern_rule_type_ids(&mut sim.interner, &rules);
         sim.resolve_type_handles(&rules);
         let owner = sim.interner.intern("HUMAN");
         let country = sim.interner.intern("CountryA");
@@ -118,7 +117,8 @@ fn factory_qualification_matches_executed_ares_suffix_controls() {
         assert!(matches!(native_status, 2 | 3));
         assert_eq!(
             qualifies(
-                &sim,
+                &sim.substrate.entities,
+                &sim.interner,
                 &rules,
                 &sim.houses[&owner],
                 rules.object("TARGET").unwrap()

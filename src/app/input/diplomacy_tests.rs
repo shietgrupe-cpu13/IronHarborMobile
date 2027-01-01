@@ -172,50 +172,46 @@ fn rows(fixture: &Fixture, switches: DiplomacyRules) -> ResolvedRows {
     )
 }
 
-#[test]
-fn a_connection_watcher_adds_no_row_and_a_native_observer_keeps_light_grey() {
-    let mut scene = fixture();
-    scene.sim.install_session_mode(SessionMode::Wol);
-    let before = rows(&scene, SKIRMISH).rows;
-    scene.sim.install_watcher();
-    assert!(scene.sim.session().observer_houses().is_empty());
-    assert_eq!(rows(&scene, SKIRMISH).rows, before);
-    assert_eq!(crate::sim::crates::human_player_count(&scene.sim), 1);
-    assert_eq!(scene.sim.houses().len(), 4);
-
-    let mut classic = fixture();
-    classic.sim.install_session_mode(SessionMode::Wol);
-    let country = classic.sim.intern("Russians");
-    let observer = classic.sim.intern("ClassicObserver");
-    let mut house = HouseState::new(observer, 0, Some(country), true, 0, 10);
-    house.set_ui_name_for_test(crate::sim::house_state::HouseUiName::handle(
-        "Classic Observer",
-    ));
-    classic.sim.houses_mut_for_test().register(house);
-    classic
-        .sim
-        .session_mut_for_test()
-        .install_observer_houses_for_test(vec![observer]);
-    let light_grey = HouseUiSources {
-        csf: None,
-        computer: "Computer",
-        schemes: &classic.schemes,
-        colors: &classic.colors,
-    }
-    .named_scheme_rgb("LightGrey")
-    .unwrap();
-    let rows = rows(&classic, SKIRMISH).rows;
-    assert_eq!(rows.len(), 8);
-    let visible = rows[4].as_ref().unwrap();
-    assert_eq!(visible.name, "Classic Observer");
-    assert_eq!(visible.rgb, light_grey);
-}
-
 fn ally(sim: &mut Simulation, asker: &str, other: &str) {
     sim.house_alliances_mut_for_test()
         .entry(asker.to_ascii_uppercase())
         .or_default()
         .insert(other.to_ascii_uppercase());
+}
+
+/// The list of who plays the player's own base shows a pick at once, though
+/// the order waits for the page to close, and else the House's computer.
+#[test]
+fn the_page_lists_who_can_play_the_players_own_base() {
+    let Fixture {
+        mut sim,
+        rules,
+        player,
+        ..
+    } = fixture();
+    let battle = Some(MpModeClass::Battle);
+    let admit = |sim: &mut Simulation, mode: SessionMode| {
+        sim.install_session_admission(mode, battle, mode.stock_rule_policy(battle));
+    };
+    admit(&mut sim, SessionMode::Skirmish);
+    let page = played_by(&sim, None).unwrap();
+    assert_eq!(
+        page.names,
+        ["You", "Easy AI", "Medium AI", "Brutal AI", "VERA AI"]
+    );
+    assert_eq!(page.selected, 0);
+    assert_eq!(played_by(&sim, Some(4)).unwrap().selected, 4);
+
+    for (row, level) in LEVELS.into_iter().enumerate() {
+        let level = level.seat_code() as u8;
+        let computer = HouseController::Computer { level };
+        assert!(sim.hand_house_over_for_test(player, computer, &rules));
+        assert_eq!(played_by(&sim, None).unwrap().selected, row + 1);
+        assert_eq!(played_by(&sim, Some(0)).unwrap().selected, 0);
+    }
+
+    admit(&mut sim, SessionMode::Lan);
+    assert!(played_by(&sim, None).is_none(), "offline only");
 }
 
 /// Row 0 is the local player and its own slot shows House 0; missing or
@@ -468,6 +464,7 @@ fn human_rows_enable_allies_until_the_local_player_is_inactive() {
 /// All keeps `no`; the ten playable countries carry Multiplay, the special
 /// Houses do not.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_allies_allowed_layers_by_mode_and_rows_take_the_playable_countries() {
     use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
     let Some((root, art)) = crate::rules::retail_ini_fixture::retail_rules_and_art() else {
@@ -526,34 +523,26 @@ fn retail_allies_allowed_layers_by_mode_and_rows_take_the_playable_countries() {
 /// is clear; campaign skips the test.
 #[test]
 fn state_machine_refuses_modals_once_the_local_house_is_flagged() {
+    use crate::app::input::menus_state::state_machine_admission;
     let mut fixture = fixture();
     let player = fixture.player;
     let house = |fixture: &Fixture| fixture.sim.houses().get(&player).cloned();
     let live = house(&fixture);
-    assert_eq!(
-        App::state_machine_admission(true, true, live.as_ref()),
-        Some(true)
-    );
+    assert_eq!(state_machine_admission(true, true, live.as_ref()), Some(true));
     // A confirmed Abort cleared the latch: refused until defeated, and a
     // defeated House relatches it.
-    assert_eq!(
-        App::state_machine_admission(true, false, live.as_ref()),
-        None
-    );
+    assert_eq!(state_machine_admission(true, false, live.as_ref()), None);
     let mut defeated = live.clone().unwrap();
     defeated.set_is_defeated_for_test(true);
     assert_eq!(
-        App::state_machine_admission(true, false, Some(&defeated)),
+        state_machine_admission(true, false, Some(&defeated)),
         Some(true)
     );
     assert!(fixture.sim.flag_house_to_die(player));
     let flagged = house(&fixture);
+    assert_eq!(state_machine_admission(true, true, flagged.as_ref()), None);
     assert_eq!(
-        App::state_machine_admission(true, true, flagged.as_ref()),
-        None
-    );
-    assert_eq!(
-        App::state_machine_admission(false, false, flagged.as_ref()),
+        state_machine_admission(false, false, flagged.as_ref()),
         Some(false)
     );
 }

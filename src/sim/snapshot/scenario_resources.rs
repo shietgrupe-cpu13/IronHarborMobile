@@ -12,29 +12,47 @@ use crate::map::resolved_terrain::{SavedTerrainError, SavedTerrainTemplate, Shar
 use crate::rules::native_processing::ProcessedRulesLayers;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::runtime::SimResources;
+// The static-sound node, which the audio crate saves and restores, kept in
+// `vera20k-sim-world` so it does not depend on the simulation runtime.
+pub use vera20k_sim_world::sim::snapshot::static_sound::SavedStaticSound;
 
-/// Frozen inputs for rebuilding a saved world's resident resources. Caches,
-/// process identities, RNG streams and GPU objects are deliberately absent,
-/// and so are the map's trigger records: the saved Simulation's trigger
-/// runtime is their only owner.
-#[derive(Serialize, Deserialize)]
-pub struct SavedScenarioResources {
-    processed_rules: ProcessedRulesLayers,
-    fixed_art_hash: u64,
-    scheduler_anim_roots: Vec<String>,
-    terrain: SavedTerrainTemplate,
-    map: SavedMapMetadata,
+/// Declares [`SavedScenarioResources`] and [`SavedScenarioResourcesRef`] from
+/// one ordered field list so owned deserialization and borrowed serialization
+/// cannot drift.
+macro_rules! define_saved_scenario_resources {
+    (
+        $(
+            $field:ident : $owned:ty => $borrowed:ty
+        ),* $(,)?
+    ) => {
+        /// Frozen inputs for rebuilding a saved world's resident resources. Caches,
+        /// process identities, RNG streams and GPU objects are deliberately absent,
+        /// and so are the map's trigger records: the saved Simulation's trigger
+        /// runtime is their only owner.
+        #[derive(Serialize, Deserialize)]
+        pub struct SavedScenarioResources {
+            $(
+                $field: $owned,
+            )*
+        }
+
+        /// Serialization borrows the sole retained Rules authority. In particular it
+        /// cannot clone or replay the move-only constructor chronology.
+        #[derive(Serialize)]
+        pub struct SavedScenarioResourcesRef<'a> {
+            $(
+                $field: $borrowed,
+            )*
+        }
+    };
 }
 
-/// Serialization borrows the sole retained Rules authority. In particular it
-/// cannot clone or replay the move-only constructor chronology.
-#[derive(Serialize)]
-pub struct SavedScenarioResourcesRef<'a> {
-    processed_rules: &'a ProcessedRulesLayers,
-    fixed_art_hash: u64,
-    scheduler_anim_roots: Vec<String>,
-    terrain: SavedTerrainTemplate,
-    map: SavedMapMetadata,
+define_saved_scenario_resources! {
+    processed_rules: ProcessedRulesLayers => &'a ProcessedRulesLayers,
+    fixed_art_hash: u64 => u64,
+    scheduler_anim_roots: Vec<String> => Vec<String>,
+    terrain: SavedTerrainTemplate => SavedTerrainTemplate,
+    map: SavedMapMetadata => SavedMapMetadata,
 }
 
 impl<'a> SavedScenarioResourcesRef<'a> {
@@ -56,8 +74,14 @@ impl<'a> SavedScenarioResourcesRef<'a> {
         processed_rules: &'a ProcessedRulesLayers,
         fixed_art_hash: u64,
         terrain: SavedTerrainTemplate,
-        map: SavedMapMetadata,
+        mut map: SavedMapMetadata,
     ) -> Self {
+        // Save the catalog actually bound for the scenario. Its Rules view
+        // also contains unrelated [Map] keys inherited from a mod or mode.
+        map.source.bundled_ice = resources
+            .terrain_template
+            .as_ref()
+            .is_some_and(|terrain| terrain.uses_bundled_ice());
         Self {
             processed_rules,
             fixed_art_hash,
@@ -83,6 +107,11 @@ impl<'a> SavedScenarioResourcesRef<'a> {
 impl SavedScenarioResources {
     pub fn processed_rules(&self) -> &ProcessedRulesLayers {
         &self.processed_rules
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_processed_rules_mut(&mut self) -> &mut ProcessedRulesLayers {
+        &mut self.processed_rules
     }
 
     /// Native type Load calls mutate only this incoming, move-owned registry.
@@ -137,7 +166,7 @@ impl SavedScenarioResources {
 pub struct SavedMapMetadata {
     map_hash: u64,
     #[serde(with = "source_identity")]
-    source: crate::map::source::LoadedMapSource,
+    source: SavedMapSource,
     basic: crate::map::basic::BasicSection,
     ranking: crate::map::ranking::RankingSection,
     /// ScenarioSave689310 retains Full_Init's resolved +1360/+13DA names.
@@ -158,16 +187,9 @@ pub struct SavedMapMetadata {
     radar_pause_credit: bool,
     /// VocSave751620's static-sound nodes. The live list remains in audio.
     static_sounds: Vec<SavedStaticSound>,
-}
-
-/// One node of `VocClass::SaveStaticSounds @ 0x00751620`: the sound and the
-/// Coord of a retained `VocClass::PlayAtCoord @ 0x00750E20` request. Native
-/// writes the sound's vector index; VERA carries its canonical name.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedStaticSound {
-    pub sound_id: String,
-    /// Signed native XYZ in leptons (node `+0x20..+0x28`).
-    pub coordinate: [i32; 3],
+    /// How the match began (`ReplayStartup::for_save`), so that the loaded
+    /// match records its replay too. Empty where no replay can go on.
+    replay_start: Vec<u8>,
 }
 
 impl SavedMapMetadata {
@@ -188,7 +210,10 @@ impl SavedMapMetadata {
     ) -> Self {
         Self {
             map_hash,
-            source: source.clone(),
+            source: SavedMapSource {
+                identity: source.clone(),
+                bundled_ice: false,
+            },
             basic: basic.clone(),
             ranking: ranking.clone(),
             campaign_names: campaign_names.clone(),
@@ -201,6 +226,7 @@ impl SavedMapMetadata {
             theme_slots,
             radar_pause_credit,
             static_sounds: Vec::new(),
+            replay_start: Vec::new(),
         }
     }
 
@@ -210,11 +236,24 @@ impl SavedMapMetadata {
         self
     }
 
+    /// The start of the match's recording at the save boundary.
+    pub fn with_replay_start(mut self, start: Option<Vec<u8>>) -> Self {
+        self.replay_start = start.unwrap_or_default();
+        self
+    }
+
+    pub fn replay_start(&self) -> Option<&[u8]> {
+        (!self.replay_start.is_empty()).then_some(&self.replay_start)
+    }
+
     pub fn map_hash(&self) -> u64 {
         self.map_hash
     }
     pub fn source(&self) -> &crate::map::source::LoadedMapSource {
-        &self.source
+        &self.source.identity
+    }
+    pub fn uses_bundled_ice(&self) -> bool {
+        self.source.bundled_ice
     }
     pub fn basic(&self) -> &crate::map::basic::BasicSection {
         &self.basic
@@ -255,6 +294,17 @@ impl SavedMapMetadata {
     }
 }
 
+/// Source and map-local terrain selection are restored together. The optional
+/// field extends the source JSON already stored in saves; older records and
+/// maps using a mod's own ice catalog both select the ordinary theater.
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedMapSource {
+    #[serde(flatten)]
+    identity: crate::map::source::LoadedMapSource,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bundled_ice: bool,
+}
+
 /// Source identity already has a tagged diagnostic JSON representation. Keep
 /// that one schema inside the binary envelope: bincode cannot deserialize its
 /// internally tagged enum through `deserialize_any`. No source file is read.
@@ -262,7 +312,7 @@ mod source_identity {
     use super::*;
 
     pub(super) fn serialize<S: serde::Serializer>(
-        value: &crate::map::source::LoadedMapSource,
+        value: &SavedMapSource,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serde_json::to_string(value)
@@ -272,18 +322,21 @@ mod source_identity {
 
     pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<crate::map::source::LoadedMapSource, D::Error> {
+    ) -> Result<SavedMapSource, D::Error> {
         let json = String::deserialize(deserializer)?;
         // The JSON inside is outside the traced save layout; a schema change
         // fails here as a decode error rather than as another layout.
         if crate::util::save_codec::layout::describing() {
-            return Ok(crate::map::source::LoadedMapSource::LegacyFallback { label: json });
+            return Ok(SavedMapSource {
+                identity: crate::map::source::LoadedMapSource::LegacyFallback { label: json },
+                bundled_ice: false,
+            });
         }
         serde_json::from_str(&json).map_err(serde::de::Error::custom)
     }
 }
 
-#[cfg(all(test, tests_sim_p_s))]
+#[cfg(all(test, tests_sim_snapshot))]
 mod tests {
     use super::*;
     use crate::rules::ini_parser::IniFile;
@@ -292,7 +345,9 @@ mod tests {
     #[test]
     fn saved_resource_wire_restores_without_source_map_or_rule_replay() {
         let mut owner = NativeRulesProcessOwner::from_cold_start_sources(
-            IniFile::from_str("[BuildingTypes]\n0=ROOT\n[ROOT]\nStrength=200\n"),
+            IniFile::from_str(
+                "[Map]\nVeraIce=yes\n[BuildingTypes]\n0=ROOT\n[ROOT]\nStrength=200\n",
+            ),
             None,
             IniFile::from_str(""),
             std::sync::Arc::default(),
@@ -346,7 +401,8 @@ mod tests {
                 [-1, -1],
                 false,
             )
-            .with_static_sounds(vec![ambient.clone()]),
+            .with_static_sounds(vec![ambient.clone()])
+            .with_replay_start(Some(b"start".to_vec())),
         );
         // Exercise the production borrowed writer against the owning reader.
         // JSON round trips would miss tagged-enum/bincode incompatibilities.
@@ -354,8 +410,13 @@ mod tests {
         let restored: SavedScenarioResources =
             crate::util::save_codec::deserialize(&bytes).unwrap();
         assert_eq!(restored.map().source(), &source);
+        assert!(
+            !restored.map().uses_bundled_ice(),
+            "only the map can opt into VERA ice"
+        );
         assert_eq!(restored.map().map_hash(), 123);
         assert_eq!(restored.map().static_sounds(), [ambient]);
+        assert_eq!(restored.map().replay_start(), Some(&b"start"[..]));
         assert_eq!(restored.terrain().dimensions(), (3, 3));
         let rules = owner
             .project_saved_scenario_rules(restored.processed_rules())

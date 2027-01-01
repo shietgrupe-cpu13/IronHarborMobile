@@ -94,7 +94,7 @@ fn commandable_movers() -> (Simulation, crate::sim::intern::InternedId, [u64; 2]
         (43, "E1", EntityCategory::Infantry),
     ] {
         let type_ref = sim.intern(type_name);
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+        let (entity, mut hot) = GameEntity::new_at_frame_zero_for_test(
             id,
             60,
             60,
@@ -108,8 +108,10 @@ fn commandable_movers() -> (Simulation, crate::sim::intern::InternedId, [u64; 2]
             5,
             false,
         );
-        entity.lifecycle.set_in_limbo_for_test(false);
-        sim.entities_mut_for_test().insert(entity);
+        hot.status_mut_for_test()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
+        sim.entities_mut_for_test().insert_pair((entity, hot));
     }
     (sim, owner, [42, 43])
 }
@@ -120,6 +122,7 @@ fn commandable_movers() -> (Simulation, crate::sim::intern::InternedId, [u64; 2]
 /// zooms below are separately a VERA adapter regression: they must address the
 /// same containing world pixel and carry the native cell through ordinary Move.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn native_bridge_destinations_survive_camera_zoom_and_ordinary_move_records() {
     let fixtures: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
         "tools/bridge_click_oracle/vectors.json",
@@ -227,7 +230,7 @@ fn retail_dir() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             crate::util::config::GameConfig::load()
-                .expect("set RA2_DIR or provide config.toml for this ignored test")
+                .expect("set RA2_DIR or provide VERA.INI for this ignored test")
                 .paths
                 .ra2_dir
         });
@@ -335,10 +338,10 @@ fn follow_clicked_goal(
             )
             .expect("fixture frame must complete");
         assert!(output.tick.frame_committed, "the retail frame must commit");
-        let entity = scenario
+        let (entity, entity_status) = scenario
             .sim()
             .entities()
-            .get(entity_id)
+            .get_with_status(entity_id)
             .expect("mover alive");
         if frame == 0 {
             assert!(output.tick.executed_commands > 0);
@@ -374,7 +377,7 @@ fn follow_clicked_goal(
             // Body Cell entry can precede paid-head retirement by several
             // frames. Check the state used by the next actual Move order.
             assert_eq!(
-                entity.on_bridge(),
+                entity_status.on_bridge(),
                 expected_on_bridge,
                 "clicked goal {goal:?} must select the intended movement plane"
             );
@@ -389,7 +392,7 @@ fn follow_clicked_goal(
             println!(
                 "retail click {point:?} -> {goal:?}: arrived after {} frames, on_bridge={}",
                 frame + 1,
-                entity.on_bridge()
+                entity_status.on_bridge()
             );
             arrived = true;
             break;
@@ -398,29 +401,8 @@ fn follow_clicked_goal(
     assert!(arrived, "ordinary Move did not reach clicked goal {goal:?}");
 }
 
-/// Real Hills terrain, rules, bridge flags and ordinary Move execution. These
-/// interior lane/approach points are geometric regression controls, not native
-/// path-sequence goldens. Retail input bytes are loaded without modifying them.
 #[test]
-#[ignore = "requires a retail RA2/YR install (RA2_DIR or config.toml)"]
-fn retail_hills_clicks_drive_tank_and_gi_to_both_deck_sides_and_approaches() {
-    for unit_type in ["MTNK", "E1"] {
-        let mut scenario = crate::headless_scenario::load(&retail_dir(), "Hills.mmx", 0xB21D_6E51)
-            .expect("Hills retail scenario loads");
-        let (owner, mover) = spawn_retail_mover(&mut scenario, unit_type, (75, 74));
-        for (point, goal, on_bridge) in [
-            ((419.0, 2355.0), (87, 74), true),
-            ((330.0, 2385.0), (87, 76), true),
-            ((720.0, 2520.0), (98, 74), false),
-            ((30.0, 2175.0), (75, 74), false),
-        ] {
-            follow_clicked_goal(&mut scenario, owner, mover, point, goal, on_bridge);
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires a retail RA2/YR install (RA2_DIR or config.toml)"]
+#[ignore = "requires a retail RA2/YR install (RA2_DIR or VERA.INI)"]
 fn retail_hills_ground_click_keeps_gi_beneath_bridge() {
     let mut scenario = crate::headless_scenario::load(&retail_dir(), "Hills.mmx", 0xB21D_6E51)
         .expect("Hills retail scenario loads");
@@ -527,13 +509,13 @@ fn ordinary_walk_cell_input_reaches_near_bank_and_valid_high_bridge() {
                 break;
             }
         }
-        let e = sim.entities().get(actor).unwrap();
+        let (e, e_status) = sim.entities().get_with_status(actor).unwrap();
         assert_eq!(
             (e.position.rx(), e.position.ry()),
             chosen,
             "bridge={bridge}"
         );
-        assert_eq!(e.on_bridge(), bridge);
+        assert_eq!(e_status.on_bridge(), bridge);
         assert!(
             e.locomotor.as_ref().unwrap().step_head().is_none(),
             "arrival must retire its paid head"

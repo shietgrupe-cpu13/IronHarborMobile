@@ -1,9 +1,10 @@
 """The opt-in package cannot leak networking into a later single-player build."""
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
-from tools.wasm.build import package_fonts, package_host, validate_proxy_url
+from tools.wasm.build import package_dropship_scenes, package_fonts, package_host, validate_proxy_url
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -48,6 +49,22 @@ class WasmBuildTests(unittest.TestCase):
             self.assertIn('<span id="build">Build v1 · fast · single player</span>', page)
             self.assertNotIn('Unpackaged page', page)
 
+    def test_host_serves_the_skirmish_map_as_a_separate_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package_host(root, root / 'output', False)
+            name = 'Arctic_Circle_16_Ice_Passages.map'
+            self.assertEqual((root / 'output' / 'Maps' / name).read_bytes(),
+                             (ROOT / 'data' / 'Maps' / name).read_bytes())
+
+    def test_engine_package_ships_the_ice_terrain_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            package_host(stage, stage / 'out', False)
+            for name in ('vera_ice.mix', 'vera_ice_tiles.ini'):
+                self.assertEqual((stage / 'out/pkg/Terrain' / name).read_bytes(),
+                                 (ROOT / 'data' / 'Terrain' / name).read_bytes())
+
     def test_package_carries_the_files_the_engine_fetches_before_starting(self):
         # src/render/text_engine/web_fonts.rs PRELOADS: the engine embeds neither.
         with tempfile.TemporaryDirectory() as directory:
@@ -55,6 +72,15 @@ class WasmBuildTests(unittest.TestCase):
             package_fonts(fonts)
             for name in ('NotoSans-VF.ttf', 'Unifont-CJK-15.bin', 'OFL-Unifont.txt'):
                 self.assertTrue((fonts / name).is_file(), name)
+
+    def test_package_carries_every_dropship_scene_the_engine_names(self):
+        source = (ROOT / 'src/app/dropship_screen.rs').read_text(encoding='utf-8')
+        named = {path.rsplit('/', 1)[-1] for path in re.findall(r'\$scene!\("([^"]+)"\)', source)}
+        self.assertEqual(len(named), 10)
+        with tempfile.TemporaryDirectory() as directory:
+            scenes = Path(directory) / 'dropship'
+            package_dropship_scenes(scenes)
+            self.assertEqual({path.name for path in scenes.iterdir()}, named)
 
 
 if __name__ == '__main__':

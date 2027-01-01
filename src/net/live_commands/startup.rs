@@ -8,6 +8,7 @@
 
 use crate::net::reliable::Delivery;
 use std::num::NonZeroU32;
+use super::automation::AutomationPolicy;
 
 const MAGIC: &[u8; 4] = b"VSA1";
 const HELLO: u8 = 1;
@@ -52,6 +53,8 @@ pub struct StartupAgreement {
     /// which no room compares. Games whose files would make their battles
     /// differ never start.
     files: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automation: Option<AutomationPolicy>,
 }
 
 impl StartupAgreement {
@@ -72,7 +75,7 @@ impl StartupAgreement {
         let mut seen_houses = 0u32;
         let mut original = 0u32;
         if houses.is_empty()
-            || houses.len() > crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT
+            || houses.len() > crate::NETWORK_PLAYER_SLOT_COUNT
             || max_ahead < 0
             || fps == 0
             || frame_send_rate.get() > u32::from(u8::MAX)
@@ -80,7 +83,7 @@ impl StartupAgreement {
             return Err(StartupError::InvalidAdmission);
         }
         for &(row, house) in &houses {
-            if usize::from(row) >= crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT
+            if usize::from(row) >= crate::NETWORK_PLAYER_SLOT_COUNT
                 || original & (1u32 << row) != 0
                 || !(0..32).contains(&house)
                 || seen_houses & (1u32 << house) != 0
@@ -114,11 +117,27 @@ impl StartupAgreement {
             fps,
             send_rate: frame_send_rate.get() as u8,
             world_hash,
-            build: digest64(version.as_bytes()),
-            rules: digest64(rules_digest.as_bytes()),
+            build: build_part(version),
+            rules: rules_part(rules_digest),
             files: file_inputs,
+            automation: None,
         })
     }
+
+    /// Explicit identical opt-in by all original participants. The existing
+    /// startup HELLO/READY bytes certify this policy, not a unilateral host
+    /// flag. A reduced loading roster may not enable automation.
+    pub fn with_automation(mut self, policy: AutomationPolicy) -> Result<Self, StartupError> {
+        if !policy.valid() || self.houses.len() < 2
+            || self.active.count_ones() as usize != self.houses.len()
+            || self.row_for_house(policy.sender) != Some(policy.authority_row) {
+            return Err(StartupError::InvalidAdmission);
+        }
+        self.automation = Some(policy);
+        Ok(self)
+    }
+
+    pub fn automation(&self) -> Option<AutomationPolicy> { self.automation }
 
     pub(super) fn original_houses(&self) -> usize {
         self.houses.len()
@@ -185,8 +204,28 @@ impl StartupAgreement {
         bytes.extend(self.build.to_le_bytes());
         bytes.extend(self.rules.to_le_bytes());
         bytes.extend(self.files.to_le_bytes());
+        if let Some(policy) = self.automation { policy.append_identity(&mut bytes); }
         bytes
     }
+}
+
+/// The start's `build` part for the multiplayer `version`
+/// (`app::network_build_version`). A launcher's start probe reports it too
+/// (`app::start_probe`), so a room compares what the start certifies.
+pub fn build_part(version: &str) -> u64 {
+    digest64(version.as_bytes())
+}
+
+/// The start's `rules` part for the rules a match plays
+/// (`shell_network_setup::agreement::start_rules`), as [`build_part`].
+pub fn rules_part(rules_digest: &str) -> u64 {
+    digest64(rules_digest.as_bytes())
+}
+
+/// A start part as the lobby reads it (`start_hash` in
+/// docs/en/lobby-protocol.md, a start probe's report): 16 hex digits.
+pub fn part_hex(part: u64) -> String {
+    format!("{part:016x}")
 }
 
 fn digest64(bytes: &[u8]) -> u64 {
@@ -253,6 +292,7 @@ impl StartupHandshake {
         })
     }
 
+    pub(super) fn automation(&self) -> Option<AutomationPolicy> { self.agreement.automation() }
     pub(super) fn pending(&self) -> bool {
         self.phase == Phase::Pending
     }

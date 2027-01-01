@@ -4,141 +4,79 @@ use super::*;
 use crate::assets::asset_manager::MediaArchiveMode;
 use crate::util::save_codec;
 
+#[test]
+fn occupied_house_keeps_its_civilian_colours_on_a_fresh_atlas() {
+    use crate::sim::game_entity_state::GameEntity;
+    use crate::sim::intern::{test_intern, test_interner};
+
+    let mut world = crate::sim::entity_store::EntityStore::new();
+    let mut house = GameEntity::test_default(1, "HOUSE", "Neutral", 5, 5);
+    house.set_category_for_test(EntityCategory::Structure);
+    house.set_is_voxel_for_test(false);
+    house
+        .passenger_role_mut()
+        .set_occupants_for_test(vec![2], 0);
+    world.insert(house);
+    world.change_owner(1, test_intern("Russians"));
+    let colors = HouseColorMap::from([
+        ("Neutral".into(), HouseColorIndex(1)),
+        ("Russians".into(), HouseColorIndex(2)),
+    ]);
+    let interner = test_interner();
+    let pairs = object_pairs(&world, &colors, &[], Some(&interner)).collect::<Vec<_>>();
+    assert_eq!(
+        pairs,
+        [("HOUSE", HouseColorIndex(2)), ("HOUSE", HouseColorIndex(1))]
+    );
+}
+
+#[test]
+fn static_preview_keeps_animation_timing_and_live_shadow_frames() {
+    let mut needed = HashSet::new();
+    let mut counts = HashMap::new();
+    for (name, live) in [("unused", false), ("live", true)] {
+        register_effect_anim_frames(
+            live.then_some(&mut needed),
+            &mut counts,
+            name,
+            8,
+            false,
+            true,
+            ShpPaletteContext::GlobalAnim,
+        );
+        assert_eq!(counts[&name.to_ascii_uppercase()], 4);
+    }
+    assert_eq!(needed.len(), 8);
+    for frame in 0..8 {
+        assert!(needed.contains(&ShpSpriteKey {
+            type_id: "live".into(),
+            frame,
+            facing: 0,
+            palette_context: ShpPaletteContext::GlobalAnim,
+            house_color: HouseColorIndex(0),
+        }));
+    }
+}
+
 /// Whether `atlas` covers every live anim's colour remap, asked as the atlas
 /// check asks it of the anims whose look changed.
 fn atlas_covers_anim_remaps(
     atlas: Option<&SpriteAtlas>,
-    sim: &crate::sim::world::Simulation,
+    sim: &crate::sim_runtime::world::Simulation,
     colors: &HouseColorMap,
 ) -> bool {
     let anims: Vec<_> = sim.anims().map(|(_, anim)| anim).collect();
     atlas_covers_changes(
         atlas,
         &[],
+        sim.has_any_miner(),
         &anims,
         std::iter::empty(),
         sim.interner(),
+        sim.session().current_house(),
         None,
         colors,
     )
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; asynchronous loading uploads"]
-fn loading_job_publishes_the_same_index_pages_after_gpu_retirement() {
-    let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-    let batch = BatchRenderer::new_with_device(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    );
-    let bytes: SharedBytes =
-        std::sync::Arc::<[u8]>::from(raw_shp(&[([3, 2], 7), ([2, 5], 11)])).into();
-    let palette = Palette::from_rgb(|i| [i, i, i]);
-    let prepare = || {
-        let keys = (0..2)
-            .map(|frame| {
-                let mut key = make_shp_key("PENDING", 0);
-                key.frame = frame;
-                ShpRasterKey {
-                    key,
-                    source: 0,
-                    palette: 0,
-                    infantry: false,
-                    required: false,
-                }
-            })
-            .collect();
-        let work = ShpRasterWork {
-            keys,
-            sources: vec![Some(ShpRasterSource::Found(FoundShp {
-                data: bytes.clone(),
-                name: "PENDING.SHP".into(),
-                draw_offsets: (0, 0),
-            }))],
-            render_palettes: vec![palette.clone()],
-            rows: ShpPalettes::default(),
-            harvest_overlay: None,
-            max_rows: gpu.device.limits().max_texture_dimension_2d,
-        };
-        PreparedSpriteAtlas::Raster(work, empty_upload(true))
-    };
-    let expected = prepare()
-        .finish(&gpu.device, &gpu.queue, &batch)
-        .unwrap()
-        .unwrap();
-    let mut pending = prepare()
-        .start_loading(&gpu.device, &gpu.queue, &batch)
-        .unwrap();
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    let actual = loop {
-        if let std::task::Poll::Ready(atlas) = pending.poll(&gpu.device, &gpu.queue).unwrap() {
-            break atlas.unwrap();
-        }
-        assert!(Instant::now() < deadline, "loading band did not retire");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    };
-    assert_eq!(actual.sprite_count(), expected.sprite_count());
-    assert_eq!(actual.page_count(), expected.page_count());
-    for (actual, expected) in actual.pages.iter().zip(&expected.pages) {
-        let size = [actual.texture.width, actual.texture.height];
-        assert_eq!(size, [expected.texture.width, expected.texture.height]);
-        assert_eq!(
-            gpu.read_uint_texels(&actual.texture.view, [0, 0], size),
-            gpu.read_uint_texels(&expected.texture.view, [0, 0], size)
-        );
-    }
-}
-
-/// An upload with no bookkeeping of its own; `initial` for a map-load build.
-fn empty_upload(initial: bool) -> ShpAtlasUpload {
-    ShpAtlasUpload {
-        started: Instant::now(),
-        initial,
-        registered_effects: EffectRegistry::default(),
-        make_frame_counts: HashMap::new(),
-        active_anim_frame_counts: HashMap::new(),
-        object_shp_frame_counts: HashMap::new(),
-        building_type_bounds: HashMap::new(),
-        shp_files: HashMap::new(),
-        projectile_files: HashMap::new(),
-        new_objects: HashSet::new(),
-        new_remaps: HashSet::new(),
-        load_harvest_overlay: false,
-    }
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; atlas growth publishing"]
-fn a_growth_that_changes_no_atlas_is_not_published() {
-    let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-    let batch = BatchRenderer::new_with_device(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    );
-    // A live refresh whose required frame has no source is abandoned.
-    let work = ShpRasterWork {
-        keys: vec![ShpRasterKey {
-            key: make_shp_key("MISSING", 0),
-            source: 0,
-            palette: 0,
-            infantry: false,
-            required: true,
-        }],
-        sources: vec![None],
-        render_palettes: vec![Palette::from_rgb(|i| [i, i, i])],
-        rows: ShpPalettes::default(),
-        harvest_overlay: None,
-        max_rows: gpu.device.limits().max_texture_dimension_2d,
-    };
-    let mut growth = crate::render::entity_atlas_growth::EntityAtlasGrowth::default();
-    growth.grow_sprites_for_test(work, empty_upload(false));
-    // Captures publish waiting and restart growths after each publish, so a
-    // growth that changed nothing must not count or it restarts for ever.
-    assert!(!growth.publish(&gpu.device, &gpu.queue, &batch, &mut None, true));
-    assert_eq!(growth.published(), 0);
-    assert!(!growth.running());
 }
 
 struct StoredFrameTestDirectory(std::path::PathBuf);
@@ -155,198 +93,11 @@ impl StoredFrameTestDirectory {
         std::fs::create_dir(&path).expect("create SHP loader fixture directory");
         Self(path)
     }
-
-    fn write_raw_and_rle_frames(&self, name: &str, canvas: [u16; 2], frame: [u16; 4]) {
-        let [x, y, width, height] = frame;
-        let mut pixels = vec![0; usize::from(width) * usize::from(height)];
-        // Keep transparent margins inside the stored frame: its dimensions
-        // must come from the SHP header, not a new alpha-tight bounding box.
-        pixels[usize::from(width) + 2] = 1;
-        pixels[usize::from(height - 2) * usize::from(width) + usize::from(width - 3)] = 2;
-        let mut rle = Vec::new();
-        for row in pixels.chunks_exact(usize::from(width)) {
-            let mut encoded = Vec::new();
-            for &index in row {
-                if index == 0 {
-                    encoded.extend_from_slice(&[0, 1]);
-                } else {
-                    encoded.push(index);
-                }
-            }
-            rle.extend_from_slice(&((encoded.len() + 2) as u16).to_le_bytes());
-            rle.extend_from_slice(&encoded);
-        }
-
-        let mut bytes = Vec::new();
-        for value in [0, canvas[0], canvas[1], 2] {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        let mut offset = 8 + 2 * 24;
-        for (format, payload) in [(1u8, &pixels), (3u8, &rle)] {
-            let mut header = [0; 24];
-            for (slot, value) in [x, y, width, height].into_iter().enumerate() {
-                header[slot * 2..slot * 2 + 2].copy_from_slice(&value.to_le_bytes());
-            }
-            header[8] = format;
-            header[20..24].copy_from_slice(&(offset as u32).to_le_bytes());
-            bytes.extend_from_slice(&header);
-            offset += payload.len();
-        }
-        bytes.extend_from_slice(&pixels);
-        bytes.extend_from_slice(&rle);
-        std::fs::write(self.0.join(name), bytes).expect("write raw/RLE SHP loader fixture");
-    }
 }
 
 impl Drop for StoredFrameTestDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-#[test]
-fn shelf_work_keeps_selected_source_after_asset_lease_is_returned() {
-    let directory = StoredFrameTestDirectory::new();
-    directory.write_raw_and_rle_frames("PENDING.SHP", [8, 8], [0, 0, 8, 8]);
-    let sprites = {
-        let assets = AssetManager::from_loose_root_for_test(&directory.0);
-        let palette = Palette::from_rgb(|i| [i, i, i]);
-        (0..2)
-            .map(|frame| {
-                let mut key = make_shp_key("PENDING", 0);
-                key.frame = frame;
-                render_shp_sprite(
-                    &assets,
-                    &palette,
-                    false,
-                    &key,
-                    "tem",
-                    "TEMPERATE",
-                    None,
-                    None,
-                )
-                .unwrap()
-                .0
-            })
-            .collect::<Vec<_>>()
-    };
-    // The two logical sprites pin one selected file, not two copied files.
-    assert_eq!(sprites[0].shp.as_ptr(), sprites[1].shp.as_ptr());
-    let work = ShpUploadBands::new(
-        std::sync::Arc::<[RenderedShpSprite]>::from(sprites),
-        vec![(0, [0, 0]), (1, [0, 8])],
-        8,
-        64,
-    );
-    let bands = std::thread::spawn(move || work.collect::<Vec<_>>())
-        .join()
-        .unwrap();
-    assert_eq!(bands.len(), 2);
-    assert_eq!((bands[0].0, bands[0].1), ([0, 0], [8, 8]));
-    assert_eq!((bands[1].0, bands[1].1), ([0, 8], [8, 8]));
-    assert_eq!(bands[0].2, bands[1].2, "raw and RLE source frames agree");
-    assert_eq!((bands[0].2[10], bands[0].2[53]), (1, 2));
-}
-
-#[test]
-fn loader_uses_stored_shp_rect_for_depth_but_retains_logical_canvas_for_picking() {
-    // Retail-shaped headers: GI canvas 78x66, stored frame (32,7,13,29);
-    // building canvas 284x226, stored frame (37,74,212,148). Payloads are
-    // synthetic markers, so this is loader regression coverage, not a retail
-    // visual parity claim. CC_Draw_Shape 0x4AED70 centers the logical canvas
-    // and then adds the stored frame origin before handing it to the blitter.
-    let directory = StoredFrameTestDirectory::new();
-    directory.write_raw_and_rle_frames("DEPTHGI.SHP", [78, 66], [32, 7, 13, 29]);
-    directory.write_raw_and_rle_frames("DEPTHBUILDING.SHP", [284, 226], [37, 74, 212, 148]);
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let mut palette_bytes = [0; 768];
-    palette_bytes[3..6].copy_from_slice(&[4, 8, 12]);
-    palette_bytes[6..9].copy_from_slice(&[14, 18, 22]);
-    let palette = Palette::from_bytes(&palette_bytes).expect("fixture palette");
-
-    for (name, size, offset, canvas, first_marker, last_marker) in [
-        (
-            "DEPTHGI",
-            [13, 29],
-            [-7.0, -26.0],
-            [-39.0, -33.0, 78.0, 66.0],
-            [-5.0, -25.0],
-            [3.0, 1.0],
-        ),
-        (
-            "DEPTHBUILDING",
-            [212, 148],
-            [-105.0, -39.0],
-            [-142.0, -113.0, 284.0, 226.0],
-            [-103.0, -38.0],
-            [104.0, 107.0],
-        ),
-    ] {
-        let mut raw_rgba = None;
-        for frame in 0..2 {
-            let key = ShpSpriteKey {
-                palette_context: crate::render::sprite_atlas::ShpPaletteContext::Legacy,
-                type_id: name.into(),
-                facing: 0,
-                frame,
-                house_color: crate::rules::house_colors::NO_REMAP,
-            };
-            let (rendered, rendered_rgba) = render_shp_sprite(
-                &assets,
-                &palette,
-                true,
-                &key,
-                "tem",
-                "TEMPERATE",
-                None,
-                None,
-            )
-            .expect("actual loose-asset SHP loader must accept fixture");
-            assert_eq!(
-                [rendered.width, rendered.height],
-                size,
-                "{name} frame {frame}"
-            );
-            assert_eq!([rendered.offset_x, rendered.offset_y], offset);
-            assert_eq!(
-                rendered.canvas_rect, canvas,
-                "preserve logical picking/sort rect"
-            );
-            assert_eq!(rendered.extended, frame == 1, "dispatch from format bit 1");
-            assert_eq!(rendered_rgba.len(), (size[0] * size[1] * 4) as usize);
-            let colored: Vec<_> = rendered_rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-                .filter(|(_, rgba)| rgba[3] != 0)
-                .map(|(index, rgba)| {
-                    (
-                        [
-                            rendered.offset_x + (index as u32 % rendered.width) as f32,
-                            rendered.offset_y + (index as u32 / rendered.width) as f32,
-                        ],
-                        rgba.to_vec(),
-                    )
-                })
-                .collect();
-            assert_eq!(
-                colored,
-                vec![
-                    (first_marker, vec![16, 32, 48, 255]),
-                    (last_marker, vec![56, 72, 88, 255]),
-                ],
-                "stored-frame upload must preserve former canvas-relative color placement"
-            );
-            if let Some(raw) = &raw_rgba {
-                assert_eq!(
-                    &rendered_rgba, raw,
-                    "raw format 1 and RLE format 3 must agree"
-                );
-            } else {
-                raw_rgba = Some(rendered_rgba);
-            }
-        }
     }
 }
 
@@ -360,66 +111,6 @@ fn make_shp_key(type_id: &str, facing: u8) -> ShpSpriteKey {
     }
 }
 
-/// A map-load raster whose required cell-drawer frame has no source is the
-/// load's error, which names the animation.
-#[test]
-fn a_map_load_raster_missing_a_required_frame_is_an_error() {
-    let work = ShpRasterWork {
-        keys: vec![ShpRasterKey {
-            key: make_shp_key("MISSING", 0),
-            source: 0,
-            palette: 0,
-            infantry: false,
-            required: true,
-        }],
-        sources: vec![None],
-        render_palettes: vec![Palette::from_rgb(|i| [i, i, i])],
-        rows: ShpPalettes::default(),
-        harvest_overlay: None,
-        max_rows: 8192,
-    };
-    let failure = empty_upload(true)
-        .drawn(work.render())
-        .err()
-        .expect("a missing required frame abandons the build");
-    assert!(failure.contains("[MISSING]"), "{failure}");
-}
-
-/// A map-load build whose map binds a terrain animation with no SHP is
-/// abandoned with a message, before any GPU work.
-#[test]
-fn a_map_load_build_missing_a_cell_drawer_shp_is_abandoned() {
-    let ini = crate::rules::ini_parser::IniFile::from_str("[General]\nDamageFireTypes=\n");
-    let mut rules = RuleSet::from_ini(&ini).expect("rules");
-    let directory = StoredFrameTestDirectory::new();
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let mut art = ArtRegistry::from_ini(&ini);
-    art.bind_scheduler_anim_assets(&["NO_SHP_FALLS".into()], &assets, "TEM", "TEMPERATE");
-    rules.replace_art_registry_for_test(art);
-    let prepared = prepare_sprite_atlas(
-        8192,
-        &crate::sim::entity_store::EntityStore::new(),
-        &assets,
-        &Palette::from_rgb(|i| [i, i, i]),
-        "tem",
-        "TEMPERATE",
-        Some(&rules),
-        Some(rules.art()),
-        &HouseColorMap::new(),
-        &[],
-        &HashSet::new(),
-        &HashSet::from(["NO_SHP_FALLS".to_string()]),
-        &HashSet::new(),
-        None,
-        None,
-        None,
-    );
-    let PreparedSpriteAtlas::Abandoned(failure) = prepared else {
-        panic!("a map load with a missing cell-drawer SHP is abandoned");
-    };
-    assert!(failure.contains("[NO_SHP_FALLS]"), "{failure}");
-}
-
 /// One placed object of `type_id` owned by "Americans", and the interner
 /// that resolves it.
 fn one_object_world(
@@ -430,7 +121,7 @@ fn one_object_world(
     crate::sim::intern::StringInterner,
 ) {
     let mut entity =
-        crate::sim::game_entity::GameEntity::test_default(1, type_id, "Americans", 5, 5);
+        crate::sim::game_entity_state::GameEntity::test_default(1, type_id, "Americans", 5, 5);
     entity.set_category_for_test(category);
     entity.set_is_voxel_for_test(false);
     let mut store = crate::sim::entity_store::EntityStore::new();
@@ -439,6 +130,7 @@ fn one_object_world(
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_shp_vehicle_keys_include_the_native_embedded_shadow_half() {
     let Some(battle) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("C3Y03MD.MAP")
     else {
@@ -462,6 +154,7 @@ fn retail_shp_vehicle_keys_include_the_native_embedded_shadow_half() {
         let sources = insert_new_object_keys(
             &mut needed,
             &pairs,
+            &HashSet::new(),
             &world,
             Some(&interner),
             &assets,
@@ -469,6 +162,7 @@ fn retail_shp_vehicle_keys_include_the_native_embedded_shadow_half() {
             "TEMPERATE",
             Some(&rules),
             Some(rules.art()),
+            None,
         );
         let source = sources
             .get(&(ShpImageKind::Object, type_id.to_owned()))
@@ -526,152 +220,6 @@ fn retail_shp_vehicle_keys_include_the_native_embedded_shadow_half() {
             }
         }
     }
-}
-
-#[test]
-fn a_turreted_shp_unit_registers_the_turret_frames_after_its_body_blocks() {
-    let directory = StoredFrameTestDirectory::new();
-    // Two walk frames over eight facings (0..15), then the thirty-two turret
-    // heading frames (16..47), then the embedded shadow half repeats it all.
-    std::fs::write(
-        directory.0.join("SHPWALKER.SHP"),
-        raw_shp(&[([2, 2], 1); 96]),
-    )
-    .expect("write the walker body");
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let art_ini = crate::rules::ini_parser::IniFile::from_str(
-        "[SHPWALKER]\nVoxel=no\nFacings=8\nWalkFrames=2\n\
-         [SHPPREFIX]\nVoxel=no\nFacings=8\nWalkFrames=2\n",
-    );
-    let art = ArtRegistry::from_ini(&art_ini);
-    let mut rules = crate::rules::ruleset::RuleSet::from_ini_with_fixed_art_for_test(
-        &crate::rules::ini_parser::IniFile::from_str(
-            "[VehicleTypes]\n0=SHPWALKER\n1=SHPPREFIX\n\n\
-             [SHPWALKER]\nTurret=yes\n\n[SHPPREFIX]\nTurret=no\n",
-        ),
-        &art_ini,
-    )
-    .expect("rules");
-    rules.install_art_data(art);
-    assert_eq!(
-        rules
-            .animation_sequence("SHPWALKER")
-            .and_then(|set| set.shp_vehicle_turret())
-            .map(|turret| turret.start_frame),
-        Some(16),
-        "the turret block follows the two-by-eight walk block"
-    );
-    let color = HouseColorIndex(2);
-    for (type_id, draws_turret) in [("SHPWALKER", true), ("SHPPREFIX", false)] {
-        let (world, interner) = one_object_world(type_id, EntityCategory::Unit);
-        let pairs: HashSet<(String, HouseColorIndex)> =
-            std::iter::once((type_id.to_string(), color)).collect();
-        let mut needed = HashSet::new();
-        insert_new_object_keys(
-            &mut needed,
-            &pairs,
-            &world,
-            Some(&interner),
-            &assets,
-            "tem",
-            "TEMPERATE",
-            Some(&rules),
-            Some(rules.art()),
-        );
-        for frame in 0..48u16 {
-            let key = ShpSpriteKey {
-                palette_context: ShpPaletteContext::Legacy,
-                type_id: type_id.into(),
-                facing: 0,
-                frame,
-                house_color: color,
-            };
-            if draws_turret || frame < 16 {
-                assert!(needed.contains(&key), "{type_id} is missing frame {frame}");
-            } else {
-                assert!(
-                    !needed.contains(&key),
-                    "{type_id} drew turret frame {frame} without Turret=yes"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn deploy_targets_get_the_same_keys_as_placed_structures() {
-    let directory = StoredFrameTestDirectory::new();
-    directory.write_raw_and_rle_frames("BOUNDGI.SHP", [8, 8], [0, 0, 6, 4]);
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let art_ini = crate::rules::ini_parser::IniFile::from_str(
-        "[BOUNDGI]\nSequence=AtlasControl\n[AtlasControl]\nReady=0,1,0\nWalk=1,1,0\n",
-    );
-    let art = ArtRegistry::from_ini(&art_ini);
-    let mut rules = crate::rules::ruleset::RuleSet::from_ini_with_fixed_art_for_test(
-        &crate::rules::ini_parser::IniFile::from_str(
-            "[BuildingTypes]\n0=CAHOSP\n1=GACNST\n[InfantryTypes]\n0=E1\n\n\
-             [CAHOSP]\nCanBeOccupied=yes\n\n[GACNST]\nStrength=1000\n\n\
-             [E1]\nImage=BOUNDGI\n",
-        ),
-        &art_ini,
-    )
-    .expect("rules");
-    // Fixed ART supplies native processed reader inputs; the runtime metadata
-    // registry is installed separately, as in production map loading.
-    rules.install_art_data(art.clone());
-    assert_eq!(
-        rules
-            .animation_sequence("E1")
-            .unwrap()
-            .infantry_action(3)
-            .unwrap()
-            .start_frame,
-        1,
-        "fixture Walk record is bound before key preparation"
-    );
-    // Only an infantryman is placed; the two buildings arrive as deploy
-    // targets, which have no placed object to take a category from.
-    let (world, interner) = one_object_world("E1", EntityCategory::Infantry);
-    let color = HouseColorIndex(2);
-    let pairs: HashSet<(String, HouseColorIndex)> = ["E1", "CAHOSP", "GACNST"]
-        .into_iter()
-        .map(|type_id| (type_id.to_string(), color))
-        .collect();
-    let mut needed = HashSet::new();
-    insert_new_object_keys(
-        &mut needed,
-        &pairs,
-        &world,
-        Some(&interner),
-        &assets,
-        "tem",
-        "TEMPERATE",
-        Some(&rules),
-        Some(&art),
-    );
-
-    let frames = |type_id: &str| -> HashSet<u16> {
-        needed
-            .iter()
-            .filter(|key| key.type_id == type_id && key.house_color == color)
-            .map(|key| key.frame)
-            .collect()
-    };
-    assert_eq!(
-        frames("CAHOSP"),
-        HashSet::from([0, 1, 2, 3]),
-        "occupancy frame swap"
-    );
-    assert_eq!(
-        frames("GACNST"),
-        HashSet::from([0, 1]),
-        "native healthy and damaged completed structure bodies"
-    );
-    assert_eq!(
-        frames("E1"),
-        HashSet::from([0, 1]),
-        "the Infantry records are bounded by the selected SHP"
-    );
 }
 
 #[test]
@@ -777,6 +325,7 @@ fn retail_gapowr_atlas_registers_native_embedded_shadow_frames() {
         &gpu.queue,
         &batch,
         scenario.runtime.simulation.entities(),
+        false,
         &assets,
         &theater.unit_palette,
         theater.extension,
@@ -832,23 +381,6 @@ fn retail_gapowr_atlas_registers_native_embedded_shadow_frames() {
     ));
 }
 
-fn building_body_atlas_rules(art_text: &str) -> RuleSet {
-    use crate::rules::ini_parser::IniFile;
-    let art_ini = IniFile::from_str(art_text);
-    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
-        &IniFile::from_str(
-            "[BuildingTypes]\n0=YAYARD\n1=BODYALIAS\n2=XAFOO\n\
-             [YAYARD]\nStrength=1500\n[BODYALIAS]\nImage=BODYART\n\
-             [XAFOO]\nStrength=100\n[VehicleTypes]\n0=YAMOBILE\n\
-             [YAMOBILE]\nImage=YAYARD\nStrength=100\n",
-        ),
-        &art_ini,
-    )
-    .expect("building body rules");
-    rules.install_art_data(ArtRegistry::from_ini(&art_ini));
-    rules
-}
-
 #[test]
 fn registered_underscore_building_requests_make_frames_from_buildup_asset() {
     use crate::rules::ini_parser::IniFile;
@@ -878,7 +410,7 @@ fn registered_underscore_building_requests_make_frames_from_buildup_asset() {
 
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    let root = crate::test_fixture::checkout_root().join("target");
     std::fs::create_dir_all(&root).expect("create workspace SHP fixture root");
     let directory = StoredFrameTestDirectory(root.join(format!(
         "gagate-make-{}-{}",
@@ -893,7 +425,7 @@ fn registered_underscore_building_requests_make_frames_from_buildup_asset() {
     let colors = HouseColorMap::from([("Americans".to_string(), HouseColorIndex(2))]);
     let (mut world, _) = one_object_world("GAGATE_A", EntityCategory::Structure);
     let mut vehicle =
-        crate::sim::game_entity::GameEntity::test_default(2, "YAMOBILE", "Americans", 6, 5);
+        crate::sim::game_entity_state::GameEntity::test_default(2, "YAMOBILE", "Americans", 6, 5);
     vehicle.set_category_for_test(EntityCategory::Unit);
     vehicle.set_is_voxel_for_test(false);
     world.insert(vehicle);
@@ -916,6 +448,7 @@ fn registered_underscore_building_requests_make_frames_from_buildup_asset() {
         Some(&rules),
         rules.art(),
         "TEMPERATE",
+        None,
     );
 
     assert_eq!(make_frame_counts.get("GAGATE_A_MAKE"), Some(&10));
@@ -980,6 +513,7 @@ fn gate_structure_keys_cover_every_stage_and_damaged_stage_frame() {
     let sources = insert_new_object_keys(
         &mut needed,
         &pairs,
+        &HashSet::new(),
         &world,
         Some(&interner),
         &assets,
@@ -987,6 +521,7 @@ fn gate_structure_keys_cover_every_stage_and_damaged_stage_frame() {
         "TEMPERATE",
         Some(&rules),
         Some(rules.art()),
+        None,
     );
     assert_eq!(
         sources[&(ShpImageKind::Object, "GAGATE_A".to_owned())]
@@ -1012,48 +547,37 @@ fn gate_structure_keys_cover_every_stage_and_damaged_stage_frame() {
     assert_eq!(frames, expected);
 }
 
-/// Unit73C6AD..73C6D3: a still SHP Unit with a running death count draws
-/// StartDeathFrame plus the count over DeathFrameRate, held on the last of
-/// DeathFrames; a moving one keeps walking. The atlas holds the death images
-/// its SHP has (`DTH.SHP` here ends at frame 41).
+/// Ares BuildingClass_GetStaticImageFrame (100149E0, hook 0x43EFB3): a
+/// `Firestorm.Wall` body draws its connection frame (UpdateFirewall
+/// 10013280), so the atlas holds each one its SHP has, with its shadow. With
+/// only frames 0/1 a section joined to its neighbours drew nothing.
 #[test]
-fn a_counting_shp_unit_draws_death_frames_the_atlas_holds() {
+fn an_ares_firestorm_wall_body_holds_every_connection_frame_its_shp_has() {
     use crate::rules::ini_parser::IniFile;
 
-    let art_ini = IniFile::from_str(
-        "[DTH]\nWalkFrames=6\nDeathFrames=3\nDeathFrameRate=2\nStartDeathFrame=40\n",
-    );
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let art_ini = IniFile::from_str("[FSWALL]\nFoundation=1x1\n");
     let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
-        &IniFile::from_str("[VehicleTypes]\n0=DTH\n[DTH]\nStrength=100\n"),
+        &IniFile::from_str(
+            "[BuildingTypes]\n0=FSWALL\n[FSWALL]\nStrength=300\nFirestorm.Wall=yes\n",
+        ),
         &art_ini,
     )
-    .expect("death frame rules");
+    .expect("firestorm wall rules");
     rules.install_art_data(ArtRegistry::from_ini(&art_ini));
-    let set = rules.animation_sequence("DTH").expect("SHP unit layout");
-    let frame = |death, moving| {
-        crate::sim::animation::resolve_shp_vehicle_body_frame(
-            set,
-            crate::sim::animation::shp_vehicle_facing_slot(8, 0, false, false),
-            4,
-            -1,
-            death,
-            moving,
-            true,
-        )
-    };
-    assert_eq!(frame(3, false), Some(41));
-    assert_eq!(frame(9, false), Some(42), "held on the last death frame");
-    assert_eq!(frame(3, true), frame(-1, true), "a moving body walks");
 
+    // 32 physical frames: the 16 unpowered bodies, then their shadows.
     let directory = StoredFrameTestDirectory::new();
-    let frames: Vec<_> = (0..42).map(|frame| ([2, 2], (frame + 1) as u8)).collect();
-    std::fs::write(directory.0.join("DTH.SHP"), raw_shp(&frames)).expect("write DTH.SHP");
+    let frames: Vec<_> = (0..32).map(|frame| ([2, 2], (frame + 1) as u8)).collect();
+    std::fs::write(directory.0.join("FSWALL.SHP"), raw_shp(&frames)).expect("write FSWALL.SHP");
     let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let (world, interner) = one_object_world("DTH", EntityCategory::Unit);
+    let (world, interner) = one_object_world("FSWALL", EntityCategory::Structure);
+    let color = HouseColorIndex(2);
     let mut needed = HashSet::new();
     insert_new_object_keys(
         &mut needed,
-        &HashSet::from([("DTH".to_string(), HouseColorIndex(2))]),
+        &HashSet::from([("FSWALL".to_string(), color)]),
+        &HashSet::new(),
         &world,
         Some(&interner),
         &assets,
@@ -1061,425 +585,17 @@ fn a_counting_shp_unit_draws_death_frames_the_atlas_holds() {
         "TEMPERATE",
         Some(&rules),
         Some(rules.art()),
-    );
-    let has = |frame| {
-        needed
-            .iter()
-            .any(|key| key.type_id == "DTH" && key.frame == frame)
-    };
-    assert!(
-        has(40) && has(41) && !has(42),
-        "the death images DTH.SHP holds"
-    );
-}
-
-/// BuildingType45F230's final image pass, after the base ObjectType load.
-/// Stock YAYARD omits NewTheater: the original requests YTYARD.SHP, then
-/// YGYARD.SHP. A plain-name file or a different extension is not a third try.
-#[test]
-fn building_body_without_new_theater_uses_theater_then_generic() {
-    let rules = building_body_atlas_rules("[YAYARD]\nImage=YAYARD\nFoundation=4x4\n");
-    assert!(!rules.art().get("YAYARD").unwrap().new_theater);
-    for (files, expected) in [
-        (
-            vec!["YTYARD.SHP", "YGYARD.SHP", "YAYARD.SHP"],
-            Some("YTYARD.SHP"),
-        ),
-        (vec!["YGYARD.SHP", "YAYARD.SHP"], Some("YGYARD.SHP")),
-        (vec!["YAYARD.SHP", "YGYARD.TEM"], None),
-    ] {
-        let directory = StoredFrameTestDirectory::new();
-        for name in files {
-            directory.write_raw_and_rle_frames(name, [304, 236], [90, 98, 98, 108]);
-        }
-        let assets = AssetManager::from_loose_root_for_test(&directory.0);
-        let source = load_shp_source(
-            &assets,
-            "YAYARD",
-            None,
-            "tem",
-            "TEMPERATE",
-            Some(&rules),
-            Some(rules.art()),
-            ShpImageKind::Object,
-        );
-        assert_eq!(source.as_ref().map(|s| s.found_name.as_str()), expected);
-    }
-}
-
-/// BuildingTypeClass::LoadVisualAssets @ 0x0045F856..0x0045F922 loads
-/// BibShape with the theater lookup even without a separate ART section.
-#[test]
-fn retail_yuri_factory_bib_uses_theater_then_generic() {
-    let Some(art_ini) = crate::rules::retail_ini_fixture::retail_ini("artmd.ini") else {
-        return;
-    };
-    let art = ArtRegistry::from_ini(&art_ini);
-    let bib = art.get("YAWEAP").unwrap().bib_shape.as_deref().unwrap();
-    assert_eq!(bib, "YAWEAPBB");
-    assert!(art.get(bib).is_none());
-    let directory = StoredFrameTestDirectory::new();
-    for name in ["YTWEAPBB.SHP", "YGWEAPBB.SHP", "YAWEAPBB.SHP"] {
-        directory.write_raw_and_rle_frames(name, [272, 242], [130, 160, 70, 40]);
-    }
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    for (theater, expected) in [
-        ("TEMPERATE", "YTWEAPBB.SHP"),
-        ("URBAN", "YGWEAPBB.SHP"),
-        ("SNOW", "YAWEAPBB.SHP"),
-    ] {
-        let source = load_shp_source(
-            &assets,
-            bib,
-            None,
-            "tem",
-            theater,
-            None,
-            Some(&art),
-            ShpImageKind::Object,
-        )
-        .expect("a declared bib loads without its own ART entry");
-        assert_eq!(source.found_name, expected);
-    }
-}
-
-#[test]
-fn building_body_lookup_uses_rules_image_theater_before_redirect() {
-    let rules = building_body_atlas_rules(
-        "[BODYART]\nImage=YABODY\nTheater=no\nNewTheater=no\n\
-         [YABODY]\nTheater=yes\n",
-    );
-    for (files, expected) in [
-        (
-            vec!["YTBODY.SHP", "YGBODY.SHP", "YTBODY.TEM", "YABODY.SHP"],
-            Some("YTBODY.SHP"),
-        ),
-        (vec!["YGBODY.SHP", "YTBODY.TEM"], Some("YGBODY.SHP")),
-        (vec!["YTBODY.TEM", "YGBODY.TEM", "YABODY.SHP"], None),
-    ] {
-        let directory = StoredFrameTestDirectory::new();
-        for name in files {
-            directory.write_raw_and_rle_frames(name, [20, 10], [2, 1, 6, 4]);
-        }
-        let assets = AssetManager::from_loose_root_for_test(&directory.0);
-        let source = load_shp_source(
-            &assets,
-            "BODYALIAS",
-            None,
-            "tem",
-            "TEMPERATE",
-            Some(&rules),
-            Some(rules.art()),
-            ShpImageKind::Object,
-        );
-        assert_eq!(source.as_ref().map(|s| s.found_name.as_str()), expected);
-    }
-}
-
-#[test]
-fn building_body_lookup_respects_name_pattern_category_and_bound_file() {
-    let rules = building_body_atlas_rules("[YAYARD]\n[XAFOO]\nNewTheater=yes\n");
-    let directory = StoredFrameTestDirectory::new();
-    for name in ["XAFOO.SHP", "XTFOO.SHP", "XGFOO.SHP", "YGYARD.SHP"] {
-        directory.write_raw_and_rle_frames(name, [20, 10], [2, 1, 6, 4]);
-    }
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let load = |name, file| {
-        load_shp_source(
-            &assets,
-            name,
-            file,
-            "tem",
-            "TEMPERATE",
-            Some(&rules),
-            Some(rules.art()),
-            ShpImageKind::Object,
-        )
-    };
-    assert_eq!(load("XAFOO", None).unwrap().found_name, "XAFOO.SHP");
-    // TechnoRead715820/715825 replaces the parent's generic G retry with
-    // one plain YAYARD.SHP load. Its miss clears the earlier YGYARD shape.
-    assert!(load("YAMOBILE", None).is_none());
-    assert_eq!(
-        load("YAYARD", Some("XAFOO.SHP")).unwrap().found_name,
-        "XAFOO.SHP",
-        "an already bound animation or buildup file keeps its source"
-    );
-}
-
-#[test]
-fn retail_yayard_body_resolves_without_new_theater() {
-    let Some(battle) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")
-    else {
-        return;
-    };
-    let rules = &battle.rules;
-    let (_, assets) = crate::rules::retail_ini_fixture::retail_assets()
-        .expect("Battle rules came from the explicit retail install");
-    assert!(!rules.art().get("YAYARD").unwrap().new_theater);
-    let source = load_shp_source(
-        &assets,
-        "YAYARD",
         None,
-        "tem",
-        "TEMPERATE",
-        Some(rules),
-        Some(rules.art()),
-        ShpImageKind::Object,
-    )
-    .expect("stock YAYARD body must load independently of its slot animations");
-    assert_eq!(source.found_name, "YGYARD.SHP");
-    assert_eq!([source.shp.width, source.shp.height], [304, 236]);
-    assert_eq!(source.shp.frames.len(), 6);
-    let frame = &source.shp.frames[0];
-    assert_eq!(
-        [
-            frame.frame_x,
-            frame.frame_y,
-            frame.frame_width,
-            frame.frame_height
-        ],
-        [90, 98, 98, 108]
     );
-    assert!(frame.pixels.iter().any(|&pixel| pixel != 0));
-}
-
-fn raw_infantry_atlas_rules(sequence_rows: &str) -> (RuleSet, ArtRegistry) {
-    use crate::rules::ini_parser::IniFile;
-    let art_ini = IniFile::from_str(&format!(
-        "[BOUNDGI]\nSequence=AtlasControl\n[AtlasControl]\nReady=0,1,0\n{sequence_rows}\n",
-    ));
-    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
-        &IniFile::from_str(
-            "[InfantryTypes]\n0=RAWGI\n[RAWGI]\nImage=BOUNDGI\n\
-             [VehicleTypes]\n0=LEGACY\n[LEGACY]\nImage=BOUNDGI\n",
-        ),
-        &art_ini,
-    )
-    .expect("fixed ART atlas rules");
-    let art = ArtRegistry::from_ini(&art_ini);
-    // Processing with fixed ART does not install RuleSet's metadata registry.
-    // Bind the same image/Sequence owner used by the source loader first.
-    rules.install_art_data(art.clone());
-    assert_eq!(
-        rules
-            .art()
-            .resolve_metadata_entry("RAWGI", "BOUNDGI")
-            .unwrap()
-            .sequence
-            .as_deref(),
-        Some("AtlasControl"),
-        "fixture metadata owns the selected Sequence name"
-    );
-    assert_eq!(
-        rules
-            .animation_sequence("RAWGI")
-            .unwrap()
-            .infantry_action(0)
-            .unwrap()
-            .frames_per_facing,
-        1,
-        "fixture Ready record is bound before key preparation"
-    );
-    (rules, art)
-}
-
-#[test]
-fn raw_infantry_atlas_keeps_guard_and_actions_without_sequence_kinds() {
-    // Original523D00 reads all42 records. Guard1, WetDie20/21, Tumble25 and
-    // Carry39 must not disappear through the generic SequenceKind projection.
-    // These marker SHPs validate production binding/key preparation, not pixels
-    // or the full native class sequence which selects these actions.
-    let directory = StoredFrameTestDirectory::new();
-    directory.write_raw_and_rle_frames("BOUNDGI.SHP", [8, 8], [0, 0, 6, 4]);
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let (world, interner) = one_object_world("RAWGI", EntityCategory::Infantry);
-    let colors = [HouseColorIndex(2), HouseColorIndex(5)];
-    let pairs = colors
-        .map(|color| ("RAWGI".to_string(), color))
-        .into_iter()
+    let frames: HashSet<u16> = needed
+        .iter()
+        .filter(|key| key.type_id == "FSWALL" && key.house_color == color)
+        .map(|key| key.frame)
         .collect();
-    for name in ["Guard", "WetDie1", "WetDie2", "Tumble", "Carry"] {
-        let (rules, art) = raw_infantry_atlas_rules(&format!("{name}=1,1,0"));
-        let mut needed = HashSet::new();
-        let sources = insert_new_object_keys(
-            &mut needed,
-            &pairs,
-            &world,
-            Some(&interner),
-            &assets,
-            "tem",
-            "TEMPERATE",
-            Some(&rules),
-            Some(&art),
-        );
-        assert_eq!(sources.len(), 1, "one decoded source for both colours");
-        let source = sources[&(ShpImageKind::Object, "RAWGI".to_owned())]
-            .as_ref()
-            .unwrap();
-        assert_eq!(source.found_name, "BOUNDGI.SHP", "rules Image binding");
-        assert_eq!(source.shp.frames.len(), 2);
-        for color in colors {
-            let frames: HashSet<_> = needed
-                .iter()
-                .filter(|key| key.type_id == "RAWGI" && key.house_color == color)
-                .map(|key| key.frame)
-                .collect();
-            assert_eq!(frames, HashSet::from([0, 1]), "{name}, {color:?}");
-        }
-    }
-}
-
-#[test]
-fn raw_infantry_atlas_bounds_signed_records_without_aliasing_indices() {
-    // These signed reader inputs exercise cache admission through the original
-    // record owner and the shared frame resolver. Native modulo/composition
-    // receipts live in anytown_damage/foot_missions; no second frame arithmetic
-    // implementation computes these test expectations.
-    let directory = StoredFrameTestDirectory::new();
-    directory.write_raw_and_rle_frames("BOUNDGI.SHP", [8, 8], [0, 0, 6, 4]);
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let (world, interner) = one_object_world("RAWGI", EntityCategory::Infantry);
-    let pairs = HashSet::from([("RAWGI".to_string(), HouseColorIndex(2))]);
-    for (row, expected) in [
-        ("Guard=65537,1,0", HashSet::from([0])),
-        ("Guard=-65535,1,0", HashSet::from([0])),
-        ("Guard=0,1,-65535", HashSet::from([0])),
-        ("Guard=0,1,65536", HashSet::from([0])),
-        ("Guard=-1,65537,-3", HashSet::from([0, 1])),
-        ("Guard=65537,2147483647,0", HashSet::from([0, 1])),
-        ("Guard=1,-2147483648,0", HashSet::from([0, 1])),
-    ] {
-        let (rules, art) = raw_infantry_atlas_rules(row);
-        let mut needed = HashSet::new();
-        let sources = insert_new_object_keys(
-            &mut needed,
-            &pairs,
-            &world,
-            Some(&interner),
-            &assets,
-            "tem",
-            "TEMPERATE",
-            Some(&rules),
-            Some(&art),
-        );
-        assert_eq!(
-            sources[&(ShpImageKind::Object, "RAWGI".to_owned())]
-                .as_ref()
-                .unwrap()
-                .shp
-                .frames
-                .len(),
-            2
-        );
-        assert_eq!(
-            infantry_asset_frames(
-                rules
-                    .animation_sequence("RAWGI")
-                    .unwrap()
-                    .infantry_actions()
-                    .unwrap(),
-                2,
-            )
-            .into_iter()
-            .collect::<HashSet<_>>(),
-            expected,
-            "{row}: signed records still select the same body frames"
-        );
-        let frames: HashSet<_> = needed.iter().map(|key| key.frame).collect();
-        assert_eq!(
-            frames,
-            HashSet::from([0, 1]),
-            "{row}: body and shadow residency"
-        );
-        assert!(needed.iter().all(|key| key.frame < 2), "{row}");
-    }
-}
-
-#[test]
-#[ignore = "requires GPU; synthetic nonempty Infantry shadow through the production atlas and shared Techno shadow owner"]
-fn infantry_nonempty_shadow_is_uploaded_and_selected_from_the_second_half() {
-    use crate::app::presentation::instances::embedded_shp_shadow_piece;
-    use crate::render::batch::{BatchRenderer, SpriteInstance};
-    use crate::render::draw_state::{DrawDecision, DrawState};
-    use crate::render::tactical_draw_plan::{BlitPolicy, SpriteEncoding};
-    use crate::render::terrain_draw_gpu_tests::Gpu;
-
-    let directory = StoredFrameTestDirectory::new();
-    directory.write_raw_and_rle_frames("BOUNDGI.SHP", [8, 8], [0, 0, 6, 4]);
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let (world, interner) = one_object_world("RAWGI", EntityCategory::Infantry);
-    let (rules, art) = raw_infantry_atlas_rules("");
-    let gpu = Gpu::new();
-    let batch = BatchRenderer::new_with_device(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    );
-    let palette = Palette::from_bytes(&[0; 768]).unwrap();
-    let colors = HouseColorMap::from([("Americans".to_string(), HouseColorIndex(0))]);
-    let atlas = build_sprite_atlas(
-        &gpu.device,
-        &gpu.queue,
-        &batch,
-        &world,
-        &assets,
-        &palette,
-        "tem",
-        "TEMPERATE",
-        Some(&rules),
-        Some(&art),
-        &colors,
-        &[],
-        &HashSet::new(),
-        &HashSet::new(),
-        &Default::default(),
-        None,
-        None,
-        Some(&interner),
-    )
-    .unwrap();
-    let key = ShpSpriteKey {
-        palette_context: ShpPaletteContext::Legacy,
-        type_id: "RAWGI".into(),
-        facing: 0,
-        frame: 0,
-        house_color: HouseColorIndex(0),
-    };
-    let body = atlas.get(&key).unwrap();
-    let selected = embedded_shp_shadow_piece(
-        &atlas,
-        rules.object("RAWGI"),
-        &crate::app::presentation::frame::ObjectRecord::of_test(world.values().next().unwrap()),
-        None,
-        &key,
-        body,
-        SpriteInstance::default(),
-        DrawDecision {
-            visible: true,
-            state: DrawState::default(),
-            native_visual_state: 0,
-        },
-        BlitPolicy::z_read(SpriteEncoding::Plain),
-    )
-    .expect("ground Infantry draws the same embedded stencil as other SHP Technos");
-    let shadow_key = ShpSpriteKey { frame: 1, ..key };
-    let shadow = atlas
-        .get(&shadow_key)
-        .expect("physical second half is resident");
-    assert_eq!(selected.instance.uv_origin, shadow.uv_origin);
-    let page = &atlas.page(shadow.page as usize).unwrap().texture;
-    let origin = [
-        (shadow.uv_origin[0] * page.width as f32).round() as u32,
-        (shadow.uv_origin[1] * page.height as f32).round() as u32,
-    ];
-    let size = shadow.pixel_size.map(|value| value as u32);
-    let pixels = gpu.read_uint_texels(&page.view, origin, size);
-    assert_eq!(pixels.iter().filter(|&&index| index != 0).count(), 2);
-    assert!(
-        pixels.contains(&0),
-        "transparent mask holes remain transparent"
-    );
+    // A section joined north and south draws frame 5, east and west 10; the
+    // powered frames 32..=47 lie past this SHP.
+    let expected: HashSet<u16> = (0..=15).flat_map(|frame| [frame, frame + 16]).collect();
+    assert_eq!(frames, expected);
 }
 
 #[test]
@@ -1518,212 +634,6 @@ fn raw_infantry_atlas_covers_saved_native_signed_remainders() {
 }
 
 #[test]
-fn raw_infantry_atlas_missing_source_has_no_invented_frame_fallback() {
-    let directory = StoredFrameTestDirectory::new();
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let (rules, art) = raw_infantry_atlas_rules("Guard=1,1,0");
-    let (world, interner) = one_object_world("RAWGI", EntityCategory::Infantry);
-    let pairs = HashSet::from([
-        ("RAWGI".to_string(), HouseColorIndex(2)),
-        ("RAWGI".to_string(), HouseColorIndex(5)),
-    ]);
-    let mut needed = HashSet::new();
-    let sources = insert_new_object_keys(
-        &mut needed,
-        &pairs,
-        &world,
-        Some(&interner),
-        &assets,
-        "tem",
-        "TEMPERATE",
-        Some(&rules),
-        Some(&art),
-    );
-    assert_eq!(sources.len(), 1);
-    assert!(sources[&(ShpImageKind::Object, "RAWGI".to_owned())].is_none());
-    assert!(needed.is_empty());
-}
-
-#[test]
-fn raw_infantry_render_does_not_substitute_an_out_of_asset_key() {
-    let directory = StoredFrameTestDirectory::new();
-    directory.write_raw_and_rle_frames("BOUNDGI.SHP", [8, 8], [0, 0, 6, 4]);
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let (rules, art) = raw_infantry_atlas_rules("Guard=1,1,0");
-    let palette = Palette::from_bytes(&[0; 768]).unwrap();
-    let source = load_shp_source(
-        &assets,
-        "RAWGI",
-        None,
-        "tem",
-        "TEMPERATE",
-        Some(&rules),
-        Some(&art),
-        ShpImageKind::Object,
-    )
-    .unwrap();
-    let mut key = make_shp_key("RAWGI", 0);
-    key.frame = 2;
-    assert!(
-        render_shp_key(
-            &source,
-            &palette,
-            false,
-            &key,
-            Some(&rules),
-            &mut ShpPalettes::default()
-        )
-        .is_none()
-    );
-    // Preserve the existing generic class adapter; this does not establish
-    // original invalid-frame shape access or full Infantry drawing parity.
-    key.type_id = "LEGACY".into();
-    assert!(
-        render_shp_key(
-            &source,
-            &palette,
-            false,
-            &key,
-            Some(&rules),
-            &mut ShpPalettes::default()
-        )
-        .is_some()
-    );
-}
-
-#[test]
-fn building_animation_frames_render_from_the_file_they_were_counted_in() {
-    // [YAGRND_B] authors no NewTheater=, and no TEMPERATE archive holds
-    // YAGRND_B.SHP: AnimTypeClass forces the second letter to G and loads
-    // YGGRND_B.SHP. This unclassified legacy object path does not reach that
-    // file; rendering reuses the file the animation frame count came from.
-    let directory = StoredFrameTestDirectory::new();
-    directory.write_raw_and_rle_frames("YGGRND_B.SHP", [20, 10], [2, 1, 6, 4]);
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let art = ArtRegistry::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-        "[YAGRND_B]\nImage=YAGRND_B\nLoopEnd=1\n",
-    ));
-
-    let (count, raw_count, file) =
-        scan_building_anim_frame_count(&assets, &art, "YAGRND_B", 1, "tem", "TEMPERATE")
-            .expect("the anim naming finds the forced-G file");
-    assert_eq!(file, "YGGRND_B.SHP");
-    assert_eq!(count, 1, "two stored frames: one body frame, one shadow");
-    assert_eq!(raw_count, 2);
-
-    assert!(
-        load_shp_source(
-            &assets,
-            "YAGRND_B",
-            None,
-            "tem",
-            "TEMPERATE",
-            None,
-            Some(&art),
-            ShpImageKind::Object
-        )
-        .is_none(),
-        "the object naming does not reach the forced-G file"
-    );
-    let source = load_shp_source(
-        &assets,
-        "YAGRND_B",
-        Some(&file),
-        "tem",
-        "TEMPERATE",
-        None,
-        Some(&art),
-        ShpImageKind::Object,
-    )
-    .expect("the counted file decodes");
-    let mut key = make_shp_key("YAGRND_B", 0);
-    key.palette_context = ShpPaletteContext::SelectedScheme;
-    let palette = Palette::from_bytes(&[0; 768]).expect("fixture palette");
-    let sprite = render_shp_key(
-        &source,
-        &palette,
-        true,
-        &key,
-        None,
-        &mut ShpPalettes::default(),
-    )
-    .expect("frame 0 has pixels");
-    assert_eq!([sprite.width, sprite.height], [6, 4]);
-}
-
-#[test]
-fn alt_palette_art_takes_the_unit_palette_even_when_it_is_a_world_effect() {
-    // WCCLOUD1 (Weather Storm) and SQDG (squid grapple) are registered as world
-    // effects, so the name set alone would bake them against anim.pal. Both set
-    // AltPalette=yes, which selects the unit palette instead. FBALL1 sets nothing
-    // and must stay on anim.pal.
-    let ini = crate::rules::ini_parser::IniFile::from_str(
-        "[WCCLOUD1]\nAltPalette=yes\n\
-         [SQDG]\nAltPalette=yes\n\
-         [FBALL1]\nLayer=ground\n",
-    );
-    let art = ArtRegistry::from_ini(&ini);
-    let effects: HashSet<String> = ["WCCLOUD1", "SQDG", "FBALL1"]
-        .iter()
-        .map(|name| name.to_string())
-        .collect();
-    let cell_drawers = HashSet::new();
-
-    assert_eq!(
-        sprite_palette_choice("WCCLOUD1", Some(&art), &effects, &cell_drawers),
-        SpritePaletteChoice::Unit
-    );
-    assert_eq!(
-        sprite_palette_choice("SQDG", Some(&art), &effects, &cell_drawers),
-        SpritePaletteChoice::Unit
-    );
-    assert_eq!(
-        sprite_palette_choice("FBALL1", Some(&art), &effects, &cell_drawers),
-        SpritePaletteChoice::Anim
-    );
-}
-
-#[test]
-fn gsi_13_08_effect_frame_count_halves_only_shadowed_non_scheduler_assets() {
-    assert_eq!(available_effect_anim_frame_count(21, false, false), 21);
-    assert_eq!(available_effect_anim_frame_count(21, false, true), 10);
-    assert_eq!(available_effect_anim_frame_count(20, false, true), 10);
-    assert_eq!(available_effect_anim_frame_count(20, true, true), 20);
-    assert_eq!(available_effect_anim_frame_count(1, false, true), 1);
-    assert_eq!(available_effect_anim_frame_count(0, false, true), 0);
-}
-
-#[test]
-fn effect_shadow_frames_are_resident_without_extending_body_timing() {
-    for scheduler_owned in [false, true] {
-        let mut needed = HashSet::new();
-        let mut counts = HashMap::new();
-        let count = register_effect_anim_frames(
-            &mut needed,
-            &mut counts,
-            "SHADOWFX",
-            4,
-            scheduler_owned,
-            true,
-            ShpPaletteContext::GlobalAnim,
-        );
-        let expected_count = if scheduler_owned { 4 } else { 2 };
-        assert_eq!(count, expected_count);
-        assert_eq!(counts["SHADOWFX"], expected_count);
-        assert_eq!(needed.len(), 4);
-        for frame in 0..4 {
-            assert!(needed.contains(&ShpSpriteKey {
-                palette_context: ShpPaletteContext::GlobalAnim,
-                type_id: "SHADOWFX".into(),
-                facing: 0,
-                frame,
-                house_color: HouseColorIndex(0),
-            }));
-        }
-    }
-}
-
-#[test]
 fn building_anim_shadow_frames_follow_each_attached_palette_context() {
     let directory = StoredFrameTestDirectory::new();
     std::fs::write(directory.0.join("YGTEST.SHP"), raw_shp(&[([2, 2], 1); 4]))
@@ -1739,6 +649,7 @@ fn building_anim_shadow_frames_follow_each_attached_palette_context() {
         let mut needed = HashSet::new();
         let mut counts = HashMap::new();
         let mut files = HashMap::new();
+        let house_colors = HouseColorMap::new();
         for color in [HouseColorIndex(1), HouseColorIndex(2)] {
             register_building_anim(
                 &mut needed,
@@ -1746,11 +657,15 @@ fn building_anim_shadow_frames_follow_each_attached_palette_context() {
                 &mut files,
                 &assets,
                 &art,
+                None,
                 "YATEST",
                 2,
                 color,
+                &house_colors,
                 "tem",
                 "TEMPERATE",
+                false,
+                None,
             );
             for frame in 0..4 {
                 assert!(needed.contains(&ShpSpriteKey {
@@ -1775,13 +690,21 @@ fn building_anim_shadow_frames_follow_each_attached_palette_context() {
     }
 }
 
+/// An animation can hold on the frame its empty loop names. That frame is past
+/// the `LoopEnd` frames that time the animation, and the slot still draws it.
 #[test]
-fn retail_refinery_anim_loads_its_physical_shadow_companions() {
-    let Some(battle) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
-        return;
-    };
-    let (_, assets) = crate::rules::retail_ini_fixture::retail_assets()
-        .expect("Battle rules came from the explicit retail install");
+fn a_building_anim_that_holds_on_its_loop_end_has_that_frame() {
+    let directory = StoredFrameTestDirectory::new();
+    std::fs::write(
+        directory.0.join("HOLDTEST.SHP"),
+        raw_shp(&[([2, 2], 1); 24]),
+    )
+    .expect("write 24 physical animation frames");
+    let assets = AssetManager::from_loose_root_for_test(&directory.0);
+    let art = ArtRegistry::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+        "[HOLDTEST]\nShadow=no\nLoopStart=21\nLoopEnd=21\nLoopCount=-1\n\
+         ShouldUseCellDrawer=no\n",
+    ));
     let mut needed = HashSet::new();
     let mut counts = HashMap::new();
     let mut files = HashMap::new();
@@ -1790,154 +713,1013 @@ fn retail_refinery_anim_loads_its_physical_shadow_companions() {
         &mut counts,
         &mut files,
         &assets,
-        battle.rules.art(),
-        "YAREFN_A",
-        2,
+        &art,
+        None,
+        "HOLDTEST",
+        21,
         HouseColorIndex(1),
+        &HouseColorMap::new(),
         "tem",
         "TEMPERATE",
+        false,
+        None,
     );
-    assert_eq!(counts["YAREFN_A"], (2, 4));
-    assert_eq!(
-        files[&(ShpImageKind::Animation, "YAREFN_A".to_owned())],
-        "YGREFN_A.SHP"
-    );
-    let source = load_shp_source(
-        &assets,
-        "YAREFN_A",
-        Some(&files[&(ShpImageKind::Animation, "YAREFN_A".to_owned())]),
-        "tem",
-        "TEMPERATE",
-        Some(&battle.rules),
-        Some(battle.rules.art()),
-        ShpImageKind::Object,
-    )
-    .expect("physical refinery animation");
-    let palette = Palette::from_bytes(assets.get_ref("unittem.pal").unwrap()).unwrap();
-    for frame in 0..4 {
-        let key = ShpSpriteKey {
-            palette_context: ShpPaletteContext::AnimScheme,
-            type_id: "YAREFN_A".into(),
-            facing: 0,
-            frame,
-            house_color: HouseColorIndex(1),
-        };
-        assert!(needed.contains(&key), "missing refinery frame {frame}");
-        let sprite = render_shp_key(
-            &source,
-            &palette,
-            true,
-            &key,
-            Some(&battle.rules),
-            &mut ShpPalettes::default(),
+    assert_eq!(counts["HOLDTEST"], (21, 24));
+    assert!(needed.contains(&ShpSpriteKey {
+        palette_context: ShpPaletteContext::GlobalAnim,
+        type_id: "HOLDTEST".into(),
+        facing: 0,
+        frame: 21,
+        house_color: HouseColorIndex(0),
+    }));
+}
+
+#[test]
+fn phobos_active_anim_keeps_all_frames_and_follows_next_in_the_building_scheme() {
+    use crate::rules::ini_parser::IniFile;
+
+    let directory = StoredFrameTestDirectory::new();
+    for name in ["GLOW", "TAIL"] {
+        std::fs::write(
+            directory.0.join(format!("{name}.SHP")),
+            raw_shp(&[([2, 2], 1); 4]),
         )
-        .expect("refinery body and shadow frames contain pixels");
-        assert_eq!(
-            [sprite.width, sprite.height],
-            if frame < 2 { [24, 20] } else { [26, 20] }
-        );
-        assert!(sprite.indices().iter().any(|&index| index != 0));
+        .expect("write four body frames");
+    }
+    std::fs::write(directory.0.join("PLANT.SHP"), raw_shp(&[([2, 2], 2)]))
+        .expect("write building body");
+    let assets = AssetManager::from_loose_root_for_test(&directory.0);
+    let ini = IniFile::from_str(
+        "[General]\nPhobos=yes\n[BuildingTypes]\n0=PLANT\n[PLANT]\nStrength=100\n\
+         [Animations]\n0=GLOW\n1=TAIL\n",
+    );
+    // Neither animation has a shadow or LoopEnd. Only Glow is named by
+    // the building. Next reaches the other animation and then cycles back.
+    let art_ini = IniFile::from_str(
+        "[PLANT]\nHeight=2\nActiveAnim=Glow\n[GLOW]\nLayer=ground\nNext=TAIL\n\
+         [TAIL]\nLayer=ground\nNext=GLOW\n",
+    );
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art_ini).expect("rules");
+    let mut art = ArtRegistry::from_ini(&art_ini);
+    for name in ["GLOW", "TAIL"] {
+        art.bind_anim_frame_count_for_test(name, 4);
+    }
+    rules.install_art_data(art);
+    assert!(rules.phobos());
+    let owner = HouseColorIndex(2);
+    let prepared = prepare_sprite_atlas(
+        8192,
+        &crate::sim::entity_store::EntityStore::new(),
+        false,
+        &assets,
+        &Palette::from_rgb(|i| [i, i, i]),
+        "tem",
+        "TEMPERATE",
+        Some(&rules),
+        Some(rules.art()),
+        &HouseColorMap::from([("Americans".to_owned(), owner)]),
+        &["PLANT"],
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        None,
+        None,
+        None,
+        None,
+    );
+    let PreparedSpriteAtlas::Raster(work, upload) = prepared else {
+        panic!("the building must produce an atlas raster");
+    };
+    let (rendered, _, _) = upload.drawn(work.render()).expect("a drawn refresh");
+    for name in ["GLOW", "TAIL"] {
+        for frame in 0..4 {
+            let key = ShpSpriteKey {
+                palette_context: ShpPaletteContext::AnimScheme,
+                type_id: name.into(),
+                facing: 0,
+                frame,
+                house_color: owner,
+            };
+            assert!(
+                rendered.iter().any(|sprite| sprite.key == key),
+                "missing {key:?}"
+            );
+        }
     }
 }
 
 #[test]
-fn cell_anim_remap_registration_covers_every_bound_frame_for_its_color() {
-    let selected = ShpPaletteContext::AnimScheme;
-    let remaps = HashSet::from([
-        ("CRATE_SPARK".to_string(), selected, HouseColorIndex(1)),
-        ("OTHER".to_string(), selected, HouseColorIndex(2)),
-    ]);
-    let mut effects = EffectRegistry::default();
-    effects
-        .frames
-        .insert("CRATE_SPARK".to_string(), ("Crate_Spark".to_string(), 3));
-    let mut needed = HashSet::new();
-
-    insert_anim_remap_frame_keys(&mut needed, &effects, &remaps);
-
-    assert_eq!(needed.len(), 3, "OTHER is no registered effect");
-    for frame in 0..3 {
+fn phobos_theater_palette_building_anim_keys_match_runtime_override() {
+    let directory = StoredFrameTestDirectory::new();
+    std::fs::write(directory.0.join("YGTEST.SHP"), raw_shp(&[([2, 2], 1); 4]))
+        .expect("write four physical animation frames");
+    let assets = AssetManager::from_loose_root_for_test(&directory.0);
+    // The local player uses colour 1 and the building owner uses colour 2.
+    // The cases below distinguish both schemes from terrain and tiled art.
+    let house_colors = HouseColorMap::from([("Player".to_owned(), HouseColorIndex(1))]);
+    for (keys, phobos, expected_context, expected_house) in [
+        (
+            "ShouldUseCellDrawer=no\nTheaterPalette=yes\n",
+            true,
+            ShpPaletteContext::AnimCell,
+            HouseColorIndex(0),
+        ),
+        (
+            "ShouldUseCellDrawer=yes\nTheaterPalette=yes\n",
+            true,
+            ShpPaletteContext::AnimCell,
+            HouseColorIndex(0),
+        ),
+        (
+            "TheaterPalette=yes\n",
+            true,
+            ShpPaletteContext::AnimCell,
+            HouseColorIndex(0),
+        ),
+        (
+            "ShouldUseCellDrawer=no\nTheaterPalette=yes\n",
+            false,
+            ShpPaletteContext::GlobalAnim,
+            HouseColorIndex(0),
+        ),
+        (
+            "ShouldUseCellDrawer=yes\nTheaterPalette=no\n",
+            true,
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(2),
+        ),
+        (
+            "TheaterPalette=no\n",
+            true,
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(2),
+        ),
+        (
+            "ShouldUseCellDrawer=yes\nTheaterPalette=no\n",
+            false,
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(2),
+        ),
+        (
+            "ShouldUseCellDrawer=yes\nIsVeins=yes\nTheaterPalette=no\n",
+            true,
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(1),
+        ),
+        (
+            "IsVeins=yes\nTheaterPalette=yes\n",
+            true,
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(1),
+        ),
+        (
+            "IsVeins=yes\nTheaterPalette=yes\n",
+            false,
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(1),
+        ),
+        (
+            "IsVeins=yes\n",
+            true,
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(1),
+        ),
+        (
+            "ShouldUseCellDrawer=no\nAltPalette=yes\nIsVeins=yes\nTheaterPalette=yes\n",
+            true,
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(1),
+        ),
+        (
+            "ShouldUseCellDrawer=no\nTiled=yes\nTheaterPalette=yes\n",
+            true,
+            ShpPaletteContext::AnimPalette,
+            HouseColorIndex(0),
+        ),
+        (
+            "ShouldUseCellDrawer=no\nTiled=yes\nTheaterPalette=yes\nIsVeins=yes\n",
+            true,
+            ShpPaletteContext::AnimPalette,
+            HouseColorIndex(0),
+        ),
+        (
+            "ShouldUseCellDrawer=no\nTiled=yes\nAltPalette=yes\nIsVeins=yes\n",
+            false,
+            ShpPaletteContext::AnimPalette,
+            HouseColorIndex(0),
+        ),
+        (
+            "ShouldUseCellDrawer=no\nTiled=yes\n",
+            true,
+            ShpPaletteContext::AnimPalette,
+            HouseColorIndex(0),
+        ),
+        (
+            "ShouldUseCellDrawer=no\n",
+            true,
+            ShpPaletteContext::GlobalAnim,
+            HouseColorIndex(0),
+        ),
+        (
+            // Omitting `TheaterPalette` preserves the building's scheme.
+            "ShouldUseCellDrawer=yes\n",
+            true,
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(2),
+        ),
+        (
+            "ShouldUseCellDrawer=yes\n",
+            false,
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(2),
+        ),
+    ] {
+        let art = ArtRegistry::from_ini(&crate::rules::ini_parser::IniFile::from_str(&format!(
+            "[YATEST]\nShadow=yes\nLoopEnd=2\n{keys}"
+        )));
+        let mut needed = HashSet::new();
+        let mut counts = HashMap::new();
+        let mut files = HashMap::new();
+        let house_color = HouseColorIndex(2);
+        register_building_anim(
+            &mut needed,
+            &mut counts,
+            &mut files,
+            &assets,
+            &art,
+            None,
+            "YATEST",
+            2,
+            house_color,
+            &house_colors,
+            "tem",
+            "TEMPERATE",
+            phobos,
+            None,
+        );
         assert!(needed.contains(&ShpSpriteKey {
-            palette_context: ShpPaletteContext::AnimScheme,
-            type_id: "Crate_Spark".into(),
+            palette_context: expected_context,
+            type_id: "YATEST".into(),
             facing: 0,
-            frame,
-            house_color: HouseColorIndex(1),
+            frame: 0,
+            house_color: expected_house,
         }));
+        assert!(
+            needed
+                .iter()
+                .all(|key| key.palette_context == expected_context),
+            "building anim keys must use the single effective palette context: {keys}"
+        );
+        if keys.contains("IsVeins=yes") {
+            assert!(
+                !needed.iter().any(|key| key.house_color == house_color),
+                "IsVeins=yes must not key the building owner colour: {keys}"
+            );
+        }
+    }
+}
+
+#[test]
+fn is_veins_building_slot_registers_every_house_color_for_player_scheme() {
+    let directory = StoredFrameTestDirectory::new();
+    std::fs::write(directory.0.join("YVEIN.SHP"), raw_shp(&[([2, 2], 1); 4]))
+        .expect("write four physical animation frames");
+    let assets = AssetManager::from_loose_root_for_test(&directory.0);
+    let art = ArtRegistry::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+        "[YVEIN]\nShadow=yes\nLoopEnd=2\nIsVeins=yes\nShouldUseCellDrawer=yes\n",
+    ));
+    let house_colors = HouseColorMap::from([
+        ("Player".to_owned(), HouseColorIndex(1)),
+        ("Ally".to_owned(), HouseColorIndex(3)),
+        ("Neutral".to_owned(), crate::rules::house_colors::NO_REMAP),
+    ]);
+    let building_house = HouseColorIndex(2);
+    let mut needed = HashSet::new();
+    let mut counts = HashMap::new();
+    let mut files = HashMap::new();
+    register_building_anim(
+        &mut needed,
+        &mut counts,
+        &mut files,
+        &assets,
+        &art,
+        None,
+        "YVEIN",
+        2,
+        building_house,
+        &house_colors,
+        "tem",
+        "TEMPERATE",
+        false,
+        None,
+    );
+    for player_color in [HouseColorIndex(0), HouseColorIndex(1), HouseColorIndex(3)] {
+        assert!(
+            needed.contains(&ShpSpriteKey {
+                palette_context: ShpPaletteContext::AnimScheme,
+                type_id: "YVEIN".into(),
+                facing: 0,
+                frame: 0,
+                house_color: player_color,
+            }),
+            "IsVeins=yes must pre-register the player's scheme {player_color:?}"
+        );
     }
     assert!(
         needed
             .iter()
-            .all(|key| key.house_color != HouseColorIndex(2))
+            .all(|key| key.palette_context == ShpPaletteContext::AnimScheme
+                && key.house_color != building_house
+                && key.house_color != crate::rules::house_colors::NO_REMAP),
+        "IsVeins=yes uses only AnimScheme player colours, never the building or NO_REMAP: {needed:?}"
+    );
+    assert_eq!(
+        needed.len(),
+        3 * 4,
+        "three schemes across four resident frames"
+    );
+}
+
+/// A live free animation in a synthetic world for palette-key tests.
+fn spawn_free_anim_fixture(
+    name: &str,
+    art_keys: &str,
+    general: &str,
+) -> (crate::sim_runtime::world::Simulation, RuleSet, u64) {
+    use crate::rules::art_data::ArtRegistry;
+    use crate::rules::ini_parser::IniFile;
+    use crate::sim::components::AnimClassSpawnDescriptor;
+    use crate::sim_runtime::world::Simulation;
+    use crate::util::fixed_math::SimFixed;
+
+    let art_ini = IniFile::from_str(&format!("[{name}]\nEnd=20\n{art_keys}"));
+    let rules_ini = IniFile::from_str(&format!(
+        "[General]\n{general}[Animations]\n0={name}\n\
+         [AudioVisual]\nAnimRemapDefaultColorScheme=Blue\n\
+         [Colors]\nGold=0,0,0\nBlue=10,200,255\n"
+    ));
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini).unwrap();
+    let mut art = ArtRegistry::from_ini(&art_ini);
+    art.bind_anim_frame_count_for_test(name, 20);
+    rules.install_art_data(art);
+    let mut sim = Simulation::new();
+    let type_id = sim.intern(name);
+    let id = sim
+        .spawn_anim_object(
+            &rules,
+            AnimClassSpawnDescriptor::new(
+                type_id,
+                10,
+                10,
+                SimFixed::from_num(0),
+                SimFixed::from_num(0),
+                0,
+            ),
+        )
+        .unwrap();
+    (sim, rules, id)
+}
+
+#[test]
+fn static_preview_keeps_the_ore_effect_added_at_scenario_start() {
+    // The post-map pass adds a free animation. No unit, building or
+    // cell-drawer key would otherwise make this effect resident.
+    let (mut sim, rules, _) =
+        spawn_free_anim_fixture("OREGLOW", "Shadow=no\n", "OreTwinkle=OREGLOW\n");
+    sim.freeze_picture_terrain();
+    let live = static_animation_types(&sim);
+    let name = rules.general.ore_twinkle.as_deref().unwrap();
+    assert!(live.contains(name));
+
+    let dir = StoredFrameTestDirectory::new();
+    std::fs::write(dir.0.join("OREGLOW.SHP"), raw_shp(&[([2, 2], 16); 20])).unwrap();
+    let prepared = prepare_sprite_atlas(
+        8192,
+        sim.entities(),
+        false,
+        &AssetManager::from_loose_root_for_test(&dir.0),
+        &Palette::from_rgb(|i| [i, i, i]),
+        "tem",
+        "TEMPERATE",
+        Some(&rules),
+        Some(rules.art()),
+        &HouseColorMap::new(),
+        &[],
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        None,
+        None,
+        Some(sim.interner()),
+        Some(&live),
+    );
+    let PreparedSpriteAtlas::Raster(work, upload) = prepared else {
+        panic!("expected the ore effect in the preview atlas");
+    };
+    let (sprites, _, _) = upload.drawn(work.render()).unwrap();
+    for frame in 0..20 {
+        assert!(sprites.iter().any(|sprite| {
+            sprite.key.type_id == name
+                && sprite.key.palette_context == ShpPaletteContext::GlobalAnim
+                && sprite.key.frame == frame
+        }));
+    }
+}
+
+/// A free `IsVeins` animation uses the same player scheme as a building
+/// slot, except that a tiled draw never needs a scheme variant.
+#[test]
+fn free_anim_is_veins_key_precedes_remap_alt_palette_theater_and_tiled() {
+    use crate::sim::anim_class::AnimRemap;
+
+    let (mut sim, rules, id) = spawn_free_anim_fixture(
+        "YVEINA",
+        "IsVeins=yes\nTheaterPalette=yes\nShouldUseCellDrawer=no\nAltPalette=yes\n",
+        "Phobos=yes\n",
+    );
+    assert!(rules.phobos());
+    let a = sim.intern("A");
+    let player = sim.intern("Player");
+    let neutral = sim.intern("Neutral");
+    let colors = HouseColorMap::from([
+        ("A".to_owned(), HouseColorIndex(2)),
+        ("Player".to_owned(), HouseColorIndex(1)),
+        ("Neutral".to_owned(), crate::rules::house_colors::NO_REMAP),
+    ]);
+    assert!(
+        sim.anims_mut_for_test()
+            .set_anim_remap(id, AnimRemap::House(a))
+    );
+    let config = rules
+        .art()
+        .anim_runtime_config("YVEINA")
+        .expect("art config");
+    assert!(config.is_veins);
+    assert!(
+        !anim_cell_drawer(Some(config), true, true),
+        "IsVeins skips the cell drawer even with runtime true and TheaterPalette=yes"
+    );
+    assert!(
+        !anim_cell_drawer(Some(config), false, false),
+        "IsVeins precedes the cell arm with Phobos off too"
+    );
+    let player_color = local_player_scheme(Some(player), sim.interner(), Some(&colors));
+    assert_eq!(player_color, HouseColorIndex(1));
+    assert_eq!(
+        anim_palette_key(
+            sim.anim(id).unwrap(),
+            Some(config),
+            sim.interner(),
+            &colors,
+            Some(&rules),
+            player_color,
+        ),
+        Some((ShpPaletteContext::AnimScheme, HouseColorIndex(1))),
+        "IsVeins overrides explicit AnimRemap, AltPalette and TheaterPalette"
+    );
+    assert_eq!(
+        local_player_scheme(Some(neutral), sim.interner(), Some(&colors)),
+        HouseColorIndex(0),
+        "NO_REMAP player falls back to scheme 0"
+    );
+    assert_eq!(
+        local_player_scheme(None, sim.interner(), Some(&colors)),
+        HouseColorIndex(0),
+        "no local player falls back to scheme 0"
+    );
+
+    let (sim_tiled, rules_tiled, id_tiled) = spawn_free_anim_fixture(
+        "YVEINT",
+        "Tiled=yes\nIsVeins=yes\nTheaterPalette=yes\nAltPalette=yes\n",
+        "Phobos=yes\n",
+    );
+    let config_tiled = rules_tiled
+        .art()
+        .anim_runtime_config("YVEINT")
+        .expect("tiled art config");
+    assert!(config_tiled.tiled && config_tiled.is_veins);
+    assert_eq!(
+        anim_palette_key(
+            sim_tiled.anim(id_tiled).unwrap(),
+            Some(config_tiled),
+            sim_tiled.interner(),
+            &colors,
+            Some(&rules_tiled),
+            HouseColorIndex(1),
+        ),
+        None,
+        "Tiled uses AnimPalette with house colour 0"
+    );
+    assert!(
+        !collect_anim_palette_keys(&sim_tiled, &rules_tiled, &colors)
+            .iter()
+            .any(|(type_id, _, _)| type_id == "YVEINT"),
+        "Tiled IsVeins registers no AnimScheme variant"
+    );
+}
+
+/// The atlas tracks the local player's colour for free `IsVeins` animations.
+#[test]
+fn free_anim_is_veins_coverage_follows_house_class_player() {
+    let (mut sim, rules, _) = spawn_free_anim_fixture(
+        "YVEINB",
+        "IsVeins=yes\nTheaterPalette=yes\nAltPalette=yes\n",
+        "Phobos=yes\n",
+    );
+    let player = sim.intern("Player");
+    let ally = sim.intern("Ally");
+    let neutral = sim.intern("Neutral");
+    let colors = HouseColorMap::from([
+        ("Player".to_owned(), HouseColorIndex(2)),
+        ("Ally".to_owned(), HouseColorIndex(3)),
+        ("Neutral".to_owned(), crate::rules::house_colors::NO_REMAP),
+    ]);
+    let expected = |color: HouseColorIndex| {
+        HashSet::from([("YVEINB".to_owned(), ShpPaletteContext::AnimScheme, color)])
+    };
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(player));
+    let keys = collect_anim_palette_keys(&sim, &rules, &colors);
+    assert_eq!(keys, expected(HouseColorIndex(2)));
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(ally));
+    assert_eq!(
+        collect_anim_palette_keys(&sim, &rules, &colors),
+        expected(HouseColorIndex(3))
+    );
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(neutral));
+    assert_eq!(
+        collect_anim_palette_keys(&sim, &rules, &colors),
+        expected(HouseColorIndex(0))
+    );
+
+    let anims: Vec<_> = sim.anims().map(|(_, anim)| anim).collect();
+    let mut atlas = SpriteAtlas::from_test_entries(HashMap::new());
+    atlas.covered_anim_remaps.insert((
+        "YVEINB".to_owned(),
+        ShpPaletteContext::AnimScheme,
+        HouseColorIndex(2),
+    ));
+    let covers = |sim: &crate::sim_runtime::world::Simulation, player| {
+        atlas_covers_changes(
+            Some(&atlas),
+            &[],
+            false,
+            &anims,
+            std::iter::empty(),
+            sim.interner(),
+            Some(player),
+            Some(&rules),
+            &colors,
+        )
+    };
+    assert!(covers(&sim, player));
+    assert!(
+        !covers(&sim, ally),
+        "a changed local player scheme needs a new IsVeins atlas key"
+    );
+
+    let (mut sim_tiled, rules_tiled, _) =
+        spawn_free_anim_fixture("YVEINBT", "Tiled=yes\nIsVeins=yes\n", "Phobos=yes\n");
+    let tiled_player = sim_tiled.intern("Player");
+    sim_tiled
+        .session_mut_for_test()
+        .set_current_house_for_test(Some(tiled_player));
+    assert!(
+        collect_anim_palette_keys(&sim_tiled, &rules_tiled, &colors).is_empty(),
+        "a Tiled IsVeins anim needs only its AnimPalette/0 key"
+    );
+}
+
+/// A change of local player requires one full atlas check even when no
+/// object changed. The next check can use the cached player again.
+#[test]
+fn local_player_change_triggers_full_entity_atlas_check() {
+    use crate::render::entity_atlas_growth::EntityAtlasCheck;
+
+    let (mut sim, rules, _) = spawn_free_anim_fixture(
+        "YVEINCHK",
+        "IsVeins=yes\nTheaterPalette=yes\n",
+        "Phobos=yes\n",
+    );
+    let player = sim.intern("Player");
+    let ally = sim.intern("Ally");
+    let colors = HouseColorMap::from([
+        ("Player".to_owned(), HouseColorIndex(2)),
+        ("Ally".to_owned(), HouseColorIndex(3)),
+    ]);
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(player));
+    let mut atlas = SpriteAtlas::from_test_entries(HashMap::new());
+    atlas.covered_anim_remaps.insert((
+        "YVEINCHK".to_owned(),
+        ShpPaletteContext::AnimScheme,
+        HouseColorIndex(2),
+    ));
+    let mut check = EntityAtlasCheck::default();
+    check.checked(&sim, &colors);
+    assert!(
+        !check.finds_miss(&sim, Some(&rules), Some(&atlas), None, &colors),
+        "covered local player scheme with no touched look"
+    );
+
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(ally));
+    assert!(
+        check.finds_miss(&sim, Some(&rules), Some(&atlas), None, &colors),
+        "a local player change must request the full atlas check without touched looks"
+    );
+    check.checked(&sim, &colors);
+    assert!(
+        !check.finds_miss(&sim, Some(&rules), Some(&atlas), None, &colors),
+        "checked records the new local player"
     );
 }
 
 #[test]
-fn gsi_13_08_warpout_keeps_all_frames_and_drives_the_progressive_alpha_ladder() {
-    let ini = crate::rules::ini_parser::IniFile::from_str("[WARPOUT]\nTranslucent=yes\nRate=120\n");
-    let art = ArtRegistry::from_ini(&ini);
-    let warpout = art
-        .anim_runtime_config("WARPOUT")
-        .expect("parsed WARPOUT animation type");
-    assert!(warpout.translucent);
-    assert!(!warpout.shadow);
-    assert_eq!(warpout.explicit_end, None);
-    assert_eq!(warpout.explicit_loop_end, None);
+fn custom_effects_sharing_an_image_keep_their_own_palette_on_every_frame() {
+    use crate::rules::ini_parser::IniFile;
 
-    let mut needed = HashSet::new();
-    let mut active_anim_frame_counts = HashMap::new();
-    let frame_count = register_effect_anim_frames(
-        &mut needed,
-        &mut active_anim_frame_counts,
-        "WARPOUT",
-        21,
-        art.scheduler_anim_types().contains("WARPOUT"),
-        warpout.shadow,
-        ShpPaletteContext::GlobalAnim,
-    );
-
-    assert_eq!(active_anim_frame_counts["WARPOUT"], 21);
-    assert_eq!(needed.len(), 21);
-    for frame in 0..=20 {
-        assert!(needed.contains(&ShpSpriteKey {
-            palette_context: ShpPaletteContext::GlobalAnim,
-            type_id: "WARPOUT".into(),
-            facing: 0,
-            frame,
-            house_color: HouseColorIndex(0),
-        }));
-    }
-
-    for (frame, expected_alpha) in [
-        (4, 1.0),
-        (5, 0.75),
-        (8, 0.75),
-        (9, 0.5),
-        (12, 0.5),
-        (13, 0.25),
-        (20, 0.25),
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let dir = StoredFrameTestDirectory::new();
+    std::fs::write(dir.0.join("FLARE.SHP"), raw_shp(&[([2, 2], 16); 2])).unwrap();
+    // Index 16 belongs to the custom palette, even in the house colour band.
+    for (file, rgb) in [
+        ("HOT.PAL", [60u8, 5, 0]),
+        ("ICESNO.PAL", [0, 8, 55]),
+        ("ANIM.PAL", [5, 20, 7]),
     ] {
-        let selection = crate::sim::anim_class::anim_translucency_selection(
-            crate::sim::anim_class::AnimTranslucencyInput {
-                base_flags: 0,
-                forced_translucent: false,
-                double_thick: false,
-                translucency_detail_level: warpout.translucency_detail_level,
-                game_detail_level: 2,
-                translucent_ramp: warpout.translucent,
-                current_frame: frame,
-                end_frame: warpout.loaded_end(i32::from(frame_count)),
-                explicit_translucency: warpout.translucency,
-                instance_ramp: 0,
-            },
-        );
-        assert!(selection.draw);
-        assert_eq!(
-            crate::rules::art_data::anim_translucency_source_alpha(selection.flags),
-            expected_alpha,
-            "WARPOUT frame {frame}",
-        );
+        let mut palette = [0; 768];
+        palette[48..51].copy_from_slice(&rgb);
+        std::fs::write(dir.0.join(file), palette).unwrap();
     }
+    let ini =
+        IniFile::from_str("[General]\nWarpIn=Spark\n[Animations]\n0=SPARK\n1=FROST\n2=SMOKE\n");
+    let art_ini = IniFile::from_str(
+        "[SPARK]\nImage=FLARE\nCustomPalette=hot.pal\n\
+         [FROST]\nImage=FLARE\nCustomPalette=ice~~~.pal\n\
+         [SMOKE]\nImage=FLARE\nCustomPalette=missing.pal\n",
+    );
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art_ini).unwrap();
+    let mut art = ArtRegistry::from_ini(&art_ini);
+    for name in ["SPARK", "FROST", "SMOKE"] {
+        art.bind_anim_frame_count_for_test(name, 2);
+    }
+    rules.install_art_data(art);
+    let assets = AssetManager::from_loose_root_for_test(&dir.0);
+    let prepared = prepare_sprite_atlas(
+        8192,
+        &crate::sim::entity_store::EntityStore::new(),
+        false,
+        &assets,
+        &Palette::from_rgb(|_| [0; 3]),
+        "sno",
+        "SNOW",
+        Some(&rules),
+        Some(rules.art()),
+        &HouseColorMap::new(),
+        &[],
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        None,
+        None,
+        None,
+        None,
+    );
+    let PreparedSpriteAtlas::Raster(work, upload) = prepared else {
+        panic!("expected a raster job for the three effects");
+    };
+    let (rendered, _, rows) = upload.drawn(work.render()).unwrap();
+    for (name, custom, rgb) in [
+        ("SPARK", true, [240u8, 20, 0]),
+        ("FROST", true, [0, 32, 220]),
+        ("SMOKE", false, [20, 80, 28]),
+    ] {
+        for frame in 0..2 {
+            let sprite = rendered
+                .iter()
+                .find(|sprite| {
+                    sprite.key.palette_context == ShpPaletteContext::GlobalAnim
+                        && sprite.key.type_id == name
+                        && sprite.key.frame == frame
+                })
+                .unwrap_or_else(|| panic!("missing {name} frame {frame}"));
+            assert_eq!(sprite.custom_palette, custom, "{name}");
+            assert_eq!(rows.colors[sprite.palette as usize][64..67], rgb, "{name}");
+        }
+    }
+}
+
+/// Free-animation atlas preparation registers the `IsVeins=yes` player
+/// scheme key and does not add the unused `AnimCell` key even with
+/// `TheaterPalette=yes` and `ShouldUseCellDrawer=yes`.
+#[test]
+fn prepare_sprite_atlas_registers_free_anim_is_veins_player_scheme() {
+    use crate::rules::art_data::ArtRegistry;
+    use crate::rules::ini_parser::IniFile;
+    use crate::sim::components::AnimClassSpawnDescriptor;
+    use crate::sim_runtime::world::Simulation;
+    use crate::util::fixed_math::SimFixed;
+
+    let directory = StoredFrameTestDirectory::new();
+    std::fs::write(directory.0.join("YVEINF.SHP"), raw_shp(&[([2, 2], 1); 2]))
+        .expect("write two free animation frames");
+    let assets = AssetManager::from_loose_root_for_test(&directory.0);
+    let art_ini = IniFile::from_str(
+        "[YVEINF]\nEnd=2\nIsVeins=yes\nTheaterPalette=yes\n\
+         ShouldUseCellDrawer=yes\nAltPalette=yes\n",
+    );
+    let mut art = ArtRegistry::from_ini(&art_ini);
+    art.bind_anim_frame_count_for_test("YVEINF", 2);
+    let rules_ini = IniFile::from_str(
+        "[General]\nPhobos=yes\n[Animations]\n0=YVEINF\n\
+         [AudioVisual]\nAnimRemapDefaultColorScheme=Blue\n\
+         [Colors]\nGold=0,0,0\nBlue=10,200,255\n",
+    );
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini).unwrap();
+    rules.install_art_data(art);
+    assert!(rules.phobos());
+    let colors = HouseColorMap::from([
+        ("Player".to_owned(), HouseColorIndex(3)),
+        ("Ally".to_owned(), HouseColorIndex(2)),
+        ("Neutral".to_owned(), crate::rules::house_colors::NO_REMAP),
+    ]);
+    let mut sim = Simulation::new();
+    let player = sim.intern("Player");
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(player));
+    let type_id = sim.intern("YVEINF");
+    sim.spawn_anim_object(
+        &rules,
+        AnimClassSpawnDescriptor::new(
+            type_id,
+            10,
+            10,
+            SimFixed::from_num(0),
+            SimFixed::from_num(0),
+            0,
+        ),
+    )
+    .unwrap();
+    let remaps = collect_anim_palette_keys(&sim, &rules, &colors);
+    assert_eq!(
+        remaps,
+        HashSet::from([(
+            "YVEINF".to_owned(),
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(3)
+        )]),
+        "only the local player's scheme is requested, not building/Alt/AnimCell keys"
+    );
+    let entities = crate::sim::entity_store::EntityStore::new();
+    let prepared = prepare_sprite_atlas(
+        8192,
+        &entities,
+        false,
+        &assets,
+        &Palette::from_rgb(|i| [i, i, i]),
+        "tem",
+        "TEMPERATE",
+        Some(&rules),
+        Some(rules.art()),
+        &colors,
+        &[],
+        &remaps,
+        &Default::default(),
+        &Default::default(),
+        None,
+        None,
+        Some(sim.interner()),
+        None,
+    );
+    let PreparedSpriteAtlas::Raster(work, upload) = prepared else {
+        panic!("synthetic free IsVeins animation must produce an atlas raster");
+    };
+    let (rendered, unrenderable, _) = upload.drawn(work.render()).expect("a drawn refresh");
+    let player_key = ShpSpriteKey {
+        palette_context: ShpPaletteContext::AnimScheme,
+        type_id: "YVEINF".into(),
+        facing: 0,
+        frame: 0,
+        house_color: HouseColorIndex(3),
+    };
+    assert!(
+        rendered.iter().any(|sprite| sprite.key == player_key),
+        "prepare must render the local player's AnimScheme key; rendered={:?} unrenderable={:?}",
+        rendered
+            .iter()
+            .map(|sprite| &sprite.key)
+            .collect::<Vec<_>>(),
+        unrenderable
+    );
+    assert!(
+        !rendered.iter().any(|sprite| {
+            sprite.key.type_id == "YVEINF"
+                && sprite.key.palette_context == ShpPaletteContext::AnimCell
+        }),
+        "IsVeins must not register an AnimCell variant"
+    );
+    assert!(
+        !rendered.iter().any(|sprite| {
+            sprite.key.type_id == "YVEINF" && sprite.key.house_color == HouseColorIndex(2)
+        }),
+        "a non-player house colour must not own an IsVeins key"
+    );
+}
+
+/// A Phobos `AltPalette=yes` building slot has no `AnimClass::Owner` house
+/// (native ctor `0x421EA0` clears `+0x180`; `0x451890` never calls
+/// `SetOwnerHouse 0x424CA0`), so hook `0x4232E2` selects
+/// `AnimRemapDefaultColorScheme=`. Pre-registration must therefore request the
+/// same `AnimScheme` key the slot draw looks up, not the building owner's
+/// colour.
+#[test]
+fn phobos_building_slot_alt_palette_registers_default_scheme_for_runtime_key() {
+    let directory = StoredFrameTestDirectory::new();
+    std::fs::write(directory.0.join("YGTEST.SHP"), raw_shp(&[([2, 2], 1); 4]))
+        .expect("write four physical animation frames");
+    let assets = AssetManager::from_loose_root_for_test(&directory.0);
+    let art = ArtRegistry::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+        "[YATEST]\nShadow=yes\nLoopEnd=2\nShouldUseCellDrawer=no\nAltPalette=yes\n",
+    ));
+    let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+        "[General]\nPhobos=yes\n\
+         [Colors]\nGold=0,0,0\nBlue=10,200,255\n\
+         [AudioVisual]\nAnimRemapDefaultColorScheme=Blue\n",
+    ))
+    .expect("Phobos rules");
+    assert!(rules.ares() == false);
+    let house_color = HouseColorIndex(2);
+    let config = art.anim_runtime_config("YATEST").expect("art config");
+    assert_eq!(
+        building_anim_palette_key(
+            Some(config),
+            true,
+            Some(&rules),
+            house_color,
+            HouseColorIndex(0)
+        ),
+        (ShpPaletteContext::AnimScheme, HouseColorIndex(1)),
+        "AltPalette slot key uses AnimRemapDefaultColorScheme, not the building house"
+    );
+    let mut needed = HashSet::new();
+    let mut counts = HashMap::new();
+    let mut files = HashMap::new();
+    let house_colors = HouseColorMap::new();
+    register_building_anim(
+        &mut needed,
+        &mut counts,
+        &mut files,
+        &assets,
+        &art,
+        Some(&rules),
+        "YATEST",
+        2,
+        house_color,
+        &house_colors,
+        "tem",
+        "TEMPERATE",
+        true,
+        None,
+    );
+    assert!(needed.contains(&ShpSpriteKey {
+        palette_context: ShpPaletteContext::AnimScheme,
+        type_id: "YATEST".into(),
+        facing: 0,
+        frame: 0,
+        house_color: HouseColorIndex(1),
+    }));
+    assert!(needed.iter().all(|key| {
+        key.palette_context == ShpPaletteContext::AnimScheme
+            && key.house_color == HouseColorIndex(1)
+    }));
+}
+
+/// The real prepare transaction must register the same AltPalette
+/// `AnimScheme + AnimRemapDefaultColorScheme` key that a building-slot draw
+/// looks up, not the owning building's house colour. A slot Anim has no
+/// `AnimClass::Owner` (`0x421EA0` clears `+0x180`; `0x451890` and
+/// `BuildingClass::ChangeOwner 0x448260` never call `SetOwnerHouse 0x424CA0`),
+/// so hook `0x4232E2` uses the default scheme.
+#[test]
+fn prepare_sprite_atlas_registers_building_slot_alt_palette_default_scheme() {
+    let directory = StoredFrameTestDirectory::new();
+    std::fs::write(directory.0.join("GUN.SHP"), raw_shp(&[([2, 2], 1); 4]))
+        .expect("write building animation frames");
+    std::fs::write(directory.0.join("PLANT.SHP"), raw_shp(&[([2, 2], 2)]))
+        .expect("write building body");
+    let assets = AssetManager::from_loose_root_for_test(&directory.0);
+    let rules_ini = crate::rules::ini_parser::IniFile::from_str(
+        "[General]\nPhobos=yes\n\
+         [BuildingTypes]\n0=PLANT\n\
+         [PLANT]\nStrength=100\nImage=PLANT\nTurret=yes\nTurretAnim=GUN\n\
+         [Animations]\n0=GUN\n\
+         [AudioVisual]\nAnimRemapDefaultColorScheme=Gold\n\
+         [Colors]\nGold=0,0,0\nBlue=10,200,255\n",
+    );
+    let art_ini = crate::rules::ini_parser::IniFile::from_str(
+        "[PLANT]\nHeight=2\n\
+         [GUN]\nLayer=ground\nEnd=2\nShouldUseCellDrawer=no\nAltPalette=yes\n",
+    );
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini).expect("rules");
+    let mut art = ArtRegistry::from_ini(&art_ini);
+    art.bind_anim_frame_count_for_test("GUN", 2);
+    rules.install_art_data(art);
+    assert!(rules.phobos());
+    let object = rules.object("PLANT").expect("PLANT building type");
+    assert_eq!(
+        object.category,
+        crate::rules::object_type::ObjectCategory::Building
+    );
+    assert_eq!(object.turret_anim.as_deref(), Some("GUN"));
+    assert!(
+        crate::rules::art_data::shp_turret_anim_config(object).is_some(),
+        "rules turn TurretAnim into a building slot config"
+    );
+    assert_eq!(object.image, "PLANT");
+    let turret_config =
+        crate::rules::art_data::shp_turret_anim_config(object).expect("turret slot config");
+    assert_eq!(turret_config.anim_type, "GUN");
+    assert!(
+        rules
+            .art()
+            .resolve_metadata_entry("PLANT", "PLANT")
+            .is_some(),
+        "PLANT ART metadata resolves"
+    );
+    let colors = HouseColorMap::from([("Americans".to_owned(), HouseColorIndex(2))]);
+    let entities = crate::sim::entity_store::EntityStore::new();
+    let pairs: Vec<_> = object_pairs(&entities, &colors, &["PLANT"], None).collect();
+    assert_eq!(pairs, vec![("PLANT", HouseColorIndex(2))]);
+    let gun_config = rules
+        .art()
+        .anim_runtime_config("GUN")
+        .expect("GUN anim config");
+    assert!(gun_config.alt_palette, "GUN ART keeps AltPalette=yes");
+    assert_eq!(
+        rules.anim_remap_default_color_scheme,
+        HouseColorIndex(0),
+        "Gold is colour entry 0"
+    );
+    assert_eq!(
+        building_anim_palette_key(
+            Some(gun_config),
+            true,
+            Some(&rules),
+            HouseColorIndex(2),
+            HouseColorIndex(0)
+        ),
+        (ShpPaletteContext::AnimScheme, HouseColorIndex(0)),
+        "shared key helper selects the default scheme"
+    );
+    let prepared = prepare_sprite_atlas(
+        8192,
+        &entities,
+        false,
+        &assets,
+        &Palette::from_rgb(|i| [i, i, i]),
+        "tem",
+        "TEMPERATE",
+        Some(&rules),
+        Some(rules.art()),
+        &colors,
+        &["PLANT"],
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        None,
+        None,
+        None,
+        None,
+    );
+    let PreparedSpriteAtlas::Raster(work, upload) = prepared else {
+        panic!("synthetic building slot must produce an atlas raster");
+    };
+    let (rendered, unrenderable, _) = upload.drawn(work.render()).expect("a drawn refresh");
+    let default_key = ShpSpriteKey {
+        palette_context: ShpPaletteContext::AnimScheme,
+        type_id: "GUN".into(),
+        facing: 0,
+        frame: 0,
+        house_color: HouseColorIndex(0),
+    };
+    assert!(
+        rendered.iter().any(|sprite| sprite.key == default_key),
+        "prepare must render AnimScheme with AnimRemapDefaultColorScheme=Gold; rendered={:?} unrenderable={:?}",
+        rendered
+            .iter()
+            .map(|sprite| &sprite.key)
+            .collect::<Vec<_>>(),
+        unrenderable
+    );
+    assert!(
+        !rendered.iter().any(|sprite| {
+            sprite.key.type_id == "GUN" && sprite.key.house_color == HouseColorIndex(2)
+        }),
+        "the building's house colour must not own a slot Anim key"
+    );
 }
 
 /// An SHP(TS) of raw frames at the canvas origin, each `size` filled with its
@@ -1963,100 +1745,9 @@ fn raw_shp(frames: &[([u32; 2], u8)]) -> Vec<u8> {
     data
 }
 
-#[test]
-fn gsi_13_04_tem_only_tile_root_uses_iso_palette_and_registers_every_frame() {
-    let mut rules = crate::rules::ruleset::RuleSet::from_ini(
-        &crate::rules::ini_parser::IniFile::from_str("[General]\nDamageFireTypes=\n"),
-    )
-    .expect("rules");
-    let mut art = ArtRegistry::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-        "[CUSTOM_TILE_ANIM]\nTheater=yes\nAltPalette=yes\nLoopCount=-1\n",
-    ));
-    art.bind_anim_frame_count_for_test("CUSTOM_TILE_ANIM", 4);
-    rules.replace_art_registry_for_test(art);
-    let effects: HashSet<String> = ["CUSTOM_TILE_ANIM".to_string()].into_iter().collect();
-    let cell_drawers: HashSet<String> = ["CUSTOM_TILE_ANIM".to_string()].into_iter().collect();
-
-    assert!(
-        collect_effect_names(&rules)
-            .iter()
-            .any(|name| name == "CUSTOM_TILE_ANIM")
-    );
-    assert_eq!(
-        sprite_palette_choice(
-            "CUSTOM_TILE_ANIM",
-            Some(rules.art()),
-            &effects,
-            &cell_drawers,
-        ),
-        SpritePaletteChoice::CellIso,
-        "cell-drawer palette authority overrides ordinary Anim.PAL/AltPalette selection"
-    );
-
-    let candidates =
-        effect_anim_shp_candidates("CUSTOM_TILE_ANIM", Some(rules.art()), "tem", "TEMPERATE");
-    assert_eq!(
-        candidates,
-        vec!["CUSTOM_TILE_ANIM.TEM", "CUSTOM_TILE_ANIM.SHP"]
-    );
-    let tem_only = HashMap::from([(
-        "CUSTOM_TILE_ANIM.TEM".to_string(),
-        raw_shp(&[([1, 1], 1); 4]),
-    )]);
-    assert!(!tem_only.contains_key("CUSTOM_TILE_ANIM.SHP"));
-    let data = candidates
-        .iter()
-        .find_map(|candidate| tem_only.get(candidate))
-        .expect("theater-aware preload must resolve the TEM-only SHP");
-    let shp = ShpFile::from_bytes(data).expect("TEM candidate is valid SHP(TS) data");
-
-    let mut needed = HashSet::new();
-    let mut counts = HashMap::new();
-    let count = register_effect_anim_frames(
-        &mut needed,
-        &mut counts,
-        "CUSTOM_TILE_ANIM",
-        shp.frames.len() as u16,
-        true,
-        false,
-        ShpPaletteContext::GlobalAnim,
-    );
-    assert_eq!(count, 4);
-    assert_eq!(counts["CUSTOM_TILE_ANIM"], 4);
-    for frame in 0..4 {
-        assert!(needed.contains(&ShpSpriteKey {
-            palette_context: ShpPaletteContext::GlobalAnim,
-            type_id: "CUSTOM_TILE_ANIM".into(),
-            facing: 0,
-            frame,
-            house_color: HouseColorIndex(0),
-        }));
-    }
-}
-
-#[test]
-fn collect_effect_names_includes_weapon_anim_entries() {
-    let ini = crate::rules::ini_parser::IniFile::from_str(
-        "\
-[InfantryTypes]\n0=E1\n\n\
-[VehicleTypes]\n\n\
-[AircraftTypes]\n\n\
-[BuildingTypes]\n\n\
-[Animations]\n0=MGUN-N\n1=MGUN-NE\n2=MGUN-E\n3=MGUN-SE\n4=MGUN-S\n5=MGUN-SW\n6=MGUN-W\n7=MGUN-NW\n\n\
-[E1]\nStrength=125\nArmor=flak\nSpeed=4\nPrimary=TestWeapon\n\n\
-[TestWeapon]\nDamage=1\nWarhead=TestWH\nAnim=MGUN-N,MGUN-NE,MGUN-E,MGUN-SE,MGUN-S,MGUN-SW,MGUN-W,MGUN-NW\nOccupantAnim=UCFLASH\n\n\
-[TestWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
-    );
-    let rules = crate::rules::ruleset::RuleSet::from_ini(&ini).expect("rules parse");
-    let names = collect_effect_names(&rules);
-    assert!(names.iter().any(|name| name == "MGUN-N"));
-    assert!(names.iter().any(|name| name == "MGUN-NW"));
-    assert!(names.iter().any(|name| name == "UCFLASH"));
-}
-
 /// A real loose SHP frame (indices 0..=255) laid out at (3, 1) on a 262x3
 /// atlas page.
-pub(crate) struct NativePaletteProbe {
+pub struct NativePaletteProbe {
     /// The palette row its indices resolve through ([`ShpPalettes`]).
     pub palette_row: Vec<u8>,
     /// The page's palette indices.
@@ -2068,17 +1759,17 @@ pub(crate) struct NativePaletteProbe {
 
 /// The synthetic palette `tools/palette_oracle` built its native LightConvert
 /// fixtures from: RGB(index, index * 73 mod 256, 255 - index).
-pub(crate) fn native_probe_rgb(index: u8) -> [u8; 3] {
+pub fn native_probe_rgb(index: u8) -> [u8; 3] {
     [index, index.wrapping_mul(73), 255 - index]
 }
 
 /// The probe page in the native fixtures' palette.
-pub(crate) fn native_palette_probe_page() -> NativePaletteProbe {
+pub fn native_palette_probe_page() -> NativePaletteProbe {
     palette_probe_page(&Palette::from_rgb(native_probe_rgb))
 }
 
 /// Real loose SHP decoding and palette registration, laid out on an atlas page.
-pub(crate) fn palette_probe_page(palette: &Palette) -> NativePaletteProbe {
+pub fn palette_probe_page(palette: &Palette) -> NativePaletteProbe {
     let directory = StoredFrameTestDirectory::new();
     let mut bytes = Vec::new();
     for value in [0u16, 256, 1, 1] {
@@ -2131,123 +1822,12 @@ pub(crate) fn palette_probe_page(palette: &Palette) -> NativePaletteProbe {
     }
 }
 
-#[test]
-fn palette_context_preserves_simultaneous_global_cell_and_attached_sprite_keys() {
-    let art = ArtRegistry::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-        "[SHARED]\nShouldUseCellDrawer=yes\n[ALT]\nAltPalette=yes\nShouldUseCellDrawer=no\n",
-    ));
-    let mut key = make_shp_key("SHARED", 0);
-    let mut keys = HashSet::new();
-    let effects = HashSet::from(["SHARED".to_string()]);
-    let cells = HashSet::from(["SHARED".to_string()]);
-    for (context, palette) in [
-        (ShpPaletteContext::GlobalAnim, SpritePaletteChoice::Anim),
-        (ShpPaletteContext::SelectedScheme, SpritePaletteChoice::Unit),
-        (ShpPaletteContext::Cell, SpritePaletteChoice::CellIso),
-    ] {
-        key.palette_context = context;
-        keys.insert(key.clone());
-        assert_eq!(
-            sprite_palette_for_key(
-                &key,
-                Some(&art),
-                &effects,
-                &cells,
-                None,
-                &AresCustomPalettes::default()
-            ),
-            palette
-        );
-    }
-    assert_eq!(keys.len(), 3);
-    // Fogged DrawAll4D2176 keeps literal ANIM.PAL even where live
-    // AnimClass4232E2 would substitute the AltPalette ColorScheme.
-    key.type_id = "ALT".into();
-    key.palette_context = ShpPaletteContext::AnimPalette;
-    assert_eq!(
-        sprite_palette_for_key(
-            &key,
-            Some(&art),
-            &effects,
-            &cells,
-            None,
-            &AresCustomPalettes::default()
-        ),
-        SpritePaletteChoice::Anim
-    );
-    key.palette_context = ShpPaletteContext::GlobalAnim;
-    assert_eq!(
-        sprite_palette_for_key(
-            &key,
-            Some(&art),
-            &effects,
-            &cells,
-            None,
-            &AresCustomPalettes::default()
-        ),
-        SpritePaletteChoice::Unit
-    );
-    let probe = native_palette_probe_page();
-    assert_eq!(&probe.indices[505..520], (240..=254u8).collect::<Vec<_>>());
-    assert_eq!(probe.palette_row[240 * 4], 240);
-}
-
-/// TechnoClass::DrawSHP: TerrainPalette first (`0x00705EC7`), then
-/// GetRemapColour (`0x00705F81`), whose `+0xDF0` arm takes the extra building
-/// palette. An ExtraScheme anim remap needs only the loaded palette.
-#[test]
-fn a_custom_palette_type_bakes_against_the_extra_building_palette() {
-    let art = ArtRegistry::from_ini(&crate::rules::ini_parser::IniFile::from_str(""));
-    let none = HashSet::new();
-    let custom = HashSet::from(["STATUE".to_string()]);
-    let choose = |type_id: &str, context, cells: &HashSet<String>, extra| {
-        let mut key = make_shp_key(type_id, 0);
-        key.palette_context = context;
-        sprite_palette_for_key(
-            &key,
-            Some(&art),
-            &none,
-            cells,
-            extra,
-            &AresCustomPalettes::default(),
-        )
-    };
-    let legacy = ShpPaletteContext::Legacy;
-    assert_eq!(
-        choose("STATUE", legacy, &none, Some(&custom)),
-        SpritePaletteChoice::ExtraBuilding
-    );
-    assert_eq!(
-        choose("GAPOWR", legacy, &none, Some(&custom)),
-        SpritePaletteChoice::Unit
-    );
-    assert_eq!(
-        choose("STATUE", legacy, &none, None),
-        SpritePaletteChoice::Unit,
-        "no palette file: +0xDF0 stays null"
-    );
-    assert_eq!(
-        choose("STATUE", legacy, &custom, Some(&custom)),
-        SpritePaletteChoice::CellIso,
-        "TerrainPalette is tested first"
-    );
-    let mut interner = crate::sim::intern::StringInterner::new();
-    let extra = ShpPaletteContext::ExtraScheme(interner.intern("lib"));
-    assert_eq!(
-        choose("DESTA", extra, &none, Some(&none)),
-        SpritePaletteChoice::ExtraBuilding
-    );
-    assert_eq!(
-        choose("DESTA", extra, &none, None),
-        SpritePaletteChoice::Unit
-    );
-}
-
 /// Retail Manhattan: the Statue of Liberty (`[CANEWY04] Palette=lib`) is the
 /// one custom-palette type; every theater has its `LIB<suffix>.PAL`
 /// (`0x00627590`), and the statue's body bakes against `LIBUBN.PAL` with the
 /// house ramp over 16..31 (`0x0068C3B0`), not against the unit palette.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_statue_bakes_against_the_theater_lib_palette() {
     let Some(battle) =
         crate::rules::retail_ini_fixture::retail_battle_rules_for_map("MANHATTA.MAP")
@@ -2297,7 +1877,8 @@ fn retail_statue_bakes_against_the_theater_lib_palette() {
         &HashSet::new(),
         &HashSet::new(),
         Some(&HashSet::from(["CANEWY04".to_string()])),
-        &AresCustomPalettes::default(),
+        &CustomPalettes::default(),
+        false,
     );
     assert_eq!(choice, SpritePaletteChoice::ExtraBuilding);
     let source = load_shp_source(
@@ -2318,628 +1899,6 @@ fn retail_statue_bakes_against_the_theater_lib_palette() {
     let ramp = rules.house_color_ramps.ramp(HouseColorIndex(3));
     assert_eq!(row, &lib.with_house_colors(ramp).to_rgba_bytes());
     assert_ne!(row, &unit.with_house_colors(ramp).to_rgba_bytes());
-}
-
-#[test]
-fn deployed_anim_palette_and_atlas_coverage_share_the_frozen_house() {
-    use crate::rules::ini_parser::IniFile;
-    use crate::sim::anim_class::AnimRemap;
-    use crate::sim::components::AnimClassSpawnDescriptor;
-    use crate::sim::world::Simulation;
-    use crate::util::fixed_math::SimFixed;
-
-    let art_ini = IniFile::from_str("[DEPLOY]\nRate=9\n");
-    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
-        &IniFile::from_str("[Animations]\n0=DEPLOY\n"),
-        &art_ini,
-    )
-    .expect("deploy animation rules");
-    let mut art = ArtRegistry::from_ini(&art_ini);
-    art.bind_anim_frame_count_for_test("DEPLOY", 3);
-    rules.install_art_fixture(art);
-    let mut sim = Simulation::new();
-    let mut atlas = SpriteAtlas::new(Vec::new(), HashMap::new(), ShpPalettes::default());
-    let colors = HouseColorMap::from([("Americans".to_string(), HouseColorIndex(3))]);
-    assert!(atlas_covers_anim_remaps(Some(&atlas), &sim, &colors));
-    let house = sim.intern("Americans");
-    let palette = sim.intern("lib");
-    let type_id = sim.intern("DEPLOY");
-    let spawn = |sim: &mut Simulation| {
-        sim.spawn_anim_object(
-            &rules,
-            AnimClassSpawnDescriptor::new(
-                type_id,
-                10,
-                10,
-                SimFixed::from_num(128),
-                SimFixed::from_num(128),
-                0,
-            ),
-        )
-        .expect("deploy animation constructs")
-    };
-    let deployed = spawn(&mut sim);
-    let cell = spawn(&mut sim);
-    let wreck = spawn(&mut sim);
-    assert!(atlas_covers_anim_remaps(Some(&atlas), &sim, &colors));
-    // The tick's atlas check has seen the anims before their palettes.
-    let mut check = crate::render::entity_atlas_growth::EntityAtlasCheck::default();
-    check.note(sim.take_looks());
-    check.checked(&sim, &colors);
-    assert!(
-        sim.anims_mut_for_test()
-            .set_anim_house_remap(deployed, house)
-    );
-    assert!(
-        sim.anims_mut_for_test()
-            .set_anim_remap(cell, AnimRemap::ColorScheme(HouseColorIndex(5)),)
-    );
-    assert!(
-        sim.anims_mut_for_test()
-            .set_anim_remap(wreck, AnimRemap::ExtraBuildingScheme { house, palette })
-    );
-    check.note(sim.take_looks());
-    assert!(
-        check.finds_miss(&sim, Some(&rules), Some(&atlas), None, &colors),
-        "producer palette assignment must request a refresh without an entity change"
-    );
-    assert!(!atlas_covers_anim_remaps(None, &sim, &colors));
-    assert_eq!(
-        sim.anim(deployed).unwrap().remap(),
-        Some(AnimRemap::House(house))
-    );
-    assert_eq!(
-        anim_remap_color(sim.anim(deployed).unwrap(), sim.interner(), &colors),
-        Some(HouseColorIndex(3))
-    );
-    let remaps = collect_anim_remap_base_keys(&sim, &colors);
-    let selected = ShpPaletteContext::AnimScheme;
-    assert_eq!(
-        remaps,
-        HashSet::from([
-            ("DEPLOY".to_string(), selected, HouseColorIndex(3)),
-            ("DEPLOY".to_string(), selected, HouseColorIndex(5)),
-            (
-                "DEPLOY".to_string(),
-                ShpPaletteContext::ExtraScheme(palette),
-                HouseColorIndex(3)
-            ),
-        ])
-    );
-    let mut keys = HashSet::new();
-    let effects = EffectRegistry {
-        frames: HashMap::from([("DEPLOY".to_string(), ("DEPLOY".to_string(), 3))]),
-        type_ids: HashSet::from(["DEPLOY".to_string()]),
-    };
-    insert_anim_remap_frame_keys(&mut keys, &effects, &remaps);
-    assert_eq!(keys.len(), 9);
-    assert!(keys.iter().all(|key| {
-        key.frame < 3
-            && match key.palette_context {
-                ShpPaletteContext::AnimScheme => {
-                    matches!(key.house_color, HouseColorIndex(3 | 5))
-                }
-                ShpPaletteContext::ExtraScheme(name) => {
-                    name == palette && key.house_color == HouseColorIndex(3)
-                }
-                _ => false,
-            }
-    }));
-    atlas.covered_anim_remaps.extend(remaps.iter().cloned());
-    assert!(
-        atlas_covers_anim_remaps(Some(&atlas), &sim, &colors),
-        "covered live animations do not request another upload"
-    );
-
-    let bytes = save_codec::serialize(&sim).expect("save frozen animation remaps");
-    let restored: Simulation = save_codec::deserialize(&bytes).expect("restore animation remaps");
-    assert_eq!(collect_anim_remap_base_keys(&restored, &colors), remaps);
-    assert_eq!(
-        restored.anim(deployed).unwrap().remap(),
-        Some(AnimRemap::House(house))
-    );
-    assert_eq!(
-        restored.anim(wreck).unwrap().remap(),
-        Some(AnimRemap::ExtraBuildingScheme { house, palette })
-    );
-}
-
-#[test]
-fn object_and_remap_coverage_are_separate_and_follow_the_world() {
-    let (world, interner) = one_object_world("CRATE_SPARK", EntityCategory::Structure);
-    let colors = HouseColorMap::from([("Americans".to_string(), HouseColorIndex(3))]);
-    let remap = HashSet::from([(
-        "CRATE_SPARK".to_string(),
-        ShpPaletteContext::SelectedScheme,
-        HouseColorIndex(3),
-    )]);
-    let none = HashSet::new();
-    let covers = |atlas: Option<&SpriteAtlas>, remaps| {
-        atlas_covers_world(atlas, &world, &colors, &[], remaps, Some(&interner))
-    };
-    assert!(
-        !covers(None, &none),
-        "no atlas yet, and the world draws a sprite"
-    );
-
-    let mut atlas = SpriteAtlas::new(Vec::new(), HashMap::new(), ShpPalettes::default());
-    assert!(!covers(Some(&atlas), &none));
-    atlas
-        .covered_objects
-        .entry("CRATE_SPARK".to_string())
-        .or_default()
-        .insert(HouseColorIndex(3));
-    assert!(covers(Some(&atlas), &none));
-    assert!(
-        !covers(Some(&atlas), &remap),
-        "a coincident entity must not suppress animation preload"
-    );
-    atlas.covered_anim_remaps.extend(remap.iter().cloned());
-    assert!(
-        covers(Some(&atlas), &remap),
-        "loaded animation must not force repeated atlas uploads"
-    );
-
-    let recoloured = HouseColorMap::from([("Americans".to_string(), HouseColorIndex(4))]);
-    assert!(
-        !atlas_covers_world(
-            Some(&atlas),
-            &world,
-            &recoloured,
-            &[],
-            &remap,
-            Some(&interner)
-        ),
-        "a new house colour is a new pair"
-    );
-    assert!(
-        !atlas_covers_world(
-            Some(&atlas),
-            &world,
-            &colors,
-            &["GACNST"],
-            &remap,
-            Some(&interner)
-        ),
-        "deploy targets are pairs in every house colour"
-    );
-}
-
-#[test]
-fn a_collected_pair_is_covered_even_when_nothing_of_it_is_drawable() {
-    // A type whose frame 0 is empty or whose SHP is missing has no atlas entry
-    // at all. Coverage by collected pairs keeps it from forcing a refresh on
-    // every check, as a frame-0 entry probe would.
-    let (world, interner) = one_object_world("NOSHAPE", EntityCategory::Structure);
-    let colors = HouseColorMap::from([("Americans".to_string(), HouseColorIndex(1))]);
-    let mut atlas = SpriteAtlas::new(Vec::new(), HashMap::new(), ShpPalettes::default());
-    let covers = |atlas: &SpriteAtlas| {
-        atlas_covers_world(
-            Some(atlas),
-            &world,
-            &colors,
-            &[],
-            &HashSet::new(),
-            Some(&interner),
-        )
-    };
-    atlas.unrenderable.insert(make_shp_key("NOSHAPE", 0));
-    assert!(!covers(&atlas));
-    atlas
-        .covered_objects
-        .entry("NOSHAPE".to_string())
-        .or_default()
-        .insert(HouseColorIndex(1));
-    assert!(covers(&atlas));
-    assert!(atlas.get(&make_shp_key("NOSHAPE", 0)).is_none());
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; actual growth-page uploads"]
-fn refreshed_sprites_upload_to_a_growth_page_and_leave_resident_ones_in_place() {
-    let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-    let batch = BatchRenderer::new_with_device(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    );
-    // One raw frame a sprite, filled with its palette index.
-    let frames = [([3, 2], 7), ([4, 3], 11), ([2, 5], 9)];
-    let shp = raw_shp(&frames);
-    let source_digest = ShpSource::decode(
-        std::sync::Arc::<[u8]>::from(shp.as_slice()).into(),
-        "growth fixture".into(),
-        (0, 0),
-    )
-    .unwrap()
-    .source_digest;
-    let sprite = |type_id: &str, frame: usize, palette| RenderedShpSprite {
-        key: make_shp_key(type_id, 0),
-        palette,
-        shp: std::sync::Arc::<[u8]>::from(shp.as_slice()).into(),
-        source_digest,
-        frame,
-        width: frames[frame].0[0],
-        height: frames[frame].0[1],
-        offset_x: 0.0,
-        offset_y: 0.0,
-        canvas_rect: [
-            0.0,
-            0.0,
-            frames[frame].0[0] as f32,
-            frames[frame].0[1] as f32,
-        ],
-        extended: false,
-    };
-    let resident_palette = Palette::from_rgb(|i| [i, 255 - i, 7]);
-    let new_palette = Palette::from_rgb(|i| [3, i, i / 2]);
-    let mut palettes = ShpPalettes::default();
-    let resident_row = palettes.row(&resident_palette).unwrap();
-    let mut atlas = pack_sprites(
-        &gpu.device,
-        &gpu.queue,
-        &batch,
-        vec![sprite("RESIDENT", 0, resident_row)],
-        palettes,
-    );
-    let resident = *atlas.get(&make_shp_key("RESIDENT", 0)).unwrap();
-    let rows_texture = atlas.palettes.texture.clone().unwrap();
-
-    // A refresh renders against a copy of the atlas's palettes, which a new
-    // house colour extends by a row.
-    let mut palettes = atlas.palettes.clone();
-    let new_row = palettes.row(&new_palette).unwrap();
-    assert_eq!(palettes.row(&resident_palette), Some(resident_row));
-    atlas.append_sprites(
-        &gpu.device,
-        &gpu.queue,
-        &batch,
-        vec![sprite("WIDE", 1, new_row), sprite("TALL", 2, resident_row)],
-        palettes,
-    );
-
-    assert_eq!(
-        atlas.page_count(),
-        2,
-        "one growth page after the packed one"
-    );
-    let after = *atlas.get(&make_shp_key("RESIDENT", 0)).unwrap();
-    assert_eq!(
-        (after.page, after.uv_origin, after.uv_size),
-        (resident.page, resident.uv_origin, resident.uv_size),
-        "resident sprites never move"
-    );
-    assert_eq!(after.source_palette, resident_row + 1);
-    assert!(
-        atlas.palettes.texture.as_ref() == Some(&rows_texture),
-        "resident pages keep binding the palette rows the refresh wrote"
-    );
-    let reference = {
-        use wgpu::util::DeviceExt;
-        let rows = [resident_palette, new_palette].map(|palette| palette.to_rgba_bytes());
-        gpu.device
-            .create_texture_with_data(
-                &gpu.queue,
-                &wgpu::TextureDescriptor {
-                    label: None,
-                    size: crate::render::terrain_draw_gpu_tests::extent([256, 2]),
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &rows.concat(),
-            )
-            .create_view(&Default::default())
-    };
-    assert_eq!(
-        gpu.read_float_texels(&rows_texture.1, [0, 0], [256, 2]),
-        gpu.read_float_texels(&reference, [0, 0], [256, 2]),
-        "the pack uploaded the resident row and the refresh appended the new one"
-    );
-    let growth = atlas.growth.as_ref().expect("growth page");
-    let page = &atlas.pages[growth.page].texture;
-    let indices = atlas.growth_indices[&growth.page].create_view(&Default::default());
-    for (type_id, index, size, origin, row) in [
-        // Tallest first: TALL opens the shelf, WIDE follows after 1px padding.
-        ("TALL", 9u8, [2u32, 5u32], [0u32, 0u32], resident_row),
-        ("WIDE", 11, [4, 3], [3, 0], new_row),
-    ] {
-        let entry = atlas.get(&make_shp_key(type_id, 0)).unwrap();
-        assert_eq!(usize::from(entry.page), growth.page);
-        assert_eq!(entry.source_palette, row + 1, "{type_id} palette row");
-        assert_eq!(
-            [
-                (entry.uv_origin[0] * page.width as f32).round() as u32,
-                (entry.uv_origin[1] * page.height as f32).round() as u32,
-            ],
-            origin
-        );
-        assert_eq!(entry.pixel_size, size.map(|v| v as f32));
-        assert_eq!(
-            gpu.read_uint_texels(&indices, origin, size),
-            vec![index; (size[0] * size[1]) as usize],
-            "{type_id} indices uploaded to its rectangle"
-        );
-    }
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; actual band uploads"]
-fn map_load_pages_upload_in_shelf_bands_decoding_each_sprite_frame() {
-    // Shelves at rows 0, 4 and 7 of a 10x8 page, as the pack lays them out.
-    // A zero- or one-byte band uploads each shelf on its own, 31 bytes (one
-    // past the first shelf's 30) the first two shelves together, and an
-    // unbounded band all of them in one write; each must decode every
-    // sprite's frame onto its rectangle and leave the rest zero.
-    let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-    let batch = BatchRenderer::new_with_device(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    );
-    let palette_rows = ShpPalettes::default().upload(&gpu.device, &gpu.queue);
-    let size = [10u32, 8];
-    let shelves: [(u8, [u32; 2], [u32; 2]); 4] = [
-        (1, [4, 3], [0, 0]),
-        (2, [3, 2], [5, 0]),
-        (3, [6, 2], [0, 4]),
-        (4, [2, 1], [0, 7]),
-    ];
-    let mut expected = vec![0u8; (size[0] * size[1]) as usize];
-    for &(index, [width, height], [x, y]) in &shelves {
-        for row in y..y + height {
-            let start = (row * size[0] + x) as usize;
-            expected[start..start + width as usize].fill(index);
-        }
-    }
-    let shp = raw_shp(&shelves.map(|(index, size, _)| (size, index)));
-    let source_digest = ShpSource::decode(
-        std::sync::Arc::<[u8]>::from(shp.as_slice()).into(),
-        "band fixture".into(),
-        (0, 0),
-    )
-    .unwrap()
-    .source_digest;
-    for band_bytes in [0, 1, 31, u64::MAX] {
-        let sprites: Vec<RenderedShpSprite> = shelves
-            .iter()
-            .enumerate()
-            .map(|(frame, &(index, [width, height], _))| RenderedShpSprite {
-                key: make_shp_key(&format!("SHELF{index}"), 0),
-                palette: 0,
-                shp: std::sync::Arc::<[u8]>::from(shp.as_slice()).into(),
-                source_digest,
-                frame,
-                width,
-                height,
-                offset_x: 0.0,
-                offset_y: 0.0,
-                canvas_rect: [0.0, 0.0, width as f32, height as f32],
-                extended: false,
-            })
-            .collect();
-        let placed: Vec<(usize, [u32; 2])> = shelves
-            .iter()
-            .enumerate()
-            .map(|(idx, &(_, _, origin))| (idx, origin))
-            .collect();
-        let (_, indices) = batch.create_indexed_page(&gpu.device, size[0], size[1], &palette_rows);
-        upload_shelves(
-            &gpu.device,
-            &gpu.queue,
-            &indices,
-            &sprites,
-            &placed,
-            band_bytes,
-        );
-        assert_eq!(
-            gpu.read_uint_texels(&indices.create_view(&Default::default()), [0, 0], size),
-            expected,
-            "band {band_bytes}: sprites on their rectangles, zero elsewhere"
-        );
-    }
-}
-
-#[test]
-#[ignore = "requires retail archives; animation registration and drawing must use the same physical file"]
-fn retail_animations_render_from_the_file_their_frames_are_counted_in() {
-    // Registration and drawing share the reached AnimType image owner,
-    // independently of any same-named Techno. Compare real retail sources.
-    //
-    // Run: RA2_DIR=<retail root> cargo test -p vera20k --lib \
-    //     retail_animations_render_from_the_file -- --ignored --nocapture
-    let root = std::env::var("RA2_DIR")
-        .ok()
-        .filter(|path| !path.trim().is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            crate::util::config::GameConfig::load()
-                .expect("set RA2_DIR or provide config.toml for this ignored test")
-                .paths
-                .ra2_dir
-        });
-    let scenario =
-        crate::headless_scenario::load(&root, "Dustbowl.mmx", 0x0B21_D6E5).expect("Dustbowl loads");
-    let mut assets =
-        AssetManager::new(&root, MediaArchiveMode::STOCK_DIGITAL).expect("retail archives");
-    let theater_name = scenario.map.header.theater.clone();
-    let theater =
-        crate::map::theater::load_theater(&mut assets, &theater_name).expect("theater loads");
-    let rules = &scenario.runtime.resources.rules;
-    let art = rules.art();
-
-    let mut names: std::collections::BTreeSet<String> =
-        collect_effect_names(rules).into_iter().collect();
-    names.extend(art.building_anim_roots());
-    let mut unreachable = Vec::new();
-    for name in &names {
-        let candidates =
-            effect_anim_shp_candidates(name, Some(art), theater.extension, &theater_name);
-        let Some((counted, _)) = find_shp(&assets, &candidates) else {
-            continue;
-        };
-        let object = load_shp_source(
-            &assets,
-            name,
-            None,
-            theater.extension,
-            &theater_name,
-            Some(rules),
-            Some(art),
-            ShpImageKind::Animation,
-        )
-        .map(|source| source.found_name);
-        if object.as_deref() != Some(counted) {
-            unreachable.push(format!(
-                "{name}: counted in {counted}, object naming {object:?}"
-            ));
-        }
-    }
-    eprintln!(
-        "{} of {} animation sources on {theater_name} disagree:\n{}",
-        unreachable.len(),
-        names.len(),
-        unreachable.join("\n")
-    );
-    assert!(
-        unreachable.is_empty(),
-        "every registered animation must decode the file its frames were counted in"
-    );
-}
-
-#[test]
-fn animation_atlas_candidates_keep_exact_type_image_and_skip_unread_d() {
-    let mut art = ArtRegistry::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-        "[ FX]\nImage=REAL\n[FX]\nImage=WRONG\n",
-    ));
-    art.apply_anim_type_read_states(&[(" FX".to_owned(), true), ("D".to_owned(), false)]);
-    assert_eq!(
-        effect_anim_shp_candidates(" FX", Some(&art), "TEM", "TEMPERATE"),
-        vec!["REAL.SHP", "RGAL.SHP", "REAL.TEM"]
-    );
-    assert_eq!(
-        effect_anim_shp_candidates("FX", Some(&art), "TEM", "TEMPERATE"),
-        vec!["WRONG.SHP", "WGONG.SHP", "WRONG.TEM"]
-    );
-    assert!(effect_anim_shp_candidates("D", Some(&art), "TEM", "TEMPERATE").is_empty());
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; separate native Particle, Techno and saved unread Anim images"]
-fn cell_anim_keeps_particle_and_object_images_independent_across_load() {
-    use crate::rules::ini_parser::IniFile;
-    use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
-
-    let directory = StoredFrameTestDirectory::new();
-    std::fs::write(
-        directory.0.join("FX.SHP"),
-        raw_shp(&[([3, 2], 7), ([3, 2], 7)]),
-    )
-    .unwrap();
-    std::fs::write(
-        directory.0.join("E1.SHP"),
-        raw_shp(&[([2, 2], 8), ([2, 2], 8)]),
-    )
-    .unwrap();
-    std::fs::write(directory.0.join("ANIM.PAL"), [1u8; 768]).unwrap();
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let art = IniFile::from_str("[FX]\nRate=1\n[E1]\nFoundation=1x1\n");
-    let mut layers = RulesLayerStack::new(IniFile::from_str(
-        "[BuildingTypes]\n0=FX\n[FX]\nImage=E1\n\
-         [Particles]\n0=P\n[P]\nImage=FX\n\
-         [OverlayTypes]\n0=OV\n[OV]\nLand=Clear\n",
-    ));
-    layers.push(
-        RulesLayerKind::Scenario,
-        IniFile::from_str("[OV]\nCellAnim=FX\n"),
-    );
-    let mut processed = layers.process_with_fixed_art(&art).unwrap();
-    let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-    let batch = BatchRenderer::new_with_device(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    );
-    let palette = Palette::from_rgb(|_| [4, 4, 4]);
-    let colors = HouseColorMap::from([("Americans".to_owned(), HouseColorIndex(0))]);
-    for saved in [false, true] {
-        if saved {
-            processed
-                .restore_object_image_loads_for_test("TEMPERATE")
-                .unwrap();
-        }
-        let mut rules = RuleSet::from_processed_rules(&processed).unwrap();
-        rules.install_art_data(ArtRegistry::from_ini(&art));
-        rules.bind_anim_class_assets(&["FX".into()], &assets, "TEM", "TEMPERATE");
-        let catalog = crate::rules::effect_asset_catalog::EffectAssetCatalog::bind(
-            &rules,
-            &assets,
-            "TEM",
-            "TEMPERATE",
-        );
-        assert_eq!(catalog.raw_frame_count("FX"), Some(2));
-        let atlas = build_sprite_atlas(
-            &gpu.device,
-            &gpu.queue,
-            &batch,
-            &Default::default(),
-            &assets,
-            &palette,
-            "TEM",
-            "TEMPERATE",
-            Some(&rules),
-            Some(rules.art()),
-            &colors,
-            &["FX"],
-            &Default::default(),
-            &Default::default(),
-            &Default::default(),
-            Some(&palette),
-            None,
-            None,
-        )
-        .unwrap();
-        let key = |context| ShpSpriteKey {
-            palette_context: context,
-            type_id: "FX".into(),
-            facing: 0,
-            frame: 0,
-            house_color: HouseColorIndex(0),
-        };
-        assert_eq!(
-            atlas
-                .get(&key(ShpPaletteContext::Legacy))
-                .unwrap()
-                .pixel_size,
-            [2.0, 2.0]
-        );
-        assert_eq!(
-            atlas
-                .get(&key(ShpPaletteContext::Particle))
-                .unwrap()
-                .pixel_size,
-            [3.0, 2.0]
-        );
-        let anim = atlas.get(&key(ShpPaletteContext::GlobalAnim));
-        if saved {
-            assert_eq!(
-                anim.unwrap().pixel_size,
-                [3.0, 2.0],
-                "AnimTypeLoad428855 uses FX.SHP, not Techno Image=E1"
-            );
-            let config = rules.art().anim_runtime_config("FX").unwrap();
-            assert_eq!(
-                (config.end, config.loop_end, config.middle_frame),
-                (0, 0, Some(0))
-            );
-        } else {
-            assert!(anim.is_none(), "fresh ctor-only Anim has no shape");
-        }
-    }
 }
 
 /// Production Rules layering, atlas load/refresh, texture growth and a real
@@ -2965,6 +1924,8 @@ fn building_palette_groups_survive_refresh_and_palette_texture_growth() {
             "CELL.SHP",
             "AMK.SHP",
             "BMK.SHP",
+            "PAD.SHP",
+            "DOOR.SHP",
             "WRECK.SHP",
         ] {
             std::fs::write(directory.0.join(name), &shp).unwrap();
@@ -2979,8 +1940,11 @@ fn building_palette_groups_survive_refresh_and_palette_texture_growth() {
         }
         let assets = AssetManager::from_loose_root_for_test(&directory.0);
         let art = IniFile::from_str(
-            "[FIRST]\nPalette=first\nImage=A\nBuildup=AMK\n[EMPTY]\nImage=A\nBuildup=AMK\n\
-         [B]\nPalette=second\nBuildup=BMK\n[MISS]\nPalette=absent\n[CELL]\nPalette=second\nTerrainPalette=yes\n[WRECK]\nEnd=2\n",
+            "[FIRST]\nPalette=first\nImage=A\nBuildup=AMK\n\
+             [EMPTY]\nImage=A\nBuildup=AMK\nBibShape=PAD\nDeployingAnim=DOOR\n\
+             [B]\nPalette=second\nBuildup=BMK\nBibShape=PAD\nUnderDoorAnim=DOOR\n\
+             [MISS]\nPalette=absent\nBibShape=PAD\n\
+             [CELL]\nPalette=second\nTerrainPalette=yes\nBibShape=PAD\n[WRECK]\nEnd=2\n",
         );
         let mut layers = RulesLayerStack::new(IniFile::from_str(
             "[BuildingTypes]\n0=A\n1=B\n2=MISS\n3=CELL\n[A]\nImage=FIRST\nStrength=10\nDestroyAnim=WRECK\n[B]\nStrength=10\nDestroyAnim=WRECK\n[MISS]\nStrength=10\n[CELL]\nStrength=10\n[Animations]\n0=WRECK\n",
@@ -3014,6 +1978,7 @@ fn building_palette_groups_survive_refresh_and_palette_texture_growth() {
                 &gpu.queue,
                 &batch,
                 &entities,
+                false,
                 &assets,
                 &unit,
                 "tem",
@@ -3039,10 +2004,7 @@ fn building_palette_groups_survive_refresh_and_palette_texture_growth() {
         let resident = *first.get(&key("A")).unwrap();
         let resident_unit_row = first.palettes.rows.get(&unit.to_rgba_bytes()).copied();
         let old_texture = first.palettes.texture.as_ref().unwrap().0.clone();
-        let old_binding = first.pages[resident.page as usize]
-            .texture
-            .bind_group
-            .clone();
+        let old_binding = first.pages[resident.page as usize].bind_group.clone();
         // Fill real atlas row storage before the late types arrive. B's distinct
         // Ares palette and CELL's terrain palette get high rows; OFF B correctly
         // reuses the already-resident Unit fallback row.
@@ -3054,10 +2016,7 @@ fn building_palette_groups_survive_refresh_and_palette_texture_growth() {
         }
         first.append_sprites(&gpu.device, &gpu.queue, &batch, Vec::new(), palettes);
         assert_ne!(first.palettes.texture.as_ref().unwrap().0, old_texture);
-        assert_ne!(
-            first.pages[resident.page as usize].texture.bind_group,
-            old_binding
-        );
+        assert_ne!(first.pages[resident.page as usize].bind_group, old_binding);
         let atlas = load(&["A", "B", "MISS", "CELL"], Some(first));
         assert_eq!(
             atlas.get(&key("A")).unwrap().source_palette,
@@ -3124,14 +2083,14 @@ fn building_palette_groups_survive_refresh_and_palette_texture_growth() {
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             );
             {
-                let mut pass = crate::app::presentation::sidebar_render::begin_main_load_pass(
+                let mut pass = crate::render::main_pass::begin_main_load_pass(
                     &mut encoder,
                     &color,
                     &depth_view,
                 );
                 batch.draw_with_buffer_no_depth(
                     &mut pass,
-                    &atlas.page(entry.page as usize).unwrap().texture,
+                    atlas.pages().get(entry.page as usize).unwrap(),
                     buffer,
                     count,
                 );
@@ -3140,6 +2099,32 @@ fn building_palette_groups_survive_refresh_and_palette_texture_growth() {
             gpu.finish(encoder, &[read], size).remove(0)
         };
         let high_pixels = draw(&atlas, &high);
+        // The very same pad and door pixels belong to different buildings.
+        // Each part must still match its own body after the second load.
+        for owner in ["A", "B", "MISS", "CELL"] {
+            let object = rules.object(owner).unwrap();
+            let art = rules
+                .art()
+                .resolve_metadata_entry(owner, &object.image)
+                .unwrap();
+            let context = building_art_palette_context(art, Some(&rules), owner);
+            let body = atlas.get(&key(owner)).unwrap();
+            for part in art
+                .bib_shape
+                .as_deref()
+                .into_iter()
+                .chain(art.factory_door.names())
+            {
+                let entry = atlas
+                    .get(&ShpSpriteKey {
+                        palette_context: context,
+                        ..key(part)
+                    })
+                    .unwrap();
+                assert_eq!(entry.source_palette, body.source_palette, "{owner} {part}");
+                assert_eq!(draw(&atlas, entry), draw(&atlas, body), "{owner} {part}");
+            }
+        }
         let b_pixels = draw(&atlas, atlas.get(&key("B")).unwrap());
         assert_eq!(
             high_pixels,
@@ -3173,7 +2158,7 @@ fn building_palette_groups_survive_refresh_and_palette_texture_growth() {
         // building or extra-building request remains in the world.
         use crate::sim::anim_class::AnimRemap;
         use crate::sim::components::AnimClassSpawnDescriptor;
-        use crate::sim::world::Simulation;
+        use crate::sim_runtime::world::Simulation;
         use crate::util::fixed_math::SimFixed;
         let mut sim = Simulation::new();
         let house = sim.intern("Americans");
@@ -3209,6 +2194,7 @@ fn building_palette_groups_survive_refresh_and_palette_texture_growth() {
                 &gpu.queue,
                 &batch,
                 sim.entities(),
+                false,
                 &assets,
                 &unit,
                 "tem",
@@ -3290,335 +2276,6 @@ fn building_palette_groups_survive_refresh_and_palette_texture_growth() {
     }
 }
 
-fn physical_frame_texels(
-    gpu: &crate::render::terrain_draw_gpu_tests::Gpu,
-    atlas: &SpriteAtlas,
-    entry: &ShpSpriteEntry,
-) -> Vec<u8> {
-    let page = &atlas.pages[usize::from(entry.page)].texture;
-    let origin = [
-        (entry.uv_origin[0] * page.width as f32).round() as u32,
-        (entry.uv_origin[1] * page.height as f32).round() as u32,
-    ];
-    gpu.read_uint_texels(&page.view, origin, entry.pixel_size.map(|v| v as u32))
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; production physical-frame packing/readback"]
-fn physical_frames_share_initial_indices_without_merging_logical_palettes_or_offsets() {
-    let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-    let batch = BatchRenderer::new_with_device(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    );
-    let bytes = raw_shp(&[([64, 64], 16), ([64, 64], 17)]);
-    let relocated_bytes = bytes.clone();
-    let source = ShpSource::decode(
-        std::sync::Arc::<[u8]>::from(bytes.as_slice()).into(),
-        "SOURCE.SHP".into(),
-        (0, 0),
-    )
-    .unwrap();
-    // A separately allocated resolver result with different draw offsets still
-    // supplies the same physical frame. Pointer/name identity is insufficient.
-    let relocated = ShpSource::decode(
-        std::sync::Arc::<[u8]>::from(relocated_bytes.as_slice()).into(),
-        "ALIAS.SHP".into(),
-        (7, -5),
-    )
-    .unwrap();
-    let red = Palette::from_rgb(|i| [i, 0, 0]);
-    let green = Palette::from_rgb(|i| [0, i, 0]);
-    let blue = Palette::from_rgb(|i| [0, 0, i]);
-    let key = |name: &str, context, color, frame| ShpSpriteKey {
-        palette_context: context,
-        type_id: name.into(),
-        facing: 0,
-        frame,
-        house_color: HouseColorIndex(color),
-    };
-    let keys = [
-        key("RED", ShpPaletteContext::SelectedScheme, 2, 0),
-        key("GREEN", ShpPaletteContext::Cell, 3, 0),
-        key("BLUE", ShpPaletteContext::GlobalAnim, 4, 0),
-        key("RED", ShpPaletteContext::SelectedScheme, 2, 1),
-    ];
-    let mut palettes = ShpPalettes::default();
-    let sprites: Vec<_> = [
-        (&source, &red),
-        (&relocated, &green),
-        (&source, &blue),
-        (&source, &red),
-    ]
-    .into_iter()
-    .zip(&keys)
-    .map(|((source, palette), key)| {
-        render_shp_key(source, palette, false, key, None, &mut palettes).unwrap()
-    })
-    .collect();
-    let expected: Vec<_> = sprites
-        .iter()
-        .map(|s| {
-            (
-                s.palette + 1,
-                [s.offset_x, s.offset_y],
-                s.canvas_rect,
-                s.extended,
-                s.indices(),
-            )
-        })
-        .collect();
-    let atlas = pack_sprites(&gpu.device, &gpu.queue, &batch, sprites, palettes);
-    assert_eq!(atlas.sprite_count(), 4, "all logical draw keys survive");
-    let entries: Vec<_> = keys.iter().map(|key| atlas.get(key).unwrap()).collect();
-    let rectangle = |entry: &ShpSpriteEntry| (entry.page, entry.uv_origin, entry.uv_size);
-    for entry in &entries[1..3] {
-        assert_eq!(
-            rectangle(entry),
-            rectangle(entries[0]),
-            "one immutable index rectangle"
-        );
-        assert_ne!(
-            entry.source_palette, entries[0].source_palette,
-            "palette identity stays logical"
-        );
-    }
-    assert_ne!(
-        rectangle(entries[3]),
-        rectangle(entries[0]),
-        "a differing selected frame stays distinct"
-    );
-    for (entry, (palette, offset, canvas, extended, pixels)) in entries.iter().zip(expected) {
-        assert_eq!(entry.source_palette, palette);
-        assert_eq!([entry.offset_x, entry.offset_y], offset);
-        assert_eq!(entry.canvas_rect, canvas);
-        assert_eq!(entry.extended, extended);
-        assert_eq!(physical_frame_texels(&gpu, &atlas, entry), pixels);
-    }
-    assert_eq!(
-        atlas
-            .pages
-            .iter()
-            .map(|p| u64::from(p.texture.width) * u64::from(p.texture.height))
-            .sum::<u64>(),
-        11_868,
-        "two physical64x64 frames, not four palette/context copies"
-    );
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; production physical-frame growth/readback"]
-fn physical_frames_reuse_initial_and_growth_rectangles_but_not_different_sources() {
-    let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-    let batch = BatchRenderer::new_with_device(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    );
-    let bytes = raw_shp(&[([3, 2], 16), ([4, 3], 17)]);
-    let other_bytes = raw_shp(&[([3, 2], 99)]);
-    let source = ShpSource::decode(
-        std::sync::Arc::<[u8]>::from(bytes.as_slice()).into(),
-        "SOURCE.SHP".into(),
-        (0, 0),
-    )
-    .unwrap();
-    // Same resolved name/frame/dimensions does not alias changed source bytes.
-    let other = ShpSource::decode(
-        std::sync::Arc::<[u8]>::from(other_bytes.as_slice()).into(),
-        "SOURCE.SHP".into(),
-        (0, 0),
-    )
-    .unwrap();
-    let red = Palette::from_rgb(|i| [i, 0, 0]);
-    let green = Palette::from_rgb(|i| [0, i, 0]);
-    let mut palettes = ShpPalettes::default();
-    let first = make_shp_key("FIRST", 0);
-    let sprite = render_shp_key(&source, &red, false, &first, None, &mut palettes).unwrap();
-    let mut atlas = pack_sprites(&gpu.device, &gpu.queue, &batch, vec![sprite], palettes);
-    let resident = *atlas.get(&first).unwrap();
-    let rectangle = |entry: &ShpSpriteEntry| (entry.page, entry.uv_origin, entry.uv_size);
-    let mut recolored = make_shp_key("RECOLORED", 0);
-    recolored.palette_context = ShpPaletteContext::Cell;
-    recolored.house_color = HouseColorIndex(3);
-    let mut palettes = atlas.palettes.clone();
-    let sprite = render_shp_key(&source, &green, false, &recolored, None, &mut palettes).unwrap();
-    atlas.append_sprites(&gpu.device, &gpu.queue, &batch, vec![sprite], palettes);
-    assert_eq!(
-        atlas.page_count(),
-        1,
-        "palette-only growth opens no4096x4096 page"
-    );
-    assert!(atlas.growth.is_none());
-    assert_eq!(
-        rectangle(atlas.get(&recolored).unwrap()),
-        rectangle(&resident)
-    );
-    assert_ne!(
-        atlas.get(&recolored).unwrap().source_palette,
-        resident.source_palette
-    );
-
-    let mut fresh = make_shp_key("FRESH", 0);
-    fresh.frame = 1;
-    let mut same_batch = fresh.clone();
-    same_batch.type_id = "SAME_BATCH".into();
-    same_batch.palette_context = ShpPaletteContext::GlobalAnim;
-    let different = make_shp_key("DIFFERENT", 0);
-    let mut palettes = atlas.palettes.clone();
-    let sprites = [
-        (&source, &red, &fresh),
-        (&source, &green, &same_batch),
-        (&other, &red, &different),
-    ]
-    .into_iter()
-    .map(|(s, p, k)| render_shp_key(s, p, false, k, None, &mut palettes).unwrap())
-    .collect();
-    atlas.append_sprites(&gpu.device, &gpu.queue, &batch, sprites, palettes);
-    assert_eq!(atlas.page_count(), 2);
-    assert_eq!(
-        rectangle(atlas.get(&fresh).unwrap()),
-        rectangle(atlas.get(&same_batch).unwrap())
-    );
-    assert_ne!(
-        rectangle(atlas.get(&different).unwrap()),
-        rectangle(&resident)
-    );
-    assert_ne!(
-        rectangle(atlas.get(&different).unwrap()),
-        rectangle(atlas.get(&fresh).unwrap())
-    );
-
-    let mut late = fresh.clone();
-    late.type_id = "LATE".into();
-    let mut palettes = atlas.palettes.clone();
-    let sprite = render_shp_key(&source, &green, false, &late, None, &mut palettes).unwrap();
-    atlas.append_sprites(&gpu.device, &gpu.queue, &batch, vec![sprite], palettes);
-    assert_eq!(atlas.sprite_count(), 6);
-    assert_eq!(
-        rectangle(atlas.get(&late).unwrap()),
-        rectangle(atlas.get(&fresh).unwrap()),
-        "growth admission indexes the next refresh too"
-    );
-    assert_eq!(rectangle(atlas.get(&first).unwrap()), rectangle(&resident));
-    for (key, value, size) in [
-        (&first, 16, 6),
-        (&recolored, 16, 6),
-        (&fresh, 17, 12),
-        (&same_batch, 17, 12),
-        (&late, 17, 12),
-        (&different, 99, 6),
-    ] {
-        assert_eq!(
-            physical_frame_texels(&gpu, &atlas, atlas.get(key).unwrap()),
-            vec![value; size]
-        );
-    }
-}
-
-/// Phobos UnitClass_DrawIt_OreGath73D223 draws the selected AnimType's
-/// actual Shape and a raw frame, with ANIM.PAL and no AnimType art offsets.
-/// This exercises production rules, image binding, residency and CPU rendering;
-/// it is not a GPU/native visual-parity claim.
-#[test]
-#[cfg(feature = "phobos")]
-fn custom_harvest_uses_bound_theater_shape_all_frames_and_own_placement() {
-    use crate::rules::ini_parser::IniFile;
-    let directory = StoredFrameTestDirectory::new();
-    std::fs::write(
-        directory.0.join("OREIMAGE.TEM"),
-        raw_shp(&[([2, 2], 1); 160]),
-    )
-    .unwrap();
-    std::fs::write(directory.0.join("OREIMAGE.SHP"), raw_shp(&[([4, 4], 2)])).unwrap();
-    let assets = AssetManager::from_loose_root_for_test(&directory.0);
-    let ini = IniFile::from_str(
-        "[VehicleTypes]\n0=HARV\n[HARV]\nHarvester=yes\nOreGathering.Anims=GATHER\n\
-         OreGathering.FramesPerDir=20\n[Animations]\n0=GATHER\n",
-    );
-    let art = IniFile::from_str(
-        "[GATHER]\nImage=OREIMAGE\nTheater=yes\nShadow=no\nAltPalette=yes\n\
-         XDrawOffset=30\nYDrawOffset=40\n",
-    );
-    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
-    rules.install_art_data(ArtRegistry::from_ini(&art));
-    let mut needed = HashSet::new();
-    let mut files = HashMap::new();
-    register_custom_harvest_frames(
-        &mut needed,
-        &mut files,
-        &assets,
-        &rules,
-        Some(rules.art()),
-        "tem",
-        "TEMPERATE",
-    );
-    let file = &files[&(ShpImageKind::Animation, "GATHER".to_owned())];
-    assert_eq!(file, "OREIMAGE.TEM");
-    let key = ShpSpriteKey {
-        palette_context: ShpPaletteContext::Harvest,
-        type_id: "GATHER".into(),
-        facing: 0,
-        frame: 159,
-        house_color: HouseColorIndex(0),
-    };
-    assert!(
-        needed.contains(&key),
-        "the last facing's frame remains resident"
-    );
-    let source = load_shp_source(
-        &assets,
-        "GATHER",
-        Some(file),
-        "tem",
-        "TEMPERATE",
-        Some(&rules),
-        Some(rules.art()),
-        ShpImageKind::Animation,
-    )
-    .unwrap();
-    assert_eq!(
-        sprite_palette_for_key(
-            &key,
-            Some(rules.art()),
-            &HashSet::new(),
-            &HashSet::new(),
-            None,
-            &AresCustomPalettes::default()
-        ),
-        SpritePaletteChoice::Anim,
-        "AltPalette belongs to AnimClass drawing, not the gather hook",
-    );
-    let palette = Palette::from_bytes(&[0; 768]).unwrap();
-    let sprite = render_shp_key(
-        &source,
-        &palette,
-        false,
-        &key,
-        Some(&rules),
-        &mut ShpPalettes::default(),
-    )
-    .unwrap();
-    assert_eq!([sprite.width, sprite.height], [2, 2]);
-    assert!(sprite.indices().iter().all(|&index| index == 1));
-    assert_eq!([sprite.offset_x, sprite.offset_y], [-1.0, -1.0]);
-    let ordinary = ShpSpriteKey {
-        palette_context: ShpPaletteContext::GlobalAnim,
-        ..key
-    };
-    let ordinary = render_shp_key(
-        &source,
-        &palette,
-        false,
-        &ordinary,
-        Some(&rules),
-        &mut ShpPalettes::default(),
-    )
-    .unwrap();
-    assert_eq!([ordinary.offset_x, ordinary.offset_y], [29.0, 39.0]);
-}
-
 #[test]
 fn building_type_bounds_match_native_header_recipe() {
     // Inputs are supplied metadata from the original465570 execution, not
@@ -3697,6 +2354,7 @@ fn building_type_bounds_match_native_header_recipe() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn building_type_bounds_publish_with_color_growth_type_growth_and_abort() {
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("RushHr.map")
     else {
@@ -3711,6 +2369,7 @@ fn building_type_bounds_publish_with_color_growth_type_growth_and_abort() {
         prepare_sprite_atlas(
             limit,
             &entities,
+            false,
             &assets,
             &theater.unit_palette,
             "ubn",
@@ -3724,6 +2383,7 @@ fn building_type_bounds_publish_with_color_growth_type_growth_and_abort() {
             &Default::default(),
             None,
             old,
+            None,
             None,
         )
     };
@@ -3786,298 +2446,272 @@ fn building_type_bounds_publish_with_color_growth_type_growth_and_abort() {
     assert_eq!(extended.building_type_bounds.len(), 2);
 }
 
-/// Objects of one type and owner give one coverage pair between them;
-/// another owner's keeps its own.
+/// VERA-only, experimental (docs/en/zoom-one-pass.md, "picture streaming"): a
+/// 4x picture's frames reach the atlas's pages at game pixels, one texel
+/// each, and its file is handed on to stream at 4x while zoomed in.
 #[test]
-fn object_pairs_give_each_type_and_owner_once() {
-    let colors = HouseColorMap::from([
-        ("Americans".to_string(), HouseColorIndex(2)),
-        ("Russians".to_string(), HouseColorIndex(5)),
-    ]);
-    let mut world = crate::sim::entity_store::EntityStore::new();
-    for (id, owner) in [(1, "Americans"), (2, "Americans"), (3, "Russians")] {
-        let mut entity = crate::sim::game_entity::GameEntity::test_default(id, "E1", owner, 5, 5);
-        entity.set_is_voxel_for_test(false);
-        world.insert(entity);
-    }
-    let interner = crate::sim::intern::test_interner();
-    let pairs: Vec<_> = object_pairs(&world, &colors, &[], Some(&interner)).collect();
-    assert_eq!(
-        pairs,
-        [("E1", HouseColorIndex(2)), ("E1", HouseColorIndex(5))]
-    );
-}
-
-#[test]
-fn retail_spy_atlas_loads_its_default_disguise_without_a_real_infantryman() {
-    use crate::sim::{house_state::HouseState, world::Simulation};
-    let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art() else {
-        return;
-    };
-    let (_, mut assets) = crate::rules::retail_ini_fixture::retail_assets().unwrap();
-    let theater = crate::map::theater::load_theater(&mut assets, "TEMPERATE").unwrap();
-    let mut sim = Simulation::with_seed(3);
-    let owner = sim.intern("Americans");
-    sim.register_house(HouseState::new(owner, 0, None, false, 0, 10));
-    let spy = sim
-        .spawn_object_at_height("SPY", "Americans", 10, 10, 0, 0, &rules)
-        .unwrap();
-    let entity = sim.entities().get(spy).unwrap();
-    let disguise = entity.seldom.disguise.as_ref().unwrap();
-    let worn = sim.interner().resolve(disguise.type_id().unwrap());
-    assert_eq!(worn, "E1");
-    assert_eq!(sim.entities().len(), 1);
-    let colors = HouseColorMap::from([("Americans".to_owned(), HouseColorIndex(2))]);
-    let pairs = object_pairs(sim.entities(), &colors, &[], Some(sim.interner()))
-        .map(|(kind, color)| (kind.to_owned(), color))
-        .collect();
-    let mut needed = HashSet::new();
-    let sources = insert_new_object_keys(
-        &mut needed,
-        &pairs,
-        sim.entities(),
-        Some(sim.interner()),
+fn a_4x_picture_is_paged_at_game_pixels_and_streams_its_resolution() {
+    use crate::rules::ini_parser::IniFile;
+    let directory = StoredFrameTestDirectory::new();
+    // 8x8 picture pixels on a 2x2 canvas: each game pixel drawn.
+    let frames = vec![[200u8, 100, 50, 255].repeat(64); 2];
+    let bytes = crate::assets::picture_file::encode_frames(8, 8, &frames).unwrap();
+    std::fs::write(directory.0.join("PICBIG.png"), bytes).unwrap();
+    let art_ini = IniFile::from_str("[PICBIG]\nPicture=PICBIG.png\nPictureSize=2,2\n");
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str("[BuildingTypes]\n0=PICBIG\n[PICBIG]\nStrength=100\n"),
+        &art_ini,
+    )
+    .expect("rules");
+    rules.install_art_data(ArtRegistry::from_ini(&art_ini));
+    let assets = AssetManager::from_loose_root_for_test(&directory.0);
+    let colors = HouseColorMap::from([("Americans".to_string(), HouseColorIndex(2))]);
+    let entities = crate::sim::entity_store::EntityStore::new();
+    let PreparedSpriteAtlas::Raster(_, upload) = prepare_sprite_atlas(
+        8192,
+        &entities,
+        false,
         &assets,
+        &Palette::from_rgb(|i| [i, i, i]),
         "tem",
         "TEMPERATE",
         Some(&rules),
         Some(rules.art()),
-    );
-    let source = sources
-        .get(&(ShpImageKind::Object, worn.to_owned()))
-        .and_then(Option::as_ref)
-        .expect("the Spy's disguise must load without a real E1");
-    let record = rules
-        .animation_sequence_in_category(crate::rules::object_type::ObjectCategory::Infantry, worn)
-        .unwrap()
-        .infantry_action(0)
-        .unwrap();
-    let frame = crate::sim::animation::resolve_shp_frame(record, 0, 0) as u16;
-    let key = ShpSpriteKey {
-        type_id: worn.into(),
-        frame,
-        house_color: HouseColorIndex(2),
-        ..make_shp_key(worn, 0)
+        &colors,
+        &["PICBIG"],
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        None,
+        None,
+        None,
+        None,
+    ) else {
+        panic!("the picture building's keys are prepared");
     };
-    assert!(
-        needed.contains(&key),
-        "the draw-selected disguise frame must be resident"
-    );
-    let sprite = render_shp_key(
-        source,
-        &theater.unit_palette,
-        true,
-        &key,
-        Some(&rules),
-        &mut ShpPalettes::default(),
-    )
-    .expect("physical disguise frame");
-    assert!(sprite.indices().iter().any(|&index| index != 0));
-}
 
-#[test]
-fn spy_atlas_growth_tracks_each_active_disguise_and_its_house_color() {
-    let (mut world, _) = one_object_world("SPY", EntityCategory::Infantry);
-    let owner = crate::sim::intern::test_intern("Americans");
-    let enemy = crate::sim::intern::test_intern("Russians");
-    let e1 = crate::sim::intern::test_intern("E1");
-    let e2 = crate::sim::intern::test_intern("E2");
-    world
-        .get_mut_for_test(1)
-        .unwrap()
-        .seldom
-        .disguise
-        .as_mut()
-        .unwrap()
-        .acquire(0, Some(e1), Some(owner));
-    let mut second = crate::sim::game_entity::GameEntity::test_default_of_category(
-        2,
-        "SPY",
-        "Americans",
-        6,
-        5,
-        EntityCategory::Infantry,
-    );
-    second.set_is_voxel_for_test(false);
-    second
-        .seldom
-        .disguise
-        .as_mut()
-        .unwrap()
-        .acquire(0, Some(e2), Some(enemy));
-    world.insert(second);
-    let interner = crate::sim::intern::test_interner();
-    let colors = HouseColorMap::from([
-        ("Americans".to_owned(), HouseColorIndex(2)),
-        ("Russians".to_owned(), HouseColorIndex(5)),
-    ]);
-    let mut atlas = SpriteAtlas::from_test_entries(Default::default());
-    for kind in ["SPY", "E1"] {
-        atlas
-            .covered_objects
-            .entry(kind.to_owned())
-            .or_default()
-            .insert(HouseColorIndex(2));
+    let pictures = &upload.pictures;
+    assert!(!pictures.frames.is_empty());
+    for (_, frame) in &pictures.frames {
+        assert_eq!(frame.canvas, [2, 2]);
+        assert_eq!(
+            (frame.sprite.scale, frame.sprite.texel_size),
+            (1, frame.sprite.size),
+            "one texel a game pixel"
+        );
     }
-    let covered = |atlas: &SpriteAtlas, world: &crate::sim::entity_store::EntityStore| {
-        atlas_covers_world(
-            Some(atlas),
-            world,
-            &colors,
-            &[],
-            &HashSet::new(),
-            Some(&interner),
-        )
-    };
-    assert!(
-        !covered(&atlas, &world),
-        "a second Spy's enemy-coloured disguise needs growth"
-    );
-    atlas
-        .covered_objects
-        .entry("E2".to_owned())
-        .or_default()
-        .insert(HouseColorIndex(5));
-    assert!(covered(&atlas, &world));
-    world
-        .get_mut_for_test(2)
-        .unwrap()
-        .seldom
-        .disguise
-        .as_mut()
-        .unwrap()
-        .clear_unit();
-    atlas.covered_objects.remove("E2");
-    assert!(
-        covered(&atlas, &world),
-        "inactive disguises must not request growth"
-    );
+    assert_eq!(pictures.hd_sources.len(), 1, "one file streams");
+    let (file, source) = &pictures.hd_sources[0];
+    assert!(file.0.eq_ignore_ascii_case("PICBIG.png"));
+    assert_eq!((source.canvas, source.scale), ([2, 2], 4));
 }
 
-/// The atlas check reads what a tick changed, not the world: another object of
-/// a covered type and a death ask for no full check, a new owner's colour
-/// does, and so do new colours.
 #[test]
-fn the_atlas_check_asks_for_the_full_check_only_for_an_uncovered_look() {
-    use crate::render::entity_atlas_growth::EntityAtlasCheck;
+fn phobos_alt_palette_uses_owner_invoker_then_default_color_scheme() {
+    use crate::rules::art_data::ArtRegistry;
     use crate::rules::ini_parser::IniFile;
-    use crate::sim::{house_state::HouseState, world::Simulation};
-    let rules = RuleSet::from_ini(&IniFile::from_str(
-        "[InfantryTypes]\n0=E1\n[E1]\nStrength=100\n",
-    ))
-    .unwrap();
-    let mut sim = Simulation::with_seed(3);
-    let [_, russians] = ["Americans", "Russians"].map(|name| {
-        let house = sim.intern(name);
-        sim.register_house(HouseState::new(house, 0, None, false, 0, 10));
-        house
-    });
-    let spawn = |sim: &mut Simulation, x| {
-        sim.spawn_object_at_height("E1", "Americans", x, 10, 0, 0, &rules)
-            .unwrap()
-    };
-    let rifleman = spawn(&mut sim, 10);
+    use crate::sim::anim_class::{AnimRuntime, AnimWorldCoord};
+    use crate::sim::timer::CdTimer;
+    use crate::sim_runtime::anim_class::AnimObject;
+
+    let mut interner = crate::sim::intern::test_interner();
+    let wreck = interner.intern("WRECK");
+    let americans = interner.intern("Americans");
+    let russians = interner.intern("Russians");
+    let neutral = interner.intern("Neutral");
     let colors = HouseColorMap::from([
         ("Americans".to_owned(), HouseColorIndex(2)),
-        ("Russians".to_owned(), HouseColorIndex(5)),
+        ("Russians".to_owned(), HouseColorIndex(3)),
+        ("Neutral".to_owned(), crate::rules::house_colors::NO_REMAP),
     ]);
-    let mut atlas = SpriteAtlas::from_test_entries(Default::default());
-    atlas
-        .covered_objects
-        .entry("E1".to_owned())
-        .or_default()
-        .insert(HouseColorIndex(2));
-    let finds_miss = |check: &EntityAtlasCheck, sim: &Simulation, colors: &HouseColorMap| {
-        check.finds_miss(sim, Some(&rules), Some(&atlas), None, colors)
+    let make_anim = |owner_house, invoker_house| {
+        let mut anim = AnimObject::new_unattached_for_test(
+            1,
+            1,
+            wreck,
+            AnimWorldCoord { x: 0, y: 0, z: 0 },
+            AnimRuntime {
+                current_frame: 0,
+                frame_step: 1,
+                delay_remaining: 0,
+                rate_reload: 1,
+                frame_timer: CdTimer::started(0, 1),
+                loop_remaining: 0,
+                first_ai_guard: false,
+                constructor_reverse: false,
+                inactive: false,
+                paused: false,
+                is_veins: false,
+                temporal_paused: false,
+            },
+        );
+        anim.set_phobos_palette_houses_for_test(owner_house, invoker_house);
+        anim
     };
-    let mut check = EntityAtlasCheck::default();
-    check.note(sim.take_looks());
-    assert!(
-        finds_miss(&check, &sim, &colors),
-        "a new world is checked whole"
+    let rules_with = |phobos: &str, audio: &str| {
+        let text = format!(
+            "[General]\nPhobos={phobos}\n\
+             [Colors]\nGold=0,0,0\nBlue=10,200,255\nRed=0,230,255\nGreen=60,200,255\n\
+             [AudioVisual]\n{audio}"
+        );
+        RuleSet::from_ini(&IniFile::from_str(&text)).expect("the rules read")
+    };
+    let rules = rules_with("yes", "AnimRemapDefaultColorScheme=Blue\n");
+    let art = ArtRegistry::from_ini(&IniFile::from_str(
+        "[INV]\nAltPalette=yes\nAltPalette.UseInvokerFallback=yes\n\
+         [PLAIN]\nAltPalette=yes\n\
+         [STOCK]\nAltPalette=no\n",
+    ));
+    let inv = art.anim_runtime_config("INV").unwrap();
+    let plain = art.anim_runtime_config("PLAIN").unwrap();
+    let stock = art.anim_runtime_config("STOCK").unwrap();
+
+    let owned = make_anim(Some(americans), Some(russians));
+    assert_eq!(
+        anim_palette_color(&owned, Some(inv), &interner, &colors, Some(&rules)),
+        Some(HouseColorIndex(2)),
+        "owner house beats invoker"
     );
-    check.checked(&sim, &colors);
-
-    let second = spawn(&mut sim, 11);
-    assert!(sim.entities_mut_for_test().remove(second).is_some());
-    check.note(sim.take_looks());
-    assert!(!finds_miss(&check, &sim, &colors));
-    check.checked(&sim, &colors);
-    let mut relation = colors.clone();
-    relation.insert("Russians".to_owned(), HouseColorIndex(2));
-    assert!(
-        finds_miss(&check, &sim, &relation),
-        "new colours are checked whole"
+    let unowned = make_anim(None, Some(russians));
+    assert_eq!(
+        anim_palette_color(&unowned, Some(inv), &interner, &colors, Some(&rules)),
+        Some(HouseColorIndex(3)),
+        "AltPalette.UseInvokerFallback uses the invoker house"
     );
-
-    sim.change_owner(rifleman, russians);
-    check.note(sim.take_looks());
-    assert!(finds_miss(&check, &sim, &colors));
-}
-
-/// A type's SHP frame count is found whatever the case of the name asked,
-/// also for a name longer than the stack key.
-#[test]
-fn an_object_shp_frame_count_is_found_by_any_case_of_its_name() {
-    let long = "x".repeat(80);
-    let mut atlas = SpriteAtlas::from_test_entries(Default::default());
-    atlas.set_object_shp_frame_count_for_test("GaPowr", 8);
-    atlas.set_object_shp_frame_count_for_test(&long, 3);
-    assert_eq!(atlas.object_shp_frame_count("gapowr"), Some(8));
-    assert_eq!(atlas.object_shp_frame_count("GAPOWR"), Some(8));
-    assert_eq!(atlas.object_shp_frame_count(&long), Some(3));
-    assert_eq!(atlas.object_shp_frame_count("GAPILE"), None);
-}
-
-/// A fogged building's slot anim records `current_frame + Start` as it is,
-/// which an `End=`/`LoopEnd=` past the SHP can carry beyond the last frame.
-/// gamemd draws nothing for it (`CC_Draw_Shape`, `0x0069E7F3`); no key is
-/// requested, so the atlas cannot stand frame 0 in.
-#[test]
-fn a_fogged_anim_frame_past_its_shp_requests_no_sprite() {
-    use crate::sim::vision::{
-        FoggedDrawKind, FoggedDrawRecord, FoggedObjectFootprintRecord, FrozenBuilding,
-    };
-    let art_ini = crate::rules::ini_parser::IniFile::from_str("[OVER]\nLoopStart=10\nLoopEnd=19\n");
-    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
-        &crate::rules::ini_parser::IniFile::from_str("[Animations]\n0=OVER\n"),
-        &art_ini,
-    )
-    .expect("rules");
-    let mut art = ArtRegistry::from_ini(&art_ini);
-    art.bind_anim_frame_count_for_test("OVER", 4);
-    rules.install_art_data(art);
-    let mut interner = crate::sim::intern::StringInterner::new();
-    let over = interner.intern("OVER");
-    let owner = interner.intern("HOUSE");
-    let record = |frame| FoggedDrawRecord {
-        kind: FoggedDrawKind::Animation,
-        type_ref: over,
-        frame,
-        no_zshape: false,
-        z_adjust: 0,
-    };
-    let fogged = FoggedObjectFootprintRecord {
-        id: 1,
-        viewer: owner,
-        source_entity_id: 1,
-        occupied_cells: vec![(10, 10)],
-        drawing: Some(FrozenBuilding {
-            owner,
-            location: crate::sim::components::DriveCoord { x: 0, y: 0, z: 0 },
-            level: 0,
-            visible: true,
-            records: vec![record(3), record(12)],
-        }),
-    };
-    let frames: Vec<u16> = fogged_sprite_keys(
-        std::iter::once(&fogged),
+    assert_eq!(
+        anim_palette_color(&unowned, Some(plain), &interner, &colors, Some(&rules)),
+        Some(HouseColorIndex(1)),
+        "without a fallback the unowned anim uses AnimRemapDefaultColorScheme"
+    );
+    let invoker_rules = rules_with(
+        "yes",
+        "AnimRemapDefaultColorScheme=Blue\nAnimRemapUseInvokerFallback=yes\n",
+    );
+    assert_eq!(
+        anim_palette_color(
+            &unowned,
+            Some(plain),
+            &interner,
+            &colors,
+            Some(&invoker_rules)
+        ),
+        Some(HouseColorIndex(3)),
+        "[AudioVisual] AnimRemapUseInvokerFallback is the default"
+    );
+    let neutral_owned = make_anim(Some(neutral), None);
+    assert_eq!(
+        anim_palette_color(&neutral_owned, Some(inv), &interner, &colors, Some(&rules)),
+        Some(crate::rules::house_colors::NO_REMAP),
+        "an owned NO_REMAP house keeps its house entry instead of the ownerless default scheme"
+    );
+    let ownerless = make_anim(None, None);
+    assert_eq!(
+        anim_palette_color(&ownerless, Some(inv), &interner, &colors, Some(&rules)),
+        Some(HouseColorIndex(1)),
+        "only an ownerless anim uses AnimRemapDefaultColorScheme"
+    );
+    assert_eq!(
+        anim_palette_color(&owned, Some(stock), &interner, &colors, Some(&rules)),
+        None
+    );
+    let phobos_off = rules_with("no", "AnimRemapDefaultColorScheme=Blue\n");
+    assert_eq!(
+        anim_palette_color(&owned, Some(inv), &interner, &colors, Some(&phobos_off)),
+        None,
+        "AltPalette colouring is gated on Phobos"
+    );
+    let mut keyed_rules = rules_with("yes", "AnimRemapDefaultColorScheme=Blue\n");
+    keyed_rules.install_art_data(ArtRegistry::from_ini(&IniFile::from_str(
+        "[WRECK]\nAltPalette=yes\n",
+    )));
+    let keys = super::anim_remap_keys(
+        std::iter::once(&owned),
         &interner,
-        &rules,
-        &HouseColorMap::new(),
+        None,
+        &colors,
+        Some(&keyed_rules),
     )
-    .into_iter()
-    .map(|key| key.frame)
-    .collect();
-    assert_eq!(frames, [3]);
+    .collect::<Vec<_>>();
+    assert_eq!(
+        keys,
+        vec![(
+            "WRECK".to_owned(),
+            ShpPaletteContext::AnimScheme,
+            HouseColorIndex(2)
+        )],
+        "atlas coverage asks for the AltPalette scheme variant"
+    );
+    assert!(
+        super::anim_remap_keys(std::iter::once(&owned), &interner, None, &colors, None)
+            .next()
+            .is_none(),
+        "stock/no-rules atlas key collection does not add AltPalette variants"
+    );
+}
+
+#[test]
+fn new_sprite_pages_use_short_bands_until_demand_grows() {
+    assert_eq!(growth_page_rows(60, 4096), 256);
+    assert_eq!(growth_page_rows(256, 4096), 256);
+    assert_eq!(growth_page_rows(257, 4096), 512);
+    assert_eq!(growth_page_rows(513, 4096), 1024);
+    assert_eq!(growth_page_rows(4015, 4096), 4096);
+    assert_eq!(growth_page_rows(10, 3000), 3000);
+    assert_eq!(growth_page_rows(6000, 6000), 6000);
+}
+
+#[test]
+#[ignore = "requires GPU texture readback"]
+fn small_sprite_refresh_preserves_pixels_and_aliases_across_sustained_growth() {
+    use crate::render::batch::BatchRenderer;
+    let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
+    let batch = BatchRenderer::new_with_device(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    );
+    let mut atlas = SpriteAtlas::from_test_entries(HashMap::new());
+    let palette = Palette::from_rgb(|i| [i, i, i]);
+    let add = |atlas: &mut SpriteAtlas, name: &str, value| {
+        let key = make_shp_key(name, 0);
+        let bytes = raw_shp(&[([64, 250], value)]);
+        let source = ShpSource::decode(
+            std::sync::Arc::<[u8]>::from(bytes).into(),
+            format!("{name}.SHP"),
+            (0, 0),
+        )
+        .unwrap();
+        let mut palettes = atlas.palettes.clone();
+        let sprite = render_shp_key(&source, &palette, false, &key, None, &mut palettes).unwrap();
+        atlas.append_sprites(&gpu.device, &gpu.queue, &batch, vec![sprite], palettes);
+        key
+    };
+    let first = add(&mut atlas, "FIRST", 1);
+    assert_eq!(atlas.pages[0].height, 256);
+    let second = add(&mut atlas, "SECOND", 2);
+    assert_eq!(atlas.pages[0].height, 512);
+    let alias = add(&mut atlas, "ALIAS", 2);
+    for value in 3..=16 {
+        add(&mut atlas, &format!("FRAME{value}"), value);
+    }
+    assert_eq!(atlas.pages.len(), 1);
+    assert_eq!(atlas.pages[0].height, GROWTH_PAGE_SIZE);
+    let late = add(&mut atlas, "LATE", 2);
+    let view = &atlas.pages[0].source_indices;
+    for (key, y, value) in [
+        (&first, 0, 1),
+        (&second, 251, 2),
+        (&alias, 251, 2),
+        (&late, 251, 2),
+    ] {
+        let e = atlas.get(key).unwrap();
+        assert_eq!(e.page, 0);
+        assert_eq!(e.uv_origin[1], y as f32 / 4096.);
+        assert_eq!(e.uv_size[1], 250. / 4096.);
+        assert_eq!(gpu.read_uint_texels(view, [0, y], [4, 1]), [value; 4]);
+    }
+    assert_eq!(gpu.read_uint_texels(view, [0, 4014], [4, 1]), [16; 4]);
+    let overflow = add(&mut atlas, "NEXT", 17);
+    assert_eq!(atlas.get(&overflow).unwrap().page, 1);
+    assert_eq!(atlas.pages[1].height, 256);
 }

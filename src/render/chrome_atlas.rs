@@ -16,9 +16,11 @@ use anyhow::{Context, Result};
 use crate::assets::asset_manager::AssetManager;
 use crate::assets::pal_file::Palette;
 use crate::assets::pcx_file::PcxFile;
+use crate::assets::picture_file::{FrameStream, PictureError, find_picture};
 use crate::assets::shp_file::ShpFile;
 use crate::render::batch::{BatchRenderer, BatchTexture};
 use crate::render::gpu::GpuContext;
+use crate::render::hd_interface::{HdPage, Packed};
 use crate::render::native_surface_format::ACTIVE_RETAIL_RGB565_PRESENTATION;
 use crate::render::shell_ui_style_assets::{decode_ui_pcx, decode_ui_shp, ui_art_candidates};
 
@@ -28,11 +30,11 @@ const MIN_ATLAS_WIDTH: u32 = 1024;
 /// Magenta is transparent in owner-draw flags, list images and kind-2 image
 /// statics, compared after the PCX cache (`0x006B9D00`, `0x006BA140`) packs
 /// the embedded palette to the display's RGB565 (`OwnerDraw_Static_006153E0`).
-pub(crate) const PACKED_TRANSPARENT_RGB: [u8; 3] = [255, 0, 255];
+pub const PACKED_TRANSPARENT_RGB: [u8; 3] = [255, 0, 255];
 
 /// Shell palettes come from ConvertClass__BuildFromPaletteFile `0x0072ADE0`
 /// (SHELL.PAL is read at `0x0072ABDC`), the shared palette conversion.
-pub(crate) fn read_palette(assets: &AssetManager, name: &str) -> Result<Palette> {
+pub fn read_palette(assets: &AssetManager, name: &str) -> Result<Palette> {
     decode_ui_art(assets, name, |bytes| {
         Palette::from_bytes(bytes).with_context(|| format!("Could not parse palette {name}"))
     })
@@ -41,7 +43,7 @@ pub(crate) fn read_palette(assets: &AssetManager, name: &str) -> Result<Palette>
 /// The first copy of UI art `name` that `decode` accepts: the selected mod's
 /// copies first, then the game's (`ui_art_candidates`), so a mod's broken
 /// copy falls through to the next. The first rejection is the error.
-pub(crate) fn decode_ui_art<T>(
+pub fn decode_ui_art<T>(
     assets: &AssetManager,
     name: &str,
     decode: impl Fn(&[u8]) -> Result<T>,
@@ -68,7 +70,7 @@ pub(crate) fn decode_ui_art<T>(
 
 /// PCX `file`, the selected mod's copy first, bounded as UI art when a mod
 /// is selected.
-pub(crate) fn read_ui_pcx(assets: &AssetManager, file: &str) -> Result<PcxFile> {
+pub fn read_ui_pcx(assets: &AssetManager, file: &str) -> Result<PcxFile> {
     decode_ui_art(assets, file, |bytes| {
         if assets.mod_selected() {
             decode_ui_pcx(bytes)
@@ -82,7 +84,7 @@ pub(crate) fn read_ui_pcx(assets: &AssetManager, file: &str) -> Result<PcxFile> 
 /// SHP `name` handed to `read`. With a mod selected its copies are tried
 /// first and a copy `read` rejects falls through to the next; otherwise the
 /// game's one copy is read.
-pub(crate) fn read_ui_shp<T>(
+pub fn read_ui_shp<T>(
     assets: &AssetManager,
     name: &str,
     read: impl Fn(ShpFile) -> Result<T>,
@@ -99,22 +101,22 @@ pub(crate) fn read_ui_shp<T>(
     if assets.mod_selected() {
         decode_ui_art(assets, name, decode)
     } else {
-        let bytes = assets
-            .get_ref(name)
-            .with_context(|| format!("Required game-menu artwork {name} is missing or unreadable"))?;
+        let bytes = assets.get_ref(name).with_context(|| {
+            format!("Required game-menu artwork {name} is missing or unreadable")
+        })?;
         decode(bytes)
     }
 }
 
 /// [`read_palette`], logging why the palette is unavailable.
-pub(crate) fn load_palette(assets: &AssetManager, name: &str) -> Option<Palette> {
+pub fn load_palette(assets: &AssetManager, name: &str) -> Option<Palette> {
     read_palette(assets, name)
         .map_err(|err| log::warn!("{err:#}"))
         .ok()
 }
 
 /// SHP `file` parsed; `None` (logged when unparsable) when unavailable.
-pub(crate) fn load_shp(assets: &AssetManager, file: &str) -> Option<ShpFile> {
+pub fn load_shp(assets: &AssetManager, file: &str) -> Option<ShpFile> {
     if !assets.mod_selected() {
         return ShpFile::from_bytes(assets.get_ref(file)?)
             .map_err(|err| log::warn!("Could not parse {file}: {err:#}"))
@@ -127,7 +129,7 @@ pub(crate) fn load_shp(assets: &AssetManager, file: &str) -> Option<ShpFile> {
 
 /// Frame `frame` of `shp` through `palette` (index 0 transparent), placed on
 /// the SHP's full canvas.
-pub(crate) fn shp_piece(
+pub fn shp_piece(
     shp: &ShpFile,
     label: &str,
     palette: &Palette,
@@ -165,7 +167,7 @@ pub(crate) fn shp_piece(
 }
 
 /// Frame `frame` of SHP `file` through `palette`, labelled `label`.
-pub(crate) fn shp_file_piece(
+pub fn shp_file_piece(
     assets: &AssetManager,
     file: &str,
     label: &str,
@@ -177,7 +179,7 @@ pub(crate) fn shp_file_piece(
 
 /// A PCX through its embedded palette, full canvas, labelled by its
 /// lower-case name. `keyed` applies [`PACKED_TRANSPARENT_RGB`].
-pub(crate) fn pcx_piece(assets: &AssetManager, file: &str, keyed: bool) -> Option<ChromePiece> {
+pub fn pcx_piece(assets: &AssetManager, file: &str, keyed: bool) -> Option<ChromePiece> {
     let pcx = read_ui_pcx(assets, file)
         .map_err(|err| log::debug!("Could not load {file}: {err:#}"))
         .ok()?;
@@ -194,8 +196,33 @@ pub(crate) fn pcx_piece(assets: &AssetManager, file: &str, keyed: bool) -> Optio
     })
 }
 
+/// The first frame of a PNG, APNG or WebP, in full colour with its alpha.
+/// A missing or unreadable picture leaves the caller free to use fallback art.
+pub fn picture_piece(assets: &AssetManager, file: &str, label: &str) -> Option<ChromePiece> {
+    let Some((found, bytes)) = find_picture(file, |name| assets.get_ref(name)) else {
+        log::warn!("Could not load picture {file}: missing");
+        return None;
+    };
+    embedded_picture_piece(bytes, label)
+        .map_err(|error| log::warn!("Could not decode picture {found}: {error}"))
+        .ok()
+}
+
+/// [`picture_piece`] for a picture compiled into the program.
+pub fn embedded_picture_piece(bytes: &[u8], label: &str) -> Result<ChromePiece, PictureError> {
+    let mut stream = FrameStream::new(bytes)?;
+    let [width, height] = stream.size();
+    let rgba = stream.next_frame().ok_or(PictureError::NoFrames)??.to_vec();
+    Ok(ChromePiece {
+        label: label.to_ascii_lowercase(),
+        width,
+        height,
+        rgba,
+    })
+}
+
 /// A `width` x `height` piece of one colour.
-pub(crate) fn solid_piece(label: &str, width: u32, height: u32, color: [u8; 4]) -> ChromePiece {
+pub fn solid_piece(label: &str, width: u32, height: u32, color: [u8; 4]) -> ChromePiece {
     ChromePiece {
         label: label.into(),
         width,
@@ -207,22 +234,22 @@ pub(crate) fn solid_piece(label: &str, width: u32, height: u32, color: [u8; 4]) 
 /// What a missing piece means: the atlas cannot load, a logged gap, or an
 /// expected absence.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Need {
+pub enum Need {
     Required,
     Optional,
     Silent,
 }
 
 /// One chrome atlas's pieces in packing order, decoded from the shell art.
-pub(crate) struct ChromeArt<'a> {
+pub struct ChromeArt<'a> {
     assets: &'a AssetManager,
     /// Names the atlas in missing-art warnings.
     owner: &'static str,
-    pub(crate) pieces: Vec<ChromePiece>,
+    pub pieces: Vec<ChromePiece>,
 }
 
 impl<'a> ChromeArt<'a> {
-    pub(crate) fn new(assets: &'a AssetManager, owner: &'static str) -> Self {
+    pub fn new(assets: &'a AssetManager, owner: &'static str) -> Self {
         Self {
             assets,
             owner,
@@ -238,12 +265,12 @@ impl<'a> ChromeArt<'a> {
         }
     }
 
-    pub(crate) fn push(&mut self, piece: ChromePiece) {
+    pub fn push(&mut self, piece: ChromePiece) {
         self.pieces.push(piece);
     }
 
     /// [`Self::push`] when present, else a missing `name` of `need`.
-    pub(crate) fn push_or(&mut self, piece: Option<ChromePiece>, name: &str, need: Need) {
+    pub fn push_or(&mut self, piece: Option<ChromePiece>, name: &str, need: Need) {
         match piece {
             Some(piece) => self.pieces.push(piece),
             None => self.missing(need, format_args!("{name}")),
@@ -252,7 +279,7 @@ impl<'a> ChromeArt<'a> {
 
     /// `frames` of SHP `file` through `palette`, each labelled `label#frame`
     /// and loaded on its own; `None` when any is missing.
-    pub(crate) fn shp(
+    pub fn shp(
         &mut self,
         file: &str,
         palette: &Palette,
@@ -279,13 +306,7 @@ impl<'a> ChromeArt<'a> {
 
     /// SHP `file`'s frames from 0 up to the first that does not decode (at
     /// most `limit`), labelled `label#frame`; how many loaded.
-    pub(crate) fn shp_run(
-        &mut self,
-        file: &str,
-        palette: &Palette,
-        label: &str,
-        limit: usize,
-    ) -> usize {
+    pub fn shp_run(&mut self, file: &str, palette: &Palette, label: &str, limit: usize) -> usize {
         let Some(shp) = load_shp(self.assets, file) else {
             return 0;
         };
@@ -299,12 +320,7 @@ impl<'a> ChromeArt<'a> {
     }
 
     /// Each of `files` as a PCX ([`pcx_piece`]).
-    pub(crate) fn pcx<'n>(
-        &mut self,
-        files: impl IntoIterator<Item = &'n str>,
-        keyed: bool,
-        need: Need,
-    ) {
+    pub fn pcx<'n>(&mut self, files: impl IntoIterator<Item = &'n str>, keyed: bool, need: Need) {
         for file in files {
             match pcx_piece(self.assets, file, keyed) {
                 Some(piece) => self.pieces.push(piece),
@@ -314,7 +330,7 @@ impl<'a> ChromeArt<'a> {
     }
 
     /// Pack the pieces; their entries by label.
-    pub(crate) fn pack(
+    pub fn pack(
         &self,
         gpu: &GpuContext,
         batch: &BatchRenderer,
@@ -332,35 +348,35 @@ impl<'a> ChromeArt<'a> {
 }
 
 /// A packed atlas's entries by piece label (a later duplicate wins).
-pub(crate) struct ChromeLabels(HashMap<String, ChromeAtlasEntry>);
+pub struct ChromeLabels(HashMap<String, ChromeAtlasEntry>);
 
 impl ChromeLabels {
-    pub(crate) fn get(&self, label: &str) -> Option<ChromeAtlasEntry> {
+    pub fn get(&self, label: &str) -> Option<ChromeAtlasEntry> {
         self.0.get(label).copied()
     }
 
     /// Frame `frame` of the SHP piece labelled `label`.
-    pub(crate) fn frame(&self, label: &str, frame: usize) -> Option<ChromeAtlasEntry> {
+    pub fn frame(&self, label: &str, frame: usize) -> Option<ChromeAtlasEntry> {
         self.get(&format!("{label}#{frame}"))
     }
 
     /// Frames `0..N` of `label`, `None` where missing.
-    pub(crate) fn frames<const N: usize>(&self, label: &str) -> [Option<ChromeAtlasEntry>; N] {
+    pub fn frames<const N: usize>(&self, label: &str) -> [Option<ChromeAtlasEntry>; N] {
         std::array::from_fn(|frame| self.frame(label, frame))
     }
 
     /// The frames of `label` from 0 up to the first missing one.
-    pub(crate) fn run(&self, label: &str) -> Vec<ChromeAtlasEntry> {
+    pub fn run(&self, label: &str) -> Vec<ChromeAtlasEntry> {
         (0..).map_while(|frame| self.frame(label, frame)).collect()
     }
 }
 
 /// One CPU-rendered RGBA chrome piece awaiting placement.
-pub(crate) struct ChromePiece {
-    pub(crate) label: String,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) rgba: Vec<u8>,
+pub struct ChromePiece {
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// A packed piece's normalized rectangle and native pixel size.
@@ -418,7 +434,7 @@ fn layout(sizes: &[(u32, u32)]) -> ChromeAtlasLayout {
 
 /// Pack `pieces` in order into one uploaded texture; `None` when empty.
 /// Entries come back in the same order as `pieces`.
-pub(crate) fn pack_chrome_atlas(
+pub fn pack_chrome_atlas(
     gpu: &GpuContext,
     batch: &BatchRenderer,
     atlas_name: &str,
@@ -435,12 +451,12 @@ pub(crate) fn pack_chrome_atlas(
     // fails validation instead of drawing, and the callers already turn a
     // missing atlas into the startup message naming the art.
     let layout = layout(&sizes);
-    if !crate::render::gpu::texture_fits(&gpu.device, [layout.width, layout.height]) {
+    if !crate::render::gpu::texture_fits(gpu.device(), [layout.width, layout.height]) {
         log::error!(
             "{atlas_name} atlas: {}x{} px does not fit this GPU's {} px textures",
             layout.width,
             layout.height,
-            gpu.device.limits().max_texture_dimension_2d
+            gpu.device().limits().max_texture_dimension_2d
         );
         return None;
     }
@@ -468,7 +484,15 @@ pub(crate) fn pack_chrome_atlas(
         log::debug!("  {}: {}x{}", piece.label, piece.width, piece.height);
     }
 
-    let texture = batch.create_texture(gpu, &rgba, width, height);
+    let mut texture = batch.create_texture(gpu, &rgba, width, height);
+    let packed = pieces.iter().zip(&origins).map(|(piece, &origin)| Packed {
+        name: &piece.label,
+        size: [piece.width, piece.height],
+        rgba: &piece.rgba,
+        origin,
+    });
+    let twin = HdPage::new(atlas_name, &texture.view, width, packed);
+    batch.keep_hd_page(&mut texture, twin);
     let entries = pieces
         .iter()
         .zip(origins)
@@ -487,6 +511,58 @@ pub(crate) fn pack_chrome_atlas(
 #[cfg(all(test, tests_render_a_r))]
 mod tests {
     use super::*;
+
+    use crate::assets::picture_file::encode_frames;
+
+    /// A scratch folder under the system temp dir, removed on drop (this
+    /// crate's tests use `std::env::temp_dir`, not `tempfile`).
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{name}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn picture_piece_keeps_native_size_full_colour_and_alpha() {
+        let root = TestDir::new("vera20k-picture-piece");
+        let pixels = vec![255, 16, 32, 255, 12, 210, 44, 128];
+        let png = encode_frames(2, 1, &[pixels.clone()]).unwrap();
+        std::fs::write(root.path().join("DROP2.PNG"), png).unwrap();
+        let assets = AssetManager::from_loose_root_for_test(root.path());
+
+        // WebP goes through the same `FrameStream` (its decoding is tested
+        // in `assets::picture_file`).
+        let piece = picture_piece(&assets, "DROP2.PNG", "background").unwrap();
+        assert_eq!(piece.label, "background");
+        assert_eq!((piece.width, piece.height), (2, 1));
+        assert_eq!(piece.rgba, pixels);
+    }
+
+    #[test]
+    fn unreadable_picture_piece_leaves_the_background_fallback_available() {
+        let root = TestDir::new("vera20k-picture-piece");
+        std::fs::write(root.path().join("BROKEN.PNG"), b"not a picture").unwrap();
+        let assets = AssetManager::from_loose_root_for_test(root.path());
+
+        assert!(picture_piece(&assets, "BROKEN.PNG", "background").is_none());
+        assert!(picture_piece(&assets, "MISSING.WEBP", "background").is_none());
+    }
 
     /// Expected rectangles come from running the three former per-screen
     /// loops on this input: an over-wide first piece, an exact-width fit and

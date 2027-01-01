@@ -8,6 +8,7 @@ use crate::app::input::cursor::{capability_cursor_for_hover, cursor_id_for_feedb
 use crate::app::types::CursorId;
 use crate::rules::retail_ini_fixture::RetailBattleRules;
 use crate::rules::{overlay_types::OverlayTypeRegistry, ruleset::RuleSet};
+use crate::sim::vision_fixtures::FogStateFixtures;
 use crate::sim::world::Simulation;
 
 fn scene(rules: &RuleSet, selected_target: bool) -> (Simulation, u64, u64) {
@@ -31,16 +32,10 @@ fn scene(rules: &RuleSet, selected_target: bool) -> (Simulation, u64, u64) {
     let enemy = sim
         .spawn_object("MTNK", "Russians", 20, 10, 0, rules)
         .unwrap();
-    sim.entity_mut_for_test(miner)
-        .unwrap()
-        .seldom
-        .selection
-        .set_selected_for_test(true);
-    sim.entity_mut_for_test(enemy)
-        .unwrap()
-        .seldom
-        .selection
-        .set_selected_for_test(selected_target);
+    sim.entities_mut_for_test()
+        .set_selected_for_test(miner, true);
+    sim.entities_mut_for_test()
+        .set_selected_for_test(enemy, selected_target);
     (sim, miner, enemy)
 }
 
@@ -189,7 +184,7 @@ fn retail_unarmed_ctrl_selected_target_moves_through_the_command_and_tick_owners
             33,
         );
         let actor = sim.entities().get(miner).unwrap();
-        assert_eq!(actor.attack_target.target(), None);
+        assert_eq!(sim.entities().attack_target_of(miner), None);
         moved |= (actor.position.rx(), actor.position.ry()) != start;
         if moved {
             break;

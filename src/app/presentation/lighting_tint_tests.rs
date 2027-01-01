@@ -302,6 +302,7 @@ fn live_tag_rgb_overrides_reach_packets_and_survive_ambient_writes_during_storm(
             false,
             None,
             brightness,
+            false,
         ),
         PaletteLight::new([1000; 3], 1, brightness, true)
     );
@@ -318,12 +319,44 @@ fn live_tag_rgb_overrides_reach_packets_and_survive_ambient_writes_during_storm(
                 crate::sim::intern::InternedId::default()
             )),
             brightness,
+            false,
         ),
         expected
     );
     assert_eq!(
-        anim_palette_light(&lights.grid, (0, 0), None, false, None, brightness),
+        anim_palette_light(&lights.grid, (0, 0), None, false, None, brightness, false),
         PaletteLight::plain(53, brightness)
+    );
+    // Phobos raises AltPalette's N1 Convert to 53 rows (0x68C4C4) and selects
+    // the owner/default scheme (0x4232E2). `AltPalette.ApplyLighting=` picks
+    // the lit N53 parity; VERA models that as the grid RGB profile while the
+    // default keeps neutral RGB with the same 53-row/brightness shape.
+    let glowing = ArtRegistry::from_ini(&IniFile::from_str(
+        "[ALT]\nAltPalette=yes\nAltPalette.ApplyLighting=yes\n",
+    ));
+    assert_eq!(
+        anim_palette_light(
+            &lights.grid,
+            (0, 0),
+            glowing.anim_runtime_config("ALT"),
+            false,
+            None,
+            brightness,
+            true,
+        ),
+        PaletteLight::new([1200, 800, 600], 53, brightness, true)
+    );
+    assert_eq!(
+        anim_palette_light(
+            &lights.grid,
+            (0, 0),
+            art.anim_runtime_config("ALT"),
+            false,
+            None,
+            brightness,
+            true,
+        ),
+        PaletteLight::new([1000; 3], 53, brightness, true)
     );
     //555E50 constructs a new Convert with Storm RGB even though the
     // preceding normal operation switched existing Converts out of Ion.
@@ -394,8 +427,6 @@ fn ambient_action_relights_no_cell_before_the_fade() {
 
 /// A radiation site's bound type drives the field's cell light: the same
 /// scene lights purple for a `255,0,255` type and green for the default one.
-/// Phobos builds only: other builds never read `[RadiationTypes]`.
-#[cfg(feature = "phobos")]
 #[test]
 fn a_bound_radiation_type_tints_the_field_with_its_own_color() {
     let rules = crate::rules::ruleset::RuleSet::from_ini(&IniFile::from_str(
@@ -456,171 +487,76 @@ fn a_bound_radiation_type_tints_the_field_with_its_own_color() {
     );
 }
 
-/// Phobos `TechnoExt::UpdateTintValues`'s AttachEffect arm: every active
-/// effect with a tint ORs its `Tint.Color` word and sums
-/// `Tint.Intensity * 1000`, filtered by `Tint.VisibleToHouses` against the
-/// current player's Owner/Allies/Enemies bucket.
-#[cfg(feature = "phobos")]
+/// The module tint ORs its colour's RGB565 word into the Phobos owners'
+/// word and adds its intensity in thousandths; black adds no colour.
 #[test]
-fn attach_effect_tint_ors_colours_and_sums_intensities_by_viewer() {
-    let ini = IniFile::from_str(
-        "[InfantryTypes]\n[AircraftTypes]\n[BuildingTypes]\n\
-         [VehicleTypes]\n0=TARGET\n\
-         [TARGET]\nStrength=1000\nSpeed=6\n\
-         AttachEffect.AttachTypes=RED,BLUE,HIDDEN\n\
-         [AttachEffectTypes]\n0=RED\n1=BLUE\n2=HIDDEN\n\
-         [RED]\nDuration=100\nTint.Color=255,0,0\nTint.Intensity=1.0\n\
-         [BLUE]\nDuration=100\nTint.Color=0,0,255\nTint.Intensity=0.5\n\
-         Tint.VisibleToHouses=enemies\n\
-         [HIDDEN]\nDuration=100\nTint.Color=0,255,0\nTint.Intensity=2.0\n\
-         Tint.VisibleToHouses=none\n",
-    );
-    let rules = crate::rules::ruleset::RuleSet::from_ini(&ini).expect("rules");
-    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 3);
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
-    let target = sim
-        .spawn_object("TARGET", "Americans", 20, 20, 0, &rules)
-        .expect("spawn");
-    sim.advance_tick(&[], Some(&rules), None, Some(rules.overlay_registry()), 22);
-    let americans = sim.interner().get("Americans").expect("owner");
-    let russians = sim.interner().get("Russians").expect("rival");
-
-    sim.session_mut_for_test()
-        .set_current_house_for_test(Some(americans));
+fn the_module_tint_folds_into_the_custom_tint() {
+    assert_eq!(with_module_tint((0x001F, 250), None), (0x001F, 250));
     assert_eq!(
-        attach_effect_tint(
-            &crate::app::presentation::frame::ObjectRecord::of_test_sim(&sim, &rules, target),
-            &sim,
-            &rules
-        ),
-        (0xF800, 1000),
-        "the owner sees RED only; enem-only and none stay out"
+        with_module_tint((0x001F, 250), Some(([0xFF, 0x00, 0x00], 0.5))),
+        (0xF81F, 750)
     );
-    sim.session_mut_for_test()
-        .set_current_house_for_test(Some(russians));
     assert_eq!(
-        attach_effect_tint(
-            &crate::app::presentation::frame::ObjectRecord::of_test_sim(&sim, &rules, target),
-            &sim,
-            &rules
-        ),
-        (0xF800 | 0x001F, 1500),
-        "an enemy also sees BLUE; HIDDEN never applies"
+        with_module_tint((0, 0), Some(([0, 0, 0], -0.25))),
+        (0, -250)
     );
 }
 
-/// `Tint.Cumulative`: stacked instances of one cumulative effect sum their
-/// colour channels and intensities before a single tint; without it the type
-/// tints once with its own colour.
-#[cfg(feature = "phobos")]
+/// Phobos `TechnoTypeExt::Tint` is the first owner in
+/// `TechnoExt::UpdateTintValues`: its colour enters the RGB565 word, its
+/// intensity adds thousandths, `Tint.VisibleToHouses` filters the viewer, a
+/// zero colour with zero intensity is disabled, and the switch gates it.
 #[test]
-fn cumulative_effect_tint_stacks_by_type_or_once() {
-    let scene = |extra: &str| {
-        let ini = IniFile::from_str(&format!(
-            "[InfantryTypes]\n[AircraftTypes]\n[BuildingTypes]\n\
-             [VehicleTypes]\n0=TARGET\n\
-             [TARGET]\nStrength=1000\nSpeed=6\n\
-             AttachEffect.AttachTypes=SAME,SAME\n\
-             [AttachEffectTypes]\n0=SAME\n\
-             [SAME]\nDuration=100\nCumulative=yes\nCumulative.MaxCount=3\n\
-             Tint.Color=10,20,30\nTint.Intensity=0.5\n{extra}"
-        ));
-        let rules = crate::rules::ruleset::RuleSet::from_ini(&ini).expect("rules");
-        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 3);
-        sim.intern_rule_type_ids(&rules);
-        sim.resolve_type_handles(&rules);
-        let target = sim
-            .spawn_object("TARGET", "Americans", 20, 20, 0, &rules)
-            .expect("spawn");
-        sim.advance_tick(&[], Some(&rules), None, Some(rules.overlay_registry()), 22);
-        (sim, rules, target)
+fn a_techno_type_tint_uses_color_intensity_visibility_and_phobos_switch() {
+    let rules_for = |tint: &str| {
+        crate::rules::ruleset::RuleSet::from_ini(&IniFile::from_str(&format!(
+            "[InfantryTypes]\n0=E1\n[E1]\nStrength=100\n{tint}\n"
+        )))
+        .expect("valid test rules")
     };
+    let team =
+        rules_for("Tint.Color=255,128,64\nTint.Intensity=0.5\nTint.VisibleToHouses=owner,team");
+    assert!(team.phobos());
+    let owner = crate::sim::intern::test_intern("Americans");
+    let ally = crate::sim::intern::test_intern("British");
+    let enemy = crate::sim::intern::test_intern("Russians");
+    let entity = crate::sim::game_entity::GameEntity::test_default_of_category(
+        1,
+        "E1",
+        "Americans",
+        10,
+        10,
+        crate::map::entities::EntityCategory::Infantry,
+    );
+    let record = crate::app::presentation::frame::ObjectRecord::of_test_in(&entity, None, &team);
+    let sample = |rules: &RuleSet, viewer| {
+        let mut sim = Simulation::new();
+        *sim.interner_mut_for_test() = crate::sim::intern::test_interner();
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(viewer));
+        sim.house_alliances_mut_for_test()
+            .insert("AMERICANS".into(), ["BRITISH".into()].into());
+        custom_tint(&record, &sim, rules)
+    };
+    // rgb565([255, 128, 64]) = 0xFC08; 0.5 intensity = 500 thousandths.
+    assert_eq!(sample(&team, owner), (0xFC08, 500));
+    assert_eq!(sample(&team, ally), (0xFC08, 500));
+    assert_eq!(sample(&team, enemy), (0, 0));
 
-    // Base (10,20,30)/(0.5) stacked twice sums to (20,40,60)/1.0.
-    let (sim, rules, target) = scene("");
-    assert_eq!(
-        attach_effect_tint(
-            &crate::app::presentation::frame::ObjectRecord::of_test_sim(&sim, &rules, target),
-            &sim,
-            &rules
-        ),
-        (0x1147, 1000),
-        "the two instances of one type sum their tint"
-    );
+    // An absent Tint.VisibleToHouses uses AffectedHouse::All.
+    let default_visibility = rules_for("Tint.Color=255,128,64\nTint.Intensity=0.5");
+    assert_eq!(sample(&default_visibility, enemy), (0xFC08, 500));
 
-    let (sim, rules, target) = scene("Tint.Cumulative=no\n");
-    assert_eq!(
-        attach_effect_tint(
-            &crate::app::presentation::frame::ObjectRecord::of_test_sim(&sim, &rules, target),
-            &sim,
-            &rules
-        ),
-        (0x08A3, 500),
-        "without Tint.Cumulative the type tints once"
-    );
-}
+    // Intensity alone adds brightness with no RGB565 colour word.
+    let intensity_only = rules_for("Tint.Intensity=0.25");
+    assert_eq!(sample(&intensity_only, owner), (0, 250));
 
-/// Phobos `ApplyCustomTintValues` selects the viewer's shield-tint bucket and
-/// `Drawing::RGB_To_Int` packs `Tint.Color` as RGB565.
-#[cfg(feature = "phobos")]
-#[test]
-fn shield_tint_uses_the_viewers_bucket_and_rgb565_word() {
-    use crate::rules::phobos_shields::AffectedHouse;
-    use crate::sim::intern::InternedId;
-    let owner = InternedId::from_index(0);
-    let other = InternedId::from_index(1);
-    assert_eq!(
-        tint_bucket(owner, Some(owner), || panic!(
-            "the owner needs no alliance query"
-        )),
-        AffectedHouse::OWNER
-    );
-    assert_eq!(
-        tint_bucket(owner, Some(other), || true),
-        AffectedHouse::ALLIES
-    );
-    assert_eq!(
-        tint_bucket(owner, Some(other), || false),
-        AffectedHouse::ENEMIES
-    );
-    assert_eq!(
-        tint_bucket(owner, None, || panic!("no viewer to ask")),
-        AffectedHouse::ENEMIES
-    );
-    // RGB_To_Int: (B >> 3) | ((G >> 2) << 5) | ((R >> 3) << 11).
-    assert_eq!(rgb565_word([255, 0, 0]), 0xF800);
-    assert_eq!(rgb565_word([0, 255, 0]), 0x07E0);
-    assert_eq!(rgb565_word([0, 0, 255]), 0x001F);
-    // Tint.VisibleToHouses gates each bucket independently.
-    assert!(AffectedHouse::OWNER.contains(AffectedHouse::OWNER));
-    assert!(!AffectedHouse::ENEMIES.contains(AffectedHouse::OWNER));
-    assert!(AffectedHouse::ALL.contains(AffectedHouse::ENEMIES));
-}
+    // Black colour and zero intensity leave the tint disabled.
+    let disabled = rules_for("Tint.Color=0,0,0\nTint.Intensity=0.0");
+    assert_eq!(sample(&disabled, owner), (0, 0));
 
-/// Phobos `TechnoClass_InvulnerabilityIntensity_Adjust` (`0x70E475`): the
-/// configured extra intensity scales by 1000 and is added by kind.
-#[cfg(feature = "phobos")]
-#[test]
-fn curtain_extra_tint_reads_the_audio_visual_globals() {
-    use crate::sim::superweapon::invulnerability::InvulnKind;
-    let rules =
-        crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-            "[AudioVisual]\nIronCurtain.ExtraTintIntensity=0.4\n\
-             ForceShield.ExtraTintIntensity=-0.25\n",
-        ))
-        .expect("rules");
-    assert_eq!(
-        super::curtain_extra_tint(Some(&rules), Some(InvulnKind::IronCurtain)),
-        400
-    );
-    assert_eq!(
-        super::curtain_extra_tint(Some(&rules), Some(InvulnKind::ForceShield)),
-        -250
-    );
-    assert_eq!(
-        super::curtain_extra_tint(None, Some(InvulnKind::IronCurtain)),
-        0
-    );
-    assert_eq!(super::curtain_extra_tint(Some(&rules), None), 0);
+    // [General] Phobos=no keeps the parsed tint dormant.
+    let mut off = team.clone();
+    off.set_phobos_for_test(false);
+    assert_eq!(sample(&off, owner), (0, 0));
 }

@@ -64,9 +64,12 @@ fn inspect(game_dir: &Path) -> InstallReport {
         .optional
         .extend(crate::audio::theme::missing_install_music(&assets));
     // Sound effects are optional at runtime too: the game logs a missing or
-    // malformed index and continues without its sound bank.
+    // malformed index and continues without its sound bank. A package that
+    // ships its sounds as `.opus` overrides instead (docs/en/opus-audio.md) has
+    // no bank to miss; that is asked only when the bank is absent.
     match assets.load_audio_index() {
         Ok(Some(_)) => {}
+        Ok(None) if sounds_ship_as_opus(&assets) => {}
         Ok(None) => report
             .optional
             .push("audio.idx / audio.bag: sound bank unavailable".into()),
@@ -77,12 +80,22 @@ fn inspect(game_dir: &Path) -> InstallReport {
     report
 }
 
+/// Whether any `Sounds=` sample of the selected sound INI has a `.opus`
+/// override, as the player loads one (`ClipCache::load_override`).
+fn sounds_ship_as_opus(assets: &AssetManager) -> bool {
+    let definitions = crate::rules::audio_sources::AudioDefinitions::select(assets);
+    definitions
+        .sounds()
+        .sample_names()
+        .any(|name| assets.contains(&crate::assets::opus_file::override_name(name)))
+}
+
 /// Write UTF-8 issue lists and the decimal CSF language ID consumed by Inno
 /// Setup (no JSON or MIX parser there). A missing or invalid string table leaves
 /// the language file empty.
 /// Exit 0 allows installation even with optional warnings; exit 1 blocks it.
 /// Failure to write a report is returned separately, so it cannot look valid.
-pub(super) fn check_and_write_report(game_dir: &Path, output_dir: &Path) -> Result<i32> {
+pub fn check_and_write_report(game_dir: &Path, output_dir: &Path) -> Result<i32> {
     let report = inspect(game_dir);
     std::fs::create_dir_all(output_dir).context("create game-data report directory")?;
     for (name, issues) in [
@@ -97,15 +110,14 @@ pub(super) fn check_and_write_report(game_dir: &Path, output_dir: &Path) -> Resu
     Ok(i32::from(!report.required.is_empty()))
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
     use crate::assets::asset_manager::test_support::TestDirectory;
 
     fn fixture() -> TestDirectory {
         let dir = TestDirectory::new("installer-report-尤里");
-        let source =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/release/windows/test-game");
+        let source = crate::test_fixture::checkout_root().join(".github/release/windows/test-game");
         for entry in std::fs::read_dir(source).unwrap() {
             let entry = entry.unwrap();
             if entry.file_name() != "README.md" {
@@ -122,13 +134,7 @@ mod tests {
         // low-level playback decoder can also read an AUD file.
         std::fs::write(dir.path().join("test-song.aud"), b"present").unwrap();
         let report_dir = TestDirectory::new("installer-output");
-        let result = crate::app::frontend::launch::try_game_data_check([
-            "--check-game-data".into(),
-            dir.path().as_os_str().to_owned(),
-            report_dir.path().as_os_str().to_owned(),
-        ])
-        .unwrap()
-        .unwrap();
+        let result = check_and_write_report(dir.path(), report_dir.path()).unwrap();
         assert_eq!(result, 0);
         let required = std::fs::read_to_string(report_dir.path().join("required.txt")).unwrap();
         let optional = std::fs::read_to_string(report_dir.path().join("optional.txt")).unwrap();
@@ -138,6 +144,30 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(report_dir.path().join("language.txt")).unwrap(),
             "0"
+        );
+    }
+
+    /// A miniHD-style install ships `.opus` files for the music and the
+    /// sounds instead of the WAV tracks and audio.idx/audio.bag: neither is
+    /// then reported missing.
+    #[test]
+    fn opus_overrides_count_as_the_music_and_the_sound_bank() {
+        let dir = fixture();
+        let opus = crate::test_fixture::bytes("tests/fixtures/audio/sine440.opus");
+        std::fs::write(
+            dir.path().join("soundmd.ini"),
+            "[SoundList]\n1=Click\n[Click]\nSounds=click\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("click.opus"), opus).unwrap();
+        std::fs::write(dir.path().join("test-song.opus"), opus).unwrap();
+        let report = inspect(dir.path());
+        assert!(
+            !report
+                .optional
+                .iter()
+                .any(|issue| issue.contains("test-song") || issue.contains("audio.idx")),
+            "{report:?}"
         );
     }
 
@@ -198,14 +228,6 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(output.path().join("language.txt")).unwrap(),
             "2"
-        );
-        assert!(
-            crate::app::frontend::launch::try_game_data_check([
-                "--check-game-data".into(),
-                dir.path().as_os_str().to_owned()
-            ])
-            .unwrap()
-            .is_err()
         );
     }
 

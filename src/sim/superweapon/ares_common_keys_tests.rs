@@ -6,7 +6,7 @@
 use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::rules::native_processing::RulesLayerStack;
-use crate::sim::command::Command;
+use crate::sim::world::intern_rule_type_ids;
 
 fn rules(extra: &str) -> RuleSet {
     let ini = crate::sim::arena_fixture::clear_ground_ini(&format!(
@@ -26,12 +26,20 @@ fn rules(extra: &str) -> RuleSet {
 
 fn scene(rules: &RuleSet, name: &str) -> (Simulation, InternedId, InternedId) {
     let mut sim = crate::sim::arena_fixture::rival_arena(rules, 29);
-    sim.intern_rule_type_ids(rules);
+    intern_rule_type_ids(&mut sim.interner, rules);
     sim.resolve_type_handles(rules);
     let owner = sim.interner.get("Americans").unwrap();
     for house in ["Americans", "Russians"] {
         let house = sim.interner.get(house).unwrap();
-        construct_house_supers(&mut sim, rules, house, false);
+        construct_house_supers(
+            &mut sim.interner,
+            &mut sim.native_unique_ids,
+            &mut sim.super_weapons,
+            sim.session.binary_frame(),
+            rules,
+            house,
+            false,
+        );
     }
     let sw = sim.interner.get(name).unwrap();
     (sim, owner, sw)
@@ -392,7 +400,9 @@ fn ares_timer_visibility_hides_an_owner_only_timer_from_other_players() {
     let seen = |sim: &Simulation| {
         [mine, open, team].map(|sw| {
             ares_timer_visible(
-                sim,
+                &sim.interner,
+                &sim.session,
+                &sim.house_alliances,
                 &rules,
                 SuperTimerView::for_test(owner, sw, 0, false, 0, 0),
             )
@@ -407,4 +417,55 @@ fn ares_timer_visibility_hides_an_owner_only_timer_from_other_players() {
         vec![enemy],
     );
     assert_eq!(seen(&sim), [false, true, true]);
+}
+
+#[test]
+fn ares_timer_visibility_treats_live_watch_and_replay_observers_as_observers() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules = rules(
+        "[SuperWeaponTypes]\n0=Mine\n1=Open\n2=Team\n\
+         [Mine]\nRechargeTime=1\nSW.TimerVisibility=owner\n\
+         [Open]\nRechargeTime=1\n\
+         [Team]\nRechargeTime=1\nSW.TimerVisibility=team\n",
+    );
+    let (mut sim, owner, mine) = scene(&rules, "Mine");
+    let open = sim.interner.get("Open").unwrap();
+    let team = sim.interner.get("Team").unwrap();
+    let enemy = sim.interner.get("Russians").unwrap();
+    let seen = |sim: &Simulation| {
+        [mine, open, team].map(|sw| {
+            ares_timer_visible(
+                &sim.interner,
+                &sim.session,
+                &sim.house_alliances,
+                &rules,
+                SuperTimerView::for_test(owner, sw, 0, false, 0, 0),
+            )
+        })
+    };
+
+    // Following an enemy player hides team-only timers.
+    sim.houses
+        .get_mut(&enemy)
+        .unwrap()
+        .set_is_human_for_test(true);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Wol);
+    sim.session.set_current_house_for_test(Some(enemy));
+    sim.install_watcher();
+    assert_eq!(seen(&sim), [false, true, false]);
+
+    // Live-watch Observer Mode sees team-visibility timers (allies mask).
+    assert!(sim.observe());
+    assert_eq!(seen(&sim), [false, true, true]);
+
+    // Tabbing back to an enemy player restores that player's visibility.
+    assert!(sim.follow_house(enemy));
+    assert_eq!(seen(&sim), [false, true, false]);
+
+    // Replay observer view uses the same observer visibility rule.
+    sim.set_replay_observer(true);
+    assert_eq!(seen(&sim), [false, true, true]);
+    sim.set_replay_observer(false);
+    assert_eq!(seen(&sim), [false, true, false]);
 }

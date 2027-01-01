@@ -10,6 +10,7 @@ use crate::headless_scenario::{battle_session, load_session};
 use crate::skirmish_launch::{AiDifficulty, LaunchCountry, LaunchStartPosition};
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn authored_computer_barracks_is_captured_and_delivers_paid_e2() {
     let Some((root, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
         return;
@@ -181,11 +182,7 @@ fn authored_computer_barracks_is_captured_and_delivers_paid_e2() {
         "the real Engineer Capture command must reach the admitted AI barracks"
     );
     assert!(
-        fixture
-            .sim
-            .entities()
-            .get(engineer_id)
-            .is_none_or(|actor| !actor.lifecycle.object_alive()),
+        !fixture.sim.entities().is_object_alive(engineer_id),
         "capture consumes the actual Engineer"
     );
     // A capture after this frame's House rung requests its next normal recheck.
@@ -254,8 +251,8 @@ fn authored_computer_barracks_is_captured_and_delivers_paid_e2() {
             fixture
                 .sim
                 .entities()
-                .get(id)
-                .is_some_and(|actor| actor.lifecycle.object_alive() && !actor.lifecycle.in_limbo())
+                .status(id)
+                .is_some_and(|status| status.is_object_alive() && !status.in_limbo())
         }) {
             delivered = true;
             break;
@@ -269,10 +266,10 @@ fn authored_computer_barracks_is_captured_and_delivers_paid_e2() {
         delivered,
         "the captured factory must deliver its same paid E2 after loading"
     );
-    let product = fixture.sim.entities().get(held.unwrap()).unwrap();
+    let (product, product_core) = fixture.sim.entities().get_with_core(held.unwrap()).unwrap();
     assert_eq!(product.owner(), local);
     assert_eq!(
-        product.health.current(),
+        product_core.health().current(),
         fixture.rules.object("E2").unwrap().strength
     );
     assert_eq!(
@@ -300,10 +297,10 @@ fn authored_computer_barracks_is_captured_and_delivers_paid_e2() {
         fixture
             .sim
             .entities()
-            .values()
-            .filter(|actor| actor.owner() == local
+            .values_with_status()
+            .filter(|(actor, status)| actor.owner() == local
                 && actor.type_ref() == e2
-                && actor.lifecycle.object_alive())
+                && status.is_object_alive())
             .count(),
         1
     );

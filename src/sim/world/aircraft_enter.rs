@@ -2,16 +2,19 @@
 //! (`aircraft::enter_mission`): the radio exchanges with the dock, the
 //! dock coordinate and the landing step.
 use super::{FrameEffects, Simulation};
-use crate::map::entities::EntityCategory;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::aircraft::carryall::is_carryall;
 use crate::sim::aircraft::enter_mission::{self, EnterHost, EnterNav};
 use crate::sim::components::{DriveCoord, NavTargetRef};
 use crate::sim::mission::authority::LiveReadyInputProvider;
+use crate::sim::mission::authority::mission_queue_exact;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::movement::{air_movement, ground_pose};
+use crate::sim::passenger::add_cargo_passenger_chain;
 use crate::sim::radio::{self, RadioMessage, RadioResponse};
 use crate::sim::world::display_layers::DisplayLayer;
+use crate::sim::world::display_registry::entity_display_layer;
 
 /// How far a descending aircraft steps toward its dock per visit, in leptons
 /// along X and along Y (`0x00419F99..0x00419FC4`).
@@ -58,7 +61,17 @@ impl WorldEnter<'_> {
 
 impl EnterHost for WorldEnter<'_> {
     fn height(&mut self) -> i32 {
-        air_movement::current_fly_height(self.entity(), self.sim.resolved_terrain.as_ref())
+        let (entity, status) = self
+            .sim
+            .substrate
+            .entities
+            .get_with_status(self.id)
+            .expect("aircraft dispatch");
+        air_movement::current_fly_height(
+            entity,
+            status.on_bridge(),
+            self.sim.map.resolved_terrain.as_ref(),
+        )
     }
 
     fn airport_bound(&mut self) -> bool {
@@ -79,7 +92,7 @@ impl EnterHost for WorldEnter<'_> {
                     .substrate
                     .entities
                     .get(id)
-                    .is_some_and(|object| object.category() == EntityCategory::Structure)
+                    .is_some_and(|object| object.category().is_structure())
                 {
                     EnterNav::Building(id)
                 } else {
@@ -115,7 +128,14 @@ impl EnterHost for WorldEnter<'_> {
 
     fn queue(&mut self, mission: MissionType, start: bool) {
         let now = self.sim.session.binary_frame();
-        let _ = self.sim.mission_queue_exact(
+        let _ = mission_queue_exact(
+            &self.sim.substrate.occupancy,
+            &mut self.sim.substrate.entities,
+            &mut self.sim.substrate.miners,
+            &self.sim.interner,
+            &self.sim.houses,
+            self.sim.map.resolved_terrain.as_ref(),
+            self.sim.session.binary_frame(),
             self.id,
             MissionId::from_known(mission),
             i32::from(start),
@@ -125,7 +145,13 @@ impl EnterHost for WorldEnter<'_> {
     }
 
     fn on_ground_layer(&mut self) -> bool {
-        self.sim.entity_display_layer(self.id, self.rules) == Some(DisplayLayer::GROUND)
+        entity_display_layer(
+            &self.sim.substrate.entities,
+            &self.sim.interner,
+            self.sim.map.resolved_terrain.as_ref(),
+            self.id,
+            self.rules,
+        ) == Some(DisplayLayer::GROUND)
     }
 
     fn docking(&mut self) -> bool {
@@ -133,12 +159,29 @@ impl EnterHost for WorldEnter<'_> {
     }
 
     fn approach_pending_entry(&mut self) -> bool {
-        crate::sim::docking::building_dock::park_pending_entry(
-            self.sim,
+        let parked = crate::sim::docking::building_dock::park_pending_entry(
+            self.sim.playfield_bounds(),
+            self.sim.playfield_size_height(),
+            &self.sim.substrate.occupancy,
+            &self.sim.substrate.raw_cell_occupation,
+            &mut self.sim.substrate.entities,
+            &mut self.sim.substrate.call_follow_ups,
+            &self.sim.substrate.voxel_anims,
+            &self.sim.interner,
+            &self.sim.terrain_objects,
+            &self.sim.session,
+            &self.sim.house_alliances,
+            &self.sim.houses,
+            self.sim.map.zone_grid.as_ref(),
+            self.sim.map.path_grid.as_deref(),
+            self.sim.map.resolved_terrain.as_ref(),
+            self.sim.map.overlay_grid.as_ref(),
             self.rules,
             self.id,
-            &mut self.effects,
-        )
+        );
+        self.sim
+            .apply_call_follow_ups(self.rules, &mut self.effects);
+        parked
     }
 
     fn enter_idle_mode(&mut self) {
@@ -147,14 +190,23 @@ impl EnterHost for WorldEnter<'_> {
 
     /// Mission+0xBC as `Mission_Enter @ 0x00419C80` reads it (`0x00419DA9`).
     fn state(&mut self) -> u32 {
-        self.entity().mission.handler_state()
+        self.sim
+            .substrate
+            .entities
+            .mission(self.id)
+            .unwrap()
+            .handler_state()
     }
 
     /// Mission+0xBC, Mission_Enter's own stores (`0x00419DC3`, `0x00419E4C`,
     /// `0x00419EF0`).
     fn set_state(&mut self, state: u32) {
-        let entity = self.sim.substrate.entities.get_mut(self.id).unwrap();
-        entity.mission.set_handler_state(state);
+        self.sim
+            .substrate
+            .entities
+            .mission_mut(self.id)
+            .unwrap()
+            .set_handler_state(state);
     }
 
     /// `+0x6D4`, `Mission_Enter @ 0x00419C80`'s stores (`0x00419DCD..0x00419FFD`).
@@ -177,7 +229,13 @@ impl EnterHost for WorldEnter<'_> {
 
     /// `Mission_Enter @ 0x00419C80`'s `+0xB4 == -1` test (`0x00419E58`).
     fn nothing_queued(&mut self) -> bool {
-        self.entity().mission.queued() == MissionId::NONE
+        self.sim
+            .substrate
+            .entities
+            .mission(self.id)
+            .unwrap()
+            .queued()
+            == MissionId::NONE
     }
 
     fn clear_destination(&mut self) {
@@ -195,7 +253,7 @@ impl EnterHost for WorldEnter<'_> {
             EnterNav::Building(id) => Some(id),
             EnterNav::None | EnterNav::Other => None,
         };
-        let terrain = self.sim.resolved_terrain.as_ref();
+        let terrain = self.sim.map.resolved_terrain.as_ref();
         let target = match building {
             Some(building) => crate::sim::movement::building_dock_coordinate(
                 &self.sim.substrate.entities,
@@ -207,14 +265,22 @@ impl EnterHost for WorldEnter<'_> {
             ),
             None => ground_pose::target_get_coords(
                 crate::sim::combat::TargetKind::from(nav),
-                self.sim,
+                &self.sim.substrate.entities,
+                &self.sim.substrate.voxel_anims,
+                &self.sim.terrain_objects,
                 terrain
                     .map(crate::map::resolved_terrain::NativeCellQuery::canonical)
                     .as_ref(),
             ),
         }
         .expect("a live NavCom has a coordinate");
-        let here = ground_pose::object_location(self.entity(), terrain);
+        let (entity, status) = self
+            .sim
+            .substrate
+            .entities
+            .get_with_status(self.id)
+            .expect("aircraft dispatch");
+        let here = ground_pose::object_location(entity, status.on_bridge(), terrain);
         let step = |to: i32, from: i32| {
             to.wrapping_sub(from)
                 .clamp(-DOCK_STEP_LEPTONS, DOCK_STEP_LEPTONS)
@@ -229,7 +295,6 @@ impl EnterHost for WorldEnter<'_> {
             next,
             self.rules,
             Some(self.rules.overlay_registry()),
-            &mut self.effects,
         );
     }
 
@@ -260,7 +325,12 @@ impl EnterHost for WorldEnter<'_> {
     /// loaded Carryall docking with a building whose HELLO refuses the
     /// cargo.
     fn deliver_cargo(&mut self) -> bool {
-        if !self.sim.is_carryall(self.id, self.rules) {
+        if !is_carryall(
+            &self.sim.substrate.entities,
+            &self.sim.interner,
+            self.id,
+            self.rules,
+        ) {
             return false;
         }
         let contact = self.entity().seldom.radio_contacts.slot(0);
@@ -276,40 +346,40 @@ impl EnterHost for WorldEnter<'_> {
         };
         self.transmit(RadioMessage::Break);
         let accepted = contact.is_some_and(|dock| {
-            radio::transmit(
-                self.sim,
+            crate::sim::radio::transmit_object_message(
+                &mut self.sim.substrate,
+                &self.sim.interner,
+                &self.sim.house_alliances,
+                &self.sim.houses,
+                &self.sim.ares_tunnels,
+                &self.sim.terrain_objects,
+                self.sim.map.resolved_terrain.as_ref(),
+                self.sim.session.binary_frame(),
+                &mut self.sim.lifecycle_test_events,
                 cargo,
                 dock,
                 RadioMessage::Hello,
                 radio::RadioPayload::default(),
                 self.rules,
-                &mut self.effects,
             ) == RadioResponse::Roger
         });
         let context =
             crate::sim::world::UninitContext::new(self.rules).with_effects(&mut self.effects);
-        let _ = self
-            .sim
-            .add_cargo_passenger_chain(self.id, &[(cargo, size)], context);
+        // CargoClass::AddPassenger (`0x004733A0`) Limbos the head first.
+        let _ = self.sim.techno_limbo_with_context(cargo, context);
+        let _ =
+            add_cargo_passenger_chain(&mut self.sim.substrate.entities, self.id, &[(cargo, size)]);
         if accepted {
-            self.sim.foot_mark_remove(
-                self.id,
-                self.rules,
-                Some(self.rules.overlay_registry()),
-                &mut self.effects,
-            );
+            self.sim
+                .foot_mark_remove(self.id, self.rules, Some(self.rules.overlay_registry()));
             self.sim.carryall_unload(
                 self.id,
                 self.rules,
                 Some(self.rules.overlay_registry()),
                 &mut self.effects,
             );
-            self.sim.foot_mark_put(
-                self.id,
-                self.rules,
-                Some(self.rules.overlay_registry()),
-                &mut self.effects,
-            );
+            self.sim
+                .foot_mark_put(self.id, self.rules, Some(self.rules.overlay_registry()));
         } else {
             let airfield = self
                 .sim

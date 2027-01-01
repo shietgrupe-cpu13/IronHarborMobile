@@ -58,7 +58,17 @@ use std::sync::Arc;
 use crate::assets::error::AssetError;
 use crate::assets::mix_crypto;
 use crate::assets::mix_hash::mix_hash;
+use crate::util::content_crypt::{self, EncryptedFile, Sealed};
 use crate::util::read_helpers::{read_u16_le, read_u32_le};
+
+// Archives read an entry at a time: encrypted ones, and the browser build's in
+// files the page keeps (and its host tests).
+mod external;
+#[cfg(any(
+    all(any(test, feature = "test-support"), feature = "wasm"),
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+pub use external::Reread;
 
 /// MIX flags bit: file index is Blowfish-encrypted (with RSA key block).
 const FLAG_ENCRYPTED: u16 = 0x0002;
@@ -114,6 +124,9 @@ enum MixBytes {
     Owned(Arc<[u8]>),
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     Mapped(Arc<memmap2::Mmap>),
+    /// An archive read an entry at a time (`external`). `start` and `len`
+    /// place it in its file.
+    External(Arc<external::ExternalMix>),
 }
 
 #[derive(Clone)]
@@ -150,6 +163,11 @@ impl MixData {
             MixBytes::Owned(data) => &data[..],
             #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
             MixBytes::Mapped(map) => &map[..],
+            // Not in memory: entry lookups, shares and nested archives read
+            // the file (`external`) before they come here, and a check of the
+            // whole archive (`validate_complete_layout`, for a map sent over
+            // the network, never external) finds no bytes and refuses it.
+            MixBytes::External(_) => return &[],
         };
         &bytes[self.start..self.start + self.len]
     }
@@ -208,6 +226,52 @@ impl SharedBytes {
                     std::hint::black_box(touched);
                 });
         }
+    }
+}
+
+#[cfg(not(any(
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+    target_os = "wasi"
+)))]
+impl SharedBytes {
+    /// The file at `path`, mapped: its pages are read from the disk as they
+    /// are touched and, being clean, may be dropped again under memory
+    /// pressure, so a large loose file a reader keeps (an HD art picture it
+    /// streams frames from) is not held in the process's own memory.
+    pub fn map_file(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        // SAFETY: as `MixArchive::load`'s map: nothing in the game writes a
+        // file it reads this way; a file changed outside it mid-game is the
+        // residual memmap2 documents, taken for reads without copies.
+        let data = unsafe { memmap2::MmapOptions::new().map(&file)? };
+        Ok(Self(MixData::from_mapped(data)))
+    }
+}
+
+// The browser build's (and its host tests').
+#[cfg(any(
+    all(any(test, feature = "test-support"), feature = "wasm"),
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    allow(
+        dead_code,
+        reason = "only host wasm tests call SharedBytes::into_arc outside wasm32"
+    )
+)]
+impl SharedBytes {
+    /// The bytes as one `Arc`, without a copy when they are a whole
+    /// allocation of their own, as an entry an external archive read for this
+    /// share is; else copied out of the storage they share.
+    pub fn into_arc(self) -> Arc<[u8]> {
+        if let MixBytes::Owned(bytes) = &self.0.bytes
+            && self.0.start == 0
+            && self.0.len == bytes.len()
+        {
+            return bytes.clone();
+        }
+        Arc::from(&*self)
     }
 }
 
@@ -296,38 +360,77 @@ impl MixArchive {
         })
     }
 
-    /// Load a MIX archive from a file path.
+    /// Load a MIX archive from a file path. An encrypted archive
+    /// ([`content_crypt`]) is read an entry at a time as it decrypts, never
+    /// whole.
     pub fn load(path: &Path) -> Result<Self, AssetError> {
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        let data = {
-            let bytes = crate::util::file_system::read_shared(path)?;
-            let len = bytes.len();
-            MixData {
-                bytes: MixBytes::Owned(bytes),
-                start: 0,
-                len,
-            }
-        };
-        // WASI has no memory maps (memmap2's stub refuses every map), so the
-        // headless wasm determinism run reads each archive whole.
-        #[cfg(target_os = "wasi")]
-        let data = MixData::from_owned(std::fs::read(path)?);
-        #[cfg(not(any(
-            all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
-            target_os = "wasi"
-        )))]
-        let data = {
-            let file = File::open(path)?;
-            // SAFETY: memmap2 cannot stop another process from changing the
-            // file under the map. Nothing in the game writes an archive it has
-            // open; a file changed outside it mid-game is the residual memmap2
-            // documents, taken for reads without copies.
-            let data = unsafe { memmap2::MmapOptions::new().map(&file)? };
-            MixData::from_mapped(data)
-        };
-        let mut archive = Self::from_data(data)?;
+        let mut archive = Self::open_file(path)?;
         archive.container_path = Some(Arc::from(path));
         Ok(archive)
+    }
+
+    /// An encrypted archive, read an entry at a time as it decrypts.
+    fn decrypted(file: EncryptedFile) -> Result<Self, AssetError> {
+        let len = usize::try_from(file.len()).map_err(|_| AssetError::InvalidMixHeader {
+            reason: format!("File too large: {} bytes", file.len()),
+        })?;
+        Self::from_external(external::RangeFile::Decrypted(Arc::new(file)), 0, len)
+    }
+
+    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+    fn open_file(path: &Path) -> Result<Self, AssetError> {
+        // A file the page keeps (the retail archives) is read as asked for.
+        if let Some(file) = crate::util::file_system::external_file(path) {
+            if let Some(sealed) = EncryptedFile::open_path(path)? {
+                return Self::decrypted(sealed);
+            }
+            let len = usize::try_from(file.len()).map_err(|_| AssetError::InvalidMixHeader {
+                reason: format!("File too large: {} bytes", file.len()),
+            })?;
+            return Self::from_external(external::RangeFile::Page(file), 0, len);
+        }
+        let bytes = crate::util::file_system::read_shared(path)?;
+        if content_crypt::is_encrypted(&bytes) {
+            return Self::decrypted(EncryptedFile::open(Sealed::Bytes(bytes))?);
+        }
+        let len = bytes.len();
+        Self::from_data(MixData {
+            bytes: MixBytes::Owned(bytes),
+            start: 0,
+            len,
+        })
+    }
+
+    #[cfg(any(target_os = "wasi", target_os = "horizon"))]
+    fn open_file(path: &Path) -> Result<Self, AssetError> {
+        if let Some(sealed) = EncryptedFile::open_path(path)? {
+            return Self::decrypted(sealed);
+        }
+        Self::from_data(MixData::from_owned(std::fs::read(path)?))
+    }
+
+    #[cfg(not(any(
+        all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+        target_os = "wasi",
+        target_os = "horizon"
+    )))]
+    fn open_file(path: &Path) -> Result<Self, AssetError> {
+        let file = File::open(path)?;
+        // SAFETY: memmap2 cannot stop another process from changing the
+        // file under the map. Nothing in the game writes an archive it has
+        // open; a file changed outside it mid-game is the residual memmap2
+        // documents, taken for reads without copies.
+        let data = unsafe { memmap2::MmapOptions::new().map(&file)? };
+        if content_crypt::is_encrypted(&data) {
+            drop(data);
+            return Self::decrypted(EncryptedFile::open(Sealed::File(file))?);
+        }
+        Self::from_data(MixData::from_mapped(data))
+    }
+
+    /// Whether this archive, or the one it is nested in, was encrypted.
+    pub fn is_decrypted(&self) -> bool {
+        matches!(&self.data.bytes, MixBytes::External(external) if external.is_decrypted())
     }
 
     pub(super) fn container_path(&self) -> Option<&Path> {
@@ -393,6 +496,14 @@ impl MixArchive {
         let Some(data) = self.entry_view(entry) else {
             return Ok(None);
         };
+        let Some(data) = self.entry_view(entry) else {
+            return Ok(None);
+        };
+        if let MixBytes::External(external) = &data.bytes {
+            let mut archive = Self::external_nested(external, &data)?;
+            archive.container_path.clone_from(&self.container_path);
+            return Ok(Some(archive));
+        }
         let mut archive = Self::from_data(data)?;
         archive.container_path.clone_from(&self.container_path);
         Ok(Some(archive))
@@ -417,7 +528,7 @@ impl MixArchive {
     /// Ordinary retail asset loading keeps its permissive index lookup. A
     /// network map additionally forbids aliases, overlapping entries and
     /// hidden body/trailer data. The caller owns allowed padding byte types.
-    pub(crate) fn validate_complete_layout(
+    pub fn validate_complete_layout(
         &self,
         padding_byte_allowed: impl Fn(u8) -> bool,
     ) -> Result<(), AssetError> {

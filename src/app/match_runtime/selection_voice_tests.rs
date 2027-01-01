@@ -2,8 +2,8 @@
 //! executable corpus and production Rules/Simulation owners. Request controls
 //! need no device; the cleanup regression also exercises the real SFX consumer.
 
-use super::selection_voice_event;
 use crate::app::match_runtime::sound_dispatch;
+use sound_dispatch::selection_voice_event;
 use crate::audio::events::{GameSoundEvent, SoundEventQueue};
 use crate::audio::voice_queue::VoiceQueue;
 use crate::map::entities::EntityCategory;
@@ -48,7 +48,7 @@ fn pack_voice_requests_match_native_slots_suppression_and_pending_owner() {
             entity.seldom.suppress_deploy_voice.suppress();
         }
         let archive_before = entity.archive_target();
-        let mission_before = save_codec::serialize(&entity.mission).unwrap();
+        let mission_before = save_codec::serialize(&sim.entities().mission(1).unwrap()).unwrap();
         let main_before = sim.rng_views().main.native_state_hex();
         let scenario_before = sim.scenario_rng().native_state_hex();
         let mapgen_before = sim.mapgen_rng().native_state_hex();
@@ -71,7 +71,7 @@ fn pack_voice_requests_match_native_slots_suppression_and_pending_owner() {
             None,
             "{context}: request does not play"
         );
-        let entity = sim.entities().get(1).unwrap();
+        let (entity, entity_hot) = sim.entities().get_with_hot(1).unwrap();
         assert_eq!(
             entity.deploy_voice_suppressed(),
             row["output"]["suppression"].as_bool().unwrap(),
@@ -83,7 +83,7 @@ fn pack_voice_requests_match_native_slots_suppression_and_pending_owner() {
             "{context}: Archive retained"
         );
         assert_eq!(
-            save_codec::serialize(&entity.mission).unwrap(),
+            save_codec::serialize(&entity_hot.mission()).unwrap(),
             mission_before,
             "{context}: timers"
         );
@@ -141,6 +141,7 @@ fn pack_voice_destroyed_before_a_head_is_forgotten_by_the_production_consumer() 
             origin_x: 0.0,
             origin_y: 0.0,
             zoom: 1.0,
+            distance_sound: false,
         },
     };
     let mut sim = simulation("YAREFN", EntityCategory::Structure, "Local", false);
@@ -154,7 +155,7 @@ fn pack_voice_destroyed_before_a_head_is_forgotten_by_the_production_consumer() 
     let requests = sim.take_sound_events_for_test();
     sound_dispatch::dispatch_sim_sound_events(
         requests,
-        &sim,
+        sim.client_world(),
         &retail.rules,
         Some("Local"),
         &mut |_| false,
@@ -164,7 +165,7 @@ fn pack_voice_destroyed_before_a_head_is_forgotten_by_the_production_consumer() 
     playback.consume(
         &mut player,
         &events.drain(),
-        Some(&sim),
+        Some(sim.client_world()),
         Some(retail.rules.sound_names()),
         Some("Local"),
     );
@@ -185,7 +186,7 @@ fn pack_voice_destroyed_before_a_head_is_forgotten_by_the_production_consumer() 
     let destruction = sim.take_sound_events_for_test();
     sound_dispatch::dispatch_sim_sound_events(
         destruction,
-        &sim,
+        sim.client_world(),
         &retail.rules,
         Some("Local"),
         &mut |_| false,
@@ -195,7 +196,7 @@ fn pack_voice_destroyed_before_a_head_is_forgotten_by_the_production_consumer() 
     playback.consume(
         &mut player,
         &events.drain(),
-        Some(&sim),
+        Some(sim.client_world()),
         Some(retail.rules.sound_names()),
         Some("Local"),
     );
@@ -204,7 +205,7 @@ fn pack_voice_destroyed_before_a_head_is_forgotten_by_the_production_consumer() 
     playback.consume(
         &mut player,
         &[GameSoundEvent::UnitVoiceVisit { owner: 1 }],
-        Some(&sim),
+        Some(sim.client_world()),
         Some(retail.rules.sound_names()),
         Some("Local"),
     );
@@ -259,7 +260,7 @@ fn simulation(
     sim.session_mut_for_test()
         .set_current_house_for_test(Some(local));
     sim.entities_mut_for_test()
-        .insert(GameEntity::new_at_frame_zero_for_test(
+        .insert_pair(GameEntity::new_at_frame_zero_for_test(
             1,
             10,
             10,

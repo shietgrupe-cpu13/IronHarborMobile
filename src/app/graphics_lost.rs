@@ -22,7 +22,7 @@ impl App {
         state: &mut AppState,
         event_loop: &ActiveEventLoop,
     ) -> bool {
-        if state.frontend.graphics_lost.is_some() {
+        if state.device_loss.is_lost() {
             return false;
         }
         let Some(error) = state.renderer.gpu.device_lost().map(str::to_owned) else {
@@ -42,11 +42,19 @@ impl App {
         // Lost before startup finished: the next start draws through the
         // other Windows API, and the box says so.
         let retry = crate::app::persistence::startup_backend::record_loss();
-        state.frontend.graphics_lost = Some(GraphicsLost {
+        state.device_loss.record(GraphicsLost {
             error,
             saved,
             retry,
         });
+        state.match_state.network_quality.record_graphics_lost();
+        crate::app::loading::pump::report_graphics_lost(
+            state.frontend.chrome.screen(),
+            &state.loading,
+            crate::app::lan_service::online_restore(state.match_state.lan_service.as_ref()),
+            state.frontend.wol.as_mut(),
+        );
+        crate::util::match_exit::leaving(crate::util::match_exit::Ended::GraphicsLost);
         Self::close_game(state, event_loop);
         true
     }
@@ -62,12 +70,36 @@ fn save_match(state: &mut AppState) -> Option<String> {
     {
         return None;
     }
-    crate::app::match_runtime::sim_tick::finish_threaded_frame(state);
+    crate::app::match_runtime::sim_tick_driver::finish_threaded_frame(state);
     if state.match_state.scenario_outcome.is_some() || state.match_state.scenario_exit.is_some() {
         return None;
     }
-    let description = App::current_save_description(state);
-    match crate::app::persistence::commands::save_game(state, &description, None) {
+    let runtime = state
+        .match_state
+        .sim_runtime
+        .write_sim(crate::app::match_runtime::sim_host::SimWrite::Tick)?;
+    if let Err(error) = runtime.finish_trigger_movie_for_recovery() {
+        log::error!("Could not finish the movie's frame for the recovery save: {error}");
+        return None;
+    }
+    let description = crate::app::shell_load_saved_game::current_save_description(
+        state.match_state.session_mode(),
+        &state.match_state.campaign_names,
+        &state.strings,
+    );
+    match crate::app::persistence::commands::save_game(
+        &state.platform,
+        &state.renderer,
+        state.frontend.chrome.screen(),
+        &mut state.match_state,
+        &state.persistence,
+        &state.settings,
+        &state.audio,
+        &state.diag,
+        &state.process_assets,
+        &description,
+        None,
+    ) {
         Ok(path) => {
             log::info!("Saved the match to {}", path.display());
             Some(description)

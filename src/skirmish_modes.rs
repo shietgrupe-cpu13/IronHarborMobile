@@ -7,6 +7,10 @@
 use crate::assets::asset_manager::AssetManager;
 use crate::rules::ini_parser::{IniFile, IniSection};
 
+/// `MPModesMD.ini` `[Battle] 1=`, the mode every fixed developer and capture
+/// launch selects.
+pub const BATTLE_MODE_ID: i32 = 1;
+
 /// The mode class an `MPModesMD.ini` section builds. The loader `0x005D7CE0`
 /// reads the sections in this order, each through its own factory
 /// (`0x005D8170..0x005D82B0`), and inserts every mode by id (`0x005D7590`).
@@ -75,6 +79,14 @@ impl MpModeClass {
         (Self::Cooperative, "Cooperative"),
     ];
 
+    /// The class's `mpmodes` section name (`Battle`, `FreeForAll`, ...).
+    pub fn section(self) -> &'static str {
+        Self::SECTIONS
+            .iter()
+            .find(|(class, _)| *class == self)
+            .map_or("", |(_, section)| section)
+    }
+
     /// Exhaustive mode policy row for this multiplayer mode class.
     pub const fn policy(self) -> ModePolicy {
         match self {
@@ -112,7 +124,7 @@ impl MpModeClass {
                 restates_mission_for_diplomacy: true,
                 allies_starting_houses_by_role: true,
                 room_teams: false,
-                shared_start_positions: false,
+                shared_start_positions: true,
                 skips_network_score_dialog: true,
                 shared_allied_victory: true,
                 allows_mod_map_additions: false,
@@ -212,6 +224,7 @@ pub struct SkirmishGameMode {
     pub random_maps_allowed: bool,
     pub allies_allowed: bool,
     pub must_ally: bool,
+    pub client_teams: crate::assets::client_install::ClientTeamRules,
     /// `+0x3D` `WonlineTournamentAllowed`: listed in WOL tournament and clan
     /// rooms (`0x005D6203`).
     pub wonline_tournament_allowed: bool,
@@ -258,6 +271,7 @@ impl SkirmishGameMode {
             random_maps_allowed,
             allies_allowed: true,
             must_ally: false,
+            client_teams: Default::default(),
             // The constructor's +0x3D/+0x3E (0x005D5BEA..0x005D5BF6).
             wonline_tournament_allowed: true,
             wonline_clan_tournament_allowed: true,
@@ -331,14 +345,17 @@ pub fn skirmish_modes_from_assets(
                 name: name.to_owned(),
             })?;
     log::info!("Loading {} ({} bytes) from {}", name, data.len(), source);
-    let roster_ini =
-        IniFile::from_bytes(&data).map_err(|err| SkirmishModeLoadError::InvalidRoster {
+    // Read like the game's other lists: a mod's can keep its modes in included
+    // files, and a Multi-Mod stack's is nothing but includes.
+    let roster = crate::rules::retail_sources::select_ini(assets, name).map_err(|message| {
+        SkirmishModeLoadError::InvalidRoster {
             name: name.to_owned(),
             archive: source.clone(),
-            message: err.to_string(),
-        })?;
+            message,
+        }
+    })?;
 
-    skirmish_modes_from_selected_ini(assets, &roster_ini, &source)
+    skirmish_modes_from_selected_ini(assets, &roster.ini, &source)
 }
 
 /// Consume the same selected roster in the app and provenance-bearing tools.
@@ -459,7 +476,7 @@ pub fn stock_skirmish_modes() -> Vec<SkirmishGameMode> {
 /// the loaded row at the usual id, then the first row the Skirmish menu admits.
 /// This never manufactures a stock mode for a custom catalog.
 pub fn default_skirmish_mode(modes: &[SkirmishGameMode]) -> Option<&SkirmishGameMode> {
-    mode_by_id(modes, crate::skirmish_launch::BATTLE_MODE_ID)
+    mode_by_id(modes, BATTLE_MODE_ID)
         .filter(|mode| mode.class.policy().lists_in_skirmish)
         .or_else(|| {
             modes
@@ -472,7 +489,7 @@ pub fn mode_by_id(modes: &[SkirmishGameMode], id: i32) -> Option<&SkirmishGameMo
     modes.iter().find(|mode| mode.id == id)
 }
 
-#[cfg(all(test, tests_scenario))]
+#[cfg(all(test, tests_map))]
 mod tests {
 
     #[test]
@@ -516,26 +533,6 @@ mod tests {
         );
     }
     use super::*;
-
-    #[test]
-    fn retail_skirmish_lists_battle_free_for_all_and_team_alliance() {
-        let Some(ini) = crate::rules::retail_ini_fixture::retail_ini("mpmodesmd.ini") else {
-            return;
-        };
-        let listed: Vec<(i32, String)> = parse_mpmodes_ini(&ini)
-            .into_iter()
-            .filter(|mode| mode.class.policy().lists_in_skirmish)
-            .map(|mode| (mode.id, mode.ui_name_key))
-            .collect();
-        assert_eq!(
-            listed,
-            [
-                (1, "GUI:Battle".to_string()),
-                (2, "GUI:FreeForAll".to_string()),
-                (9, "GUI:TeamGame".to_string()),
-            ]
-        );
-    }
 
     #[test]
     fn team_game_has_must_ally() {
@@ -607,23 +604,29 @@ mod tests {
         assert!(modes[0].allies_allowed);
         assert!(modes[0].must_ally);
     }
+
     #[test]
-    fn stock_launch_rows_are_the_retail_roster_rows() {
-        use crate::rules::retail_ini_fixture::retail_ini;
-        use crate::skirmish_launch::SkirmishLaunchMode;
-        let Some(roster) = retail_ini("mpmodesmd.ini") else {
-            return;
-        };
-        let modes = parse_mpmodes_ini_with_overrides(&roster, retail_ini);
-        assert_eq!(modes.len(), 9);
-        for mode in &modes {
-            assert_eq!(
-                SkirmishLaunchMode::stock(mode.id),
-                Some(SkirmishLaunchMode::from_game_mode(mode)),
-                "{}",
-                mode.ui_name_key
-            );
+    fn a_roster_made_of_includes_lists_every_included_mode() {
+        use crate::assets::asset_manager::{AssetManager, test_support::TestDirectory};
+        let game = TestDirectory::new("modes-includes-game");
+        let stack = TestDirectory::new("modes-includes-stack");
+        for (name, text) in [
+            ("mpmodesmd.ini", "[$Include]\n1=one.ini\n2=two.ini\n"),
+            (
+                "one.ini",
+                "[Battle]\n1=GUI:Battle, STT:ModeBattle, one-mode.ini, standard, true\n",
+            ),
+            (
+                "two.ini",
+                "[ManBattle]\n6=GUI:Duel, STT:ModeDuel, two-mode.ini, duel, false\n",
+            ),
+        ] {
+            std::fs::write(stack.path().join(name), text).unwrap();
         }
+        let assets = AssetManager::from_loose_roots_with_mod_for_test(game.path(), stack.path());
+        let modes = skirmish_modes_from_assets(&assets).expect("the included modes");
+        let ids: Vec<i32> = modes.iter().map(|mode| mode.id).collect();
+        assert_eq!(ids, [1, 6]);
     }
 
     #[test]

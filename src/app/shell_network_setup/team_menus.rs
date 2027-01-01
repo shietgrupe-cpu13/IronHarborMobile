@@ -6,28 +6,38 @@
 //! and roster drags do.
 
 use super::*;
-use crate::app::match_runtime::session::{NetworkRowKind, PeerChoicesChange};
+use crate::app::frontend::frontend_owners::SkirmishAuxOwner;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
+use crate::app::maps::Maps;
+use crate::app::match_runtime::session::{NetworkRowKind, PeerChoicesChange, SessionMode};
+use crate::app::process_assets::ProcessAssets;
+use crate::app::shell_network_setup::view::SetupViewContext;
+use crate::app::shell_wol::WolVisit;
 use crate::skirmish_launch::{LaunchTeam, ROOM_TEAMS};
 use crate::ui::multiplayer_setup::{SEAT_MENU, SetupChoice, SetupCombo, TEAM_MENU};
 use crate::ui::team_tools::{
     self, PRESETS, SEAT_MENU_KEY, Seat, SeatAction, SeatCounts, TEAM_MENU_KEY, TeamPreset,
     TeamTool, ToolRefusal,
 };
+use crate::util::config::GameConfig;
 use anyhow::Context;
 
 /// The host's lists in VERA's room: Quick Team Setup in a room with teams
 /// (`grouped`), Bulk Seat Actions wherever the team bar shows.
 pub(super) fn combos(
-    state: &AppState,
+    ctx: &SetupViewContext<'_>,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
     grouped: bool,
     ai_allowed: bool,
     starting: bool,
 ) -> Vec<SetupCombo> {
-    let session = &state.match_state.session;
+    let session = ctx.session;
     let Some(launch) = session.network_setup() else {
         return Vec::new();
     };
-    if !super::dialog(state).modern || !session.host() {
+    if !ctx.dialog(shell_layout).modern || !session.host() {
         return Vec::new();
     }
     let menu = |id, key, items: Vec<SetupChoice>| SetupCombo {
@@ -44,9 +54,13 @@ pub(super) fn combos(
     };
     let mut combos = Vec::new();
     if grouped {
-        combos.push(menu(TEAM_MENU, TEAM_MENU_KEY, team_items(state, launch)));
+        combos.push(menu(
+            TEAM_MENU,
+            TEAM_MENU_KEY,
+            team_items(ctx, shell_layout, maps, launch),
+        ));
     }
-    if grouped || super::view::room_size_shown(state) {
+    if grouped || super::view::room_size_shown(ctx.protocol, session) {
         let items = team_tools::seat_actions(seat_counts(session, ai_allowed))
             .into_iter()
             .map(|(action, offered)| {
@@ -73,20 +87,26 @@ fn choice(value: i32, text: String, greyed: bool) -> SetupChoice {
 
 /// Quick Team Setup's items: Team Starts and Team Colors while Teams is
 /// set (Team Starts on a map the host has), online Balance Teams, then the
-/// quick teams under their heading.
-fn team_items(state: &AppState, launch: &SkirmishLaunchSession) -> Vec<SetupChoice> {
+/// quick teams under their heading. Assign AI starts in order is Skirmish-only:
+/// rooms seat people's picks and Team Starts around them.
+fn team_items(
+    ctx: &SetupViewContext<'_>,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
+    launch: &SkirmishLaunchSession,
+) -> Vec<SetupChoice> {
     let set = launch
         .options
         .teams
         .is_none()
         .then_some(ToolRefusal::TwoTeamsNeeded);
     let starts = set.or_else(|| {
-        view::local_map_index(state)
+        view::local_map_index(ctx.protocol, maps, ctx.session)
             .is_none()
             .then_some(ToolRefusal::Unavailable)
     });
     let mut tools = vec![(TeamTool::Starts, starts), (TeamTool::Colors, set)];
-    if super::dialog(state).wol() {
+    if ctx.dialog(shell_layout).wol() {
         tools.push((TeamTool::Balance, None));
     }
     let item = |(tool, refusal): (TeamTool, Option<ToolRefusal>)| {
@@ -134,17 +154,23 @@ fn seat_rows(session: &MatchSession) -> SeatRows {
     }
 }
 
-/// The host keeps two seats at least, in its Player lists and Close all.
-pub(super) const KEPT_SEATS: usize = 2;
+/// Both Close All and the player lists leave at least two player seats.
+/// The extra row for a watching host does not count toward that minimum.
+pub(super) fn removable_seats(session: &MatchSession, closed: usize) -> usize {
+    let limit = session
+        .network_setup_capacity()
+        .unwrap_or_default()
+        .clamp(0, i32::from(session.network_player_row_limit())) as usize;
+    limit.saturating_sub(closed + 2)
+}
 
 fn seat_counts(session: &MatchSession, ai_allowed: bool) -> SeatCounts {
     let rows = seat_rows(session);
-    let kept = usize::from(session.network_player_row_limit()) - rows.closed.len();
     SeatCounts {
         open: rows.open.len(),
         closed: rows.closed.len(),
         ai: rows.ai.len(),
-        closable: kept > KEPT_SEATS,
+        closable: removable_seats(session, rows.closed.len()) > 0,
         ai_allowed,
     }
 }
@@ -222,71 +248,124 @@ fn plan_preset(
 }
 
 /// The host's pick from one of the lists, an item [`combos`] offered.
-pub(super) fn select(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()> {
+pub(super) fn select(
+    game_config: Option<&GameConfig>,
+    wol: Option<&WolVisit>,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    skirmish_aux: &SkirmishAuxOwner,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    process_assets: &mut ProcessAssets,
+    control: u16,
+    value: i32,
+) -> anyhow::Result<()> {
     match control {
         TEAM_MENU => match TeamTool::from_code(value).context("unknown Quick Team Setup item")? {
             TeamTool::Starts => {
-                if super::teams::team_starts(state, false)? {
-                    options_edited(state)?;
+                if super::teams::team_starts(
+                    game_config,
+                    protocol.as_ref(),
+                    skirmish_aux,
+                    maps,
+                    session,
+                    process_assets,
+                    false,
+                )? {
+                    options_edited(wol, protocol, shell_layout, session, session_mode)?;
                 }
                 Ok(())
             }
+            TeamTool::AiStartsInOrder => {
+                anyhow::bail!("Assign AI starts in order is offered only on the Skirmish page")
+            }
             TeamTool::Colors => {
-                if super::teams::team_colors(state)? {
-                    options_edited(state)?;
+                if super::teams::team_colors(session, rules)? {
+                    options_edited(wol, protocol, shell_layout, session, session_mode)?;
                 }
                 Ok(())
             }
             TeamTool::Balance => {
-                super::teams::balance(state);
+                super::teams::balance(protocol);
                 Ok(())
             }
-            TeamTool::Preset(preset) => apply_preset(state, preset),
+            TeamTool::Preset(preset) => apply_preset(
+                wol,
+                protocol,
+                multiplayer_shell_runtime,
+                shell_layout,
+                session,
+                session_mode,
+                rules,
+                preset,
+            ),
         },
         SEAT_MENU => apply_seat_action(
-            state,
+            wol,
+            protocol,
+            shell_layout,
+            session,
+            session_mode,
             SeatAction::from_code(value).context("unknown Bulk Seat Actions item")?,
         ),
         _ => anyhow::bail!("not a team bar list"),
     }
 }
 
-fn options_edited(state: &mut AppState) -> anyhow::Result<()> {
-    actions::host_option_edited(state)?;
-    actions::queue(state, NetworkSetupRequest::PublishOptions);
+fn options_edited(
+    wol: Option<&WolVisit>,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+) -> anyhow::Result<()> {
+    actions::host_option_edited(wol, protocol, shell_layout, session, session_mode)?;
+    actions::queue(protocol, NetworkSetupRequest::PublishOptions);
     Ok(())
 }
 
 /// A quick team: the Teams count it needs, then each seated row moved to
 /// its team as the host's roster drag would move it.
-fn apply_preset(state: &mut AppState, preset: TeamPreset) -> anyhow::Result<()> {
-    let launch = state
-        .match_state
-        .session
-        .network_setup()
-        .context("no setup")?;
+fn apply_preset(
+    wol: Option<&WolVisit>,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    preset: TeamPreset,
+) -> anyhow::Result<()> {
+    let launch = session.network_setup().context("no setup")?;
     let (count, moves) = plan_preset(launch, preset)
         .map_err(|why| anyhow::anyhow!("quick team refused: {why:?}"))?;
-    if state.match_state.session.network_teams() != count {
-        super::teams::set_teams(state, count)?;
+    if session.network_teams() != count {
+        super::teams::set_teams(protocol, session, count)?;
     }
     let mut change = PeerChoicesChange::default();
     let mut refused = Ok(());
     for (row, team) in moves {
-        let on = super::teams::seats(
-            state
-                .match_state
-                .session
-                .network_setup()
-                .context("no setup")?,
-        )
-        .into_iter()
-        .find(|&(seat, ..)| seat == row)
-        .map(|(_, on, _)| on);
+        let on = super::teams::seats(session.network_setup().context("no setup")?)
+            .into_iter()
+            .find(|&(seat, ..)| seat == row)
+            .map(|(_, on, _)| on);
         if on.is_none_or(|on| on == team) {
             continue;
         }
-        match actions::put_on_team(state, row, team, false) {
+        match actions::put_on_team(
+            wol,
+            multiplayer_shell_runtime,
+            shell_layout,
+            session,
+            session_mode,
+            rules,
+            row,
+            team,
+            false,
+        ) {
             Ok(moved) => {
                 change.roster |= moved.roster;
                 change.options |= moved.options;
@@ -298,18 +377,23 @@ fn apply_preset(state: &mut AppState, preset: TeamPreset) -> anyhow::Result<()> 
         }
     }
     // Rows moved before a refused one are published too.
-    actions::host_option_edited(state)?;
-    super::service::publish_choices(state, change);
+    actions::host_option_edited(wol, protocol, shell_layout, session, session_mode)?;
+    super::service::publish_choices(wol, protocol, shell_layout, session, session_mode, change);
     refused
 }
 
 /// A Bulk Seat Actions item on the map's seats, each row changed as the
 /// host's Player list would change it; Fill with AI's random difficulty is
 /// drawn for each seat. Close all keeps two seats.
-fn apply_seat_action(state: &mut AppState, action: SeatAction) -> anyhow::Result<()> {
-    let session = &state.match_state.session;
+fn apply_seat_action(
+    wol: Option<&WolVisit>,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    action: SeatAction,
+) -> anyhow::Result<()> {
     let rows = seat_rows(session);
-    let mut kept = usize::from(session.network_player_row_limit()) - rows.closed.len();
     let changes: Vec<(u8, NetworkRowKind)> = match action {
         SeatAction::FillAi(difficulty) => rows
             .open
@@ -323,11 +407,7 @@ fn apply_seat_action(state: &mut AppState, action: SeatAction) -> anyhow::Result
         SeatAction::CloseAll => rows
             .open
             .into_iter()
-            .take_while(|_| {
-                let close = kept > KEPT_SEATS;
-                kept -= usize::from(close);
-                close
-            })
+            .take(removable_seats(session, rows.closed.len()))
             .map(|row| (row, NetworkRowKind::Closed))
             .collect(),
         SeatAction::OpenClosed => rows
@@ -343,22 +423,66 @@ fn apply_seat_action(state: &mut AppState, action: SeatAction) -> anyhow::Result
     };
     for (row, kind) in changes {
         // Open seats, closed seats and AI rows hold no guest to kick.
-        state
-            .match_state
-            .session
-            .choose_network_row_kind(row, kind)?;
+        session.choose_network_row_kind(row, kind)?;
     }
-    if super::dialog(state).wol() {
-        actions::queue(state, NetworkSetupRequest::Advertise);
+    if super::dialog(wol, shell_layout, session, session_mode).wol() {
+        actions::queue(protocol, NetworkSetupRequest::Advertise);
     }
-    actions::queue(state, NetworkSetupRequest::PublishOptions);
-    actions::queue(state, NetworkSetupRequest::PublishRoster);
+    actions::queue(protocol, NetworkSetupRequest::PublishOptions);
+    actions::queue(protocol, NetworkSetupRequest::PublishRoster);
     Ok(())
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_online))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_all_keeps_an_opponent_seat_after_the_watching_host_joins() {
+        use crate::app::match_runtime::session::NetworkReturnContext;
+        use crate::ui::multiplayer_setup::{SetupDialog, SetupFlavor};
+        let mut launch = crate::skirmish_launch::battle_session("LARGE.MAP", &[]);
+        launch.humans[0].set_observer(true);
+        let mode = launch.mode.clone();
+        let mut room = MatchSession::default();
+        room.enter_network(NetworkReturnContext::LanLobby);
+        room.accept_network_setup(launch, true, Some(0), true)
+            .unwrap();
+        room.select_network_map(mode.clone(), "LARGE.MAP".into(), 29)
+            .unwrap();
+        room.set_network_teams(None).unwrap();
+        room.set_network_spectators(true).unwrap();
+        let host = room.network_setup().unwrap().local_player().slot.clone();
+        room.move_network_host(host, false).unwrap();
+        room.select_network_map(mode, "NEXT.MAP".into(), 29)
+            .unwrap();
+        let mut protocol = Some(NetworkSetupProtocol::new(
+            SetupDialog {
+                host: true,
+                modern: true,
+                flavor: SetupFlavor::Lan,
+            },
+            false,
+        ));
+        apply_seat_action(
+            None,
+            &mut protocol,
+            &ShellLayout::default(),
+            &mut room,
+            SessionMode::Lan,
+            SeatAction::CloseAll,
+        )
+        .unwrap();
+        let counts = seat_counts(&room, true);
+        assert_eq!(
+            (counts.open, counts.closed, counts.closable),
+            (1, 27, false)
+        );
+        let opponent = room.network_ai_seat().unwrap();
+        assert_eq!(room.network_join_row(false), Some((opponent, false)));
+        assert!(room.network_free_row(true).is_some());
+        assert_eq!(room.network_people_capacity(), Some(3));
+    }
 
     /// A room with Teams Off, two people (rows 0 and 1) and two AIs (rows 2
     /// and 28): AIs in 2 teams puts the AIs on Teams A and B and each person

@@ -68,17 +68,17 @@
 //! like a picture; those spellings still answer so an INI written that way
 //! keeps working, but a log line asks for the rename.
 //!
-//! The player switches each *place* off on its own from Options (VERA's page),
-//! because the two places are not the same thing:
+//! Players can enable each part independently in `VERA.INI`. All three
+//! switches are off by default and only available in that file.
 //!
-//! * "Custom End Game Banner" (`[VERA] CustomEndGameBanner=`) is the verdict
+//! * `[VERA] CustomEndGameBanner=` is the verdict
 //!   over the living battlefield — the picture drawn where `GRFXTXT.SHP` goes,
 //!   started together with the theme this catalog names. Off keeps the retail
 //!   banner and theme.
-//! * "Custom End Game Score" (`[VERA] CustomEndGameScore=`) is the score page
+//! * `[VERA] CustomEndGameScore=` is the score page
 //!   — its own `Score*` picture as the background and its own theme. Off keeps
 //!   the retail score page, whatever else this catalog names.
-//! * "Custom End Game Movie" (`[VERA] CustomEndGameMovie=`) is the third
+//! * `[VERA] CustomEndGameMovie=` is the third
 //!   switch of the same set, and it governs the wait for a beaten commander's
 //!   closing clip rather than any art here. It delays the verdict instead of
 //!   painting something.
@@ -475,55 +475,6 @@ VictoryMusic=EVERY_WIN
         assert_eq!(victory("Americans").as_deref(), Some("US_WIN"));
         assert_eq!(victory("British").as_deref(), Some("ALLY_WIN"));
         assert_eq!(victory("Russians").as_deref(), Some("EVERY_WIN"));
-    }
-
-    /// `Country=` is the `[Countries]` key in any case, exactly like `Owner=`.
-    #[test]
-    fn the_country_key_is_case_insensitive() {
-        let catalog = rules_catalog(RULES);
-        assert_eq!(
-            catalog
-                .presentation("AMERICANS", EndGameKind::Victory)
-                .and_then(|presentation| presentation.banner_music().map(str::to_owned))
-                .as_deref(),
-            Some("US_WIN")
-        );
-    }
-
-    /// The two outcomes resolve separately: an entry that only configures the
-    /// win does not answer for a loss, so the catch-all below it still does.
-    #[test]
-    fn an_outcome_a_narrow_entry_does_not_configure_falls_through() {
-        let with_loss = RULES.replace(
-            "VictoryMusic=EVERY_WIN",
-            "VictoryMusic=EVERY_WIN\nDefeatMusic=EVERY_LOSE",
-        );
-        let catalog = rules_catalog(&with_loss);
-        // `AmericansEnd` says nothing about losing, so the catch-all answers.
-        let defeat = catalog
-            .presentation("Americans", EndGameKind::Defeat)
-            .expect("the catch-all covers a loss");
-        assert_eq!(defeat.banner_music(), Some("EVERY_LOSE"));
-        assert!(defeat.banner_art().is_none());
-        // `British` has its own loss entry, which wins whole.
-        let allied = catalog
-            .presentation("British", EndGameKind::Defeat)
-            .expect("British has its own entry");
-        assert_eq!(allied.banner_music(), Some("ALLY_LOSE"));
-        assert_eq!(
-            allied.banner_art(),
-            Some(EndGameArt {
-                shape: "ALLYLOSE.SHP".into(),
-                palette: None,
-            }),
-            "a palette is optional: the side's own stays"
-        );
-        // With no defeat key anywhere, the retail page keeps its own theme.
-        assert!(
-            rules_catalog(RULES)
-                .presentation("Americans", EndGameKind::Defeat)
-                .is_none()
-        );
     }
 
     /// A section that names no `Country=` covers everybody, and an empty

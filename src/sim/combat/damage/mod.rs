@@ -31,7 +31,7 @@ pub(crate) mod receive;
 /// target, gathered by the caller (`0x00701939..0x007019E3`, see
 /// [`receive::defence_divides`]).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct DefenceDivisors {
+pub struct DefenceDivisors {
     /// `HouseClass::GetArmorMultForType @ 0x0050BD30`: the owner's HouseType
     /// float for the target's category (`ArmorInfantryMult=`, `ArmorUnitsMult=`,
     /// `ArmorAircraftMult=`, `ArmorBuildingsMult=`, or `ArmorDefensesMult=` for
@@ -94,6 +94,9 @@ pub(crate) struct ImmunityInputs {
     pub ares_house_damage_allowed: Option<bool>,
     /// Target owner IsAlliedWith sourceHouse (Psychedelic operand).
     pub source_house_is_allied: bool,
+    /// Phobos `[CombatDamage] AllowBerzerkOnAllies=`: allow the Psychedelic
+    /// gate to accept an allied target after Phobos' `0x701D2E` hook.
+    pub allow_berzerk_on_allies: bool,
     /// Warhead Psychedelic/MindControl (warhead+0x16d).
     pub psychedelic: bool,
     /// Target ImmuneToPsionics.
@@ -102,6 +105,36 @@ pub(crate) struct ImmunityInputs {
     /// The Phobos shield hook wrote a zero packet and suppressed
     /// `0x007019D8`'s `< 1 -> 1` floor for it.
     pub skip_low_damage_check: bool,
+}
+
+/// The warhead's vanilla receiver-side immunity pairs against a target type,
+/// before Ares' rank abilities and a module's `ImmunityFlags` override:
+/// `Radiation=`/`ImmuneToRadiation=`, `PsychicDamage=`/`ImmuneToPsionicWeapons=`
+/// and `Poison=`/`ImmuneToPoison=` (TechnoClass::ReceiveDamage `0x701BFE`,
+/// `0x701C31`, `0x701C64`). GetFireError tests none of them, so the action
+/// cursor asks this apart from the shot's own legality.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TypeImmunity {
+    pub radiation: bool,
+    pub psychic: bool,
+    pub poison: bool,
+}
+
+impl TypeImmunity {
+    pub(crate) fn any(self) -> bool {
+        self.radiation || self.psychic || self.poison
+    }
+}
+
+pub(crate) fn warhead_type_immunity(
+    warhead: &crate::rules::warhead_type::WarheadType,
+    target_type: &crate::rules::object_type::ObjectType,
+) -> TypeImmunity {
+    TypeImmunity {
+        radiation: warhead.radiation && target_type.immune_to_radiation,
+        psychic: warhead.psychic_damage && target_type.immune_to_psionic_weapons,
+        poison: warhead.poison && target_type.immune_to_poison,
+    }
 }
 
 /// Caller-built target view — decouples the service from GameEntity.
@@ -169,4 +202,8 @@ pub(crate) struct DamageOutcome {
     /// hostile-hit latch lives in that postlude, so a zero HP delta can still
     /// be observable while an early Techno gate or Psychedelic return cannot.
     pub reached_survivor_postlude: bool,
+    /// The warhead's packet passed every immunity on a living object, also
+    /// when it comes to zero or heals: what a Wasm module's `HitByWarhead`
+    /// reports. No native receiver reads it.
+    pub accepted: bool,
 }

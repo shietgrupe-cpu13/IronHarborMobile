@@ -11,7 +11,7 @@ fn write_archive(dir: &TestDirectory, archive: &str, files: &[(String, Vec<u8>)]
         .collect::<Vec<_>>();
     std::fs::write(
         dir.path().join(archive),
-        crate::map::source::test_support::make_new_format_mix_bytes(&refs),
+        crate::assets::mix_archive::test_support::make_new_format_mix_bytes(&refs),
     )
     .unwrap();
 }
@@ -68,22 +68,30 @@ fn audio_bags_catalog(ships_ares: bool) {
     // Ares' appended bags belong to a game that ships `ares.mix`.
     let ares = manager.ships_ares();
     let expected = if ares { 1003 } else { 1000 };
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let source = manager
+            .get_shared(if ares { "audio99.bag" } else { "audio.bag" })
+            .unwrap();
+        assert_eq!(
+            bytes.as_ptr(),
+            source[2..].as_ptr(),
+            "the sample borrows its original bag"
+        );
+    }
     assert_eq!(entry.offset, 2, "never rebased into a concatenated file");
     assert_eq!(entry.sample_rate, if ares { 22053 } else { 22050 });
     assert_eq!(
         decode_bag_audio(entry, bytes).unwrap().samples_i16,
         [expected, -expected]
     );
-    let registry = crate::rules::sound_ini::SoundRegistry::from_ini(
-        &crate::rules::ini_parser::IniFile::from_str(
-            "[SoundList]\n0=BuildCue\n1=SpeechCue\n[BuildCue]\nSounds=place\n[SpeechCue]\nSounds=$voice\n",
-        ),
-    );
-    for cue in ["BuildCue", "SpeechCue"] {
-        let sample = &registry.get(cue).unwrap().sounds[0];
+    // The samples a sound list names: `Sounds=place` and `Sounds=$voice`
+    // read `place` and `voice` (rules::sound_ini strips the `$`).
+    for (sample, stock) in [("place", false), ("voice", true)] {
         assert_eq!(
             loaded.index.get(sample).is_some(),
-            cue == "SpeechCue" || ares
+            stock || ares,
+            "{sample}"
         );
     }
     if ares {

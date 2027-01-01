@@ -37,7 +37,7 @@ use crate::sim::ion_blast_ripple::{
 
 /// One blast DrawAll draws, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IonBlastDraw {
+pub struct IonBlastDraw {
     /// The frame's top-left: the blast's point less (256, 128).
     pub origin: [i32; 2],
     /// The tactical view less its bottom 7 rows: x, y, width, height.
@@ -55,6 +55,7 @@ struct BlastInstance {
     origin: [i32; 2],
     frame_seed: [u32; 2],
     zoom: f32,
+    subpixel_offset: [f32; 2],
 }
 
 /// One blast's scissors in target pixels: the pixels it may write and the
@@ -120,8 +121,13 @@ impl IonBlastGpu {
             bind_group_layouts: &[Some(snapshot), Some(&layout)],
             immediate_size: 0,
         });
-        let attributes =
-            wgpu::vertex_attr_array![0 => Float32x4, 1 => Sint32x2, 2 => Uint32x2, 3 => Float32];
+        let attributes = wgpu::vertex_attr_array![
+            0 => Float32x4,
+            1 => Sint32x2,
+            2 => Uint32x2,
+            3 => Float32,
+            4 => Float32x2
+        ];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("IonBlast ripple destination edit"),
             layout: Some(&pipeline_layout),
@@ -176,6 +182,7 @@ impl IonBlastGpu {
             depth_or_array_layers: FRAME_COUNT as u32,
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
             label: Some("IonBlast ripple frames"),
             size,
             mip_level_count: 1,
@@ -237,19 +244,33 @@ impl TerrainDrawRenderer {
     /// them once per process at start-up: `Init_Game` (`0x0052C946`) ->
     /// `Init_Bulk_Data` (`0x00531758`) -> `0x0053D330`, gated by
     /// `0x00AA014C`.
-    pub(crate) fn generate_ion_blast_frames(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    pub fn generate_ion_blast_frames(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let frames = RippleFrames::shared();
         self.ion_blasts.bind_frames(device, queue, frames.bytes());
     }
 
     /// DrawAll's blasts for this frame, in its order. A frame without one
     /// uploads nothing.
-    pub(crate) fn prepare_ion_blasts(
+    pub fn prepare_ion_blasts(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         draws: &[IonBlastDraw],
         zoom: f32,
+    ) {
+        self.prepare_ion_blasts_with_offset(device, queue, draws, zoom, [0.0; 2]);
+    }
+
+    /// DrawAll's blasts for this frame, shifted by the target-pixel
+    /// `subpixel_offset` when zoomed in (may be fractional at fractional zoom
+    /// when aligning a floored origin with a rounded world camera).
+    pub fn prepare_ion_blasts_with_offset(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        draws: &[IonBlastDraw],
+        zoom: f32,
+        subpixel_offset: [f32; 2],
     ) {
         let gpu = &mut self.ion_blasts;
         gpu.staged.clear();
@@ -258,8 +279,8 @@ impl TerrainDrawRenderer {
             return;
         };
         let size = [targets.source_color.width(), targets.source_color.height()];
-        let target = |logical: i32, limit: u32, round: fn(f32) -> f32| {
-            (round(logical as f32 * zoom).max(0.0) as u32).min(limit)
+        let target = |logical: i32, axis: usize, round: fn(f32) -> f32| {
+            (round(logical as f32 * zoom + subpixel_offset[axis]).max(0.0) as u32).min(size[axis])
         };
         for draw in draws {
             let [x, y, width, height] = draw.clip;
@@ -271,31 +292,34 @@ impl TerrainDrawRenderer {
                 continue;
             }
             let edit = [
-                target(left, size[0], f32::floor),
-                target(top, size[1], f32::floor),
-                target(right, size[0], f32::ceil),
-                target(bottom, size[1], f32::ceil),
+                target(left, 0, f32::floor),
+                target(top, 1, f32::floor),
+                target(right, 0, f32::ceil),
+                target(bottom, 1, f32::ceil),
             ];
             if edit[0] >= edit[2] || edit[1] >= edit[3] {
                 continue;
             }
             let [across, rows] = gpu.reach;
             let read = [
-                target(left - across, size[0], f32::floor),
-                target(top - rows, size[1], f32::floor),
-                target(right + across, size[0], f32::ceil),
-                target(bottom + rows, size[1], f32::ceil),
+                target(left - across, 0, f32::floor),
+                target(top - rows, 1, f32::floor),
+                target(right + across, 0, f32::ceil),
+                target(bottom + rows, 1, f32::ceil),
             ];
+            let qx = left as f32 * zoom + subpixel_offset[0];
+            let qy = top as f32 * zoom + subpixel_offset[1];
             gpu.staged.push(BlastInstance {
                 quad: [
-                    left as f32 * zoom / size[0] as f32 * 2.0 - 1.0,
-                    1.0 - top as f32 * zoom / size[1] as f32 * 2.0,
+                    qx / size[0] as f32 * 2.0 - 1.0,
+                    1.0 - qy / size[1] as f32 * 2.0,
                     (right - left) as f32 * zoom / size[0] as f32 * 2.0,
                     -((bottom - top) as f32) * zoom / size[1] as f32 * 2.0,
                 ],
                 origin: draw.origin,
                 frame_seed: [draw.frame, u32::from(draw.z_seed)],
                 zoom,
+                subpixel_offset,
             });
             let span = |[x0, y0, x1, y1]: [u32; 4]| [x0, y0, x1 - x0, y1 - y0];
             gpu.prepared.push(Prepared {
@@ -321,8 +345,8 @@ impl TerrainDrawRenderer {
     }
 
     /// Replace the generated frames with fixture ones.
-    #[cfg(test)]
-    pub(crate) fn bind_ion_blast_frames_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bind_ion_blast_frames_for_test(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -332,20 +356,24 @@ impl TerrainDrawRenderer {
     }
 
     /// Whether this frame draws a ripple.
-    pub(crate) fn has_ion_blasts(&self) -> bool {
+    pub fn has_ion_blasts(&self) -> bool {
         !self.ion_blasts.prepared.is_empty()
     }
 
     /// Each blast's snapshot and edit, in DrawAll's order. The caller has
     /// ended its pass over the same attachments.
-    pub(crate) fn draw_ion_blasts(
+    pub fn draw_ion_blasts(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
     ) {
-        let Some(targets) = &self.targets else {
+        if self.targets.is_none() || self.ion_blasts.prepared.is_empty() {
             return;
-        };
+        }
+        let target_size = self.target_size();
+        let blast_reads: Vec<[u32; 4]> = self.ion_blasts.prepared.iter().map(|b| b.read).collect();
+        let (rect_chunk, rect_range) = self.push_ndc_rects(target_size, blast_reads);
+        let targets = self.targets.as_ref().expect("ion blast draw after prepare");
         let gpu = &self.ion_blasts;
         let (Some(binding), Some(instances)) = (&gpu.binding, &gpu.instances) else {
             return;
@@ -371,11 +399,11 @@ impl TerrainDrawRenderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                let [x, y, w, h] = blast.read;
-                pass.set_scissor_rect(x, y, w, h);
-                pass.set_pipeline(&self.snapshot_pipeline);
+                pass.set_pipeline(self.tactical_snapshot_pipeline());
                 pass.set_bind_group(0, &targets.source, &[]);
-                pass.draw(0..3, 0..1);
+                pass.set_vertex_buffer(0, self.rects.buffer(rect_chunk).slice(..));
+                let slot = rect_range.start + index as u32;
+                pass.draw(0..6, slot..slot + 1);
             }
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

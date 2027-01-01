@@ -10,6 +10,7 @@ use crate::sim::miner::{CargoBale, MinerState, ResourceType};
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::radio::{RadioMessage, RadioResponse, TransmitRecord};
 use crate::sim::world::SimSoundEvent;
+use crate::sim::world::sim_navigation_rebuild::path_grid_snapshot;
 
 const PAD: (u16, u16) = (9, 10);
 
@@ -34,7 +35,7 @@ struct Sample {
 fn step(s: &mut Scene) -> Vec<TransmitRecord> {
     crate::sim::radio::take_transmit_log();
     let overlay = crate::sim::tiberium::test_support::overlay_registry();
-    let grid = s.sim.path_grid_snapshot();
+    let grid = path_grid_snapshot(&s.sim.map.path_grid);
     s.sim
         .advance_tick(&[], Some(&s.rules), grid.as_deref(), Some(overlay), 67);
     crate::sim::radio::take_transmit_log()
@@ -43,15 +44,20 @@ fn step(s: &mut Scene) -> Vec<TransmitRecord> {
 fn frame(s: &mut Scene) -> Sample {
     let sounds_before = s.sim.sound_events.len();
     let transmits = step(s);
-    let miner = s.sim.substrate.entities.get(s.miner).unwrap();
-    let state = miner.miner.as_ref().unwrap();
+    let (miner, miner_hot) = s.sim.substrate.entities.get_with_hot(s.miner).unwrap();
+    let state = s.sim.miner_of(miner).unwrap();
     Sample {
         cell: (miner.position.rx(), miner.position.ry()),
-        mission: miner.mission.current(),
+        mission: miner_hot.mission().current(),
         contact: miner.seldom.radio_contacts.slot(0),
         tethered: miner.seldom.tether.partner().is_some(),
         unloading: state.unload_active(),
-        facing: miner.body_facing_current(s.sim.session.binary_frame()),
+        facing: s
+            .sim
+            .substrate
+            .entities
+            .body_facing_current(s.miner, s.sim.session.binary_frame())
+            .unwrap(),
         ore: state
             .cargo()
             .iter()
@@ -187,14 +193,16 @@ fn fixture_scene(cell: (u16, u16)) -> Scene {
 /// Take the scene's second refinery (NW (20, 20)) offline, so CAN_LOAD
 /// refuses it and the scene has one dock.
 fn one_dock(s: &mut Scene) {
-    s.sim
+    let (other, status) = s
+        .sim
         .substrate
         .entities
-        .get_mut(s.other)
-        .unwrap()
-        .set_temporal_for_test(crate::sim::temporal::TemporalState::warped_by_for_test(
-            s.miner,
-        ));
+        .get_mut_with_status_for_test(s.other)
+        .unwrap();
+    other.set_temporal_for_test(
+        status,
+        crate::sim::temporal::TemporalState::warped_by_for_test(s.miner),
+    );
 }
 
 /// A second full Chrono Miner in Mission_Harvest's FINDING_HOME state.
@@ -208,18 +216,22 @@ fn spawn_returning_cmin(s: &mut Scene, cell: (u16, u16)) -> u64 {
         .substrate
         .mission_assign_exact(id, MissionId::from_known(MissionType::Harvest), now)
         .unwrap();
-    let entity = s.sim.substrate.entities.get_mut(id).unwrap();
-    entity
-        .mission
+    s.sim
+        .substrate
+        .entities
+        .mission_mut_for_test(id)
+        .unwrap()
         .set_handler_state(MinerState::ReturnToRefinery.cursor());
-    entity.miner.as_mut().unwrap().set_cargo_for_test(vec![
-        CargoBale {
-            tiberium_type: crate::rules::tiberium_type::TiberiumTypeId(0),
-            resource_type: ResourceType::Ore,
-            value: 25,
-        };
-        20
-    ]);
+    s.sim.substrate.update_miner(id, |record| {
+        record.set_cargo_for_test(vec![
+            CargoBale {
+                tiberium_type: crate::rules::tiberium_type::TiberiumTypeId(0),
+                resource_type: ResourceType::Ore,
+                value: 25,
+            };
+            20
+        ]);
+    });
     id
 }
 
@@ -273,6 +285,7 @@ fn far_chrono_miner_drives_in_then_warps_onto_the_pad() {
 /// `ChronoInSound=`/`ChronoOutSound=ChronoMinerTeleport`, `Dock=NAREFN,GAREFN`)
 /// and `[General] ChronoHarvTooFarDistance=50`.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn chrono_miner_visit_on_retail_rules() {
     let Some(rules_ini) = crate::rules::retail_ini_fixture::retail_ini("rulesmd.ini") else {
         return;
@@ -366,17 +379,7 @@ fn selling_the_refinery_mid_unload_hands_the_chrono_miner_to_harvest() {
         }
     }
     assert!(unloading, "the miner starts unloading");
-    let before = s
-        .sim
-        .substrate
-        .entities
-        .get(s.miner)
-        .unwrap()
-        .miner
-        .as_ref()
-        .unwrap()
-        .cargo()
-        .len();
+    let before = s.sim.miner(s.miner).unwrap().cargo().len();
     let refinery = s.refinery;
     let type_id = s
         .sim
@@ -394,7 +397,7 @@ fn selling_the_refinery_mid_unload_hands_the_chrono_miner_to_harvest() {
     // The order stands for this frame's event (`EventClass::Execute`); the
     // frame's own Selling mission does not visit yet.
     let overlay = crate::sim::tiberium::test_support::overlay_registry();
-    let grid = s.sim.path_grid_snapshot();
+    let grid = path_grid_snapshot(&s.sim.map.path_grid);
     let tick = s.sim.advance_tick(
         &[sale_order],
         Some(&s.rules),
@@ -404,20 +407,12 @@ fn selling_the_refinery_mid_unload_hands_the_chrono_miner_to_harvest() {
     );
     assert_eq!(tick.executed_commands, 1);
     assert!(
-        s.sim
-            .substrate
-            .entities
-            .get(s.miner)
-            .unwrap()
-            .miner
-            .as_ref()
-            .unwrap()
-            .unload_active(),
+        s.sim.miner(s.miner).unwrap().unload_active(),
         "the order's frame changes nothing"
     );
     step(&mut s);
-    let miner = s.sim.substrate.entities.get(s.miner).unwrap();
-    let state = miner.miner.as_ref().unwrap();
+    let (miner, miner_hot) = s.sim.substrate.entities.get_with_hot(s.miner).unwrap();
+    let state = s.sim.miner_of(miner).unwrap();
     assert!(!state.unload_active(), "RUN_AWAY dropped the latch");
     assert!(miner.seldom.tether.partner().is_some());
     assert_eq!(
@@ -427,7 +422,7 @@ fn selling_the_refinery_mid_unload_hands_the_chrono_miner_to_harvest() {
     );
     assert_eq!(state.cargo().len(), before, "nothing more was dumped");
     assert_eq!(
-        miner.mission.current(),
+        miner_hot.mission().current(),
         MissionId::from_known(MissionType::Harvest)
     );
     assert_eq!((miner.position.rx(), miner.position.ry()), PAD);
@@ -443,5 +438,41 @@ fn selling_the_refinery_mid_unload_hands_the_chrono_miner_to_harvest() {
         "OVER_OUT released the miner"
     );
     assert_eq!(miner.seldom.radio_contacts.slot(0), None);
-    assert_eq!(miner.miner.as_ref().unwrap().cargo().len(), before);
+    assert_eq!(s.sim.miner_of(miner).unwrap().cargo().len(), before);
+}
+
+/// Clicking ore as a Chrono Miner starts to unload: the order waits for the
+/// next Mission_Unload dispatch, as for the War Miner, then the miner leaves
+/// with its load.
+#[test]
+fn an_ore_click_as_the_unload_starts_waits_for_the_next_dispatch() {
+    let mut s = fixture_scene((14, 12));
+    let ore = (15, 14);
+    crate::sim::tiberium::test_support::place_tiberium_on_map(
+        &mut s.sim,
+        ore,
+        ResourceType::Ore,
+        11,
+    );
+    let start = (0..1500).find(|_| frame(&mut s).unloading);
+    assert!(start.is_some(), "the miner starts unloading");
+    let order = crate::sim::command::Command::clicked_mission(
+        s.miner,
+        MissionType::Harvest,
+        crate::sim::combat::TargetKind::Cell(ore.0, ore.1),
+    );
+    assert!(s.sim.apply_command("Americans", &order, Some(&s.rules)));
+    let mut waited = 0;
+    let mut after = frame(&mut s);
+    while after.unloading {
+        assert_eq!(after.mission, MissionId::from_known(MissionType::Unload));
+        assert_eq!(after.cell, PAD);
+        waited += 1;
+        after = frame(&mut s);
+    }
+    assert!((13..=15).contains(&waited), "waited {waited} frames");
+    assert_eq!(after.mission, MissionId::from_known(MissionType::Harvest));
+    assert_eq!((after.ore, credits(&s)), (20, 0), "nothing is dumped");
+    let left = (0..60).any(|_| frame(&mut s).cell != PAD);
+    assert!(left, "it drives off the pad");
 }

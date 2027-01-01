@@ -94,14 +94,13 @@ fn debris_pieces_construct_between_picks_as_the_original() {
         );
         let mut voxels = Vec::new();
         let mut effects = Vec::new();
-        throw_debris_for_death(
-            &mut sim,
+        sim.death_animations(&rules).throw_debris_for_death(
             &object_type,
-            &rules,
             owner,
             glam::IVec3::new(at(0), at(1), at(2)),
             &mut voxels,
             &mut effects,
+            false,
         );
         assert_eq!(
             sim.scenario_rng.native_state_hex(),
@@ -203,24 +202,40 @@ fn ordinary_cell_launch_uses_terrain_ground_leptons() {
     let raised = terrain_at_level(RAISED_LEVEL);
 
     assert_eq!(
-        attack_world_z_leptons(TargetKind::Cell(7, 9), &world, Some(&raised)),
+        attack_world_z_leptons(
+            TargetKind::Cell(7, 9),
+            &world.substrate.entities,
+            &world.terrain_objects,
+            Some(&raised)
+        ),
         208,
         "a non-bridge Cell+58 aim is its ground surface in leptons"
     );
     assert_eq!(
-        attack_world_z_leptons(TargetKind::Cell(7, 9), &world, Some(&flat)),
+        attack_world_z_leptons(
+            TargetKind::Cell(7, 9),
+            &world.substrate.entities,
+            &world.terrain_objects,
+            Some(&flat)
+        ),
         0,
         "level-0 ground is still zero — that is the value, not the fallback"
     );
     assert_eq!(
-        attack_world_z_leptons(TargetKind::Cell(7, 9), &world, None),
+        attack_world_z_leptons(
+            TargetKind::Cell(7, 9),
+            &world.substrate.entities,
+            &world.terrain_objects,
+            None
+        ),
         0,
         "no loaded map means no cell to read"
     );
     assert_eq!(
         attack_world_z_leptons(
             TargetKind::Cell(TEST_GRID + 5, TEST_GRID + 5),
-            &world,
+            &world.substrate.entities,
+            &world.terrain_objects,
             Some(&raised)
         ),
         0,
@@ -259,22 +274,42 @@ fn entity_launch_uses_the_object_coordinate() {
     let mut world = Simulation::new();
     let mut on_deck = GameEntity::test_default(1, "MTNK", "Americans", 7, 9);
     on_deck.position.set_z_for_test(6);
-    on_deck.set_on_bridge(true);
     world.substrate.entities.insert(on_deck);
+    world
+        .substrate
+        .entities
+        .status_mut_for_test(1)
+        .unwrap()
+        .set_on_bridge_for_test(true);
     let terrain = terrain_at_level(RAISED_LEVEL);
 
     assert_eq!(
-        attack_world_z_leptons(TargetKind::Entity(1), &world, Some(&terrain)),
+        attack_world_z_leptons(
+            TargetKind::Entity(1),
+            &world.substrate.entities,
+            &world.terrain_objects,
+            Some(&terrain)
+        ),
         624,
         "the object-owned bridge layer raises its ground coordinate"
     );
     assert_eq!(
-        attack_world_z_leptons(TargetKind::Entity(1), &world, None),
+        attack_world_z_leptons(
+            TargetKind::Entity(1),
+            &world.substrate.entities,
+            &world.terrain_objects,
+            None
+        ),
         624,
         "the mapless fallback already includes the object layer"
     );
     assert_eq!(
-        attack_world_z_leptons(TargetKind::Entity(404), &world, Some(&terrain)),
+        attack_world_z_leptons(
+            TargetKind::Entity(404),
+            &world.substrate.entities,
+            &world.terrain_objects,
+            Some(&terrain)
+        ),
         0,
         "a vanished target contributes nothing"
     );
@@ -290,16 +325,20 @@ fn force_fire_on_raised_ground_places_the_explosion_at_the_terrain_height() {
     let mut store = EntityStore::new();
     // `test_interner` snapshots the thread-local, so the entity's type and
     // owner strings must be interned before the snapshot is taken.
-    let mut firer = GameEntity::test_default(1, "MTNK", "Americans", 5, 5);
+    let firer = GameEntity::test_default(1, "MTNK", "Americans", 5, 5);
     // This hand-placed combat fixture represents a revealed actor. The
     // live Unit firing host correctly skips constructor-only limbo state.
-    firer.lifecycle.set_in_limbo_for_test(false);
     // The fixture `MTNK` authors no `Turret=`, so its HULL is what the
     // native body gate compares (`UnitClass::GetFireError @ 0x00740FD0`
     // step 17). Face it south at the force-fire cell so this test measures
     // impact height, not turn-to-fire.
-    firer.body_facing.snap(0x8000, 0);
     store.insert(firer);
+    store
+        .status_mut_for_test(1)
+        .unwrap()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
+    store.body_facing_mut_for_test(1).unwrap().snap(0x8000, 0);
     let mut interner = test_interner();
     assert!(
         install_cell_attack_target_for_test(&mut store, 1, 5, 6, Some(&rules), &interner),

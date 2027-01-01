@@ -8,6 +8,7 @@
 use super::*;
 use crate::sim::house_state::HouseState;
 use crate::sim::world::Simulation;
+use crate::sim::world::greatest_threat_represented;
 
 /// `VehicleThief=` needs `GuardRange=` for Area Guard: the mask-2 radius is
 /// `Threat_Range` of GuardRange or the (zero) weapon range, so a thief with
@@ -55,8 +56,33 @@ fn pick(
     scanner: u64,
     mission: super::super::ScanMission,
 ) -> Option<u64> {
-    sim.greatest_threat_represented(rules, Some(registry), scanner, mission, None)
-        .and_then(crate::sim::combat::TargetKind::object_id)
+    greatest_threat_represented(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &mut sim.substrate,
+        &sim.bombs,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.terrain_objects,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &sim.fog,
+        &sim.house_alliances,
+        &sim.active_wave_links,
+        &*sim.team_script_vm,
+        &sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.power_states,
+        rules,
+        Some(registry),
+        scanner,
+        mission,
+        None,
+    )
+    .and_then(crate::sim::combat::TargetKind::object_id)
 }
 
 #[test]
@@ -281,9 +307,8 @@ fn unarmed_computer_engineer_returns_its_house_lost_building() {
         .unwrap();
     sim.substrate
         .entities
-        .get_mut(building)
+        .health_mut_for_test(building)
         .unwrap()
-        .health
         .set_for_test(1);
     let actor = sim.substrate.entities.get(engineer).unwrap();
     let object = rules.object("ENGINEER").unwrap();
@@ -333,9 +358,8 @@ fn unarmed_engineer_scans_holds_nothing_and_clears_the_latch() {
         .unwrap();
     sim.substrate
         .entities
-        .get_mut(building)
+        .health_mut_for_test(building)
         .unwrap()
-        .health
         .set_for_test(1);
     sim.substrate
         .entities
@@ -387,9 +411,8 @@ fn unarmed_engineer_takes_a_damaged_own_building_in_guard_range() {
         .unwrap();
     sim.substrate
         .entities
-        .get_mut(building)
+        .health_mut_for_test(building)
         .unwrap()
-        .health
         .set_for_test(1);
     assert_eq!(
         pick(
@@ -424,9 +447,8 @@ fn human_engineer_scans_nothing_even_with_a_lost_building() {
         .unwrap();
     sim.substrate
         .entities
-        .get_mut(building)
+        .health_mut_for_test(building)
         .unwrap()
-        .health
         .set_for_test(1);
     sim.houses
         .get_mut(&owner)

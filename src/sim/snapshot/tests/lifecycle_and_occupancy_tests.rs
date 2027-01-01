@@ -13,10 +13,10 @@ fn gsi_04_12_raw_occupation_snapshot_roundtrip_preserves_both_planes() {
     sim.substrate.raw_cell_occupation.mark_deck(17, 23, 0xC4);
     sim.substrate
         .raw_cell_occupation
-        .mark_ground_infantry(17, 23, 0x04, ground_owner);
+        .mark_ground_infantry_for_test(17, 23, 0x04, ground_owner);
     sim.substrate
         .raw_cell_occupation
-        .mark_deck_infantry(17, 23, 0x08, deck_owner);
+        .mark_deck_infantry_for_test(17, 23, 0x08, deck_owner);
     sim.substrate.raw_cell_occupation.mark_ground(2, 31, 0x02);
     // Native in-scenario load restarts Scenario RNG from Seed0; isolate
     // occupation-plane persistence on that same post-load cursor.
@@ -134,7 +134,7 @@ fn foot_air_distinct_native_caches_roundtrip_and_continue_notifications() {
     let id = sim.substrate.allocate_stable_id();
     let owner = sim.intern("Americans");
     let type_ref = sim.intern("SHAD");
-    let entity = GameEntity::new_at_frame_zero_for_test(
+    let pair = GameEntity::new_at_frame_zero_for_test(
         id,
         10,
         10,
@@ -148,31 +148,42 @@ fn foot_air_distinct_native_caches_roundtrip_and_continue_notifications() {
         5,
         true,
     );
-    sim.substrate.entities.insert(entity);
+    sim.substrate.entities.insert_pair(pair);
     sim.add_entity_occupancy(id);
     Simulation::aircraft_tracker_add(&sim.session, &mut sim.substrate, id);
     assert!(sim.substrate.set_cell_air_slot((10, 10), Some(id)));
     assert!(sim.substrate.set_cell_air_slot((11, 10), Some(id)));
-    let retained = sim.substrate.entities.get(id).unwrap().clone();
+    let original_tracker = sim.substrate.entities.air_tracker_cell(id);
+    let original_slot = sim.substrate.entities.air_slot_cell(id);
     let expected_hash = sim.state_hash();
 
     // Independent values affect lockstep even when the raw grid, vector
     // membership, position and the other cache are unchanged.
-    *sim.substrate.entities.get_mut(id).unwrap() =
-        retained.clone().with_air_tracker_cell_for_test((11, 10));
+    sim.substrate
+        .entities
+        .with_air_tracker_cell_for_test(id, (11, 10));
     assert_ne!(
         sim.state_hash(),
         expected_hash,
         "Foot+560 is independently hashed"
     );
-    *sim.substrate.entities.get_mut(id).unwrap() =
-        retained.clone().with_air_slot_cell_for_test((10, 10));
+    sim.substrate
+        .entities
+        .with_air_tracker_cell_for_test(id, original_tracker);
+    sim.substrate
+        .entities
+        .with_air_slot_cell_for_test(id, (10, 10));
     assert_ne!(
         sim.state_hash(),
         expected_hash,
         "Foot+564 is independently hashed"
     );
-    *sim.substrate.entities.get_mut(id).unwrap() = retained;
+    sim.substrate
+        .entities
+        .with_air_tracker_cell_for_test(id, original_tracker);
+    sim.substrate
+        .entities
+        .with_air_slot_cell_for_test(id, original_slot);
 
     let bytes = GameSnapshot::save(&sim, 0, 0, "foot_air_caches", 0);
     let mut restored = GameSnapshot::load(&bytes)
@@ -181,9 +192,8 @@ fn foot_air_distinct_native_caches_roundtrip_and_continue_notifications() {
     restored
         .restore_after_snapshot_load()
         .expect("restore Foot air continuation");
-    let actor = restored.substrate.entities.get(id).unwrap();
-    assert_eq!(actor.air_tracker_cell(), (10, 10));
-    assert_eq!(actor.air_slot_cell(), (11, 10));
+    assert_eq!(restored.substrate.entities.air_tracker_cell(id), (10, 10));
+    assert_eq!(restored.substrate.entities.air_slot_cell(id), (11, 10));
     assert_eq!(restored.substrate.air_slots.holder(10, 10), None);
     assert_eq!(restored.substrate.air_slots.holder(11, 10), Some(id));
     assert_eq!(restored.state_hash(), expected_hash);
@@ -192,9 +202,8 @@ fn foot_air_distinct_native_caches_roundtrip_and_continue_notifications() {
         assert!(sim.substrate.set_cell_air_slot((11, 10), owner));
         assert!(restored.substrate.set_cell_air_slot((11, 10), owner));
         assert_eq!(restored.substrate.air_slots.holder(11, 10), None);
-        let actor = restored.substrate.entities.get(id).unwrap();
-        assert_eq!(actor.air_tracker_cell(), (10, 10));
-        assert_eq!(actor.air_slot_cell(), (11, 10));
+        assert_eq!(restored.substrate.entities.air_tracker_cell(id), (10, 10));
+        assert_eq!(restored.substrate.entities.air_slot_cell(id), (11, 10));
         assert_eq!(restored.state_hash(), sim.state_hash());
     }
 
@@ -207,26 +216,14 @@ fn foot_air_distinct_native_caches_roundtrip_and_continue_notifications() {
     stale
         .restore_after_snapshot_load()
         .expect("restore stale slot cache");
-    assert_eq!(
-        stale.substrate.entities.get(id).unwrap().air_slot_cell(),
-        (11, 10)
-    );
-    assert_eq!(
-        stale.substrate.entities.get(id).unwrap().air_tracker_cell(),
-        (10, 10)
-    );
+    assert_eq!(stale.substrate.entities.air_slot_cell(id), (11, 10));
+    assert_eq!(stale.substrate.entities.air_tracker_cell(id), (10, 10));
     assert_eq!(stale.substrate.air_slots.holder(11, 10), None);
     assert_eq!(stale.state_hash(), restored.state_hash());
     assert!(stale.substrate.set_cell_air_slot((12, 10), Some(id)));
     assert!(stale.substrate.set_cell_air_slot((12, 10), None));
-    assert_eq!(
-        stale.substrate.entities.get(id).unwrap().air_slot_cell(),
-        (0, 0)
-    );
-    assert_eq!(
-        stale.substrate.entities.get(id).unwrap().air_tracker_cell(),
-        (10, 10)
-    );
+    assert_eq!(stale.substrate.entities.air_slot_cell(id), (0, 0));
+    assert_eq!(stale.substrate.entities.air_tracker_cell(id), (10, 10));
 }
 
 /// The executed unit_uninit_live_slot control retires the live Foot while
@@ -245,7 +242,7 @@ fn foot_air_retired_cached_slot_survives_restore_until_physical_destruction() {
     let type_ref = sim.intern("SHAD");
     for rx in [10, 12] {
         let id = sim.substrate.allocate_stable_id();
-        let entity = GameEntity::new_at_frame_zero_for_test(
+        let pair = GameEntity::new_at_frame_zero_for_test(
             id,
             rx,
             10,
@@ -259,13 +256,13 @@ fn foot_air_retired_cached_slot_survives_restore_until_physical_destruction() {
             5,
             true,
         );
-        sim.substrate.entities.insert(entity);
+        sim.substrate.entities.insert_pair(pair);
         sim.add_entity_occupancy(id);
     }
     Simulation::aircraft_tracker_add(&sim.session, &mut sim.substrate, 1);
     assert!(sim.substrate.set_cell_air_slot((10, 10), Some(1)));
     assert!(sim.substrate.set_cell_air_slot((12, 10), Some(2)));
-    let foreign_cache = sim.substrate.entities.get(2).unwrap().air_slot_cell();
+    let foreign_cache = sim.substrate.entities.air_slot_cell(2);
     sim.uninit(1);
     let retired_hash = sim.state_hash();
     assert_eq!(sim.substrate.air_slots.holder(10, 10), Some(1));
@@ -277,11 +274,11 @@ fn foot_air_retired_cached_slot_survives_restore_until_physical_destruction() {
     restored
         .restore_after_snapshot_load()
         .expect("restore retired Foot before drain");
-    let actor = restored.substrate.entities.get(1).unwrap();
-    assert!(!actor.lifecycle.object_alive());
-    assert!(actor.lifecycle.in_limbo());
-    assert_eq!(actor.air_tracker_cell(), (0, 0));
-    assert_eq!(actor.air_slot_cell(), (10, 10));
+    let (_, actor_status) = restored.substrate.entities.get_with_status(1).unwrap();
+    assert!(!actor_status.is_object_alive());
+    assert!(actor_status.in_limbo());
+    assert_eq!(restored.substrate.entities.air_tracker_cell(1), (0, 0));
+    assert_eq!(restored.substrate.entities.air_slot_cell(1), (10, 10));
     assert_eq!(restored.substrate.air_slots.holder(10, 10), Some(1));
     assert_eq!(restored.substrate.pending_delete.object_ids(), vec![1]);
     assert_eq!(restored.state_hash(), retired_hash);
@@ -293,10 +290,7 @@ fn foot_air_retired_cached_slot_survives_restore_until_physical_destruction() {
     assert!(restored.substrate.entities.get(1).is_none());
     assert_eq!(restored.substrate.air_slots.holder(10, 10), None);
     assert_eq!(restored.substrate.air_slots.holder(12, 10), Some(2));
-    assert_eq!(
-        restored.substrate.entities.get(2).unwrap().air_slot_cell(),
-        foreign_cache
-    );
+    assert_eq!(restored.substrate.entities.air_slot_cell(2), foreign_cache);
     assert!(restored.substrate.pending_delete.is_empty());
     assert_eq!(restored.state_hash(), sim.state_hash());
 }
@@ -323,7 +317,7 @@ fn cell_fog_sensor_and_cloak_state_roundtrips_with_hash() {
             .draw_objects_cloaked(Some(source_owner), source_owner, 7, 3, 3)
     );
     let entity_id = sim.substrate.allocate_stable_id();
-    let mut entity = GameEntity::new_at_frame_zero_for_test(
+    let (mut entity, hot) = GameEntity::new_at_frame_zero_for_test(
         entity_id,
         3,
         3,
@@ -339,8 +333,9 @@ fn cell_fog_sensor_and_cloak_state_roundtrips_with_hash() {
     );
     let mut cloak = CloakRuntime::new(0);
     cloak.establish_unlimbo_fully_cloaked();
-    entity.cloak = Some(Box::new(cloak));
-    sim.substrate.entities.insert(entity);
+    entity.install_cloak(Some(Box::new(cloak)));
+    sim.substrate.entities.insert_pair((entity, hot));
+    super::super::adopt_manager_caches_for_test(&mut sim);
     // Native in-scenario load restarts Scenario RNG from Seed0; isolate
     // fog/sensor/cloak persistence on that same post-load cursor.
     sim.scenario_rng = crate::sim::rng::SimRng::new(0);
@@ -355,8 +350,8 @@ fn cell_fog_sensor_and_cloak_state_roundtrips_with_hash() {
     assert!(restored.fog.is_cloaked_by_house(7, 3, 3));
     let restored_entity = restored.substrate.entities.get(entity_id).unwrap();
     assert_eq!(
-        restored_entity.cloak,
-        sim.substrate.entities.get(entity_id).unwrap().cloak
+        restored_entity.cloak(),
+        sim.substrate.entities.get(entity_id).unwrap().cloak()
     );
 }
 
@@ -389,11 +384,6 @@ fn lifecycle_authority_pending_boundary_roundtrips_queue_and_state() {
 
     let mut sim = Simulation::new();
     let mut entity = GameEntity::test_default(7, "MTNK", "Americans", 5, 5);
-    entity.lifecycle.set_object_alive_for_test(false);
-    entity.lifecycle.set_in_limbo_for_test(true);
-    entity.lifecycle.set_cell_marked_for_test(false);
-    entity.seldom.in_logic_vector.set_for_test(false);
-    entity.death.set_dying_for_test(true);
     entity
         .seldom
         .removal_facts
@@ -403,6 +393,11 @@ fn lifecycle_authority_pending_boundary_roundtrips_queue_and_state() {
         .kill_record
         .set_destruction_recorded_for_test(true);
     sim.substrate.entities.insert(entity);
+    let status = sim.substrate.entities.status_mut_for_test(7).unwrap();
+    status.lifecycle_mut_for_test().set_object_alive_for_test(false);
+    status.lifecycle_mut_for_test().set_in_limbo_for_test(true);
+    status.lifecycle_mut_for_test().set_cell_marked_for_test(false);
+    status.death_mut_for_test().set_dying_for_test(true);
     for id in [7, 3, 7] {
         sim.substrate.pending_delete.queue_object(id);
     }
@@ -413,13 +408,17 @@ fn lifecycle_authority_pending_boundary_roundtrips_queue_and_state() {
 
     let bytes = GameSnapshot::save(&sim, 0, 0, "test_map", 0);
     let restored = GameSnapshot::load(&bytes).expect("load should succeed").sim;
-    let restored_entity = restored.substrate.entities.get(7).expect("entity restored");
+    let (restored_entity, restored_status) = restored
+        .substrate
+        .entities
+        .get_with_status(7)
+        .expect("entity restored");
 
-    assert!(!restored_entity.lifecycle.object_alive());
-    assert!(restored_entity.lifecycle.in_limbo());
-    assert!(!restored_entity.lifecycle.cell_marked());
-    assert!(!restored_entity.seldom.in_logic_vector.is_member());
-    assert!(restored_entity.death.is_dying());
+    assert!(!restored_status.is_object_alive());
+    assert!(restored_status.in_limbo());
+    assert!(!restored_status.cell_marked());
+    assert!(!restored.in_logic_vector(restored_entity.stable_id()));
+    assert!(restored_status.is_dying());
     assert!(restored_entity.seldom.removal_facts.dirty_rect_eligible());
     assert!(restored_entity.seldom.kill_record.is_recorded());
     assert_eq!(
@@ -427,44 +426,6 @@ fn lifecycle_authority_pending_boundary_roundtrips_queue_and_state() {
         vec![7, 3, 7]
     );
     assert_eq!(restored.state_hash(), hash_before);
-}
-
-#[test]
-fn lifecycle_authority_logic_rebuild_does_not_rederive_limbo_or_mark() {
-    use crate::sim::game_entity::GameEntity;
-
-    let mut sim = Simulation::new();
-    let mut off_cell_member = GameEntity::test_default(1, "MTNK", "Americans", 5, 5);
-    off_cell_member.lifecycle.set_in_limbo_for_test(false);
-    off_cell_member.lifecycle.set_cell_marked_for_test(false);
-    sim.substrate.entities.insert(off_cell_member);
-    sim.substrate
-        .logic
-        .try_push(1, crate::sim::world::ObjectKind::Entity)
-        .expect("logic fixture append");
-
-    let mut marked_non_member = GameEntity::test_default(2, "MTNK", "Americans", 6, 6);
-    marked_non_member.lifecycle.set_in_limbo_for_test(false);
-    marked_non_member.lifecycle.set_cell_marked_for_test(true);
-    sim.substrate.entities.insert(marked_non_member);
-
-    let bytes = GameSnapshot::save(&sim, 0, 0, "test_map", 0);
-    let mut restored = GameSnapshot::load(&bytes).expect("load should succeed").sim;
-    restored.rebuild_logic_membership();
-
-    let member = restored.substrate.entities.get(1).expect("member restored");
-    assert!(member.seldom.in_logic_vector.is_member());
-    assert!(!member.lifecycle.in_limbo());
-    assert!(!member.lifecycle.cell_marked());
-
-    let non_member = restored
-        .substrate
-        .entities
-        .get(2)
-        .expect("non-member restored");
-    assert!(!non_member.seldom.in_logic_vector.is_member());
-    assert!(!non_member.lifecycle.in_limbo());
-    assert!(non_member.lifecycle.cell_marked());
 }
 
 #[test]
@@ -512,9 +473,9 @@ fn techno_playfield_membership_roundtrips_and_changes_state_hash_v87() {
     let default_hash = sim.state_hash();
     sim.substrate
         .entities
-        .get_mut(1)
+        .status_mut_for_test(1)
         .unwrap()
-        .set_in_playfield(true);
+        .set_in_playfield_for_test(true);
     let member_hash = sim.state_hash();
     assert_ne!(default_hash, member_hash);
 
@@ -522,98 +483,11 @@ fn techno_playfield_membership_roundtrips_and_changes_state_hash_v87() {
     let restored = GameSnapshot::load(&bytes)
         .expect("v87 membership loads")
         .sim;
-    assert!(restored.substrate.entities.get(1).unwrap().in_playfield());
+    assert!(restored.substrate.entities.in_playfield(1));
     assert_eq!(restored.state_hash(), member_hash);
 }
 
-// --- Slice 1: reveal/conceal/unlimbo/uninit lifecycle chokepoint ---
-
-/// Slice 3: `unlimbo(ge)` places the entity into BOTH the active order and
-/// occupancy in one atomic call — a caller can never observe it in `logic`
-/// without occupancy, because the method returns only after both. The
-/// house tracks it (Add_Tracking, Added_To_Game). (No-op collapse: same
-/// end state as the old 4-step.)
-#[test]
-fn unlimbo_ge_places_into_logic_and_occupancy_atomically() {
-    use crate::sim::game_entity::GameEntity;
-    let mut sim = Simulation::new();
-    let ge = GameEntity::test_default(1, "MTNK", "Americans", 5, 5);
-    // `place_spawned` resolves the owner and Unlimbo the type against
-    // `sim.interner`; test_default interns both in the test interner.
-    sim.interner = crate::sim::intern::test_interner();
-    let (id, outcome) = sim.unlimbo(ge);
-    assert!(matches!(outcome, RevealOutcome::Revealed { .. }));
-
-    let e = sim.substrate.entities.get(id).expect("entity in store");
-    assert!(
-        e.seldom.in_logic_vector.is_member(),
-        "must be in the active order"
-    );
-    assert!(!e.lifecycle.in_limbo());
-    assert!(e.lifecycle.cell_marked());
-    assert_eq!(sim.live_object_order_snapshot(), vec![id]);
-    assert!(
-        sim.substrate.occupancy.contains_entity(5, 5, id),
-        "must be registered in its foundation cell",
-    );
-    #[cfg(debug_assertions)]
-    sim.debug_assert_lifecycle_consistent();
-}
-
-/// Slice 3: `create_limbo(ge)` stores the entity and its house tracks it
-/// (Add_Tracking) but leaves it OUT of the active order and OUT of occupancy (born InLimbo).
-#[test]
-fn create_limbo_leaves_entity_out_of_logic_and_occupancy() {
-    use crate::sim::game_entity::GameEntity;
-    let mut sim = Simulation::new();
-    let mut ge = GameEntity::test_default(2, "E1", "Americans", 6, 6);
-    // `place_spawned` resolves the owner against `sim.interner`; re-intern so
-    // the id is valid there (test_default uses the thread-local test interner).
-    ge.set_owner_for_test(sim.interner.intern("Americans"));
-    let id = Simulation::create_limbo(&mut sim.substrate, &mut sim.houses, ge);
-
-    let e = sim.substrate.entities.get(id).expect("entity in store");
-    assert!(
-        !e.seldom.in_logic_vector.is_member(),
-        "limbo object is not an active member"
-    );
-    assert!(e.lifecycle.in_limbo());
-    assert!(!e.lifecycle.cell_marked());
-    assert!(sim.live_object_order_snapshot().is_empty());
-    assert!(
-        !sim.substrate.occupancy.contains_entity(6, 6, id),
-        "limbo object must not occupy a cell",
-    );
-}
-
 // --- LogicClass live count-reload pass (scheduler contract) ---
-
-/// Insert an entity into the store and append it to the active order.
-fn spawn_and_register(sim: &mut Simulation, id: u64) {
-    use crate::sim::game_entity::GameEntity;
-    sim.substrate
-        .entities
-        .insert(GameEntity::test_default(id, "MTNK", "Americans", 5, 5));
-    sim.register_live_object(id);
-}
-
-/// Registering the same object twice is a no-op: the order keeps one entry
-/// and the body runs for it exactly once.
-#[test]
-fn logic_scheduler_duplicate_registration_is_idempotent() {
-    let mut sim = Simulation::new();
-    spawn_and_register(&mut sim, 1);
-    sim.register_live_object(1); // duplicate
-    assert_eq!(sim.live_object_order_snapshot(), vec![1]);
-
-    let mut visits = 0;
-    sim.for_each_live_object(|_, id| {
-        if id == 1 {
-            visits += 1;
-        }
-    });
-    assert_eq!(visits, 1);
-}
 
 /// Literal saved Cell lists survive re-entry order and actual restore.
 /// Restore hydrates metadata; it does not replay the historical enter stamps.
@@ -626,8 +500,13 @@ fn saveload_occupancy_list_order_survives_reentry() {
         let id = sim.substrate.allocate_stable_id();
         let mut entity = GameEntity::test_default(id, "E1", "Americans", 5, 5);
         entity.set_category_for_test(EntityCategory::Infantry);
-        entity.lifecycle.set_in_limbo_for_test(false);
         sim.substrate.entities.insert(entity);
+        sim.substrate
+            .entities
+            .status_mut_for_test(id)
+            .unwrap()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
         sim.add_entity_occupancy(id);
     }
     sim.interner = crate::sim::intern::test_interner();

@@ -5,11 +5,28 @@
 and retains a hidden-window GPU readback. This is a production observation, not a
 native comparator or a gameplay/pixel parity certification.
 
+## Comparing loose maps across directories
+
+For an absolute `launch.selected_map_file`, the loader opens that path and the
+simulation keeps just the file name, including its extension and case. A logical
+relative name keeps its subdirectories. Keep the same name, bytes, seed, rules
+and commands when moving a test between folders.
+
+The session hashes that name as part of the state reported in
+`final.deterministic_state_hash`. Saves use the session name alongside separate
+map and rules hashes. Replay reconstruction checks the same name for a rooted
+launch. A map beside the replay can supply the bytes.
+
+Compare the `map_source` length and SHA-256 separately to check the input bytes.
+Two maps with the same name can contain different data, and a change to a comment
+can alter the file digest without changing play. A state hash alone cannot
+establish file identity.
+
 ## Accepted random maps
 
 A profile selecting the exact normal `RandMap.Sed` record can observe a generated
 match. Place the desired seed as `RandMap.Sed` in the `Maps` folder of the
-capture's `[paths] settings_dir`, a private profile, never the player's. The
+capture's working folder, a private profile, never the player's. The
 capture runs the existing setup generator and acceptance before normal launch
 regeneration. Setup rewrites `RandMap.Sed` and writes `RandMap.img` in that
 folder; the game folder is not written. The `.SED` seed controls MapGen, while
@@ -24,15 +41,32 @@ This demonstrates the recorded production path, not native full-generation parit
 
 ## Zoom and sidebar size
 
-Optional v2/v3 `presentation: {"zoom": 0, "sidebar": 100}` runs the battle at those
-`[VERA]` Options values: `zoom` 0 is Auto, otherwise a 50-step percent from 100;
-`sidebar` is 100, 150 or 200; an optional `"hd_radar": true` turns on the HD radar,
-and `"smooth_sidebar": true` the smooth sidebar. The match frame is then the window
-over the zoom (`render.internal_extent`), and `frame.bgra` stays the full window, so
+The optional v2/v3 block `presentation: {"zoom": 0, "sidebar": 100}` sets
+the battle's game zoom and sidebar size. A `zoom` of 0 selects Auto. Other
+values start at 100 and increase in steps of 50. The `sidebar` value can be
+100, 150 or 200. Add `"hd_radar": true` for HD radar and `"smooth_sidebar": true`
+for the automatic filtering used in play. Omit `smooth_sidebar` for a reference
+capture with the original sidebar and command bar art.
+
+The match frame is the window size divided by the zoom
+(`render.internal_extent`). The file `frame.bgra` keeps the full window, so
 a 3840×2160 profile shows what a 4K player sees. Gestures and `cursor_position` use
 frame pixels at zoom 100% and cannot be combined with it. The cursor then rests at
 the middle of the tactical view; when a unit stands there its cursor animates and the
 capture refuses, so move the view with `camera_cell`.
+
+An optional `"wheel_zoom"` in the same block sets the mouse-wheel view distance
+(`[VERA] MouseWheelZoom=`), as a multiple of the stock view.
+0.25 is the closest zoom and 1 is the stock view. The profile admits values up
+to 128. The actual maximum depends on the map and viewport: it stops once the
+tactical viewport reaches the playable map edges on either axis (never exposing
+space outside the map), or 1 if the map is already smaller than the viewport at
+stock zoom.
+
+The capture eases to 1 / `wheel_zoom` around the centre of the tactical viewport,
+then centres `camera_cell` and records the first frame. If the requested distance
+exceeds the map's limit, the capture reports the settled zoom and refuses the
+request. The receipt records the accepted zoom in `render.camera.zoom`.
 
 ## Named commands and outcome inspection
 
@@ -75,6 +109,16 @@ There are at most 256 bindings per command and 1024 per profile; each binding co
 one observation sample. The wrapper checks every substitution and preserves all
 other arguments. `VALID` continues to mean a valid capture, not a successful order.
 
+A scheduled `DeployMcv` command uses the self-click MegaMission Unload
+producer (`0x004C6860`). To exercise the distinct deploy hotkey route, select
+the unit and issue a `D` key gesture (`Selection::IssueDeployCommand`,
+`0x00730AF0`). This routes through Event9 without changing other profiles.
+The two producers admit differently, and the difference is in the original:
+the self-click order reaches `CanDeploySlashUnload` (`0x00700D50`), which
+refuses a tube neighborhood, EMP or a nonnegative tube index, while Event9
+consults the current cell's `WeaponsFactory=` building
+(`0x004C778A..0x004C77DE`) and refuses the deploy there.
+
 The [computer Dreadnought bombard profile](map_observation.ai-dred-bombard.example.json)
 deploys the observer's starting MCV through an actor selector and queues and places
 its NAPOWR, NAREFN and NAYARD by rule name.
@@ -89,9 +133,10 @@ those retained outcomes, marked tank occupancy and 6,000 credits spent. The pad
 is the radio producer's building origin plus `(3,1)`, distinct from the ART
 queueing offset `(4,1)`. Actor selectors bind after normal production. Exact steps
 are this Rust integration witness, not native timing goldens or direct query-PC
-observations; native Unit-query/caller controls remain separate evidence. The dock
-contact is checked as present and the unload within a window, because stable IDs
-and the unload's steps shift with unrelated changes.
+observations; native Unit-query/caller controls remain separate evidence. The tank
+must stay clear from step 6600 to the end. In that window the miner must switch
+to Teleport, reach the pad and unload. At the final step it must have released
+the contact and resumed harvesting, with the house 500 credits richer.
 
 Inspect a completed capture without restarting the game:
 
@@ -150,12 +195,12 @@ in the capture profile: an offline report cannot recover unrecorded state.
 
 `{"gesture":0}` selects the actual `observations.gesture_input.receipts` row whose
 `ordinal` is 0. Fields address that receipt, for example
-`command_bar.thumb.release.dispatch.key_after` or `command_bar.thumb.after.closed`.
+`command_bar.thumb.release.dispatch.fired` or `command_bar.thumb.after.closed`.
 It is observed only at its `issue_after_step`, with that completed-step frame
 retained. Missing or duplicate ordinals, an unsampled issue step, other steps and
 missing fields yield `UNOBSERVED`; a gesture's state is never carried into later
 samples or replaced by another gesture. An explicitly recorded `dispatch:null`
-can be compared to `null`, while its unrecorded `key_after` remains `UNOBSERVED`.
+can be compared to `null`, while its unrecorded `fired` remains `UNOBSERVED`.
 This is an assertion subject, independent of timeline actor/House filters.
 
 Exit status is 0 for `INSPECTED` or assertion `PASS`, 1 for assertion `FAIL` (including
@@ -203,12 +248,24 @@ war factory, service depot and AMCV, then request deployment inside the factory'
 ground footprint and again after moving away. Its
 [expectations](map_observation.cell-building-query.expectations.json) check the
 retained Move/NavCom at step7381, queued Unload at8401, the converted yard at40,96,
-and9100 credits spent. Actor1737 and yard2176 belong to this exact launch/command
-sequence; changing it requires discovery again. The initial MCV and production
-types use v3 bindings. The interior request is deliberately after factory contact
-release while the physical cell is still29,92. This is a production integration
-control, not native timing or whole-function parity; marked dying and special
-foundation inputs are separate component regressions.
+and 9,100 credits spent. The profile resolves each MCV and production type by
+name. Assertions identify the new Construction Yard by owner and cell. The
+interior request is deliberately after factory contact
+release while the physical cell is still29,92. The deploy is the D key's Event9
+order, so the interior request meets Event9's weapons-factory cell query
+(`0x004C778A..0x004C77DE`) and keeps the MCV's destination. This is a production
+integration control, not native timing or whole-function parity; marked dying and
+special-foundation inputs are separate component regressions.
+
+The [Save and load profile](map_observation.save-load.example.json) deploys the
+observer's starting MCV, takes a literal `Ctrl+Shift+M` snapshot, starts paying
+for a power plant afterwards and restores the snapshot with a literal
+`Ctrl+Shift+N`. `allow_load_segments` admits the quick load; the capture refuses
+a restore that does not rewind the simulation clock, and its
+[expectations](map_observation.save-load.expectations.json) check that the
+restored economy is the saved one and that the observer still owns its yard.
+Each load starts a new observation epoch, so an actor identity from before the
+restore is not read after it.
 
 Requested terrain cells also report `local_visibility`: the current viewer's
 owner name and retained `revealed`, `visible` and `gap_covered` queries. It is
@@ -681,8 +738,8 @@ python tools/render_depth_fixture.py /absolute/ordinary-tele-magnetic.map --magn
 ```
 
 Copy the profile and set its selected map to that absolute path. Use the capture
-command below with an isolated settings directory and `input_delay_ticks = 2`
-in its `config.toml`. Attack at step 12 and Stop at step 24 exercise firing,
+command below with an isolated settings directory and `[VERA] InputDelayTicks=2`
+in its `VERA.INI`. Attack at step 12 and Stop at step 24 exercise firing,
 lifting, interrupted fade and Wave cleanup through ordinary commands. For a
 shot-in-progress image, copy the profile with `ticks = 20` and remove commands
 at or after step 20. Run the same map/profile/config bytes before and after the
@@ -805,7 +862,9 @@ exactly `state` and `dispatch`. Each state records boolean `closed`, `pressed`,
 `gadget_id`, four i32 `rect` components, nullable string `current_house`, nullable
 u8 `side_index`, and nullable boolean `has_lost`/`exit_ready`. These are passive
 observations of the existing owners, not flags inferred from remaining actors.
-Each nonnull dispatch records u16 `masked_flags`, u8 `modifier`, u16 `key_after`
+Each nonnull GUI dispatch records two booleans. `fired` identifies an activation
+of the targeted thumb, and `right` identifies a right-button activation.
+Older captures record u16 `masked_flags`, u8 `modifier`, u16 `key_after`
 and u32 `action_result`. `key_after` is the actual mutable gadget key after
 dispatch; `action_result` records consumption and is not a fired gadget ID.
 Validation preserves the observed bar result, including a pre-fix reopening.
@@ -886,7 +945,7 @@ presentation pacing. It is cadence metadata, not GPU duration or ordinary play
 FPS, and does not participate in deterministic comparisons.
 
 Build through the shared Cargo owner, then run from the checkout with an existing
-`config.toml` pointing at retail assets; the capture renders at zoom 100% with the
+`VERA.INI` pointing at retail assets; the capture renders at zoom 100% with the
 Normal sidebar unless the profile's `presentation` says otherwise. All supplied paths
 must be absolute without symlink ancestors; use canonical temporary paths on macOS.
 The output parent must exist,
@@ -901,10 +960,10 @@ env -u RA2_DIR python -m tools.map_observation \
   --output /absolute/evidence/new-map-observation
 ```
 
-A capture reads no mod from config.toml and no VERA.INI. To observe a mod, or a
-chosen [Ares setting](../docs/ares.md#the-ares-setting), run the binary itself with
-`--mod FOLDER` before `--tactical-capture` and `--ares Auto|On|Off` among its options
-(as a `-SPAWN` launch's `[Settings] Ares=`); the wrapper passes neither.
+A capture reads startup settings from VERA.INI and ignores the saved mod and interactive options. To observe a mod, or a
+chosen [Ares setting](../docs/en/ares.md#the-ares-setting) or [Phobos setting](../docs/en/phobos.md#the-phobos-switch), run the binary itself with
+`--mod FOLDER` before `--tactical-capture` and `--ares Auto|On|Off` or `--phobos Auto|On|Off` among its options
+(as a `-SPAWN` launch's `[Settings] Ares=` / `Phobos=`); the wrapper passes none of them.
 
 Captures use the `fast` profile: it runs the same simulation as `--release` and
 rebuilds faster after an edit. Keep timing on `--release`. The default executable is
@@ -945,23 +1004,23 @@ The [factory tank exit profile](map_observation.factory-tank-exit.example.json)
 exercises the ordinary human GAWEAP → MTNK production path on retail AnyTown
 (`XMP03T4.MAP`). It deploys the starting MCV, builds power, barracks and refinery,
 places the 5×3 factory at `(25,91)`, then queues one tank without a rally order.
-Its numeric type/entity handles belong to the recorded retail roster and seed;
-inspect a zero-step observation before reusing it with different rules or assets.
+It names its types, and the starting MCV by type and owner, so a changed roster or
+starting order does not redirect its orders.
 Use `RUST_LOG=info` with the command above to retain placement foundations in
 `logs/ra2.log`. The profile requires 5600 steps to observe the complete exit.
 
 The [Jumpjet instance discovery profile](map_observation.jumpjet-instance.example.json)
 extends the AnyTown CMIN profile with that same GAWEAP production prefix and
-placement, then queues stock SHAD type210 at step4600. It preserves seed305419896,
+placement, then queues stock SHAD at step4600. It preserves seed305419896,
 input delay2 and the original6000-step budget; the900-second timeout comes from
 the factory profile. Its type filter records SHAD, GAWEAP and their prerequisites
 alongside CMIN. Factory placement/timing came from the production capture below;
 SHAD admission, spawn time, stable ID and current-candidate placement still require
 an actual run. This profile is a discovery pass, with no guessed Move/Stop handle.
 After inspecting its actual SHAD row, a second profile can append ordinary Move
-and Stop commands using that literal stable ID and suitable later frame boundaries,
-while preserving the discovery pass's seed, launch and production prefix. The
-protocol accepts ordinary command IDs; `observe_types` only filters observations.
+and Stop commands naming the SHAD by type and owner at suitable later frame
+boundaries, while preserving the discovery pass's seed, launch and production
+prefix. `observe_types` only filters observations.
 
 Current actor rows include `jumpjet`, null unless an active installed Jumpjet
 runtime exists. Its retained destination XYZ, moving byte, phase, landing latch,
@@ -1059,12 +1118,12 @@ callbacks are documented by the [SpySat evidence owner](input_oracle/spy_sat_aud
 
 The [CLEG Cell destination profile](map_observation.cleg-cell-destination.example.json)
 uses the same retail start, builds America's AMRADR and a Battle Lab, then produces
-CLEG 1635. Two ordinary Cell orders share step 9500, with the second replacing the
+one CLEG. Two ordinary Cell orders share step 9500, with the second replacing the
 first before Process. The optional type filter keeps its 10000-step capture within
 the fixed sample budget. The [destination evidence owner](spatial_oracle/infantry_teleport_destination.md#production-integration-and-validation)
 records the observed arrival, NavCom cleanup, Guard return and GPU/input identities.
 
-A new wrapper v8 bundle contains sealed `profile.json`, `config.toml` and
+Use a private working folder with a minimal VERA.INI. The bundle copies the whole file, including any personal preferences it contains. A new wrapper v8 bundle contains sealed `profile.json`, `VERA.INI` and
 `contract.json` copies, plus `stdout.log`, `stderr.log`, `run.json` and the child's
 atomically published `child-output/{capture.json,frame.bgra}`. Runtime still reads
 the supplied original paths; retaining copies does not redirect the game loader.
@@ -1229,19 +1288,19 @@ command-bar gestures reject it. For example, a Ctrl+Alt click on a unit:
  "gesture": {"kind":"click","position":[316,254],"modifiers":["Ctrl","Alt"]}}
 ```
 
-The [guard click profile](map_observation.guard-click.example.json) starts the
-[planning mode profile](map_observation.planning-mode.example.json)'s launch on XMP03T4
-with its six opening units, selects the AMCV (1371) and the three MTNK (1374, 1375,
-1376) through the ordinary Select command, then Ctrl+Alt-clicks MTNK 1375 after step
-10 and Alt-clicks MTNK 1376 after step 30. The first receipt queues `Guard` on 1375 for
-1375 itself, 1374 and 1376, and nothing for the unarmed AMCV, which stays in Guard while
-the tanks enter Area Guard: the guard rung
+The [guard click profile](map_observation.guard-click.example.json) starts the [planning
+mode profile](map_observation.planning-mode.example.json)'s launch on XMP03T4 with its
+six opening units, selects the AMCV and the three MTNK through the ordinary Select
+command, then Ctrl+Alt-clicks the MTNK at `(28,84)` after step 10 and Alt-clicks the
+MTNK at `(32,84)` after step 20. Without that second click the guard order starts the
+tank off its cell at step 25, so a later click there can miss it. The first receipt
+queues `Guard` on the clicked tank for all three tanks, and nothing for the unarmed
+AMCV, which stays in Guard while the tanks enter Area Guard: the guard rung
 (`TechnoClass::What_Action @ 0x00700191..0x007001DD`) has no identity test, and Foot
 `ClickedAction_Object` case 0x1A (`0x004D7543`) orders nothing without IsActive
-(`0x007010D0`). The second queues `MoveToObject` 1376 for all four (Alt's Move rung,
-`0x007001E9`). These are Rust production observations; the numeric IDs come from a
-run of the same launch without gestures, and no timing or pixel equivalence with
-gamemd is claimed.
+(`0x007010D0`). The second queues `MoveToObject` on the clicked tank for all four (Alt's
+Move rung, `0x007001E9`). These are Rust production observations; no timing or pixel
+equivalence with gamemd is claimed.
 
 ## Held cursor during a drag
 
@@ -1405,18 +1464,18 @@ the idle return and later ore consumption. The conscript belongs to the local
 house and remains stationary. The command bypasses UI click resolution,
 using the existing synchronized command scheduler.
 
-Numeric handles are tied to that launch and should be rechecked after population
-changes. This observes production behavior; it does not certify native combat,
+The conscript keeps its number, 1375, because two of them start in its cell; recheck
+it after population changes. This observes production behavior; it does not certify native combat,
 scheduler, RNG or rendering parity. See the [mission ownership notes](../src/sim/miner/README.md)
 and [original executable packet](spatial_oracle/harvest_attack_return.md).
 
 ## Unloading miner and parked aircraft bodies
 
 [`map_observation.war-miner-unload.example.json`](map_observation.war-miner-unload.example.json)
-is the War Miner launch above without the attack, stopped at step3775 with the
+is the War Miner launch above without the attack, stopped at step3823 with the
 camera on the refinery pad. In this launch the free War Miner's Unload mission
-dumps from step3762 until Harvest resumes at step3794, so step3775 draws its
-body from `UnloadingClass=HORV`.
+dumps from step3810 (a longer run resumes Harvest at step3842), so step3823 draws
+its body from `UnloadingClass=HORV`.
 [`map_observation.docked-aircraft.example.json`](map_observation.docked-aircraft.example.json)
 uses stock France, builds GAPOWR, GAREFN, GAAIRC and one ORCA by ordinary
 production and stops at step5400 with the Harrier parked on the Air Force Command.
@@ -1427,14 +1486,14 @@ Release captures of `6dab3753` drew neither body, only its health pips. With the
 turret split following the drawn model both are drawn: the simulation fingerprints
 are equal and the frames differ only inside x287..349/y246..298 (miner) and
 x295..335/y264..293 (Harrier). The same holds in flight (x296..339/y65..101): add
-`{"Move": {"entity_id": 1489, "target_rx": 44, "target_ry": 98}}`
+`{"Move": {"entity_id": {"type_id": "ORCA", "owner": "VERA-OBSERVER"}, "target_rx": 44, "target_ry": 98}}`
 at step5200 and stop at step5300 with the camera on (41,95). These observe
-production output; no gamemd frame was compared. Numeric handles are tied to
-each launch.
+production output; no gamemd frame was compared.
 
 The validation receipt (`tools/map_observation.unit-body-draw.validation.json`, in git at 1b1a8b43e) records
 the source and executable identities, frame hashes, changed-pixel bounds and
-test results. The step3745 frame immediately before dumping is byte-identical.
+test results, taken when dumping began at step3762; its step3745 frame, before
+dumping, is byte-identical.
 Original runs, raw frames, profiles, native disassembly and logs are retained
 in the receipt's local evidence archive; executables remain with the shared
 build owner. Siege Chopper deployment is tracked separately below; aircraft
@@ -2105,7 +2164,12 @@ A miner row contains `cargo_bales`, `capacity_bales`, `unload_active` and
 contact-slot array, including null holes, and the optional `dock_entered_with`
 stable ID on both the miner and refinery. House rows follow requested-owner order
 and expose the existing economy's `credits`, `spent_credits` and `score`. A
-missing House has null economy; the observer never creates a wallet. The score is
+missing House has null economy; the observer never creates a wallet. Each present
+row carries `house_index`, its zero-based position in the simulation's House
+array, and a missing House carries null. A stored-name selector that matches more
+than one House (for example two Houses both named `GDI`) therefore emits one row
+per matching House in House array order, told apart by `house_index`; legacy
+receipts without the field still validate as one row per requested owner. The score is
 House+0x54E8, fed by refinery deposits (x5 per bale), kills and captures, rather
 than spendable cash. These immutable reads never send
 radio queries, advance timers or change cargo.
@@ -2149,22 +2213,18 @@ the initial 5900 credits on prerequisites, stops the produced HARV before it
 harvests, orders repair, then sells the barracks to fund the retained occupant.
 No administrative health, wallet or contact edits are used.
 
-The final release observation on 2026-10-03 reconfirmed HTNK 1375,
-NADEPT 1811, barracks 1536 and HARV 1754 before sealing the 6900-step profile.
-The tank arrives at the pad at 5484 with 40 HP and zero credits. It retains
-the contact through 607 unfunded frames until the sale refund at 6091.
-There are 45 paid steps of 8 HP/2 credits: first 6126, second 6211, then 15-frame
-intervals. Health reaches 400 and both contacts clear at 6856. Physical movement
-starts 6869, the tank leaves the pad cell at 6876 and reaches (35,94) on Guard
-by 6900. Final cash is 160, spent credits 5990 and harvested credits 0.
+In a 6930-step capture on 2026-12-28 the tank settles on the pad at 5497 with
+40 HP and zero credits. It retains the contact unfunded until the sale refund at
+6091. There are 45 paid steps of 8 HP/2 credits: first 6140, second 6225, then
+15-frame intervals. Health reaches 400 and both contacts clear at 6870. The tank
+leaves the pad cell at 6890 and reaches (35,94) on Guard by 6913. Final cash is
+160 and spent credits 5990. The capture returned `VALID`.
 
-The capture and offline validator both returned `VALID`, retaining 99,286
-samples and 63,016,494 run-receipt bytes.
 [The native comparisons and coverage report](spatial_oracle/building_repair.depot_service.validation.md)
 separately establish the service arithmetic, timers, radio/arrival and animation
 dependencies. These measured runtime IDs/timings are Rust integration evidence;
-they are not native whole-match or pixel goldens. Reconfirm IDs before adapting
-the profile to different inputs.
+they are not native whole-match or pixel goldens. The profile names its objects by
+type, owner and cell.
 
 ## Allied depot waiters
 
@@ -2173,23 +2233,24 @@ a stock GADEPT through ordinary Queue/Place and damages three starting MTNKs
 through Attack/Stop before repair orders. It starts with 20,000 credits;
 construction spends 6,100. One ordinary Move stages the third tank south of
 the pad before repair. All three repair from40 to300 HP in33 paid steps/66 credits
-each, release at6620/7250/7878 and leave the foundation by7903. The last tank is
-outside on Guard with no NavCom, contact or pending entry by7908. Allied A/B/C/D
+each, release at6616/7314/7944 and leave the foundation by7961. The last tank is
+outside on Guard with no NavCom, contact or pending entry by7967. Allied A/B/C/D
 animations are observed and the final render is inspected. The incidental CMIN
 income is retained; repair cost uses the spent-credit delta, not cash alone.
 
 [The crowded profile](map_observation.depot-waiters-crowded.example.json) omits
 that staging Move. Its second and third tanks initially select the same outside
-parking Cell `(37,94)`. The third stops at `(37,93)` inside the marked foundation,
-retains pending1985 through7242 and clears it7243 after the second tank releases.
-It stays40 HP without a persistent contact. The capture does not expose the
+parking Cell `(37,94)`. The third stops at `(38,93)` beside the marked foundation
+and retains its pending GADEPT entry until the second tank releases at7238.
+It stays40 HP without a persistent contact until then. An earlier build stopped it
+at `(37,93)`, inside the foundation. The capture does not expose the
 intra-frame HELLO/CAN_LOAD/BREAK sequence. Both clean waiters also initially
 share one goal `(34,92)`, then rest outside the footprint and both receive service;
 shared goals alone therefore do not establish a queue bug.
 
 Both profiles advance8,500 ordinary frames through the production retail loader.
-Numeric handles belong to this saved roster/seed; rediscover them for changed
-inputs. [Original executable comparisons](spatial_oracle/building_repair.depot_waiters.md)
+Only the four riflemen (1376 to 1379) are numbered, since some share a cell;
+rediscover those for changed inputs. [Original executable comparisons](spatial_oracle/building_repair.depot_waiters.md)
 separately reproduce marked-cell admission, parking, nearby ally stop and
 foundation refusal. They do not certify the full native crowded travel path.
 
@@ -2242,12 +2303,13 @@ deliver an ENGINEER, damage the power plant by MTNK Attack, stop the tank,
 enable paid repair and send the Engineer through CaptureBuilding. The
 production receipt (`tools/spatial_oracle/engineer_repair.production.json`, in git at 1b1a8b43e) records the
 1650-step release capture and exact repeat: all fingerprints, complete observed
-trajectories and full Metal BGRA bytes MATCH. At frame1602, actual health changes
+trajectories and full Metal BGRA bytes MATCH. In that receipt, at frame1602, actual health changes
 304→750, damaged slot1581 is replaced by healthy slot1742 and Engineer1557 is
 absent after deferred cleanup. Separate frame1601 and1650 GPU images were inspected.
-These are observed production timings/IDs, not native goldens. The profile's
-numeric handles/IDs belong to this exact stock launch; discover them again when
-changing launch inputs. Native fixtures and the physical retail input test cover
+These are observed production timings/IDs, not native goldens. The profile now names
+its objects by type, owner and cell. A capture on 2026-12-28 repeats that order of
+events: two paid repair steps bring the plant from 288 to 304, then the Engineer
+restores it to 750 at step1564. Native fixtures and the physical retail input test cover
 the health sample, House consumers and sound request that the map observer does
 not expose. Native whole-clock, pixel and audible output remain outside this run.
 
@@ -2281,13 +2343,14 @@ No actor IDs or gameplay state are granted by the profile.
 
 For a unit falling from a high deck, use
 [`map_observation.bridge-fall.example.json`](map_observation.bridge-fall.example.json).
-It loads Hills with the observer on start 1, sends MTNK938 onto the high deck at
-`(87,74)` and the other two MTNKs onto the span, and from step 2400 has those two
-force-fire the deck Cell `(86,74)`. At step 4483 MTNK938 moves onto that Cell. The deck
-there goes at step 4491 (`has_deck` false), MTNK938 leaves the bridge layer and falls
-from Z624, and it is gone at step 4521, on landing. These are observed production
-steps of this build, not native goldens; the collapse roll depends on every earlier
-draw, so changing any command before step 4491 can move or prevent it.
+It loads Hills with the observer on start 1, sends the MTNK from `(132,75)` onto the
+high deck at `(87,74)` and the other two MTNKs to the ground beside it, at `(87,71)` and
+`(87,78)`. From step 2400 those two force-fire the deck Cell `(86,74)`, driving onto the
+span to do so. At step 3554 the first tank moves onto that Cell. The deck there goes at
+step 3568 (`has_deck` false), the tank leaves the bridge layer and falls from Z624, and
+it is gone at step 3598, on landing. These are observed production steps of a build from
+2026-12-28, not native goldens; the collapse roll depends on every earlier draw, so an
+engine change, or changing any command before step 3568, can move or prevent it.
 
 For a long production run, `observe_types` can narrow actor discovery to 1..256
 unique, nonempty names from the loaded rule registry, for example `["CLEG"]`.
@@ -2709,7 +2772,7 @@ Set `observe_crates: true` to read the existing MapClass crate-slot authority at
 
 [map_observation.low-concrete-bridge.example.json](map_observation.low-concrete-bridge.example.json)
 uses the stock Battle opening on XMP03T4 with the local player at start1. Its
-starting MTNK1374 moves from (88,35) to the bank (87,50), then receives an ordinary
+starting MTNK1373 moves from (88,35) to the bank (87,50), then receives an ordinary
 ForceAttackCell order for (87,54). No unit is spawned or relocated by the observer.
 The camera covers the bridge and its three width cells at x86..88/y54.
 
@@ -2725,7 +2788,7 @@ its shot count and timing are not native mission/RNG goldens.
 
 [map_observation.radiation-light.example.json](map_observation.radiation-light.example.json)
 starts Iraq on XMP03T4 and builds the ordinary power, barracks, refinery and
-radar prerequisites before paying for DESO1575. The sidebar observation and
+radar prerequisites before paying for DESO1574. The sidebar observation and
 shared production test establish the enabled option before queueing; the
 production event receiver alone does not repeat that prerequisite decision.
 The unit exits the barracks and moves to

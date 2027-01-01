@@ -13,8 +13,8 @@ use crate::assets::shp_file::ShpFile;
 use crate::map::terrain::{self, TILE_HEIGHT, TILE_WIDTH};
 use crate::render::batch::{BatchRenderer, BatchTexture, SpriteInstance};
 use crate::render::gpu::GpuContext;
-use crate::sim::production::{BuildingPlacementCell, BuildingPlacementPreview};
-use crate::sim::selection::SelectionState;
+use crate::render::interface_picture::PictureSizes;
+use crate::sim::production::production_types::{BuildingPlacementCell, BuildingPlacementPreview};
 
 /// Drag rectangle color — white.
 /// RESIDUAL: `Tactical::DrawBandBoxRect @ 0x006DA180` draws colour 15 of the
@@ -74,13 +74,45 @@ pub struct SelectionOverlay {
     /// One optional custom SHP per `[DigitalDisplayTypes]` catalog entry, in
     /// catalog order. `None` for an entry without `Shape=` or a missing file;
     /// Phobos then draws that display with the game font.
-    #[cfg(feature = "phobos")]
     digital_shapes: Vec<Option<CenteredShapeStrip>>,
     /// Ares/Phobos custom insignia SHPs keyed by their normalized file name.
-    insignia_shapes: std::collections::HashMap<String, CenteredShapeStrip>,
+    insignia_shapes: NamedStrips,
     /// Ares `IvanBomb.Image` SHPs keyed by their file name, MOUSEPAL like
     /// the BOMBCURS.SHP they replace; a name that did not load is absent.
-    ares_bomb_images: std::collections::HashMap<String, CenteredShapeStrip>,
+    ares_bomb_images: NamedStrips,
+    /// Phobos `Pips.Shield.Background`/`Pips.Background`: custom shield-board
+    /// SHPs keyed by file name, loaded once per match.
+    shield_backgrounds: NamedStrips,
+    /// Kratos `HealthText` custom digit SHPs keyed by their normalised file
+    /// name, loaded once per match while Kratos plays.
+    health_text_shapes: NamedStrips,
+    /// Kratos `BuildingRange.Mode=SHP` files (`BuildingRange.SHP=`), loaded
+    /// once per match while Kratos plays and drawn in PALETTE.PAL.
+    building_range_shapes: NamedStrips,
+}
+
+/// Strips loaded from the files rules keys name, by name, each also at an
+/// index, so a draw can name the strip an instance was cut from
+/// ([`SelectionOverlay::bomb_strip`]) without holding a borrow of it.
+#[derive(Default)]
+struct NamedStrips {
+    strips: Vec<CenteredShapeStrip>,
+    by_name: std::collections::HashMap<String, usize>,
+}
+
+impl NamedStrips {
+    fn insert(&mut self, name: String, strip: CenteredShapeStrip) {
+        self.by_name.insert(name, self.strips.len());
+        self.strips.push(strip);
+    }
+
+    fn index(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+
+    fn get(&self, name: &str) -> Option<&CenteredShapeStrip> {
+        self.strips.get(self.index(name)?)
+    }
 }
 
 /// Every frame of one SHP packed side by side at its stored size, each with
@@ -89,6 +121,9 @@ pub struct SelectionOverlay {
 /// origin.
 pub struct CenteredShapeStrip {
     texture: BatchTexture,
+    /// A native sheet has one source texel per world pixel. Replacement
+    /// pictures use their own scale, padding and mip chain.
+    native_sheet: bool,
     atlas_w: f32,
     atlas_h: f32,
     /// `SHPStruct::Width` — the authored canvas, used by Phobos's digital
@@ -110,6 +145,10 @@ struct CenteredShapeFrame {
 }
 
 impl CenteredShapeStrip {
+    pub fn is_native_sheet(&self) -> bool {
+        self.native_sheet
+    }
+
     pub fn texture(&self) -> &BatchTexture {
         &self.texture
     }
@@ -173,44 +212,74 @@ impl CenteredShapeStrip {
     /// Cell47EC90 active ordinary draw -> CC_Draw_Shape4AED70. Its native
     /// flags20600 pick the plain53-row Convert's RLE row4960A0: opaque stores
     /// without A/Z interaction. Source: placement_render native execution.
-    pub(crate) fn building_placement_instance(
+    pub fn building_placement_instance(
         &self,
         draw: PlacementCellDraw,
         alpha: f32,
     ) -> Option<SpriteInstance> {
-        let PlacementCellDraw { cell, frame } = draw;
+        let PlacementCellDraw {
+            cell,
+            frame,
+            autofill,
+        } = draw;
         // Caller supplies the unraised tile point;47EC90 adds30 to X and
         // subtracts15*signed_level+1 from Y before the centered shape draw.
         // iso_to_screen includes that signed level and VERA's shared row bias.
         let (x, y) = terrain::iso_to_screen(cell.coord.0, cell.coord.1, cell.level as u8);
         let mut instance = self.instance(frame, (x + 30.0, y - 1.0), 0.0)?;
         instance.palette_light = crate::render::palette_light::PaletteLight::plain(53, 1000);
-        instance.alpha = alpha;
+        // Wall auto-fill connectors always draw at 75% translucency (25% source)
+        // independently of Phobos cursor-grid translucency.
+        instance.alpha = placement_cell_alpha(autofill, alpha);
         Some(instance)
     }
 
     /// Decode every SHP frame in its named palette with
     /// `ShpFile::frame_to_rgba`, keeping its indices. This is the same
     /// resource path for windowed loading and offscreen GPU checks.
-    pub(crate) fn from_assets_on_device(
+    ///
+    /// VERA-only, experimental (`docs/en/picture-model-art.md`, "Interface
+    /// art"): every interface strip loads here, so `NAME.png` beside the SHP,
+    /// in the same lookup, is drawn in its place when it fits, sized by
+    /// `sizes` (`render::interface_picture`); it needs no SHP.
+    pub fn from_assets_on_device(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &BatchRenderer,
         assets: &AssetManager,
+        sizes: PictureSizes<'_>,
         shp_name: &str,
         pal_name: &str,
     ) -> Option<Self> {
+        use crate::render::interface_picture::{ArtShape, find};
         use crate::render::shell_ui_style_assets::{decode_ui_shp, ui_art_candidates};
-        let palette = ui_art_candidates(assets, pal_name)
-            .find_map(|asset| Palette::from_bytes(asset.bytes).ok())?;
-        let strip = ui_art_candidates(assets, shp_name).find_map(|asset| {
-            let shp = if assets.mod_selected() {
-                decode_ui_shp(asset.bytes).ok()?
+        let shp = ui_art_candidates(assets, shp_name).find_map(|asset| {
+            if assets.mod_selected() {
+                decode_ui_shp(asset.bytes).ok()
             } else {
-                ShpFile::from_bytes(asset.bytes).ok()?
-            };
-            Self::from_shp_on_device(device, queue, batch, &shp, &palette)
-        })?;
+                ShpFile::from_bytes(asset.bytes).ok()
+            }
+        });
+        let picture = find(
+            shp_name,
+            shp.as_ref().map(ArtShape::of_shp),
+            sizes,
+            false,
+            |name| {
+                ui_art_candidates(assets, name)
+                    .next()
+                    .map(|asset| asset.bytes)
+            },
+        )
+        .and_then(|found| found.game_frames());
+        let strip = match picture {
+            Some(frames) => Self::from_picture_on_device(device, queue, batch, &frames, None)?,
+            None => {
+                let palette = ui_art_candidates(assets, pal_name)
+                    .find_map(|asset| Palette::from_bytes(asset.bytes).ok())?;
+                Self::from_shp_on_device(device, queue, batch, shp.as_ref()?, &palette)?
+            }
+        };
         log::info!(
             "{shp_name} strip in {pal_name}: {}x{}, {} frames",
             strip.atlas_w,
@@ -222,21 +291,37 @@ impl CenteredShapeStrip {
 
     /// [`Self::from_assets_on_device`] for a parsed SHP and an already
     /// built palette, such as a House's ColorScheme Convert.
-    pub(crate) fn from_shp_on_device(
+    pub fn from_shp_on_device(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &BatchRenderer,
         shp: &ShpFile,
         palette: &Palette,
     ) -> Option<Self> {
-        let atlas_w: u32 = shp
-            .frames
+        Self::from_shp_frames_on_device(device, queue, batch, shp, 0..shp.frames.len(), palette)
+    }
+
+    /// [`Self::from_shp_on_device`] for some of the SHP's frames, which the
+    /// strip numbers from 0. The frames lie side by side in one texture, so a
+    /// long animation can pass the device's `max_texture_dimension_2d` (8192
+    /// on many phones and integrated chips) where the frame to draw fits.
+    /// `None` when they don't fit or the SHP has no such frames; an empty
+    /// frame draws nothing.
+    pub fn from_shp_frames_on_device(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        shp: &ShpFile,
+        range: std::ops::Range<usize>,
+        palette: &Palette,
+    ) -> Option<Self> {
+        let shp_frames = shp.frames.get(range.clone())?;
+        let atlas_w: u32 = shp_frames
             .iter()
             .map(|f| u32::from(f.frame_width))
             .sum::<u32>()
             .max(1);
-        let atlas_h: u32 = shp
-            .frames
+        let atlas_h: u32 = shp_frames
             .iter()
             .map(|f| u32::from(f.frame_height))
             .max()
@@ -250,9 +335,9 @@ impl CenteredShapeStrip {
         // resolver. Raw-color icon consumers keep their default PaletteLight;
         // placement supplies its native plain Convert instead.
         let mut indices = vec![0u8; (atlas_w * atlas_h) as usize];
-        let mut frames = Vec::with_capacity(shp.frames.len());
+        let mut frames = Vec::with_capacity(shp_frames.len());
         let mut x = 0;
-        for (frame_index, frame) in shp.frames.iter().enumerate() {
+        for (frame_index, frame) in range.zip(shp_frames) {
             let (w, h) = (u32::from(frame.frame_width), u32::from(frame.frame_height));
             let frame_rgba = shp.frame_to_rgba(frame_index, palette).ok()?;
             let row = w as usize;
@@ -276,6 +361,7 @@ impl CenteredShapeStrip {
             x += w;
         }
         Some(Self {
+            native_sheet: true,
             texture: batch.create_texture_on_device(
                 device,
                 queue,
@@ -291,6 +377,86 @@ impl CenteredShapeStrip {
             frames,
         })
     }
+
+    /// VERA-only, experimental (docs/en/picture-model-art.md):
+    /// [`Self::from_shp_on_device`] for a declared picture's frames,
+    /// house-colour pixels in `ramp`. Each frame is its drawn rectangle at the
+    /// origin a stored SHP frame has, centred by the `PictureSize=` canvas; an
+    /// empty frame draws nothing, as an SHP's. The strip is one picture page
+    /// (`picture_atlas::PicturePage`) at the picture's own resolution with its
+    /// mip levels, sampled at the level the camera needs, frames side by side
+    /// with empty game pixels between them so no level's filtering crosses
+    /// from one to the next. The Phobos placement preview and the interface
+    /// pictures call it.
+    pub fn from_picture_on_device(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        picture: &crate::render::picture_atlas::GamePictureFrames,
+        ramp: Option<&[crate::assets::pal_file::Color; crate::render::picture_atlas::RAMP_SIZE]>,
+    ) -> Option<Self> {
+        use crate::render::picture_atlas::{HouseColor, PageSprite, PicturePage};
+        let house = ramp.map_or(HouseColor::Own, HouseColor::Baked);
+        // The strip is small: its frames at the picture's own resolution
+        // are streamed once and kept.
+        let sprites: Vec<Option<PageSprite>> = picture.hd_page_sprites(house);
+        // Every frame of one picture has its page scale.
+        let scale = sprites
+            .iter()
+            .flatten()
+            .map(|sprite| sprite.scale)
+            .next()
+            .unwrap_or(1);
+        let gap = 1 << crate::render::picture_atlas::ZOOM_OUT_LEVELS;
+        let word = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
+        let [canvas_w, canvas_h] = picture.canvas;
+        let mut frames = Vec::with_capacity(sprites.len());
+        let mut placed: Vec<(&PageSprite, [u32; 2])> = Vec::new();
+        let mut x = gap;
+        for sprite in &sprites {
+            let Some(sprite) = sprite else {
+                frames.push(CenteredShapeFrame {
+                    x,
+                    w: 0,
+                    h: 0,
+                    offset: (0, 0),
+                    raw_offset: (0, 0),
+                });
+                continue;
+            };
+            let [w, h] = sprite.size;
+            placed.push((sprite, [x, 0]));
+            let [left, top] = sprite.origin.map(word);
+            frames.push(CenteredShapeFrame {
+                x,
+                w,
+                h,
+                offset: (left - word(canvas_w / 2), top - word(canvas_h / 2)),
+                raw_offset: (left, top),
+            });
+            x += w + gap;
+        }
+        // Frames sit on the page's top row: below them, the gap.
+        let height = sprites
+            .iter()
+            .flatten()
+            .map(|sprite| sprite.size[1])
+            .max()
+            .unwrap_or(0);
+        let max_side = device.limits().max_texture_dimension_2d;
+        let page = PicturePage::compose(scale, [x, height + gap], max_side, &placed);
+        let [atlas_w, atlas_h] = page.uv_extent();
+        Some(Self {
+            native_sheet: false,
+            texture: crate::render::picture_zoom::page_texture(device, queue, batch, &page),
+            atlas_w,
+            atlas_h,
+            shape_w: canvas_w,
+            shape_h: canvas_h,
+            frames,
+        })
+    }
+
     /// The PLACE instances of [`placement_cell_draws`], in its order.
     pub fn build_building_preview(
         &self,
@@ -304,11 +470,19 @@ impl CenteredShapeStrip {
     }
 }
 
-/// One PLACE.SHP draw of `Tactical6D5030`: the cell and its frame.
+/// Alpha for one placement cell: wall auto-fill connectors stay at fixed 75%
+/// translucency (25% source) even when a Phobos translucent grid dims cursor cells.
+pub(crate) const fn placement_cell_alpha(autofill: bool, grid_alpha: f32) -> f32 {
+    if autofill { 0.25 } else { grid_alpha }
+}
+
+/// One PLACE.SHP draw of building/wall placement: the cell, its frame, and
+/// whether it is a translucent wall auto-fill connector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlacementCellDraw {
     pub cell: BuildingPlacementCell,
     pub frame: usize,
+    pub autofill: bool,
 }
 
 /// `BuildingPlacement_OverlayRenderer @ 0x006D5030`'s PLACE cells in draw
@@ -351,10 +525,12 @@ pub fn placement_cell_draws(
         for cell in x_outer(&current.cells) {
             let marked = pending.iter().any(|mark| mark.coord == cell.coord);
             let frame = if marked { 1 } else { admission_frame(cell) };
-            draws.push(PlacementCellDraw { cell, frame });
+            draws.push(PlacementCellDraw {
+                cell,
+                frame,
+                autofill: false,
+            });
         }
-        // Preserve existing wall auto-fill admission and order; blocked-wall
-        // suppression remains an explicit separate residual.
         draws.extend(
             current
                 .wall_autofill_cells
@@ -362,30 +538,39 @@ pub fn placement_cell_draws(
                 .map(|&cell| PlacementCellDraw {
                     cell,
                     frame: admission_frame(cell),
+                    autofill: true,
                 }),
         );
     }
-    draws.extend(
-        x_outer(pending)
-            .into_iter()
-            .map(|cell| PlacementCellDraw { cell, frame: 1 }),
-    );
+    draws.extend(x_outer(pending).into_iter().map(|cell| PlacementCellDraw {
+        cell,
+        frame: 1,
+        autofill: false,
+    }));
     draws
 }
 
 impl SelectionOverlay {
     /// Create a new SelectionOverlay with procedurally-generated textures.
     /// If `assets` is provided, loads pips.shp for authentic RA2 health bar rendering.
-    pub fn new(gpu: &GpuContext, batch: &BatchRenderer, assets: Option<&AssetManager>) -> Self {
-        Self::new_on_device(&gpu.device, &gpu.queue, batch, assets)
+    /// `sizes` gives the interface pictures' `PictureSize=`
+    /// (`render::interface_picture`).
+    pub fn new(
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        assets: Option<&AssetManager>,
+        sizes: PictureSizes<'_>,
+    ) -> Self {
+        Self::new_on_device(gpu.device(), gpu.queue(), batch, assets, sizes)
     }
 
     /// The same resource construction for windowed rendering and GPU checks.
-    pub(crate) fn new_on_device(
+    pub fn new_on_device(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &BatchRenderer,
         assets: Option<&AssetManager>,
+        sizes: PictureSizes<'_>,
     ) -> Self {
         let drag_texture: BatchTexture = batch.create_texture_on_device(
             device,
@@ -404,6 +589,7 @@ impl SelectionOverlay {
                 queue,
                 batch,
                 assets,
+                sizes,
                 "place.shp",
                 "palette.pal",
             )
@@ -441,6 +627,7 @@ impl SelectionOverlay {
                 queue,
                 batch,
                 assets,
+                sizes,
                 "pipbrd.shp",
                 "palette.pal",
             )
@@ -455,6 +642,7 @@ impl SelectionOverlay {
                 queue,
                 batch,
                 assets,
+                sizes,
                 "pips2.shp",
                 "palette.pal",
             )
@@ -469,6 +657,7 @@ impl SelectionOverlay {
                 queue,
                 batch,
                 assets,
+                sizes,
                 "talkbubl.shp",
                 "palette.pal",
             )
@@ -479,6 +668,7 @@ impl SelectionOverlay {
                 queue,
                 batch,
                 assets,
+                sizes,
                 "bombcurs.shp",
                 "mousepal.pal",
             )
@@ -492,6 +682,7 @@ impl SelectionOverlay {
                 queue,
                 batch,
                 assets,
+                sizes,
                 "wrench.shp",
                 "mousepal.pal",
             )
@@ -504,6 +695,7 @@ impl SelectionOverlay {
                 queue,
                 batch,
                 assets,
+                sizes,
                 "poweroff.shp",
                 "mousepal.pal",
             )
@@ -517,6 +709,7 @@ impl SelectionOverlay {
                 queue,
                 batch,
                 assets,
+                sizes,
                 "pips.shp",
                 "palette.pal",
             )
@@ -535,10 +728,12 @@ impl SelectionOverlay {
             repair_wrench,
             power_off,
             pips,
-            #[cfg(feature = "phobos")]
             digital_shapes: Vec::new(),
-            insignia_shapes: std::collections::HashMap::new(),
-            ares_bomb_images: std::collections::HashMap::new(),
+            insignia_shapes: NamedStrips::default(),
+            ares_bomb_images: NamedStrips::default(),
+            shield_backgrounds: NamedStrips::default(),
+            health_text_shapes: NamedStrips::default(),
+            building_range_shapes: NamedStrips::default(),
         }
     }
 
@@ -547,7 +742,7 @@ impl SelectionOverlay {
     /// and keeps the pointer; TechnoClass_DrawExtras_IvanBombImage
     /// (10056CC0, hook 0x6F523C) draws it through BOMBCURS's MOUSEPAL convert.
     /// The match loader calls it when the Rules were read the Ares way.
-    pub(crate) fn load_ares_bomb_images(
+    pub fn load_ares_bomb_images(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -571,6 +766,7 @@ impl SelectionOverlay {
                 queue,
                 batch,
                 assets,
+                PictureSizes::Art(rules.art()),
                 &name.to_ascii_lowercase(),
                 "mousepal.pal",
             ) {
@@ -580,67 +776,124 @@ impl SelectionOverlay {
     }
 
     /// The bomb image for a carrier whose `IvanBomb.Image` candidates are
-    /// `names`: the last that loaded, else BOMBCURS.SHP. Runs in every game:
-    /// the caller passes no names unless the Rules were read the Ares way.
-    pub(crate) fn bomb_image(&self, names: &[String]) -> Option<&CenteredShapeStrip> {
-        if let Some(strip) = names
+    /// `names`: the last that loaded (its index, for [`Self::bomb_strip`]),
+    /// else BOMBCURS.SHP (None). Runs in every game: the caller passes no
+    /// names unless the Rules were read the Ares way.
+    pub fn bomb_image(&self, names: &[String]) -> Option<(Option<usize>, &CenteredShapeStrip)> {
+        let image = names
             .iter()
             .rev()
-            .find_map(|name| self.ares_bomb_images.get(name))
-        {
-            return Some(strip);
+            .find_map(|name| self.ares_bomb_images.index(name));
+        Some((image, self.bomb_strip(image)?))
+    }
+
+    /// The strip a bomb clock was cut from: an `IvanBomb.Image`
+    /// ([`Self::bomb_image`]'s index), else BOMBCURS.SHP.
+    pub fn bomb_strip(&self, image: Option<usize>) -> Option<&CenteredShapeStrip> {
+        match image {
+            Some(index) => self.ares_bomb_images.strips.get(index),
+            None => self.bomb_clock(),
         }
-        self.bomb_clock()
     }
 
     /// Load each `[DigitalDisplayTypes]` entry's `Shape=`/`Palette=` once per
     /// match, matching `DigitalDisplayTypeClass`'s retained `SHPStruct*`.
-    #[cfg(feature = "phobos")]
-    pub(crate) fn load_digital_display_shapes(
+    pub fn load_digital_display_shapes(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &BatchRenderer,
         assets: &AssetManager,
         types: &[crate::rules::digital_display::DigitalDisplayType],
+        sizes: PictureSizes<'_>,
     ) {
         self.digital_shapes = types
             .iter()
             .map(|entry| {
+                let mut candidates: Vec<&str> = entry
+                    .shape_history
+                    .iter()
+                    .rev()
+                    .map(String::as_str)
+                    .collect();
                 let shape = entry.shape.as_deref()?;
+                if candidates.first().copied() != Some(shape) {
+                    candidates.insert(0, shape);
+                }
                 let palette = digital_display_palette(assets, entry.palette_name());
                 if palette != entry.palette_name() {
                     log::warn!(
-                        "Phobos DigitalDisplay {}: cannot load {}; drawing {shape} in {palette}",
+                        "Phobos DigitalDisplay {}: cannot load {}; drawing Shape in {palette}",
                         entry.name,
                         entry.palette_name()
                     );
                 }
-                let strip = CenteredShapeStrip::from_assets_on_device(
-                    device, queue, batch, assets, shape, palette,
-                );
-                if strip.is_none() {
+                // Phobos keeps the previously loaded `SHPStruct*` when a later
+                // `Shape=` cannot load. Try the newest name first and retain the
+                // first successful image, exactly like that pointer.
+                let mut loaded = None;
+                for shape in candidates {
+                    if let Some(strip) = CenteredShapeStrip::from_assets_on_device(
+                        device, queue, batch, assets, sizes, shape, palette,
+                    ) {
+                        loaded = Some(strip);
+                        break;
+                    }
                     log::warn!(
-                        "Phobos DigitalDisplay {}: cannot load {shape} / {palette}; using text",
+                        "Phobos DigitalDisplay {}: cannot load {shape} / {palette}; trying an earlier Shape",
                         entry.name
                     );
                 }
-                strip
+                if loaded.is_none() {
+                    log::warn!(
+                        "Phobos DigitalDisplay {}: no Shape candidate loaded; using text",
+                        entry.name
+                    );
+                }
+                loaded
             })
             .collect();
     }
 
     /// One catalog entry's custom SHP, when loaded.
-    #[cfg(feature = "phobos")]
-    pub(crate) fn digital_shape(&self, index: usize) -> Option<&CenteredShapeStrip> {
+    pub fn digital_shape(&self, index: usize) -> Option<&CenteredShapeStrip> {
         self.digital_shapes.get(index)?.as_ref()
+    }
+
+    /// Custom insignia SHP names to load for this Rules set: Phobos's
+    /// `DrawInsignia` replaces the rank leaf when Phobos plays, otherwise
+    /// Ares's rank leaf uses its own insignia whenever Ares plays.
+    fn insignia_shape_names(
+        rules: &crate::rules::ruleset::RuleSet,
+    ) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        if rules.phobos() {
+            for object in rules.all_objects() {
+                let insignia = &object.phobos_insignia;
+                for variant in std::iter::once(&insignia.base)
+                    .chain(insignia.weapons.iter())
+                    .chain(insignia.passengers.iter())
+                {
+                    names.extend(variant.images.iter().flatten().cloned());
+                }
+            }
+            for entry in rules.insignia_types().entries() {
+                names.extend(entry.images.iter().flatten().cloned());
+            }
+        } else if rules.ares() {
+            // Ares's own draw runs only without Phobos's DrawInsignia.
+            for object in rules.all_objects() {
+                names.extend(object.ares_insignia.images.iter().flatten().cloned());
+            }
+        }
+        names
     }
 
     /// Load every TechnoType/`[InsigniaTypes]` insignia SHP once per match.
     /// Ares and Phobos load each `Promotable<SHPStruct*>` through the SHP
     /// reader, draw it with `PALETTE.PAL` (Ares 1004E1FD's 0x87F6C4) and
     /// retain the pointer for the match.
-    pub(crate) fn load_insignia_shapes(
+    pub fn load_insignia_shapes(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -648,33 +901,13 @@ impl SelectionOverlay {
         assets: &AssetManager,
         rules: &crate::rules::ruleset::RuleSet,
     ) {
-        let mut names = std::collections::BTreeSet::new();
-        #[cfg(feature = "phobos")]
-        for object in rules.all_objects() {
-            let insignia = &object.phobos_insignia;
-            for variant in std::iter::once(&insignia.base)
-                .chain(insignia.weapons.iter())
-                .chain(insignia.passengers.iter())
-            {
-                names.extend(variant.images.iter().flatten().cloned());
-            }
-        }
-        #[cfg(feature = "phobos")]
-        for entry in rules.insignia_types().entries() {
-            names.extend(entry.images.iter().flatten().cloned());
-        }
-        // Ares's own draw runs only without Phobos's DrawInsignia, and its
-        // keys are read only the Ares way.
-        #[cfg(not(feature = "phobos"))]
-        for object in rules.all_objects().filter(|_| rules.ares_form()) {
-            names.extend(object.ares_insignia.images.iter().flatten().cloned());
-        }
-        for name in names {
+        for name in Self::insignia_shape_names(rules) {
             let strip = CenteredShapeStrip::from_assets_on_device(
                 device,
                 queue,
                 batch,
                 assets,
+                PictureSizes::Art(rules.art()),
                 &name,
                 "palette.pal",
             );
@@ -688,12 +921,114 @@ impl SelectionOverlay {
     }
 
     /// One custom insignia SHP by normalized file name, when loaded.
-    pub(crate) fn insignia_shape(&self, name: &str) -> Option<&CenteredShapeStrip> {
+    pub fn insignia_shape(&self, name: &str) -> Option<&CenteredShapeStrip> {
         self.insignia_shapes.get(name)
     }
 
+    /// Load every Kratos `HealthText` custom SHP (`UseSHP=yes`) named by the
+    /// rules, once per match. Kratos `PrintTextManager` uses PALETTE.PAL
+    /// (`PALETTE_PAL`), the same palette as the stock pips.
+    pub fn load_health_text_shapes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        assets: &AssetManager,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) {
+        if !rules.kratos() {
+            return;
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for object in rules.all_objects() {
+            for state in object.kratos_health_text().states.iter() {
+                if state.use_shp && !state.shp.eq_ignore_ascii_case("none") {
+                    names.insert(state.shp.clone());
+                }
+            }
+        }
+        for warhead in rules.warheads_iter() {
+            let mut damage_names = Vec::new();
+            warhead
+                .kratos_damage_text()
+                .referenced_shp_names(&mut damage_names);
+            names.extend(damage_names);
+        }
+        for name in names {
+            let strip = CenteredShapeStrip::from_assets_on_device(
+                device,
+                queue,
+                batch,
+                assets,
+                PictureSizes::Art(rules.art()),
+                &name,
+                "palette.pal",
+            );
+            if strip.is_none() {
+                log::warn!("HealthText/DamageText: cannot load {name}");
+            }
+            if let Some(strip) = strip {
+                self.health_text_shapes.insert(name, strip);
+            }
+        }
+    }
+
+    /// One Kratos `HealthText` custom SHP by normalised file name, when loaded.
+    pub fn health_text_shape(&self, name: &str) -> Option<&CenteredShapeStrip> {
+        self.health_text_shapes.get(name)
+    }
+
+    /// One Kratos `DamageText` custom SHP by normalised file name, when loaded.
+    pub fn damage_text_shape(&self, name: &str) -> Option<&CenteredShapeStrip> {
+        self.health_text_shapes.get(name)
+    }
+
+    /// Load every Kratos `BuildingRange.Mode=SHP` file named by building
+    /// rules, once per match. Kratos `FileSystem::PALETTE_PAL` is used for
+    /// `DrawSHP`, the same palette as the stock pips.
+    pub fn load_building_range_shapes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        assets: &AssetManager,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) {
+        if !rules.kratos() {
+            return;
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for object in rules.all_objects() {
+            if let Some(name) = object.kratos_building_range().effective_shp_file() {
+                names.insert(name.to_owned());
+            }
+        }
+        for name in names {
+            let strip = CenteredShapeStrip::from_assets_on_device(
+                device,
+                queue,
+                batch,
+                assets,
+                PictureSizes::Art(rules.art()),
+                &name,
+                "palette.pal",
+            );
+            if strip.is_none() {
+                log::warn!("BuildingRange: cannot load {name}");
+            }
+            if let Some(strip) = strip {
+                self.building_range_shapes.insert(name, strip);
+            }
+        }
+    }
+
+    /// One Kratos `BuildingRange` SHP by normalised file name, when loaded.
+    pub fn building_range_shape(&self, name: &str) -> Option<&CenteredShapeStrip> {
+        self.building_range_shapes.get(name)
+    }
+
     /// The Crazy Ivan bomb clock art (BOMBCURS.SHP), when the assets have it.
-    pub(crate) fn talk_bubble(&self) -> Option<&CenteredShapeStrip> {
+    pub fn talk_bubble(&self) -> Option<&CenteredShapeStrip> {
         self.talk_bubble.as_ref()
     }
 
@@ -719,6 +1054,53 @@ impl SelectionOverlay {
     /// Physical PIPBRD.SHP selected-background frames 0/1.
     pub fn pipbrd(&self) -> Option<&CenteredShapeStrip> {
         self.pipbrd.as_ref()
+    }
+
+    /// Load the custom shield-board SHPs named by `[ShieldTypes]` entries and
+    /// `[AudioVisual] Pips.Shield.Background`, once per match. A type without
+    /// `Pips.Background` falls back to the global name. The names are Phobos
+    /// inputs, so a game with Phobos off loads none of them.
+    pub fn load_shield_backgrounds(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        assets: &AssetManager,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) {
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(name) = rules.shield_globals().pips_background() {
+            names.insert(name.to_owned());
+        }
+        for name in rules.shield_type_names() {
+            if let Some(ty) = rules.shield_type(name)
+                && let Some(background) = ty.pips_background()
+            {
+                names.insert(background.to_owned());
+            }
+        }
+        for name in names {
+            let strip = CenteredShapeStrip::from_assets_on_device(
+                device,
+                queue,
+                batch,
+                assets,
+                PictureSizes::Art(rules.art()),
+                &name,
+                "palette.pal",
+            );
+            if strip.is_none() {
+                log::warn!("shield background: cannot load {name}");
+            }
+            if let Some(strip) = strip {
+                self.shield_backgrounds.insert(name, strip);
+            }
+        }
+    }
+
+    /// One custom shield-board SHP by file name, when loaded.
+    pub fn shield_background(&self, name: &str) -> Option<&CenteredShapeStrip> {
+        self.shield_backgrounds.get(name)
     }
 
     /// VERA formation line: one round dot per unit at the given world-pixel
@@ -752,76 +1134,32 @@ impl SelectionOverlay {
         instances
     }
 
-    /// Build sprite instances for the selection drag rectangle outline.
-    ///
-    /// Returns 4 thin line instances forming the rectangle. Positions are in
-    /// screen-space with camera offset added (the shader subtracts camera_pos).
-    pub fn build_drag_rect(
-        &self,
-        selection: &SelectionState,
+    /// Four edges in world pixels. The sprite pass subtracts the camera.
+    pub fn drag_edges(
+        (left, top, right, bottom): (f32, f32, f32, f32),
         camera_x: f32,
         camera_y: f32,
-    ) -> Vec<SpriteInstance> {
-        let (min_x, min_y, max_x, max_y) = match selection.drag_rect() {
-            Some(r) => r,
-            None => return Vec::new(),
-        };
-
-        let rect_w: f32 = max_x - min_x;
-        let rect_h: f32 = max_y - min_y;
-        let t: f32 = DRAG_RECT_THICKNESS;
-
-        // Offset by camera so screen-space coords survive the shader's
-        // camera_pos subtraction.
-        let ox: f32 = camera_x;
-        let oy: f32 = camera_y;
-
-        vec![
-            // Top edge.
-            SpriteInstance {
-                position: [ox + min_x, oy + min_y],
-                size: [rect_w, t],
-                uv_origin: [0.0, 0.0],
-                uv_size: [1.0, 1.0],
-                depth: DRAG_RECT_DEPTH,
-                tint: [1.0, 1.0, 1.0],
-                alpha: 1.0,
-                ..Default::default()
-            },
-            // Bottom edge.
-            SpriteInstance {
-                position: [ox + min_x, oy + max_y - t],
-                size: [rect_w, t],
-                uv_origin: [0.0, 0.0],
-                uv_size: [1.0, 1.0],
-                depth: DRAG_RECT_DEPTH,
-                tint: [1.0, 1.0, 1.0],
-                alpha: 1.0,
-                ..Default::default()
-            },
-            // Left edge.
-            SpriteInstance {
-                position: [ox + min_x, oy + min_y],
-                size: [t, rect_h],
-                uv_origin: [0.0, 0.0],
-                uv_size: [1.0, 1.0],
-                depth: DRAG_RECT_DEPTH,
-                tint: [1.0, 1.0, 1.0],
-                alpha: 1.0,
-                ..Default::default()
-            },
-            // Right edge.
-            SpriteInstance {
-                position: [ox + max_x - t, oy + min_y],
-                size: [t, rect_h],
-                uv_origin: [0.0, 0.0],
-                uv_size: [1.0, 1.0],
-                depth: DRAG_RECT_DEPTH,
-                tint: [1.0, 1.0, 1.0],
-                alpha: 1.0,
-                ..Default::default()
-            },
+    ) -> [SpriteInstance; 4] {
+        let w = right - left;
+        let h = bottom - top;
+        let t = DRAG_RECT_THICKNESS;
+        let x = camera_x + left;
+        let y = camera_y + top;
+        [
+            ([x, y], [w, t]),
+            ([x, camera_y + bottom - t], [w, t]),
+            ([x, y], [t, h]),
+            ([camera_x + right - t, y], [t, h]),
         ]
+        .map(|(position, size)| SpriteInstance {
+            position,
+            size,
+            uv_size: [1.0; 2],
+            depth: DRAG_RECT_DEPTH,
+            tint: [1.0; 3],
+            alpha: 1.0,
+            ..Default::default()
+        })
     }
 
     /// Get the drag rect texture for drawing the selection box.
@@ -924,7 +1262,6 @@ fn generate_diamond_cell(color: [u8; 4]) -> Vec<u8> {
 /// (`src/New/Type/DigitalDisplayTypeClass.cpp:262, 275`), so the Shape still
 /// draws, in `PALETTE.PAL`. Residual: the reader's `~~~` theater suffix
 /// (`ApplyTheaterSuffixToString`) is not applied to the name.
-#[cfg(feature = "phobos")]
 fn digital_display_palette<'a>(assets: &AssetManager, name: &'a str) -> &'a str {
     use crate::render::shell_ui_style_assets::ui_art_candidates;
     if ui_art_candidates(assets, name).any(|asset| Palette::from_bytes(asset.bytes).is_ok()) {
@@ -938,7 +1275,35 @@ fn digital_display_palette<'a>(assets: &AssetManager, name: &'a str) -> &'a str 
 mod tests {
     use super::*;
 
-    #[cfg(feature = "phobos")]
+    #[test]
+    fn ares_insignia_shapes_load_for_a_stock_way_key_only_ares_game() {
+        let rules = |text: &str| {
+            let ini = crate::rules::ini_parser::IniFile::from_str(text);
+            crate::rules::ruleset::RuleSet::from_ini(&ini).expect("insignia rules")
+        };
+        let text = "[VehicleTypes]\n0=HERO\n[HERO]\n\
+                    Insignia.Rookie=herostcr\nInsignia.Veteran=herostbr\nInsignia.Elite=herostar\n";
+        let shared = rules(text);
+        assert!(!shared.reads_ares_way());
+        assert!(!shared.ares());
+        assert!(
+            SelectionOverlay::insignia_shape_names(&shared).is_empty(),
+            "shared keys alone load no Ares insignia"
+        );
+
+        let key_only = rules(&format!("[General]\nEnemyInsignia=no\n{text}"));
+        assert!(!key_only.reads_ares_way());
+        assert!(key_only.ares());
+        let names = SelectionOverlay::insignia_shape_names(&key_only);
+        assert!(names.contains("herostcr.shp"));
+        assert!(names.contains("herostbr.shp"));
+        assert!(names.contains("herostar.shp"));
+
+        let off = rules(&format!("[General]\nEnemyInsignia=no\nAres=no\n{text}"));
+        assert!(!off.ares());
+        assert!(SelectionOverlay::insignia_shape_names(&off).is_empty());
+    }
+
     #[test]
     fn a_digital_display_palette_that_does_not_load_draws_in_palette_pal() {
         let root = crate::map::source::test_support::TestDirectory::new("digital-display-palette");
@@ -951,6 +1316,65 @@ mod tests {
             "palette.pal"
         );
         assert_eq!(digital_display_palette(&assets, "digits.pal"), "digits.pal");
+    }
+
+    /// 100x60 frames, each one pixel further right on a 1000x80 canvas. The
+    /// second is empty.
+    fn wide_shape(count: u16) -> ShpFile {
+        ShpFile {
+            width: 1000,
+            height: 80,
+            frames: (0..count)
+                .map(|index| {
+                    let [w, h] = if index == 1 { [0, 0] } else { [100, 60] };
+                    crate::assets::shp_file::ShpFrame {
+                        frame_x: index,
+                        frame_y: 5,
+                        frame_width: w,
+                        frame_height: h,
+                        format: 0,
+                        radar_color: [0; 3],
+                        pixels: vec![1; usize::from(w * h)],
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn one_frame_draws_as_in_its_strip_and_needs_no_room_for_the_others() {
+        let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(&gpu.device, &gpu.queue, format);
+        let palette = Palette::from_bytes(&[0; 768]).unwrap();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let frames = |shp: &ShpFile, range| {
+            CenteredShapeStrip::from_shp_frames_on_device(
+                device, queue, &batch, shp, range, &palette,
+            )
+        };
+        let placed = |strip: &CenteredShapeStrip, frame| {
+            strip
+                .instance(frame, (400.0, 300.0), 0.0)
+                .map(|instance| (instance.position, instance.size))
+        };
+
+        let shape = wide_shape(4);
+        let strip = frames(&shape, 0..4).unwrap();
+        for frame in 0..4 {
+            let single = frames(&shape, frame..frame + 1).unwrap();
+            assert_eq!(placed(&single, 0), placed(&strip, frame), "{frame}");
+            assert_eq!(placed(&single, 0).is_none(), frame == 1, "{frame}");
+        }
+        assert!(frames(&shape, 4..5).is_none(), "no such frame");
+        assert_eq!(frames(&wide_shape(0), 0..0).unwrap().frame_count(), 0);
+
+        // Side by side the frames pass the device's texture limit.
+        let count = device.limits().max_texture_dimension_2d as usize / 100 + 2;
+        let shape = wide_shape(count as u16);
+        assert!(frames(&shape, 0..count).is_none());
+        assert_eq!(frames(&shape, 40..41).unwrap().frame_count(), 1);
     }
 
     fn grid(cells: &[(u16, u16, bool)]) -> BuildingPlacementPreview {
@@ -1006,6 +1430,55 @@ mod tests {
             drawn(&placement_cell_draws(None, Some(&pending), false)),
             vec![((12, 10), 1)]
         );
+    }
+
+    #[test]
+    fn wall_autofill_cells_are_tagged_translucent_while_cursor_stays_opaque() {
+        let mut current = grid(&[(10, 10, true)]);
+        current.wall_autofill_cells = vec![
+            BuildingPlacementCell {
+                coord: (11, 10),
+                valid: true,
+                level: 0,
+                slope: 0,
+            },
+            BuildingPlacementCell {
+                coord: (12, 10),
+                valid: true,
+                level: 0,
+                slope: 0,
+            },
+        ];
+        let draws = placement_cell_draws(Some(&current), None, true);
+        assert_eq!(draws.len(), 3);
+        assert!(!draws[0].autofill);
+        assert!(draws[1].autofill);
+        assert!(draws[2].autofill);
+        assert_eq!(placement_cell_alpha(draws[0].autofill, 1.0), 1.0);
+        assert_eq!(placement_cell_alpha(draws[1].autofill, 1.0), 0.25);
+        assert_eq!(placement_cell_alpha(draws[0].autofill, 0.5), 0.5);
+        assert_eq!(placement_cell_alpha(draws[1].autofill, 0.5), 0.25);
+    }
+
+    #[test]
+    fn drag_edges_cover_the_same_pixels_as_the_pointer_rectangle() {
+        let edges = SelectionOverlay::drag_edges((10., 4., 30., 10.), -7.5, 6.25);
+        assert_eq!(
+            edges.map(|e| (e.position, e.size)),
+            [
+                ([2.5, 10.25], [20., 1.]),
+                ([2.5, 15.25], [20., 1.]),
+                ([2.5, 10.25], [1., 6.]),
+                ([21.5, 10.25], [1., 6.]),
+            ]
+        );
+        for edge in edges {
+            assert_eq!(edge.uv_origin, [0.; 2]);
+            assert_eq!(edge.uv_size, [1.; 2]);
+            assert_eq!(edge.depth, DRAG_RECT_DEPTH);
+            assert_eq!(edge.tint, [1.; 3]);
+            assert_eq!(edge.alpha, 1.);
+        }
     }
 
     #[test]

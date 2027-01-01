@@ -3,7 +3,9 @@
 //! animation construction or ChangeOwner side effects. See its meta sidecar.
 
 use super::*;
+use crate::map::entities::EntityCategory;
 use crate::rules::{art_data::ArtRegistry, ini_parser::IniFile};
+use crate::sim::building_art::set_building_anim_slot;
 use crate::sim::house_state::HouseState;
 use crate::sim::world::ObjectAiCtx;
 use serde_json::Value;
@@ -117,7 +119,6 @@ fn fixture(input: &Value) -> (Simulation, RuleSet, u64, Vec<InternedId>) {
         GameEntity::test_default_of_category(id, "B", "", 10, 11, EntityCategory::Structure);
     building.set_type_ref_for_test(sim.interner.intern("B"));
     building.set_owner_for_test(houses[input["current_owner"].as_u64().unwrap() as usize]);
-    building.health.set_for_test(100);
     building.building_art.set_actually_placed_for_test(true);
     building.mission_leaf =
         crate::sim::mission::leaf::MissionLeafState::for_entity_category(EntityCategory::Structure);
@@ -138,7 +139,6 @@ fn fixture(input: &Value) -> (Simulation, RuleSet, u64, Vec<InternedId>) {
         passenger.set_type_ref_for_test(sim.interner.intern("E1"));
         passenger.set_owner_for_test(houses[owner.as_u64().unwrap() as usize]);
         passenger.set_passenger_role_for_test(PassengerRole::inside_for_test(id, false));
-        passenger.lifecycle.set_in_limbo_for_test(true);
         passenger.locomotor = Some(
             crate::sim::movement::locomotor::LocomotorState::for_test_kind(
                 crate::rules::locomotor_type::LocomotorKind::Walk,
@@ -149,6 +149,12 @@ fn fixture(input: &Value) -> (Simulation, RuleSet, u64, Vec<InternedId>) {
             .occupants_mut()
             .add_for_test(passenger_id);
         sim.substrate.entities.insert(passenger);
+        sim.substrate
+            .entities
+            .status_mut_for_test(passenger_id)
+            .unwrap()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(true);
     }
     sim.substrate.entities.insert(building);
     assert!(matches!(
@@ -157,12 +163,41 @@ fn fixture(input: &Value) -> (Simulation, RuleSet, u64, Vec<InternedId>) {
     ));
     sim.substrate
         .entities
-        .get_mut(id)
+        .health_mut_for_test(id)
         .unwrap()
-        .health
         .set_for_test(integer(&input["current_hp"]));
-    sim.set_building_anim_slot(id, 3, false, false, 0, &rules)
-        .unwrap();
+    set_building_anim_slot(
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &mut sim.interner,
+        &sim.building_upgrade_art_names,
+        &mut sim.terrain_objects,
+        &sim.ore_growth_config,
+        &mut sim.ore_growth_state,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.fog,
+        &mut sim.lifecycle_test_events,
+        &mut sim.sound_events,
+        &mut sim.projectiles,
+        &mut sim.waves,
+        &mut sim.expiry_listeners,
+        &mut sim.map.resolved_terrain,
+        &sim.map.shared_cell_dummy,
+        &mut sim.map.overlay_grid,
+        &mut sim.map.smudge_grid,
+        &mut sim.dirty_cells,
+        &sim.power_states,
+        &mut sim.alpha_shapes,
+        id,
+        3,
+        false,
+        false,
+        0,
+        &rules,
+    )
+    .unwrap();
     sim.sound_events.clear_for_test();
     (sim, rules, id, houses)
 }
@@ -307,9 +342,9 @@ fn building_ai_caller_admission_matches_native_unwarped_gates() {
         let (mut sim, mut rules, id, _) = fixture(&fixture_input);
         sim.substrate
             .entities
-            .get_mut(id)
+            .status_mut_for_test(id)
             .unwrap()
-            .lifecycle
+            .lifecycle_mut_for_test()
             .set_object_alive_for_test(input["alive"].as_bool().unwrap());
         rules.general.condition_red = -1.0; // no ejection or death dependency
         let old_owner = sim.substrate.entities.get(id).unwrap().owner();
@@ -400,9 +435,38 @@ fn zero_capacity_map_garrison_abandons_without_allocated_cargo() {
             .cargo()
             .is_none()
     );
-    let old_anim = sim
-        .set_building_anim_slot(id, 3, false, false, 0, &rules)
-        .unwrap();
+    let old_anim = set_building_anim_slot(
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &mut sim.interner,
+        &sim.building_upgrade_art_names,
+        &mut sim.terrain_objects,
+        &sim.ore_growth_config,
+        &mut sim.ore_growth_state,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.fog,
+        &mut sim.lifecycle_test_events,
+        &mut sim.sound_events,
+        &mut sim.projectiles,
+        &mut sim.waves,
+        &mut sim.expiry_listeners,
+        &mut sim.map.resolved_terrain,
+        &sim.map.shared_cell_dummy,
+        &mut sim.map.overlay_grid,
+        &mut sim.map.smudge_grid,
+        &mut sim.dirty_cells,
+        &sim.power_states,
+        &mut sim.alpha_shapes,
+        id,
+        3,
+        false,
+        false,
+        0,
+        &rules,
+    )
+    .unwrap();
     sim.sound_events.clear_for_test();
     sim.object_ai_visit_one(id, Some(&rules), &mut ObjectAiCtx::default());
 

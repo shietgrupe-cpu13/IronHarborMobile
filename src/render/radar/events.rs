@@ -16,8 +16,8 @@
 use crate::util::time::{Duration, Instant};
 
 use crate::rules::radar_event_config::RadarEventConfig;
-use crate::sim::radar::RadarEventType;
-use crate::sim::snapshot::saved_local_view::{SavedRadarEvent, SavedRadarEvents};
+use crate::sim::radar_event_type::RadarEventType;
+use crate::sim::saved_local_view::{SavedRadarEvent, SavedRadarEvents};
 use crate::util::native_x87::{
     MaskedX87Chop53 as M, MaskedX87Ordering as Ordering, MaskedX87Value, NativeF32Bits,
     NativeF64Bits,
@@ -85,16 +85,15 @@ fn config_for(event_type: RadarEventType) -> RadarEventTypeConfig {
     RADAR_EVENT_TYPE_CONFIGS[event_type as usize]
 }
 
-/// `DrawRadarEvent @ 0x00660050` colour switch as `(bright, dim)`, dim being
-/// the bright colour with each channel halved. Every other type takes the
-/// default arm, whose all-zero colour skips the draw block: those events
-/// occupy the array and the review ring but never paint an outline.
+/// Retail radar-event outline colour pairs as `(bright, dim)`, with dim being
+/// the bright colour with each channel halved. Other event types leave no
+/// visible outline while still occupying the event list and review ring.
 fn outline_colors(event_type: RadarEventType) -> Option<([u8; 4], [u8; 4])> {
     match event_type {
         RadarEventType::Combat
         | RadarEventType::BaseUnderAttack
         | RadarEventType::HarvesterUnderAttack => {
-            Some(([255, 255, 255, 255], [128, 128, 128, 255]))
+            Some(([255, 0, 255, 255], [128, 0, 128, 255]))
         }
         RadarEventType::EnemyObjectSensed => Some(([0, 255, 255, 255], [0, 128, 128, 255])),
         RadarEventType::Noncombat
@@ -312,8 +311,10 @@ fn native_decelerated_rotation_speed(current: f32, base: NativeF32Bits) -> f32 {
 /// The live event array plus the independent eight-cell review ring from
 /// `InitRadarEvent @ 0x0065FB80`. The live array is intentionally uncapped.
 #[derive(Debug)]
-pub(crate) struct ClientRadarEvents {
+pub struct ClientRadarEvents {
     events: Vec<ClientRadarEvent>,
+    /// Erase visits since the last picture, including events with no draw colour.
+    erased_outlines: Vec<[(i32, i32); 4]>,
     cycle_cells: [Option<(u16, u16)>; CYCLE_RING_LEN],
     newest_ring_index: Option<usize>,
     cycle_index: Option<usize>,
@@ -326,6 +327,7 @@ impl Default for ClientRadarEvents {
     fn default() -> Self {
         Self {
             events: Vec::new(),
+            erased_outlines: Vec::new(),
             cycle_cells: [None; CYCLE_RING_LEN],
             newest_ring_index: None,
             cycle_index: None,
@@ -345,6 +347,7 @@ impl ClientRadarEvents {
     /// RadarEvents. A baseline scan must not manufacture new sightings.
     pub fn restart_tracker_baseline(&mut self) {
         self.suppress_until_baseline = true;
+        self.erased_outlines.clear();
     }
 
     /// Save6607D0 copies the live array in insertion order. Keep animation
@@ -376,7 +379,7 @@ impl ClientRadarEvents {
     /// Load660840 replaces the outgoing array without calling CreateRadarEvent
     /// or advancing it. PostLoad660C50 clears only the review ring. Validate
     /// before publication so a rejected save leaves the outgoing owner intact.
-    pub(crate) fn from_saved(saved: SavedRadarEvents) -> Result<Self, SavedRadarEventsError> {
+    pub fn from_saved(saved: SavedRadarEvents) -> Result<Self, SavedRadarEventsError> {
         let events = saved
             .events
             .into_iter()
@@ -512,7 +515,7 @@ impl ClientRadarEvents {
     /// (no resolved playfield) the event starts at its minimum radius.
     pub fn admit(
         &mut self,
-        request: crate::sim::radar::RadarEventRequest,
+        request: crate::sim::radar_state::RadarEventRequest,
         current_frame: u64,
         geometry: Option<((i32, i32), (i32, i32))>,
         config: &RadarEventConfig,
@@ -555,6 +558,11 @@ impl ClientRadarEvents {
             for frame in first..=current_frame {
                 for event in &mut self.events {
                     if event.created_frame <= frame {
+                        // 65FE3B erases before changing radius or rotation, including
+                        // the final tick which clears needs_draw.
+                        if event.needs_draw {
+                            self.erased_outlines.push(event.corners());
+                        }
                         event.tick(frame, config);
                     }
                 }
@@ -562,6 +570,10 @@ impl ClientRadarEvents {
             }
         }
         self.last_advanced_frame = Some(current_frame);
+    }
+
+    pub(super) fn take_erased_outlines(&mut self) -> Vec<[(i32, i32); 4]> {
+        std::mem::take(&mut self.erased_outlines)
     }
 
     /// The outlines' pixels on a `canvas`-sized surface, in draw order:
@@ -581,9 +593,18 @@ impl ClientRadarEvents {
                 continue;
             };
             let corners = event.corners();
-            let color = blend_color(dim, bright, event.fade);
+            let dx = (corners[0].0 - corners[1].0).abs();
+            let dy = (corners[0].1 - corners[1].1).abs();
+            let max_dist = dx.max(dy);
+            let mut gradient_step = if max_dist > 0 {
+                (event.radius * 2.0) * std::f32::consts::FRAC_1_SQRT_2 / max_dist as f32
+                    * event.fade_speed
+            } else {
+                0.0
+            };
+            let mut gradient_pos = event.fade;
             for edge in 0..4 {
-                draw_line(
+                draw_ping_pong_gradient_line(
                     canvas,
                     destination_offset.0,
                     destination_offset.1,
@@ -597,11 +618,29 @@ impl ClientRadarEvents {
                         corners[(edge + 1) % 4].0.wrapping_add(destination_offset.0),
                         corners[(edge + 1) % 4].1.wrapping_add(destination_offset.1),
                     ),
-                    color,
+                    bright,
+                    dim,
+                    &mut gradient_step,
+                    &mut gradient_pos,
                     &mut put,
                 );
             }
         }
+    }
+
+    /// The cell of the newest live base- or harvester-under-attack event:
+    /// what the browser touch HUD points to when it is off the screen.
+    pub fn newest_attack_cell(&self) -> Option<(u16, u16)> {
+        self.events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.event_type,
+                    RadarEventType::BaseUnderAttack | RadarEventType::HarvesterUnderAttack
+                )
+            })
+            .max_by_key(|event| event.created_frame)
+            .map(|event| event.source.cell)
     }
 
     pub fn cycle_cell(&mut self, now: Instant) -> Option<(u16, u16)> {
@@ -632,7 +671,7 @@ impl ClientRadarEvents {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum SavedRadarEventsError {
+pub enum SavedRadarEventsError {
     #[error("saved radar event {index} has a non-finite animation scalar")]
     NonFiniteAnimation { index: usize },
     #[error("save has no retained radar event array")]
@@ -642,8 +681,8 @@ pub(crate) enum SavedRadarEventsError {
 /// A live two-alert regression fixture built through the normal admission
 /// and animation owners. Native storage semantics come from Save6607D0 /
 /// Load660840; these Rust values are not native animation goldens.
-#[cfg(test)]
-pub(crate) fn saved_radar_fixture() -> SavedRadarEvents {
+#[cfg(any(test, feature = "test-support"))]
+pub fn saved_radar_fixture() -> SavedRadarEvents {
     let mut events = ClientRadarEvents::default();
     let config = RadarEventConfig::default();
     for (kind, cell, frame) in [
@@ -651,7 +690,7 @@ pub(crate) fn saved_radar_fixture() -> SavedRadarEvents {
         (RadarEventType::EnemyObjectSensed, (63, 18), 92),
     ] {
         assert!(events.admit(
-            crate::sim::radar::RadarEventRequest::new(kind, cell.0, cell.1),
+            crate::sim::radar_state::RadarEventRequest::new(kind, cell.0, cell.1),
             frame,
             Some(((74, 35), (140, 108))),
             &config,
@@ -662,17 +701,18 @@ pub(crate) fn saved_radar_fixture() -> SavedRadarEvents {
     events.saved()
 }
 
-fn blend_color(dim: [u8; 4], bright: [u8; 4], fade: f32) -> [u8; 4] {
-    let fade = fade.clamp(0.0, 1.0);
+fn blend_color(start: [u8; 4], end: [u8; 4], position: f32) -> [u8; 4] {
+    let t = position.clamp(0.0, 1.0);
     [
-        (dim[0] as f32 + (bright[0] as f32 - dim[0] as f32) * fade) as u8,
-        (dim[1] as f32 + (bright[1] as f32 - dim[1] as f32) * fade) as u8,
-        (dim[2] as f32 + (bright[2] as f32 - dim[2] as f32) * fade) as u8,
+        (start[0] as f32 + (end[0] as f32 - start[0] as f32) * t) as u8,
+        (start[1] as f32 + (end[1] as f32 - start[1] as f32) * t) as u8,
+        (start[2] as f32 + (end[2] as f32 - start[2] as f32) * t) as u8,
         255,
     ]
 }
 
-fn draw_line(
+#[allow(clippy::too_many_arguments)]
+fn draw_ping_pong_gradient_line(
     (canvas_width, canvas_height): (u32, u32),
     clip_left: i32,
     clip_top: i32,
@@ -680,40 +720,41 @@ fn draw_line(
     clip_height: u32,
     start: (i32, i32),
     end: (i32, i32),
-    color: [u8; 4],
+    start_color: [u8; 4],
+    end_color: [u8; 4],
+    gradient_step: &mut f32,
+    gradient_position: &mut f32,
     put: &mut impl FnMut((u32, u32), [u8; 4]),
 ) {
-    let (mut x0, mut y0) = start;
-    let (x1, y1) = end;
-    let dx = (x1 - x0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let dy = -(y1 - y0).abs();
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut error = dx + dy;
-    loop {
-        // Radar-event raster leaves the final endpoint to the next edge.
-        if x0 == x1 && y0 == y1 {
-            break;
-        }
-        if x0 >= clip_left
-            && y0 >= clip_top
-            && x0 < clip_left.wrapping_add(clip_width as i32)
-            && y0 < clip_top.wrapping_add(clip_height as i32)
-            && x0 < canvas_width as i32
-            && y0 < canvas_height as i32
-        {
-            put((x0 as u32, y0 as u32), color);
-        }
-        let twice = error * 2;
-        if twice >= dy {
-            error += dy;
-            x0 += sx;
-        }
-        if twice <= dx {
-            error += dx;
-            y0 += sy;
-        }
-    }
+    let min_x = clip_left.max(0);
+    let min_y = clip_top.max(0);
+    let right = clip_left
+        .saturating_add(clip_width as i32)
+        .min(canvas_width as i32);
+    let bottom = clip_top
+        .saturating_add(clip_height as i32)
+        .min(canvas_height as i32);
+    let width = right.saturating_sub(min_x);
+    let height = bottom.saturating_sub(min_y);
+    crate::render::surface_line::visit_line_inclusive(
+        [start.0, start.1],
+        [end.0, end.1],
+        [min_x, min_y, width, height],
+        |[x, y]| {
+            put(
+                (x as u32, y as u32),
+                blend_color(start_color, end_color, *gradient_position),
+            );
+            *gradient_position += *gradient_step;
+            if *gradient_position < 0.0 && *gradient_step < 0.0 {
+                *gradient_position = 0.0;
+                *gradient_step = -*gradient_step;
+            } else if *gradient_position > 1.0 && *gradient_step > 0.0 {
+                *gradient_position = 1.0;
+                *gradient_step = -*gradient_step;
+            }
+        },
+    );
 }
 
 #[cfg(all(test, tests_render_a_r))]

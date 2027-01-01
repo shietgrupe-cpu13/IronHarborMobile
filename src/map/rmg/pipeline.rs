@@ -23,6 +23,7 @@ use super::phases::carve_driver;
 use super::phases::hills::{HillsArgs, HillsCtx};
 use super::phases::island_passes;
 use super::phases::lat_patches::PatchCtx;
+use super::phases::planned_towns;
 use super::phases::regions::{RegionCtx, Regions};
 use super::phases::rocks::{RockArgs, RockCtx};
 use super::phases::shore::TileBlocks;
@@ -53,6 +54,7 @@ const DEFAULT_LEVEL: u8 = 4;
 /// Mixed into the map seed for an ore or town variant's own stream.
 const ORE_VARIANT_SALT: u16 = 0x0E57;
 const TOWN_VARIANT_SALT: u16 = 0x70A1;
+const PLANNED_TOWN_SALT: u16 = 0x91A7;
 
 /// The seed of variant `variant` (1 and up) of a stage: the map seed with a
 /// multiple of the stage's salt, so each variant draws its own stream.
@@ -117,6 +119,10 @@ pub struct PipelineInputs<'a> {
     /// stage draws what it drew before.
     pub ore_variant: u8,
     pub town_variant: u8,
+    /// VERA extension (`Extra::TownStyle`): 1 lays VERA's towns out as
+    /// planned towns (`planned_towns`). Like a variant, the urban pass first
+    /// runs on copies with the map's stream.
+    pub town_style: u8,
     /// VERA extension: the Extras that add to the finished map
     /// (`embellish`), VERA's catalogue for their buildings, and the two the
     /// fairness report's score follows (`Extra::SeaAccess`,
@@ -164,7 +170,7 @@ pub struct PipelineOutput {
     /// Placed `(name, x, y)` neutral tech buildings.
     pub structures: Vec<(String, i16, i16)>,
     /// Scenario-consuming generated Building constructors in exact order.
-    pub(crate) construction_trace: RmgConstructionTrace,
+    pub construction_trace: RmgConstructionTrace,
     /// Start slots no region could fill. See `StartsOutcome`.
     pub unfilled_start_slots: usize,
     /// Urban buildings and foots, emitted after `structures`.
@@ -488,6 +494,7 @@ pub(super) fn run_pipeline(
             map_h,
             stride: stride as i32,
             vera_fill: inputs.urban_fill,
+            civilian_amount: inputs.embellish.civilian_amount,
         };
         let entity_base = structures.len() + tech_placements.len();
         let run = |grid: &mut RmgGrid,
@@ -516,8 +523,53 @@ pub(super) fn run_pipeline(
             };
             urban_areas::run(&mut ctx, &args, &mut output);
         };
+        let planned = inputs.town_style == 1
+            && inputs.urban_fill.is_some()
+            && planned_towns::supported(inputs.ids, inputs.blocks);
         // The variant is VERA's towns only: Ares' pass keeps the map's stream.
         match inputs.town_variant {
+            variant if planned => {
+                let (mut dry_grid, mut dry_scratch) = (grid.clone(), scratch.clone());
+                run(
+                    &mut dry_grid,
+                    &mut dry_scratch,
+                    rng,
+                    gauss,
+                    &mut Vec::new(),
+                    &mut construction_trace.clone(),
+                    &mut Vec::new(),
+                );
+                let mut own_rng = RmgRng::new(variant_seed(
+                    inputs.seed,
+                    PLANNED_TOWN_SALT,
+                    variant.wrapping_add(1),
+                ));
+                let mut ctx = planned_towns::PlannedCtx {
+                    grid,
+                    scratch,
+                    ids: inputs.ids,
+                    blocks: inputs.blocks,
+                    rng: &mut own_rng,
+                    playfield: &playfield,
+                    recalc_rock,
+                    catalog: urban_inputs.catalog,
+                    starts: &waypoints,
+                };
+                let mut output = planned_towns::PlannedOutput {
+                    objects: &mut urban_area_objects,
+                    trace: &mut construction_trace,
+                    entity_base,
+                    trees: &mut terrain,
+                };
+                planned_towns::run(
+                    &mut ctx,
+                    &planned_towns::PlannedArgs {
+                        fill: inputs.urban_fill.unwrap_or(1),
+                        civilian_amount: inputs.embellish.civilian_amount,
+                    },
+                    &mut output,
+                );
+            }
             variant if variant != 0 && inputs.urban_fill.is_some() => {
                 let (mut dry_grid, mut dry_scratch) = (grid.clone(), scratch.clone());
                 run(

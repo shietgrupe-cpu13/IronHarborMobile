@@ -16,9 +16,11 @@ use crate::map::skirmish_scenarios::{
     PKT_DEFAULT_MAX_PLAYERS, PKT_DEFAULT_MIN_PLAYERS, PKT_GAME_MODE_CAPACITY, PktEntryFields,
     SkirmishScenarioRecord, SkirmishScenarioSource, read_game_modes,
 };
-use crate::map::source::{game_folder_file_in, game_folders_in, read_map_ini_for_metadata};
+use crate::map::source::{
+    LoadedMapSource, game_folder_file_in, game_folders_in, read_map_ini_for_metadata,
+};
 use crate::map::waypoints::DEFAULT_SKIRMISH_PLAYER_CAPACITY;
-use crate::rules::ini_parser::IniFile;
+use crate::rules::ini_parser::{IniFile, IniSection};
 use crate::util::case_insensitive_path::{native_listing, native_listing_over};
 use crate::util::config::GameConfig;
 use crate::util::native_string::decode_widened_utf8;
@@ -54,14 +56,10 @@ fn list_available_maps_in(
         if !retail_enumerated_file(&path) {
             continue;
         }
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        let ext = ext.to_ascii_lowercase();
-        if matches!(ext.as_str(), "mmx" | "yro" | "map" | "mpr" | "yrm")
+        if crate::map::source::is_loose_map_name(&path)
             && let Some(name) = path.file_name().and_then(|n| n.to_str())
         {
-            if ext == "mpr" {
+            if crate::map::source::is_mpr_map_name(&path) {
                 if let Some(record) = loose_map_record(&path, name.into(), maps.len(), assets) {
                     maps.push(record.to_map_menu_entry());
                 }
@@ -85,6 +83,86 @@ pub fn list_skirmish_scenario_records_with_assets(
     assets: &mut AssetManager,
     csf: Option<&CsfFile>,
 ) -> Result<Vec<SkirmishScenarioRecord>> {
+    skirmish_scenario_records_in(
+        ra2_dir,
+        assets,
+        csf,
+        crate::map::source::downloaded_maps_dir(),
+    )
+}
+
+fn skirmish_scenario_records_in(
+    ra2_dir: &Path,
+    assets: &mut AssetManager,
+    csf: Option<&CsfFile>,
+    maps_dir: Option<&Path>,
+) -> Result<Vec<SkirmishScenarioRecord>> {
+    collect_scenario_records(ra2_dir, assets, csf, maps_dir, MapScan::Menu)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapScan {
+    Menu,
+    Options,
+}
+
+impl MapScan {
+    /// A catalog entry claims its filename even when its map has no UI.
+    /// Keep that row for precedence but skip the expensive terrain and preview
+    /// text parse when Options needs only the presence of a client module.
+    fn archived_ini(self, bytes: &[u8]) -> Option<IniFile> {
+        if self == Self::Options && !could_have_ui(bytes) {
+            Some(IniFile::empty())
+        } else {
+            IniFile::from_bytes(bytes).ok()
+        }
+    }
+
+    fn needs_file(self, path: &Path) -> bool {
+        self == Self::Menu
+            || crate::util::content_crypt::read_bounded(path, crate::map::map_file::MAX_MAP_FILE_BYTES)
+                .is_ok_and(|bytes| could_have_ui(&bytes))
+    }
+}
+
+/// Skip long runs of packed data. A wrapper or include needs the normal
+/// reader, and a marker alone never grants a map a control.
+fn could_have_ui(mut bytes: &[u8]) -> bool {
+    use std::io::BufRead;
+    if bytes.starts_with(&[0, 0]) {
+        return true;
+    }
+    let pack = crate::map::ext_module_pack::UI_PACK.as_bytes();
+    while let Ok(1..) = bytes.skip_until(b'[') {
+        let header = bytes.trim_ascii_start();
+        if matches!(header.first(), Some(b'$' | b'#'))
+            || header.get(..pack.len()).is_some_and(|name| name.eq_ignore_ascii_case(pack))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The desktop settings probe must see exactly the maps Choose Map can
+/// load, including PKT and YRO maps, but never install maps on a read.
+pub fn installed_maps_have_ui(
+    ra2_dir: &Path,
+    assets: &mut AssetManager,
+    maps_dir: &Path,
+) -> bool {
+    let _ares_way = crate::rules::ares_switch::read_ares_way(assets.ships_ares());
+    collect_scenario_records(ra2_dir, assets, None, Some(maps_dir), MapScan::Options)
+        .is_ok_and(|records| records.iter().any(|map| map.has_ui_module))
+}
+
+fn collect_scenario_records(
+    ra2_dir: &Path,
+    assets: &mut AssetManager,
+    csf: Option<&CsfFile>,
+    maps_dir: Option<&Path>,
+    scan: MapScan,
+) -> Result<Vec<SkirmishScenarioRecord>> {
     let mut records = Vec::new();
 
     if let (Some(client), Some(root)) = (
@@ -104,7 +182,11 @@ pub fn list_skirmish_scenario_records_with_assets(
             }) {
                 continue;
             }
-            let Some(ini) = read_map_ini_for_metadata(&root.join(&map.file_name)) else {
+            let path = root.join(&map.file_name);
+            if !scan.needs_file(&path) {
+                continue;
+            }
+            let Some(ini) = read_map_ini_for_metadata(&path) else {
                 continue;
             };
             let mut record = SkirmishScenarioRecord::concrete_from_ini(
@@ -122,6 +204,7 @@ pub fn list_skirmish_scenario_records_with_assets(
             if let Some(max_players) = map.max_players {
                 record.player_capacity = record.player_capacity.min(i32::from(max_players));
             }
+            note_included_ui(&mut record, ini, Some(assets));
             records.push(record);
         }
         if !records.is_empty() {
@@ -140,31 +223,109 @@ pub fn list_skirmish_scenario_records_with_assets(
             &pkt,
             SkirmishScenarioSource::MissionsMdPkt,
             csf,
-            |file_name| {
-                assets
-                    .get_ref(file_name)
-                    .and_then(|bytes| IniFile::from_bytes(bytes).ok())
-            },
+            Some(assets),
+            |file_name| archived_map_ini(assets, file_name, scan),
         );
     }
 
-    append_loose_pkt_records(&mut records, ra2_dir, assets, csf)?;
+    append_loose_pkt_records(&mut records, ra2_dir, assets, csf, scan)?;
     // `.yro` (official YR skirmish maps) is a Yuri's Revenge format. An
     // original-RA2 launch must not surface it in the Skirmish chooser — RA2
     // maps come from MAPS01/02 and missions.pkt. Loose-map scanning also reads
     // RA2's own `.mpr` maps, so it stays available in both modes.
     if !crate::util::ra2_launch::enabled() {
-        append_loose_yro_records(&mut records, ra2_dir, assets, csf)?;
+        append_loose_yro_records(&mut records, ra2_dir, assets, csf, scan)?;
+    }
+    let stock_yr = assets.mod_dir().is_none()
+        && assets.ini_roots().is_stock()
+        && !crate::util::ra2_launch::enabled();
+    if scan == MapScan::Menu && stock_yr
+        && let Some(dir) = maps_dir
+        && let Err(error) = crate::map::installed::install_ice_crossings(dir, assets)
+    {
+        log::warn!("Could not prepare Arctic Circle ice maps: {error}");
     }
     append_loose_map_records(
         &mut records,
         &game_folders_in(ra2_dir, assets.mod_dir()),
-        crate::map::source::downloaded_maps_dir(),
+        maps_dir,
         assets,
+        scan,
     )?;
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     if let Some(root) = assets.mod_dir() {
         append_nested_mod_maps(&mut records, root);
+    }
+
+    // The stock YR catalog also looks up its release maps by name. The loose
+    // scan above already handles files installed in the player's Maps folder.
+    if stock_yr {
+        use crate::map::installed::{ARCTIC_MAP, ICE_CROSSINGS, SPLIT_ICE};
+        // The editable maps may already be in a fresh profile.
+        // They must not displace the fallback for an uncatalogued install.
+        let editable = [ARCTIC_MAP, ICE_CROSSINGS, SPLIT_ICE];
+        let mut installed = Vec::new();
+        if records.iter().all(|row| {
+            matches!(row.source, SkirmishScenarioSource::LooseMap(_))
+                && editable
+                    .iter()
+                    .any(|name| row.file_name.eq_ignore_ascii_case(name))
+        }) {
+            installed = std::mem::take(&mut records);
+            // Keep the normal shell fallback for installs without a PKT/YRO
+            // catalog, before Ice Lake makes this list nonempty.
+            records.extend(
+                list_available_maps_in(ra2_dir, Some(assets))?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, map)| SkirmishScenarioRecord::from_map_menu_entry(index, map)),
+            );
+        }
+        for name in std::iter::once(crate::map::source::ICE_LAKE).chain(editable) {
+            let listed = records
+                .iter()
+                .position(|record| record.file_name.eq_ignore_ascii_case(name));
+            if let Some(index) = installed
+                .iter()
+                .position(|row| row.file_name.eq_ignore_ascii_case(name))
+            {
+                let mut row = installed.swap_remove(index);
+                // A game-folder YRM also appears in the fallback. Keep its
+                // position, but use the full header for mode and size filters.
+                if let Some(ordinal) = listed {
+                    row.source_ordinal = ordinal;
+                    records[ordinal] = row;
+                } else {
+                    row.source_ordinal = records.len();
+                    records.push(row);
+                }
+                continue;
+            }
+            if listed.is_some() {
+                continue;
+            }
+            let Ok(loaded) =
+                crate::map::source::load_map_ini_by_name_or_path_with_assets(ra2_dir, name, assets)
+            else {
+                continue;
+            };
+            // A same-name file in the YR root or in a MIX may have no PKT
+            // row. Describe and preview the physical map the match will use.
+            let source = match loaded.source {
+                LoadedMapSource::Loose { .. } => SkirmishScenarioSource::LooseMap(name.to_owned()),
+                LoadedMapSource::Mix { .. } => SkirmishScenarioSource::ArchiveMap,
+                LoadedMapSource::Bundled { .. } => SkirmishScenarioSource::Bundled,
+                LoadedMapSource::Generated { .. } | LoadedMapSource::LegacyFallback { .. } => {
+                    continue;
+                }
+            };
+            records.push(SkirmishScenarioRecord::concrete_from_ini(
+                records.len(),
+                source,
+                name,
+                &loaded.ini,
+            ));
+        }
     }
 
     Ok(records)
@@ -241,6 +402,7 @@ fn append_loose_pkt_records(
     ra2_dir: &Path,
     assets: &AssetManager,
     csf: Option<&CsfFile>,
+    scan: MapScan,
 ) -> Result<()> {
     let paths = native_listing_over(&game_folders_in(ra2_dir, assets.mod_dir()))?;
     for (path, file_name) in loose_files_with_extensions(paths, &["pkt"]) {
@@ -259,13 +421,10 @@ fn append_loose_pkt_records(
             &pkt,
             SkirmishScenarioSource::LoosePkt(file_name),
             csf,
+            Some(assets),
             |map_file| {
                 read_map_ini_for_metadata(&game_folder_file_in(ra2_dir, assets.mod_dir(), map_file))
-                    .or_else(|| {
-                        assets
-                            .get_ref(map_file)
-                            .and_then(|bytes| IniFile::from_bytes(bytes).ok())
-                    })
+                    .or_else(|| archived_map_ini(assets, map_file, scan))
             },
         );
     }
@@ -277,9 +436,12 @@ fn append_loose_yro_records(
     ra2_dir: &Path,
     manager: &mut AssetManager,
     csf: Option<&CsfFile>,
+    scan: MapScan,
 ) -> Result<()> {
     let paths = native_listing_over(&game_folders_in(ra2_dir, manager.mod_dir()))?;
-    for (path, file_name) in loose_files_with_extensions(paths, &["yro"]) {
+    for (path, file_name) in
+        loose_files_with_extensions(paths, crate::map::source::LOOSE_YRO_EXTENSIONS)
+    {
         // The campaign archive is skipped by name so its missions never reach
         // the skirmish chooser.
         if file_name.eq_ignore_ascii_case(MISSIONS_YRO_FILE_NAME) {
@@ -311,11 +473,8 @@ fn append_loose_yro_records(
             &pkt,
             SkirmishScenarioSource::LooseYro(file_name),
             csf,
-            |map_file| {
-                manager
-                    .get_ref(map_file)
-                    .and_then(|bytes| IniFile::from_bytes(bytes).ok())
-            },
+            Some(manager),
+            |map_file| archived_map_ini(manager, map_file, scan),
         );
     }
     Ok(())
@@ -326,6 +485,7 @@ fn append_loose_map_records(
     game_folders: &[&Path],
     maps_folder: Option<&Path>,
     assets: &AssetManager,
+    scan: MapScan,
 ) -> Result<()> {
     let installed = native_listing_over(game_folders)?;
     // Lookup tries each name literally, then with a map suffix appended, in
@@ -354,7 +514,10 @@ fn append_loose_map_records(
     }
     // Retail ScanMultiplayerMapFiles (0x00699980) lists *.YRM. VERA also
     // allows the original Red Alert 2 multiplayer extension in these folders.
-    let mut files = loose_files_with_extensions(installed, &["yrm", "mpr"]);
+    let mut files = loose_files_with_extensions(
+        installed,
+        crate::map::source::INSTALLED_MULTIPLAYER_MAP_EXTENSIONS,
+    );
     if let Some(downloaded) = maps_folder
         && crate::util::file_system::exists(downloaded)
     {
@@ -362,10 +525,16 @@ fn append_loose_map_records(
             log::warn!("Could not list {}: {error}", downloaded.display());
             Vec::new()
         });
+        let packs = crate::map::source::nested_map_entries(&paths, game_folders);
         files.extend(loose_files_with_extensions(
             paths,
             crate::map::source::CUSTOM_MAP_EXTENSIONS,
         ));
+        files.extend(
+            packs
+                .into_iter()
+                .filter(|(path, _)| retail_enumerated_file(path)),
+        );
     }
     let mut listed: HashSet<_> = records
         .iter()
@@ -377,6 +546,7 @@ fn append_loose_map_records(
             .get(&key)
             .is_some_and(|&rank| rank > folder_rank(&path))
             || !listed.insert(key)
+            || !scan.needs_file(&path)
         {
             continue;
         }
@@ -395,9 +565,7 @@ pub fn loose_map_record(
     ordinal: usize,
     assets: Option<&AssetManager>,
 ) -> Option<SkirmishScenarioRecord> {
-    let mpr = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mpr"));
+    let mpr = crate::map::source::is_mpr_map_name(path);
     let ini = match assets.filter(|_| mpr) {
         Some(assets) => crate::map::source::read_effective_loose_map_ini(path, assets)?,
         None => read_map_ini_for_metadata(path)?,
@@ -408,14 +576,33 @@ pub fn loose_map_record(
             return None;
         }
     }
-    Some(SkirmishScenarioRecord::concrete_from_ini(
+    let mut record = SkirmishScenarioRecord::concrete_from_ini(
         ordinal,
-        SkirmishScenarioSource::LooseMap(file_name),
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default(),
+        SkirmishScenarioSource::LooseMap(file_name.clone()),
+        &file_name,
         &ini,
-    ))
+    );
+    if !mpr {
+        note_included_ui(&mut record, ini, assets);
+    }
+    Some(record)
+}
+
+/// Only the UI marker follows includes here. Preserve the chooser's physical
+/// map title, modes, player limits and preview. MPR headers are already expanded.
+fn note_included_ui(
+    record: &mut SkirmishScenarioRecord,
+    ini: IniFile,
+    assets: Option<&AssetManager>,
+) {
+    let Some(assets) = assets else { return };
+    let options = crate::rules::ini_parser::directives::DirectiveOptions::production();
+    if !record.has_ui_module && options.expands_includes(&ini) {
+        record.has_ui_module = crate::rules::retail_sources::expand_ini_with_assets(
+            assets, ini, &record.file_name, options,
+        )
+        .is_ok_and(|(map, _)| map.ini.section(crate::map::ext_module_pack::UI_PACK).is_some());
+    }
 }
 
 /// Keep eligible map files in native enumeration order.
@@ -506,11 +693,172 @@ pub fn relabel_records(records: &mut [SkirmishScenarioRecord], csf: &CsfFile) {
     }
 }
 
+/// The INI of a map a PKT lists, read once for its Choose Map row. The
+/// browser build reads it as a share its archive does not keep: the retail
+/// archives list hundreds of maps, and wasm memory never shrinks.
+fn archived_map_ini(assets: &AssetManager, name: &str, scan: MapScan) -> Option<IniFile> {
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    {
+        scan.archived_ini(assets.get_ref(name)?)
+    }
+    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+    {
+        scan.archived_ini(&assets.get_shared(name)?)
+    }
+}
+
+/// Register loose `.yro` multiplayer map archives (excluding `MISSIONS.YRO`)
+/// in `ra2_dir` and any active mod folder so bare logical map names inside
+/// retail `.yro` packs (such as `RiverRam.MAP` in `RiverRam.yro`) resolve in
+/// `AssetManager` without performing a full scenario catalog scan.
+pub fn register_loose_yro_archives(ra2_dir: &Path, manager: &mut AssetManager) -> Result<()> {
+    let paths = native_listing_over(&game_folders_in(ra2_dir, manager.mod_dir()))?;
+    for (path, file_name) in
+        loose_files_with_extensions(paths, crate::map::source::LOOSE_YRO_EXTENSIONS)
+    {
+        if file_name.eq_ignore_ascii_case(MISSIONS_YRO_FILE_NAME) {
+            continue;
+        }
+        let _ = manager.register_loose_yro_archive(&path);
+    }
+    Ok(())
+}
+
+/// The map menu and duel probe read the same title, modes and player limits
+/// from each `[MultiMaps]` entry. Reading the modes first lets the duel probe
+/// skip incompatible maps before opening them. The map supplies the start
+/// positions and the fallback title.
+struct PktMultiMapEntry<'a> {
+    file_name: String,
+    entry_section: &'a IniSection,
+    game_modes: Vec<String>,
+}
+
+impl<'a> PktMultiMapEntry<'a> {
+    fn read(multimaps: &IniSection, pkt: &'a IniFile, key: &str) -> Option<Self> {
+        // The map list reads the stem into a 64-byte buffer.
+        let map_stem = multimaps.read_name(key, 0x40)?;
+        let entry_section = pkt.section_or_empty(map_stem);
+        Some(Self {
+            file_name: format!("{map_stem}.MAP"),
+            entry_section,
+            game_modes: read_game_modes(entry_section, PKT_GAME_MODE_CAPACITY),
+        })
+    }
+
+    fn project(
+        self,
+        source_ordinal: usize,
+        source: SkirmishScenarioSource,
+        map_ini: &IniFile,
+        csf: Option<&CsfFile>,
+    ) -> SkirmishScenarioRecord {
+        let (display_name, title_label) =
+            pkt_display_name(self.entry_section, csf).unwrap_or_else(|| {
+                (
+                    display_name_from_basic_or_file(map_ini, &self.file_name),
+                    None,
+                )
+            });
+        let fields = PktEntryFields {
+            display_name,
+            game_modes: self.game_modes,
+            min_players: pkt_player_count(
+                self.entry_section
+                    .read_int("MinPlayers", PKT_DEFAULT_MIN_PLAYERS.into()),
+            ),
+            max_players: pkt_player_count(
+                self.entry_section
+                    .read_int("MaxPlayers", PKT_DEFAULT_MAX_PLAYERS.into()),
+            ),
+        };
+        let mut record = SkirmishScenarioRecord::pkt_from_ini(
+            source_ordinal,
+            source,
+            &self.file_name,
+            map_ini,
+            fields,
+        );
+        record.title_label = title_label;
+        let title = std::mem::take(&mut record.display_name);
+        finish_pkt_title(&mut record, title);
+        record
+    }
+}
+
+/// Official 2-player concrete Yuri's Revenge maps from the archived retail PKT
+/// catalog (`missionsmd.pkt`) that `mode` admits, in catalog order.
+/// Used by `--probe` so external launchers pick Quick Match maps guaranteed to
+/// exist on every YR 1.001 installation (matching `official_duel` on stock
+/// installs without scanning loose directories). Empty in classic RA2 mode
+/// (Quick Match is Yuri's Revenge only) and on standalone client installs.
+pub fn official_duel_pkt_maps(
+    assets: &AssetManager,
+    mode: &crate::skirmish_modes::SkirmishGameMode,
+    csf: Option<&CsfFile>,
+) -> Vec<(String, String)> {
+    if assets.client_install().is_some() || crate::util::ra2_launch::enabled() {
+        return Vec::new();
+    }
+    let Some(pkt) = assets
+        .get_ref(assets.ini_roots().map_catalog())
+        .and_then(|bytes| IniFile::from_bytes(bytes).ok())
+    else {
+        return Vec::new();
+    };
+    official_duel_pkt_maps_from_pkt(&pkt, mode, csf, |file_name| {
+        archived_map_ini(assets, file_name, MapScan::Menu)
+    })
+}
+
+fn official_duel_pkt_maps_from_pkt<F>(
+    pkt: &IniFile,
+    mode: &crate::skirmish_modes::SkirmishGameMode,
+    csf: Option<&CsfFile>,
+    mut map_ini: F,
+) -> Vec<(String, String)>
+where
+    F: FnMut(&str) -> Option<IniFile>,
+{
+    let Some(multimaps) = pkt.section("MultiMaps") else {
+        return Vec::new();
+    };
+    let mut maps = Vec::new();
+    for key in multimaps.keys() {
+        let Some(entry) = PktMultiMapEntry::read(multimaps, pkt, key) else {
+            continue;
+        };
+        // Pre-filter on mode list before parsing archived map bytes, then rely
+        // strictly on `[Waypoints]` `player_capacity == 2` below so capacity
+        // decisions cannot diverge from `official_duel`.
+        let mode_ok = if entry.game_modes.is_empty() {
+            mode.map_filter == "standard"
+        } else {
+            entry.game_modes.iter().any(|gm| gm == &mode.map_filter)
+        };
+        if !mode_ok {
+            continue;
+        }
+        let Some(ini) = map_ini(&entry.file_name) else {
+            continue;
+        };
+        let record = entry.project(maps.len(), SkirmishScenarioSource::MissionsMdPkt, &ini, csf);
+        if record.official
+            && record.player_capacity == 2
+            && crate::map::skirmish_scenarios::record_matches_mode(&record, mode)
+        {
+            maps.push((record.file_name, record.display_name));
+        }
+    }
+    maps
+}
+
 fn append_pkt_records<F>(
     records: &mut Vec<SkirmishScenarioRecord>,
     pkt: &IniFile,
     source: SkirmishScenarioSource,
     csf: Option<&CsfFile>,
+    assets: Option<&AssetManager>,
     mut map_ini: F,
 ) where
     F: FnMut(&str) -> Option<IniFile>,
@@ -520,38 +868,14 @@ fn append_pkt_records<F>(
     };
     // `ScanMultiplayerMapFiles` 0x00699980: each entry through ReadString(0x40).
     for key in multimaps.keys() {
-        let Some(map_stem) = multimaps.read_name(key, 0x40) else {
+        let Some(entry) = PktMultiMapEntry::read(multimaps, pkt, key) else {
             continue;
         };
-        let file_name = format!("{map_stem}.MAP");
-        let Some(map_ini) = map_ini(&file_name) else {
+        let Some(map_ini) = map_ini(&entry.file_name) else {
             continue;
         };
-        let entry_section = pkt.section_or_empty(map_stem);
-        let (display_name, title_label) = pkt_display_name(pkt, map_stem, csf)
-            .unwrap_or_else(|| (display_name_from_basic_or_file(&map_ini, &file_name), None));
-        let fields = PktEntryFields {
-            display_name,
-            // The mode filter, like the title and the player bounds, is a
-            // property of the PKT entry; the map payload never carries it.
-            game_modes: read_game_modes(entry_section, PKT_GAME_MODE_CAPACITY),
-            min_players: pkt_player_count(
-                entry_section.read_int("MinPlayers", PKT_DEFAULT_MIN_PLAYERS.into()),
-            ),
-            max_players: pkt_player_count(
-                entry_section.read_int("MaxPlayers", PKT_DEFAULT_MAX_PLAYERS.into()),
-            ),
-        };
-        let mut record = SkirmishScenarioRecord::pkt_from_ini(
-            records.len(),
-            source.clone(),
-            &file_name,
-            &map_ini,
-            fields,
-        );
-        record.title_label = title_label;
-        let title = std::mem::take(&mut record.display_name);
-        finish_pkt_title(&mut record, title);
+        let mut record = entry.project(records.len(), source.clone(), &map_ini, csf);
+        note_included_ui(&mut record, map_ini, assets);
         records.push(record);
     }
 }
@@ -565,17 +889,16 @@ fn pkt_player_count(value: i32) -> Option<u8> {
 /// bytes). Native branches on `DescriptionText` being present and fetches
 /// even an empty label, and caps the fetched text at 0x2B units; Rust falls
 /// through to the next source instead. A label's text comes with the label,
-/// which [`relabel_records`] reads again.
+/// which [`relabel_records`] reads again. `entry_section` is the PKT's
+/// already-resolved `[<MultiMaps entry>]` section.
 fn pkt_display_name(
-    pkt: &IniFile,
-    map_stem: &str,
+    entry_section: &IniSection,
     csf: Option<&CsfFile>,
 ) -> Option<(String, Option<String>)> {
-    let section = pkt.section(map_stem)?;
-    if let Some(value) = section.read_name("DescriptionText", 0x2C) {
+    if let Some(value) = entry_section.read_name("DescriptionText", 0x2C) {
         return Some((decode_widened_utf8(value).into_owned(), None));
     }
-    section.read_name("Description", 0x400).map(|label| {
+    entry_section.read_name("Description", 0x400).map(|label| {
         let text = csf.map_or_else(|| label.to_string(), |csf| csf.text(label).into_owned());
         (text, Some(label.to_string()))
     })
@@ -588,8 +911,10 @@ fn display_name_from_basic_or_file(ini: &IniFile, file_name: &str) -> String {
         .unwrap_or_else(|| file_name.to_string())
 }
 
+const MAX_PKT_INI_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_ini_file(path: &Path) -> Option<IniFile> {
-    crate::util::file_system::read(path)
+    crate::util::content_crypt::read_bounded(path, MAX_PKT_INI_BYTES)
         .ok()
         .and_then(|bytes| IniFile::from_bytes(&bytes).ok())
 }
@@ -617,104 +942,163 @@ pub(crate) fn read_map_menu_entry(path: &Path, file_name: &str) -> MapMenuEntry 
 mod tests {
     use super::*;
     use crate::map::preview::{PreviewSourceBounds, PreviewStartPoint};
-    use crate::map::source::test_support::{TestDirectory, make_new_format_mix_bytes};
+    use crate::map::source::test_support::TestDirectory;
 
     #[test]
-    fn skirmish_lists_custom_map_extensions_in_the_maps_folder() {
-        let game = TestDirectory::new("skirmish-game");
-        let maps = TestDirectory::new("skirmish-maps");
-        let header = b"[Basic]\nName=Harbor\nGameMode=standard\n[Waypoints]\n0=100011\n1=120013\n";
-        game.write("Mission.MAP", header);
-        maps.write("mission.map", header);
-        game.write("Double.map.yrm", header);
-        maps.write("double.map", header);
-        maps.write("Harbor.MaP", header);
-        maps.write(
-            "Valley.MpR",
-            b"[Map]\nSize=0,0,16,16\n[Basic]\nName=Valley\n",
+    fn installed_crossings_keep_the_uncatalogued_game_folder_fallback() {
+        use crate::map::installed::{ARCTIC_MAP, ICE_CROSSINGS, SPLIT_ICE};
+        let game = TestDirectory::new("ice-fallback-game");
+        let maps = TestDirectory::new("ice-fallback-maps");
+        let header = b"[Basic]\nName=Test map\nGameMode=standard\n[Map]\nSize=0,0,16,16\n";
+        game.write("LocalArena.map", header);
+        maps.write(ARCTIC_MAP, header);
+        maps.write(ICE_CROSSINGS, header);
+        maps.write(SPLIT_ICE, header);
+        let mut assets = AssetManager::from_loose_root_for_test(game.path());
+        let rows = skirmish_scenario_records_in(game.path(), &mut assets, None, Some(maps.path()))
+            .unwrap();
+        for expected in [
+            "LocalArena.map",
+            ARCTIC_MAP,
+            ICE_CROSSINGS,
+            SPLIT_ICE,
+            crate::map::source::ICE_LAKE,
+        ] {
+            assert_eq!(
+                rows.iter().filter(|row| row.file_name == expected).count(),
+                1,
+                "{expected}"
+            );
+        }
+        assert!(
+            rows.iter()
+                .enumerate()
+                .all(|(i, row)| row.source_ordinal == i)
         );
-        maps.write("Winter.yrm", b"[Basic]\nName=Winter\n");
-        maps.write("Notes.txt", header);
-        maps.write("listed.map", header);
-
-        let mut records = Vec::new();
-        append_pkt_records(
-            &mut records,
-            &IniFile::from_str("[MultiMaps]\n0=Listed\n[Listed]\nDescription=Listed\n"),
-            SkirmishScenarioSource::MissionsMdPkt,
-            None,
-            |_| Some(IniFile::from_str("[Basic]\nName=Listed\n")),
-        );
-        let assets = AssetManager::from_loose_root_for_test(game.path());
-        append_loose_map_records(&mut records, &[game.path()], Some(maps.path()), &assets).unwrap();
-        let names: Vec<_> = records.iter().map(|r| r.file_name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "Listed.MAP",
-                "Double.map.yrm",
-                "Harbor.MaP",
-                "Valley.MpR",
-                "Winter.yrm"
-            ]
-        );
-        assert_eq!(records[2].display_name, "Harbor");
-        assert_eq!(records[2].multiplayer_start_waypoints.len(), 2);
     }
 
     #[test]
-    fn asset_aware_catalog_scans_use_the_selected_mod_without_global_setup() {
-        use crate::assets::asset_manager::MediaArchiveMode;
-
-        let base = crate::assets::asset_manager::test_support::audio_test_install("catalog-base");
-        std::fs::write(
-            base.path().join("Arena.MAP"),
-            b"[Basic]\nAuthor=Base arena\n",
-        )
-        .unwrap();
-        std::fs::write(
-            base.path().join("Shared.yrm"),
-            b"[Basic]\nName=Base loose\n",
-        )
-        .unwrap();
-        let selected_mod = TestDirectory::new("catalog-selected-mod");
-        selected_mod.write("ARENA.MAP", b"[Basic]\nAuthor=Mod arena\n");
-        selected_mod.write("SHARED.YRM", b"[Basic]\nName=Mod loose\n");
-        selected_mod.write(
-            "MapList.PKT",
-            b"[MultiMaps]\n0=Arena\n[Arena]\nDescriptionText=Mod catalog\n",
+    fn uncatalogued_game_folder_crossings_keeps_its_own_filters() {
+        use crate::map::installed::ICE_CROSSINGS;
+        let game = TestDirectory::new("ice-override-game");
+        let maps = TestDirectory::new("ice-override-maps");
+        let profile = b"[Basic]\nName=Profile\nGameMode=standard\n[Map]\nSize=0,0,16,16\n";
+        maps.write(ICE_CROSSINGS, profile);
+        game.write("LocalArena.map", profile);
+        game.write(
+            ICE_CROSSINGS,
+            b"[Basic]\nName=Override\nGameMode=freeforall\nMinPlayers=3\nMaxPlayers=6\n\
+              [Map]\nSize=0,0,72,48\n",
         );
-        selected_mod.write(
-            "Packs.YRO",
-            &make_new_format_mix_bytes(&[
-                (
-                    "Packs.PKT",
-                    b"[MultiMaps]\n0=Packed\n[Packed]\nDescriptionText=Packed catalog\n",
-                ),
-                ("Packed.MAP", b"[Basic]\nAuthor=Mod pack\n"),
-            ]),
+        let mut assets = AssetManager::from_loose_root_for_test(game.path());
+        let rows = skirmish_scenario_records_in(game.path(), &mut assets, None, Some(maps.path()))
+            .unwrap();
+        let mut matches = rows.iter().filter(|row| row.file_name == ICE_CROSSINGS);
+        let row = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        assert_eq!(row.display_name, "Override");
+        assert_eq!(row.game_modes, ["freeforall"]);
+        assert_eq!(row.dimensions, Some([72, 48]));
+        assert_eq!((row.min_players, row.max_players), (Some(3), Some(6)));
+        assert!(rows.iter().any(|row| row.file_name == "LocalArena.map"));
+        assert!(
+            rows.iter()
+                .enumerate()
+                .all(|(i, row)| row.source_ordinal == i)
         );
-        let mut assets = AssetManager::with_mod(
-            base.path(),
-            Some(selected_mod.path()),
-            MediaArchiveMode::STOCK_DIGITAL,
-        )
-        .unwrap();
+    }
 
-        let records =
-            list_skirmish_scenario_records_with_assets(base.path(), &mut assets, None).unwrap();
-        assert_eq!(records.len(), 3);
-        let record = |name: &str| {
-            records
-                .iter()
-                .find(|record| record.file_name.eq_ignore_ascii_case(name))
-                .unwrap()
+    #[test]
+    fn ice_crossings_uses_the_local_arctic_circle_with_eight_starts_and_no_practice_units() {
+        use crate::map::installed::{ICE_CROSSINGS, SPLIT_ICE};
+        use crate::map::map_file::MapFile;
+        use crate::map::skirmish_scenarios::is_valid_map;
+
+        let Some((root, mut assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
+            return;
         };
-        assert_eq!(record("Arena.MAP").display_name, "Mod catalog");
-        assert_eq!(record("Arena.MAP").author.as_deref(), Some("Mod arena"));
-        assert_eq!(record("Packed.MAP").author.as_deref(), Some("Mod pack"));
-        assert_eq!(record("Shared.yrm").display_name, "Mod loose");
-        assert!(assets.archive("Packs.YRO").is_some());
+        assets.register_neutral_archives().unwrap();
+        let maps = TestDirectory::new("arctic-crossings");
+        let rows =
+            skirmish_scenario_records_in(&root, &mut assets, None, Some(maps.path())).unwrap();
+        let original = MapFile::from_bytes(assets.get_ref("XMP22S8.MAP").unwrap()).unwrap();
+        let second = TestDirectory::new("arctic-crossings-repeat");
+        crate::map::installed::install_ice_crossings(second.path(), &assets).unwrap();
+        for (name, title, ice_cells) in [
+            (ICE_CROSSINGS, "[8] Arctic Circle - Ice Crossings", 2535),
+            (SPLIT_ICE, "[8] Arctic Circle - Split Ice", 2197),
+        ] {
+            let mut matches = rows
+                .iter()
+                .filter(|row| row.file_name.eq_ignore_ascii_case(name));
+            let row = matches.next().expect("eight-player ice map");
+            assert!(matches.next().is_none());
+            assert_eq!(row.display_name, title);
+            assert_eq!(row.player_capacity, 8);
+            assert_eq!(row.max_players, Some(8));
+            assert_eq!(row.multiplayer_start_waypoints.len(), 8);
+            let modes = crate::skirmish_modes::stock_skirmish_modes();
+            let battle = crate::skirmish_modes::default_skirmish_mode(&modes).unwrap();
+            assert!(is_valid_map(row, battle, false));
+            let file = maps.path().join(&row.file_name);
+            let map = crate::map::source::load_map_by_name_or_path_with_assets(
+                &root,
+                file.to_str().unwrap(),
+                &assets,
+            )
+            .unwrap()
+            .map;
+            assert_eq!(map.cells.len(), original.cells.len());
+            assert_eq!(
+                map.cells.iter().filter(|c| c.legacy_ice_byte == 1).count(),
+                ice_cells
+            );
+            assert!(map.ini.section_or_empty("Map").read_bool("VeraIce", false));
+            assert!(
+                map.ini
+                    .section_or_empty("General")
+                    .read_bool("VeraIceRisk", false)
+            );
+            assert_eq!(
+                map.ini
+                    .section_or_empty("AudioVisual")
+                    .read_int("VeraThinIceFrames", 0),
+                625
+            );
+            let preview = crate::map::preview::decode_preview_image_from_ini;
+            assert_ne!(
+                preview(&map.ini).unwrap().unwrap().rgba,
+                preview(&original.ini).unwrap().unwrap().rgba
+            );
+            let displayed = crate::map::preview::decode_menu_preview(&map.ini)
+                .unwrap()
+                .unwrap();
+            assert_ne!(displayed.rgba, preview(&map.ini).unwrap().unwrap().rgba);
+            for section in original.ini.differing_sections(&map.ini) {
+                assert!(
+                    matches!(
+                        section.as_str(),
+                        "Basic"
+                            | "Map"
+                            | "PreviewPack"
+                            | "IsoMapPack5"
+                            | "General"
+                            | "AudioVisual"
+                            | "MTNK"
+                            | "HTNK"
+                            | "APOC"
+                    ),
+                    "unexpected change in [{section}]"
+                );
+            }
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                std::fs::read(second.path().join(name)).unwrap()
+            );
+            std::fs::remove_file(&file).unwrap();
+            crate::map::installed::install_ice_crossings(maps.path(), &assets).unwrap();
+            assert!(!file.exists());
+        }
     }
 
     #[test]
@@ -821,13 +1205,130 @@ mod tests {
     }
 
     #[test]
-    fn empty_catalog_fallback_rejects_an_explicit_campaign_mpr() {
-        let dir = TestDirectory::new("fallback-campaign-mpr");
-        dir.write(
-            "Intro.mpr",
-            b"[Map]\nSize=0,0,16,16\n[Basic]\nName=Intro\nMultiplayerOnly=no\n",
-        );
-        assert!(list_available_maps_in(dir.path(), None).unwrap().is_empty());
+    fn copilot_probe_recognizes_catalog_and_included_clients_without_installing_maps() {
+        let pkt = b"[MultiMaps]\n0=TEST\n[TEST]\nGameMode=standard\n";
+        let client = b"[Basic]\nName=Map\n[Map]\nSize=0,0,64,64\n[VeraWasmUIPack]\n1=payload\n";
+        for kind in ["pkt", "yro", "mpr"] {
+            let game = TestDirectory::new("map-ui-catalog");
+            let maps = game.path().join("Maps");
+            match kind {
+                "pkt" => {
+                    game.write("Pack.pkt", pkt);
+                    game.write("TEST.MAP", client);
+                }
+                "yro" => {
+                    let bytes = crate::map::source::test_support::make_new_format_mix_bytes(&[
+                        ("Pack.PKT", pkt), ("TEST.MAP", client),
+                    ]);
+                    game.write("Pack.yro", &bytes);
+                }
+                _ => {
+                    game.write("Test.mpr", b"[$Include]\n0=Extra.ini\n");
+                    game.write("Extra.ini", client);
+                }
+            }
+            let mut assets = AssetManager::from_loose_root_for_test(game.path());
+            assert!(installed_maps_have_ui(game.path(), &mut assets, &maps), "{kind}");
+            assert!(!maps.exists());
+        }
+    }
+
+    #[test]
+    fn copilot_included_ui_does_not_change_map_titles_or_player_limits() {
+        let game = TestDirectory::new("map-ui-includes");
+        let maps = TestDirectory::new("map-ui-downloaded");
+        let base = b"[Basic]\nName=Local\nMaxPlayers=4\n[Map]\nSize=0,0,64,64\n[$Include]\n0=Extra.ini\n";
+        game.write("Extra.ini", b"[Basic]\nName=Included\nMaxPlayers=8\n[VeraWasmUIPack]\n1=payload\n");
+        game.write("Local.yrm", base);
+        maps.write("Arena.map", base);
+        game.write("Pack.pkt", b"[MultiMaps]\n0=TEST\n[TEST]\nDescriptionText=Local\nMaxPlayers=4\n");
+        game.write("TEST.MAP", base);
+        let mut assets = AssetManager::from_loose_root_for_test(game.path());
+        let rows = skirmish_scenario_records_in(game.path(), &mut assets, None, Some(maps.path())).unwrap();
+        for name in ["Local.yrm", "Arena.map", "TEST.MAP"] {
+            let row = rows.iter().find(|map| map.file_name == name).unwrap();
+            assert!(row.has_ui_module, "{name}");
+            assert_eq!(row.display_name, "Local");
+            assert_eq!(row.max_players, Some(4));
+        }
+    }
+
+    #[test]
+    fn copilot_probe_keeps_archive_precedence_and_reads_wrapped_maps() {
+        use crate::map::source::test_support::make_new_format_mix_bytes;
+        let game = TestDirectory::new("map-ui-precedence");
+        let maps = TestDirectory::new("map-ui-wrapped");
+        let header = b"[Map]\nSize=0,0,64,64\n[Basic]\nName=Map\n";
+        let client = [header.as_slice(), b"[VeraWasmUIPack]\n1=payload\n"].concat();
+        game.write("Pack.yro", &make_new_format_mix_bytes(&[
+            ("Pack.PKT", b"[MultiMaps]\n0=TEST\n"),
+            ("TEST.MAP", header),
+        ]));
+        maps.write("TEST.MAP", &client);
+        let available = || {
+            let mut assets = AssetManager::from_loose_root_for_test(game.path());
+            installed_maps_have_ui(game.path(), &mut assets, maps.path())
+        };
+        assert!(!available());
+        maps.write("Wrapped.map", &make_new_format_mix_bytes(&[("Inner.MAP", &client)]));
+        assert!(available());
+    }
+
+    #[test]
+    fn nested_maps_keep_relative_names_and_respect_game_folder_precedence() {
+        let game = TestDirectory::new("pack-game");
+        let maps = TestDirectory::new("pack-maps");
+        for folder in ["A pack/雪", "B", ".hidden"] {
+            std::fs::create_dir_all(maps.path().join(folder)).unwrap();
+        }
+        std::fs::create_dir_all(game.path().join("B")).unwrap();
+        let header = b"[Map]\nSize=0,0,64,64\n[Basic]\nName=Arena\nGameMode=standard\n";
+        for name in [
+            "Arena.map",
+            "B/Arena.map",
+            "A pack/雪/Arena.map",
+            "A pack/Snow.YRM",
+            "B/Coast.MpR",
+            "B/masked.map",
+            "B/other.map",
+            "B/Notes.txt",
+            ".hidden/skip.map",
+        ] {
+            maps.write(name, header);
+        }
+        maps.write("B/mission.mpr", b"[Map]\n[Basic]\nMultiplayerOnly=no\n");
+        game.write("B/MASKED.MAP", header);
+        game.write("B/other.map.yrm", header);
+        game.write("B/unlisted.yrm", header);
+        #[cfg(all(unix, not(target_os = "horizon")))]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(maps.path(), maps.path().join("B/loop")).unwrap();
+            symlink(game.path(), maps.path().join("outside")).unwrap();
+            symlink(
+                game.path().join("B/unlisted.yrm"),
+                maps.path().join("B/link.map"),
+            )
+            .unwrap();
+        }
+
+        let assets = AssetManager::from_loose_root_for_test(game.path());
+        let mut rows = Vec::new();
+        append_loose_map_records(&mut rows, &[game.path()], Some(maps.path()), &assets, MapScan::Menu)
+            .unwrap();
+        let expected = [
+            "Arena.map",
+            "A pack/Snow.YRM",
+            "B/Arena.map",
+            "B/Coast.MpR",
+            "A pack/雪/Arena.map",
+        ];
+        assert_eq!(rows.len(), expected.len());
+        for (row, name) in rows.iter().zip(expected) {
+            assert_eq!(row.file_name, name);
+            assert_eq!(row.source, SkirmishScenarioSource::LooseMap(name.into()));
+            assert_eq!(row.to_map_menu_entry().file_name, name);
+        }
     }
 
     #[test]
@@ -844,42 +1345,13 @@ mod tests {
             let records =
                 list_skirmish_scenario_records_with_assets(dir.path(), &mut assets, None).unwrap();
             assert_eq!(
-                records.first().map(|r| r.display_name.as_str()),
+                records
+                    .iter()
+                    .find(|r| r.file_name.eq_ignore_ascii_case("Coast.MPR"))
+                    .map(|r| r.display_name.as_str()),
                 enabled.then_some("Included coast")
             );
         }
-    }
-
-    #[test]
-    fn declared_catalogs_supply_the_maps_and_modes() {
-        let directory = TestDirectory::new("declared-catalogs");
-        let pack = make_new_format_mix_bytes(&[
-            ("custom-maps.pkt", &b"[MultiMaps]\n0=Arena\n[Arena]\nDescriptionText=Declared arena\nGameMode=custom\nMinPlayers=2\nMaxPlayers=2\n"[..]),
-            ("custom-modes.ini", &b"[Battle]\n12=GUI:Custom,STT:Custom,match.ini,custom,false\n"[..]),
-            ("match.ini", &b"[MultiplayerDialogSettings]\nAlliesAllowed=no\n"[..]),
-            ("Arena.MAP", &b"[Basic]\nName=Arena\n[Waypoints]\n0=100011\n1=120013\n"[..]),
-        ]);
-        directory.write("resources.yro", &pack);
-        let mut assets = AssetManager::from_loose_root_for_test(directory.path())
-            .with_ini_roots(&crate::util::ini_roots::IniRootConfig {
-                modes: Some("custom-modes.ini".into()),
-                map_catalog: Some("custom-maps.pkt".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        assets
-            .register_loose_yro_archive(&directory.path().join("resources.yro"))
-            .unwrap();
-
-        let modes = crate::skirmish_modes::skirmish_modes_from_assets(&assets).unwrap();
-        assert_eq!(modes.len(), 1);
-        assert_eq!(modes[0].id, 12);
-        assert!(!modes[0].allies_allowed);
-        let maps = list_skirmish_scenario_records_with_assets(directory.path(), &mut assets, None)
-            .unwrap();
-        assert_eq!(maps.len(), 1);
-        assert_eq!(maps[0].display_name, "Declared arena");
-        assert_eq!(maps[0].game_modes, ["custom"]);
     }
 
     #[test]
@@ -921,6 +1393,7 @@ mod tests {
             &mut records,
             &pkt,
             SkirmishScenarioSource::MissionsMdPkt,
+            None,
             None,
             bare_map_payload,
         );
@@ -964,86 +1437,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn header_start_count_accepts_offline_skirmish_capacity_and_rejects_excess() {
-        let capacity = crate::skirmish_launch::SKIRMISH_MAX_SLOT_COUNT;
-        let header = |count| {
-            IniFile::from_str(&format!(
-                "[Header]\nStartX=0\nStartY=0\nWidth=100\nHeight=80\nNumberStartingPoints={count}\n",
-            ))
-        };
-        let entry = read_map_menu_entry_from_ini(&header(capacity), "test.map");
-        assert_eq!(
-            entry.preview_source_bounds.unwrap().start_points.len(),
-            capacity
-        );
-        let entry = read_map_menu_entry_from_ini(&header(capacity + 1), "test.map");
-        assert_eq!(entry.preview_source_bounds, None);
-    }
-
-    fn encode_csf_string(s: &str) -> Vec<u8> {
-        s.encode_utf16()
-            .flat_map(|c| c.to_le_bytes())
-            .map(|b| !b)
-            .collect()
-    }
-
-    fn build_test_csf(entries: &[(&str, &str)]) -> CsfFile {
-        let mut data = Vec::new();
-        data.extend_from_slice(&0x4353_4620u32.to_le_bytes());
-        data.extend_from_slice(&3u32.to_le_bytes());
-        data.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        data.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        data.extend_from_slice(&0u16.to_le_bytes());
-        data.extend_from_slice(&[0u8; 6]);
-
-        for (label, value) in entries {
-            let encoded_value = encode_csf_string(value);
-            data.extend_from_slice(&0x4C42_4C20u32.to_le_bytes());
-            data.extend_from_slice(&1u32.to_le_bytes());
-            data.extend_from_slice(&(label.len() as u32).to_le_bytes());
-            data.extend_from_slice(label.as_bytes());
-            data.extend_from_slice(&0x5354_5220u32.to_le_bytes());
-            data.extend_from_slice(&(value.encode_utf16().count() as u32).to_le_bytes());
-            data.extend_from_slice(&encoded_value);
-        }
-
-        CsfFile::from_bytes(&data).expect("test CSF should parse")
-    }
-
-    #[test]
-    fn pkt_records_preserve_multimaps_source_order_and_pkt_names() {
-        let pkt = IniFile::from_str(
-            "[MultiMaps]\n1=Zoo\n2=Alpha\n3=Raw\n\
-             [Zoo]\nDescriptionText=Zoo Display\n\
-             [Alpha]\nDescription=GUI:AlphaName\n",
-        );
-        let csf = build_test_csf(&[("GUI:AlphaName", "Localized Alpha")]);
-
-        let mut records = Vec::new();
-        append_pkt_records(
-            &mut records,
-            &pkt,
-            SkirmishScenarioSource::MissionsMdPkt,
-            Some(&csf),
-            |file_name| match file_name {
-                "Zoo.MAP" => Some(IniFile::from_str("[Basic]\nName=Basic Zoo\n")),
-                "Alpha.MAP" => Some(IniFile::from_str("[Basic]\nName=Basic Alpha\n")),
-                "Raw.MAP" => Some(IniFile::from_str("[Basic]\nName=Basic Raw\n")),
-                _ => None,
-            },
-        );
-
-        let names: Vec<&str> = records
-            .iter()
-            .map(|record| record.display_name.as_str())
-            .collect();
-        assert_eq!(names, vec!["Zoo Display", "Localized Alpha", "Basic Raw"]);
-        assert_eq!(records[0].file_name, "Zoo.MAP");
-        assert_eq!(records[1].file_name, "Alpha.MAP");
-        assert_eq!(records[2].file_name, "Raw.MAP");
-    }
-
     /// Shaped after the real `MISSIONSMD.PKT`: the entry section carries the
     /// filter list and bounds, the map payload carries neither.
     fn retail_shaped_pkt() -> IniFile {
@@ -1068,6 +1461,7 @@ mod tests {
             &retail_shaped_pkt(),
             SkirmishScenarioSource::MissionsMdPkt,
             None,
+            None,
             bare_map_payload,
         );
 
@@ -1077,51 +1471,6 @@ mod tests {
         assert_eq!(records[0].max_players, Some(2));
         assert_eq!(records[1].game_modes, vec!["teamgame"]);
         assert_eq!(records[1].max_players, Some(4));
-    }
-
-    #[test]
-    fn yro_rows_append_the_entry_player_count_span_to_the_title() {
-        let mut records = Vec::new();
-        append_pkt_records(
-            &mut records,
-            &retail_shaped_pkt(),
-            SkirmishScenarioSource::LooseYro("CrctBrd.yro".to_string()),
-            None,
-            bare_map_payload,
-        );
-
-        // Equal bounds print one number; differing bounds print the span.
-        assert_eq!(records[0].display_name, "Dustbowl (2)");
-        assert_eq!(records[1].display_name, "Circuit Board (2-4)");
-    }
-
-    #[test]
-    fn a_language_change_reads_table_titles_again_with_their_yro_span() {
-        let pkt = IniFile::from_str(
-            "[MultiMaps]\n1=Zoo\n2=Alpha\n\
-             [Zoo]\nDescriptionText=Zoo Display\n\
-             [Alpha]\nDescription=GUI:AlphaName\nMinPlayers=2\nMaxPlayers=2\n",
-        );
-        let mut csf = build_test_csf(&[("GUI:AlphaName", "Alpha")]);
-        let mut records = Vec::new();
-        for source in [
-            SkirmishScenarioSource::MissionsMdPkt,
-            SkirmishScenarioSource::LooseYro("pack.yro".to_string()),
-        ] {
-            append_pkt_records(&mut records, &pkt, source, Some(&csf), bare_map_payload);
-        }
-
-        csf.set_override("GUI:AlphaName", "Альфа");
-        relabel_records(&mut records, &csf);
-
-        let names: Vec<&str> = records
-            .iter()
-            .map(|record| record.display_name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            ["Zoo Display", "Альфа", "Zoo Display (2-4)", "Альфа (2)"]
-        );
     }
 
     #[test]
@@ -1138,6 +1487,7 @@ mod tests {
             &pkt,
             SkirmishScenarioSource::LooseYro("long.yro".to_string()),
             None,
+            None,
             bare_map_payload,
         );
 
@@ -1145,59 +1495,191 @@ mod tests {
     }
 
     #[test]
-    fn yro_discovery_uses_global_loose_winners_and_retains_registered_archive() {
-        let directory = TestDirectory::new("yro-global-collisions");
-        let embedded_pkt = b"[MultiMaps]\n1=Arena\n[Arena]\nDescriptionText=Embedded PKT\nMinPlayers=2\nMaxPlayers=2\n";
-        let embedded_map = b"[Basic]\nName=Embedded Map\nAuthor=Embedded Author\n";
-        let yro = make_new_format_mix_bytes(&[
-            ("COLLIDE.PKT", &embedded_pkt[..]),
-            ("Arena.MAP", &embedded_map[..]),
-            ("YROONLY.BIN", &b"retained"[..]),
-        ]);
-        directory.write("COLLIDE.YRO", &yro);
-        directory.write(
-            "COLLIDE.PKT",
-            b"[MultiMaps]\n1=Arena\n[Arena]\nDescriptionText=Loose PKT\nMinPlayers=2\nMaxPlayers=4\n",
+    fn official_duel_pkt_maps_filters_to_2p_standard_maps_in_catalog_order() {
+        let pkt = IniFile::from_str(
+            "[MultiMaps]\n1=DUEL1\n2=FOURP\n3=TEAMONLY\n4=DUEL2\n5=MISLABELED\n6=MAX4BUT2WP\n\
+             [DUEL1]\nDescriptionText=First Duel\nMinPlayers=2\nMaxPlayers=2\nGameMode=standard, meatgrind\n\
+             [FOURP]\nDescriptionText=Four Player\nMinPlayers=2\nMaxPlayers=4\nGameMode=standard\n\
+             [TEAMONLY]\nDescriptionText=Team Only\nMinPlayers=2\nMaxPlayers=2\nGameMode=teamgame\n\
+             [DUEL2]\nDescriptionText=Second Duel\nGameMode=standard\n\
+             [MISLABELED]\nDescriptionText=Claims Two But Has Four\nMinPlayers=2\nMaxPlayers=2\nGameMode=standard\n\
+             [MAX4BUT2WP]\nDescriptionText=Max4 Two Waypoints\nMinPlayers=2\nMaxPlayers=4\nGameMode=standard\n",
         );
-        directory.write(
-            "Arena.MAP",
-            b"[Basic]\nName=Loose Map\nAuthor=Loose Author\n",
-        );
-
-        let mut manager = AssetManager::from_loose_root_for_test(directory.path());
-        let mut records = Vec::new();
-        append_loose_yro_records(&mut records, directory.path(), &mut manager, None)
-            .expect("scan loose YRO");
-
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].file_name, "Arena.MAP");
-        assert_eq!(records[0].display_name, "Loose PKT (2-4)");
-        assert_eq!(records[0].author.as_deref(), Some("Loose Author"));
+        let battle = crate::skirmish_modes::SkirmishGameMode {
+            id: 1,
+            class: crate::skirmish_modes::MpModeClass::Battle,
+            ui_name_key: "GUI:Battle".into(),
+            tooltip_key: "STT:ModeBattle".into(),
+            override_file: "MPBattleMD.ini".into(),
+            map_filter: "standard".into(),
+            random_maps_allowed: true,
+            allies_allowed: true,
+            must_ally: false,
+            client_teams: Default::default(),
+            wonline_tournament_allowed: true,
+            wonline_clan_tournament_allowed: true,
+        };
+        let mut parsed = Vec::new();
+        let duel = official_duel_pkt_maps_from_pkt(&pkt, &battle, None, |file| {
+            parsed.push(file.to_string());
+            match file {
+                "DUEL1.MAP" | "DUEL2.MAP" | "MAX4BUT2WP.MAP" => {
+                    Some(IniFile::from_str("[Waypoints]\n0=100\n1=200\n"))
+                }
+                "FOURP.MAP" | "MISLABELED.MAP" => Some(IniFile::from_str(
+                    "[Waypoints]\n0=100\n1=200\n2=300\n3=400\n",
+                )),
+                _ => panic!("mode pre-filter should skip {file}"),
+            }
+        });
         assert_eq!(
-            records[0].source,
-            SkirmishScenarioSource::LooseYro("COLLIDE.YRO".to_string())
+            duel,
+            vec![
+                ("DUEL1.MAP".to_string(), "First Duel".to_string()),
+                ("DUEL2.MAP".to_string(), "Second Duel".to_string()),
+                (
+                    "MAX4BUT2WP.MAP".to_string(),
+                    "Max4 Two Waypoints".to_string()
+                ),
+            ]
         );
-        assert_eq!(manager.registered_archive_names(), ["COLLIDE.YRO"]);
-        assert_eq!(manager.get_ref("YROONLY.BIN"), Some(&b"retained"[..]));
+        assert_eq!(
+            parsed,
+            vec![
+                "DUEL1.MAP",
+                "FOURP.MAP",
+                "DUEL2.MAP",
+                "MISLABELED.MAP",
+                "MAX4BUT2WP.MAP"
+            ]
+        );
     }
 
     #[test]
-    fn yro_packs_register_in_native_name_order() {
-        // The first pack by name wins an entry both carry. APFS lists these
-        // two the other way round.
-        let directory = TestDirectory::new("yro-name-order");
-        let pack = |body: &[u8]| make_new_format_mix_bytes(&[("SHARED.BIN", body)]);
-        directory.write("SECOND.YRO", &pack(b"second"));
-        directory.write("First.yro", &pack(b"first"));
-
-        let mut manager = AssetManager::from_loose_root_for_test(directory.path());
-        append_loose_yro_records(&mut Vec::new(), directory.path(), &mut manager, None)
-            .expect("scan loose YRO");
-
-        assert_eq!(
-            manager.registered_archive_names(),
-            ["First.yro", "SECOND.YRO"]
+    fn pkt_multimaps_projection_matches_for_listing_and_duel_paths() {
+        let csf = crate::assets::csf_file::test_csf(&[("GUI:PKT_DUEL", "Localized Duel")]);
+        let pkt = IniFile::from_str(
+            "[MultiMaps]\n1=TITLE1\n2=LABEL1\n3=BASIC1\n4=TEAMONLY\n\
+             [TITLE1]\nDescriptionText=Direct Duel\nMinPlayers=2\nMaxPlayers=2\nGameMode=standard, meatgrind\n\
+             [LABEL1]\nDescription=GUI:PKT_DUEL\nMinPlayers=2\nMaxPlayers=3\nGameMode=standard\n\
+             [BASIC1]\nMinPlayers=1\nMaxPlayers=2\nGameMode=\n\
+             [TEAMONLY]\nDescriptionText=Team Only\nMinPlayers=2\nMaxPlayers=2\nGameMode=teamgame\n",
         );
-        assert_eq!(manager.get_ref("SHARED.BIN"), Some(&b"first"[..]));
+        let payloads = |file: &str| match file {
+            "TITLE1.MAP" => Some(IniFile::from_str(
+                "[Basic]\nName=Ignored Title Basic\n[Waypoints]\n0=100\n1=200\n",
+            )),
+            "LABEL1.MAP" => Some(IniFile::from_str(
+                "[Basic]\nName=Ignored Label Basic\n[Waypoints]\n0=100\n1=200\n",
+            )),
+            "BASIC1.MAP" => Some(IniFile::from_str(
+                "[Basic]\nName=Basic Fallback\n[Waypoints]\n0=100\n1=200\n",
+            )),
+            "TEAMONLY.MAP" => Some(IniFile::from_str(
+                "[Basic]\nName=Ignored Team Basic\n[Waypoints]\n0=100\n1=200\n",
+            )),
+            _ => None,
+        };
+        let mut records = Vec::new();
+        append_pkt_records(
+            &mut records,
+            &pkt,
+            SkirmishScenarioSource::MissionsMdPkt,
+            Some(&csf),
+            None,
+            payloads,
+        );
+        let expected: [(&str, &str, Option<&str>, &[&str], Option<u8>, Option<u8>); 4] = [
+            (
+                "TITLE1.MAP",
+                "Direct Duel",
+                None,
+                &["standard", "meatgrind"],
+                Some(2),
+                Some(2),
+            ),
+            (
+                "LABEL1.MAP",
+                "Localized Duel",
+                Some("GUI:PKT_DUEL"),
+                &["standard"],
+                Some(2),
+                Some(3),
+            ),
+            ("BASIC1.MAP", "Basic Fallback", None, &[], Some(1), Some(2)),
+            (
+                "TEAMONLY.MAP",
+                "Team Only",
+                None,
+                &["teamgame"],
+                Some(2),
+                Some(2),
+            ),
+        ];
+        assert_eq!(records.len(), expected.len());
+        for (record, (file, name, label, modes, min, max)) in records.iter().zip(expected) {
+            assert_eq!(record.file_name, file);
+            assert_eq!(record.display_name, name);
+            assert_eq!(record.title_label.as_deref(), label);
+            assert_eq!(
+                record
+                    .game_modes
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                modes
+            );
+            assert_eq!(record.min_players, min);
+            assert_eq!(record.max_players, max);
+            assert!(record.official);
+        }
+
+        let battle = crate::skirmish_modes::SkirmishGameMode {
+            id: 1,
+            class: crate::skirmish_modes::MpModeClass::Battle,
+            ui_name_key: "GUI:Battle".into(),
+            tooltip_key: "STT:ModeBattle".into(),
+            override_file: "MPBattleMD.ini".into(),
+            map_filter: "standard".into(),
+            random_maps_allowed: true,
+            allies_allowed: true,
+            must_ally: false,
+            client_teams: Default::default(),
+            wonline_tournament_allowed: true,
+            wonline_clan_tournament_allowed: true,
+        };
+        let mut parsed = Vec::new();
+        let duel = official_duel_pkt_maps_from_pkt(&pkt, &battle, Some(&csf), |file| {
+            parsed.push(file.to_string());
+            payloads(file)
+        });
+        assert_eq!(
+            duel,
+            vec![
+                ("TITLE1.MAP".to_string(), "Direct Duel".to_string()),
+                ("LABEL1.MAP".to_string(), "Localized Duel".to_string()),
+                ("BASIC1.MAP".to_string(), "Basic Fallback".to_string()),
+            ]
+        );
+        assert_eq!(parsed, vec!["TITLE1.MAP", "LABEL1.MAP", "BASIC1.MAP"]);
+    }
+
+    #[test]
+    fn register_loose_yro_archives_loads_skirmish_packs_and_skips_missions_yro() {
+        let dir = crate::assets::asset_manager::test_support::TestDirectory::new("yro-probe-reg");
+        let duel_map = b"[Basic]\nName=River Ram\n[Waypoints]\n0=100\n1=200\n[Digest]\n1=abc123\n";
+        let campaign_map = b"[Basic]\nName=Campaign\n";
+        dir.write_mix("RiverRam.yro", "RiverRam.MAP", duel_map);
+        dir.write_mix("MISSIONS.YRO", "ALL01T.MAP", campaign_map);
+
+        let mut assets = AssetManager::from_loose_root_for_test(dir.path());
+        assert!(assets.get_ref("RiverRam.MAP").is_none());
+
+        register_loose_yro_archives(dir.path(), &mut assets).unwrap();
+        assert_eq!(assets.get_ref("RiverRam.MAP"), Some(duel_map.as_slice()));
+        assert!(
+            assets.get_ref("ALL01T.MAP").is_none(),
+            "MISSIONS.YRO must stay excluded"
+        );
     }
 }

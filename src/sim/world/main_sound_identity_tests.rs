@@ -16,6 +16,8 @@ use crate::sim::game_entity::GameEntity;
 use crate::sim::house_state::HouseState;
 use crate::sim::movement::locomotor::LocomotorState;
 use crate::sim::snapshot::GameSnapshot;
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_type_handles;
 use serde_json::Value;
 
 fn rules() -> RuleSet {
@@ -55,8 +57,8 @@ fn scene(rules: &RuleSet) -> (Simulation, [u64; 2], u64, u64) {
     let mut sim = Simulation::with_seed(1);
     sim.session.set_map_width_for_test(64);
     sim.session.set_map_height_for_test(64);
-    sim.intern_rule_type_ids(rules);
-    sim.resolve_type_handles(rules);
+    intern_rule_type_ids(&mut sim.interner, rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, rules);
     for (index, name) in ["Local", "Enemy"].into_iter().enumerate() {
         let owner = sim.interner.intern(name);
         sim.houses
@@ -69,15 +71,22 @@ fn scene(rules: &RuleSet) -> (Simulation, [u64; 2], u64, u64) {
         actor.set_owner_for_test(owner);
         actor.set_type_ref_for_test(sim.interner.get("SQD").unwrap());
         actor.set_category_for_test(EntityCategory::Unit);
-        actor.lifecycle.set_in_limbo_for_test(false);
-        actor.lifecycle.set_object_alive_for_test(true);
         actor.locomotor = Some(LocomotorState::from_object_type(
             rules.object("SQD").unwrap(),
             0,
         ));
         // Supplied Process result, as in the native no-movement tail controls.
-        actor.body_frame_counter.set_for_test(1);
         sim.substrate.entities.insert(actor);
+        let status = sim.substrate.entities.status_mut_for_test(id).unwrap();
+        status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+        status
+            .lifecycle_mut_for_test()
+            .set_object_alive_for_test(true);
+        sim.substrate
+            .entities
+            .body_frame_counter_mut_for_test(id)
+            .unwrap()
+            .set_for_test(1);
         id
     });
     let gun = sim
@@ -118,7 +127,7 @@ fn presentation_main_service_cannot_change_later_projectile_identity() {
     assert_eq!(quiet.state_hash(), serviced.state_hash());
 
     let (_, quiet_draws) = crate::sim::rng::trace_draws(|| {
-        Simulation::tick_move_sound_after_process(
+        Simulation::tick_after_motion(
             &quiet.interner,
             &quiet.session,
             &mut quiet.main_rng,
@@ -127,9 +136,11 @@ fn presentation_main_service_cannot_change_later_projectile_identity() {
             &quiet.houses,
             quiet_squids[0],
             0,
+            false,
+            None,
             &rules,
         );
-        Simulation::tick_move_sound_after_process(
+        Simulation::tick_after_motion(
             &quiet.interner,
             &quiet.session,
             &mut quiet.main_rng,
@@ -138,11 +149,13 @@ fn presentation_main_service_cannot_change_later_projectile_identity() {
             &quiet.houses,
             quiet_squids[1],
             0,
+            false,
+            None,
             &rules,
         );
     });
     let (_, serviced_draws) = crate::sim::rng::trace_draws(|| {
-        Simulation::tick_move_sound_after_process(
+        Simulation::tick_after_motion(
             &serviced.interner,
             &serviced.session,
             &mut serviced.main_rng,
@@ -151,12 +164,14 @@ fn presentation_main_service_cannot_change_later_projectile_identity() {
             &serviced.houses,
             serviced_squids[0],
             0,
+            false,
+            None,
             &rules,
         );
         // One ordinary inclusive draw on the same Main between otherwise
         // identical paid Foot visits. No Scenario or MapGen is drawn.
         let _ = serviced.main_rng.next_range_i32_inclusive(0, 1);
-        Simulation::tick_move_sound_after_process(
+        Simulation::tick_after_motion(
             &serviced.interner,
             &serviced.session,
             &mut serviced.main_rng,
@@ -165,6 +180,8 @@ fn presentation_main_service_cannot_change_later_projectile_identity() {
             &serviced.houses,
             serviced_squids[1],
             0,
+            false,
+            None,
             &rules,
         );
     });

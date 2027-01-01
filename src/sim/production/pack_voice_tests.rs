@@ -4,6 +4,7 @@ use super::*;
 use crate::sim::combat::Health;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::house_state::HouseState;
+use crate::sim::world::deploy_voice_request;
 use crate::util::save_codec;
 use serde_json::json;
 
@@ -29,7 +30,7 @@ fn retail_slave_miner_selling_stage_queues_its_pack_voice_before_deploy_sound() 
         let coords = &row["calls"][1]["coords"];
         let rx = u16::try_from(coords[0].as_i64().unwrap() >> 8).unwrap();
         let ry = u16::try_from(coords[1].as_i64().unwrap() >> 8).unwrap();
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+        let (mut entity, entity_hot) = GameEntity::new_at_frame_zero_for_test(
             1,
             rx,
             ry,
@@ -44,7 +45,7 @@ fn retail_slave_miner_selling_stage_queues_its_pack_voice_before_deploy_sound() 
             false,
         );
         entity.set_archive_target(Some(crate::sim::combat::TargetKind::Cell(rx, ry)));
-        sim.substrate.entities.insert(entity);
+        sim.substrate.entities.insert_pair((entity, entity_hot));
         let mut terrain = crate::map::resolved_terrain::test_flat_ground_grid(16);
         if row["name"] == "resource_destination" {
             terrain.cell_mut_for_test(rx, ry).unwrap().land_type =
@@ -112,7 +113,17 @@ fn a_clients_own_deploy_click_does_not_reach_the_state_hash() {
         let entity = sim.substrate.entities.get_mut(miner).unwrap();
         entity.seldom.suppress_deploy_voice.suppress();
         if clicked {
-            let _ = sim.deploy_voice_request(&rules, miner, true);
+            let _ = deploy_voice_request(
+                &mut sim.substrate.entities,
+                &sim.interner,
+                &sim.session,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                &rules,
+                miner,
+                true,
+            );
             assert!(!sim.entities().get(miner).unwrap().deploy_voice_suppressed());
         }
         sim

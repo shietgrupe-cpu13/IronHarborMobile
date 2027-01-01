@@ -4,16 +4,16 @@
 //! retains the durable `[Skirmish]` snapshot, the process-continuity Scenario
 //! RNG, and Cooperative progress records across shell closes and matches.
 
-pub(crate) mod cooperative;
+pub mod cooperative;
 mod persistence;
 mod saved_setups;
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::app::loading::init::MapMenuEntry;
 use crate::app::scenario_catalog::ScenarioCatalog;
 use crate::assets::asset_manager::AssetManager;
+use crate::map::scenario_menu::MapMenuEntry;
 use crate::map::skirmish_scenarios::{
     SkirmishScenarioRecord, SkirmishScenarioSource, record_matches_mode,
 };
@@ -33,7 +33,7 @@ use cooperative::{
     CooperativeProgressRecord, CooperativeProgressState, CooperativeRegistry,
     draw_country_for_progress,
 };
-pub(crate) use persistence::SetupProfile;
+pub use persistence::SetupProfile;
 use persistence::{
     MultiplayerSetupSnapshot, SKIRMISH_PERSISTED_SLOT_COUNT, SkirmishGlobalDefaults,
     SkirmishPersistedSlot, read_setup_snapshot,
@@ -42,7 +42,7 @@ use persistence::{
 use crate::app::persistence::profile_file;
 const CONCRETE_ITEM_DATA: i32 = -1;
 /// A MultiPlayer pick's Random item data, which My Information also stores.
-pub(crate) const RANDOM_ITEM_DATA: i32 = -2;
+pub const RANDOM_ITEM_DATA: i32 = -2;
 const MULTIPLAYER_HANDLE_UNITS: usize = 0x14;
 const MULTIPLAYER_HANDLE_LIMIT_BYTES: usize = 19;
 const DEFAULT_MULTIPLAYER_HANDLE: &[u8] = b"[New Player]";
@@ -66,7 +66,7 @@ fn stock_handle_bytes() -> Vec<u8> {
 
 /// VERA HTTPS account names also become persona INI section names. Keep their
 /// admission shared by the HTTP response and the handle owner.
-pub(crate) fn validate_online_handle(name: &str) -> anyhow::Result<()> {
+pub fn validate_online_handle(name: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::ui::wol_account::valid_name(name),
         "online service returned an invalid player name"
@@ -86,7 +86,7 @@ enum HandleSource {
 /// Only Ares' Country loading screen reads that Country before Full_Init
 /// (`loading::pump`), so this runs only when the Rules are read the Ares way;
 /// any other game keeps the direct launch as it was.
-pub(crate) fn prepare_external_skirmish_countries(
+pub fn prepare_external_skirmish_countries(
     assets: &mut crate::app::process_assets::ProcessAssets,
     session: &SkirmishLaunchSession,
 ) {
@@ -186,7 +186,7 @@ impl LocalMultiplayerPreferences {
 }
 
 /// Borrowed presentation of the active canonical Cooperative progress record.
-pub(crate) struct CooperativeSetupView<'a> {
+pub struct CooperativeSetupView<'a> {
     /// `0x005C23B0`'s countries; None leaves the combos as they are.
     pub player_countries: Option<&'a [String]>,
     /// `NAME:COOPDESC%d%d`'s `(CampaignType, CurrentMap)`, while the active
@@ -198,14 +198,14 @@ pub(crate) struct CooperativeSetupView<'a> {
 
 /// The Cooperative mode object's state with the process owners its slots
 /// use: the campaign registry and the Scenario RNG.
-pub(crate) struct CooperativeParts<'a> {
+pub struct CooperativeParts<'a> {
     pub progress: &'a mut CooperativeProgressState,
     pub registry: &'a CooperativeRegistry,
     pub rng: &'a mut SimRng,
 }
 
 /// App-owned state whose lifetime matches the front-end process, not one map.
-pub(crate) struct MultiplayerShellRuntime {
+pub struct MultiplayerShellRuntime {
     snapshot: MultiplayerSetupSnapshot,
     lan_snapshot: MultiplayerSetupSnapshot,
     wol_snapshot: MultiplayerSetupSnapshot,
@@ -222,7 +222,7 @@ pub(crate) struct MultiplayerShellRuntime {
     /// ([`Self::open_lan_name_box`]). Not saved.
     lan_name_opened: Vec<u8>,
     /// The taunt command's process-static rate clock `[0x00825C88]`.
-    taunt_clock: crate::app::input::taunt::TauntClock,
+    taunt_clock: crate::app::types::TauntClock,
     scenario_start_header: crate::map::preview::ScenarioStartHeader,
     /// Scenario `+0x112C..+0x11DF`, the start staging a LAN `'W'` carries.
     scenario_start_staging: crate::map::preview::ScenarioStartStaging,
@@ -249,6 +249,13 @@ pub(crate) struct MultiplayerShellRuntime {
     /// launch the roster above was last built from: its rows then carry
     /// Ares' random weights and a Random country takes Ares' weighted draw.
     country_roster_ares: bool,
+    /// NPatch `[General] PlayableCountries=`: the highest Country index a
+    /// shell Random country may draw, from the launch the roster was built
+    /// from. Absent data keeps the stock `9`.
+    country_roster_playable_countries: u32,
+    /// Whether the roster's launch plays NPatch, so its random-country keys
+    /// also cap the Ares weighted draw.
+    country_roster_npatch: bool,
     /// Process A8EB68, initialized0; independent of COOPMD AIDifficulty.
     cooperative_difficulty: i32,
     /// `[0xA8B254]`, the multiplayer scenario index (catalog order, BSS 0).
@@ -265,14 +272,56 @@ pub(crate) struct MultiplayerShellRuntime {
 }
 
 impl MultiplayerShellRuntime {
-    pub(crate) fn set_lobby_colors(
+    /// An unhydrated runtime for the first startup frames. Startup replaces
+    /// it with [`Self::initialize`] once the splash hold is on screen.
+    pub fn pending_startup(seed: u32) -> Self {
+        let defaults =
+            skirmish_global_defaults(&crate::ui::skirmish_shell::SkirmishShellState::default());
+        let (
+            snapshot,
+            [lan_snapshot, wol_snapshot],
+            local_preferences,
+            lan_observer_mode,
+            settings_ini,
+        ) = load_persistence(None, defaults);
+        Self {
+            snapshot,
+            lan_snapshot,
+            wol_snapshot,
+            local_preferences,
+            settings_ini,
+            lan_observer_mode,
+            lan_name_opened: Vec::new(),
+            taunt_clock: Default::default(),
+            scenario_rng: SimRng::new(u64::from(seed)),
+            random_map_options: crate::map::rmg::RmgOptions::default(),
+            urban_areas_read: false,
+            ini_path: None,
+            last_setup: None,
+            named_setups: Vec::new(),
+            cooperative_registry: CooperativeRegistry::default(),
+            cooperative_progress: CooperativeProgressState::default(),
+            cooperative_country_roster: Vec::new(),
+            country_roster_ares: false,
+            country_roster_playable_countries: 0,
+            country_roster_npatch: false,
+            cooperative_difficulty: 0,
+            scenario_index: 0,
+            scenario_start_header: crate::map::preview::ScenarioStartHeader::default(),
+            scenario_start_staging: Default::default(),
+            gameplay_scenario_return_pending: false,
+            lobby_colors: Default::default(),
+        }
+    }
+
+    pub fn set_lobby_colors(
         &mut self,
         colors: crate::rules::skirmish_colors::SkirmishColorMode,
     ) {
         self.lobby_colors = colors;
     }
 
-    pub(crate) fn read_multiplayer_settings(
+    pub fn read_multiplayer_settings(
         &mut self,
         process_assets: &mut crate::app::process_assets::ProcessAssets,
     ) {
@@ -285,26 +334,31 @@ impl MultiplayerShellRuntime {
 
     /// Derived HouseType ID/Name view. Refresh after either native registry
     /// allocation or the PrepareSession body pass; choices remain native indices.
-    pub(crate) fn refresh_multiplayer_country_catalog(
+    pub fn refresh_multiplayer_country_catalog(
         &mut self,
         process_assets: &crate::app::process_assets::ProcessAssets,
     ) {
         // Ares.dll's rows when it is loaded (the game is read the Ares way).
         let ares = process_assets.reads_ares_way();
         self.country_roster_ares = ares;
+        self.country_roster_playable_countries = process_assets.playable_countries();
+        self.country_roster_npatch = process_assets.npatch_plays();
         self.cooperative_country_roster = if ares {
             process_assets
                 .country_random_rows()
                 .into_iter()
-                .map(|(id, name, multiplay, random_weight, ai_random_weight)| {
-                    CooperativeCountryRosterEntry::new_with_random(
-                        id,
-                        name,
-                        multiplay,
-                        random_weight,
-                        ai_random_weight,
-                    )
-                })
+                .map(
+                    |(country_index, id, name, multiplay, random_weight, ai_random_weight)| {
+                        CooperativeCountryRosterEntry::new_with_random(
+                            id,
+                            name,
+                            multiplay,
+                            random_weight,
+                            ai_random_weight,
+                        )
+                        .with_country_index(country_index)
+                    },
+                )
                 .collect()
         } else {
             process_assets
@@ -317,7 +371,7 @@ impl MultiplayerShellRuntime {
     /// CreateHouses687FBD directly dereferences HouseTypeArray[index]. Reject
     /// an unallocated identity before that undefined native domain; allocated
     /// custom entries remain valid even when stock menu/loading art is absent.
-    pub(crate) fn validate_network_countries(
+    pub fn validate_network_countries(
         &self,
         launch: &SkirmishLaunchSession,
     ) -> Result<(), CooperativeError> {
@@ -338,7 +392,7 @@ impl MultiplayerShellRuntime {
         Ok(())
     }
 
-    pub(crate) fn clear_network_cooperative_partners(&mut self) {
+    pub fn clear_network_cooperative_partners(&mut self) {
         self.cooperative_progress.clear_network_partners();
     }
 
@@ -353,7 +407,7 @@ impl MultiplayerShellRuntime {
     /// Add_Message's typing-reveal gate for a session mode
     /// (`0x005D3D8A..0x005D3DBD`): LANScrollText in LAN, WOLScrollText in
     /// WOL, on otherwise.
-    pub(crate) fn scroll_text(&self, mode: crate::sim::scenario_session::ScenarioGameMode) -> bool {
+    pub fn scroll_text(&self, mode: crate::sim::scenario_session::ScenarioGameMode) -> bool {
         use crate::sim::scenario_session::ScenarioGameMode;
         match mode {
             ScenarioGameMode::Lan => self.local_preferences.toggles.lan_scroll_text,
@@ -365,7 +419,7 @@ impl MultiplayerShellRuntime {
     /// TauntsOn for a session mode: `LANTaunts` in LAN, `WOLTaunts` in WOL,
     /// `None` where the Diplomacy box is hidden and taunts are never sent
     /// (`0x006580E0..0x0065810C`, `0x0053639A..0x005363C0`).
-    pub(crate) fn taunts_on(
+    pub fn taunts_on(
         &self,
         mode: crate::sim::scenario_session::ScenarioGameMode,
     ) -> Option<bool> {
@@ -380,7 +434,7 @@ impl MultiplayerShellRuntime {
     /// The taunt command's last two gates and its clock write
     /// (`0x0053637F..0x005363C6`): the 5 s clock, then the mode's TauntsOn;
     /// only when both pass is the clock set to `now_ms`.
-    pub(crate) fn admit_taunt(
+    pub fn admit_taunt(
         &mut self,
         mode: crate::sim::scenario_session::ScenarioGameMode,
         now_ms: u64,
@@ -394,7 +448,7 @@ impl MultiplayerShellRuntime {
 
     /// Diplomacy box 0x730's click writes the current mode's byte
     /// (`0x006582F9` LAN, `0x00658313` WOL); it persists only at game end.
-    pub(crate) fn set_taunts_on(
+    pub fn set_taunts_on(
         &mut self,
         mode: crate::sim::scenario_session::ScenarioGameMode,
         on: bool,
@@ -411,7 +465,7 @@ impl MultiplayerShellRuntime {
     /// returns in GameMode 1..4 with replay bit 2 of `0x00A8D5F8` clear
     /// (VERA has no replay playback, so the bit is always clear):
     /// WriteBool the four toggles, then save VERA.INI.
-    pub(crate) fn persist_session_toggles(&mut self) {
+    pub fn persist_session_toggles(&mut self) {
         self.persist_preferences(|runtime, existing| {
             let toggles = runtime.local_preferences.toggles;
             crate::util::ini_writer::set_ini_values(
@@ -439,7 +493,7 @@ impl MultiplayerShellRuntime {
     /// bytes (`0x005DC6A6`), so every player, this one too, reads the same name.
     /// Beyond ASCII it is not the text the name boxes show
     /// ([`Self::handle_text`]), which on Windows went through a code page.
-    pub(crate) fn local_participant(&self) -> crate::skirmish_launch::SkirmishHumanSlot {
+    pub fn local_participant(&self) -> crate::skirmish_launch::SkirmishHumanSlot {
         let preferences = &self.local_preferences;
         crate::skirmish_launch::SkirmishHumanSlot {
             raw_slot_index: Some(0),
@@ -454,7 +508,7 @@ impl MultiplayerShellRuntime {
 
     /// The handle as the name boxes show it: the text a code page stored
     /// (`acp_decode`), where [`Self::local_participant`] reads its bytes.
-    pub(crate) fn handle_text(&self) -> String {
+    pub fn handle_text(&self) -> String {
         crate::util::native_string::acp_decode(&self.local_preferences.handle_bytes)
     }
 
@@ -497,7 +551,7 @@ impl MultiplayerShellRuntime {
     /// the profile in EDX). Slot01..07 describe visible rows1..7; row0 is the
     /// new local host. 697F10 uses defaults2/2 for both. The same process
     /// profile retains VERA network rows8..29 without adding disk keys.
-    pub(crate) fn new_network_setup(
+    pub fn new_network_setup(
         &mut self,
         profile: SetupProfile,
         prefer_computer_mode: bool,
@@ -506,13 +560,13 @@ impl MultiplayerShellRuntime {
         mut options: crate::skirmish_launch::SkirmishLaunchOptions,
         bounds: crate::ui::skirmish_shell::SkirmishTrackbarBounds,
         observe: bool,
-        room: crate::app::match_runtime::session::NetworkRoom,
+        room: crate::app::session_types::NetworkRoom,
     ) -> anyhow::Result<(
         SkirmishLaunchSession,
-        [crate::app::match_runtime::session::NetworkVacancy;
+        [crate::app::session_types::NetworkVacancy;
             crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT],
     )> {
-        use crate::app::match_runtime::session::NetworkVacancy;
+        use crate::app::session_types::NetworkVacancy;
         use crate::skirmish_launch::{
             AiDifficulty, LaunchStartPosition, LaunchTeam, SkirmishAiSlot, SkirmishLaunchMode,
         };
@@ -613,6 +667,7 @@ impl MultiplayerShellRuntime {
                 4 => Some(AiDifficulty::Easy),
                 5 => Some(AiDifficulty::Normal),
                 6 => Some(AiDifficulty::Hard),
+                8 => Some(AiDifficulty::Vera),
                 _ => None,
             };
             // A fallback smaller map cannot admit an extended saved AI. This
@@ -636,7 +691,8 @@ impl MultiplayerShellRuntime {
                     },
                     color_random: !self.lobby_colors.is_lobby_priority(persisted.colour),
                     start_position: LaunchStartPosition::Auto,
-                    team: if mode.allies_allowed {
+                    // RA2 Mode: no team, as `native_network_row_defaults` gives.
+                    team: if mode.allies_allowed && !crate::util::ra2_launch::enabled() {
                         LaunchTeam::Team(3)
                     } else {
                         LaunchTeam::None
@@ -663,17 +719,17 @@ impl MultiplayerShellRuntime {
     /// 5ED400 snapshots current controls into the retained LAN or WOL
     /// profile at Back/Start. It neither resolves random choices nor persists
     /// MultiPlayer.
-    pub(crate) fn remember_network_setup(
+    pub fn remember_network_setup(
         &mut self,
         profile: SetupProfile,
         launch: &SkirmishLaunchSession,
-        vacancies: [Option<crate::app::match_runtime::session::NetworkVacancy>;
+        vacancies: [Option<crate::app::session_types::NetworkVacancy>;
             crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT],
         row_choices: [Option<crate::skirmish_launch::SkirmishLocalSlot>;
             crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT],
         catalog: &crate::app::scenario_catalog::ScenarioCatalog,
     ) {
-        use crate::app::match_runtime::session::NetworkVacancy;
+        use crate::app::session_types::NetworkVacancy;
         use crate::skirmish_launch::AiDifficulty;
         let snapshot = match profile {
             SetupProfile::Lan => &mut self.lan_snapshot,
@@ -709,6 +765,7 @@ impl MultiplayerShellRuntime {
                         AiDifficulty::Easy => 4,
                         AiDifficulty::Normal => 5,
                         AiDifficulty::Hard => 6,
+                        AiDifficulty::Vera => 8,
                     },
                     country: ai.country_shell_value(),
                     colour: ai.color_shell_value(),
@@ -751,7 +808,7 @@ impl MultiplayerShellRuntime {
 
     /// SessionClass__WriteMultiPlayerSettings 6990A0 writes every profile;
     /// only the network profile the setup edited can differ from disk.
-    pub(crate) fn persist_network_setup(&mut self, profile: SetupProfile) {
+    pub fn persist_network_setup(&mut self, profile: SetupProfile) {
         self.persist_preferences(|runtime, existing| {
             let preferences = runtime.update_local_preference_bytes(existing);
             runtime
@@ -762,14 +819,14 @@ impl MultiplayerShellRuntime {
 
     /// The LAN lobby's name box opens on the handle: the text it shows. The
     /// handle's bytes stay here for [`Self::set_lan_name`].
-    pub(crate) fn open_lan_name_box(&mut self) -> String {
+    pub fn open_lan_name_box(&mut self) -> String {
         self.lan_name_opened = self.local_preferences.handle_bytes.clone();
         self.handle_text()
     }
 
     /// Session handle `[0xA8B380]` from the LAN lobby's name box, which BB
     /// copies there on each change (`0x5DDE4A..0x5DDE78`).
-    pub(crate) fn set_lan_name(&mut self, name: &str) {
+    pub fn set_lan_name(&mut self, name: &str) {
         let opened = &self.lan_name_opened;
         let opened_text = crate::util::native_string::acp_decode(opened);
         self.local_preferences.handle_bytes = Self::name_box_bytes(name, &opened_text, opened);
@@ -778,7 +835,7 @@ impl MultiplayerShellRuntime {
 
     /// Session handle `[0xA8B380]`: the WOL nickname after a successful login
     /// (`0x007864C0`).
-    pub(crate) fn set_handle(&mut self, name: &str) {
+    pub fn set_handle(&mut self, name: &str) {
         self.local_preferences.handle_source = HandleSource::Native;
         self.local_preferences.handle_bytes = crate::util::native_string::acp_encode(name);
         self.local_preferences
@@ -788,14 +845,14 @@ impl MultiplayerShellRuntime {
 
     /// VERA online account identity is independent of native WOL/Handle byte
     /// limits. Keep one full name for every subsequent setup and rematch reader.
-    pub(crate) fn accept_online_handle(&mut self, name: &str) -> anyhow::Result<()> {
+    pub fn accept_online_handle(&mut self, name: &str) -> anyhow::Result<()> {
         validate_online_handle(name)?;
         self.local_preferences.handle_bytes = name.as_bytes().to_vec();
         self.local_preferences.handle_source = HandleSource::AuthenticatedOnline;
         Ok(())
     }
 
-    pub(crate) fn release_online_handle(&mut self) {
+    pub fn release_online_handle(&mut self) {
         self.local_preferences.handle_source = HandleSource::Native;
         self.local_preferences
             .handle_bytes
@@ -807,29 +864,29 @@ impl MultiplayerShellRuntime {
     /// is a concrete pick with Ex -1. The WOL connect applies the persona's
     /// Country and Color this way (`0x00786938`, `0x0078694B`). The draw
     /// branch (flag set) has no caller here.
-    pub(crate) fn set_side_and_color(&mut self, side: i32, color: i32) {
+    pub fn set_side_and_color(&mut self, side: i32, color: i32) {
         let preferences = &mut self.local_preferences;
         (preferences.side, preferences.side_ex) = persona_pick(side);
         (preferences.color_index, preferences.color_ex) = persona_pick(color);
     }
 
-    pub(crate) fn lan_observer(&self) -> bool {
+    pub fn lan_observer(&self) -> bool {
         self.lan_observer_mode != 0
     }
 
     /// BB Create/double-click compare the raw persisted integer with exactly1.
-    pub(crate) fn lan_create_observer(&self) -> bool {
+    pub fn lan_create_observer(&self) -> bool {
         self.lan_observer_mode == 1
     }
 
-    pub(crate) fn set_lan_observer(&mut self, observer: bool) {
+    pub fn set_lan_observer(&mut self, observer: bool) {
         self.lan_observer_mode = i32::from(observer);
     }
 
     /// `0x5EE190`: `[MultiPlayer] ObserverMode` from the process VERA.INI
     /// object (ReadInt, default 0), as `WOL_Main`'s settings reader ends
     /// (`0x0077DED0`). An unsaved lobby toggle reverts here.
-    pub(crate) fn reload_observer_mode(&mut self) {
+    pub fn reload_observer_mode(&mut self) {
         let ini = IniFile::from_bytes(&self.settings_ini).unwrap_or_else(|_| IniFile::from_str(""));
         self.lan_observer_mode = ini
             .section_or_empty("MultiPlayer")
@@ -838,7 +895,7 @@ impl MultiplayerShellRuntime {
 
     /// `0x5EE1B0` alone: write `[MultiPlayer] ObserverMode` and save, as WOL
     /// Options' writer ends (`0x0077DFD0`).
-    pub(crate) fn persist_observer_mode(&mut self) {
+    pub fn persist_observer_mode(&mut self) {
         self.persist_preferences(|runtime, existing| {
             crate::util::ini_writer::set_ini_values(
                 existing,
@@ -853,7 +910,7 @@ impl MultiplayerShellRuntime {
 
     /// BB Main Menu saves ObserverMode through 5EE1B0; this is separate from
     /// the six-field SessionClass writer and does not change Skirmish settings.
-    pub(crate) fn persist_lan_preferences(&mut self) {
+    pub fn persist_lan_preferences(&mut self) {
         self.persist_preferences(|runtime, existing| {
             let updated = runtime.update_local_preference_bytes(existing);
             crate::util::ini_writer::set_ini_values(
@@ -867,7 +924,7 @@ impl MultiplayerShellRuntime {
         });
     }
 
-    pub(crate) fn persist_local_preferences(&mut self) {
+    pub fn persist_local_preferences(&mut self) {
         self.persist_preferences(|runtime, existing| {
             runtime.update_local_preference_bytes(existing)
         });
@@ -875,16 +932,16 @@ impl MultiplayerShellRuntime {
 
     /// BD full-options receive5E5AAB refreshes persistent Color+17C only;
     /// ColorEx and both Side fields retain their prior user selection.
-    pub(crate) fn accept_network_local_color(&mut self, color_index: u8) {
+    pub fn accept_network_local_color(&mut self, color_index: u8) {
         self.local_preferences.color_index = i32::from(color_index);
     }
 
-    pub(crate) fn set_preferred_game_mode(&mut self, mode: i32) {
+    pub fn set_preferred_game_mode(&mut self, mode: i32) {
         self.local_preferences.game_mode = mode;
     }
 
     /// SessionClass6990A0's cache is shared by LAN, WOL and Skirmish.
-    pub(crate) fn update_local_preferences(
+    pub fn update_local_preferences(
         &mut self,
         player: &crate::skirmish_launch::SkirmishHumanSlot,
         mode: i32,
@@ -928,7 +985,7 @@ impl MultiplayerShellRuntime {
     /// Host ProcessRandomAssignments69B8C0 consumes this process Scenario
     /// cursor. The accepted host seed reseeds gameplay later at52E619.
     /// A Random country never lands on one of VERA's room bans, `banned`.
-    pub(crate) fn resolve_network_assignments(
+    pub fn resolve_network_assignments(
         &mut self,
         session: &SkirmishLaunchSession,
         banned: &[LaunchCountry],
@@ -942,8 +999,20 @@ impl MultiplayerShellRuntime {
         let registry = &self.cooperative_registry;
         let roster = &self.cooperative_country_roster;
         let ares = self.country_roster_ares;
+        let playable_countries = self.country_roster_playable_countries;
+        let npatch = self.country_roster_npatch;
         let mut draw_country = |role, rng: &mut SimRng| {
-            draw_shell_country(registry, progress.as_ref(), roster, ares, role, rng, banned)
+            draw_shell_country(
+                registry,
+                progress.as_ref(),
+                roster,
+                ares,
+                playable_countries,
+                npatch,
+                role,
+                rng,
+                banned,
+            )
         };
         let mut assignments = ShellRandomAssignmentState::new(session, self.lobby_colors);
         assignments.resolve_humans(&mut self.scenario_rng, &mut draw_country)?;
@@ -956,7 +1025,7 @@ impl MultiplayerShellRuntime {
     /// Establish the front-end Scenario cursor, then construct Cooperative
     /// progress before reading the durable shell snapshot. Stock Cooperative
     /// data advances the freshly seeded cursor by ten logical `(0,2)` calls.
-    pub(crate) fn initialize(
+    pub fn initialize(
         seed: u32,
         process_assets: &mut crate::app::process_assets::ProcessAssets,
         ra2_dir: Option<&Path>,
@@ -1016,6 +1085,8 @@ impl MultiplayerShellRuntime {
             cooperative_progress,
             cooperative_country_roster,
             country_roster_ares,
+            country_roster_playable_countries: process_assets.playable_countries(),
+            country_roster_npatch: process_assets.npatch_plays(),
             cooperative_difficulty: 0,
             scenario_index: 0,
             scenario_start_header: crate::map::preview::ScenarioStartHeader::default(),
@@ -1038,7 +1109,7 @@ impl MultiplayerShellRuntime {
 
     /// A new `0x102`: the setup hydrate, the selected mode's Team refresh and
     /// the selected map's row hide pass, with VERA's map and last-setup fixes.
-    pub(crate) fn open_skirmish_page(
+    pub fn open_skirmish_page(
         &self,
         state: &mut SkirmishShellState,
         catalog: &ScenarioCatalog,
@@ -1055,14 +1126,14 @@ impl MultiplayerShellRuntime {
         let last = self
             .last_setup
             .as_ref()
-            .and_then(|last| Some((local_map_index(records, &last.map)?, &last.setup)));
+            .and_then(|last| Some((local_map_index(records, &last.map)?, last)));
         if let Some((index, _)) = last {
-            state.selected_map_idx = index;
+            state.set_selected_map_idx(index);
         } else if records
-            .get(state.selected_map_idx)
+            .get(state.selected_map_idx())
             .is_some_and(|record| record.is_online())
         {
-            state.selected_map_idx = catalog.first_local_index().unwrap_or(records.len());
+            state.set_selected_map_idx(catalog.first_local_index().unwrap_or(records.len()));
         }
         align_client_map_mode(state, records, modes);
         crate::ui::skirmish_shell::repair_teams_for_selected_mode(state, modes);
@@ -1071,25 +1142,34 @@ impl MultiplayerShellRuntime {
         // `[Skirmish]`'s seven and every start and team. The player's side
         // and colour come from `[MultiPlayer]`, which the network rooms
         // share. A country absent from this game's choices is repaired below.
-        if let Some((_, setup)) = last {
+        if let Some((_, last)) = last {
             let shown = SkirmishSavedSetup::capture(state, maps).player;
-            let mut setup = setup.clone();
-            setup.player.country = shown.country;
+            let mut setup = last.setup.clone();
+            // The last setup says whether the player watched.
+            if setup.player.country != crate::ui::skirmish_shell::SkirmishCountryChoice::Observer {
+                setup.player.country = shown.country;
+            }
             setup.player.color = shown.color;
+            // The editions seat computers differently (RA2 Mode on no team,
+            // Yuri's Revenge on Team D where the mode allows alliances), so
+            // a page left in the other one keeps this page's computer teams.
+            if last.ra2 != crate::util::ra2_launch::enabled() {
+                setup.keep_computer_teams_shown();
+            }
             setup.apply(state, maps);
         }
         state.repair_country_selections();
     }
 
     /// VERA's Setups page: each named setup's name and when it was saved.
-    pub(crate) fn named_setups(&self) -> impl Iterator<Item = (&str, u64)> {
+    pub fn named_setups(&self) -> impl Iterator<Item = (&str, u64)> {
         self.named_setups
             .iter()
             .map(|setup| (setup.name.as_str(), setup.saved))
     }
 
     /// Whether a setup of that name is saved, whatever its ASCII case.
-    pub(crate) fn has_named_setup(&self, name: &str) -> bool {
+    pub fn has_named_setup(&self, name: &str) -> bool {
         self.named_setups
             .iter()
             .any(|setup| saved_setups::same_name(&setup.name, name))
@@ -1098,20 +1178,20 @@ impl MultiplayerShellRuntime {
     /// Save the page under `name` with its map and game mode, replacing a
     /// setup of the same name, and write `SkirmishSetups.ini`. A failed
     /// write keeps it for this run.
-    pub(crate) fn save_named_setup(
+    pub fn save_named_setup(
         &mut self,
         name: &str,
         saved: u64,
         state: &SkirmishShellState,
         maps: &[MapMenuEntry],
     ) {
-        let Some(map) = maps.get(state.selected_map_idx) else {
+        let Some(map) = maps.get(state.selected_map_idx()) else {
             return;
         };
         let setup = saved_setups::NamedSetup {
             name: name.trim().to_owned(),
             map: saved_setups::map_key(&map.file_name),
-            mode: Some(state.selected_mode.id),
+            mode: Some(state.selected_mode().id),
             saved,
             setup: SkirmishSavedSetup::capture(state, maps),
         };
@@ -1122,7 +1202,7 @@ impl MultiplayerShellRuntime {
     }
 
     /// Delete the named setup from the list and the file.
-    pub(crate) fn delete_named_setup(&mut self, name: &str) {
+    pub fn delete_named_setup(&mut self, name: &str) {
         self.named_setups
             .retain(|kept| !saved_setups::same_name(&kept.name, name));
         self.update_setups_file(|file| saved_setups::remove_named_setup(file, name));
@@ -1133,7 +1213,7 @@ impl MultiplayerShellRuntime {
     /// back on a visit. Returns the map's index, or `None` when no setup has
     /// that name or its map is not among the local maps; the page then
     /// stays as it was.
-    pub(crate) fn load_named_setup(
+    pub fn load_named_setup(
         &self,
         name: &str,
         state: &mut SkirmishShellState,
@@ -1148,9 +1228,9 @@ impl MultiplayerShellRuntime {
         let index =
             local_map_index(catalog.records(), &named.map).filter(|index| *index < maps.len())?;
         if let Some(mode) = named.mode.and_then(|id| mode_by_id(modes, id)) {
-            state.selected_mode = mode.id.into();
+            state.set_selected_mode(mode.id.into());
         }
-        state.selected_map_idx = index;
+        state.set_selected_map_idx(index);
         align_client_map_mode(state, catalog.records(), modes);
         crate::ui::skirmish_shell::repair_teams_for_selected_mode(state, modes);
         crate::ui::skirmish_shell::initialize_rows_for_selected_map(state, maps);
@@ -1160,57 +1240,71 @@ impl MultiplayerShellRuntime {
 
     /// Apply the one-time process snapshot to raw shell controls. The caller
     /// reconstructs Team defaults and map-capacity visibility afterward.
-    pub(crate) fn hydrate_shell(
+    pub fn hydrate_shell(
         &self,
         state: &mut SkirmishShellState,
         maps: &[MapMenuEntry],
         modes: &[SkirmishGameMode],
     ) {
+        // VERA: the bots each computer row may pick (RFC 0001 6j).
+        state.set_bots(crate::ui::skirmish_shell::BotChoices::read());
         // SkirmishDialog__OnSetup reads Session+0x18C (`[0xA8B3C4]`,
         // 0x006AEAC5), the `[Skirmish] GameMode` 0x00697F10 stores there
         // (called at 0x00698451), not `[MultiPlayer] GameMode` (Session+4).
-        state.selected_mode = mode_by_id(modes, self.snapshot.game_mode)
+        let selected_mode = mode_by_id(modes, self.snapshot.game_mode)
             .or_else(|| modes.first())
-            .map_or(state.selected_mode, |mode| mode.id.into());
-        state.selected_map_idx = usize::try_from(self.snapshot.scenario_index)
-            .ok()
-            .filter(|index| *index < maps.len())
-            .unwrap_or(0);
+            .map_or(state.selected_mode(), |mode| mode.id.into());
+        state.set_selected_mode(selected_mode);
+        state.set_selected_map_idx(
+            usize::try_from(self.snapshot.scenario_index)
+                .ok()
+                .filter(|index| *index < maps.len())
+                .unwrap_or(0),
+        );
 
         // `SkirmishDialog__OnSetup497` hands each saved value to its fresh
         // slider through `TBM_SETRANGE` and `TBM_SETPOS`.
-        let bounds = state.trackbar_bounds;
+        let bounds = state.trackbar_bounds();
         let speed = bounds.range(SkirmishTrackbarId::GameSpeed0x529);
         let units = bounds.range(SkirmishTrackbarId::UnitCount0x50c);
-        state.game_speed = crate::ui::shell::game_speed::SpeedContext::Offline.stored_speed(
-            speed.set_up(
-                crate::ui::shell::game_speed::SpeedContext::Offline
-                    .visual_position(self.snapshot.game_speed),
+        state.set_game_speed(
+            crate::ui::shell::game_speed::SpeedContext::Offline.stored_speed(
+                speed.set_up(
+                    crate::ui::shell::game_speed::SpeedContext::Offline
+                        .visual_position(self.snapshot.game_speed),
+                ),
             ),
         );
-        state.starting_credits = bounds.set_up_credits(self.snapshot.credits);
-        state.unit_count = units.set_up(self.snapshot.unit_count);
-        state.short_game = self.snapshot.short_game;
-        state.super_weapons = self.snapshot.super_weapons_allowed;
-        state.build_off_ally = self.snapshot.build_off_ally;
-        state.mcv_redeploy = self.snapshot.mcv_repacks;
-        state.crates = self.snapshot.crates_appear;
+        state.set_starting_credits(bounds.set_up_credits(self.snapshot.credits));
+        state.set_unit_count(units.set_up(self.snapshot.unit_count));
+        state.set_short_game(self.snapshot.short_game);
+        state.set_super_weapons(self.snapshot.super_weapons_allowed);
+        state.set_build_off_ally(self.snapshot.build_off_ally);
+        state.set_mcv_redeploy(self.snapshot.mcv_repacks);
+        state.set_crates(self.snapshot.crates_appear);
         if let Some(session) = self.snapshot.session {
-            state.session = crate::skirmish_launch::SessionOptions {
-                tech_level: crate::ui::skirmish_shell::game_options::admitted_tech_level(
-                    session.tech_level,
-                )
-                .unwrap_or(state.session.tech_level),
+            let tech_level = crate::ui::skirmish_shell::game_options::admitted_tech_level(
+                session.tech_level,
+            )
+            .unwrap_or(state.session().tech_level);
+            state.set_session(crate::skirmish_launch::SessionOptions {
+                tech_level,
                 ..session
-            };
+            });
         }
 
-        state.player_name = player_name_from_profile(&self.handle_text());
-        state.player_country =
-            LaunchCountry::from_country_index(self.local_preferences.side.max(0) as u32);
-        state.player_country_random = self.local_preferences.side_ex == RANDOM_ITEM_DATA;
-        state.player_color_index = usize::try_from(self.local_preferences.color_index).unwrap_or(0);
-        state.player_color_claimed = self.local_preferences.color_ex != RANDOM_ITEM_DATA;
+        state.set_player_name(player_name_from_profile(&self.handle_text()));
+        // VERA: the page opens with the player seated; only the last setup
+        // puts them back on Observer.
+        state.set_player_observer(false);
+        state.set_player_country(LaunchCountry::from_country_index(
+            self.local_preferences.side.max(0) as u32,
+        ));
+        state.set_player_country_random(self.local_preferences.side_ex == RANDOM_ITEM_DATA);
+        state.set_player_color_index(
+            usize::try_from(self.local_preferences.color_index).unwrap_or(0),
+        );
+        state.set_player_color_claimed(self.local_preferences.color_ex != RANDOM_ITEM_DATA);
         // A saved extra colour these rules do not list (another mod's, say)
         // would stop Start; it comes back as Random instead. Values gamemd
         // could save keep its handling.
@@ -1220,11 +1314,13 @@ impl MultiplayerShellRuntime {
                 .lobby_colors()
                 .is_lobby_priority(self.local_preferences.color_index)
         {
-            state.player_color_index = 0;
-            state.player_color_claimed = false;
+            state.set_player_color_index(0);
+            state.set_player_color_claimed(false);
         }
 
-        for (opponent, persisted) in state.opponents.iter_mut().zip(self.snapshot.slots.iter()) {
+        let lobby_colors = state.lobby_colors();
+        for (opponent, persisted) in state.opponents_mut().iter_mut().zip(self.snapshot.slots.iter())
+        {
             opponent.row_type = ai_row_type_from_persisted(persisted.row_type);
             opponent.enabled = opponent.row_type.is_active();
             if let Some(difficulty) = opponent.row_type.difficulty() {
@@ -1237,7 +1333,7 @@ impl MultiplayerShellRuntime {
                 opponent.country_random = false;
             }
 
-            opponent.color_claimed = state.lobby_colors.is_lobby_priority(persisted.colour);
+            opponent.color_claimed = lobby_colors.is_lobby_priority(persisted.colour);
             if opponent.color_claimed {
                 opponent.color_index = persisted.colour as usize;
             }
@@ -1247,8 +1343,8 @@ impl MultiplayerShellRuntime {
     /// Pack every durable raw control value without resolving a launch copy.
     /// Production Start/Back uses [`Self::close_shell_transaction`] so the
     /// same fields are committed at their verified native phase boundaries.
-    #[cfg(test)]
-    pub(crate) fn pack_shell_snapshot(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pack_shell_snapshot(
         &mut self,
         state: &SkirmishShellState,
         maps: &[MapMenuEntry],
@@ -1263,7 +1359,7 @@ impl MultiplayerShellRuntime {
     /// selection fields, local country, raw Slot triples, local colour, all AI
     /// assignments, then slider/checkbox mirrors. The raw UI state is borrowed
     /// throughout and never replaced by the resolved launch copy.
-    pub(crate) fn close_shell_transaction(
+    pub fn close_shell_transaction(
         &mut self,
         state: &SkirmishShellState,
         maps: &[MapMenuEntry],
@@ -1283,7 +1379,8 @@ impl MultiplayerShellRuntime {
                 raw_slot_index: Some(0),
                 name: session.local_player().name.clone(),
                 slot: session.local_slot().clone(),
-                role: crate::skirmish_launch::LaunchHumanRole::from_observer(false),
+                // VERA: the page's Observer; its slot has no draw to make.
+                role: session.local_player().role,
             }],
             0,
             Vec::new(),
@@ -1294,9 +1391,21 @@ impl MultiplayerShellRuntime {
         let registry = &self.cooperative_registry;
         let roster = &self.cooperative_country_roster;
         let ares = self.country_roster_ares;
+        let playable_countries = self.country_roster_playable_countries;
+        let npatch = self.country_roster_npatch;
         let mut assignments = ShellRandomAssignmentState::new(&staged_session, self.lobby_colors);
         let mut draw_country = |role, rng: &mut SimRng| {
-            draw_shell_country(registry, None, roster, ares, role, rng, &[])
+            draw_shell_country(
+                registry,
+                None,
+                roster,
+                ares,
+                playable_countries,
+                npatch,
+                role,
+                rng,
+                &[],
+            )
         };
 
         assignments.resolve_local_country(&mut self.scenario_rng, &mut draw_country)?;
@@ -1305,31 +1414,51 @@ impl MultiplayerShellRuntime {
         assignments.resolve_local_color(&mut self.scenario_rng);
         assignments.resolve_ai(&mut self.scenario_rng, &mut draw_country)?;
         pack_snapshot_options(&mut self.snapshot, state);
-        let resolved = assignments.finish();
+        let mut resolved = assignments.finish();
+        // `staged_session` intentionally starts with no AI rows until
+        // `pack_ai_assignments` runs after the local-country draw. Carry over
+        // the input session's per-seat AI controller metadata (Wasm bot seats
+        // and explicit AI profile/controller overrides) now that the resolved
+        // opponent slots are in place.
+        resolved
+            .copy_ai_controller_metadata_from(session)
+            .map_err(CooperativeError::InvalidBotSeat)?;
         self.validate_network_countries(&resolved)?;
 
         // Native Start/Back refreshes these cached SessionClass fields before
         // the unconditional writer at 0x006990A0. Keep the resolved concrete
         // values behind the raw -1/-2 markers so reopening the shell can show
         // Random without discarding the value selected for this launch.
-        let handle_bytes = self.handle_bytes_for(&state.player_name);
-        self.local_preferences = LocalMultiplayerPreferences {
-            toggles: self.local_preferences.toggles,
-            handle_bytes,
-            handle_source: HandleSource::Native,
-            side: menu_country_item_data(resolved.local_slot().country),
-            side_ex: if state.player_country_random {
-                RANDOM_ITEM_DATA
-            } else {
-                CONCRETE_ITEM_DATA
-            },
-            color_index: i32::from(resolved.local_slot().color_index),
-            color_ex: if state.player_color_claimed {
-                CONCRETE_ITEM_DATA
-            } else {
-                RANDOM_ITEM_DATA
-            },
-            game_mode: self.snapshot.game_mode,
+        let handle_bytes = self.handle_bytes_for(state.player_name());
+        let previous = &self.local_preferences;
+        self.local_preferences = if state.player_observer() {
+            // VERA: an observer plays no side or colour; the ones the
+            // player last played with stay for when they play again.
+            LocalMultiplayerPreferences {
+                handle_bytes,
+                handle_source: HandleSource::Native,
+                game_mode: self.snapshot.game_mode,
+                ..previous.clone()
+            }
+        } else {
+            LocalMultiplayerPreferences {
+                toggles: previous.toggles,
+                handle_bytes,
+                handle_source: HandleSource::Native,
+                side: menu_country_item_data(resolved.local_slot().country),
+                side_ex: if state.player_country_random() {
+                    RANDOM_ITEM_DATA
+                } else {
+                    CONCRETE_ITEM_DATA
+                },
+                color_index: i32::from(resolved.local_slot().color_index),
+                color_ex: if state.player_color_claimed() {
+                    CONCRETE_ITEM_DATA
+                } else {
+                    RANDOM_ITEM_DATA
+                },
+                game_mode: self.snapshot.game_mode,
+            }
         };
         Ok(resolved)
     }
@@ -1339,7 +1468,7 @@ impl MultiplayerShellRuntime {
     /// page the player leaves becoming the page the next visit shows. Random
     /// markers keep the value already cached behind them rather than drawing a
     /// replacement: no launch is happening, so no `Scenario` draw may be spent.
-    pub(crate) fn pack_durable_state(
+    pub fn pack_durable_state(
         &mut self,
         state: &SkirmishShellState,
         maps: &[MapMenuEntry],
@@ -1349,17 +1478,22 @@ impl MultiplayerShellRuntime {
         pack_snapshot_selection(&mut self.snapshot, state, maps, modes);
         pack_snapshot_slots(&mut self.snapshot, state);
         pack_snapshot_options(&mut self.snapshot, state);
-        self.local_preferences.handle_bytes = self.handle_bytes_for(&state.player_name);
+        self.local_preferences.handle_bytes = self.handle_bytes_for(state.player_name());
         self.local_preferences.handle_source = HandleSource::Native;
         self.local_preferences.game_mode = self.snapshot.game_mode;
-        if state.player_country_random {
+        // VERA: Observer keeps the side and colour the player last chose;
+        // the last setup remembers that they watched.
+        if state.player_observer() {
+            return;
+        }
+        if state.player_country_random() {
             self.local_preferences.side_ex = RANDOM_ITEM_DATA;
         } else {
-            self.local_preferences.side = menu_country_item_data(state.player_country);
+            self.local_preferences.side = menu_country_item_data(state.player_country());
             self.local_preferences.side_ex = CONCRETE_ITEM_DATA;
         }
-        if state.player_color_claimed {
-            self.local_preferences.color_index = i32::try_from(state.player_color_index)
+        if state.player_color_claimed() {
+            self.local_preferences.color_index = i32::try_from(state.player_color_index())
                 .unwrap_or(self.local_preferences.color_index);
             self.local_preferences.color_ex = CONCRETE_ITEM_DATA;
         } else {
@@ -1367,7 +1501,7 @@ impl MultiplayerShellRuntime {
         }
     }
 
-    pub(crate) fn cooperative_setup_view(&self) -> CooperativeSetupView<'_> {
+    pub fn cooperative_setup_view(&self) -> CooperativeSetupView<'_> {
         CooperativeSetupView {
             player_countries: self
                 .cooperative_progress
@@ -1377,7 +1511,7 @@ impl MultiplayerShellRuntime {
         }
     }
 
-    pub(crate) fn cooperative_parts(&mut self) -> CooperativeParts<'_> {
+    pub fn cooperative_parts(&mut self) -> CooperativeParts<'_> {
         CooperativeParts {
             progress: &mut self.cooperative_progress,
             registry: &self.cooperative_registry,
@@ -1387,30 +1521,30 @@ impl MultiplayerShellRuntime {
 
     /// The active record's `C0` text (`0x0049D680`): what `+0x60`
     /// publishes to every guest. None without a valid record.
-    pub(crate) fn cooperative_campaign_text(&self) -> Option<String> {
+    pub fn cooperative_campaign_text(&self) -> Option<String> {
         self.cooperative_progress
             .active()?
             .campaign_text(&self.cooperative_registry)
     }
 
     /// `0x0049E4F0`: the CoopCampMD `[Campaigns]` count, 0 without the file.
-    pub(crate) fn cooperative_campaign_count(&self) -> u32 {
+    pub fn cooperative_campaign_count(&self) -> u32 {
         self.cooperative_registry.campaigns.len() as u32
     }
 
-    pub(crate) fn cooperative_registry(&self) -> &CooperativeRegistry {
+    pub fn cooperative_registry(&self) -> &CooperativeRegistry {
         &self.cooperative_registry
     }
 
     /// A campaign's `CampaignName` string-table key, for `+0x4C`'s rows.
-    pub(crate) fn cooperative_campaign_name(&self, campaign: usize) -> Option<&str> {
+    pub fn cooperative_campaign_name(&self, campaign: usize) -> Option<&str> {
         self.cooperative_registry
             .campaign(campaign)
             .map(|campaign| campaign.campaign_name.as_str())
     }
 
     /// The campaign whose maps include `scenario`, a WOL room's listed map.
-    pub(crate) fn cooperative_campaign_for_scenario(&self, scenario: &str) -> Option<usize> {
+    pub fn cooperative_campaign_for_scenario(&self, scenario: &str) -> Option<usize> {
         self.cooperative_registry.campaign_for_scenario(scenario)
     }
 
@@ -1418,7 +1552,7 @@ impl MultiplayerShellRuntime {
     /// (`0x005E1945..0x005E1973`) and by a round's repaint (`0x0046F6D0`):
     /// a country the mode does not admit (`+0x1C`) becomes its default
     /// (`+0x28`, Random when it has none).
-    pub(crate) fn cooperative_admit_country(&self, slot: &mut SkirmishLocalSlot) {
+    pub fn cooperative_admit_country(&self, slot: &mut SkirmishLocalSlot) {
         if self.cooperative_progress.admits_country(
             &self.cooperative_registry,
             &self.cooperative_country_roster,
@@ -1437,7 +1571,7 @@ impl MultiplayerShellRuntime {
 
     /// Cooperative `+0x28` as a launch country (a `HouseTypeClass` index):
     /// None is Random.
-    pub(crate) fn cooperative_default_country(&self) -> Option<LaunchCountry> {
+    pub fn cooperative_default_country(&self) -> Option<LaunchCountry> {
         let roster = &self.cooperative_country_roster;
         let index = (self.cooperative_progress).default_country(&self.cooperative_registry, roster);
         usize::try_from(index)
@@ -1448,7 +1582,7 @@ impl MultiplayerShellRuntime {
 
     /// Cooperative mode+14 writes partner names before the later Start gates
     /// (5C1D80→49B760), retaining the active campaign progress record.
-    pub(crate) fn bind_network_cooperative_partners(
+    pub fn bind_network_cooperative_partners(
         &mut self,
         launch: &SkirmishLaunchSession,
     ) -> bool {
@@ -1460,7 +1594,7 @@ impl MultiplayerShellRuntime {
         self.cooperative_progress.bind_network_partners(&names)
     }
 
-    pub(crate) fn cooperative_player_countries(&self) -> Option<Vec<LaunchCountry>> {
+    pub fn cooperative_player_countries(&self) -> Option<Vec<LaunchCountry>> {
         let countries = self.cooperative_setup_view().player_countries?;
         Some(
             cooperative::country_indices_in_authored_order(
@@ -1473,24 +1607,24 @@ impl MultiplayerShellRuntime {
         )
     }
 
-    pub(crate) fn start_staging(&self) -> crate::map::preview::ScenarioStartStaging {
+    pub fn start_staging(&self) -> crate::map::preview::ScenarioStartStaging {
         self.scenario_start_staging
     }
 
     /// The accepted random map's staging (`0x0058B820`).
-    pub(crate) fn stage_generated_starts(
+    pub fn stage_generated_starts(
         &mut self,
         staging: crate::map::preview::ScenarioStartStaging,
     ) {
         self.scenario_start_staging = staging;
     }
 
-    pub(crate) fn observe_map_preview(&mut self, map: &MapMenuEntry) {
+    pub fn observe_map_preview(&mut self, map: &MapMenuEntry) {
         self.scenario_start_header.apply(map.preview.start_header);
     }
     /// Cooperative mode+68 before shared random assignment; ordinary modes
     /// produce no effect. Retained preview Header and progress stay here.
-    pub(crate) fn prepare_network_mode_start(
+    pub fn prepare_network_mode_start(
         &self,
         session: &SkirmishLaunchSession,
         map: &MapMenuEntry,
@@ -1513,7 +1647,7 @@ impl MultiplayerShellRuntime {
     /// Cooperative mode+64 after current-round assignment draws all later
     /// round country/color pairs from the same process Scenario stream.
     /// Only the draws matter: C1, which carries the rounds, is not sent.
-    pub(crate) fn complete_network_mode_assignments(
+    pub fn complete_network_mode_assignments(
         &mut self,
         session: &SkirmishLaunchSession,
     ) -> Result<(), CooperativeError> {
@@ -1538,29 +1672,104 @@ impl MultiplayerShellRuntime {
             .map(drop)
     }
 
-    pub(crate) fn cooperative_difficulty(&self) -> i32 {
+    pub fn cooperative_difficulty(&self) -> i32 {
         self.cooperative_difficulty
     }
 
     /// `[0xA8B254]`.
-    pub(crate) fn scenario_index(&self) -> usize {
+    pub fn scenario_index(&self) -> usize {
         self.scenario_index
     }
 
-    pub(crate) fn set_scenario_index(&mut self, index: usize) {
+    pub fn set_scenario_index(&mut self, index: usize) {
         self.scenario_index = index;
     }
 
     /// BC5DEE63/C278FA0A and received options5E4F44 retain this process integer.
     /// Cooperative5C31A5 later maps0→Easy,1→Normal,other→Hard.
-    pub(crate) fn set_cooperative_difficulty(&mut self, difficulty: i32) {
+    pub fn set_cooperative_difficulty(&mut self, difficulty: i32) {
         self.cooperative_difficulty = difficulty;
+    }
+
+    /// Effective saved Skirmish Game Options (`SessionOptions`), preferring
+    /// `[Last Setup]` when present and otherwise falling back to `[Skirmish]`'s
+    /// process snapshot.
+    pub fn effective_skirmish_session(&self) -> Option<crate::skirmish_launch::SessionOptions> {
+        self.last_setup
+            .as_ref()
+            .map(|last| last.setup.session)
+            .or(self.snapshot.session)
+    }
+
+    /// Update Skirmish Game Options changed outside the Skirmish screen (for
+    /// example by switching or editing a Play Profile) in both the cached
+    /// process snapshot and `[Last Setup]` so opening Skirmish now or after a
+    /// restart keeps the profile's rules.
+    pub fn sync_skirmish_session_options(
+        &mut self,
+        session: crate::skirmish_launch::SessionOptions,
+    ) {
+        self.sync_skirmish_session_options_with_short_game(session, None);
+    }
+
+    /// Variant of [`Self::sync_skirmish_session_options`] that also applies an
+    /// explicit `ShortGame` override (such as restoring prior `ShortGame` when
+    /// switching back from a `Bases=false` profile).
+    pub fn sync_skirmish_session_options_with_short_game(
+        &mut self,
+        session: crate::skirmish_launch::SessionOptions,
+        short_game: Option<bool>,
+    ) {
+        let effective_short_game = if !session.bases {
+            Some(false)
+        } else {
+            short_game
+        };
+        self.snapshot.session = Some(session);
+        if let Some(short_game) = effective_short_game {
+            self.snapshot.short_game = short_game;
+        }
+        if let Some(last) = self.last_setup.as_mut() {
+            last.setup.session = session;
+            if let Some(short_game) = effective_short_game {
+                last.setup.short_game = short_game;
+            }
+            let updated = last.clone();
+            self.update_setups_file(|file| saved_setups::write_last_setup(file, &updated));
+        }
+    }
+
+    /// Apply only the specific Skirmish Game Option keys touched by startup
+    /// Play Profile reconciliation, preserving any untouched defaults loaded
+    /// from the mod's `[MultiplayerDialogSettings]` or existing `[Last Setup]`.
+    pub fn apply_skirmish_session_overrides(
+        &mut self,
+        overrides: &crate::app::persistence::play_profiles::ReconciledSkirmishPatch,
+    ) {
+        if overrides.is_empty() {
+            return;
+        }
+        let short_game = overrides.short_game_override();
+        if let Some(session) = self.snapshot.session.as_mut() {
+            overrides.apply_to(session);
+            if let Some(short_game) = short_game {
+                self.snapshot.short_game = short_game;
+            }
+        }
+        if let Some(last) = self.last_setup.as_mut() {
+            overrides.apply_to(&mut last.setup.session);
+            if let Some(short_game) = short_game {
+                last.setup.short_game = short_game;
+            }
+            let updated = last.clone();
+            self.update_setups_file(|file| saved_setups::write_last_setup(file, &updated));
+        }
     }
 
     /// Apply all snapshot keys to one in-memory buffer and perform one write.
     /// Failure is intentionally nonfatal, matching the native caller. VERA's
     /// last setup then goes to `SkirmishSetups.ini`.
-    pub(crate) fn persist_snapshot(&mut self) {
+    pub fn persist_snapshot(&mut self) {
         self.persist_preferences(|runtime, existing| runtime.update_persistence_bytes(existing));
         if let Some(last) = &self.last_setup {
             self.update_setups_file(|file| saved_setups::write_last_setup(file, last));
@@ -1572,7 +1781,7 @@ impl MultiplayerShellRuntime {
     /// `0x0049C5A0` writes coopsave.ini beside the profile. `None` without
     /// an active record; else whether the save reported success (a failed
     /// file write still reports it, as natively).
-    pub(crate) fn record_cooperative_win(
+    pub fn record_cooperative_win(
         &mut self,
         rows: [&cooperative::CooperativeMissionRow; 2],
         elapsed: i32,
@@ -1604,9 +1813,10 @@ impl MultiplayerShellRuntime {
 
     /// VERA: keep the page as shown for the next visit to its map.
     fn remember_last_setup(&mut self, state: &SkirmishShellState, maps: &[MapMenuEntry]) {
-        if let Some(map) = maps.get(state.selected_map_idx) {
+        if let Some(map) = maps.get(state.selected_map_idx()) {
             self.last_setup = Some(saved_setups::LastSetup {
                 map: saved_setups::map_key(&map.file_name),
+                ra2: crate::util::ra2_launch::enabled(),
                 setup: SkirmishSavedSetup::capture(state, maps),
             });
         }
@@ -1626,7 +1836,7 @@ impl MultiplayerShellRuntime {
     /// The saved-campaign readers' file (`0x0049D120`, `0x0049D390`,
     /// `0x0049C0D0`): `None` when it cannot be read, as `ReadCCFile`
     /// failing makes each of them return false.
-    pub(crate) fn cooperative_save(&self) -> Option<IniFile> {
+    pub fn cooperative_save(&self) -> Option<IniFile> {
         let bytes = crate::util::file_system::read(self.coop_save_path()?).ok()?;
         Some(IniFile::from_bytes(&bytes).unwrap_or_else(|_| IniFile::from_str("")))
     }
@@ -1650,7 +1860,7 @@ impl MultiplayerShellRuntime {
 
     /// Cooperative `+0xA8` (`0x005C42D0`): `None` without an active record
     /// (the dialog does not run), else `CurrentMap < count` (`0x005C4432`).
-    pub(crate) fn cooperative_can_continue(&self) -> Option<bool> {
+    pub fn cooperative_can_continue(&self) -> Option<bool> {
         Some(self.cooperative_progress.active()?.can_continue())
     }
 
@@ -1658,7 +1868,7 @@ impl MultiplayerShellRuntime {
     /// active record past its last stage, the campaign type and
     /// `0x0049BCE0`'s tallies and time for the campaign-end dialog `0xBC7`.
     /// `first_house_name` is the first human House's narrowed UI name.
-    pub(crate) fn cooperative_campaign_end(
+    pub fn cooperative_campaign_end(
         &self,
         first_house_name: &[u8],
     ) -> Option<(i32, Option<([[i32; 4]; 2], i32)>)> {
@@ -1672,7 +1882,7 @@ impl MultiplayerShellRuntime {
     }
 
     /// `0x0049D070` on the active record: the next stage's map token.
-    pub(crate) fn cooperative_next_scenario_token(&self) -> Option<&str> {
+    pub fn cooperative_next_scenario_token(&self) -> Option<&str> {
         self.cooperative_progress.active()?.next_scenario_token()
     }
 
@@ -1698,17 +1908,17 @@ impl MultiplayerShellRuntime {
         self.snapshot.update_ini_bytes(&updated)
     }
 
-    pub(crate) fn mark_gameplay_scenario_return_pending(&mut self) {
+    pub fn mark_gameplay_scenario_return_pending(&mut self) {
         self.gameplay_scenario_return_pending = true;
     }
 
     /// Clear_Scene685237 resets the retained Scenario header before fresh
     /// map parsing. Even a failed load has crossed that reset boundary.
-    pub(crate) fn begin_fresh_scenario_load(&mut self) {
+    pub fn begin_fresh_scenario_load(&mut self) {
         self.scenario_start_header = crate::map::preview::ScenarioStartHeader::default();
     }
 
-    pub(crate) fn observe_loaded_scenario_header(
+    pub fn observe_loaded_scenario_header(
         &mut self,
         ini: &crate::rules::ini_parser::IniFile,
     ) {
@@ -1716,7 +1926,7 @@ impl MultiplayerShellRuntime {
     }
 
     /// Return the live Scenario cursor and saved header as one shell handoff.
-    pub(crate) fn capture_returned_gameplay_scenario(
+    pub fn capture_returned_gameplay_scenario(
         &mut self,
         gameplay_rng: SimRng,
         start_header: crate::map::preview::ScenarioStartHeader,
@@ -1737,7 +1947,7 @@ impl MultiplayerShellRuntime {
     /// gamemd provenance: setup `WM_INITDIALOG` at
     /// 0x00596BB1..0x00596BC8 calls Scenario `RandomRanged(0,0xFFFF)` only
     /// when MapSeed+0x74 is -1. The global MapSeed survives dialog teardown.
-    pub(crate) fn random_map_options_for_setup(&mut self) -> crate::map::rmg::RmgOptions {
+    pub fn random_map_options_for_setup(&mut self) -> crate::map::rmg::RmgOptions {
         if self.random_map_options.seed == -1 {
             self.random_map_options.seed =
                 self.scenario_rng.next_range_u32_inclusive(0, 0xFFFF) as i32;
@@ -1751,7 +1961,7 @@ impl MultiplayerShellRuntime {
     /// 0x5982D5) takes `[General] GenerateUrbanAreas=` into the urban switch
     /// on the process's first read only. The shell calls it only when
     /// Ares.dll is loaded (the game is read the Ares way).
-    pub(crate) fn read_generate_urban_areas_once(
+    pub fn read_generate_urban_areas_once(
         &mut self,
         settings: &crate::map::rmg::RmgSettings,
     ) {
@@ -1762,7 +1972,7 @@ impl MultiplayerShellRuntime {
     }
 
     /// Persist the dialog's working record back into the process MapSeed owner.
-    pub(crate) fn remember_random_map_options(&mut self, options: &crate::map::rmg::RmgOptions) {
+    pub fn remember_random_map_options(&mut self, options: &crate::map::rmg::RmgOptions) {
         self.random_map_options = options.clone();
         self.random_map_options.normalize();
     }
@@ -1774,7 +1984,7 @@ impl MultiplayerShellRuntime {
     /// gamemd provenance: TechnoClass constructor 0x006F3254 calls raw
     /// Scenario `Random__Next`; CABHUT reaches it through
     /// 0x005904B0 -> 0x0043B740 and the other RMG Building owners share it.
-    pub(crate) fn replay_random_map_preview_construction(
+    pub fn replay_random_map_preview_construction(
         &mut self,
         trace: &crate::map::rmg::RmgConstructionTrace,
     ) {
@@ -1789,8 +1999,8 @@ impl MultiplayerShellRuntime {
         self.scenario_rng.state()
     }
 
-    #[cfg(test)]
-    pub(crate) fn scenario_rng_logical_state_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scenario_rng_logical_state_for_test(
         &self,
     ) -> crate::sim::rng::SimRngLogicalState {
         self.scenario_rng.logical_state()
@@ -1803,14 +2013,13 @@ fn pack_snapshot_selection(
     maps: &[MapMenuEntry],
     modes: &[SkirmishGameMode],
 ) {
-    snapshot.game_mode = state
-        .selected_mode
+    snapshot.game_mode = state.selected_mode()
         .resolve(modes)
         .or_else(|| modes.first())
         .map(|mode| mode.id)
         .unwrap_or(0);
-    snapshot.scenario_index = if state.selected_map_idx < maps.len() {
-        i32::try_from(state.selected_map_idx).unwrap_or(0)
+    snapshot.scenario_index = if state.selected_map_idx() < maps.len() {
+        i32::try_from(state.selected_map_idx()).unwrap_or(0)
     } else {
         0
     };
@@ -1818,7 +2027,7 @@ fn pack_snapshot_selection(
 
 fn pack_snapshot_slots(snapshot: &mut MultiplayerSetupSnapshot, state: &SkirmishShellState) {
     for (index, destination) in snapshot.slots.iter_mut().enumerate() {
-        let Some(opponent) = state.opponents.get(index) else {
+        let Some(opponent) = state.opponents().get(index) else {
             *destination = SkirmishPersistedSlot {
                 row_type: 1,
                 country: RANDOM_ITEM_DATA,
@@ -1843,30 +2052,30 @@ fn pack_snapshot_slots(snapshot: &mut MultiplayerSetupSnapshot, state: &Skirmish
 }
 
 fn pack_snapshot_options(snapshot: &mut MultiplayerSetupSnapshot, state: &SkirmishShellState) {
-    snapshot.game_speed = state.game_speed;
+    snapshot.game_speed = state.game_speed();
     snapshot.credits = state.credits();
-    snapshot.unit_count = state.unit_count;
-    snapshot.short_game = state.short_game;
-    snapshot.super_weapons_allowed = state.super_weapons;
-    snapshot.build_off_ally = state.build_off_ally;
-    snapshot.mcv_repacks = state.mcv_redeploy;
-    snapshot.crates_appear = state.crates;
-    snapshot.session = Some(state.session);
+    snapshot.unit_count = state.unit_count();
+    snapshot.short_game = state.short_game();
+    snapshot.super_weapons_allowed = state.super_weapons();
+    snapshot.build_off_ally = state.build_off_ally();
+    snapshot.mcv_repacks = state.mcv_redeploy();
+    snapshot.crates_appear = state.crates();
+    snapshot.session = Some(*state.session());
 }
 
-pub(crate) fn skirmish_global_defaults(state: &SkirmishShellState) -> SkirmishGlobalDefaults {
+pub fn skirmish_global_defaults(state: &SkirmishShellState) -> SkirmishGlobalDefaults {
     SkirmishGlobalDefaults {
-        game_mode: state.selected_mode.id,
-        scenario_index: i32::try_from(state.selected_map_idx).unwrap_or(0),
-        game_speed: state.game_speed,
+        game_mode: state.selected_mode().id,
+        scenario_index: i32::try_from(state.selected_map_idx()).unwrap_or(0),
+        game_speed: state.game_speed(),
         credits: state.credits(),
-        unit_count: state.unit_count,
-        short_game: state.short_game,
-        super_weapons_allowed: state.super_weapons,
-        build_off_ally: state.build_off_ally,
-        mcv_repacks: state.mcv_redeploy,
-        crates_appear: state.crates,
-        session: state.session,
+        unit_count: state.unit_count(),
+        short_game: state.short_game(),
+        super_weapons_allowed: state.super_weapons(),
+        build_off_ally: state.build_off_ally(),
+        mcv_repacks: state.mcv_redeploy(),
+        crates_appear: state.crates(),
+        session: *state.session(),
     }
 }
 
@@ -1879,17 +2088,37 @@ fn draw_shell_country(
     progress: Option<&CooperativeProgressRecord>,
     roster: &[CooperativeCountryRosterEntry],
     ares: bool,
+    playable_countries: u32,
+    npatch: bool,
     role: RandomCountryRole,
     rng: &mut SimRng,
     banned: &[LaunchCountry],
 ) -> Result<LaunchCountry, CooperativeError> {
     if progress.is_some() {
-        return draw_native_shell_country(registry, progress, roster, ares, role, rng);
+        return draw_native_shell_country(
+            registry,
+            progress,
+            roster,
+            ares,
+            playable_countries,
+            npatch,
+            role,
+            rng,
+        );
     }
-    // Retail bans at most two of the ten countries a draw reaches; a mod
+    // Retail bans at most two of the countries a draw reaches; a mod
     // that bans every one of them fails here instead of drawing forever.
     for _ in 0..64 {
-        let country = draw_native_shell_country(registry, progress, roster, ares, role, rng)?;
+        let country = draw_native_shell_country(
+            registry,
+            progress,
+            roster,
+            ares,
+            playable_countries,
+            npatch,
+            role,
+            rng,
+        )?;
         if !banned.contains(&country) {
             return Ok(country);
         }
@@ -1902,10 +2131,15 @@ fn draw_native_shell_country(
     progress: Option<&CooperativeProgressRecord>,
     roster: &[CooperativeCountryRosterEntry],
     ares: bool,
+    playable_countries: u32,
+    npatch: bool,
     role: RandomCountryRole,
     rng: &mut SimRng,
 ) -> Result<LaunchCountry, CooperativeError> {
     if let Some(progress) = progress {
+        // Cooperative stages author their own player/enemy country lists, so
+        // they draw over the full roster; PlayableCountries caps the general
+        // random skirmish draw, not an authored campaign list.
         let cooperative_role = match role {
             RandomCountryRole::Human => CooperativeCountryRole::Player,
             RandomCountryRole::Ai { .. } => CooperativeCountryRole::Enemy,
@@ -1924,9 +2158,17 @@ fn draw_native_shell_country(
                 entry.random_weight
             }
         };
+        let eligible = |entry: &CooperativeCountryRosterEntry| {
+            entry.multiplay
+                && weight(entry) > 0
+                && (!npatch
+                    || entry
+                        .country_index
+                        .is_some_and(|country_index| country_index <= playable_countries))
+        };
         let total: u64 = roster
             .iter()
-            .filter(|entry| entry.multiplay && weight(entry) > 0)
+            .filter(|entry| eligible(entry))
             .map(|entry| u64::try_from(weight(entry)).unwrap_or(0))
             .sum();
         if total == 0 {
@@ -1937,18 +2179,33 @@ fn draw_native_shell_country(
         );
         let mut cumulative = 0u64;
         for (index, entry) in roster.iter().enumerate() {
-            if !entry.multiplay || weight(entry) <= 0 {
+            if !eligible(entry) {
                 continue;
             }
             cumulative += u64::try_from(weight(entry)).unwrap_or(0);
             if draw < cumulative {
-                return Ok(LaunchCountry::from_country_index(index as u32));
+                let country_index = entry
+                    .country_index
+                    .unwrap_or(u32::try_from(index).unwrap_or(u32::MAX));
+                return Ok(LaunchCountry::from_country_index(country_index));
             }
         }
         Err(CooperativeError::NoEligibleRandomCountries)
     } else {
+        // NPatch widens the draw to `PlayableCountries`; its default 9 keeps
+        // the stock draw, including RA2's 0..=8 upper bound. A mod that
+        // reaches past Yuri keeps its own limit.
+        if !npatch || playable_countries == u32::from(LaunchCountry::Yuri.raw_index()) {
+            return Ok(LaunchCountry::draw_stock(rng));
+        }
+        let limit = if roster.is_empty() {
+            playable_countries
+        } else {
+            playable_countries.min(u32::try_from(roster.len() - 1).unwrap_or(u32::MAX))
+        }
+        .min(u32::from(u16::MAX));
         Ok(LaunchCountry::from_country_index(
-            rng.next_range_u32_inclusive(0, 9),
+            rng.next_range_u32_inclusive(0, limit),
         ))
     }
 }
@@ -2078,16 +2335,20 @@ fn ai_row_type_from_persisted(value: i32) -> SkirmishAiRowType {
         4 => SkirmishAiRowType::Hard,
         5 => SkirmishAiRowType::Normal,
         6 => SkirmishAiRowType::Easy,
+        8 => SkirmishAiRowType::Vera,
         _ => SkirmishAiRowType::None,
     }
 }
 
+/// Code 8 extends the original rows past LAN observer code 7. A bot is kept as
+/// the Normal computer whose difficulty it plays (RFC 0001 6j).
 fn persisted_row_type(value: SkirmishAiRowType) -> i32 {
     match value {
         SkirmishAiRowType::None => 1,
         SkirmishAiRowType::Hard => 4,
-        SkirmishAiRowType::Normal => 5,
+        SkirmishAiRowType::Normal | SkirmishAiRowType::Bot(_) => 5,
         SkirmishAiRowType::Easy => 6,
+        SkirmishAiRowType::Vera => 8,
     }
 }
 
@@ -2107,17 +2368,17 @@ fn align_client_map_mode(
     modes: &[SkirmishGameMode],
 ) {
     let Some(record) = records
-        .get(state.selected_map_idx)
+        .get(state.selected_map_idx())
         .filter(|record| record.source == SkirmishScenarioSource::ClientCatalog)
     else {
         return;
     };
     let supports = |mode: &SkirmishGameMode| record_matches_mode(record, mode);
-    if !state.selected_mode.resolve(modes).is_some_and(supports)
+    if !state.selected_mode().resolve(modes).is_some_and(supports)
         && let Some(index) = modes.iter().position(supports)
         && let Some(selection) = SkirmishModeSelection::for_skirmish_row(index, modes)
     {
-        state.selected_mode = selection;
+        state.set_selected_mode(selection);
     }
 }
 
@@ -2187,13 +2448,13 @@ fn picked_seat(
 /// The seat a persona's Country and Color item data (My Information's rows,
 /// -2 Random) give any player, as [`MultiplayerShellRuntime::set_side_and_color`]
 /// then `local_participant` give this one.
-pub(crate) fn persona_seat(country: i32, color: i32) -> crate::skirmish_launch::SkirmishLocalSlot {
+pub fn persona_seat(country: i32, color: i32) -> crate::skirmish_launch::SkirmishLocalSlot {
     picked_seat(persona_pick(country), persona_pick(color))
 }
 
 /// A seat's side and colour as My Information's item data (-2 Random):
 /// [`persona_seat`]'s inverse.
-pub(crate) fn seat_items(slot: &crate::skirmish_launch::SkirmishLocalSlot) -> (i32, i32) {
+pub fn seat_items(slot: &crate::skirmish_launch::SkirmishLocalSlot) -> (i32, i32) {
     (slot.country_shell_value(false), slot.color_shell_value())
 }
 
@@ -2212,7 +2473,8 @@ fn cooperative_country_roster_from_rules(
 ) -> Vec<CooperativeCountryRosterEntry> {
     rules
         .cooperative_country_candidates()
-        .map(|(id, name)| {
+        .enumerate()
+        .map(|(index, (id, name))| {
             CooperativeCountryRosterEntry::new_with_random(
                 id,
                 name,
@@ -2220,13 +2482,14 @@ fn cooperative_country_roster_from_rules(
                 rules.country_random_weight(id),
                 rules.country_ai_random_weight(id),
             )
+            .with_country_index(u32::try_from(index).unwrap_or(u32::MAX))
         })
         .collect()
 }
 
 /// Controlled ten-country roster used by existing native corpus cases;
 /// production consumes the complete processed Rules registry above.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn controlled_ten_country_roster() -> Vec<CooperativeCountryRosterEntry> {
     [
         "Americans",
@@ -2241,13 +2504,63 @@ fn controlled_ten_country_roster() -> Vec<CooperativeCountryRosterEntry> {
         "YuriCountry",
     ]
     .into_iter()
-    .map(|id| CooperativeCountryRosterEntry::new_with_random(id, None, true, 1, 1))
+    .enumerate()
+    .map(|(index, id)| {
+        CooperativeCountryRosterEntry::new_with_random(id, None, true, 1, 1)
+            .with_country_index(u32::try_from(index).unwrap_or(u32::MAX))
+    })
     .collect()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl MultiplayerShellRuntime {
+    pub fn new_for_test_with_lan_ini(lan_ini: &[u8]) -> Self {
+        let defaults = skirmish_global_defaults(&SkirmishShellState::default());
+        let mut runtime = Self {
+            snapshot: MultiplayerSetupSnapshot::from_global_defaults(
+                defaults,
+                SetupProfile::Skirmish,
+            ),
+            lan_snapshot: MultiplayerSetupSnapshot::from_global_defaults(
+                defaults,
+                SetupProfile::Lan,
+            ),
+            wol_snapshot: MultiplayerSetupSnapshot::from_global_defaults(
+                defaults,
+                SetupProfile::Wol,
+            ),
+            local_preferences: LocalMultiplayerPreferences::default(),
+            settings_ini: Vec::new(),
+            lan_observer_mode: 0,
+            lan_name_opened: Vec::new(),
+            taunt_clock: Default::default(),
+            scenario_rng: SimRng::new(1),
+            random_map_options: crate::map::rmg::RmgOptions::default(),
+            urban_areas_read: false,
+            ini_path: None,
+            last_setup: None,
+            named_setups: Vec::new(),
+            cooperative_registry: CooperativeRegistry::default(),
+            cooperative_progress: CooperativeProgressState::default(),
+            cooperative_country_roster: controlled_ten_country_roster(),
+            country_roster_ares: false,
+            country_roster_playable_countries: 9,
+            country_roster_npatch: false,
+            cooperative_difficulty: 0,
+            scenario_index: 0,
+            scenario_start_header: crate::map::preview::ScenarioStartHeader::default(),
+            scenario_start_staging: Default::default(),
+            gameplay_scenario_return_pending: false,
+            lobby_colors: Default::default(),
+        };
+        runtime.lan_snapshot = read_setup_snapshot(lan_ini, defaults, SetupProfile::Lan).unwrap();
+        runtime
+    }
 }
 
 const _: [(); SKIRMISH_PERSISTED_SLOT_COUNT] = [(); crate::skirmish_launch::SKIRMISH_AI_SLOT_COUNT];
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
     use crate::map::preview::PreviewSection;
@@ -2255,15 +2568,6 @@ mod tests {
         AiDifficulty, LaunchStartPosition, LaunchTeam, SkirmishAiSlot, SkirmishLaunchMode,
         SkirmishLaunchOptions, SkirmishLocalSlot,
     };
-
-    /// A Quick Match request sends a seat's picks as the item data the
-    /// matchbot's `Start` gives back to [`persona_seat`].
-    #[test]
-    fn seat_items_give_back_the_persona_picks() {
-        for (country, color) in [(RANDOM_ITEM_DATA, RANDOM_ITEM_DATA), (5, 3), (0, 0)] {
-            assert_eq!(seat_items(&persona_seat(country, color)), (country, color));
-        }
-    }
 
     fn map_named(file_name: &str) -> MapMenuEntry {
         MapMenuEntry {
@@ -2292,6 +2596,7 @@ mod tests {
             random_maps_allowed: true,
             allies_allowed: true,
             must_ally: false,
+            client_teams: Default::default(),
             wonline_tournament_allowed: true,
             wonline_clan_tournament_allowed: true,
         }
@@ -2303,20 +2608,6 @@ mod tests {
             override_file: "MPCoopMD.ini".to_string(),
             ..mode()
         }
-    }
-
-    fn cooperative_registry() -> CooperativeRegistry {
-        CooperativeRegistry::from_ini(&IniFile::from_str(
-            "[Campaigns]\n1=Allied\n2=World\n\
-             [Allied]\nNumberOfCampaignMaps=2\n\
-             CampaignPlayer1=Americans\nCampaignEnemy1=Russians\n\
-             CampaignPlayer2=Americans\nCampaignEnemy2=Russians\n\
-             Map1=A1,A1B,A1C\nMap2=A2,A2B,A2C\n\
-             [World]\nNumberOfCampaignMaps=1\n\
-             CampaignPlayer1=Americans\nCampaignEnemy1=Russians\n\
-             Map1=W1,W1B,W1C\n",
-        ))
-        .expect("Cooperative fixture")
     }
 
     fn read_local_multiplayer_preferences(bytes: &[u8]) -> LocalMultiplayerPreferences {
@@ -2341,49 +2632,6 @@ mod tests {
         read_local_preference_fields(&ini, &mut preferences);
         preferences.side = owner.read_multiplayer_country(&ini, preferences.side);
         preferences
-    }
-
-    fn cooperative_runtime(seed: u32) -> MultiplayerShellRuntime {
-        let cooperative_registry = cooperative_registry();
-        let mut scenario_rng = SimRng::new(u64::from(seed));
-        let cooperative_progress =
-            CooperativeProgressState::construct(&cooperative_registry, &mut scenario_rng)
-                .expect("preconstructed Cooperative records");
-        MultiplayerShellRuntime {
-            snapshot: MultiplayerSetupSnapshot::from_global_defaults(
-                defaults(),
-                SetupProfile::Skirmish,
-            ),
-            lan_snapshot: MultiplayerSetupSnapshot::from_global_defaults(
-                defaults(),
-                SetupProfile::Lan,
-            ),
-            wol_snapshot: MultiplayerSetupSnapshot::from_global_defaults(
-                defaults(),
-                SetupProfile::Wol,
-            ),
-            local_preferences: LocalMultiplayerPreferences::default(),
-            settings_ini: Vec::new(),
-            lan_observer_mode: 0,
-            lan_name_opened: Vec::new(),
-            taunt_clock: Default::default(),
-            scenario_rng,
-            random_map_options: crate::map::rmg::RmgOptions::default(),
-            urban_areas_read: false,
-            ini_path: None,
-            last_setup: None,
-            named_setups: Vec::new(),
-            cooperative_registry,
-            cooperative_progress,
-            cooperative_country_roster: controlled_ten_country_roster(),
-            country_roster_ares: false,
-            cooperative_difficulty: 0,
-            scenario_index: 0,
-            scenario_start_header: crate::map::preview::ScenarioStartHeader::default(),
-            scenario_start_staging: Default::default(),
-            gameplay_scenario_return_pending: false,
-            lobby_colors: Default::default(),
-        }
     }
 
     fn runtime(snapshot: MultiplayerSetupSnapshot, seed: u32) -> MultiplayerShellRuntime {
@@ -2412,6 +2660,8 @@ mod tests {
             cooperative_progress: CooperativeProgressState::default(),
             cooperative_country_roster: controlled_ten_country_roster(),
             country_roster_ares: false,
+            country_roster_playable_countries: 9,
+            country_roster_npatch: false,
             cooperative_difficulty: 0,
             scenario_index: 0,
             scenario_start_header: crate::map::preview::ScenarioStartHeader::default(),
@@ -2435,71 +2685,8 @@ mod tests {
     }
 
     #[test]
-    fn modern_online_setup_prefers_battle_without_rewriting_the_native_profile() {
-        use crate::map::skirmish_scenarios::{SkirmishScenarioRecord, SkirmishScenarioSource};
-        use crate::skirmish_modes::MpModeClass;
-        let Some(ini) = crate::rules::retail_ini_fixture::retail_ini("mpmodesmd.ini") else {
-            return;
-        };
-        let modes = crate::skirmish_modes::parse_mpmodes_ini(&ini);
-        assert_eq!(mode_by_id(&modes, 6).unwrap().class, MpModeClass::ManBattle);
-        let concrete = |file, filter| {
-            SkirmishScenarioRecord::concrete_from_ini(
-                0,
-                SkirmishScenarioSource::Synthetic,
-                file,
-                &IniFile::from_str(&format!("[Basic]\nGameMode={filter}\n")),
-            )
-        };
-        let catalog = crate::app::scenario_catalog::ScenarioCatalog::from_records(vec![
-            concrete("duel.mmx", "duel"),
-            concrete("standard.mmx", "standard"),
-        ]);
-        let mut owner = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            1,
-        );
-        owner.wol_snapshot.game_mode = 6;
-        owner.wol_snapshot.scenario_index = 0;
-        let retained = owner.wol_snapshot.clone();
-        let restore = |owner: &mut MultiplayerShellRuntime, prefer| {
-            owner
-                .new_network_setup(
-                    SetupProfile::Wol,
-                    prefer,
-                    &catalog,
-                    &modes,
-                    SkirmishLaunchOptions::default(),
-                    Default::default(),
-                    false,
-                    Default::default(),
-                )
-                .unwrap()
-                .0
-        };
-        let modern = restore(&mut owner, true);
-        assert_eq!(modern.mode.class, MpModeClass::Battle);
-        assert_eq!(modern.selected_map_file.as_deref(), Some("standard.mmx"));
-        assert_eq!(owner.wol_snapshot, retained);
-        let native = restore(&mut owner, false);
-        assert_eq!(native.mode.id, 6);
-        assert_eq!(native.selected_map_file.as_deref(), Some("duel.mmx"));
-        assert_eq!(owner.wol_snapshot, retained);
-        let ffa = modes
-            .iter()
-            .find(|mode| mode.class == MpModeClass::FreeForAll)
-            .unwrap();
-        owner.wol_snapshot.game_mode = ffa.id;
-        let retained = owner.wol_snapshot.clone();
-        let modern = restore(&mut owner, true);
-        assert_eq!(modern.mode.id, ffa.id);
-        assert_eq!(modern.selected_map_file.as_deref(), Some("standard.mmx"));
-        assert_eq!(owner.wol_snapshot, retained);
-    }
-
-    #[test]
     fn wol_room_restore_refuses_cooperative_and_unofficial_maps() {
-        use crate::app::match_runtime::session::NetworkRoom;
+        use crate::app::session_types::NetworkRoom;
         use crate::map::skirmish_scenarios::{SkirmishScenarioRecord, SkirmishScenarioSource};
         // 5ED5A0's room tests: 0x5ED5E7..0x5ED628 and 0x5ED69C..0x5ED6E0.
         let mut owner = runtime(
@@ -2557,7 +2744,7 @@ mod tests {
 
     #[test]
     fn lan_setup_uses_separate_profile_native_ai_codes_and_resets_start_team() {
-        use crate::app::match_runtime::session::NetworkVacancy;
+        use crate::app::session_types::NetworkVacancy;
         use crate::map::skirmish_scenarios::{SkirmishScenarioRecord, SkirmishScenarioSource};
         let mut owner = runtime(
             MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
@@ -2650,193 +2837,46 @@ mod tests {
         assert!(observer.opponents.is_empty());
     }
 
-    /// A room reopened after its game keeps VERA's room options, as it keeps
-    /// the native checkboxes.
+    /// `[Last Setup]` keeps its computers' teams only in the edition that
+    /// left it: Yuri's Revenge's Team D does not follow a computer into RA2
+    /// Mode, whose lobbies seat computers on no team, nor RA2 Mode's no team
+    /// into Yuri's Revenge; the page's default stands instead.
     #[test]
-    fn a_reopened_room_keeps_its_bans_bridges_allying_teams_and_session() {
-        use crate::map::skirmish_scenarios::{SkirmishScenarioRecord, SkirmishScenarioSource};
-        let mut owner = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            1,
-        );
-        let catalog = crate::app::scenario_catalog::ScenarioCatalog::from_records(vec![
-            SkirmishScenarioRecord::concrete_from_ini(
+    fn a_last_setup_from_the_other_edition_keeps_the_pages_computer_teams() {
+        use crate::map::skirmish_scenarios::SkirmishScenarioRecord;
+        let catalog =
+            ScenarioCatalog::from_records(vec![SkirmishScenarioRecord::from_map_menu_entry(
                 0,
-                SkirmishScenarioSource::Synthetic,
-                "test.mmx",
-                &IniFile::from_str("[Basic]\nGameMode=standard\n"),
-            ),
-        ]);
-        let modes = [mode()];
-        let open = |owner: &mut MultiplayerShellRuntime| {
-            owner
-                .new_network_setup(
-                    SetupProfile::Lan,
-                    false,
-                    &catalog,
-                    &modes,
-                    crate::skirmish_launch::SkirmishLaunchOptions::default(),
-                    crate::ui::skirmish_shell::SkirmishTrackbarBounds::default(),
-                    false,
-                    Default::default(),
-                )
-                .unwrap()
-        };
-        let (mut launch, vacancies) = open(&mut owner);
-        let room = crate::skirmish_launch::RoomOptions {
-            bridges_destroyable: false,
-            ally_change_allowed: false,
-            bans: crate::sim::game_options::RoomBans {
-                yuri: true,
-                stolen_tech: true,
-                ..Default::default()
-            },
-            teams: Some(3),
-        };
-        let session = crate::skirmish_launch::SessionOptions {
-            tech_level: 7,
-            bases: false,
-            fog_of_war: true,
-            multi_engineer: true,
-            harvester_truce: true,
-        };
-        assert_ne!(launch.options.room_options(), room);
-        assert_ne!(launch.options.session_options(), session);
-        launch.options.set_room_options(room);
-        launch.options.set_session_options(session);
-        owner.remember_network_setup(
-            SetupProfile::Lan,
-            &launch,
-            std::array::from_fn(|row| Some(vacancies[row])),
-            std::array::from_fn(|_| None),
-            &catalog,
-        );
-        let reopened = open(&mut owner).0.options;
-        assert_eq!(reopened.room_options(), room);
-        assert_eq!(reopened.session_options(), session);
-    }
-
-    #[test]
-    fn network_profiles_retain_extended_rows_without_extending_the_ini_format() {
-        use crate::app::match_runtime::session::NetworkVacancy;
-        use crate::map::skirmish_scenarios::{SkirmishScenarioRecord, SkirmishScenarioSource};
-        use crate::skirmish_launch::{
-            AiDifficulty, LaunchStartPosition, LaunchTeam, SkirmishAiSlot,
-        };
-        let mut map_ini = "[Basic]\nGameMode=standard\nMaxPlayers=30\n[Waypoints]\n".to_owned();
-        for row in 0..30 {
-            map_ini.push_str(&format!("{row}={}\n", 10010 + row));
-        }
-        let catalog = crate::app::scenario_catalog::ScenarioCatalog::from_records(vec![
-            SkirmishScenarioRecord::concrete_from_ini(
-                0,
-                SkirmishScenarioSource::Synthetic,
-                "large.mmx",
-                &IniFile::from_str(&map_ini),
-            ),
-        ]);
-        let small_catalog = crate::app::scenario_catalog::ScenarioCatalog::from_records(vec![
-            SkirmishScenarioRecord::concrete_from_ini(
-                0,
-                SkirmishScenarioSource::Synthetic,
-                "small.mmx",
-                &IniFile::from_str("[Basic]\nGameMode=standard\n"),
-            ),
-        ]);
-        let mut owner = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            1,
-        );
-        let offline_before = owner.snapshot.clone();
-        let modes = [mode()];
-        for profile in [SetupProfile::Lan, SetupProfile::Wol] {
-            let other = if profile == SetupProfile::Lan {
-                SetupProfile::Wol
-            } else {
-                SetupProfile::Lan
-            };
-            let other_before = owner.network_snapshot(other).clone();
-            let (mut launch, mut vacancies) = owner
-                .new_network_setup(
-                    profile,
-                    false,
-                    &catalog,
-                    &modes,
-                    Default::default(),
-                    Default::default(),
-                    false,
-                    Default::default(),
-                )
-                .unwrap();
-            let ai = SkirmishAiSlot {
-                raw_slot_index: 1,
-                country: LaunchCountry::from_country_index(8),
-                country_random: false,
-                color_index: 7,
-                color_random: false,
-                start_position: LaunchStartPosition::Auto,
-                team: LaunchTeam::Team(3),
-                difficulty: AiDifficulty::Hard,
-            };
-            launch.opponents = vec![
-                ai.clone(),
-                SkirmishAiSlot {
-                    raw_slot_index: 24,
-                    ..ai
-                },
-            ];
-            launch.ai_player_count = 2;
-            vacancies[2] = NetworkVacancy::Closed;
-            *vacancies.get_mut(29).expect("extended profile row29") = NetworkVacancy::Closed;
-            owner.remember_network_setup(
-                profile,
-                &launch,
-                vacancies.map(Some),
-                std::array::from_fn(|_| None),
-                &catalog,
+                &map(),
+            )]);
+        let team_shown = |left_in_ra2: bool, ra2: bool, saved_team: i32| {
+            crate::util::ra2_launch::set_override(ra2);
+            let mut runtime = runtime(
+                MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
+                3,
             );
-            let retained = owner.network_snapshot(profile).clone();
-            // A temporarily unavailable large map must not discard the held AI
-            // choice or manufacture an AI outside the fallback map's capacity.
-            let (fallback, _) = owner
-                .new_network_setup(
-                    profile,
-                    false,
-                    &small_catalog,
-                    &modes,
-                    Default::default(),
-                    Default::default(),
-                    false,
-                    Default::default(),
-                )
-                .unwrap();
-            assert_eq!(fallback.opponents.as_slice(), &launch.opponents[..1]);
-            assert_eq!(owner.network_snapshot(profile), &retained);
-            let (restored, restored_vacancies) = owner
-                .new_network_setup(
-                    profile,
-                    false,
-                    &catalog,
-                    &modes,
-                    Default::default(),
-                    Default::default(),
-                    false,
-                    Default::default(),
-                )
-                .unwrap();
-            assert_eq!(restored.opponents, launch.opponents);
-            assert_eq!(&restored_vacancies[..8], &vacancies[..8]);
-            assert_eq!(restored_vacancies.get(29), Some(&NetworkVacancy::Closed));
-            assert_eq!(owner.network_snapshot(other), &other_before);
-            assert_eq!(owner.snapshot, offline_before);
-            let disk_keys = retained.ini_updates();
-            assert!(disk_keys.iter().any(|(key, _)| key == "Slot07"));
-            assert!(
-                !disk_keys
-                    .iter()
-                    .any(|(key, _)| key == "Slot08" || key == "Slot29")
-            );
-        }
+            let mut shell = SkirmishShellState::default();
+            runtime.open_skirmish_page(&mut shell, &catalog, &[mode()]);
+            let mut setup = SkirmishSavedSetup::capture(&shell, &[map()]);
+            setup.computers[0].seat.team = saved_team;
+            runtime.last_setup = Some(saved_setups::LastSetup {
+                map: saved_setups::map_key(&map().file_name),
+                ra2: left_in_ra2,
+                setup,
+            });
+            let mut shell = SkirmishShellState::default();
+            runtime.open_skirmish_page(&mut shell, &catalog, &[mode()]);
+            let team = SkirmishSavedSetup::capture(&shell, &[map()]).computers[0]
+                .seat
+                .team;
+            crate::util::ra2_launch::clear_override();
+            team
+        };
+        // Team B is neither edition's default: the same edition keeps it.
+        assert_eq!(team_shown(false, false, 1), 1);
+        assert_eq!(team_shown(true, true, 1), 1);
+        assert_eq!(team_shown(false, true, 3), -2, "Team D left in YR");
+        assert_eq!(team_shown(true, false, -2), 3, "no team left in RA2 Mode");
     }
 
     #[test]
@@ -2883,267 +2923,6 @@ mod tests {
         assert_eq!(owner.local_participant().name, name);
         owner.release_online_handle();
         assert_eq!(owner.local_participant().name, &name[..19]);
-    }
-
-    #[test]
-    fn profile_and_seed_writers_work_with_process_asset_manager_alive() {
-        use crate::app::persistence::options_profile::RetailOptionsProfile;
-        use crate::map::rmg::{RmgOptions, saved_seeds};
-
-        let directory = std::env::temp_dir().join(format!(
-            "vera20k-live-profile-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&directory).expect("fixture directory");
-        let path = directory.join(profile_file::FILENAME);
-        let initial =
-            b"; keep this comment\r\n[Unrelated]\r\nKey=kept\r\n[Skirmish]\r\nCredits=10000\r\n";
-        std::fs::write(&path, initial).expect("existing nonempty profile");
-        let mut seed = RmgOptions::default();
-        seed.description = "Earlier map".into();
-        std::fs::write(directory.join("SAVE0001.SED"), seed.to_sed_bytes(false))
-            .expect("existing root-level seed");
-        let seed_name = saved_seeds::list_saved_seeds(&directory)
-            .remove(0)
-            .file_name;
-        let assets = AssetManager::from_loose_root_for_test(&directory);
-        let borrowed_profile = assets
-            .get_ref(profile_file::FILENAME)
-            .expect("profile snapshot");
-        let borrowed_seed = assets.get_ref("SAVE0001.SED").expect("seed snapshot");
-        let mut runtime = MultiplayerShellRuntime::initialize(
-            42,
-            &mut empty_process_assets(),
-            Some(&directory),
-            Some(&assets),
-            None,
-            defaults(),
-        );
-        let mut profile = RetailOptionsProfile::default();
-
-        for (credits, scroll_rate) in [(22000, 3), (33000, 5)] {
-            runtime.snapshot.credits = credits;
-            runtime.persist_snapshot();
-            profile.scroll_rate = scroll_rate;
-            profile
-                .commit_settings(&directory)
-                .expect("Options write with manager alive");
-            runtime.persist_snapshot();
-            let bytes = std::fs::read(&path).expect("persisted profile");
-            let ini = IniFile::from_bytes(&bytes).expect("profile INI");
-            assert_eq!(
-                ini.section("Skirmish").unwrap().get_for_test("Credits"),
-                Some(credits.to_string().as_str())
-            );
-            assert_eq!(
-                ini.section("Options").unwrap().get_for_test("ScrollRate"),
-                Some(scroll_rate.to_string().as_str())
-            );
-            assert_eq!(
-                ini.section("Unrelated").unwrap().get_for_test("Key"),
-                Some("kept")
-            );
-            assert!(bytes.starts_with(b"; keep this comment"));
-        }
-
-        seed.seed = 42424;
-        seed.description = "Overwritten".into();
-        saved_seeds::write_browser_seed(
-            &directory,
-            &seed_name,
-            &seed,
-            false,
-            saved_seeds::SeedWrite::Overwrite,
-        )
-        .expect("overwrite existing seed");
-        let reread = saved_seeds::read_browser_seed(
-            &directory,
-            &seed_name,
-            &RmgOptions::default(),
-            "Random Map",
-            false,
-        )
-        .expect("read current saved seed");
-        assert_eq!(reread.seed, seed.seed);
-        assert_eq!(reread.description, seed.description);
-        assert_eq!(borrowed_profile, initial);
-        assert_ne!(borrowed_seed, seed.to_sed_bytes(false));
-        assert_eq!(
-            assets.get_ref(profile_file::FILENAME),
-            Some(borrowed_profile)
-        );
-        drop(assets);
-        std::fs::remove_dir_all(directory).expect("remove owned fixture");
-    }
-
-    /// VERA: quitting from Skirmish keeps the page in `SkirmishSetups.ini`. A
-    /// new run opens on its map by file after the list changed, with the
-    /// starts, teams and computer rows past the seventh that `[Skirmish]`
-    /// has no keys for.
-    #[test]
-    fn the_last_setup_comes_back_on_its_map_in_a_new_run() {
-        use crate::map::skirmish_scenarios::SkirmishScenarioRecord;
-        use crate::ui::skirmish_shell::{SkirmishSetupComputer, SkirmishSetupSeat};
-
-        let directory = std::env::temp_dir().join(format!(
-            "vera20k-last-setup-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&directory).expect("fixture directory");
-        let open = |files: &[&str]| {
-            let runtime = MultiplayerShellRuntime::initialize(
-                42,
-                &mut empty_process_assets(),
-                Some(&directory),
-                None,
-                None,
-                defaults(),
-            );
-            let records = files
-                .iter()
-                .enumerate()
-                .map(|(index, file)| {
-                    let map = MapMenuEntry {
-                        player_capacity: 120,
-                        ..map_named(file)
-                    };
-                    SkirmishScenarioRecord::from_map_menu_entry(index, &map)
-                })
-                .collect();
-            let catalog = ScenarioCatalog::from_records(records);
-            let mut shell = SkirmishShellState::default();
-            runtime.open_skirmish_page(&mut shell, &catalog, &[mode()]);
-            (runtime, catalog, shell)
-        };
-
-        let (mut runtime, catalog, mut shell) = open(&["a.map", "big.map"]);
-        let maps = catalog.shell_maps();
-        crate::ui::skirmish_shell::accept_selected_map(&mut shell, maps, 1);
-        let mut page = SkirmishSavedSetup::capture(&shell, maps);
-        page.player.start = LaunchStartPosition::Position(2);
-        page.player.team = 1;
-        page.computers[118] = SkirmishSetupComputer {
-            row_type: SkirmishAiRowType::Hard,
-            seat: SkirmishSetupSeat {
-                start: LaunchStartPosition::Position(119),
-                team: 0,
-                ..page.computers[118].seat
-            },
-        };
-        page.apply(&mut shell, maps);
-        assert_eq!(SkirmishSavedSetup::capture(&shell, maps), page);
-        runtime.pack_durable_state(&shell, maps, &[mode()]);
-        assert_eq!(
-            runtime.snapshot.slots.get(118).map(|slot| slot.row_type),
-            Some(4)
-        );
-        runtime.persist_snapshot();
-
-        // A map added before it puts `ScenIndex` on another file.
-        let (_, catalog, shell) = open(&["a.map", "new.map", "big.map"]);
-        assert_eq!(shell.selected_map_idx, 2);
-        assert_eq!(
-            SkirmishSavedSetup::capture(&shell, catalog.shell_maps()),
-            page
-        );
-        std::fs::remove_dir_all(directory).expect("remove owned fixture");
-    }
-
-    #[test]
-    fn opening_skirmish_pairs_a_client_map_with_its_native_mode() {
-        let mut record = SkirmishScenarioRecord::from_map_menu_entry(0, &map_named("delta.map"));
-        record.source = SkirmishScenarioSource::ClientCatalog;
-        record.game_modes = vec!["FreeForAll".to_string()];
-        let catalog = ScenarioCatalog::from_records(vec![record]);
-        let modes = [
-            mode(),
-            SkirmishGameMode {
-                class: crate::skirmish_modes::MpModeClass::FreeForAll,
-                map_filter: "freeforall".to_string(),
-                ..mode()
-            },
-        ];
-        let runtime = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            42,
-        );
-        let mut shell = SkirmishShellState::default();
-        runtime.open_skirmish_page(&mut shell, &catalog, &modes);
-        assert_eq!(shell.selected_mode.resolve(&modes), Some(&modes[1]));
-        assert_eq!(shell.selected_map_idx, 0);
-    }
-
-    /// VERA's Setups page: a setup saved by name in one run loads in the
-    /// next whatever the name's ASCII case, moving the page to its map with
-    /// every row; one whose map is gone leaves the page as it was.
-    #[test]
-    fn a_named_setup_loads_onto_its_map_in_a_new_run() {
-        use crate::map::skirmish_scenarios::SkirmishScenarioRecord;
-
-        let directory = std::env::temp_dir().join(format!(
-            "vera20k-named-setup-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&directory).expect("fixture directory");
-        let open = |files: &[&str]| {
-            let runtime = MultiplayerShellRuntime::initialize(
-                42,
-                &mut empty_process_assets(),
-                Some(&directory),
-                None,
-                None,
-                defaults(),
-            );
-            let records = files
-                .iter()
-                .enumerate()
-                .map(|(index, file)| {
-                    SkirmishScenarioRecord::from_map_menu_entry(index, &map_named(file))
-                })
-                .collect();
-            let catalog = ScenarioCatalog::from_records(records);
-            let mut shell = SkirmishShellState::default();
-            runtime.open_skirmish_page(&mut shell, &catalog, &[mode()]);
-            (runtime, catalog, shell)
-        };
-
-        let (mut runtime, catalog, mut shell) = open(&["a.map", "b.map"]);
-        let maps = catalog.shell_maps();
-        crate::ui::skirmish_shell::accept_selected_map(&mut shell, maps, 1);
-        let mut page = SkirmishSavedSetup::capture(&shell, maps);
-        page.player.start = LaunchStartPosition::Position(1);
-        page.computers[0].row_type = SkirmishAiRowType::Hard;
-        page.unit_count = 3;
-        page.apply(&mut shell, maps);
-        let page = SkirmishSavedSetup::capture(&shell, maps);
-        runtime.save_named_setup("Rush [2v2]; 東", 7, &shell, maps);
-
-        let (runtime, catalog, mut shell) = open(&["new.map", "a.map", "b.map"]);
-        assert_eq!(
-            runtime.named_setups().collect::<Vec<_>>(),
-            [("Rush [2v2]; 東", 7)]
-        );
-        assert!(runtime.has_named_setup("rush [2V2]; 東"));
-        let loaded = runtime.load_named_setup("rush [2V2]; 東", &mut shell, &catalog, &[mode()]);
-        assert_eq!(loaded, Some(2));
-        assert_eq!(shell.selected_map_idx, 2);
-        assert_eq!(
-            SkirmishSavedSetup::capture(&shell, catalog.shell_maps()),
-            page
-        );
-
-        let (runtime, catalog, mut shell) = open(&["a.map"]);
-        let before = SkirmishSavedSetup::capture(&shell, catalog.shell_maps());
-        let loaded = runtime.load_named_setup("Rush [2v2]; 東", &mut shell, &catalog, &[mode()]);
-        assert_eq!(loaded, None);
-        assert_eq!(
-            SkirmishSavedSetup::capture(&shell, catalog.shell_maps()),
-            before
-        );
-        std::fs::remove_dir_all(directory).expect("remove owned fixture");
     }
 
     fn random_session() -> SkirmishLaunchSession {
@@ -3203,17 +2982,15 @@ mod tests {
             snapshot.unit_count = units;
             snapshot.game_speed = speed;
             let mut runtime = runtime(snapshot, 7);
-            let mut shell = SkirmishShellState {
-                trackbar_bounds: bounds,
-                ..Default::default()
-            };
+            let mut shell = SkirmishShellState::default();
+            shell.set_trackbar_bounds(bounds);
             runtime.hydrate_shell(&mut shell, &[map()], &[mode()]);
             assert_eq!(
                 (
-                    shell.starting_credits,
+                    shell.starting_credits(),
                     shell.credits(),
-                    shell.unit_count,
-                    shell.game_speed
+                    shell.unit_count(),
+                    shell.game_speed()
                 ),
                 expected,
                 "saved {credits} {units} {speed}"
@@ -3223,28 +3000,6 @@ mod tests {
             runtime.pack_shell_snapshot(&shell, &[map()], &[mode()]);
             assert_eq!(runtime.snapshot().credits, expected.1);
         }
-    }
-
-    #[test]
-    fn hydrate_and_pack_preserve_raw_random_slot_sentinels() {
-        let mut snapshot =
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish);
-        snapshot.slots[0] = SkirmishPersistedSlot {
-            row_type: 4,
-            country: RANDOM_ITEM_DATA,
-            colour: RANDOM_ITEM_DATA,
-        };
-        let expected_slot = snapshot.slots[0];
-        let mut runtime = runtime(snapshot, 7);
-        let mut shell = SkirmishShellState::default();
-
-        runtime.hydrate_shell(&mut shell, &[map()], &[mode()]);
-        assert_eq!(shell.opponents[0].row_type, SkirmishAiRowType::Hard);
-        assert!(shell.opponents[0].country_random);
-        assert!(!shell.opponents[0].color_claimed);
-
-        runtime.pack_shell_snapshot(&shell, &[map()], &[mode()]);
-        assert_eq!(runtime.snapshot().slots[0], expected_slot);
     }
 
     #[test]
@@ -3400,56 +3155,6 @@ WOLTaunts=junk
         );
     }
 
-    /// Native only builds the dialog after the pre-dialog Session read
-    /// (`52E11E` -> `ReadMultiPlayer6980C0`, whose `Side` field goes through
-    /// `Countries6722F0`/`475540`), so `SkirmishDialog__OnSetup497` always sees
-    /// a resolved Side. VERA hydrates the shell once at startup, so that read
-    /// must already be complete when the population step runs.
-    #[test]
-    fn startup_hydration_sees_the_persisted_side_not_the_first_country() {
-        use crate::map::source::test_support::TestDirectory;
-        let directory = TestDirectory::new("startup-hydration-side");
-        directory.write(
-            "rulesmd.ini",
-            b"[Countries]\n0=Americans\n1=British\n\
-              [Americans]\nName=Americans\nSide=Allied\n\
-              [British]\nName=British\nSide=Allied\n\
-              [Sides]\nAllied=Americans,British\n",
-        );
-        directory.write("artmd.ini", b"[Fixture]\n");
-        directory.write(
-            profile_file::FILENAME,
-            b"[MultiPlayer]\nSide=British\nColor=3\n",
-        );
-        let assets = AssetManager::from_loose_root_for_test(directory.path());
-        let mut process = crate::app::process_assets::ProcessAssets::new(
-            crate::assets::asset_manager::MediaArchiveMode::STOCK_DIGITAL,
-            false,
-        );
-        let (rules, _) = process.initialize_sources_if_needed(&assets).unwrap();
-        let runtime = MultiplayerShellRuntime::initialize(
-            7,
-            &mut process,
-            Some(directory.path()),
-            Some(&assets),
-            rules.as_ref(),
-            defaults(),
-        );
-        let mut shell = SkirmishShellState::default();
-
-        runtime.hydrate_shell(&mut shell, &[map()], &[mode()]);
-
-        assert_eq!(
-            shell.player_color_index, 3,
-            "the sibling [MultiPlayer] field already reaches the shell"
-        );
-        assert_eq!(
-            shell.player_country.raw_index(),
-            1,
-            "a persisted Side must reach the shell without a dialog visit"
-        );
-    }
-
     #[test]
     fn persistent_raw_side_and_color_are_not_rewritten_by_typed_projection() {
         let preferences = read_local_multiplayer_preferences(
@@ -3484,145 +3189,16 @@ WOLTaunts=junk
     }
 
     #[test]
-    fn retail_multiplayer_preferences_decode_into_local_shell_state() {
-        let preferences = read_local_multiplayer_preferences(
-            b"[MultiPlayer]\n\
-              Handle=5b,4e,65,77,20,50,6c,61,79,65,72,5d,\n\
-              Color=2\n\
-              ColorEx=-1\n\
-              Side=Americans\n\
-              SideEx=-1\n",
-        );
-        assert_eq!(
-            preferences,
-            LocalMultiplayerPreferences {
-                toggles: SessionToggles::default(),
-                handle_bytes: b"[New Player]".to_vec(),
-                handle_source: HandleSource::Native,
-                side: menu_country_item_data(LaunchCountry::America),
-                side_ex: CONCRETE_ITEM_DATA,
-                color_index: 2,
-                color_ex: CONCRETE_ITEM_DATA,
-                game_mode: DEFAULT_MULTIPLAYER_GAME_MODE,
-            }
-        );
-
-        let mut runtime = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            7,
-        );
-        runtime.local_preferences = preferences;
-        let mut shell = SkirmishShellState::default();
-        runtime.hydrate_shell(&mut shell, &[map()], &[mode()]);
-
-        assert_eq!(shell.player_name, "[New Player]");
-        assert_eq!(shell.player_country, LaunchCountry::America);
-        assert!(!shell.player_country_random);
-        assert_eq!(shell.player_color_index, 2);
-        assert!(shell.player_color_claimed);
-    }
-
-    #[test]
-    fn gsi_03_10_multiplayer_preferences_hydrate_respects_exact_ex_markers() {
-        let preferences = read_local_multiplayer_preferences(
-            b"[MultiPlayer]\n\
-              Handle=52,61,6e,64,6f,6d,\n\
-              Color=7\n\
-              ColorEx=-2\n\
-              Side=YuriCountry\n\
-              SideEx=-2\n\
-              GameMode=9\n",
-        );
-        let mut runtime = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            7,
-        );
-        runtime.local_preferences = preferences;
-        let mut shell = SkirmishShellState::default();
-        runtime.hydrate_shell(&mut shell, &[map()], &[mode()]);
-
-        assert_eq!(shell.player_country, LaunchCountry::Yuri);
-        assert!(shell.player_country_random);
-        assert_eq!(shell.player_color_index, 7);
-        assert!(!shell.player_color_claimed);
-
-        let concrete = read_local_multiplayer_preferences(
-            b"[MultiPlayer]\nColor=7\nColorEx=-1\nSide=YuriCountry\nSideEx=-3\n",
-        );
-        runtime.local_preferences = concrete;
-        runtime.hydrate_shell(&mut shell, &[map()], &[mode()]);
-        assert_eq!(shell.player_country, LaunchCountry::Yuri);
-        assert!(
-            !shell.player_country_random,
-            "only exact -2 restores Random"
-        );
-        assert_eq!(shell.player_color_index, 7);
-        assert!(shell.player_color_claimed);
-    }
-
-    #[test]
-    fn gsi_03_10_multiplayer_preferences_random_close_keeps_resolved_cache_and_markers() {
-        let mut active_runtime = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            0x1234,
-        );
-        let shell = SkirmishShellState {
-            player_name: player_name_from_profile("12345678901234567890"),
-            player_country_random: true,
-            player_color_claimed: false,
-            ..Default::default()
-        };
-        let session = random_session();
-
-        let resolved = active_runtime
-            .close_shell_transaction(&shell, &[map()], &[mode()], &session)
-            .expect("random close");
-        assert_eq!(
-            active_runtime.local_preferences.handle_bytes.as_slice(),
-            b"1234567890123456789"
-        );
-        assert_eq!(
-            LaunchCountry::from_country_index(active_runtime.local_preferences.side as u32),
-            resolved.local_slot().country
-        );
-        assert_eq!(active_runtime.local_preferences.side_ex, RANDOM_ITEM_DATA);
-        assert_eq!(
-            active_runtime.local_preferences.color_index,
-            i32::from(resolved.local_slot().color_index)
-        );
-        assert_eq!(active_runtime.local_preferences.color_ex, RANDOM_ITEM_DATA);
-
-        let bytes = active_runtime.update_persistence_bytes(b"[Other]\nKeep=1\n");
-        let reloaded = read_local_multiplayer_preferences(&bytes);
-        let mut reopened = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            9,
-        );
-        reopened.local_preferences = reloaded;
-        let mut reopened_shell = SkirmishShellState::default();
-        reopened.hydrate_shell(&mut reopened_shell, &[map()], &[mode()]);
-        assert!(reopened_shell.player_country_random);
-        assert!(!reopened_shell.player_color_claimed);
-        assert_eq!(reopened_shell.player_country, resolved.local_slot().country);
-        assert_eq!(
-            reopened_shell.player_color_index,
-            usize::from(resolved.local_slot().color_index)
-        );
-    }
-
-    #[test]
     fn gsi_03_10_multiplayer_preferences_concrete_close_round_trips_minus_one() {
         let mut active_runtime = runtime(
             MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
             0x5678,
         );
-        let shell = SkirmishShellState {
-            player_country: LaunchCountry::Yuri,
-            player_country_random: false,
-            player_color_index: 7,
-            player_color_claimed: true,
-            ..Default::default()
-        };
+        let mut shell = SkirmishShellState::default();
+        shell.set_player_country(LaunchCountry::Yuri);
+        shell.set_player_country_random(false);
+        shell.set_player_color_index(7);
+        shell.set_player_color_claimed(true);
         let mut session = random_session();
         session.local_slot_mut().country = LaunchCountry::Yuri;
         session.local_slot_mut().country_random = false;
@@ -3654,92 +3230,10 @@ WOLTaunts=junk
         reopened.local_preferences = read_local_multiplayer_preferences(&bytes);
         let mut reopened_shell = SkirmishShellState::default();
         reopened.hydrate_shell(&mut reopened_shell, &[map()], &[mode()]);
-        assert_eq!(reopened_shell.player_country, LaunchCountry::Yuri);
-        assert!(!reopened_shell.player_country_random);
-        assert_eq!(reopened_shell.player_color_index, 7);
-        assert!(reopened_shell.player_color_claimed);
-    }
-
-    #[test]
-    fn gsi_03_10_multiplayer_preferences_codec_is_ordered_and_preserving() {
-        let mut runtime = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            7,
-        );
-        runtime.local_preferences = LocalMultiplayerPreferences {
-            toggles: SessionToggles::default(),
-            handle_bytes: vec![0x4a, 0x6f, 0x73, 0xe9],
-            handle_source: HandleSource::Native,
-            side: menu_country_item_data(LaunchCountry::Yuri),
-            side_ex: CONCRETE_ITEM_DATA,
-            color_index: 7,
-            color_ex: CONCRETE_ITEM_DATA,
-            game_mode: 9,
-        };
-        let bytes = runtime.update_persistence_bytes(
-            b"; keep this comment\n[Other]\nKeep=1\n[MultiPlayer]\nLegacy=yes\n",
-        );
-        let text = String::from_utf8_lossy(&bytes);
-
-        assert!(text.contains("; keep this comment"));
-        assert!(text.contains("[Other]"));
-        assert!(text.contains("Keep=1"));
-        assert!(text.contains("Legacy=yes"));
-        assert!(text.contains("Handle=4a,6f,73,e9,"));
-        assert!(text.contains("[Skirmish]"));
-
-        let positions = [
-            "Handle=",
-            "Color=",
-            "ColorEx=",
-            "Side=",
-            "SideEx=",
-            "GameMode=",
-        ]
-        .map(|needle| text.find(needle).expect("persisted key"));
-        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
-    }
-
-    #[test]
-    fn gsi_03_10_multiplayer_preferences_missing_keys_write_complete_session_defaults() {
-        let preferences =
-            read_local_multiplayer_preferences(b"[MultiPlayer]\nColor=7\n[Skirmish]\nGameMode=9\n");
-        assert_eq!(preferences.handle_bytes, b"[New Player]");
-        assert_eq!(preferences.side, 0);
-        assert_eq!(preferences.side_ex, 0);
-        assert_eq!(preferences.color_index, 7);
-        assert_eq!(preferences.color_ex, 0);
-        assert_eq!(preferences.game_mode, DEFAULT_MULTIPLAYER_GAME_MODE);
-
-        let mut snapshot =
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish);
-        snapshot.game_mode = 9;
-        let mut runtime = runtime(snapshot, 0x6789);
-        runtime.local_preferences = preferences;
-        let mode_9 = SkirmishGameMode { id: 9, ..mode() };
-        let mut shell = SkirmishShellState::default();
-        runtime.hydrate_shell(&mut shell, &[map()], &[mode_9.clone(), mode()]);
-        assert_eq!(
-            shell.selected_mode.id, 9,
-            "Skirmish OnSetup restores Session+0x18C ([Skirmish] GameMode), not Session+4"
-        );
-
-        let bytes =
-            runtime.update_persistence_bytes(b"[MultiPlayer]\nColor=7\n[Skirmish]\nGameMode=9\n");
-        let text = String::from_utf8_lossy(&bytes);
-
-        assert!(text.contains("Handle=5b,4e,65,77,20,50,6c,61,79,65,72,5d,"));
-        assert!(text.contains("Color=7"));
-        assert!(text.contains("ColorEx=0"));
-        assert!(text.contains("Side=Americans"));
-        assert!(text.contains("SideEx=0"));
-        assert!(text.contains("[MultiPlayer]\n"));
-        assert!(text.contains("GameMode=1"));
-        assert!(text.contains("[Skirmish]\nGameMode=9"));
-
-        runtime.snapshot.game_mode = 999;
-        runtime.hydrate_shell(&mut shell, &[map()], &[mode_9, mode()]);
-        assert_eq!(shell.selected_mode.id, 9, "unknown mode falls to first row");
+        assert_eq!(reopened_shell.player_country(), LaunchCountry::Yuri);
+        assert!(!reopened_shell.player_country_random());
+        assert_eq!(reopened_shell.player_color_index(), 7);
+        assert!(reopened_shell.player_color_claimed());
     }
 
     #[test]
@@ -3776,7 +3270,7 @@ WOLTaunts=junk
             0x89ab,
         );
         let mut shell = SkirmishShellState::default();
-        shell.player_name = player_name_from_profile("\u{20ac}");
+        shell.set_player_name(player_name_from_profile("\u{20ac}"));
 
         active_runtime
             .close_shell_transaction(&shell, &[map()], &[mode()], &random_session())
@@ -3796,140 +3290,7 @@ WOLTaunts=junk
 
         let mut reopened_shell = SkirmishShellState::default();
         reopened.hydrate_shell(&mut reopened_shell, &[map()], &[mode()]);
-        assert_eq!(reopened_shell.player_name, "\u{20ac}");
-    }
-
-    /// A code page stored the name box's text (`玩家` in GBK, `€` in
-    /// Windows-1252). The network sends those bytes and reads back the name it
-    /// sent (`0x735120`, `0x005DC6A6`), and a setup's write-back keeps them.
-    #[test]
-    fn network_name_is_the_handle_bytes_and_writes_back_unchanged() {
-        let mut runtime = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            3,
-        );
-        for handle in [vec![0xcd, 0xe6, 0xbc, 0xd2], vec![0x80]] {
-            runtime.local_preferences.handle_bytes = handle.clone();
-            let local = runtime.local_participant();
-            let sent = crate::net::lan_messages::LanMessage::presence(&local.name, 0, 0).unwrap();
-            assert_eq!(sent.name_bytes(), handle.as_slice());
-            assert_eq!(sent.name(), local.name);
-            runtime.update_local_preferences(&local, 1);
-            assert_eq!(runtime.local_preferences.handle_bytes, handle);
-        }
-    }
-
-    /// The name boxes read the handle as its code page wrote it, and while one
-    /// shows that name again the handle gets its own bytes back, as gamemd's
-    /// byte boxes keep them, even bytes another code page wrote (`玩家` in
-    /// GBK). An edited name is encoded anew.
-    #[test]
-    fn name_boxes_give_back_the_handle_bytes_of_an_unchanged_name() {
-        use crate::util::native_string::{acp_encode, acp_round_trip};
-        let gbk = vec![0xcd, 0xe6, 0xbc, 0xd2];
-        let mut runtime = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            5,
-        );
-        // Skirmish: a visit that leaves the name alone.
-        let mut visit = |handle: Vec<u8>| {
-            runtime.local_preferences.handle_bytes = handle.clone();
-            let mut shell = SkirmishShellState::default();
-            runtime.hydrate_shell(&mut shell, &[map()], &[mode()]);
-            runtime.pack_durable_state(&shell, &[map()], &[mode()]);
-            assert_eq!(runtime.local_preferences.handle_bytes, handle);
-            shell.player_name
-        };
-        assert_eq!(visit(acp_encode("Hélène")), acp_round_trip("Hélène"));
-        visit(gbk.clone());
-        // LAN lobby: a letter typed, then deleted.
-        let name = runtime.open_lan_name_box();
-        let typed = format!("{name}x");
-        runtime.set_lan_name(&typed);
-        assert_eq!(runtime.local_preferences.handle_bytes, acp_encode(&typed));
-        runtime.set_lan_name(&name);
-        assert_eq!(runtime.local_preferences.handle_bytes, gbk);
-        // Skirmish: an edited name.
-        let mut shell = SkirmishShellState::default();
-        shell.player_name = player_name_from_profile("Zoë");
-        runtime.pack_durable_state(&shell, &[map()], &[mode()]);
-        assert_eq!(runtime.local_preferences.handle_bytes, acp_encode("Zoë"));
-    }
-
-    #[test]
-    fn gsi_03_10_multiplayer_preferences_failed_close_keeps_cached_fields() {
-        let mut runtime = cooperative_runtime(0x2345);
-        runtime.local_preferences = LocalMultiplayerPreferences {
-            toggles: SessionToggles::default(),
-            handle_bytes: b"Cached".to_vec(),
-            handle_source: HandleSource::Native,
-            side: menu_country_item_data(LaunchCountry::Russia),
-            side_ex: CONCRETE_ITEM_DATA,
-            color_index: 3,
-            color_ex: CONCRETE_ITEM_DATA,
-            game_mode: 1,
-        };
-        let cached = runtime.local_preferences.clone();
-        // An empty country roster makes the resolved-country check refuse.
-        runtime.cooperative_country_roster.clear();
-
-        assert!(
-            runtime
-                .close_shell_transaction(
-                    &SkirmishShellState::default(),
-                    &[map()],
-                    &[mode()],
-                    &random_session(),
-                )
-                .is_err()
-        );
-        assert_eq!(runtime.local_preferences, cached);
-    }
-
-    #[test]
-    fn malformed_multiplayer_preferences_fall_back_independently() {
-        let preferences =
-            read_local_multiplayer_preferences(b"[MultiPlayer]\nHandle=100,41,\nColor=99\n");
-        assert_eq!(
-            preferences,
-            LocalMultiplayerPreferences {
-                color_index: 99,
-                ..LocalMultiplayerPreferences::default()
-            }
-        );
-        let handle = |value: &str| {
-            read_local_multiplayer_preferences(
-                format!("[MultiPlayer]\nHandle={value}\n").as_bytes(),
-            )
-            .handle_bytes
-        };
-        assert_eq!(handle(""), DEFAULT_MULTIPLAYER_HANDLE);
-        assert_eq!(handle("41,00,42,"), b"A");
-        assert_eq!(handle("e9,"), [0xe9]);
-        assert_eq!(handle("20ac,"), [0xac]);
-        assert_eq!(
-            handle(&"41,".repeat(25)),
-            [b'A'; MULTIPLAYER_HANDLE_LIMIT_BYTES]
-        );
-    }
-
-    #[test]
-    fn resolving_launch_copy_does_not_mutate_raw_random_fields() {
-        let snapshot =
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish);
-        let mut runtime = runtime(snapshot, 11);
-        let session = random_session();
-
-        let resolved = session.resolve_shell_random_assignments(&mut runtime.scenario_rng);
-
-        assert!(session.local_slot().country_random);
-        assert!(session.local_slot().color_random);
-        assert!(session.opponents[0].country_random);
-        assert!(session.opponents[0].color_random);
-        assert!(!resolved.local_slot().country_random);
-        assert!(!resolved.local_slot().color_random);
-        assert!(!resolved.opponents[0].country_random);
-        assert!(!resolved.opponents[0].color_random);
+        assert_eq!(reopened_shell.player_name(), "\u{20ac}");
     }
 
     #[test]
@@ -3962,11 +3323,9 @@ WOLTaunts=junk
             MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish);
         let runtime = runtime(snapshot.clone(), 0x5678);
         let rng_before = runtime.scenario_rng_state();
-        let mut shell = SkirmishShellState {
-            selected_mode: mode().id.into(),
-            ..Default::default()
-        };
-        for opponent in &mut shell.opponents {
+        let mut shell = SkirmishShellState::default();
+        shell.set_selected_mode(mode().id.into());
+        for opponent in shell.opponents_mut() {
             opponent.row_type = SkirmishAiRowType::None;
             opponent.enabled = false;
         }
@@ -3979,114 +3338,6 @@ WOLTaunts=junk
         );
         assert_eq!(runtime.snapshot(), &snapshot);
         assert_eq!(runtime.scenario_rng_state(), rng_before);
-    }
-
-    #[test]
-    fn scenario_return_and_failed_load_preserve_native_header_lifecycle() {
-        let snapshot =
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish);
-        let mut runtime = runtime(snapshot, 1);
-        let mut returned = crate::map::preview::ScenarioStartHeader::default();
-        returned.read_ini(&IniFile::from_str("[Header]\nNumCoopHumanStartSpots=2\n"));
-        let replacement = SimRng::new(99);
-        let expected = replacement.state();
-        assert!(!runtime.capture_returned_gameplay_scenario(replacement.clone(), returned));
-        assert_ne!(runtime.scenario_rng_state(), expected);
-        assert_eq!(runtime.scenario_start_header.coop_human_start_spots(), 4);
-        runtime.mark_gameplay_scenario_return_pending();
-        assert!(runtime.capture_returned_gameplay_scenario(replacement, returned));
-        assert_eq!(runtime.scenario_rng_state(), expected);
-        assert_eq!(runtime.scenario_start_header.coop_human_start_spots(), 2);
-        runtime.observe_loaded_scenario_header(&IniFile::from_str("[Header]\n"));
-        assert_eq!(runtime.scenario_start_header.coop_human_start_spots(), 2);
-        runtime.begin_fresh_scenario_load();
-        // A failure before ReadStartPoints leaves Set_Defaults' value.
-        assert_eq!(runtime.scenario_start_header.coop_human_start_spots(), 4);
-        runtime.observe_loaded_scenario_header(&IniFile::from_str(
-            "[Header]\nNumCoopHumanStartSpots=3\n",
-        ));
-        assert_eq!(runtime.scenario_start_header.coop_human_start_spots(), 3);
-    }
-
-    #[test]
-    fn gsi_04_12_first_random_map_entry_spends_one_scenario_draw_and_reentry_spends_none() {
-        let snapshot =
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish);
-        let seed = 0x4321_u32;
-        let mut runtime = runtime(snapshot, seed);
-        let mut reference = SimRng::new(u64::from(seed));
-        let expected_seed = reference.next_range_u32_inclusive(0, 0xFFFF) as i32;
-
-        let mut first = runtime.random_map_options_for_setup();
-        assert_eq!(first.seed, expected_seed);
-        assert_eq!(
-            runtime.scenario_rng.logical_state(),
-            reference.logical_state()
-        );
-
-        first.resources = 3;
-        first.num_players = 7;
-        runtime.remember_random_map_options(&first);
-        let before_reentry = runtime.scenario_rng.logical_state();
-        let reopened = runtime.random_map_options_for_setup();
-
-        assert_eq!(reopened.seed, expected_seed);
-        assert_eq!(reopened.resources, 3);
-        assert_eq!(reopened.num_players, 7);
-        assert_eq!(runtime.scenario_rng.logical_state(), before_reentry);
-    }
-
-    #[test]
-    fn gsi_04_12_preview_trace_spends_one_raw_scenario_word_per_constructor() {
-        use crate::map::rmg::{RmgConstructionPhase, RmgConstructionTrace};
-
-        let snapshot =
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish);
-        let seed = 0x1357_u32;
-        let mut runtime = runtime(snapshot, seed);
-        let mut reference = SimRng::new(u64::from(seed));
-        let mut trace = RmgConstructionTrace::default();
-        trace.push_emitted(
-            RmgConstructionPhase::BridgeRepairHut,
-            "CABHUT".to_string(),
-            0,
-            (12, 13),
-        );
-        trace.push_discarded(RmgConstructionPhase::NeutralTech, "CAOILD".to_string());
-        trace.push_emitted(
-            RmgConstructionPhase::NeutralTech,
-            "CATHOSP".to_string(),
-            1,
-            (20, 21),
-        );
-
-        for _ in &trace.events {
-            let _ = reference.next_u32();
-        }
-        runtime.replay_random_map_preview_construction(&trace);
-
-        assert_eq!(
-            runtime.scenario_rng.logical_state(),
-            reference.logical_state()
-        );
-    }
-
-    #[test]
-    fn invalid_persisted_indices_clamp_to_first_mode_and_map() {
-        let mut snapshot =
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish);
-        snapshot.game_mode = 999;
-        snapshot.scenario_index = 999;
-        let runtime = runtime(snapshot, 3);
-        let mut shell = SkirmishShellState {
-            player_start_position: LaunchStartPosition::Auto,
-            ..Default::default()
-        };
-
-        runtime.hydrate_shell(&mut shell, &[map()], &[mode()]);
-
-        assert_eq!(shell.selected_mode.id, 1);
-        assert_eq!(shell.selected_map_idx, 0);
     }
 
     #[test]
@@ -4117,114 +3368,104 @@ WOLTaunts=junk
         runtime.open_skirmish_page(&mut shell, &catalog, &[mode()]);
 
         assert!(
-            shell.player_country_random,
+            shell.player_country_random(),
             "a removed mod country is Random"
         );
         assert!(
-            shell.opponents[0].country_random,
+            shell.opponents()[0].country_random,
             "a hidden country is Random"
         );
-        assert!(!shell.opponents[1].country_random);
-        assert_eq!(shell.opponents[1].country.raw_index(), 2);
+        assert!(!shell.opponents()[1].country_random);
+        assert_eq!(shell.opponents()[1].country.raw_index(), 2);
         assert_eq!(
             runtime.local_preferences.side, 3,
             "projection keeps the raw cache"
         );
     }
 
-    /// A terminal exit has no Start/Back transaction, so the page's own values
-    /// have to reach the durable record. No launch is happening, so the pack may
-    /// not spend a `Scenario` draw turning a Random marker into a pick.
     #[test]
-    fn terminal_exit_pack_keeps_page_edits_and_spends_no_random_draw() {
-        let mut runtime = runtime(
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
-            11,
-        );
-        let mut shell = SkirmishShellState::default();
-        shell.unit_count = 7;
-        shell.super_weapons = false;
-        shell.player_country = LaunchCountry::from_country_index(4);
-        shell.player_country_random = false;
-        shell.player_color_claimed = false;
-        let cached_colour = runtime.local_preferences.color_index;
-        let rng_before = runtime.scenario_rng_logical_state_for_test();
-
-        runtime.pack_durable_state(&shell, &[map()], &[mode()]);
-
-        assert_eq!(runtime.snapshot.unit_count, 7);
-        assert!(!runtime.snapshot.super_weapons_allowed);
-        assert_eq!(runtime.local_preferences.side, 4);
-        assert_eq!(runtime.local_preferences.side_ex, CONCRETE_ITEM_DATA);
-        assert_eq!(
-            runtime.local_preferences.color_ex, RANDOM_ITEM_DATA,
-            "an unclaimed colour stays Random behind its cached value"
-        );
-        assert_eq!(
-            runtime.local_preferences.color_index, cached_colour,
-            "the Random marker keeps the cached value instead of drawing one"
-        );
-        assert_eq!(
-            runtime.scenario_rng_logical_state_for_test(),
-            rng_before,
-            "the exit pack must not spend a Scenario draw"
-        );
-    }
-
-    /// Reopening the page re-applies the durable record. Only the fields that
-    /// record owns may move: the page's transient state is not part of it.
-    #[test]
-    fn rehydrating_reapplies_durable_values_and_leaves_page_state_alone() {
-        let mut snapshot =
-            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish);
-        snapshot.unit_count = 10;
-        let mut runtime = runtime(snapshot, 3);
-        let mut shell = SkirmishShellState::default();
-        runtime.hydrate_shell(&mut shell, &[map()], &[mode()]);
-        shell.selected_mode_must_ally = !shell.selected_mode_must_ally;
-        let must_ally = shell.selected_mode_must_ally;
-
-        runtime.snapshot.unit_count = 4;
-        runtime.hydrate_shell(&mut shell, &[map()], &[mode()]);
-
-        assert_eq!(
-            shell.unit_count, 4,
-            "a reopened page shows the durable record, not its own last face"
-        );
-        assert_eq!(
-            shell.selected_mode_must_ally, must_ally,
-            "a field outside the record is untouched"
-        );
-    }
-
-    /// A room ban redraws a Random country that lands on it; without bans
-    /// the draws are the native ones.
-    #[test]
-    fn random_country_redraws_a_banned_country() {
+    fn playable_countries_caps_the_native_random_draw() {
         use crate::skirmish_launch::RandomCountryRole;
         let registry = CooperativeRegistry::default();
-        let draw = |banned: &[LaunchCountry]| {
-            let mut rng = SimRng::new(1);
-            let country = draw_shell_country(
+        let mut rng = SimRng::new(1);
+        let country = draw_native_shell_country(
+            &registry,
+            None,
+            &[],
+            false,
+            3,
+            true,
+            RandomCountryRole::Human,
+            &mut rng,
+        )
+        .unwrap();
+        assert!(country.raw_index() <= 3);
+    }
+
+    #[test]
+    fn a_stock_random_draw_keeps_ra2s_upper_bound() {
+        use crate::skirmish_launch::RandomCountryRole;
+        let registry = CooperativeRegistry::default();
+        let mut rng = SimRng::new(5);
+        crate::util::ra2_launch::set_override(true);
+        let country = draw_native_shell_country(
+            &registry,
+            None,
+            &[],
+            false,
+            9,
+            false,
+            RandomCountryRole::Human,
+            &mut rng,
+        );
+        crate::util::ra2_launch::clear_override();
+        assert!(country.unwrap().raw_index() <= 8);
+    }
+
+    #[test]
+    fn playable_countries_caps_the_ares_weighted_random_draw() {
+        use crate::skirmish_launch::RandomCountryRole;
+        let registry = CooperativeRegistry::default();
+        let roster = controlled_ten_country_roster();
+        let mut rng = SimRng::new(1);
+        let country = draw_native_shell_country(
+            &registry,
+            None,
+            &roster,
+            true,
+            2,
+            true,
+            RandomCountryRole::Human,
+            &mut rng,
+        )
+        .unwrap();
+        assert!(country.raw_index() <= 2);
+    }
+
+    #[test]
+    fn playable_countries_uses_the_country_sequence_not_the_roster_position() {
+        use crate::skirmish_launch::RandomCountryRole;
+        let registry = CooperativeRegistry::default();
+        let roster = vec![
+            CooperativeCountryRosterEntry::new_with_random("Americans", None, true, 1, 1)
+                .with_country_index(8),
+            CooperativeCountryRosterEntry::new_with_random("YuriCountry", None, true, 1, 1)
+                .with_country_index(9),
+        ];
+        let mut rng = SimRng::new(1);
+        assert!(matches!(
+            draw_native_shell_country(
                 &registry,
                 None,
-                &[],
-                false,
+                &roster,
+                true,
+                7,
+                true,
                 RandomCountryRole::Human,
                 &mut rng,
-                banned,
-            )
-            .unwrap();
-            (country, rng)
-        };
-        let (native, mut native_rng) = draw(&[]);
-        let (redrawn, _) = draw(&[native]);
-        assert_ne!(redrawn, native);
-        assert_eq!(
-            redrawn,
-            LaunchCountry::from_country_index(native_rng.next_range_u32_inclusive(0, 9)),
-            "the redraw is the stream's next draw"
-        );
+            ),
+            Err(CooperativeError::NoEligibleRandomCountries)
+        ));
     }
 
     #[test]
@@ -4244,6 +3485,8 @@ WOLTaunts=junk
                 None,
                 &roster,
                 true,
+                9,
+                false,
                 RandomCountryRole::Human,
                 &mut rng,
                 &[]
@@ -4259,6 +3502,8 @@ WOLTaunts=junk
                 None,
                 &roster,
                 true,
+                9,
+                false,
                 RandomCountryRole::Ai { index: 0 },
                 &mut rng,
                 &[]
@@ -4277,11 +3522,183 @@ WOLTaunts=junk
                 None,
                 &none,
                 true,
+                9,
+                false,
                 RandomCountryRole::Human,
                 &mut rng,
                 &[]
             ),
             Err(CooperativeError::NoEligibleRandomCountries)
         ));
+    }
+
+    #[test]
+    fn play_profile_session_sync_updates_snapshot_and_last_setup_before_skirmish_opens() {
+        let dir = std::env::temp_dir().join(format!(
+            "vera-profile-skirmish-sync-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        use crate::map::skirmish_scenarios::SkirmishScenarioRecord;
+        let catalog =
+            ScenarioCatalog::from_records(vec![SkirmishScenarioRecord::from_map_menu_entry(
+                0,
+                &map(),
+            )]);
+        let mut rt = runtime(
+            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
+            3,
+        );
+        rt.ini_path = Some(dir.join("VERA.INI"));
+        let mut shell = SkirmishShellState::default();
+        rt.open_skirmish_page(&mut shell, &catalog, &[mode()]);
+
+        // Record an initial `[Last Setup]` with stock defaults (ExtraUpgradeCrates=false).
+        let setup = SkirmishSavedSetup::capture(&shell, &[map()]);
+        rt.last_setup = Some(saved_setups::LastSetup {
+            map: saved_setups::map_key(&map().file_name),
+            ra2: crate::util::ra2_launch::enabled(),
+            setup,
+        });
+
+        // Switch Play Profile from Options -> Skirmish Sandbox values.
+        let sandbox_session = crate::skirmish_launch::SessionOptions {
+            tech_level: 10,
+            extra_upgrade_crates: true,
+            upgrade_crate_limit: 64,
+            bases: true,
+            fog_of_war: false,
+            multi_engineer: false,
+            harvester_truce: false,
+            no_harvester_auto_attack: true,
+        };
+        rt.sync_skirmish_session_options(sandbox_session);
+        assert_eq!(rt.effective_skirmish_session(), Some(sandbox_session));
+
+        // Opening Skirmish hydrates the profile's rules instead of reverting to prior Last Setup.
+        let mut reopened = SkirmishShellState::default();
+        rt.open_skirmish_page(&mut reopened, &catalog, &[mode()]);
+        assert_eq!(*reopened.session(), sandbox_session);
+
+        // Persisted `SkirmishSetups.ini` also reflects the updated session across restarts.
+        let setups_bytes = std::fs::read(dir.join("SkirmishSetups.ini")).unwrap();
+        let disk_last = saved_setups::read_last_setup(&setups_bytes).unwrap();
+        assert_eq!(disk_last.setup.session, sandbox_session);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_shell_transaction_preserves_bot_seats_and_ai_slot_overrides() {
+        use crate::skirmish_launch::{BotSeat, LaunchHumanRole};
+
+        let mut active_runtime = runtime(
+            MultiplayerSetupSnapshot::from_global_defaults(defaults(), SetupProfile::Skirmish),
+            0x6369,
+        );
+        let mut shell = SkirmishShellState::default();
+        shell.set_player_observer(true);
+
+        // Matches the reported setup: Observer + Bot on row 1 (random country/colour)
+        // + VERA AI on row 2, plus a non-contiguous bot on row 4.
+        let mut session = SkirmishLaunchSession::from_rows(
+            SkirmishLaunchMode::from_game_mode(&mode()),
+            Some("test.mmx".to_string()),
+            vec![crate::skirmish_launch::SkirmishHumanSlot {
+                raw_slot_index: Some(0),
+                name: "Observer".to_string(),
+                slot: SkirmishLocalSlot {
+                    country: LaunchCountry::America,
+                    country_random: false,
+                    color_index: crate::rules::skirmish_colors::OBSERVER_PRIORITY,
+                    color_random: false,
+                    start_position: LaunchStartPosition::Auto,
+                    team: LaunchTeam::None,
+                },
+                role: LaunchHumanRole::from_observer(true),
+            }],
+            0,
+            vec![
+                SkirmishAiSlot {
+                    raw_slot_index: 1,
+                    country: LaunchCountry::Russia,
+                    country_random: true,
+                    color_index: 1,
+                    color_random: true,
+                    start_position: LaunchStartPosition::Auto,
+                    team: LaunchTeam::None,
+                    difficulty: AiDifficulty::Normal,
+                },
+                SkirmishAiSlot {
+                    raw_slot_index: 2,
+                    country: LaunchCountry::America,
+                    country_random: false,
+                    color_index: 2,
+                    color_random: false,
+                    start_position: LaunchStartPosition::Auto,
+                    team: LaunchTeam::None,
+                    difficulty: AiDifficulty::Vera,
+                },
+                SkirmishAiSlot {
+                    raw_slot_index: 4,
+                    country: LaunchCountry::Yuri,
+                    country_random: false,
+                    color_index: 4,
+                    color_random: false,
+                    start_position: LaunchStartPosition::Auto,
+                    team: LaunchTeam::None,
+                    difficulty: AiDifficulty::Normal,
+                },
+            ],
+            SkirmishLaunchOptions::default(),
+        );
+        let bot1 = BotSeat {
+            raw_slot_index: 1,
+            file: "ai-bot.wasm".to_string(),
+            sha256: "efbcc78ddbf4c8e2c29553cffca6a11dcc1f945cb102b9c45ca885044be95dec".to_string(),
+            policy: Default::default(),
+        };
+        let bot4 = BotSeat {
+            raw_slot_index: 4,
+            file: "second-bot.wasm".to_string(),
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            policy: Default::default(),
+        };
+        session
+            .set_bot_seats(vec![bot4.clone(), bot1.clone()])
+            .expect("valid bot seats");
+        session.mod_ai_slots = vec![2];
+        session.original_ai_slots = vec![2];
+        session.legacy_commander_slots = vec![2];
+        session.previous_vera_slots = vec![2];
+
+        let resolved = active_runtime
+            .close_shell_transaction(&shell, &[map()], &[mode()], &session)
+            .expect("close_shell_transaction with bots");
+
+        assert!(!resolved.opponents[0].country_random);
+        assert!(!resolved.opponents[0].color_random);
+        assert_eq!(resolved.bot_seats(), &[bot1.clone(), bot4.clone()]);
+        assert_eq!(
+            resolved.bot_houses(),
+            vec![
+                (&bot1, "Computer1".to_string()),
+                (&bot4, "Computer3".to_string()),
+            ]
+        );
+        assert_eq!(resolved.mod_ai_slots, vec![2]);
+        assert_eq!(resolved.original_ai_slots, vec![2]);
+        assert_eq!(resolved.legacy_commander_slots, vec![2]);
+        assert_eq!(resolved.previous_vera_slots, vec![2]);
+
+        // Mutating `mod_ai_slots` to conflict with an existing bot seat must
+        // fail closed instead of silently dropping bot seats.
+        session.mod_ai_slots.push(1);
+        let err = active_runtime
+            .close_shell_transaction(&shell, &[map()], &[mode()], &session)
+            .expect_err("conflicting bot and mod AI seat must fail closed");
+        assert!(matches!(err, CooperativeError::InvalidBotSeat(_)));
     }
 }

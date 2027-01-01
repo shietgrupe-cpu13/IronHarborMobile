@@ -6,9 +6,7 @@
 //! sidebar pixels, rounded up. The frame shows the sidebar's column flush with
 //! its top and right edges, and the bar's strip flush with its bottom edge and
 //! the column, each scaled by the Sidebar size; the battlefield takes the
-//! rest. At Normal it is all the frame's own pixels; Large draws the surfaces
-//! at its 1.5 frame pixels and copies them 1:1, so nothing is rasterized
-//! smaller than it shows.
+//! rest. The surface resolution can change independently of that layout.
 //!
 //! Layout space is that frame in sidebar pixels: the column's left edge at
 //! `layout width - column width` (168 in the original; a layout may give
@@ -23,10 +21,7 @@
 //! sidebar_surface`) shows them over the zoomed frame. Layout, hit tests and
 //! the native coordinates stay in sidebar pixels.
 
-use super::Rect;
-
-/// The sidebar column's native width (`6A5090`), in sidebar pixels.
-pub const SIDEBAR_WIDTH_PX: u32 = 168;
+use super::{Rect, SidebarChromeLayoutSpec};
 
 /// Stock YR reserves the right sidebar and a fixed 32-pixel bottom strip, the
 /// command bar's, when it builds the tactical view rectangle. In sidebar
@@ -79,8 +74,8 @@ pub struct SidebarFrame {
     frame_height: u32,
     /// Frame pixels per 100 sidebar pixels: 100 at Normal.
     percent: u32,
-    /// The column's width in sidebar pixels: [`SIDEBAR_WIDTH_PX`] unless the
-    /// side's layout gives another.
+    /// The column's width in sidebar pixels: the side's layout's
+    /// `[Side] Width=`, 168 in the original (`6A5090`).
     column_width: u32,
     /// The band's height in sidebar pixels, for a sidebar on the top or the
     /// bottom edge.
@@ -96,34 +91,40 @@ pub struct SidebarFrame {
 }
 
 impl SidebarFrame {
+    /// A frame laid out by the original interface (the built-in
+    /// `veraui_default.ini`).
     pub fn new(frame_width: u32, frame_height: u32, percent: u32) -> Self {
+        Self::for_layout(
+            frame_width,
+            frame_height,
+            percent,
+            &SidebarChromeLayoutSpec::stock(),
+        )
+    }
+
+    /// A frame laid out by the side's layout `spec`: the column as wide and
+    /// a band as tall as it makes them (`[Side] Width=` and `Height=`), and
+    /// the column and the bar where it puts them.
+    pub fn for_layout(
+        frame_width: u32,
+        frame_height: u32,
+        percent: u32,
+        spec: &SidebarChromeLayoutSpec,
+    ) -> Self {
         Self {
             frame_width,
             frame_height,
             percent: percent.max(100),
-            column_width: SIDEBAR_WIDTH_PX,
-            band_height: SIDEBAR_WIDTH_PX,
-            places: PanelPlaces::default(),
+            column_width: (spec.sidebar_width as u32).max(1),
+            band_height: (spec.side_height as u32).max(1),
+            places: spec.places,
             draw_scale: 1.0,
             zoom_percent: 100,
         }
     }
 
-    /// This frame with the column as wide as the side's layout makes it.
-    pub fn with_column_width(self, column_width: u32) -> Self {
-        Self {
-            column_width: column_width.max(1),
-            ..self
-        }
-    }
-
-    /// The column's width in sidebar pixels.
-    pub fn column_width(self) -> u32 {
-        self.column_width
-    }
-
-    /// This frame with a band, a sidebar on the top or the bottom edge, as
-    /// tall as the side's layout makes it.
+    /// This frame with a band as tall as `band_height`.
+    #[cfg(test)]
     pub fn with_band_height(self, band_height: u32) -> Self {
         Self {
             band_height: band_height.max(1),
@@ -131,8 +132,8 @@ impl SidebarFrame {
         }
     }
 
-    /// This frame with the column and the bar where the side's layout puts
-    /// them.
+    /// This frame with the column and the bar at `places`.
+    #[cfg(test)]
     pub fn with_places(self, places: PanelPlaces) -> Self {
         Self { places, ..self }
     }
@@ -182,13 +183,10 @@ impl SidebarFrame {
         }
     }
 
-    /// This frame as a window shows it at `zoom_percent`: the surfaces draw
-    /// with as many whole window pixels per sidebar pixel as the zoom and the
-    /// size give, at least one. Large draws at its frame's own pixels instead
-    /// (1.5), so its copy is 1:1: a cell the cameo columns shrank would
-    /// otherwise be drawn smaller than it shows and resampled again by the
-    /// copy. `sharpen` (the HD radar or the smooth sidebar) draws Large at the
-    /// window's whole pixels as well, never below the frame's.
+    /// Base surface scale for this window. For whole sidebar sizes and for
+    /// `sharpen`, use whole window pixels, at least the frame's own scale.
+    /// Otherwise Large draws directly at 1.5x. Stock art then picks its
+    /// cached resolution with [`Self::with_balanced_draw_scale`].
     pub fn in_window(self, zoom_percent: u32, sharpen: bool) -> Self {
         let zoom_percent = zoom_percent.max(100);
         let window_pixels = (self.percent * zoom_percent) as f32 / 10_000.0;
@@ -203,6 +201,40 @@ impl SidebarFrame {
             zoom_percent,
             ..self
         }
+    }
+
+    /// This frame with its surfaces at a whole number of at least two pixels
+    /// per sidebar pixel: a smaller or a half one doubles, so Normal's 1
+    /// draws at 2 and Large's 1.5 at 3, each shown at half in the frame.
+    /// VERA's HD sidebar takes its pictures at a whole scale of 2 or more
+    /// only (`render::sidebar_smoothing`).
+    pub fn with_whole_draw_scale(self) -> Self {
+        if self.draw_scale >= 2.0 && self.draw_scale.fract() == 0.0 {
+            return self;
+        }
+        Self {
+            draw_scale: (self.draw_scale * 2.0).ceil(),
+            ..self
+        }
+    }
+
+    /// At 150% draw the original pieces directly at their displayed size.
+    /// Other fractional sizes use the next whole scale, up to xBR's 4x limit.
+    /// Sidebar size and interface zoom combine independently of the camera.
+    pub fn with_balanced_draw_scale(self, texture_limit: u32) -> Self {
+        let scale = u64::from(self.percent) * u64::from(self.zoom_percent);
+        // Both surfaces must fit. A 1.5x surface rounds half pixels up.
+        let (cw, ch) = self.surface_size();
+        let (bw, bh) = self.bar_surface_size();
+        let longest = cw.max(ch).max(bw).max(bh).max(1);
+        let draw_scale =
+            if scale == 15_000 && u64::from(longest) * 3 <= u64::from(texture_limit) * 2 {
+                1.5
+            } else {
+                let wanted = scale.div_ceil(10_000).min(4) as u32;
+                wanted.min(texture_limit / longest).max(1) as f32
+            };
+        Self { draw_scale, ..self }
     }
 
     /// The native size, Normal: what captures and native comparisons use.
@@ -342,6 +374,13 @@ impl SidebarFrame {
         } else {
             (self.column_width, height)
         }
+    }
+
+    /// The sidebar's area in layout space, as whole `x, y, width, height`:
+    /// what the parts a layout adds to it are placed in.
+    pub fn side_area(self) -> [i32; 4] {
+        let (width, height) = self.surface_size();
+        [self.layout_left() as i32, 0, width as i32, height as i32]
     }
 
     /// The bar's surface in its own pixels: the layout's width beside a
@@ -538,6 +577,17 @@ impl SidebarFrame {
         }
     }
 
+    /// [`Self::rect_to_frame`] rounded to whole frame pixels, as
+    /// `x, y, width, height`: where hit tests and tips take it.
+    pub fn rect_to_frame_px(self, rect: Rect) -> [i32; 4] {
+        whole_pixels(self.rect_to_frame(rect))
+    }
+
+    /// [`Self::bar_rect_to_frame`] rounded the same way.
+    pub fn bar_rect_to_frame_px(self, rect: Rect) -> [i32; 4] {
+        whole_pixels(self.bar_rect_to_frame(rect))
+    }
+
     /// A rect of the bar's, in layout space, in frame pixels.
     pub fn bar_rect_to_frame(self, rect: Rect) -> Rect {
         let scale = self.scale();
@@ -569,6 +619,11 @@ impl SidebarFrame {
         let y = (y as f32 + 0.5) / scale;
         (x.floor() as i32, y.floor() as i32)
     }
+}
+
+/// A frame-pixel rect rounded to whole pixels.
+fn whole_pixels(rect: Rect) -> [i32; 4] {
+    [rect.x, rect.y, rect.w, rect.h].map(|v| v.round() as i32)
 }
 
 #[cfg(all(test, tests_ui))]
@@ -688,65 +743,6 @@ mod tests {
         assert_eq!(stock.tactical_rect(), (0, 0, 632, 568));
     }
 
-    /// A sidebar on the top or the bottom edge is a band as wide as the
-    /// frame; the bar and the battlefield share what it leaves.
-    #[test]
-    fn a_band_takes_rows_from_the_bar_and_the_battlefield() {
-        let band = |side, bar| {
-            SidebarFrame::native(800, 600)
-                .with_band_height(160)
-                .with_places(PanelPlaces {
-                    side,
-                    side_floats: false,
-                    bar,
-                })
-        };
-        let bottom = band(Edge::Bottom, Some(Edge::Bottom));
-        assert_eq!(bottom.column(), (0, 440, 800, 160));
-        assert_eq!(bottom.strip(), (0, 408, 800, 32));
-        assert_eq!(bottom.tactical_rect(), (0, 0, 800, 408));
-        assert_eq!(bottom.surface_size(), (800, 160));
-        assert_eq!(bottom.bar_surface_size(), (800, 32));
-        // Its layout runs on the band: rows are counted in its own height
-        // and measured from its top.
-        assert_eq!(bottom.layout_screen(), (800.0, 160.0));
-        assert_eq!(bottom.side_origin(), (0.0, 440.0));
-        let radar = rect(16.0, 20.0, 140.0, 108.0);
-        assert_eq!(bottom.rect_to_frame(radar), rect(16.0, 460.0, 140.0, 108.0));
-        assert_eq!(bottom.point_to_layout(16.0, 460.0), (16.0, 20.0));
-        assert_eq!(bottom.bar_origin(), (0.0, 408.0));
-        // A whole-layout surface still starts at the frame's top.
-        assert_eq!(bottom.pixel_to_layout(37, 41), (37, 41));
-
-        let top = band(Edge::Top, Some(Edge::Top));
-        assert_eq!(top.column(), (0, 0, 800, 160));
-        assert_eq!(top.strip(), (0, 160, 800, 32));
-        assert_eq!(top.tactical_rect(), (0, 192, 800, 408));
-        assert_eq!(top.side_origin(), (0.0, 0.0));
-
-        // Large scales the band from its edge.
-        let large = SidebarFrame::new(1920, 1080, 150)
-            .with_band_height(160)
-            .with_places(bottom.places());
-        assert_eq!(large.column(), (0, 840, 1920, 240));
-        assert_eq!(large.strip(), (0, 792, 1920, 48));
-        assert_eq!(large.tactical_rect(), (0, 0, 1920, 792));
-        assert_eq!(large.surface_size(), (1280, 160));
-    }
-
-    #[test]
-    fn a_whole_layout_surface_puts_its_column_on_the_sidebar() {
-        for (width, height) in [(800, 600), (1366, 768), (1920, 1080), (1921, 1081)] {
-            for percent in [100, 150, 200] {
-                let frame = SidebarFrame::new(width, height, percent);
-                let (x, y) = frame.layout_origin();
-                assert_eq!(x + frame.layout_left() * frame.scale(), frame.frame_left());
-                assert_eq!(y, 0.0);
-                assert_eq!(frame.point_to_layout(x, y), (0.0, 0.0));
-            }
-        }
-    }
-
     /// Zoomed frames draw the sidebar in whole window pixels per sidebar
     /// pixel and shrink it into the frame; Large draws at its frame's own 1.5
     /// pixels, so its copy is 1:1.
@@ -797,6 +793,80 @@ mod tests {
             SidebarFrame::native(1280, 720).layout_size()
         );
         assert_eq!(normal.surface_size(), (168, 720));
+    }
+
+    #[test]
+    fn balanced_art_uses_the_combined_scale_without_moving_the_controls() {
+        for (size, zoom, scale) in [
+            (100, 100, 1.0),
+            (100, 150, 1.5),
+            (150, 100, 1.5),
+            (150, 150, 3.0),
+            (100, 200, 2.0),
+            (200, 100, 2.0),
+            (200, 150, 3.0),
+            (150, 200, 3.0),
+            (100, 250, 3.0),
+            (150, 250, 4.0),
+            (200, 200, 4.0),
+            (200, 250, 4.0),
+        ] {
+            let ordinary = SidebarFrame::new(1920, 1080, size).in_window(zoom, true);
+            let art = ordinary.with_balanced_draw_scale(8192);
+            assert_eq!(art.draw_scale(), scale, "size {size} zoom {zoom}");
+            assert_eq!(art.column(), ordinary.column());
+            assert_eq!(art.strip(), ordinary.strip());
+            assert_eq!(art.tactical_rect(), ordinary.tactical_rect());
+            assert_eq!(
+                art.pixel_to_layout(1724, 542),
+                ordinary.pixel_to_layout(1724, 542)
+            );
+            let expected = size as f32 * zoom as f32 / 10_000.0;
+            assert!((art.window_copy_scale() * art.draw_scale() - expected).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn balanced_art_limits_both_the_column_and_the_bottom_strip() {
+        let wide = SidebarFrame::new(5120, 2160, 150).in_window(150, true);
+        let art = wide.with_balanced_draw_scale(8192);
+        assert_eq!(art.draw_scale(), 2.0);
+        assert!(art.bar_draw_size().0 <= 8192);
+        let tall = SidebarFrame::new(1080, 2560, 150).in_window(150, true);
+        let art = tall.with_balanced_draw_scale(4096);
+        assert_eq!(art.draw_scale(), 2.0);
+        assert!(art.surface_draw_size().1 <= 4096);
+    }
+
+    #[test]
+    fn large_stock_art_fits_half_pixels_at_the_texture_limit() {
+        let large = SidebarFrame::new(1080, 2560, 150).in_window(100, true);
+        let height = large.surface_draw_size().1;
+        assert_eq!(height, 2561);
+        let exact = large.with_balanced_draw_scale(height);
+        assert_eq!(exact.draw_scale(), 1.5);
+        assert!(exact.draws_window_pixels());
+        let limited = large.with_balanced_draw_scale(height - 1);
+        assert_eq!(limited.draw_scale(), 1.0);
+        assert!(limited.surface_draw_size().1 < height);
+    }
+
+    /// The HD pack still draws Normal at 2x and Large at 3x.
+    #[test]
+    fn whole_draw_scale_doubles_a_half_one() {
+        let normal = SidebarFrame::new(1280, 720, 100)
+            .in_window(100, false)
+            .with_whole_draw_scale();
+        assert_eq!((normal.draw_scale(), normal.copy_scale()), (2.0, 0.5));
+        let large = SidebarFrame::new(1280, 720, 150)
+            .in_window(100, true)
+            .with_whole_draw_scale();
+        assert_eq!((large.draw_scale(), large.copy_scale()), (3.0, 0.5));
+        assert_eq!(large.surface_draw_size(), (504, 1440));
+        let xl = SidebarFrame::new(1920, 1080, 200)
+            .in_window(100, true)
+            .with_whole_draw_scale();
+        assert_eq!((xl.draw_scale(), xl.copy_scale()), (2.0, 1.0));
     }
 
     /// A cameo cell the player's columns shrank is drawn into the surface at

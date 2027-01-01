@@ -11,26 +11,28 @@
 //! ([`crate::i18n`]), so they draw with the process font, which draws
 //! GAME.FNT's style without GAME.FNT until it loads ([`BitFont::without_fnt`]).
 //! The panel is independent of tactical cameras,
-//! optional dev overlays, and shell/offscreen composition.
+//! optional dev overlays, and shell/offscreen composition. It is a
+//! [`vera20k_gui::Gui`] tree ([`view`]).
 
 mod panel;
+mod view;
 
-use crate::util::time::Instant;
+use crate::util::time::{Duration, Instant};
 use std::cell::RefCell;
 
-use crate::render::batch::{
-    BatchRenderer, BatchTexture, CameraUniform, InstanceBufferPool, SpriteInstance,
-};
+use crate::render::batch::{BatchRenderer, BatchTexture, CameraUniform, InstanceBufferPool};
 use crate::render::bit_font::BitFont;
 use crate::render::gpu::GpuContext;
+use crate::render::hud_paint::Material;
 
 use super::state::FrameTimer;
-use crate::app::match_runtime::sim_host::SimHost;
+pub use panel::MatchSample;
 use panel::{DOT, GREEN, HOT, PanelStats, Part, TRACK, WARM};
+use view::PanelView;
 
 /// The gap between the panel and the battlefield's or window's top and left
 /// edges, and below it to the match's messages, in font pixels.
-const EDGE: f32 = 4.0;
+pub const EDGE: f32 = 4.0;
 /// A core bar, in font pixels: its width, the gap to the next, its height and
 /// its drop below the row's text top.
 const BAR_WIDTH: f32 = 6.0;
@@ -38,8 +40,9 @@ const BAR_GAP: f32 = 2.0;
 const BAR_HEIGHT: f32 = 12.0;
 const BAR_DROP: f32 = 2.0;
 const ELLIPSIS: &str = "...";
+const POOL_KEY: &str = "window_fps";
 
-pub(crate) struct PerformanceOverlay {
+pub struct PerformanceOverlay {
     visible: bool,
     /// The frame owner keeps the GPU timer running while it probes the first
     /// match frames of a GPU that draws from the system's memory
@@ -51,16 +54,16 @@ pub(crate) struct PerformanceOverlay {
     white: BatchTexture,
     camera_buffer: wgpu::Buffer,
     camera_group: wgpu::BindGroup,
-    /// Stepped through `&self` because the frame's last pass encodes the
-    /// panel beside `match_panel(state)`, which reads the whole app state, and
-    /// the startup splash lends it beside the other renderer parts. Main
-    /// thread only.
+    /// Stepped through `&self` because the frame's last pass, the loading
+    /// draws and the startup splash lend it beside the other renderer parts
+    /// they read (`&PerformanceOverlay`). Main thread only.
     frame: RefCell<OverlayFrame>,
 }
 
 struct OverlayFrame {
     timer: FrameTimer,
     pool: InstanceBufferPool,
+    view: PanelView,
     size: [u32; 2],
     /// The panel's depth attachment, made when it first shows (`draw`).
     depth: Option<wgpu::TextureView>,
@@ -115,45 +118,23 @@ impl SimulationRate {
     }
 }
 
-/// Once per presented frame: the Logic frames since the last one, for the
-/// panel's Sim row. Exact captures, pauses and a frozen window read 0.
-pub(crate) fn observe_simulation(state: &crate::app::AppState, exact_capture: bool) {
-    let overlay = &state.renderer.performance_overlay;
-    if state.frontend.screen != crate::ui::game_screen::GameScreen::InGame {
-        overlay.clear_simulation_rate();
-        return;
-    }
-    let held = exact_capture
-        || state
-            .match_state
-            .presentation_paused(&state.frontend.screen)
-        || state.focus_freeze_active();
-    if let Some(runtime) = state.match_state.sim_runtime.runtime() {
-        overlay.observe_simulation_frame(
-            runtime.simulation.session().binary_frame(),
-            crate::app::match_runtime::frame_pacer::wall_clock_ms() as u32,
-            held,
-        );
-    }
-}
-
 /// Where the panel draws, in window pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PanelPlacement {
+pub struct PanelPlacement {
     /// The left edge of every row's box.
-    pub(crate) left: f32,
+    pub left: f32,
     /// The top edge of the first row's box.
-    pub(crate) top: f32,
+    pub top: f32,
     /// Window pixels per font pixel: the match zoom, as the game's messages.
-    pub(crate) scale: f32,
+    pub scale: f32,
     /// The widest a row may draw; a longer row loses its end.
-    pub(crate) max_width: f32,
+    pub max_width: f32,
 }
 
 impl PanelPlacement {
     /// `EDGE` in from the top left of an area `width` wide at (`left`,
     /// `top`), at `scale` window pixels per font pixel.
-    fn top_left(left: f32, top: f32, width: f32, scale: f32) -> Self {
+    pub fn top_left(left: f32, top: f32, width: f32, scale: f32) -> Self {
         Self {
             left: left + EDGE * scale,
             top: top + EDGE * scale,
@@ -165,7 +146,7 @@ impl PanelPlacement {
     /// The battlefield's top rows, in frame pixels, that a match panel ending
     /// at window y `bottom` takes, with an `EDGE` gap below it. A frame pixel
     /// is one font pixel at the match zoom.
-    fn battlefield_rows(self, bottom: f32) -> i32 {
+    pub fn battlefield_rows(self, bottom: f32) -> i32 {
         ((bottom - self.top) / self.scale + 2.0 * EDGE).ceil() as i32
     }
 }
@@ -227,8 +208,8 @@ pub(crate) fn match_panel(state: &crate::app::AppState) -> Option<MatchPanel<'_>
 }
 
 impl PerformanceOverlay {
-    pub(crate) fn new(gpu: &GpuContext, batch: &BatchRenderer) -> Self {
-        let (camera_buffer, camera_group) = batch.create_ui_camera(&gpu.device);
+    pub fn new(gpu: &GpuContext, batch: &BatchRenderer) -> Self {
+        let (camera_buffer, camera_group) = batch.create_ui_camera(gpu.device());
         Self {
             visible: false,
             startup_probe: false,
@@ -239,7 +220,8 @@ impl PerformanceOverlay {
             frame: RefCell::new(OverlayFrame {
                 timer: FrameTimer::new(),
                 pool: InstanceBufferPool::new(),
-                size: [gpu.config.width, gpu.config.height],
+                view: PanelView::new(),
+                size: [gpu.config().width, gpu.config().height],
                 depth: None,
                 logged_first_frame: false,
                 simulation_rate: SimulationRate::default(),
@@ -250,7 +232,7 @@ impl PerformanceOverlay {
     }
 
     /// Count a presented frame's Logic frames. `held` zeroes the rate.
-    fn observe_simulation_frame(&self, binary_frame: u32, now_ms: u32, held: bool) {
+    pub fn observe_simulation_frame(&self, binary_frame: u32, now_ms: u32, held: bool) {
         self.frame
             .borrow_mut()
             .simulation_rate
@@ -258,41 +240,38 @@ impl PerformanceOverlay {
     }
 
     /// Forget the rate: a match ended or a new one is loading.
-    pub(crate) fn clear_simulation_rate(&self) {
+    pub fn clear_simulation_rate(&self) {
         self.frame.borrow_mut().simulation_rate = SimulationRate::default();
     }
 
     /// One finished in-game render's phase spans, for the Most CPU row.
-    pub(crate) fn record_render_phases(
-        &self,
-        phases: crate::app::presentation::render::RenderPhases,
-    ) {
+    pub fn record_render_phases(&self, phases: crate::app::diagnostics::state::RenderPhases) {
         if self.visible {
             self.frame.borrow_mut().stats.record_render(phases);
         }
     }
 
     /// Keep the GPU timer running for the frame owner's startup probe.
-    pub(crate) fn set_startup_probe(&mut self, on: bool) {
+    pub fn set_startup_probe(&mut self, on: bool) {
         self.startup_probe = on;
     }
 
-    pub(crate) fn is_visible(&self) -> bool {
+    pub fn is_visible(&self) -> bool {
         self.visible
     }
 
     /// Whether the shown panel has new figures for the next draw.
-    pub(crate) fn readings_due(&self, now: Instant) -> bool {
+    pub fn readings_due(&self, now: Instant) -> bool {
         self.visible && self.frame.borrow_mut().stats.due(now)
     }
 
     /// The Options page's Performance Stats box.
-    pub(crate) fn set_visible(&mut self, visible: bool) {
+    pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
     }
 
     /// Ctrl+Alt+F: show or hide the panel; returns whether it is now shown.
-    pub(crate) fn toggle(&mut self) -> bool {
+    pub fn toggle(&mut self) -> bool {
         self.visible = !self.visible;
         self.visible
     }
@@ -300,7 +279,7 @@ impl PerformanceOverlay {
     /// Ctrl+Alt+G: show or hide the panel's Threads and Ticks rows; returns
     /// whether they are now shown. They draw with the panel, and like it
     /// start hidden at every launch.
-    pub(crate) fn toggle_thread_rows(&mut self) -> bool {
+    pub fn toggle_thread_rows(&mut self) -> bool {
         self.thread_rows = !self.thread_rows;
         self.thread_rows
     }
@@ -308,32 +287,68 @@ impl PerformanceOverlay {
     /// Where the match's message list starts, in frame pixels from the
     /// battlefield's top: below the shown panel, from its last drawn frame,
     /// and 0 while it is hidden.
-    pub(crate) fn message_top(&self) -> i32 {
+    pub fn message_top(&self) -> i32 {
         if !self.visible {
             return 0;
         }
         self.frame.borrow_mut().message_top
     }
 
+    /// Whether [`encode_at`](Self::encode_at) at `now` will close the current
+    /// sampling window and consume a [`MatchSample`]. Callers can skip
+    /// collecting per-match counters and CPU time when this returns `false`.
+    pub fn sample_due(&self, now: Instant) -> bool {
+        self.visible && self.frame.borrow().stats.due(now)
+    }
+
     /// Call exactly once after all content has reached the acquired window
     /// surface, including synchronous loading repaints, before submission.
     /// `font` is the process font; `in_match` places the panel over a
-    /// match's battlefield. The dedicated camera avoids rewriting uniforms
-    /// used by earlier passes.
-    pub(crate) fn encode(
+    /// match's battlefield; `simulation_cpu` is the simulation thread's CPU
+    /// time as its host last heard it (`SimHost::simulation_thread_cpu`),
+    /// zero before the host exists. The dedicated camera avoids rewriting
+    /// uniforms used by earlier passes.
+    pub fn encode(
         &self,
         gpu: &GpuContext,
         batch: &BatchRenderer,
         encoder: &mut wgpu::CommandEncoder,
         destination: &wgpu::Texture,
         font: &BitFont,
-        in_match: Option<MatchPanel<'_>>,
+        in_match: Option<MatchPanel>,
+        simulation_cpu: Duration,
+    ) {
+        self.encode_at(
+            gpu,
+            batch,
+            encoder,
+            destination,
+            font,
+            in_match,
+            simulation_cpu,
+            Instant::now(),
+        );
+    }
+
+    /// Like [`encode`](Self::encode), using a caller-captured `now` paired with
+    /// [`sample_due`](Self::sample_due) so window closure and sample collection
+    /// share the exact same timestamp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_at(
+        &self,
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        encoder: &mut wgpu::CommandEncoder,
+        destination: &wgpu::Texture,
+        font: &BitFont,
+        in_match: Option<MatchPanel>,
+        simulation_cpu: Duration,
+        now: Instant,
     ) {
         let mut frame = self.frame.borrow_mut();
-        let now = Instant::now();
         // Keep measuring while hidden, so the first shown frame has a rate.
         frame.timer.sample(now);
-        gpu.timer
+        gpu.timer()
             .set_active(self.visible || self.startup_probe || cfg!(feature = "perf"));
         if !self.visible {
             frame.stats = PanelStats::default();
@@ -366,49 +381,34 @@ impl PerformanceOverlay {
         if frame.stats.due(now) {
             let frame_ms = frame.timer.frame_ms_mean();
             let tps = frame.simulation_rate.tps;
-            let gpu_ms = gpu.timer.take_frame_ms();
+            let gpu_ms = gpu.timer().take_frame_ms();
             frame
                 .stats
-                .close_window(now, frame_ms, tps, source.and_then(match_sample), gpu_ms);
+                .close_window(now, frame_ms, tps, sample, simulation_cpu, gpu_ms);
         }
+        let frame = &mut *frame;
         let mut rows = panel::rows(&frame.stats.shown, self.thread_rows);
-        let mut instances = Vec::new();
-        let mut glyphs = Vec::new();
-        let bottom = layout_rows(font, &mut rows, placement, &mut instances, &mut glyphs);
+        let bottom = layout_rows(font, &mut rows, placement, &mut frame.view);
         frame.message_top = if over_battlefield {
             placement.battlefield_rows(bottom)
         } else {
             0
         };
-        let solid = instances.len() as u32;
-        instances.append(&mut glyphs);
+        frame.view.paint(font);
         if !frame.logged_first_frame {
             log::info!(
                 "Performance panel: final window surface {}x{}, {} quads",
                 size[0],
                 size[1],
-                instances.len()
+                frame.view.painted().instances().len()
             );
             frame.logged_first_frame = true;
         }
-        let total = instances.len() as u32;
-        self.draw(
-            gpu,
-            batch,
-            encoder,
-            destination,
-            &mut frame,
-            "window_fps",
-            &instances,
-            &[
-                (&self.white, 0, solid),
-                (font.atlas(), solid, total - solid),
-            ],
-        );
+        self.draw(gpu, batch, encoder, destination, frame, font);
     }
 
-    /// Upload `instances` and draw each `(texture, start, count)` range of
-    /// them in order over the window surface.
+    /// Upload the painted panel and draw its runs in order over the window
+    /// surface.
     fn draw(
         &self,
         gpu: &GpuContext,
@@ -416,9 +416,7 @@ impl PerformanceOverlay {
         encoder: &mut wgpu::CommandEncoder,
         destination: &wgpu::Texture,
         frame: &mut OverlayFrame,
-        key: &'static str,
-        instances: &[SpriteInstance],
-        ranges: &[(&BatchTexture, u32, u32)],
+        font: &BitFont,
     ) {
         let size = [destination.width(), destination.height()];
         if frame.size != size {
@@ -439,10 +437,13 @@ impl PerformanceOverlay {
             _pad: 0.0,
             native_z_origin_y: 0.0,
             native_z_pan: 0.0,
+            subpixel_offset: [0.0; 2],
         };
-        gpu.queue
+        gpu.queue()
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera));
-        frame.pool.upload(gpu, key, instances);
+        frame
+            .pool
+            .upload(gpu, POOL_KEY, frame.view.painted().instances());
         let view = destination.create_view(&wgpu::TextureViewDescriptor::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Window FPS"),
@@ -468,55 +469,52 @@ impl PerformanceOverlay {
             multiview_mask: None,
         });
         // The passthrough pipeline compares Always and writes no depth, so
-        // the ranges paint in order: boxes and bars under the text.
-        if let Some((buffer, _)) = frame.pool.get(key) {
-            for &(texture, start, count) in ranges {
+        // the runs paint in order: boxes and bars under the text.
+        if let Some((buffer, _)) = frame.pool.get(POOL_KEY) {
+            for (material, range) in frame.view.painted().runs() {
+                let texture = match material {
+                    Material::Solid => &self.white,
+                    Material::Glyphs => font.atlas(),
+                    // The panel has no pictures, nor any shell skin.
+                    Material::Pictures
+                    | Material::Controls
+                    | Material::Side
+                    | Material::Column
+                    | Material::Icons
+                    | Material::PageArt
+                    | Material::Popup
+                    | Material::Sheet(_) => continue,
+                };
                 batch.draw_passthrough_range_bound(
                     &mut pass,
                     texture,
                     buffer,
                     &self.camera_group,
-                    start,
-                    count,
+                    range.start,
+                    range.len() as u32,
                 );
             }
         }
     }
 }
 
-/// The figures of the match `host` holds. Its units are every object but the
-/// buildings, counted from the frame drawing reads: while a tick runs on the
-/// simulation thread, the world [`SimHost::runtime`] lends for reading is
-/// drawing's copy, which holds no objects (`Simulation::presentation_copy`).
-fn match_sample(
-    (host, loop_counts): (&SimHost, crate::app::match_runtime::frame_pacer::LoopCounts),
-) -> Option<panel::MatchSample> {
-    let frame = host.frame()?;
-    Some(panel::MatchSample {
-        units: frame.objects().len() - frame.structures().len(),
-        profile: host.runtime()?.simulation.frame_profile().totals_ns(),
-        loop_counts,
-    })
-}
-
-/// Lay `rows` out down from `placement.top` in reading order, each on its own
-/// black box as the game's message line draws text, left-aligned at
-/// `placement.left`, and return the last box's bottom edge. Box and bar quads
-/// go to `solid`, text to `glyphs`. A row too wide narrows as long
-/// translations do in VERA's boxes, and [`fit_row`] shortens it only past
-/// the tightest squeeze.
+/// Lay `rows` out down from `placement.top` in reading order into `view`,
+/// each on its own black box as the game's message line draws text,
+/// left-aligned at `placement.left`, and return the last box's bottom edge. A
+/// row too wide narrows as long translations do in VERA's boxes, and
+/// [`fit_row`] shortens it only past the tightest squeeze.
 fn layout_rows(
     font: &BitFont,
     rows: &mut [Vec<Part>],
     placement: PanelPlacement,
-    solid: &mut Vec<SpriteInstance>,
-    glyphs: &mut Vec<SpriteInstance>,
+    view: &mut PanelView,
 ) -> f32 {
     let scale = placement.scale;
     let row_height = (font.cell_height() + 2.0) * scale;
     let left = placement.left.round();
     let mut box_top = placement.top.round();
     let max_width = placement.max_width / scale;
+    view.begin(scale);
     for row in rows.iter_mut() {
         let fit = font
             .first_fit(|font| row_width(font, row) <= max_width)
@@ -524,29 +522,23 @@ fn layout_rows(
         font.fitted(fit, |font| {
             fit_row(font, row, max_width);
             let width = row_width(font, row) * scale + 2.0 * scale;
-            solid.push(quad([left, box_top], [width, row_height], [0; 3]));
+            view.solid([left, box_top], [width, row_height], [0; 3]);
             let text_top = box_top + scale;
             let mut x = left + scale;
             for part in row.iter() {
                 match part {
                     Part::Text(text, rgb) => {
-                        glyphs.extend(font.build_text(
-                            text,
-                            x,
-                            text_top,
-                            scale,
-                            0.0,
-                            tint(*rgb),
-                            [0.0; 2],
-                        ));
-                        x += font.text_width(text) as f32 * scale;
+                        let width = font.text_width(text) as f32 * scale;
+                        let size = [width, font.cell_height() * scale];
+                        view.text([x, text_top], size, text, *rgb, fit);
+                        x += width;
                     }
                     Part::Bars(loads) => {
                         let bar_top = text_top + BAR_DROP * scale;
                         for (index, &load) in loads.iter().enumerate() {
                             let bar_x = x + index as f32 * (BAR_WIDTH + BAR_GAP) * scale;
                             let size = [BAR_WIDTH * scale, BAR_HEIGHT * scale];
-                            solid.push(quad([bar_x, bar_top], size, TRACK));
+                            view.solid([bar_x, bar_top], size, TRACK);
                             let filled = (BAR_HEIGHT * load.clamp(0.0, 100.0) / 100.0)
                                 .round()
                                 .max(1.0);
@@ -557,11 +549,11 @@ fn layout_rows(
                             } else {
                                 GREEN
                             };
-                            solid.push(quad(
+                            view.solid(
                                 [bar_x, bar_top + (BAR_HEIGHT - filled) * scale],
                                 [size[0], filled * scale],
                                 color,
-                            ));
+                            );
                         }
                         x += bars_width(loads.len()) * scale;
                     }
@@ -610,87 +602,27 @@ fn fit_row(font: &BitFont, row: &mut [Part], max_width: f32) {
         return;
     }
     crate::render::text_audit::cut_off(text, max_width as u32);
-    let mut keep = max_width - others - font.text_width(ELLIPSIS) as f32;
-    let mut buffer = [0u8; 4];
-    let end = text
-        .char_indices()
-        .find(|&(_, ch)| {
-            keep -= font.text_width(ch.encode_utf8(&mut buffer)) as f32;
-            keep < 0.0
-        })
-        .map_or(text.len(), |(index, _)| index);
-    text.truncate(end);
-    text.push_str(ELLIPSIS);
+    *text = font.truncate_with_ellipsis(text, (max_width - others).max(0.0) as u32, ELLIPSIS);
 }
 
-fn quad(position: [f32; 2], size: [f32; 2], rgb: [u8; 3]) -> SpriteInstance {
-    SpriteInstance {
-        position,
-        size,
-        uv_origin: [0.0; 2],
-        uv_size: [1.0; 2],
-        depth: 0.0,
-        tint: tint(rgb),
-        alpha: 1.0,
-        ..Default::default()
-    }
-}
-
-/// The batch shader writes tints straight to the 8-bit surface.
-fn tint(rgb: [u8; 3]) -> [f32; 3] {
-    rgb.map(|channel| f32::from(channel) / 255.0)
-}
-
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
+    use crate::render::batch::SpriteInstance;
 
-    /// The panel counts every object but the buildings, also while a tick
-    /// runs on the simulation thread: what the host lends for reading then
-    /// is drawing's world copy, which holds no objects.
-    #[test]
-    fn the_unit_count_holds_while_a_tick_is_lent() {
-        use crate::map::entities::EntityCategory;
-        use crate::sim::{combat::Health, game_entity::GameEntity, runtime::SimRuntime};
-
-        let mut sim = crate::sim::world::Simulation::new();
-        let owner = sim.intern("Americans");
-        let tank = sim.intern("GTNK");
-        let yard = sim.intern("GACNST");
-        for (id, kind, category) in [
-            (1, tank, EntityCategory::Unit),
-            (2, yard, EntityCategory::Structure),
-            (3, tank, EntityCategory::Unit),
-        ] {
-            sim.entities_mut_for_test()
-                .insert(GameEntity::new_at_frame_zero_for_test(
-                    id,
-                    10 + id as u16,
-                    10,
-                    0,
-                    0,
-                    owner,
-                    Health::new(100),
-                    kind,
-                    category,
-                    0,
-                    5,
-                    false,
-                ));
-        }
-        let mut host = SimHost::default();
-        host.install(Some(SimRuntime::from_simulation(sim)));
-        let units =
-            |host: &SimHost| match_sample((host, Default::default())).map(|sample| sample.units);
-        assert_eq!(units(&host), Some(2));
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        assert!(host.lend(Box::new(move |_| {
-            wait.recv().unwrap();
-            Box::new(())
-        })));
-        assert_eq!(units(&host), Some(2), "counted beside the lent tick");
-        go.send(()).unwrap();
-        assert!(host.take_job_result().is_some());
+    /// Lay out and paint as `encode` does: the bottom, and the solid quads.
+    fn painted(
+        font: &BitFont,
+        rows: &mut [Vec<Part>],
+        placement: PanelPlacement,
+    ) -> (f32, Vec<SpriteInstance>) {
+        let mut view = PanelView::new();
+        let bottom = layout_rows(font, rows, placement, &mut view);
+        let paint = view.paint(font);
+        let (material, solids) = paint.runs()[0].clone();
+        assert_eq!(material, Material::Solid);
+        let solids = solids.start as usize..solids.end as usize;
+        (bottom, paint.instances()[solids].to_vec())
     }
 
     #[test]
@@ -750,8 +682,7 @@ mod tests {
             scale: 1.0,
             max_width: natural * 0.9,
         };
-        let (mut boxes, mut glyphs) = (Vec::new(), Vec::new());
-        layout_rows(&font, &mut rows, placement, &mut boxes, &mut glyphs);
+        let (_, boxes) = painted(&font, &mut rows, placement);
         assert_eq!(rows[0][0], Part::Text(text.to_owned(), GREEN));
         // The box holds the narrowed text and its 1-pixel margins.
         assert!(
@@ -770,8 +701,7 @@ mod tests {
         ];
         // A 400-pixel battlefield at (100, 50), zoomed 2x.
         let placement = PanelPlacement::top_left(100.0, 50.0, 400.0, 2.0);
-        let (mut boxes, mut glyphs) = (Vec::new(), Vec::new());
-        let bottom = layout_rows(&font, &mut rows, placement, &mut boxes, &mut glyphs);
+        let (bottom, boxes) = painted(&font, &mut rows, placement);
         // EDGE font pixels in from the top and left, the first row on top.
         let row_height = (font.cell_height() + 2.0) * 2.0;
         for (index, quad) in boxes.iter().enumerate() {

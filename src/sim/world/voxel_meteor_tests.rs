@@ -5,6 +5,9 @@ use crate::map::waypoints::Waypoint;
 use crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::anim_class::meteor_tests::formed_sim;
+use crate::sim::world::sim_construction::resolve_type_handles;
+use crate::sim::world::sim_object_admission::emit_debris_voxel;
+use crate::sim::world::voxel_anim_effects::trigger_play_voxel_anim_at_waypoint;
 use crate::sim::world::{FrameEffects, Simulation};
 use glam::IVec3;
 use std::collections::HashMap;
@@ -39,7 +42,7 @@ pub(in crate::sim) fn fly_to_expiry(sim: &mut Simulation, rules: &RuleSet, id: u
 /// scenario init resolves before any area damage.
 pub(in crate::sim) fn waypoint_sim(rules: &RuleSet) -> Simulation {
     let mut sim = formed_sim(31, 0);
-    sim.resolve_type_handles(rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, rules);
     sim.session.install_waypoints(&HashMap::from([(
         7,
         Waypoint {
@@ -53,7 +56,12 @@ pub(in crate::sim) fn waypoint_sim(rules: &RuleSet) -> Simulation {
 
 /// The overlay name and density on one cell.
 fn overlay(sim: &Simulation, rules: &RuleSet, x: i32, y: i32) -> (Option<String>, u8) {
-    let cell = sim.overlay_grid.as_ref().unwrap().cell(x as u16, y as u16);
+    let cell = sim
+        .map
+        .overlay_grid
+        .as_ref()
+        .unwrap()
+        .cell(x as u16, y as u16);
     let name = cell
         .overlay_id
         .and_then(|id| rules.overlay_registry().name(id))
@@ -85,7 +93,21 @@ fn retail_meteor02_rings_its_impact_cell_with_ore_and_pebble_seeds_its_own() {
     };
     let meteor = rules.voxel_anim_type_id_by_name("METEOR02").unwrap();
     let mut sim = waypoint_sim(&rules);
-    assert!(sim.trigger_play_voxel_anim_at_waypoint(&rules, meteor.0 as i32, 7));
+    assert!(trigger_play_voxel_anim_at_waypoint(
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.terrain_objects,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.projectiles,
+        &sim.map.resolved_terrain,
+        &mut sim.alpha_shapes,
+        &rules,
+        meteor.0 as i32,
+        7
+    ));
     let id = sim.voxel_anims().ids()[0];
     let impact = fly_to_expiry(&mut sim, &rules, id);
     let (x, y) = (impact.x / 256, impact.y / 256);
@@ -96,7 +118,16 @@ fn retail_meteor02_rings_its_impact_cell_with_ore_and_pebble_seeds_its_own() {
 
     let pebble = rules.voxel_anim_type_id_by_name("PEBBLE").unwrap();
     let mut sim = waypoint_sim(&rules);
-    sim.emit_debris_voxel(
+    emit_debris_voxel(
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.terrain_objects,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.projectiles,
+        &sim.map.resolved_terrain,
+        &mut sim.alpha_shapes,
         pebble,
         rules.voxel_anim_type(pebble),
         None,
@@ -122,13 +153,28 @@ fn retail_meteor_water_landing_ends_at_the_last_splash() {
     rules.bind_anim_frame_count_for_test(&splash, 16);
     let meteor = rules.voxel_anim_type_id_by_name("METEOR02").unwrap();
     let mut sim = waypoint_sim(&rules);
-    sim.resolved_terrain
+    sim.map
+        .resolved_terrain
         .as_mut()
         .unwrap()
         .cell_mut_for_test(40, 40)
         .unwrap()
         .land_type = crate::rules::terrain_rules::LandType::Water.as_index();
-    assert!(sim.trigger_play_voxel_anim_at_waypoint(&rules, meteor.0 as i32, 7));
+    assert!(trigger_play_voxel_anim_at_waypoint(
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.terrain_objects,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.projectiles,
+        &sim.map.resolved_terrain,
+        &mut sim.alpha_shapes,
+        &rules,
+        meteor.0 as i32,
+        7
+    ));
     let id = sim.voxel_anims().ids()[0];
     let impact = fly_to_expiry(&mut sim, &rules, id);
     assert_eq!((impact.x / 256, impact.y / 256), (40, 40));
@@ -145,4 +191,92 @@ fn retail_meteor_water_landing_ends_at_the_last_splash() {
     for (dx, dy) in crate::sim::tiberium::ADJACENT_OFFSETS {
         assert_eq!(overlay(&sim, &rules, 40 + dx, 40 + dy), (None, 0));
     }
+}
+
+#[test]
+fn phobos_voxel_debris_warhead_detonate_has_no_source_house() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let ini = crate::rules::ini_parser::IniFile::from_str(
+        "[General]\nAres=yes\nPhobos=yes\n\
+         [Sides]\nGDI=Americans\nNod=Russians\n\
+         [Countries]\n0=Americans\n1=Russians\n\
+         [Americans]\nSide=GDI\n[Russians]\nSide=Nod\n\
+         [Clear]\nBuildable=yes\nTrack=100%\nFoot=100%\n\
+         [Warheads]\n0=EnemyOnlyWH\n\
+         [EnemyOnlyWH]\nCellSpread=12.0\nPercentAtMax=1.0\n\
+         AffectsAllies=no\nAffectsOwner=no\nAffectsEnemies=yes\n\
+         Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [VoxelAnims]\n0=DEBRIS\n\
+         [DEBRIS]\nDamage=50\nDuration=2\nWarhead=EnemyOnlyWH\nWarhead.Detonate=yes\n\
+         ExpireAnim=None\nStartSound=None\nStopSound=None\nBounceSound=None\n\
+         [VehicleTypes]\n0=MTNK\n\
+         [MTNK]\nStrength=200\nArmor=heavy\nSpeed=6\nSpeedType=Track\nMovementZone=Normal\n\
+         Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+    );
+    let processed = crate::rules::native_processing::RulesLayerStack::new(ini)
+        .process()
+        .expect("process ares+phobos debris rules");
+    let mut rules = RuleSet::from_processed_rules(&processed).expect("debris rules");
+    rules.set_phobos_for_test(true);
+    assert!(rules.ares(), "Ares must be active for AffectsOwner=no");
+    assert!(
+        rules
+            .warhead("EnemyOnlyWH")
+            .and_then(|wh| wh.ares_rules())
+            .is_some(),
+        "EnemyOnlyWH must have bound Ares warhead rules"
+    );
+
+    let mut sim = waypoint_sim(&rules);
+    let us = sim.interner.intern("Americans");
+    let ru = sim.interner.intern("Russians");
+    sim.houses
+        .register(crate::sim::house_state::HouseState::new(
+            us, 0, None, true, 0, 10,
+        ));
+    sim.houses
+        .register(crate::sim::house_state::HouseState::new(
+            ru, 1, None, false, 0, 10,
+        ));
+    let ally = sim
+        .spawn_object("MTNK", "Americans", 40, 40, 0, &rules)
+        .expect("spawn owner tank");
+    let enemy = sim
+        .spawn_object("MTNK", "Russians", 40, 41, 0, &rules)
+        .expect("spawn enemy tank");
+
+    let debris_type = rules.voxel_anim_type_id_by_name("DEBRIS").unwrap();
+    let coord = IVec3::new(40 * 256 + 128, 40 * 256 + 128, 0);
+    emit_debris_voxel(
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.terrain_objects,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.projectiles,
+        &sim.map.resolved_terrain,
+        &mut sim.alpha_shapes,
+        debris_type,
+        rules.voxel_anim_type(debris_type),
+        Some(us),
+        coord,
+        true,
+        &mut Vec::new(),
+        &rules,
+    )
+    .expect("emit debris voxel");
+    let debris_id = sim.voxel_anims().ids()[0];
+    let _ = fly_to_expiry(&mut sim, &rules, debris_id);
+
+    let ally_hp = sim.substrate.entities.health(ally).unwrap().current();
+    let enemy_hp = sim.substrate.entities.health(enemy).unwrap().current();
+    assert!(
+        ally_hp < 200,
+        "DetonateAt(..., nullptr, ...) carries no source house, so AffectsOwner=no cannot spare the owner tank (hp={ally_hp})"
+    );
+    assert!(
+        enemy_hp < 200,
+        "Warhead.Detonate=yes with AffectsEnemies=yes must damage the enemy tank (hp={enemy_hp})"
+    );
 }

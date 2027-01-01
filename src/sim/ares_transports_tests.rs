@@ -1,7 +1,6 @@
 use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::sim::house_state::HouseState;
-use crate::sim::passenger::PassengerRole;
 
 const RULES: &str = "\
 [General]
@@ -198,72 +197,52 @@ fn an_open_topped_transport_payload_rides_on_guard() {
         .cargo()
         .unwrap()
         .passengers()[0];
-    let mission = &sim.substrate.entities.get(rider).unwrap().mission;
+    let mission = sim.substrate.entities.mission(rider).unwrap();
     assert_eq!(
         mission.current().known(),
         Some(crate::sim::mission::MissionType::Guard)
     );
 }
 
-/// BuildingExt::KickOutHospitalArmory (10012920): a capture (ChangeOwner,
-/// 100163B0, hook 0x448277) and then a sale order (Sell_Back, 10016970,
-/// hook 0x447113) each kick one trainee out of an `Armory=` building, the
-/// head of its cargo first.
 #[test]
-fn armory_capture_and_sale_each_kick_out_one_trainee() {
+fn initial_bunker_garrison_contributes_once_for_early_and_late_openings() {
     let _ares = crate::rules::ares_switch::read_ares_way(true);
     let rules = rules();
-    let mut sim = arena(&rules);
-    let armory = spawn(&mut sim, &rules, "ARMORY", "Americans", 16, 10);
-    let trainees = [(); 2].map(|()| {
-        let trainee = sim
-            .construct_object_limbo_at_height(
-                "INIT",
-                "Americans",
-                1,
-                1,
-                0,
-                0,
-                &rules,
-                &mut FrameEffects::default(),
-            )
-            .unwrap();
-        sim.substrate
-            .entities
-            .get_mut(trainee)
-            .unwrap()
-            .set_passenger_role_for_test(PassengerRole::inside_for_test(armory, false));
-        trainee
-    });
-    sim.substrate
-        .entities
-        .get_mut(armory)
-        .unwrap()
-        .passenger_role_mut_for_test()
-        .cargo_mut()
-        .unwrap()
-        .board_forced_chain(&[(trainees[0], 1.0), (trainees[1], 1.0)]);
-    let in_limbo =
-        |sim: &Simulation, id: u64| sim.substrate.entities.get(id).unwrap().lifecycle.in_limbo();
-    let yuri = sim.interner.get("YuriCountry").unwrap();
-    sim.change_owner_with_rules(armory, yuri, &rules, None, &mut FrameEffects::default());
-    assert!(!in_limbo(&sim, trainees[0]) && in_limbo(&sim, trainees[1]));
-    let _ = crate::sim::production::sell_back(
-        &mut sim,
-        &rules,
-        armory,
-        crate::sim::production::SellOrder::Player,
-        None,
-        &mut FrameEffects::default(),
-    );
-    assert!(!in_limbo(&sim, trainees[1]));
-    assert!(
-        sim.substrate
-            .entities
-            .get(armory)
-            .unwrap()
-            .passenger_role()
-            .cargo()
-            .is_none_or(|cargo| cargo.is_empty())
-    );
+    for visible in [true, false] {
+        let mut sim = arena(&rules);
+        let player = sim.interner.get("Americans").unwrap();
+        let enemy = sim.interner.get("YuriCountry").unwrap();
+        if visible {
+            // Discovery during footprint placement opens the bunker before
+            // its first threat publication. Otherwise the finished spawn
+            // opens it after placement.
+            sim.session.set_current_house_for_test(Some(player));
+            sim.fog = crate::sim::vision::FogState::new(32, 32);
+            sim.fog.mark_visible_for_owner(player, 10, 10);
+        }
+        let before = sim.houses[&enemy].spatial_threat_generation();
+        let bunker = spawn(&mut sim, &rules, "NABNKR", "Americans", 10, 10);
+        let entities = &sim.substrate.entities;
+        assert_eq!(
+            entities
+                .get(bunker)
+                .unwrap()
+                .passenger_role()
+                .occupants()
+                .count(),
+            4
+        );
+        assert_eq!(entities.cached_spatial_threat(bunker), Some(40));
+        assert_eq!(
+            sim.houses[&enemy]
+                .spatial_threat_values_for_test()
+                .iter()
+                .max(),
+            Some(&40),
+            "visible during placement: {visible}"
+        );
+        if visible {
+            assert_eq!(sim.houses[&enemy].spatial_threat_generation(), before + 1);
+        }
+    }
 }

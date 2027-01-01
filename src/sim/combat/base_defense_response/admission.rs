@@ -1,26 +1,37 @@
 //! Destination, reachability and exact-5 fire-admission helpers.
 
-use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::object_type::ObjectType;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::StringInterner;
-use crate::sim::world::Simulation;
 
 use super::super::TargetKind;
 use super::super::combat_weapon::is_armed;
 use super::super::fire_error::FireError;
 use super::super::fire_error_world::FireSubject;
 use super::ExistingTargetDisposition;
+use crate::sim::house_diplomacy::HouseAlliances;
+use crate::sim::houses::Houses;
+use crate::sim::occupancy::OccupancyGrid;
+use crate::sim::overlay_grid::OverlayGrid;
+use crate::sim::power_system::PowerStates;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::teams::TeamRoster;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::vision::FogState;
+use crate::sim::voxel_anim::VoxelAnimStore;
+use crate::sim::wave::ActiveWaveLinks;
 
 /// Native70829C/7082DB and7084F4/708533 query virtual+4C with a null
 /// requester. The shared coordinate owner supplies the retained locomotor head
 /// or the protected Building's class-specific coordinate.
 pub(super) fn destination_cell(
     entity: &GameEntity,
-    sim: &Simulation,
+    entities: &EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    terrain_objects: &TerrainObjectStore,
     terrain: Option<&ResolvedTerrainGrid>,
     rules: &RuleSet,
     interner: &StringInterner,
@@ -28,7 +39,9 @@ pub(super) fn destination_cell(
     let coord = crate::sim::movement::nav_target_coordinate(
         crate::sim::components::NavTargetRef::object(entity.stable_id()),
         None,
-        sim,
+        entities,
+        voxel_anims,
+        terrain_objects,
         terrain,
         Some((rules, interner)),
     )?;
@@ -48,7 +61,7 @@ pub(super) fn current_target_disposition(
     rules: &RuleSet,
     interner: &StringInterner,
 ) -> ExistingTargetDisposition {
-    match candidate.attack_target.target() {
+    match entities.attack_target_of(candidate.stable_id()) {
         Some(TargetKind::Entity(id)) if id == attacker_id => {
             ExistingTargetDisposition::RequestedAttacker
         }
@@ -87,42 +100,89 @@ pub(super) fn primary_range_leptons(
 /// refuses (`CMP EAX,0x5 / JZ`); every other code admits. It is not pure (its
 /// lazy map queries can stamp the shared Dummy), so it runs where native
 /// runs it: after the recruitability gates, before the Unit-only ones.
+///
+/// game.exe (`0x006D3400`, RA2 Mode) asks no GetFireError and has no
+/// Unit-only gates: it refuses a candidate whose current weapon's warhead
+/// (`GetCurrentWeapon`, vt+0x398) has `Verses=` 0 against the attacker's
+/// armor (`FCOMP 0.0`, equal or unordered refuses; `0x006D35F5..0x006D3627`,
+/// Units `0x006D385A..`). Without a weapon or warhead native crashes; VERA
+/// refuses.
 pub(super) fn candidate_admitted(
-    sim: &Simulation,
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    spawn_managers: &crate::sim::spawn_manager::SpawnManagerStore,
+    bombs: &crate::sim::bomb::BombList,
+    voxel_anims: &VoxelAnimStore,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    active_wave_links: &ActiveWaveLinks,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    overlays: Option<&OverlayGrid>,
+    power_states: &PowerStates,
     rules: &RuleSet,
     candidate: &GameEntity,
+    candidate_mission: crate::sim::mission::MissionCom,
     candidate_object: &ObjectType,
     victim: &GameEntity,
     attacker_id: u64,
     requires_recruitable_mission: bool,
 ) -> bool {
-    if !candidate.is_object_alive()
+    if !entities.is_object_alive(candidate.stable_id())
         || candidate.owner() != victim.owner()
-        || sim
-            .team_script_vm
+        || teams
             .team_for_member(candidate.stable_id())
             .is_some_and(|(_, is_base_defense)| !is_base_defense)
-        || !candidate.seldom.base_defense_response.recruitable_a
-        || !candidate.seldom.base_defense_response.recruitable_b
-        || !is_armed(
-            candidate,
-            candidate_object,
-            &sim.substrate.entities,
-            rules,
-            &sim.interner,
-        )
+        || !candidate.seldom.base_defense_response.recruitable_a()
+        || !candidate.seldom.base_defense_response.recruitable_b()
+        || !is_armed(candidate, candidate_object, entities, rules, interner)
         || (requires_recruitable_mission
-            && !crate::sim::mission::control::current_control(rules, &candidate.mission)
+            && !crate::sim::mission::control::current_control(rules, &candidate_mission)
                 .is_some_and(|entry| entry.recruitable))
     {
         return false;
     }
+    if rules.ra2() {
+        let armor = entities
+            .get(attacker_id)
+            .and_then(|attacker| interner.object_type(attacker.type_ref(), rules))
+            .map(ObjectType::armor_id);
+        let warhead = super::super::combat_weapon::current_weapon(
+            candidate,
+            candidate_object,
+            entities,
+            rules,
+            interner,
+        )
+        .and_then(|weapon| rules.weapon_warhead(weapon));
+        return armor.zip(warhead).is_some_and(|(armor, warhead)| {
+            let verses = f64::from_bits(warhead.interaction(armor).multiplier().bits());
+            verses != 0.0 && !verses.is_nan()
+        });
+    }
     // An Infantry or Unit candidate: BuildingClass::GetWeapon's occupant
     // substitution is never reached.
     let peek = FireSubject {
-        world: sim,
+        occupancy,
+        entities,
+        spawn_managers,
+        bombs,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        session,
+        alliances,
+        active_wave_links,
+        houses,
+        terrain,
+        overlays,
+        power_states,
         rules,
-        fog: Some(sim.fog.fire_view(&sim.house_alliances)),
+        fog: Some(fog.fire_view(alliances)),
         firer: candidate,
         obj: candidate_object,
         target: Some(TargetKind::Entity(attacker_id)),
@@ -132,7 +192,7 @@ pub(super) fn candidate_admitted(
     if peek == FireError::Illegal {
         return false;
     }
-    if candidate.category() == EntityCategory::Unit
+    if candidate.category().is_unit()
         && (candidate_object.resource_gatherer || candidate.bunker.link().installed_in().is_some())
     {
         return false;

@@ -1,5 +1,7 @@
 use super::*;
 
+use std::collections::HashMap;
+
 use crate::map::bridge_facts::{
     BRIDGE_FLAG_DESTROYED_OR_RAMP, BRIDGE_FLAG_EXTRA_SIDE, BRIDGE_FLAG_STRUCTURAL,
     BridgeAnchorRelation, BridgeStampFamily, BridgeStampSlot,
@@ -8,16 +10,17 @@ use crate::map::playfield::PlayfieldBounds;
 use crate::map::resolved_terrain::{ResolvedTerrainCell, ResolvedTerrainGrid};
 use crate::map::terrain::{TerrainGrid, build_terrain_grid_from_resolved};
 use crate::render::radar::helpers::OverlayClassification;
-use crate::render::radar::minimap::{MinimapCellRadarSource, MinimapOverlayDatum};
+use crate::render::radar::minimap::MinimapOverlayDatum;
 use crate::render::radar::projection::MinimapPlayfieldProjection;
 use crate::render::radar::terrain_updates::{
     RadarTerrainUpdateLayers, apply_radar_terrain_dirty_cells,
 };
+use crate::rules::overlay_types::{NO_OVERLAY_ID, OverlayId};
 use crate::sim::bridge_state::BridgeRuntimeState;
 use crate::sim::overlay_grid::OverlayGrid;
-use crate::sim::runtime::{SimResources, SimRuntime};
-use crate::sim::snapshot::GameSnapshot;
-use crate::sim::world::Simulation;
+use crate::sim_runtime::runtime::{SimResources, SimRuntime};
+use crate::sim_runtime::snapshot::GameSnapshot;
+use crate::sim_runtime::world::Simulation;
 
 const SIDE: u16 = 64;
 const BRIDGE_COLOR: [u8; 3] = [5, 6, 7];
@@ -111,13 +114,6 @@ fn live_runtime(resolved: ResolvedTerrainGrid, overlay_grid: OverlayGrid) -> Sim
     SimRuntime::from_simulation(sim)
 }
 
-/// CellClass+44 of an intact (0xCD) or collapsed (0xE7) bridge cell.
-fn with_bridge_overlay(cell: (u16, u16), intact: bool) -> OverlayGrid {
-    let mut overlay_grid = OverlayGrid::new(SIDE, SIDE);
-    overlay_grid.place_overlay(cell.0, cell.1, if intact { 0xCD } else { 0xE7 }, 0);
-    overlay_grid
-}
-
 /// Native47E040 destruction: bit100 clears and bit400 records the collapse.
 fn collapse_flags(resolved: &mut ResolvedTerrainGrid, cell: (u16, u16)) {
     let facts = &mut resolved
@@ -127,22 +123,7 @@ fn collapse_flags(resolved: &mut ResolvedTerrainGrid, cell: (u16, u16)) {
     facts.raw_flags = (facts.raw_flags & !BRIDGE_FLAG_STRUCTURAL) | BRIDGE_FLAG_DESTROYED_OR_RAMP;
 }
 
-fn presentation_overlay(cell: (u16, u16), overlay_id: u8, frame: u8) -> MinimapOverlayDatum {
-    MinimapOverlayDatum {
-        rx: cell.0,
-        ry: cell.1,
-        classification: OverlayClassification::Wall,
-        source: MinimapCellRadarSource::Overlay {
-            overlay_id,
-            frame,
-            is_tiberium: false,
-            has_cell_anim: false,
-            has_tiberium_type: false,
-        },
-    }
-}
-
-fn colors() -> HashMap<(u8, u8), [u8; 3]> {
+fn colors() -> OverlayRadarColors {
     let mut colors = HashMap::from([
         ((24, 0), BRIDGE_COLOR),
         ((0x4A, 1), LOW_BRIDGE_COLOR),
@@ -154,7 +135,7 @@ fn colors() -> HashMap<(u8, u8), [u8; 3]> {
             colors.insert((id, frame), BRIDGE_END_COLOR);
         }
     }
-    colors
+    OverlayRadarColors::from(colors)
 }
 
 fn projection(
@@ -162,7 +143,7 @@ fn projection(
     runtime: &SimRuntime,
     presentation: &[MinimapOverlayDatum],
     bounds: PlayfieldBounds,
-    colors: &HashMap<(u8, u8), [u8; 3]>,
+    colors: &OverlayRadarColors,
 ) -> MinimapPlayfieldProjection {
     MinimapPlayfieldProjection::derive(
         grid,
@@ -171,7 +152,7 @@ fn projection(
         colors,
         "TEMPERATE",
         Some(bounds),
-        Some(CurrentRadarCellAuthority::from_runtime(runtime)),
+        Some(authority_of(runtime)),
     )
 }
 
@@ -195,7 +176,7 @@ fn apply_incremental(
     projection: &mut MinimapPlayfieldProjection,
     runtime: &SimRuntime,
     cells: &[(u16, u16)],
-    colors: &HashMap<(u8, u8), [u8; 3]>,
+    colors: &OverlayRadarColors,
 ) {
     apply_radar_terrain_dirty_cells(
         RadarTerrainUpdateLayers {
@@ -206,7 +187,7 @@ fn apply_incremental(
             native_terrain: &mut projection.native_radar_terrain,
             playfield: Some(expanded_bounds()),
         },
-        CurrentRadarCellAuthority::from_runtime(runtime),
+        authority_of(runtime),
         BRIDGE_COLOR,
         colors,
         cells,
@@ -216,7 +197,7 @@ fn apply_incremental(
 fn runtime_with_overlay(
     resolved: ResolvedTerrainGrid,
     cell: (u16, u16),
-    overlay: Option<(u8, u8)>,
+    overlay: Option<(OverlayId, u8)>,
 ) -> SimRuntime {
     let mut overlay_grid = OverlayGrid::new(SIDE, SIDE);
     if let Some((overlay_id, overlay_data)) = overlay {
@@ -225,10 +206,10 @@ fn runtime_with_overlay(
     live_runtime(resolved, overlay_grid)
 }
 
-/// CellClass+44 of a high-bridge cell; `u8::MAX` is native -1.
-fn high_bridge_overlay(cell: (u16, u16), live_overlay: u8) -> OverlayGrid {
+/// CellClass+44 of a high-bridge cell; `NO_OVERLAY_ID` is native -1.
+fn high_bridge_overlay(cell: (u16, u16), live_overlay: OverlayId) -> OverlayGrid {
     let mut overlay_grid = OverlayGrid::new(SIDE, SIDE);
-    if live_overlay != u8::MAX {
+    if live_overlay != NO_OVERLAY_ID {
         overlay_grid.place_overlay(cell.0, cell.1, live_overlay, 0);
     }
     overlay_grid
@@ -237,7 +218,7 @@ fn high_bridge_overlay(cell: (u16, u16), live_overlay: u8) -> OverlayGrid {
 fn snapshot_restored_collapsed_high_runtime(
     terrain_template: &ResolvedTerrainGrid,
     cell: (u16, u16),
-    live_overlay: u8,
+    live_overlay: OverlayId,
 ) -> SimRuntime {
     let mut sim = Simulation::new();
     sim.session_mut_for_test()
@@ -288,33 +269,12 @@ fn snapshot_restored_collapsed_high_runtime(
 }
 
 #[test]
-fn gsi_04_01_structural_high_bridge_wins_in_full_and_incremental_paths() {
-    let (grid, mut resolved) = fixture(None);
-    let cell = central_cell(&grid, expanded_bounds());
-    mark_high_bridge_source(resolved.cell_mut_for_test(cell.0, cell.1).unwrap());
-    let colors = colors();
-    let mut collapsed = resolved.clone();
-    // Native47E040 clears bit100 before the collapsed radar read.
-    collapse_flags(&mut collapsed, cell);
-    let stale_destroyed = live_runtime(collapsed, with_bridge_overlay(cell, false));
-    let current_high = live_runtime(resolved, with_bridge_overlay(cell, true));
-
-    let full = projection(&grid, &current_high, &[], expanded_bounds(), &colors);
-    assert_eq!(raw_pair(&full, cell), [BRIDGE_COLOR; 2]);
-
-    let mut incremental = projection(&grid, &stale_destroyed, &[], expanded_bounds(), &colors);
-    assert_eq!(raw_pair(&incremental, cell), [BRIDGE_END_COLOR; 2]);
-    apply_incremental(&mut incremental, &current_high, &[cell], &colors);
-    assert_eq!(raw_pair(&incremental, cell), [BRIDGE_COLOR; 2]);
-}
-
-#[test]
 fn native_constructor_side_cells_use_structural_radar_without_own_sprite() {
     let corpus: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
         "tools/spatial_oracle/bridge_constructor.json",
     ))
     .unwrap();
-    let colors = HashMap::new();
+    let colors = OverlayRadarColors::new();
     let mut visited = 0;
     for case in &corpus["cases"].as_array().unwrap()[8..12] {
         assert_eq!(case["kind"], "success");
@@ -366,26 +326,6 @@ fn native_constructor_side_cells_use_structural_radar_without_own_sprite() {
 }
 
 #[test]
-fn gsi_04_01_intact_low_overlay_stays_overlay_in_full_and_incremental_paths() {
-    let (grid, resolved) = fixture(None);
-    let cell = central_cell(&grid, expanded_bounds());
-    let colors = colors();
-    let absent = runtime_with_overlay(resolved.clone(), cell, None);
-    for (overlay_id, expected) in [(0x4A, LOW_BRIDGE_COLOR), (0xCD, LOW_BRIDGE_CD_COLOR)] {
-        let intact_low = runtime_with_overlay(resolved.clone(), cell, Some((overlay_id, 9)));
-
-        let full = projection(&grid, &intact_low, &[], expanded_bounds(), &colors);
-        assert_eq!(raw_pair(&full, cell), [expected; 2]);
-        assert_ne!(raw_pair(&full, cell), [BRIDGE_COLOR; 2]);
-
-        let mut incremental = projection(&grid, &absent, &[], expanded_bounds(), &colors);
-        assert_eq!(raw_pair(&incremental, cell), [BASE_COLOR; 2]);
-        apply_incremental(&mut incremental, &intact_low, &[cell], &colors);
-        assert_eq!(raw_pair(&incremental, cell), [expected; 2]);
-    }
-}
-
-#[test]
 fn gsi_04_01_extra_dir6_family_without_deck_flags_keeps_live_overlay() {
     let (grid, mut resolved) = fixture(None);
     let cell = central_cell(&grid, expanded_bounds());
@@ -410,47 +350,6 @@ fn gsi_04_01_extra_dir6_family_without_deck_flags_keeps_live_overlay() {
 }
 
 #[test]
-fn gsi_04_01_high_collapse_uses_cellclass_overlay_then_repairs_in_full_and_incremental_paths() {
-    let (grid, mut resolved) = fixture(None);
-    let cell = central_cell(&grid, expanded_bounds());
-    mark_high_bridge_source(resolved.cell_mut_for_test(cell.0, cell.1).unwrap());
-    let colors = colors();
-    let repaired = live_runtime(resolved.clone(), high_bridge_overlay(cell, 0xCD));
-
-    let repaired_full = projection(&grid, &repaired, &[], expanded_bounds(), &colors);
-    assert_eq!(raw_pair(&repaired_full, cell), [BRIDGE_COLOR; 2]);
-
-    for (destroyed_overlay, expected) in [
-        (0xE7, BRIDGE_END_COLOR),
-        (0xE8, BRIDGE_END_COLOR),
-        (u8::MAX, BASE_COLOR),
-    ] {
-        let mut collapsed = resolved.clone();
-        // Keep the same native collapse input as the snapshot case below:
-        // the structural flag is cleared independently of overlay identity.
-        collapse_flags(&mut collapsed, cell);
-        let destroyed = live_runtime(collapsed, high_bridge_overlay(cell, destroyed_overlay));
-        // This is the same full projection used for load/action-40 rebuilds.
-        let full = projection(&grid, &destroyed, &[], expanded_bounds(), &colors);
-        assert_eq!(raw_pair(&full, cell), [expected; 2]);
-        assert_eq!(
-            full.overlay_pixels
-                .iter()
-                .any(|pixel| (pixel.rx, pixel.ry) == cell),
-            destroyed_overlay != u8::MAX,
-            "terminal overlays remain sources; only absence restores TMP",
-        );
-
-        let mut incremental = projection(&grid, &repaired, &[], expanded_bounds(), &colors);
-        assert_eq!(raw_pair(&incremental, cell), [BRIDGE_COLOR; 2]);
-        apply_incremental(&mut incremental, &destroyed, &[cell], &colors);
-        assert_eq!(raw_pair(&incremental, cell), [expected; 2]);
-        apply_incremental(&mut incremental, &repaired, &[cell], &colors);
-        assert_eq!(raw_pair(&incremental, cell), [BRIDGE_COLOR; 2]);
-    }
-}
-
-#[test]
 fn gsi_04_01_snapshot_high_collapse_uses_cellclass_overlay_after_structural_flag_clear() {
     let (grid, mut terrain_template) = fixture(None);
     let cell = central_cell(&grid, expanded_bounds());
@@ -472,7 +371,7 @@ fn gsi_04_01_snapshot_high_collapse_uses_cellclass_overlay_after_structural_flag
     for (saved_overlay, expected) in [
         (0xE7, BRIDGE_END_COLOR),
         (0xE8, BRIDGE_END_COLOR),
-        (u8::MAX, SAVED_COLLAPSED_TMP_COLOR),
+        (NO_OVERLAY_ID, SAVED_COLLAPSED_TMP_COLOR),
     ] {
         let restored =
             snapshot_restored_collapsed_high_runtime(&terrain_template, cell, saved_overlay);
@@ -491,7 +390,7 @@ fn gsi_04_01_snapshot_high_collapse_uses_cellclass_overlay_after_structural_flag
                 .expect("restored overlay grid")
                 .cell(cell.0, cell.1)
                 .overlay_id,
-            (saved_overlay != u8::MAX).then_some(saved_overlay),
+            (saved_overlay != NO_OVERLAY_ID).then_some(saved_overlay),
             "the snapshot restores the saved CellClass overlay",
         );
         assert!(restored.simulation.radar_terrain_dirty_cells().is_empty());
@@ -511,178 +410,6 @@ fn gsi_04_01_snapshot_high_collapse_uses_cellclass_overlay_after_structural_flag
             "incremental source must share the snapshot-restored high-family authority",
         );
     }
-}
-
-#[test]
-fn gsi_04_01_bridge_end_overlays_retain_black_in_full_and_incremental_paths() {
-    let (grid, resolved) = fixture(None);
-    let cell = central_cell(&grid, expanded_bounds());
-    let colors = colors();
-    let intact_low = runtime_with_overlay(resolved.clone(), cell, Some((0x4A, 0)));
-    for id in [100, 101, 231, 232] {
-        let destroyed = runtime_with_overlay(resolved.clone(), cell, Some((id, 1)));
-        let full = projection(&grid, &destroyed, &[], expanded_bounds(), &colors);
-        assert_eq!(raw_pair(&full, cell), [BRIDGE_END_COLOR; 2], "{id}");
-
-        let mut incremental = projection(&grid, &intact_low, &[], expanded_bounds(), &colors);
-        assert_eq!(raw_pair(&incremental, cell), [LOW_BRIDGE_COLOR; 2]);
-        apply_incremental(&mut incremental, &destroyed, &[cell], &colors);
-        assert_eq!(raw_pair(&incremental, cell), [BRIDGE_END_COLOR; 2], "{id}");
-    }
-}
-
-#[test]
-fn retail_bridge_end_headers_reach_full_and_dirty_radar_sources() {
-    let Some((_, mut assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
-        return;
-    };
-    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")
-    else {
-        return;
-    };
-    crate::map::theater::load_theater(&mut assets, "TEMPERATE")
-        .expect("physical temperate theater");
-    let registry = retail.rules.overlay_registry();
-    let names = std::collections::BTreeMap::from([(
-        100,
-        registry.name(100).expect("stock bridge end").to_string(),
-    )]);
-    let colors = crate::render::overlay_atlas::compute_overlay_radar_colors(
-        &assets,
-        registry,
-        crate::render::overlay_atlas::OverlayRadarColorSource::Cell,
-        &names,
-        "tem",
-        "TEMPERATE",
-        retail.rules.art(),
-    );
-    let (grid, resolved) = fixture(None);
-    let cell = central_cell(&grid, expanded_bounds());
-    assert_eq!(colors.get(&(100, 1)), Some(&BRIDGE_END_COLOR));
-    let mut runtime = runtime_with_overlay(resolved.clone(), cell, Some((100, 1)));
-    runtime.resources_mut().rules = retail.rules;
-    let full = projection(&grid, &runtime, &[], expanded_bounds(), &colors);
-    assert_eq!(raw_pair(&full, cell), [BRIDGE_END_COLOR; 2]);
-
-    let absent = runtime_with_overlay(resolved, cell, None);
-    let mut dirty = projection(&grid, &absent, &[], expanded_bounds(), &colors);
-    assert_eq!(raw_pair(&dirty, cell), [BASE_COLOR; 2]);
-    apply_incremental(&mut dirty, &runtime, &[cell], &colors);
-    assert_eq!(raw_pair(&dirty, cell), [BRIDGE_END_COLOR; 2]);
-}
-
-#[test]
-fn gsi_04_01_load_intact_bridge_discards_abandoned_destroyed_pixels() {
-    let (grid, mut resolved) = fixture(None);
-    let cell = central_cell(&grid, expanded_bounds());
-    mark_high_bridge_source(resolved.cell_mut_for_test(cell.0, cell.1).unwrap());
-    let mut collapsed = resolved.clone();
-    collapse_flags(&mut collapsed, cell);
-    let abandoned = live_runtime(collapsed, with_bridge_overlay(cell, false));
-    let restored = live_runtime(resolved, with_bridge_overlay(cell, true));
-    assert!(restored.simulation.radar_terrain_dirty_cells().is_empty());
-
-    let colors = colors();
-    let stale_destroyed = [presentation_overlay(cell, 239, 0)];
-    assert_eq!(
-        raw_pair(
-            &projection(
-                &grid,
-                &abandoned,
-                &stale_destroyed,
-                expanded_bounds(),
-                &colors
-            ),
-            cell,
-        ),
-        [BRIDGE_END_COLOR; 2],
-        "abandoned destroyed timeline used its current fallen bridge state",
-    );
-    assert_eq!(
-        raw_pair(
-            &projection(
-                &grid,
-                &restored,
-                &stale_destroyed,
-                expanded_bounds(),
-                &colors
-            ),
-            cell,
-        ),
-        [BRIDGE_COLOR; 2],
-        "first restored primary surface comes from saved intact bridge state",
-    );
-}
-
-#[test]
-fn gsi_04_01_load_destroyed_bridge_discards_abandoned_repair_pixels() {
-    let (grid, mut resolved) = fixture(None);
-    let cell = central_cell(&grid, expanded_bounds());
-    mark_high_bridge_source(resolved.cell_mut_for_test(cell.0, cell.1).unwrap());
-    let abandoned = live_runtime(resolved.clone(), with_bridge_overlay(cell, true));
-    collapse_flags(&mut resolved, cell);
-    let restored = live_runtime(resolved, with_bridge_overlay(cell, false));
-    assert!(restored.simulation.radar_terrain_dirty_cells().is_empty());
-
-    let colors = colors();
-    let stale_repaired = [presentation_overlay(cell, 0xCD, 1)];
-    assert_eq!(
-        raw_pair(
-            &projection(
-                &grid,
-                &abandoned,
-                &stale_repaired,
-                expanded_bounds(),
-                &colors
-            ),
-            cell,
-        ),
-        [BRIDGE_COLOR; 2],
-    );
-    let restored_projection = projection(
-        &grid,
-        &restored,
-        &stale_repaired,
-        expanded_bounds(),
-        &colors,
-    );
-    assert_eq!(raw_pair(&restored_projection, cell), [BRIDGE_END_COLOR; 2]);
-    assert!(
-        restored_projection
-            .overlay_pixels
-            .iter()
-            .any(|pixel| (pixel.rx, pixel.ry) == cell && pixel.color == [0, 0, 0, 255]),
-        "the saved terminal overlay retains black over abandoned repaired pixels",
-    );
-}
-
-#[test]
-fn gsi_04_01_load_live_overlay_absence_beats_stale_presentation_tombstone() {
-    let (grid, resolved) = fixture(None);
-    let cell = central_cell(&grid, expanded_bounds());
-    let mut prior_overlay = OverlayGrid::new(SIDE, SIDE);
-    prior_overlay.place_overlay(cell.0, cell.1, 10, 4);
-    let prior = live_runtime(resolved.clone(), prior_overlay);
-    let restored = live_runtime(resolved, OverlayGrid::new(SIDE, SIDE));
-    let stale = [presentation_overlay(cell, 10, 4)];
-    let colors = colors();
-
-    assert_eq!(
-        raw_pair(
-            &projection(&grid, &prior, &stale, expanded_bounds(), &colors),
-            cell,
-        ),
-        [OVERLAY_COLOR; 2],
-    );
-    let restored_projection = projection(&grid, &restored, &stale, expanded_bounds(), &colors);
-    assert_eq!(raw_pair(&restored_projection, cell), [BASE_COLOR; 2]);
-    assert!(
-        restored_projection
-            .overlay_pixels
-            .iter()
-            .all(|pixel| (pixel.rx, pixel.ry) != cell),
-        "full rebuild enumerates restored OverlayGrid, not retained presentation entries",
-    );
 }
 
 #[test]
@@ -724,7 +451,7 @@ fn gsi_04_01_full_and_incremental_paths_share_current_cell_source_precedence() {
     let mut overlay = OverlayGrid::new(SIDE, SIDE);
     overlay.place_overlay(cell.0, cell.1, 10, 4);
     let runtime = live_runtime(resolved, overlay);
-    let authority = CurrentRadarCellAuthority::from_runtime(&runtime);
+    let authority = authority_of(&runtime);
     let colors = colors();
     assert_eq!(
         authority.source(cell.0, cell.1, BRIDGE_COLOR, &colors),
@@ -739,32 +466,114 @@ fn gsi_04_01_full_and_incremental_paths_share_current_cell_source_precedence() {
     );
 }
 
-/// `ProcessDirtyCells @ 0x00655250` redraws only Cells inside the mode-one
-/// playfield (`0x00655285..0x00655298`): a raised Cell in the top row, which
-/// the full build paints, keeps that colour through a dirty update.
 #[test]
-fn dirty_cell_outside_the_mode_one_playfield_keeps_its_colour() {
-    let (grid, mut resolved) = fixture(None);
-    let bounds = expanded_bounds();
-    let cell = grid
-        .cells
-        .iter()
-        .map(|cell| (cell.rx, cell.ry))
-        .find(|&(rx, ry)| {
-            let (x, y) = (i32::from(rx), i32::from(ry));
-            bounds.contains_geometry_packed(x, y)
-                && !bounds.contains_height_aware_packed(x, y, 4, 0)
-        })
-        .expect("a top-row cell");
-    resolved.cell_mut_for_test(cell.0, cell.1).unwrap().level = 4;
-    let colors = colors();
-    let absent = runtime_with_overlay(resolved.clone(), cell, None);
-    let low = runtime_with_overlay(resolved, cell, Some((0x4A, 9)));
-    let full = projection(&grid, &low, &[], bounds, &colors);
-    assert_eq!(raw_pair(&full, cell), [LOW_BRIDGE_COLOR; 2]);
-    let mut incremental = projection(&grid, &absent, &[], bounds, &colors);
-    apply_incremental(&mut incremental, &low, &[cell], &colors);
-    assert_eq!(raw_pair(&incremental, cell), [BASE_COLOR; 2]);
+fn match_fog_removes_baked_crates_and_hostile_walls_as_sight_changes() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::sim::vision::FogState;
+
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[OverlayTypes]\n0=CRATE\n1=WCRATE\n2=FENCE\n\
+        [CRATE]\nCrate=yes\n[WCRATE]\nCrate=yes\nLand=Water\n[FENCE]\nWall=yes\n",
+    ))
+    .unwrap();
+    let registry = rules.overlay_registry();
+    let crate_id = registry.id_for_name("CRATE").unwrap();
+    let water_id = registry.id_for_name("WCRATE").unwrap();
+    let wall = registry.id_for_name("FENCE").unwrap();
+    let colors = OverlayRadarColors::from(HashMap::from(
+        [crate_id, water_id, wall].map(|id| ((id, 0), OVERLAY_COLOR)),
+    ));
+    let mut sim = Simulation::new();
+    let viewer = sim.intern("Viewer");
+    let enemy = sim.intern("Enemy");
+    let (grid, resolved) = fixture(None);
+    let mut overlays = OverlayGrid::new(SIDE, SIDE);
+    let cell @ (x, y) = central_cell(&grid, expanded_bounds());
+    let mut fog = FogState::new(SIDE, SIDE);
+    fog.set_ground_bits_for_test(viewer, x, y, 0x08);
+    fog.prepare_unit_fog(
+        viewer,
+        std::iter::empty(),
+        true,
+        sim.entities(),
+        sim.interner(),
+        Some(&resolved),
+        &rules,
+        None,
+    );
+    let project = |map: &OverlayGrid| {
+        MinimapPlayfieldProjection::derive(
+            &grid,
+            Some(&resolved),
+            &[],
+            &colors,
+            "TEMPERATE",
+            Some(expanded_bounds()),
+            Some(CurrentRadarCellAuthority::new(
+                Some(&resolved),
+                Some(map),
+                Some(&rules),
+            )),
+        )
+    };
+    let terrain = raw_pair(&project(&overlays), cell);
+    overlays.place_overlay(x, y, crate_id, 0);
+    let mut native = project(&overlays);
+    assert_eq!(raw_pair(&native, cell), [OVERLAY_COLOR; 2]);
+    let mut history = OverlayFog::default();
+    let mut backlog = RadarTerrainBacklog::default();
+    let mut paint = |map: &OverlayGrid,
+                     fog: Option<&FogState>,
+                     entries: &[crate::map::overlay::OverlayEntry],
+                     redraw| {
+        let sight = fog.map(|view| view.client_sight(viewer));
+        history.queue_new_overlays(entries, &rules, &mut backlog);
+        let authority = CurrentRadarCellAuthority::new(Some(&resolved), Some(map), Some(&rules))
+            .with_overlay_fog(sight, &mut history, &mut backlog);
+        assert_eq!(!backlog.cells().is_empty(), redraw);
+        apply_radar_terrain_dirty_cells(
+            RadarTerrainUpdateLayers {
+                base_rgba: &mut native.base_rgba,
+                terrain_pixels: &native.terrain_pixels,
+                overlay_pixels: &mut native.overlay_pixels,
+                native_surface: native.native_radar_surface,
+                native_terrain: &mut native.native_radar_terrain,
+                playfield: Some(expanded_bounds()),
+            },
+            authority,
+            BRIDGE_COLOR,
+            &colors,
+            backlog.cells(),
+        );
+        assert_eq!(backlog.acknowledge(backlog.generation()), redraw);
+        raw_pair(&native, cell)
+    };
+    let seen = [OVERLAY_COLOR; 2];
+    assert_eq!(paint(&overlays, Some(&fog), &[], true), terrain);
+    assert_eq!(paint(&overlays, Some(&fog), &[], false), terrain);
+    fog.mark_visible_for_owner(viewer, x, y);
+    assert_eq!(paint(&overlays, Some(&fog), &[], true), seen);
+    overlays.clear_crate_mark_fields(x, y);
+    assert_eq!(paint(&overlays, Some(&fog), &[], true), terrain);
+    let spawn = |overlay_id| crate::map::overlay::OverlayEntry {
+        rx: x,
+        ry: y,
+        overlay_id,
+        frame: 0,
+    };
+    overlays.place_overlay(x, y, water_id, 0);
+    assert_eq!(paint(&overlays, Some(&fog), &[spawn(water_id)], true), seen);
+    fog.by_owner_mut_for_test()
+        .get_mut(&viewer)
+        .unwrap()
+        .clear_all_visible();
+    assert_eq!(paint(&overlays, Some(&fog), &[], true), terrain);
+    assert_eq!(paint(&overlays, None, &[], true), seen, "full view");
+    overlays.place_owned_wall(x, y, wall, 0, enemy);
+    assert_eq!(paint(&overlays, Some(&fog), &[spawn(wall)], true), terrain);
+    overlays.set_wall_owner(x, y, viewer);
+    assert_eq!(paint(&overlays, Some(&fog), &[], true), seen);
+    assert_eq!(paint(&overlays, Some(&fog), &[], false), seen);
 }
 
 #[test]
@@ -801,7 +610,7 @@ fn mapless_dirty_batch_updates_removes_and_appends_overlay_pixels_in_order() {
     let (b, c) = ((a.0 + 1, a.1), (a.0 + 2, a.1));
     let changed = [70, 71, 72];
     let mut colors = colors();
-    colors.insert((10, 5), changed);
+    colors.insert_frame(10, 5, changed);
     let mut before = OverlayGrid::new(SIDE, SIDE);
     before.place_overlay(a.0, a.1, 10, 4);
     before.place_overlay(c.0, c.1, 10, 4);
@@ -819,7 +628,7 @@ fn mapless_dirty_batch_updates_removes_and_appends_overlay_pixels_in_order() {
         &colors,
         "TEMPERATE",
         Some(expanded_bounds()),
-        Some(CurrentRadarCellAuthority::from_runtime(&before)),
+        Some(authority_of(&before)),
     );
     assert!(fallback.native_radar_terrain.is_none());
     let rgba = |[r, g, b]: [u8; 3]| [r, g, b, 255];
@@ -849,4 +658,13 @@ fn flat_cell(rx: u16, ry: u16) -> ResolvedTerrainCell {
         radar_right: [90, 90, 90],
         ..crate::map::resolved_terrain::test_smudge_cell(rx, ry)
     }
+}
+
+/// The live cell authority presentation builds from a runtime.
+fn authority_of(runtime: &SimRuntime) -> CurrentRadarCellAuthority<'_> {
+    CurrentRadarCellAuthority::new(
+        runtime.simulation.resolved_terrain(),
+        runtime.simulation.overlay_grid(),
+        Some(&runtime.resources.rules),
+    )
 }

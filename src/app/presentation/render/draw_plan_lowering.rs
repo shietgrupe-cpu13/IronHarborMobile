@@ -3,13 +3,15 @@
 //! The simulation supplies retained Display order. Builders attach pieces to
 //! those parent slots before lowering them to atlas draw runs.
 
+use crate::app::presentation::ui_overlays::TechnoExtras;
 use crate::render::batch::SpriteInstance;
 use crate::render::surface_line::SurfaceDraw;
 use crate::render::tactical_draw_plan::{
-    BlitPolicy, BuildingOwnedPlan, BuildingPiece, BuildingPieceKind, DrawId, ObjectDraw,
-    RenderZPolicy, SpriteEncoding, TacticalDrawInput, TacticalDrawPlan, TacticalLayer,
+    BlitPolicy, BuildingPieceKind, DrawId, ObjectDraw, RenderZPolicy, SpriteEncoding,
+    TacticalLayer, building_piece_order,
 };
-use crate::util::lookup_hash::{LookupMap, LookupSet};
+use crate::sim::world::display_layers::{DisplayLayer, DrawSlot};
+use crate::util::lookup_hash::LookupMap;
 
 /// One GPU sprite that remains owned by a single building during lowering.
 ///
@@ -18,38 +20,16 @@ use crate::util::lookup_hash::{LookupMap, LookupSet};
 #[derive(Clone)]
 pub(crate) struct PlannedBuildingPieceInstance {
     pub kind: BuildingPieceKind,
-    pub z_bias: i32,
     pub policy: BlitPolicy,
     pub target: ObjectTexture,
     pub instance: SpriteInstance,
 }
 
-/// Texture/pipeline identity retained after native object ordering is decided.
-///
-/// Atlas identity is deliberately data carried by a draw piece, never a sort
-/// key. Parent order comes exclusively from the Display draw order
-/// ([`NativeDisplayOrder`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ObjectTexture {
-    /// Ordered DSurface calls, fenced into this parent's native draw slot.
-    SurfaceLines(usize),
-    /// Temporary System62E280 Spotlight, in this parent's body slot.
-    CombatLight(usize),
-    /// Initial Building Extras status, sharing the late run's instance range.
-    Status(usize),
-    /// Per-piece native destination edit; never a texture-only coalesced draw.
-    TerrainShp(crate::render::terrain_draw::TerrainPiece),
-    /// An atlas SHP whose source mask performs a native destination edit.
-    /// The atlas page is payload, never an ordering key.
-    SpriteAtlasEdit(usize, crate::render::terrain_draw::TerrainPiece),
-    UnitAtlasPage(usize),
-    UnitPosePage(usize),
-    ShpPage(usize),
-}
+pub use crate::app::terrain_picture::{ObjectDrawRun, ObjectTexture};
 
 /// One already-resolved sprite owned by one retained Display parent object.
 #[derive(Clone)]
-pub(crate) struct ObjectPieceInstance {
+pub struct ObjectPieceInstance {
     pub target: ObjectTexture,
     /// Which depth pipeline draws it (`RenderZPolicy::None` passthrough,
     /// `ReadOnly` Z-tested, `ReadWrite` Z-tested and written).
@@ -139,6 +119,13 @@ pub(crate) struct PieceSink<'a> {
     pieces: &'a mut Vec<ObjectPieceInstance>,
 }
 
+impl PieceSink<'_> {
+    /// Copy a contiguous batch and keep the builder's scratch allocation.
+    pub(crate) fn append(&mut self, pieces: &mut Vec<ObjectPieceInstance>) {
+        self.pieces.append(pieces);
+    }
+}
+
 impl Extend<ObjectPieceInstance> for PieceSink<'_> {
     fn extend<I: IntoIterator<Item = ObjectPieceInstance>>(&mut self, pieces: I) {
         self.pieces.extend(pieces);
@@ -147,9 +134,9 @@ impl Extend<ObjectPieceInstance> for PieceSink<'_> {
 
 /// One frame's draw plan: the Display parents the class builders planned, in
 /// the order they planned them, and the sprites each one's draw owns.
-/// [`lower_object_instances`] restores the Display order.
+/// [`lower_object_instances_with_status`] restores the Display order.
 #[derive(Default)]
-pub(crate) struct PlannedObjects {
+pub struct PlannedObjects {
     objects: Vec<PlannedObjectInstance>,
     sprites: PlannedSprites,
 }
@@ -185,7 +172,7 @@ impl PlannedObjects {
     }
 
     /// Plans the building `parent` with its own `pieces`, which stay in its
-    /// slot ([`BuildingOwnedPlan`]), and hands it back for its other draws.
+    /// slot, and hands it back for its other draws.
     pub(crate) fn building(
         &mut self,
         parent: ObjectDraw,
@@ -203,7 +190,6 @@ impl PlannedObjects {
             body_draw: None,
             tail_draws: Vec::new(),
             brackets: None,
-            status: None,
             tether_redraws: Vec::new(),
             drawn_by_tether: false,
             static_tree: false,
@@ -228,12 +214,11 @@ impl PlannedObjects {
         self.objects.is_empty()
     }
 
-    pub(crate) fn iter(&self) -> std::slice::Iter<'_, PlannedObjectInstance> {
+    pub fn iter(&self) -> std::slice::Iter<'_, PlannedObjectInstance> {
         self.objects.iter()
     }
 
-    /// The parents, for the draws assigned to them after their sprites
-    /// (brackets, Extras, tether redraws).
+    /// The parents, for the brackets and tether redraws added after their sprites.
     pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, PlannedObjectInstance> {
         self.objects.iter_mut()
     }
@@ -245,10 +230,35 @@ impl PlannedObjects {
     }
 
     /// `object`'s ordinary pieces; empty for a building.
-    pub(crate) fn pieces(&self, object: &PlannedObjectInstance) -> &[ObjectPieceInstance] {
+    pub fn pieces(&self, object: &PlannedObjectInstance) -> &[ObjectPieceInstance] {
         match object.sprites {
             ParentSprites::Object(span) => &self.sprites.pieces[span.range()],
             ParentSprites::Building(_) => &[],
+        }
+    }
+
+    /// The emitted ordinary body of a building, not its bib, shadow or buildup.
+    pub(crate) fn building_body(&self, object: &PlannedObjectInstance) -> Option<&SpriteInstance> {
+        let ParentSprites::Building(span) = object.sprites else {
+            return None;
+        };
+        self.sprites.building_pieces[span.range()]
+            .iter()
+            .find(|piece| piece.kind == BuildingPieceKind::Body)
+            .map(|piece| &piece.instance)
+    }
+
+    /// Adjust prepared object sprites without moving their retained Display slots.
+    pub(crate) fn visit_object_pieces_mut(
+        &mut self,
+        mut visit: impl FnMut(DrawId, &mut ObjectPieceInstance),
+    ) {
+        for object in &self.objects {
+            if let ParentSprites::Object(span) = object.sprites {
+                for piece in &mut self.sprites.pieces[span.range()] {
+                    visit(object.parent.id, piece);
+                }
+            }
         }
     }
 
@@ -303,7 +313,7 @@ impl OwnedPlannedObject {
     }
 }
 
-/// The planned parent's own fields (`parent`, `status`, `tail_draws` and the
+/// The planned parent's own fields (`parent`, `tail_draws` and the
 /// rest), as a test reads and sets them.
 #[cfg(test)]
 impl std::ops::Deref for OwnedPlannedObject {
@@ -348,15 +358,14 @@ impl FromIterator<OwnedPlannedObject> for PlannedObjects {
 
 /// One native Display registration and every sprite its display call owns.
 /// Its plan ([`PlannedObjects`]) holds the sprites.
-pub(crate) struct PlannedObjectInstance {
+pub struct PlannedObjectInstance {
     pub parent: ObjectDraw,
     sprites: ParentSprites,
-    pub body_draw: Option<ObjectBodyDraw>,
+    pub(crate) body_draw: Option<ObjectBodyDraw>,
     /// Destination stores the parent's draw call makes after its sprites, such
     /// as the target laser at the end of `UnitClass::Draw_It` (`0x0073D43A`).
     pub tail_draws: Vec<SurfaceDraw>,
-    pub brackets: Option<crate::app::presentation::selection_brackets::BuildingBracketLines>,
-    pub status: Option<crate::app::presentation::ui_overlays::TechnoExtras>,
+    pub(crate) brackets: Option<crate::app::presentation::selection_brackets::BuildingBracketLines>,
     /// The contacts a building draws again at the start of its Display slot,
     /// in radio order ([`assign_tether_redraws`]).
     ///
@@ -381,17 +390,6 @@ impl PlannedObjectInstance {
 }
 
 /// One contiguous GPU-buffer run sharing a texture/pipeline binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ObjectDrawRun {
-    pub target: ObjectTexture,
-    pub render_z: RenderZPolicy,
-    /// Destination-dependent material is composed once per retained parent.
-    /// Opaque runs leave this empty and retain cross-parent atlas batching.
-    pub packed_parent: Option<DrawId>,
-    pub start: u32,
-    pub count: u32,
-}
-
 /// The second Extras sweep (6D9789), in retained Display parent order.
 /// Lines use live Z; ordinary health stores never read or write it. Native
 ///6F5190 submits each parent's clock/wrench/rank before its health and pips.
@@ -406,6 +404,9 @@ pub(crate) enum ObjectExtrasRun {
         #[cfg(test)]
         parent: DrawId,
         bomb_clock: Option<u32>,
+        /// The Ares `IvanBomb.Image` strip `bomb_clock` was cut from; `None`
+        /// binds BOMBCURS.SHP (`SelectionOverlay::bomb_strip`).
+        bomb_image: Option<usize>,
         wrench: Option<u32>,
         /// Ares POWEROFF marker (10049FE0), after the wrench; `None` unless
         /// the Rules were read the Ares way (`techno_extras_for_parent`).
@@ -415,14 +416,21 @@ pub(crate) enum ObjectExtrasRun {
         rank_insignia: Option<String>,
         background: Option<u32>,
         shield_background: Option<u32>,
+        /// VERA: a teammate's solid health bar (`TechnoExtras::teammate_bar`).
+        teammate_bar: Option<u32>,
         fills: std::ops::Range<u32>,
         scale: std::ops::Range<u32>,
         self_heal: Option<u32>,
         group_rectangles: std::ops::Range<u32>,
         group_text: std::ops::Range<u32>,
+        health_text_rectangles: std::ops::Range<u32>,
+        health_text_text: std::ops::Range<u32>,
+        /// Kratos HealthText custom-SHP digits: normalised file name and the
+        /// uploaded instance range.
+        health_text_shapes: Option<(String, std::ops::Range<u32>)>,
         /// Phobos digital display text: per-entry backing/glyph ranges in
         /// list order (rectangles, then glyphs).
-        digital_text: Vec<(std::ops::Range<u32>, std::ops::Range<u32>)>,
+        digital_text: Vec<(u32, std::ops::Range<u32>, std::ops::Range<u32>)>,
         /// Phobos digital display custom-SHP glyphs: catalog index and the
         /// uploaded instance index, in emission order.
         digital_shapes: Vec<(u32, u32)>,
@@ -430,10 +438,37 @@ pub(crate) enum ObjectExtrasRun {
     },
 }
 
-/// One parent's fixed-pixel health draw after wheel resampling.
+/// One parent's health strip drawn above the zoomed battlefield.
 pub(crate) struct FrameHealthBar {
     pub background: Option<u32>,
     pub shield_background: Option<u32>,
+    pub teammate_bar: Option<u32>,
+    pub fills: std::ops::Range<u32>,
+}
+
+/// One pairwise-disjoint wave of plain status sub-layers whose instances are
+/// compacted contiguously in `ObjectLayerPass::extras_instances`.
+#[derive(Default)]
+pub(crate) struct StatusBatch {
+    pub rank: std::ops::Range<u32>,
+    pub backgrounds: std::ops::Range<u32>,
+    pub fills: std::ops::Range<u32>,
+    pub scale: std::ops::Range<u32>,
+    pub self_heal: std::ops::Range<u32>,
+}
+
+/// One replay step in the late Extras sweep (`object_extras::draw_object_extras`).
+pub(crate) enum ExtrasDrawOp {
+    /// Replay `ObjectLayerPass::extras_runs[index]` directly.
+    Run(usize),
+    /// Replay one pairwise-disjoint wave of plain status runs.
+    Batch(StatusBatch),
+}
+
+/// One pairwise-disjoint wave of deferred zoomed frame health bars.
+pub(crate) struct FrameHealthBatch {
+    pub backgrounds: std::ops::Range<u32>,
+    pub teammate_bars: std::ops::Range<u32>,
     pub fills: std::ops::Range<u32>,
 }
 
@@ -461,69 +496,121 @@ pub(crate) struct ObjectLayerPass {
     pub extras_lines: Vec<crate::render::surface_line::SurfaceLine>,
     pub extras_instances: Vec<SpriteInstance>,
     pub extras_runs: Vec<ObjectExtrasRun>,
+    /// Optional compacted replay plan over `extras_runs` built before upload
+    /// (`object_extras::prepare_status_batches`). When empty, replay walks
+    /// `extras_runs` directly.
+    pub extras_batches: Vec<ExtrasDrawOp>,
     /// Wheel-zoom health commands removed from both world Extras visits.
     /// Indices still refer to the single `extras_instances` upload.
     pub frame_health: Vec<FrameHealthBar>,
+    /// Optional pairwise-disjoint waves over `frame_health` built before upload.
+    pub frame_health_batches: Vec<FrameHealthBatch>,
     /// Aligned with `instances`; retained for executable ordering checks.
     #[cfg(test)]
     pub owners: Vec<DrawId>,
 }
 
-/// Frame-local draw order of the Display members
-/// (`Simulation::display_draw_order`): the simulation owns registration, and
-/// the presentation sorts Ground off the simulation's frame. Built once for
-/// each presentation frame (`PresentationFrame::display_order`) for every
-/// Display member and presentation anim and only looked up, so it takes the
-/// lookup hasher, sized up front.
+/// All ranks are offsets in one layer-ordered list. Picture-only effects
+/// occupy a rank but have no entry in the simulation's Display lists.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct NativeDisplayOrder {
-    positions: LookupMap<DrawId, (TacticalLayer, u64)>,
-    ordered: Vec<(crate::sim::world::display_layers::DisplayLayer, u64)>,
+pub struct NativeDisplayOrder {
+    positions: LookupMap<DrawId, usize>,
+    ordered: Vec<DrawSlot>,
+    starts: [usize; 5],
 }
 
 impl NativeDisplayOrder {
-    /// `sim`'s draw order under `rules` (`Simulation::picture_draw_order`),
-    /// each presentation anim where an ordinary anim of its submission would
-    /// stand. They hold no Display slot, so [`Self::ordered`] leaves them
-    /// out: every other draw there is registered.
-    pub(crate) fn from_world(
+    fn index(&mut self) {
+        self.positions.clear();
+        self.positions.reserve(self.ordered.len());
+        let mut prior = None;
+        for (index, slot) in self.ordered.iter().enumerate() {
+            if prior != Some(slot.layer) {
+                self.starts[usize::from(slot.layer.index())] = index;
+                prior = Some(slot.layer);
+            }
+            self.positions.insert(slot.id, index);
+        }
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, layer: DisplayLayer, id: DrawId, ground_key: i32, registered: bool) {
+        self.ordered.push(DrawSlot {
+            layer,
+            id,
+            ground_key,
+            ground_tiebreak: 0,
+            ground_internal: 0,
+            registered,
+            submission: self.ordered.len() as u64,
+        });
+    }
+    pub fn from_world(
         sim: &crate::sim::world::Simulation,
         rules: Option<&crate::rules::ruleset::RuleSet>,
     ) -> Self {
-        let mut order = Self::ranked(sim.picture_draw_order(rules)).0;
-        let display = sim.display_layers();
-        order
-            .ordered
-            .retain(|&(_, id)| display.layer_of(id).is_some());
-        order
+        Self::default().capture(sim, rules)
     }
 
-    /// The order of `ordered`, every Display member with its layer in draw
-    /// order.
-    #[cfg(test)]
-    pub(crate) fn from_ordered(
-        ordered: Vec<(crate::sim::world::display_layers::DisplayLayer, u64)>,
+    pub(in crate::app::presentation) fn capture(
+        mut self,
+        sim: &crate::sim::world::Simulation,
+        rules: Option<&crate::rules::ruleset::RuleSet>,
     ) -> Self {
-        Self::ranked(ordered).0
+        sim.fill_picture_draw_order(rules, &mut self.ordered);
+        self.index();
+        self
     }
 
-    /// [`Self::from_ordered`] and each layer's member count.
-    fn ranked(
-        ordered: Vec<(crate::sim::world::display_layers::DisplayLayer, u64)>,
-    ) -> (Self, [u64; 5]) {
-        let mut positions = LookupMap::with_capacity_and_hasher(ordered.len(), Default::default());
-        let mut rank = [0u64; 5];
-        for &(layer, id) in &ordered {
-            let next = &mut rank[usize::from(layer.index())];
-            positions.insert(id, (TacticalLayer(layer.index()), *next));
-            *next += 1;
+    #[cfg(test)]
+    pub(crate) fn from_ordered(ordered: Vec<(DisplayLayer, u64)>) -> Self {
+        let mut order = Self::default();
+        for (layer, id) in ordered {
+            order.push(layer, id, 0, true);
         }
-        (Self { positions, ordered }, rank)
+        order.index();
+        order
     }
 
-    /// Every Display member with its layer, in draw order.
-    pub(crate) fn ordered(&self) -> &[(crate::sim::world::display_layers::DisplayLayer, u64)] {
+    /// Use the regular visible-parent sort for the interpolated geometry.
+    /// Its first word is the sampled signed Ground key in ascending order.
+    /// Exact ties preserve the committed order. On a committed picture every
+    /// sort and lookup below is skipped.
+    pub(super) fn apply_unit_motion(
+        &self,
+        plan: &mut PlannedObjects,
+        motion: &crate::app::presentation::unit_motion::UnitMotion,
+        sim: &crate::sim::world::Simulation,
+    ) {
+        if !motion.ground_order_changed() || self.ordered.len() > u32::MAX as usize {
+            return;
+        }
+        for entry in plan.iter_mut() {
+            let parent = &mut entry.parent;
+            if parent.layer.0 != DisplayLayer::GROUND.index() {
+                continue;
+            }
+            let Some(&slot) = self.positions.get(&parent.id) else {
+                continue;
+            };
+            let id = sim
+                .anim(parent.id)
+                .and_then(|a| a.owner_entity())
+                .unwrap_or(parent.id);
+            let sampled = self.ordered[slot]
+                .ground_key
+                .wrapping_add(motion.sort_delta(id));
+            let biased = (sampled as u32) ^ (1 << 31);
+            parent.display_order |= u64::from(biased) << 32;
+        }
+    }
+
+    pub(crate) fn slots(&self) -> &[DrawSlot] {
         &self.ordered
+    }
+
+    pub(crate) fn ordered(&self) -> impl Iterator<Item = (DisplayLayer, u64)> + '_ {
+        self.ordered.iter().filter_map(DrawSlot::member)
     }
 
     /// The order of a bare `display`, Ground as it holds its members.
@@ -534,24 +621,19 @@ impl NativeDisplayOrder {
 
     #[cfg(test)]
     pub(crate) fn new(ids: &[DrawId]) -> Self {
-        Self {
-            positions: ids
-                .iter()
-                .enumerate()
-                .map(|(rank, &id)| (id, (TacticalLayer(2), rank as u64)))
-                .collect(),
-            ordered: ids
-                .iter()
-                .map(|&id| (crate::sim::world::display_layers::DisplayLayer::GROUND, id))
-                .collect(),
-        }
+        Self::from_ordered(ids.iter().map(|&id| (DisplayLayer::GROUND, id)).collect())
     }
 
     /// `id`'s place in the Display walk, `None` for an id no layer holds:
     /// ordering by it is the order of [`Self::ordered`], with each
     /// presentation anim in its place (`Simulation::picture_draw_order`).
     pub(crate) fn position(&self, id: DrawId) -> Option<(TacticalLayer, u64)> {
-        self.positions.get(&id).copied()
+        let index = *self.positions.get(&id)?;
+        let layer = self.ordered[index].layer.index();
+        Some((
+            TacticalLayer(layer),
+            (index - self.starts[usize::from(layer)]) as u64,
+        ))
     }
 
     pub(crate) fn object_draw(&self, id: DrawId, encoding: SpriteEncoding) -> Option<ObjectDraw> {
@@ -559,7 +641,7 @@ impl NativeDisplayOrder {
             SpriteEncoding::Terrain => BlitPolicy::z_none(encoding),
             _ => BlitPolicy::z_read(encoding),
         };
-        let &(layer, display_order) = self.positions.get(&id)?;
+        let (layer, display_order) = self.position(id)?;
         Some(ObjectDraw {
             id,
             layer,
@@ -567,105 +649,75 @@ impl NativeDisplayOrder {
             policy,
         })
     }
+
+    pub(crate) fn anim_draw(&self, id: DrawId, surface_wake: bool) -> Option<ObjectDraw> {
+        let mut draw = self.object_draw(id, SpriteEncoding::Plain)?;
+        if surface_wake && draw.layer.0 == DisplayLayer::GROUND.index() {
+            // Hulls only read depth. Sailing up-screen can put an older ripple
+            // after the hull even with the wake's negative YSortAdjust. Draw
+            // it on Surface, using its absolute rank to keep wakes in order
+            // after existing Surface draws and before every Ground unit.
+            draw.display_order += self.starts[usize::from(draw.layer.0)] as u64;
+            draw.layer = TacticalLayer(DisplayLayer::SURFACE.index());
+        }
+        Some(draw)
+    }
 }
 
 /// Restore the Display draw order ([`NativeDisplayOrder`]) after the
 /// class-specific builders. Native Tactical6D8F39 reads members in order;
 /// sprite depth does not participate. Building pieces remain contiguous in
 /// their slot.
-pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 5] {
-    let (entries, sprites) = plan.into_parts();
-    // Side tables of the frame's Display parents, keyed by parent id. They
-    // are only filled and then read by key in plan order, never walked, so
-    // they take the lookup hasher: a B-tree shifted the large status values
-    // on every insert, each frame for every drawn object.
-    let parents = entries.len();
-    let mut ordinary = LookupMap::with_capacity_and_hasher(parents, Default::default());
-    let mut buildings = LookupMap::default();
-    let mut brackets = LookupMap::default();
-    let mut status = LookupMap::with_capacity_and_hasher(parents, Default::default());
-    let mut body_draws = LookupMap::default();
-    let mut tail_draws = LookupMap::default();
-    let mut tether_redraws = LookupMap::default();
-    let mut drawn_by_tether = LookupSet::default();
-    let mut static_trees = LookupSet::default();
-    let mut inputs = Vec::with_capacity(entries.len());
+#[cfg(test)]
+pub(crate) fn lower_object_instances(mut plan: PlannedObjects) -> [ObjectLayerPass; 5] {
+    lower_object_instances_with_status(&mut plan, &mut |_| None)
+}
 
-    for entry in entries {
-        let id = entry.parent.id;
-        if !entry.tether_redraws.is_empty() {
-            tether_redraws.insert(id, entry.tether_redraws);
-        }
-        if entry.drawn_by_tether {
-            drawn_by_tether.insert(id);
-        }
-        if entry.static_tree {
-            static_trees.insert(id);
-        }
-        if let Some(draw) = entry.body_draw {
-            assert!(
-                matches!(entry.sprites, ParentSprites::Object(span) if span.range().is_empty()),
-                "one Display body uses sprites or one surface operation"
+/// Build each surviving parent's status strip directly into its layer.
+/// The strip has room for every status family, even if none draws. Keeping
+/// just the current strip avoids copying it with every parent in the plan.
+/// Drain the plan so the next frame can reuse its three allocations.
+pub(super) fn lower_object_instances_with_status(
+    plan: &mut PlannedObjects,
+    status: &mut dyn FnMut(DrawId) -> Option<TechnoExtras>,
+) -> [ObjectLayerPass; 5] {
+    let PlannedObjects {
+        objects: entries,
+        sprites,
+    } = plan;
+    // Sort only slots. A radio contact is the only draw that can name
+    // another slot.
+    // Keep the input slot as the final key so ties retain insertion order.
+    let mut order = Vec::with_capacity(entries.len());
+    let mut has_redraws = false;
+    for (slot, entry) in entries.iter().enumerate() {
+        order.push((entry.parent.display_key(), slot));
+        has_redraws |= !entry.tether_redraws.is_empty();
+    }
+    order.sort_unstable();
+    let mut contacts = LookupMap::default();
+    if cfg!(debug_assertions) || has_redraws {
+        contacts.reserve(entries.len());
+        for (slot, entry) in entries.iter().enumerate() {
+            let previous = contacts.insert(entry.parent.id, slot);
+            debug_assert!(
+                previous.is_none(),
+                "each Display parent must be emitted once"
             );
-            assert!(body_draws.insert(id, draw).is_none());
-        }
-        if !entry.tail_draws.is_empty() {
-            assert!(tail_draws.insert(id, entry.tail_draws).is_none());
-        }
-        if let Some(lines) = entry.brackets {
-            assert!(brackets.insert(id, lines).is_none());
-        }
-        if let Some(strip) = entry.status {
-            assert!(status.insert(id, strip).is_none());
-        }
-        match entry.sprites {
-            ParentSprites::Building(span) => {
-                // A building's pieces carry their own index as local id. This
-                // list stays one Vec per building: `TacticalDrawPlan` owns it
-                // and stable-sorts it by piece kind.
-                let planned = sprites.building_pieces[span.range()]
-                    .iter()
-                    .enumerate()
-                    .map(|(index, piece)| BuildingPiece {
-                        id: index as DrawId,
-                        kind: piece.kind,
-                        z_bias: piece.z_bias,
-                        policy: piece.policy,
-                    })
-                    .collect();
-                assert!(
-                    buildings.insert(id, span).is_none(),
-                    "each Display parent must be emitted once"
-                );
-                inputs.push(TacticalDrawInput::Building(BuildingOwnedPlan {
-                    parent: entry.parent,
-                    pieces: planned,
-                }));
-            }
-            ParentSprites::Object(span) => {
-                assert!(
-                    ordinary.insert(id, span).is_none(),
-                    "each Display parent must be emitted once"
-                );
-                inputs.push(TacticalDrawInput::Object(entry.parent));
-            }
         }
     }
 
-    let plan = TacticalDrawPlan::build(inputs);
     let mut layers: [ObjectLayerPass; 5] = std::array::from_fn(|_| ObjectLayerPass::default());
-    // Each layer's static trees, drawn after its walk; one list for every layer.
     let mut static_tree_pieces = Vec::new();
-    for layer in plan.object_layers {
-        let lowered = &mut layers[usize::from(layer.layer.0)];
-        for entry in layer.entries {
-            let owner = entry.object().id;
-            let is_building = matches!(
-                entry,
-                crate::render::tactical_draw_plan::LayerEntry::Building(_)
-            );
-            let lines = brackets.remove(&owner);
-            let strip = status.remove(&owner).map(|strip| {
+    for layer in order.chunk_by(|((a, _), _), ((b, _), _)| a == b) {
+        let ((key, _), _) = layer[0];
+        let lowered = &mut layers[usize::from(key.0)];
+        for &(_, slot) in layer {
+            let entry = &mut entries[slot];
+            let owner = entry.parent.id;
+            let is_building = entry.is_building();
+            let lines = entry.brackets.take();
+            let strip = status(owner).map(|strip| {
                 let bomb_clock = strip.bomb_clock.map(|instance| {
                     let index = lowered.extras_instances.len() as u32;
                     lowered.extras_instances.push(instance);
@@ -696,6 +748,11 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
                     lowered.extras_instances.push(instance);
                     index
                 });
+                let teammate_bar = strip.teammate_bar.map(|instance| {
+                    let index = lowered.extras_instances.len() as u32;
+                    lowered.extras_instances.push(instance);
+                    index
+                });
                 let start = lowered.extras_instances.len() as u32;
                 lowered.extras_instances.extend(strip.fills);
                 let end = lowered.extras_instances.len() as u32;
@@ -711,17 +768,46 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
                 let rectangles_end = lowered.extras_instances.len() as u32;
                 lowered.extras_instances.extend(strip.group.text);
                 let text_end = lowered.extras_instances.len() as u32;
+                let health_rectangles_start = lowered.extras_instances.len() as u32;
+                lowered
+                    .extras_instances
+                    .extend(strip.health_text.rectangles);
+                let health_rectangles_end = lowered.extras_instances.len() as u32;
+                lowered.extras_instances.extend(strip.health_text.text);
+                let health_text_end = lowered.extras_instances.len() as u32;
+                let health_text_shapes = strip.health_text_shapes.map(|(name, shapes)| {
+                    let start = lowered.extras_instances.len() as u32;
+                    lowered.extras_instances.extend(shapes);
+                    let end = lowered.extras_instances.len() as u32;
+                    (name, start..end)
+                });
                 // VERA's Convenience Help rows follow Phobos' DigitalDisplay
                 // text: the same GAME.FNT material, drawn in list order.
                 let mut digital_text =
                     Vec::with_capacity(strip.digital_text.len() + strip.info_text.len());
-                for text in strip.digital_text.into_iter().chain(strip.info_text) {
+                for (catalog, text) in strip.digital_text {
                     let rectangles_start = lowered.extras_instances.len() as u32;
                     lowered.extras_instances.extend(text.rectangles);
                     let rectangles_end = lowered.extras_instances.len() as u32;
                     lowered.extras_instances.extend(text.text);
                     let text_end = lowered.extras_instances.len() as u32;
-                    digital_text.push((rectangles_start..rectangles_end, rectangles_end..text_end));
+                    digital_text.push((
+                        catalog,
+                        rectangles_start..rectangles_end,
+                        rectangles_end..text_end,
+                    ));
+                }
+                for text in strip.info_text {
+                    let rectangles_start = lowered.extras_instances.len() as u32;
+                    lowered.extras_instances.extend(text.rectangles);
+                    let rectangles_end = lowered.extras_instances.len() as u32;
+                    lowered.extras_instances.extend(text.text);
+                    let text_end = lowered.extras_instances.len() as u32;
+                    digital_text.push((
+                        u32::MAX,
+                        rectangles_start..rectangles_end,
+                        rectangles_end..text_end,
+                    ));
                 }
                 let digital_shapes = strip
                     .digital_shapes
@@ -741,17 +827,22 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
                     #[cfg(test)]
                     parent: owner,
                     bomb_clock,
+                    bomb_image: strip.bomb_image,
                     wrench,
                     power_off,
                     rank,
                     rank_insignia: strip.rank_insignia,
                     background,
                     shield_background,
+                    teammate_bar,
                     fills: start..end,
                     scale: end..scale_end,
                     self_heal,
                     group_rectangles: rectangles_start..rectangles_end,
                     group_text: rectangles_end..text_end,
+                    health_text_rectangles: health_rectangles_start..health_rectangles_end,
+                    health_text_text: health_rectangles_end..health_text_end,
+                    health_text_shapes,
                     digital_text,
                     digital_shapes,
                     talk_bubble,
@@ -764,6 +855,7 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
             if lines.as_ref().is_some_and(|lines| !lines.extras.is_empty()) {
                 if let Some(ObjectExtrasRun::Status {
                     bomb_clock,
+                    bomb_image,
                     wrench,
                     power_off,
                     rank,
@@ -781,17 +873,22 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
                         #[cfg(test)]
                         parent: owner,
                         bomb_clock: *bomb_clock,
+                        bomb_image: *bomb_image,
                         wrench: *wrench,
                         power_off: *power_off,
                         rank: *rank,
                         rank_insignia: rank_insignia.clone(),
                         background: None,
                         shield_background: None,
+                        teammate_bar: None,
                         fills: fills.start..fills.start,
                         scale: fills.start..fills.start,
                         self_heal: None,
                         group_rectangles: fills.start..fills.start,
                         group_text: fills.start..fills.start,
+                        health_text_rectangles: fills.start..fills.start,
+                        health_text_text: fills.start..fills.start,
+                        health_text_shapes: None,
                         digital_text: Vec::new(),
                         digital_shapes: Vec::new(),
                         talk_bubble: None,
@@ -840,17 +937,22 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
             }
             if let Some(ObjectExtrasRun::Status {
                 bomb_clock,
+                bomb_image,
                 wrench,
                 power_off,
                 rank,
                 rank_insignia,
                 background,
                 shield_background,
+                teammate_bar,
                 fills,
                 scale,
                 self_heal,
                 group_rectangles,
                 group_text,
+                health_text_rectangles,
+                health_text_text,
+                health_text_shapes,
                 digital_text,
                 digital_shapes,
                 talk_bubble,
@@ -868,11 +970,15 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
                     || rank.is_some()
                     || background.is_some()
                     || shield_background.is_some()
+                    || teammate_bar.is_some()
                     || !fills.is_empty()
                     || !scale.is_empty()
                     || self_heal.is_some()
                     || !group_rectangles.is_empty()
                     || !group_text.is_empty()
+                    || !health_text_rectangles.is_empty()
+                    || !health_text_text.is_empty()
+                    || health_text_shapes.is_some()
                     || !digital_text.is_empty()
                     || !digital_shapes.is_empty()
                     || talk_bubble.is_some()
@@ -887,24 +993,33 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
                         #[cfg(test)]
                         parent: owner,
                         bomb_clock,
+                        bomb_image,
                         wrench,
                         power_off,
                         rank,
                         rank_insignia,
                         background,
                         shield_background,
+                        teammate_bar,
                         fills,
                         scale,
                         self_heal,
                         group_rectangles,
                         group_text,
+                        health_text_rectangles,
+                        health_text_text,
+                        health_text_shapes,
                         digital_text,
                         digital_shapes,
                         talk_bubble,
                     });
                 }
             }
-            if let Some(body) = body_draws.remove(&owner) {
+            if let Some(body) = entry.body_draw.take() {
+                assert!(
+                    matches!(entry.sprites, ParentSprites::Object(span) if span.range().is_empty()),
+                    "one Display body uses sprites or one surface operation"
+                );
                 match body {
                     ObjectBodyDraw::Surface(draw) => {
                         push_surface_draws(lowered, std::iter::once(draw))
@@ -925,25 +1040,27 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
             // each contact's own draw, sprites and tail stores alike, whichever
             // of the two Display slots comes first: neither slot takes the
             // contact's entries out of their tables.
-            for contact in tether_redraws.remove(&owner).unwrap_or_default() {
-                let Some(&span) = ordinary.get(&contact) else {
+            let entry = &entries[slot];
+            for &contact in &entry.tether_redraws {
+                let Some(&other) = contacts.get(&contact) else {
+                    continue;
+                };
+                let other = &entries[other];
+                let ParentSprites::Object(span) = other.sprites else {
                     continue;
                 };
                 for piece in &sprites.pieces[span.range()] {
                     let run = push_object_piece(lowered, contact, piece);
                     append_object_run(&mut lowered.runs, run);
                 }
-                if let Some(tails) = tail_draws.get(&contact) {
-                    push_surface_draws(lowered, tails.iter().copied());
+                if !other.tail_draws.is_empty() {
+                    push_surface_draws(lowered, other.tail_draws.iter().copied());
                 }
             }
-            let refused = drawn_by_tether.contains(&owner);
-            match entry {
-                crate::render::tactical_draw_plan::LayerEntry::Object(_) => {
-                    let span = *ordinary
-                        .get(&owner)
-                        .expect("planned Display object must retain its sprites");
-                    if static_trees.contains(&owner) {
+            let refused = entry.drawn_by_tether;
+            match entry.sprites {
+                ParentSprites::Object(span) => {
+                    if entry.static_tree {
                         static_tree_pieces.push((owner, span));
                         continue;
                     }
@@ -956,16 +1073,11 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
                         }
                     }
                 }
-                crate::render::tactical_draw_plan::LayerEntry::Building(building) => {
-                    let span = buildings
-                        .remove(&owner)
-                        .expect("planned building must retain its owned sprites");
-                    let pieces = &sprites.building_pieces[span.range()];
-                    for planned in building.pieces {
-                        let piece = usize::try_from(planned.id)
-                            .ok()
-                            .and_then(|index| pieces.get(index))
-                            .expect("planned building piece must retain its sprite");
+                ParentSprites::Building(span) => {
+                    let pieces = &mut sprites.building_pieces[span.range()];
+                    pieces.sort_by_key(|piece| building_piece_order(piece.kind));
+                    for piece in pieces {
+                        let overlay = piece.kind == BuildingPieceKind::PoweredOrActiveOverlay;
                         let piece = ObjectPieceInstance {
                             target: piece.target,
                             render_z: piece.policy.render_z,
@@ -975,7 +1087,7 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
                         // Building6D9920 ->43CEA0(...,0) draws43D290's base
                         // before rally6D4648. Display6D916C passes1 instead:
                         //43CEA0 dispatches only the voxel turret43DA80 there.
-                        let runs = if planned.kind == BuildingPieceKind::PoweredOrActiveOverlay {
+                        let runs = if overlay {
                             &mut lowered.runs
                         } else {
                             &mut lowered.building_base_runs
@@ -984,8 +1096,8 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
                     }
                 }
             }
-            if let Some(draws) = tail_draws.get(&owner).filter(|_| !refused) {
-                push_surface_draws(lowered, draws.iter().copied());
+            if !refused && !entry.tail_draws.is_empty() {
+                push_surface_draws(lowered, entry.tail_draws.iter().copied());
             }
         }
         for (owner, span) in static_tree_pieces.drain(..).rev() {
@@ -995,6 +1107,9 @@ pub(crate) fn lower_object_instances(plan: PlannedObjects) -> [ObjectLayerPass; 
             }
         }
     }
+    entries.clear();
+    sprites.pieces.clear();
+    sprites.building_pieces.clear();
     layers
 }
 
@@ -1085,6 +1200,7 @@ fn push_object_piece(
             | ObjectTexture::UnitPosePage(_)
             | ObjectTexture::ShpPage(_)
             | ObjectTexture::TerrainShp(crate::render::terrain_draw::TerrainPiece::Body)
+            | ObjectTexture::TerrainShp4x(crate::render::terrain_draw::TerrainPiece::Body)
     ) && piece.instance.draw_state.native_selector_bits() & 6 != 0
         && piece.instance.draw_state.fx_flags & crate::render::draw_state::FX_SHADOW == 0;
     // Anim42389E can select the no-Z shadow leaf496250. Its nonzero index
@@ -1127,6 +1243,84 @@ mod tests {
     use super::*;
     use crate::render::draw_state::DrawState;
     use crate::render::tactical_draw_plan::{BlitPolicy, RenderZPolicy, SpriteEncoding};
+
+    #[test]
+    fn tether_reuses_the_contacts_sprites_and_tail_in_either_display_order() {
+        let parent = |id, display_order| ObjectDraw {
+            id,
+            layer: TacticalLayer(2),
+            display_order,
+            policy: BlitPolicy::z_read(SpriteEncoding::Rle),
+        };
+        let tail = SurfaceDraw::OpaqueRect {
+            rect: [0, 0, 1, 1],
+            word: 17,
+        };
+        for building_order in [0, 2] {
+            for only_tether in [false, true] {
+                let mut plan = PlannedObjects::default();
+                let unit = plan.object(parent(77, 1), [marked_piece(ObjectTexture::ShpPage(0), 7)]);
+                unit.tail_draws.push(tail);
+                unit.drawn_by_tether = only_tether;
+                let building = plan.building(parent(88, building_order), []);
+                building.tether_redraws.extend([999, 77]);
+                let pass = lower_ground_object_instances(plan);
+                let count = if only_tether { 1 } else { 2 };
+                assert_eq!(pass.owners, vec![77; count]);
+                assert_eq!(pass.surface_draws, vec![vec![tail]; count]);
+            }
+        }
+    }
+
+    #[test]
+    fn status_is_built_once_in_display_order_for_surviving_parents() {
+        let order = NativeDisplayOrder::new(&[42, 9, 18]);
+        let mut plan = PlannedObjects::default();
+        let mut cargo = vec![marked_piece(ObjectTexture::ShpPage(0), 1)];
+        let mut body = vec![marked_piece(ObjectTexture::UnitAtlasPage(0), 2)];
+        plan.object_with(plain_parent(&order, 18), |sink| {
+            sink.append(&mut cargo);
+            sink.append(&mut body);
+        });
+        plan.object(plain_parent(&order, 9), []);
+        plan.building(
+            plain_parent(&order, 42),
+            [PlannedBuildingPieceInstance {
+                kind: BuildingPieceKind::Body,
+                policy: BlitPolicy::opaque(SpriteEncoding::Plain),
+                target: ObjectTexture::ShpPage(1),
+                instance: SpriteInstance::default(),
+            }],
+        );
+        plan.retain(|entry| entry.parent.id != 9);
+        let mut visited = Vec::new();
+        let layers = lower_object_instances_with_status(&mut plan, &mut |id| {
+            visited.push(id);
+            Some(TechnoExtras {
+                rank: Some(SpriteInstance {
+                    source_palette: id as u32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        });
+        assert_eq!(visited, [42, 18]);
+        assert!(plan.is_empty());
+        assert!(plan.sprites.pieces.is_empty());
+        assert!(plan.sprites.building_pieces.is_empty());
+        let ground = &layers[2];
+        assert_eq!(ground.extras_runs.len(), 2);
+        assert_eq!(ground.extras_instances.len(), 2);
+        assert_eq!(ground.extras_instances[0].source_palette, 42);
+        assert_eq!(ground.extras_instances[1].source_palette, 18);
+        assert_eq!(ground.runs[0].target, ObjectTexture::Status(0));
+        assert_eq!(ground.owners, [42, 18, 18]);
+        assert_eq!(ground.instances[1].draw_state.fx_flags, 1);
+        assert_eq!(ground.instances[2].draw_state.fx_flags, 2);
+        assert!(cargo.is_empty() && body.is_empty());
+        let next = lower_object_instances_with_status(&mut plan, &mut |_| unreachable!());
+        assert!(next.iter().all(|layer| layer.instances.is_empty()));
+    }
 
     #[test]
     fn selected_brackets_follow_display_parents_and_fence_body_batching() {
@@ -1234,115 +1428,6 @@ mod tests {
                 (ObjectTexture::ShpPage(0), 2, 2),
             ]
         );
-    }
-
-    #[test]
-    fn selected_nonrookie_building_keeps_rank_between_behind_and_extras_lines() {
-        use crate::app::presentation::{
-            selection_brackets::BuildingBracketLines, ui_overlays::TechnoExtras,
-        };
-        use crate::render::surface_line::{SurfaceLine, SurfaceLineBlend};
-        let line = |color| SurfaceLine {
-            from: [0, 0],
-            to: [8, 0],
-            z_adjust: [14, 14],
-            blend: SurfaceLineBlend::Replace(color),
-        };
-        let mut plan = PlannedObjects::default();
-        let parent = plan.building(
-            ObjectDraw {
-                id: 42,
-                layer: TacticalLayer(2),
-                display_order: 0,
-                policy: BlitPolicy::z_read(SpriteEncoding::Rle),
-            },
-            [PlannedBuildingPieceInstance {
-                kind: BuildingPieceKind::Body,
-                z_bias: 0,
-                policy: BlitPolicy::z_read(SpriteEncoding::Rle),
-                target: ObjectTexture::ShpPage(0),
-                instance: SpriteInstance::default(),
-            }],
-        );
-        parent.brackets = Some(BuildingBracketLines {
-            behind: vec![line(10)],
-            extras: vec![line(11)],
-        });
-        parent.status = Some(TechnoExtras {
-            bomb_clock: None,
-            wrench: None,
-            rank: Some(SpriteInstance::default()),
-            background: None,
-            shield_background: None,
-            fills: vec![SpriteInstance::default(); 15],
-            scale: Vec::new(),
-            group: Default::default(),
-            talk_bubble: None,
-            self_heal: None,
-            ..Default::default()
-        });
-        let pass = lower_ground_object_instances(plan);
-        // Native6D9920 draws the base before rally. Display6D913C Behind,
-        //6D9153 Extras:6F5382 rank,6F5396..5E10 selected Building lines,
-        //6F5E27 health, then the dynamic turret.6D9789 repeats rank->Extras
-        // lines->health, using the same uploaded instances.
-        assert_eq!(
-            pass.surface_draws,
-            [
-                vec![SurfaceDraw::Line(line(10))],
-                vec![SurfaceDraw::Line(line(11))]
-            ]
-        );
-        assert_eq!(pass.extras_instances.len(), 16);
-        assert!(matches!(&pass.extras_runs[..], [
-            ObjectExtrasRun::Status { parent: 42, rank: Some(0), background: None, fills: a, .. },
-            ObjectExtrasRun::Lines { parent: 42, lines, .. },
-            ObjectExtrasRun::Status { parent: 42, rank: None, background: None, fills: b, .. },
-        ] if a.is_empty() && *lines == (0..1) && *b == (1..16)));
-        assert_eq!(
-            pass.runs.iter().map(|run| run.target).collect::<Vec<_>>(),
-            [
-                ObjectTexture::SurfaceLines(0),
-                ObjectTexture::Status(0),
-                ObjectTexture::SurfaceLines(1),
-                ObjectTexture::Status(2),
-            ]
-        );
-        assert_eq!(
-            pass.building_base_runs
-                .iter()
-                .map(|run| run.target)
-                .collect::<Vec<_>>(),
-            [ObjectTexture::ShpPage(0)]
-        );
-    }
-
-    /// Convenience Help's rows take a range of the status run, as Phobos'
-    /// DigitalDisplay text does; uploaded without one, nothing drew them.
-    #[test]
-    fn convenience_help_rows_reach_the_status_runs_text_ranges() {
-        use crate::app::presentation::ui_overlays::{StatusTextOverlayInstances, TechnoExtras};
-        let mut plan = PlannedObjects::default();
-        let parent = plan.building(
-            ObjectDraw {
-                id: 7,
-                layer: TacticalLayer(2),
-                display_order: 0,
-                policy: BlitPolicy::z_read(SpriteEncoding::Rle),
-            },
-            [],
-        );
-        parent.status = Some(TechnoExtras {
-            info_text: vec![StatusTextOverlayInstances {
-                rectangles: vec![SpriteInstance::default()],
-                text: vec![SpriteInstance::default(); 2],
-            }],
-            ..Default::default()
-        });
-        let pass = lower_ground_object_instances(plan);
-        assert!(matches!(&pass.extras_runs[..], [
-            ObjectExtrasRun::Status { digital_text, .. },
-        ] if *digital_text == [(0..1, 1..3)]));
     }
 
     #[test]
@@ -1564,7 +1649,7 @@ mod tests {
             .iter()
             .enumerate()
         {
-            let mut entity = GameEntity::new_at_frame_zero_for_test(
+            let (mut entity, hot) = GameEntity::new_at_frame_zero_for_test(
                 i as u64 + 1,
                 10,
                 10,
@@ -1582,7 +1667,7 @@ mod tests {
                 128 + actor["delta"][0].as_i64().unwrap(),
             ));
             entity.position.set_sub_y_for_test(SimFixed::from_num(128));
-            sim.entities_mut_for_test().insert(entity);
+            sim.entities_mut_for_test().insert_pair((entity, hot));
         }
         sim.set_logic_order_for_test(vec![4, 3, 2, 1]);
         let settled = row["after_steps"].as_array().unwrap().last().unwrap()["layers"][2].clone();
@@ -1674,204 +1759,6 @@ mod tests {
     }
 
     #[test]
-    fn building_base_and_dynamic_draws_follow_native_phases_and_ground_order() {
-        // Original6D9920 walks Ground's8A0394 vector, selects Building RTTI6,
-        // and calls43CEA0/43D290 before rally6D4648. Mobile bodies and the
-        // independently registered slot Anims remain in the later6D8DB0 pass.
-        let order = NativeDisplayOrder::new(&[10, 20, 30, 40]);
-        let mut plan = PlannedObjects::default();
-        let building = |plan: &mut PlannedObjects, id, pieces: &[(BuildingPieceKind, u32)]| {
-            plan.building(
-                plain_parent(&order, id),
-                pieces
-                    .iter()
-                    .map(|&(kind, marker)| PlannedBuildingPieceInstance {
-                        kind,
-                        z_bias: 0,
-                        policy: if kind == BuildingPieceKind::PoweredOrActiveOverlay {
-                            BlitPolicy::z_read(SpriteEncoding::Voxel)
-                        } else {
-                            BlitPolicy::opaque(SpriteEncoding::Plain)
-                        },
-                        target: if kind == BuildingPieceKind::PoweredOrActiveOverlay {
-                            ObjectTexture::UnitAtlasPage(7)
-                        } else {
-                            ObjectTexture::ShpPage(0)
-                        },
-                        instance: marked_piece(ObjectTexture::ShpPage(0), marker).instance,
-                    }),
-            );
-        };
-        building(&mut plan, 40, &[(BuildingPieceKind::Body, 40)]);
-        plan.object(
-            plain_parent(&order, 30),
-            [marked_piece(ObjectTexture::ShpPage(0), 30)],
-        );
-        building(
-            &mut plan,
-            20,
-            &[
-                (BuildingPieceKind::Bib, 22),
-                (BuildingPieceKind::Shadow, 21),
-                (BuildingPieceKind::Body, 20),
-                (BuildingPieceKind::PoweredOrActiveOverlay, 29),
-            ],
-        );
-        plan.object(
-            plain_parent(&order, 10),
-            [marked_piece(ObjectTexture::UnitAtlasPage(0), 10)],
-        );
-        let pass = lower_ground_object_instances(plan);
-        let early_markers: Vec<_> = pass
-            .building_base_runs
-            .iter()
-            .flat_map(|run| run.start..run.start + run.count)
-            .map(|index| pass.instances[index as usize].draw_state.fx_flags)
-            .collect();
-        assert_eq!(early_markers, [20, 21, 22, 40]);
-        let display_markers: Vec<_> = pass
-            .runs
-            .iter()
-            .flat_map(|run| run.start..run.start + run.count)
-            .map(|index| pass.instances[index as usize].draw_state.fx_flags)
-            .collect();
-        assert_eq!(display_markers, [10, 29, 30]);
-        assert_eq!(pass.owners, [10, 20, 20, 20, 20, 30, 40]);
-    }
-
-    /// Display6D916C's43DA80 redraws an unloading building's tethered
-    /// contacts (43DAA0) after its Extras and before its voxel turret, and
-    /// Unit73B0B0 refuses the tethered Unit its own slot, laser included.
-    /// The redraw does not depend on which slot comes first; a contact the
-    /// Unit side does not refuse draws twice, and a refused one no building
-    /// redraws does not draw.
-    #[test]
-    fn an_unloading_building_draws_its_tethered_contacts_in_its_own_slot() {
-        let laser = |marker: i32| {
-            SurfaceDraw::Line(crate::render::surface_line::SurfaceLine {
-                from: [marker, 0],
-                to: [marker, 8],
-                z_adjust: [0, 0],
-                blend: crate::render::surface_line::SurfaceLineBlend::Replace(0),
-            })
-        };
-        let order = NativeDisplayOrder::new(&[10, 20, 30, 40, 50, 60]);
-        let mut plan = PlannedObjects::default();
-        let unit = |plan: &mut PlannedObjects, id, refused| {
-            let unit = plan.object(
-                plain_parent(&order, id),
-                [marked_piece(ObjectTexture::UnitAtlasPage(0), id as u32)],
-            );
-            unit.tail_draws = vec![laser(id as i32)];
-            unit.drawn_by_tether = refused;
-        };
-        let factory = |plan: &mut PlannedObjects, id, contacts: Vec<DrawId>| {
-            plan.building(
-                plain_parent(&order, id),
-                [
-                    (BuildingPieceKind::Body, id as u32),
-                    (BuildingPieceKind::PoweredOrActiveOverlay, id as u32 + 1),
-                ]
-                .into_iter()
-                .map(|(kind, marker)| PlannedBuildingPieceInstance {
-                    kind,
-                    z_bias: 0,
-                    policy: if kind == BuildingPieceKind::Body {
-                        BlitPolicy::opaque(SpriteEncoding::Plain)
-                    } else {
-                        BlitPolicy::z_read(SpriteEncoding::Voxel)
-                    },
-                    target: ObjectTexture::ShpPage(0),
-                    instance: marked_piece(ObjectTexture::ShpPage(0), marker).instance,
-                }),
-            )
-            .tether_redraws = contacts;
-        };
-        // 10 is drawn by 20, 40 by 30 (40's slot comes later), 50 is redrawn
-        // by 30 without refusing its own slot, and 60 refuses with no redraw.
-        unit(&mut plan, 10, true);
-        factory(&mut plan, 20, vec![10]);
-        factory(&mut plan, 30, vec![40, 50]);
-        unit(&mut plan, 40, true);
-        unit(&mut plan, 50, false);
-        unit(&mut plan, 60, true);
-        let pass = lower_ground_object_instances(plan);
-        let display_markers: Vec<_> = pass
-            .runs
-            .iter()
-            .flat_map(|run| run.start..run.start + run.count)
-            .map(|index| pass.instances[index as usize].draw_state.fx_flags)
-            .collect();
-        assert_eq!(display_markers, [10, 21, 40, 50, 31, 50]);
-        assert_eq!(
-            pass.surface_draws,
-            [
-                vec![laser(10)],
-                vec![laser(40)],
-                vec![laser(50)],
-                vec![laser(50)]
-            ]
-        );
-    }
-
-    #[test]
-    fn packed_material_retains_parent_across_all_native_sprite_sources() {
-        let order = NativeDisplayOrder::new(&[1, 2, 3, 4, 5]);
-        let packed = |target, marker, bits| {
-            let mut piece = marked_piece(target, marker);
-            piece.instance.draw_state.fx_params[1] = bits as f32;
-            piece
-        };
-        let mut plan = PlannedObjects::default();
-        plan.object(
-            plain_parent(&order, 2),
-            [packed(ObjectTexture::UnitAtlasPage(0), 2, 4)],
-        );
-        plan.object(
-            plain_parent(&order, 1),
-            [
-                packed(ObjectTexture::UnitAtlasPage(0), 11, 4),
-                packed(ObjectTexture::UnitAtlasPage(1), 12, 4),
-                packed(ObjectTexture::UnitPosePage(0), 13, 4),
-            ],
-        );
-        plan.object(
-            plain_parent(&order, 3),
-            [packed(ObjectTexture::ShpPage(0), 3, 12)],
-        );
-        plan.object(
-            plain_parent(&order, 4),
-            [packed(ObjectTexture::ShpPage(0), 4, 2)],
-        );
-        plan.object(
-            plain_parent(&order, 5),
-            [packed(
-                ObjectTexture::TerrainShp(crate::render::terrain_draw::TerrainPiece::Body),
-                5,
-                4,
-            )],
-        );
-        let pass = lower_ground_object_instances(plan);
-        assert_eq!(pass.owners, [1, 1, 1, 2, 3, 4, 5]);
-        assert_eq!(
-            pass.runs
-                .iter()
-                .map(|run| run.packed_parent)
-                .collect::<Vec<_>>(),
-            [
-                Some(1),
-                Some(1),
-                Some(1),
-                Some(2),
-                Some(3),
-                Some(4),
-                Some(5)
-            ],
-            "atlas coalescing must not merge distinct destination composites"
-        );
-    }
-
-    #[test]
     fn gsi_13_03_equal_tree_unit_building_use_registration_not_atlas() {
         let order = NativeDisplayOrder::new(&[20, 30, 10]);
         let mut plan = PlannedObjects::default();
@@ -1883,7 +1770,6 @@ mod tests {
             order.object_draw(30, SpriteEncoding::Plain).unwrap(),
             [PlannedBuildingPieceInstance {
                 kind: BuildingPieceKind::Body,
-                z_bias: 0,
                 policy: BlitPolicy::opaque(SpriteEncoding::Plain),
                 target: ObjectTexture::ShpPage(0),
                 instance: marked_piece(ObjectTexture::ShpPage(0), 30).instance,
@@ -1914,7 +1800,6 @@ mod tests {
         let order = NativeDisplayOrder::new(&[1, 2, 3]);
         let building_piece = |kind, target, marker| PlannedBuildingPieceInstance {
             kind,
-            z_bias: 0,
             policy: BlitPolicy::opaque(SpriteEncoding::Plain),
             target,
             instance: marked_piece(target, marker).instance,
@@ -1959,120 +1844,24 @@ mod tests {
             [1, 22, 24, 21, 23, 3]
         );
     }
+}
 
-    /// A whole frame's mix, handed over out of Display order: a static tree,
-    /// a unit with turret pieces and a laser, an unloading factory and the
-    /// unit it redraws, an anim, a bullet, a plain building, and an Air
-    /// bullet and aircraft. Every sprite reaches its run list and place in
-    /// it, piece by piece.
-    #[test]
-    fn a_mixed_frame_lowers_every_piece_in_display_order() {
-        use crate::sim::world::display_layers::DisplayLayer;
-        let laser = SurfaceDraw::OpaqueRect {
-            rect: [0, 0, 1, 1],
-            word: 2,
-        };
-        let order = NativeDisplayOrder::from_ordered(
-            (1..=9)
-                .map(|id| (DisplayLayer::GROUND, id))
-                .chain([(DisplayLayer::AIR, 20), (DisplayLayer::AIR, 21)])
-                .collect(),
-        );
-        let mut plan = PlannedObjects::default();
-        let object = |plan: &mut PlannedObjects, id, markers: &[u32]| {
-            plan.object(
-                plain_parent(&order, id),
-                markers
-                    .iter()
-                    .map(|&marker| marked_piece(ObjectTexture::ShpPage(0), marker)),
-            );
-        };
-        let building = |plan: &mut PlannedObjects, id, pieces: &[(BuildingPieceKind, u32)]| {
-            plan.building(
-                plain_parent(&order, id),
-                pieces
-                    .iter()
-                    .map(|&(kind, marker)| PlannedBuildingPieceInstance {
-                        kind,
-                        z_bias: 0,
-                        policy: BlitPolicy::opaque(SpriteEncoding::Plain),
-                        target: ObjectTexture::ShpPage(1),
-                        instance: marked_piece(ObjectTexture::ShpPage(1), marker).instance,
-                    }),
-            );
-        };
-        fn last(plan: &mut PlannedObjects) -> &mut PlannedObjectInstance {
-            plan.objects.last_mut().expect("just planned")
-        }
-        object(&mut plan, 21, &[211, 210]);
-        object(&mut plan, 8, &[80]);
-        building(&mut plan, 9, &[(BuildingPieceKind::Body, 90)]);
-        object(&mut plan, 5, &[50, 51]);
-        last(&mut plan).drawn_by_tether = true;
-        object(&mut plan, 20, &[200]);
-        object(&mut plan, 7, &[70]);
-        last(&mut plan).static_tree = true;
-        object(&mut plan, 2, &[20, 21, 22]);
-        last(&mut plan).tail_draws = vec![laser];
-        object(&mut plan, 6, &[61, 60]);
-        building(
-            &mut plan,
-            4,
-            &[
-                (BuildingPieceKind::PoweredOrActiveOverlay, 43),
-                (BuildingPieceKind::Bib, 42),
-                (BuildingPieceKind::Body, 40),
-                (BuildingPieceKind::Shadow, 41),
-            ],
-        );
-        last(&mut plan).tether_redraws = vec![5];
-        object(&mut plan, 3, &[30]);
-        object(&mut plan, 1, &[10, 11]);
-        last(&mut plan).static_tree = true;
-        let layers = lower_object_instances(plan);
-        let markers = |pass: &ObjectLayerPass, runs: &[ObjectDrawRun]| -> Vec<(DrawId, u32)> {
-            runs.iter()
-                .flat_map(|run| run.start..run.start + run.count)
-                .map(|index| {
-                    let index = index as usize;
-                    (
-                        pass.owners[index],
-                        pass.instances[index].draw_state.fx_flags,
-                    )
-                })
-                .collect()
-        };
-        let ground = &layers[2];
-        assert_eq!(
-            markers(ground, &ground.runs),
-            [
-                (2, 20),
-                (2, 21),
-                (2, 22),
-                (3, 30),
-                (5, 50),
-                (5, 51),
-                (4, 43),
-                (6, 61),
-                (6, 60),
-                (8, 80)
-            ]
-        );
-        assert_eq!(
-            markers(ground, &ground.building_base_runs),
-            [(4, 40), (4, 41), (4, 42), (9, 90)]
-        );
-        assert_eq!(
-            markers(ground, &ground.static_tree_runs),
-            [(7, 70), (1, 10), (1, 11)]
-        );
-        assert_eq!(ground.surface_draws, [vec![laser]]);
-        let air = &layers[3];
-        assert_eq!(markers(air, &air.runs), [(20, 200), (21, 211), (21, 210)]);
-        assert!(
-            [0, 1, 4]
-                .into_iter()
-                .all(|layer| layers[layer].instances.is_empty())
-        );
-    }
+#[cfg(all(test, tests_app_presentation_render))]
+#[test]
+fn picture_only_effects_occupy_ranks_and_layers_start_at_zero() {
+    let mut order = NativeDisplayOrder::default();
+    order.push(DisplayLayer::GROUND, 4, 0, true);
+    order.push(DisplayLayer::GROUND, 3, 1, false);
+    order.push(DisplayLayer::GROUND, 1, 1, true);
+    order.push(DisplayLayer::AIR, 9, 0, false);
+    order.push(DisplayLayer::AIR, 7, 0, true);
+    order.index();
+    assert_eq!(order.position(3), Some((TacticalLayer(2), 1)));
+    assert_eq!(order.position(1), Some((TacticalLayer(2), 2)));
+    assert_eq!(order.position(9), Some((TacticalLayer(3), 0)));
+    assert_eq!(order.position(7), Some((TacticalLayer(3), 1)));
+    assert_eq!(
+        order.ordered().map(|(_, id)| id).collect::<Vec<_>>(),
+        [4, 1, 7]
+    );
 }

@@ -8,6 +8,7 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::TargetKind;
 use crate::sim::components::NavTargetRef;
 use crate::sim::mission::{MissionId, MissionType};
+use crate::sim::movement::foot_approach::unit_approach_head;
 use crate::sim::world::Simulation;
 use crate::util::native_x87::object_distance;
 use std::cell::Cell;
@@ -80,9 +81,8 @@ fn spawn(sim: &mut Simulation, rules: &RuleSet, kind: &str, owner: &str, cell: (
 fn target(sim: &mut Simulation, actor: u64, target: u64) {
     sim.substrate
         .entities
-        .get_mut(actor)
+        .attack_target_mut_for_test(actor)
         .unwrap()
-        .attack_target
         .set_for_test(Some(TargetKind::Entity(target)));
 }
 
@@ -120,7 +120,21 @@ fn computer_crusher_heads_for_a_crushable_target_within_reach() {
         let victim = spawn(&mut sim, &rules, kind, owner, cell);
         target(&mut sim, rhino, victim);
         setup(&mut sim, rhino);
-        sim.unit_approach_head(rhino, &rules) == Some(NavTargetRef::object(victim))
+        unit_approach_head(
+            &sim.substrate.entities,
+            &sim.substrate.voxel_anims,
+            &sim.interner,
+            &sim.terrain_objects,
+            Some(&sim.substrate.occupancy),
+            &sim.session,
+            &sim.house_alliances,
+            &sim.houses,
+            None,
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            rhino,
+            &rules,
+        ) == Some(NavTargetRef::object(victim))
     };
     let none = |_: &mut Simulation, _: u64| {};
     assert!(head("Russians", ("E1", "Americans", (11, 10)), &none));
@@ -159,11 +173,24 @@ fn battle_fortress_heads_for_infantry_it_targets() {
         target(&mut sim, fortress, victim);
         sim.substrate
             .entities
-            .get_mut(fortress)
+            .passive_scan_mut_for_test(fortress)
             .unwrap()
-            .passive_scan
             .set_passively_acquired_target_for_test(passive);
-        sim.unit_approach_head(fortress, &rules) == Some(NavTargetRef::object(victim))
+        unit_approach_head(
+            &sim.substrate.entities,
+            &sim.substrate.voxel_anims,
+            &sim.interner,
+            &sim.terrain_objects,
+            Some(&sim.substrate.occupancy),
+            &sim.session,
+            &sim.house_alliances,
+            &sim.houses,
+            None,
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            fortress,
+            &rules,
+        ) == Some(NavTargetRef::object(victim))
     };
     assert!(head("Americans", ("E1", "Russians"), false));
     assert!(!head("Americans", ("E1", "Russians"), true));
@@ -198,7 +225,21 @@ fn a_crush_charge_takes_the_per_cell_range_stop() {
     assert_eq!(entity.navigation.nav_com(), None);
     assert!(sim.substrate.entities.contains(gi));
     assert_eq!(
-        sim.unit_approach_head(rhino, &rules),
+        unit_approach_head(
+            &sim.substrate.entities,
+            &sim.substrate.voxel_anims,
+            &sim.interner,
+            &sim.terrain_objects,
+            Some(&sim.substrate.occupancy),
+            &sim.session,
+            &sim.house_alliances,
+            &sim.houses,
+            None,
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            rhino,
+            &rules
+        ),
         Some(NavTargetRef::object(gi))
     );
 }

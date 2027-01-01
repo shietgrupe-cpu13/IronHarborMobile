@@ -20,7 +20,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
 
 use super::{
     blank_comments_and_literals, closing, count_identifier, engine_production_files, source_files,
@@ -49,7 +48,9 @@ const OUTSIDE_DATA_FILES: &[&str] = &[
     "assets/hva_file.rs",
     "assets/ima_adpcm.rs",
     "assets/mix_archive.rs",
+    "assets/mix_archive/external.rs",
     "assets/mix_crypto.rs",
+    "assets/mod_definition.rs",
     "assets/pal_file.rs",
     "assets/pcx_file.rs",
     "assets/shp_decode.rs",
@@ -72,6 +73,7 @@ const OUTSIDE_DATA_FILES: &[&str] = &[
     "map/lighting.rs",
     "map/map_file.rs",
     "map/overlay.rs",
+    "map/packed.rs",
     "map/preview.rs",
     "map/source.rs",
     "map/source/cache.rs",
@@ -105,10 +107,13 @@ const OUTSIDE_DATA_FILES: &[&str] = &[
     "sim/world/world_commands/records.rs",
     "util/base64.rs",
     "util/config.rs",
+    "util/config/legacy.rs",
+    "util/config/profile.rs",
     "util/lcw.rs",
     "util/lzo.rs",
-    "util/mod_definition.rs",
+    "util/mod_library.rs",
     "util/mod_package.rs",
+    "util/play_profiles.rs",
     "util/read_helpers.rs",
     "util/save_codec.rs",
     "util/save_codec/layout.rs",
@@ -128,6 +133,7 @@ const RELAY_WIRE_FILES: &[&str] = &[
     "sequenced.rs",
     "sequenced/downlink.rs",
     "sequenced/federation.rs",
+    "sequenced/federation/controls.rs",
     "sequenced/pack.rs",
     "sequenced/watch.rs",
     "varint.rs",
@@ -181,8 +187,8 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "assets/csf_file.rs",
         "index",
-        14,
-        "label slots come from `native_label_search` or the push just made, and the format scanner indexes `chars` only below the `chars.len()` its loops test",
+        15,
+        "label slots come from `native_label_search` or the push just made, and the format scanner indexes `chars` only below the `chars.len()` its loops test; Ares dynamic text truncates at a byte offset from that string’s char_indices",
     ),
     (
         "assets/csf_file.rs",
@@ -205,14 +211,20 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "assets/mix_archive.rs",
         "index",
-        8,
-        "entry indices come from binary search; every entry range is checked against the archive length",
+        7,
+        "binary search splits only after getting its midpoint entry; every entry range is checked against the archive length",
+    ),
+    (
+        "assets/mix_archive/external.rs",
+        "index",
+        1,
+        "a chunk read takes the smaller of a piece and the bytes the entry has left, and its buffer is the smaller of a piece and the whole entry",
     ),
     (
         "assets/mix_crypto.rs",
         "index",
-        5,
-        "fixed RSA key-block sizes over a block the header reader length-checked",
+        2,
+        "the copy takes the smaller of the decoded block and destination lengths for both slices",
     ),
     (
         "assets/pal_file.rs",
@@ -283,8 +295,9 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "i18n/mod.rs",
         "expect",
-        1,
-        "the compiled plural rules hold the root locale, the fallback for any tag",
+        4,
+        "the compiled plural rules include the root locale. The build checks embedded language \
+         files for UTF-8 and verifies that decompression restores the exact bytes",
     ),
     (
         "i18n/mod.rs",
@@ -341,16 +354,10 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
         "cell and sample arrays built together, and RGB channels 0..3",
     ),
     (
-        "map/map_file.rs",
-        "index",
-        5,
-        "every cell record read follows the remaining-length check",
-    ),
-    (
         "map/overlay.rs",
         "index",
-        2,
-        "coordinates checked against the grid side; the identity has one byte per cell",
+        1,
+        "the data pack writes one byte per cell inside the grid side it checked",
     ),
     (
         "map/preview.rs",
@@ -469,8 +476,8 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "net/live_commands/sequenced.rs",
         "expect",
-        5,
-        "the received time is set at the top of the same assembly step; `new` seats the local source in the roster; a desync names sources the assembler checked to be seated",
+        2,
+        "`new` seats the local source in the roster; a desync names sources the assembler checked to be seated",
     ),
     (
         "net/live_commands/sequenced.rs",
@@ -577,8 +584,8 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "relay-protocol/sequenced.rs",
         "index",
-        25,
-        "source indexes into the MAX_PEERS-sized tables are below MAX_PEERS (`Ticket::parse` and the ordering decoder refuse larger), a certificate is MAC-checked over the length `parse` and `is_ordering_certificate_len` admitted, rate steps index the paced-rate table below its length, and `CONTINUOUS_FLOOR` reads the constant table's slowest rate in a const",
+        28,
+        "source indexes into the MAX_PEERS-sized tables are below MAX_PEERS (`Ticket::parse`, the ordering decoder and federated checksum receiver refuse larger sources, and fresh pace reports enumerate that same table), a certificate is MAC-checked over the length `parse` and `is_ordering_certificate_len` admitted, rate steps index the paced-rate table below its length, and `CONTINUOUS_FLOOR` reads the constant table's slowest rate in a const",
     ),
     (
         "relay-protocol/sequenced/downlink.rs",
@@ -643,7 +650,7 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "rules/ini_parser.rs",
         "index",
-        23,
+        22,
         "slices at boundaries found in the same line and indices into its own entry lists",
     ),
     (
@@ -655,8 +662,8 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "rules/ini_value.rs",
         "index",
-        18,
-        "slices at boundaries the scanners found in the same token",
+        17,
+        "slices at boundaries the scanners found in the same token; the Phobos double pair scanner takes its tokens through slice accessors",
     ),
     (
         "sim/command.rs",
@@ -667,8 +674,8 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "sim/command.rs",
         "index",
-        45,
-        "fixed field offsets inside the fixed-size record and its payload; a TargetHouse body is one of the fixed inner lengths, all inside the payload",
+        49,
+        "fixed field offsets inside the record; TargetHouse bodies fit the payload, and ModuleMessage bounds its data length to 96 before slicing its 98-byte body in the 104-byte payload",
     ),
     (
         "sim/snapshot.rs",
@@ -693,12 +700,6 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
         "index",
         1,
         "6-bit masked lookups into the 64-character alphabet",
-    ),
-    (
-        "util/config.rs",
-        "index",
-        2,
-        "a line index from its own search, and a slice after an ASCII quote it found",
     ),
     (
         "util/lcw.rs",
@@ -740,7 +741,7 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
 
 #[test]
 fn outside_data_readers_pin_every_way_they_can_panic() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src_root = super::src_root();
     let files = source_files(&src_root);
     let gated = test_gated_files(files);
     let mut scanned: Vec<(String, String)> = Vec::new();
@@ -761,7 +762,7 @@ fn outside_data_readers_pin_every_way_they_can_panic() {
             .expect("listed files are not test files");
         scanned.push((rel.to_string(), production.to_string()));
     }
-    let relay_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("services/relay-protocol/src");
+    let relay_root = super::repo_root().join("services/relay-protocol/src");
     for &rel in RELAY_WIRE_FILES {
         let path = relay_root.join(rel);
         let source = fs::read_to_string(&path)

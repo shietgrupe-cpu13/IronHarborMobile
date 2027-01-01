@@ -15,10 +15,11 @@
 //! which also collapses a bridge repair hut's bridge).
 //!
 //! The arm draws once from the Scenario stream for the planter's `GetROF(1)`
-//! (`RandomRanged(3, 5)` for a retail Sapper, none for an empty slot). Its
-//! Scatter draws (`RandomRanged(0, 4)`) only when Scatter admits it. A Walk
-//! arrival runs the arm before the Walk lets its destination go
-//! (`0x0075BE3C`, then `0x0075BEF0..0x0075BF38`), so the Walk is still
+//! (`RandomRanged(3, 5)` for a retail Sapper, none for an empty slot or, with
+//! Phobos, for a burst that has not started). Its Scatter draws
+//! (`RandomRanged(0, 4)`) only when Scatter admits it. A Walk arrival runs
+//! the arm before the Walk lets its destination go (`0x0075BE3C`, then
+//! `0x0075BEF0..0x0075BF38`), so the Walk is still
 //! moving: the Scatter loses `forced` (`0x0051D172`) and refuses a planter
 //! that is not `Fraidycat=`. A second planter's null destination stops the
 //! Walk first, so its Scatter goes through. The arm writes the building's
@@ -80,171 +81,38 @@
 //! building route takes over.
 
 use crate::map::resolved_terrain::NativeCellQuery;
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::rules::terrain_rules::LandType;
 use crate::sim::combat::TargetKind;
 use crate::sim::components::{DriveCoord, NavTargetRef};
+use crate::sim::entity_store::EntityStore;
+use crate::sim::ext_modules::ErrandEffectMeta;
 use crate::sim::houses::Houses;
 use crate::sim::intern::StringInterner;
 use crate::sim::mission::authority::LiveReadyInputProvider;
+use crate::sim::mission::authority::mission_queue_exact;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement::ScatterFlags;
+use crate::sim::movement::foot_current_coordinate;
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::projectile::ProjectileCoord;
 use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::timer::CdTimer;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::trigger_runtime::TagNote;
+use crate::sim::voxel_anim::VoxelAnimStore;
+use crate::sim::world::CallFollowUps;
+use crate::sim::world::DamageNote;
+use crate::sim::world::FrameChannel;
 use crate::sim::world::ObjectSubstrate;
+use crate::sim::world::SimSoundEvent;
+use crate::sim::world::gated::ReceiverFixture;
 use crate::sim::world::{FrameAdvanceError, FrameEffects, Simulation, UninitContext};
 
-/// Shared per-building C4 / PostMortem detonation timer.
-///
-/// Native BuildingClass uses one latch and timer triple for both an infantry
-/// C4 plant and a qualifying `CausesDelayKill` fatal hit. Once elapsed, the
-/// building's own Update fires a forced C4Warhead receiver packet with damage
-/// equal to its current HP.
-///
-/// IronCurtain/ForceShield entry cancels this state. Normal targets keep an
-/// expired latch if the forced receiver unexpectedly leaves them alive;
-/// BridgeRepairHut owns the separate consume-and-clear branch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PendingC4Detonation {
-    /// Native Building timer (`+0x528` start, `+0x530` duration), signed and
-    /// unclamped; its remaining time drives the shorten test, the Building
-    /// Update expiry and the checksum.
-    timer: CdTimer,
-    /// Retained source-object identity (`+0x540`). Fresh PostMortem arms leave
-    /// this null; shortening an infantry C4 timer preserves its source.
-    source_entity_id: Option<u64>,
-}
-
-impl PendingC4Detonation {
-    /// A latch with `timer` and C4AppliedBy `source_entity_id`.
-    pub(crate) fn new(timer: CdTimer, source_entity_id: Option<u64>) -> Self {
-        Self {
-            timer,
-            source_entity_id,
-        }
-    }
-
-    /// The fuse (`+0x528` start, `+0x530` duration).
-    pub(crate) fn timer(&self) -> CdTimer {
-        self.timer
-    }
-
-    /// C4AppliedBy (`+0x540`).
-    pub(crate) fn source_entity_id(&self) -> Option<u64> {
-        self.source_entity_id
-    }
-}
-
-/// The building's C4/PostMortem latch: `None` until a C4 plant
-/// ([`Self::plant`]) or a qualifying `CausesDelayKill` fatal hit
-/// ([`Self::arm_post_mortem`]) arms it. IronCurtain/ForceShield entry and the
-/// BridgeRepairHut's consume-and-clear branch drop it ([`Self::cancel`]); a
-/// pointer expiry or a load that cannot resolve its source drops only the
-/// source ([`Self::forget_source`]).
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(transparent)]
-pub(crate) struct C4Detonation {
-    pending: Option<PendingC4Detonation>,
-}
-
-impl C4Detonation {
-    /// The armed latch.
-    pub(crate) fn pending(self) -> Option<PendingC4Detonation> {
-        self.pending
-    }
-
-    /// The C4 arm's write (`0x0051A5A7..0x0051A608`): the fuse starts at
-    /// `frame` with the planter as C4AppliedBy.
-    pub(crate) fn plant(&mut self, frame: i32, fuse: i32, planter: u64) {
-        self.pending = Some(PendingC4Detonation::new(
-            CdTimer::started(frame, fuse),
-            Some(planter),
-        ));
-    }
-
-    /// PostMortem's arm in `TechnoClass::ReceiveDamage`
-    /// (`0x00701F0E..0x00701F5D`): a fresh latch, or a shorter fuse. It never
-    /// writes C4AppliedBy, so a shortened plant keeps its planter.
-    pub(crate) fn arm_post_mortem(&mut self, current_frame: i32, duration_frames: i32) {
-        let replace = self
-            .pending
-            .is_none_or(|pending| duration_frames < pending.timer.remaining(current_frame));
-        if replace {
-            let retained_source = self.pending.and_then(|pending| pending.source_entity_id);
-            self.pending = Some(PendingC4Detonation::new(
-                CdTimer::started(current_frame, duration_frames),
-                retained_source,
-            ));
-        }
-    }
-
-    /// DestructionEffects' write (`0x00441C43..0x00441C8C`): the fuse
-    /// restarts at `frame` for `duration_frames`, 0 for an `Explodes=` type
-    /// or a building dying while Selling, else 8. C4AppliedBy (`+0x540`) is
-    /// kept for the survivors. The latch lives in the fuse here, so a building
-    /// with no plant gains one; the Health 0 it dies at keeps the C4 expiry
-    /// from firing it (`Simulation::tick_pending_building_detonation`).
-    /// RESIDUAL: native writes only the fuse and leaves the latch (`+0x6DF`)
-    /// clear. Trigger: a map trigger's sell order on an `Explodes=` or
-    /// selling building in the frame it waits at Health 0. Effect: VERA's
-    /// computer Sell_Back refuses it as C4-latched where native queues the
-    /// sale; the building leaves at that Update either way. Frequency: a
-    /// scripted sell landing in that one frame.
-    pub(crate) fn arm_destruction(&mut self, frame: i32, duration_frames: i32) {
-        self.restart_fuse(frame, duration_frames);
-    }
-
-    /// Ares `SpyEffect.SabotageDelay` (`BuildingExt::ExtData::InfiltratedBy
-    /// @ 10012000`, hook `0x004571E0`): the latch (`+0x6DF`) is set and the
-    /// fuse starts at `frame`; C4AppliedBy is left as it was.
-    pub(crate) fn arm_sabotage(&mut self, frame: i32, duration_frames: i32) {
-        self.restart_fuse(frame, duration_frames);
-    }
-
-    /// A latch whose fuse starts at `frame`, keeping C4AppliedBy.
-    fn restart_fuse(&mut self, frame: i32, duration_frames: i32) {
-        let retained_source = self.pending.and_then(|pending| pending.source_entity_id);
-        self.pending = Some(PendingC4Detonation::new(
-            CdTimer::started(frame, duration_frames),
-            retained_source,
-        ));
-    }
-
-    /// ReceiveDamage case 4's gate (`0x0044266B..0x00442690`): it UnInits a
-    /// building, and runs AfterDestruction, only while the fuse has time left.
-    pub(crate) fn has_time_left(self, frame: i32) -> bool {
-        self.pending
-            .is_some_and(|pending| pending.timer.remaining(frame) > 0)
-    }
-
-    /// `BuildingClass::IronCurtain @ 0x00457C90` (IronCurtain and ForceShield
-    /// entry) and the BridgeRepairHut's expiry branch
-    /// (`0x00440213..0x00440331`) drop the latch and C4AppliedBy.
-    pub(crate) fn cancel(&mut self) {
-        self.pending = None;
-    }
-
-    /// `BuildingClass::PointerExpired @ 0x0044E8F0` nulls an expiring
-    /// C4AppliedBy and keeps the fuse; a load whose source is gone does the
-    /// same.
-    pub(crate) fn forget_source(&mut self) {
-        if let Some(pending) = self.pending.as_mut() {
-            pending.source_entity_id = None;
-        }
-    }
-
-    /// Install a fixture's latch.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_for_test(&mut self, pending: Option<PendingC4Detonation>) {
-        self.pending = pending;
-    }
-}
+#[cfg(any(test, feature = "test-support"))]
+pub use vera20k_sim_world::sim::c4_plant_state::PendingC4Detonation;
 
 /// What `InfantryClass::Per_Cell_Process`'s C4 arms leave it to do.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -253,15 +121,10 @@ pub(crate) struct C4Arrival {
     /// or once the cell arm leaves the infantryman dead (`0x0051A7E0` to
     /// `0x0051AA01`). Otherwise it goes on at `0x0051A7F8`.
     pub(crate) returns: bool,
-    /// The cell arm's area damage changed a bridge.
-    pub(crate) bridge_state_changed: bool,
 }
 
 /// The building arm's answer: Per_Cell_Process returns.
-const PLANTED: C4Arrival = C4Arrival {
-    returns: true,
-    bridge_state_changed: false,
-};
+const PLANTED: C4Arrival = C4Arrival { returns: true };
 
 impl Simulation {
     /// `InfantryClass::Per_Cell_Process`'s C4 arm (`0x0051A4BF..0x0051A664`),
@@ -294,7 +157,7 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) -> Result<C4Arrival, FrameAdvanceError> {
-        let Some(infantry) = self.substrate.entities.get(id) else {
+        let Some((infantry, infantry_hot)) = self.substrate.entities.get_with_hot(id) else {
             return Ok(C4Arrival::default());
         };
         // Ares 3.0 InfantryClass_UpdatePosition_C4Ability 10025730 (hook
@@ -307,7 +170,7 @@ impl Simulation {
                 object.c4
             }
         };
-        if infantry.mission.effective().known() != Some(MissionType::Sabotage)
+        if infantry_hot.mission().effective().known() != Some(MissionType::Sabotage)
             || !self.object_type(infantry.type_ref(), rules).is_some_and(c4)
         {
             return Ok(C4Arrival::default());
@@ -334,17 +197,29 @@ impl Simulation {
         let context = UninitContext::new(rules).with_effects(effects);
         self.dispatch_object_tag_event(building, 1, Some(id), None, context);
         let frame = self.session.binary_frame();
-        let Some(target) = self.substrate.entities.get(building) else {
+        let Some((target, target_hot)) = self.substrate.entities.get_with_hot(building) else {
             return Ok(C4Arrival::default());
         };
-        let refused = target.mission.effective().known() == Some(MissionType::Selling)
+        let refused = target_hot.mission().effective().known() == Some(MissionType::Selling)
             || crate::sim::superweapon::invulnerability::is_invulnerable(
-                target.invulnerability.as_ref(),
+                self.substrate.entities.invulnerability(building).as_ref(),
                 frame,
-            );
+            )
+            // NPatch (NPExt item 30, #2973): a building captured by an ally
+            // must not take a fresh charge from that ally's demolition unit.
+            || (rules.capture_clears_stale_targets()
+                && self.substrate.entities.get(id).is_some_and(|planter| {
+                    crate::sim::combat::combat_weapon::is_ally_by_object(
+                        Some(&self.house_alliances),
+                        &self.interner,
+                        planter.owner(),
+                        target.owner(),
+                    )
+                }));
         if !refused {
             if target.building.pending_c4_detonation.pending().is_some() {
-                self.assign_null_destination(id, rules, registry, effects);
+                self.assign_null_destination(id, rules);
+                self.apply_call_follow_ups(rules, effects);
                 Self::rearm_c4_planter(
                     &self.interner,
                     &self.session,
@@ -360,17 +235,48 @@ impl Simulation {
             }
             let (flash, fuse) = (rules.c4_flash_frames(), rules.c4_delay_frames());
             self.substrate.flash_building(building, flash, frame);
+            let planted_meta = ErrandEffectMeta::capture(
+                &self.substrate.entities,
+                &self.interner,
+                &self.session,
+                &self.houses,
+                &self.house_alliances,
+                &self.fog,
+                self.map.resolved_terrain.as_ref(),
+                rules,
+                id,
+                building,
+            );
             if let Some(target) = self.substrate.entities.get_mut(building) {
+                let note = target.note_names();
                 target
                     .building
                     .pending_c4_detonation
-                    .plant(frame as i32, fuse, id);
+                    .plant(frame as i32, fuse, id, note);
+            }
+            if let Some(meta) = planted_meta {
+                self.raise_errand_effect_event(
+                    rules,
+                    effects,
+                    vera20k_wasm_ext_abi::triggers::EVENT_C4_PLANTED,
+                    id,
+                    building,
+                    meta,
+                );
             }
         }
         if let Some(infantry) = self.substrate.entities.get_mut(id) {
             infantry.navigation.stop_moving();
         }
-        crate::sim::combat::world_fire::start_uncloaking_to_fire(self, rules, id);
+        crate::sim::combat::world_fire::start_uncloaking_to_fire(
+            &mut self.substrate,
+            &self.interner,
+            &self.session,
+            &self.receiver_fixture,
+            &mut self.sound_events,
+            rules,
+            id,
+        );
         Self::rearm_c4_planter(
             &self.interner,
             &self.session,
@@ -384,71 +290,89 @@ impl Simulation {
         self.scatter_from_building(id, building, rules, registry, effects)?;
         Ok(PLANTED)
     }
+}
 
-    /// Ares' Saboteur arm of `InfantryClass::Per_Cell_Process`
-    /// (`InfantryClass_UpdatePosition_Saboteur @ 100260D0`, hook
-    /// `0x00519FF8`), for a `Saboteur=` infantryman entering a building it
-    /// may blow up (`InfiltrateAction::Sabotage`):
-    /// - When the building is Iron Curtained, being warped out or being sold
-    ///   (vt+0x160, vt+0x1D4, vt+0x184), the infantryman stops (`0x004DF0D0`)
-    ///   and uncloaks (vt+0x45C(0)).
-    /// - Otherwise, unless it already holds a charge (`+0x6DF`), the charge
-    ///   is planted: the infantryman becomes C4AppliedBy (`+0x540`), the
-    ///   building flashes for half of [`RuleSet::c4_delay_frames`] (integer
-    ///   halving, vt+0x148) and its C4Timer starts for the whole, then its
-    ///   Tag hears event 1 with the infantryman as actor. Answers true:
-    ///   the caller consumes the infantryman (`0x0051A010`).
-    ///
-    /// Answering false, it has rearmed ([`Self::rearm_c4_planter`]) and the
-    /// caller turns it away (`0x0051A03E`). RNG: the rearm's GetROF draw;
-    /// timers: the fuse and the rearm.
-    pub(crate) fn infantry_per_cell_sabotage(
-        &mut self,
-        id: u64,
-        building: u64,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) -> bool {
-        let frame = self.session.binary_frame();
-        let Some(target) = self.substrate.entities.get(building) else {
-            return false;
-        };
-        let refused = crate::sim::superweapon::invulnerability::is_invulnerable(
-            target.invulnerability.as_ref(),
-            frame,
-        ) || target.is_warped_out()
-            || target.mission.effective().known() == Some(MissionType::Selling);
-        if refused {
-            if let Some(infantry) = self.substrate.entities.get_mut(id) {
-                infantry.navigation.stop_moving();
-            }
-            crate::sim::combat::world_fire::start_uncloaking_to_fire(self, rules, id);
-        } else if target.building.pending_c4_detonation.pending().is_none() {
-            let fuse = rules.c4_delay_frames();
-            self.substrate.flash_building(building, fuse / 2, frame);
-            if let Some(target) = self.substrate.entities.get_mut(building) {
-                target
-                    .building
-                    .pending_c4_detonation
-                    .plant(frame as i32, fuse, id);
-            }
-            let context = UninitContext::new(rules).with_effects(effects);
-            self.dispatch_object_tag_event(building, 1, Some(id), None, context);
-            return true;
+/// Ares' Saboteur arm of `InfantryClass::Per_Cell_Process`
+/// (`InfantryClass_UpdatePosition_Saboteur @ 100260D0`, hook
+/// `0x00519FF8`), for a `Saboteur=` infantryman entering a building it
+/// may blow up (`InfiltrateAction::Sabotage`):
+/// - When the building is Iron Curtained, being warped out or being sold
+///   (vt+0x160, vt+0x1D4, vt+0x184), the infantryman stops (`0x004DF0D0`)
+///   and uncloaks (vt+0x45C(0)).
+/// - Otherwise, unless it already holds a charge (`+0x6DF`), the charge
+///   is planted: the infantryman becomes C4AppliedBy (`+0x540`), the
+///   building flashes for half of [`RuleSet::c4_delay_frames`] (integer
+///   halving, vt+0x148) and its C4Timer starts for the whole, then its
+///   Tag hears event 1 with the infantryman as actor, left for the
+///   caller to raise when its call returns. Answers true: the caller
+///   consumes the infantryman (`0x0051A010`).
+///
+/// Answering false, it has rearmed ([`Self::rearm_c4_planter`]) and the
+/// caller turns it away (`0x0051A03E`). RNG: the rearm's GetROF draw;
+/// timers: the fuse and the rearm.
+pub(crate) fn infantry_per_cell_sabotage(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    rng: &mut SimRng,
+    receiver_fixture: &ReceiverFixture,
+    sounds: &mut FrameChannel<SimSoundEvent>,
+    houses: &Houses,
+    id: u64,
+    building: u64,
+    rules: &RuleSet,
+) -> bool {
+    let frame = session.binary_frame();
+    let Some((target, target_hot)) = substrate.entities.get_with_hot(building) else {
+        return false;
+    };
+    let refused = crate::sim::superweapon::invulnerability::is_invulnerable(
+        substrate.entities.invulnerability(building).as_ref(),
+        frame,
+    ) || target_hot.status().is_warped_out()
+        || target_hot.mission().effective().known() == Some(MissionType::Selling);
+    if refused {
+        if let Some(infantry) = substrate.entities.get_mut(id) {
+            infantry.navigation.stop_moving();
         }
-        Self::rearm_c4_planter(
-            &self.interner,
-            &self.session,
-            &mut self.scenario_rng,
-            &mut self.substrate,
-            &self.houses,
-            id,
-            building,
+        crate::sim::combat::world_fire::start_uncloaking_to_fire(
+            &mut *substrate,
+            interner,
+            session,
+            receiver_fixture,
+            &mut *sounds,
             rules,
+            id,
         );
-        false
+    } else if target.building.pending_c4_detonation.pending().is_none() {
+        let fuse = rules.c4_delay_frames();
+        substrate.flash_building(building, fuse / 2, frame);
+        if let Some(target) = substrate.entities.get_mut(building) {
+            let note = target.note_names();
+            target
+                .building
+                .pending_c4_detonation
+                .plant(frame as i32, fuse, id, note);
+        }
+        substrate
+            .call_follow_ups
+            .tag(TagNote::object(building, 1, Some(id), None));
+        return true;
     }
+    Simulation::rearm_c4_planter(
+        interner,
+        session,
+        &mut *rng,
+        &mut *substrate,
+        houses,
+        id,
+        building,
+        rules,
+    );
+    false
+}
 
+impl Simulation {
     /// The C4 cell arm (`0x0051A667..0x0051A7F2`): when the cell at the
     /// infantryman's own coordinate (`Map[GetCoords]`, `0x00565730`) is its
     /// NavCom, in order:
@@ -456,13 +380,13 @@ impl Simulation {
     ///    BridgeStrength=` (`Rules+0x1740`) with `C4Warhead=`
     ///    (`Rules+0xFA8`), itself as the source and no house (`0x00489280`,
     ///    [`Self::c4_cell_blast`]);
-    /// 2. Stop_Driver (vt+0x500, [`Self::foot_stop_driver`]);
+    /// 2. Stop_Driver (vt+0x500, [`crate::sim::world::Simulation::foot_stop_driver`]);
     /// 3. Scatter(coord, 1, 1) (vt+0x174, [`Self::scatter`]) away from its
     ///    Location stepped one cell along its body facing's octant
     ///    (`((Current >> 12) + 1) >> 1 & 7` of `+0x388`, the lepton table
     ///    `0x0089F6D8`), Z unchanged;
     /// 4. Queue_Mission(Move, 0) (vt+0x1E8);
-    /// 5. Mark(DOWN) (vt+0x124(1), [`Self::foot_mark_put`]) when it then
+    /// 5. Mark(DOWN) (vt+0x124(1), [`crate::sim::movement::foot_mark::foot_mark_put`]) when it then
     ///    has no NavCom or its NavCom's cell is Water (`+0xEC == 2`), so
     ///    the next two blasts find it in its cell's list;
     /// 6. the same area damage twice with no source;
@@ -497,10 +421,9 @@ impl Simulation {
         let Some(infantry) = self.substrate.entities.get(id) else {
             return Ok(C4Arrival::default());
         };
-        let location = self
-            .foot_current_coordinate(id)
+        let location = foot_current_coordinate(&self.substrate.entities, id)
             .map_err(|cause| frame_error(self, cause))?;
-        let own_cell = self.resolved_terrain.as_ref().map(|terrain| {
+        let own_cell = self.map.resolved_terrain.as_ref().map(|terrain| {
             let cells = NativeCellQuery::canonical(terrain);
             cells.coord(cells.lookup_world(location.x, location.y))
         });
@@ -511,22 +434,28 @@ impl Simulation {
         if !at_nav_com {
             return Ok(C4Arrival::default());
         }
-        let mut bridge_state_changed =
-            self.c4_cell_blast(Some(id), location, rules, registry, effects);
-        self.foot_stop_driver(id, rules, registry, effects)
-            .map_err(|cause| frame_error(self, cause))?;
+        c4_cell_blast(
+            &mut self.substrate.call_follow_ups,
+            &mut self.interner,
+            Some(id),
+            location,
+            rules,
+        );
+        self.apply_call_follow_ups(rules, effects);
+        let answer = self.foot_stop_driver(id, rules);
+        self.apply_call_follow_ups(rules, effects);
+        answer.map_err(|cause| frame_error(self, cause))?;
         // Native re-reads Location (+0x9C) and the facing (+0x388) after the
         // first blast and Stop_Driver (`0x0051A6D0..0x0051A71D`), and again
         // before each sourceless blast (`0x0051A76C`, `0x0051A7A3`).
-        let location = self
-            .foot_current_coordinate(id)
+        let location = foot_current_coordinate(&self.substrate.entities, id)
             .map_err(|cause| frame_error(self, cause))?;
         let frame = self.session.binary_frame();
         let octant = crate::util::direction_tables::dir_from_facing16(
             self.substrate
                 .entities
-                .get(id)
-                .map_or(0, |infantry| infantry.body_facing_current(frame)),
+                .body_facing_current(id, frame)
+                .unwrap_or(0),
         );
         let (dx, dy) = crate::util::direction_tables::LEPTON_DELTAS[usize::from(octant)];
         let away_from = DriveCoord {
@@ -534,18 +463,24 @@ impl Simulation {
             y: location.y.wrapping_add(dy),
             z: location.z,
         };
-        bridge_state_changed |= self
-            .scatter(
-                id,
-                Some(away_from),
-                ScatterFlags::new(true, true),
-                rules,
-                registry,
-                effects,
-            )
-            .map_err(|cause| frame_error(self, cause))?;
+        self.scatter(
+            id,
+            Some(away_from),
+            ScatterFlags::new(true, true),
+            rules,
+            registry,
+            effects,
+        )
+        .map_err(|cause| frame_error(self, cause))?;
         let now = self.session.binary_frame();
-        let _ = self.mission_queue_exact(
+        let _ = mission_queue_exact(
+            &self.substrate.occupancy,
+            &mut self.substrate.entities,
+            &mut self.substrate.miners,
+            &self.interner,
+            &self.houses,
+            self.map.resolved_terrain.as_ref(),
+            self.session.binary_frame(),
             id,
             MissionId::from_known(MissionType::Move),
             0,
@@ -559,89 +494,103 @@ impl Simulation {
             .and_then(|infantry| infantry.navigation.nav_com());
         let marks = match nav_com {
             None => true,
-            Some(nav_com) => self.nav_com_cell_is_water(nav_com),
+            Some(nav_com) => nav_com_cell_is_water(
+                &self.substrate.entities,
+                &self.substrate.voxel_anims,
+                &self.terrain_objects,
+                self.map.resolved_terrain.as_ref(),
+                nav_com,
+            ),
         };
         if marks {
-            self.foot_mark_put(id, rules, registry, effects);
+            self.foot_mark_put(id, rules, registry);
         }
         for _ in 0..2 {
-            let location = self
-                .foot_current_coordinate(id)
+            let location = foot_current_coordinate(&self.substrate.entities, id)
                 .map_err(|cause| frame_error(self, cause))?;
-            bridge_state_changed |= self.c4_cell_blast(None, location, rules, registry, effects);
-        }
-        let alive = self
-            .substrate
-            .entities
-            .get(id)
-            .is_some_and(|infantry| infantry.lifecycle.object_alive());
-        if alive {
-            self.foot_mark_put(id, rules, registry, effects);
-        }
-        Ok(C4Arrival {
-            returns: !alive,
-            bridge_state_changed,
-        })
-    }
-
-    /// The cell arm's `DamageArea(&Location, BridgeStrength, source,
-    /// C4Warhead, 1, NULL)` (`0x00489280`, the shared area damage owner).
-    /// A missing `C4Warhead=` makes it return at once (`0x004892D7`).
-    /// Answers whether a bridge changed.
-    fn c4_cell_blast(
-        &mut self,
-        source: Option<u64>,
-        at: DriveCoord,
-        rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        effects: &mut FrameEffects<'_>,
-    ) -> bool {
-        let Some(warhead) = rules.warhead(&rules.bridge_warheads.c4_name) else {
-            return false;
-        };
-        let warhead_ref = self.interner.intern(&warhead.id);
-        crate::sim::combat::world_receiver::apply_area_damage(
-            self,
-            rules,
-            registry,
-            ProjectileCoord::new(at.x, at.y, at.z),
-            rules.bridge_rules.strength,
-            warhead,
-            true,
-            (
-                source.unwrap_or(crate::sim::combat::RAD_NO_ATTACKER),
+            c4_cell_blast(
+                &mut self.substrate.call_follow_ups,
+                &mut self.interner,
                 None,
-                warhead_ref,
-            ),
-            effects,
-        )
-        .bridge_state_changed
+                location,
+                rules,
+            );
+            self.apply_call_follow_ups(rules, effects);
+        }
+        let alive = self.substrate.entities.is_object_alive(id);
+        if alive {
+            self.foot_mark_put(id, rules, registry);
+        }
+        Ok(C4Arrival { returns: !alive })
     }
+}
 
-    /// `0x0051A738..0x0051A75E`: the land of the NavCom's cell
-    /// (`Map[NavCom->GetCoords()]`, `+0xEC`) is Water.
-    fn nav_com_cell_is_water(&self, nav_com: NavTargetRef) -> bool {
-        let Some(terrain) = self.resolved_terrain.as_ref() else {
-            return false;
-        };
-        let cells = NativeCellQuery::canonical(terrain);
-        let target = match nav_com {
-            NavTargetRef::Cell { rx, ry } => TargetKind::Cell(rx, ry),
-            NavTargetRef::Object { id } => TargetKind::Entity(id),
-        };
-        crate::sim::movement::ground_pose::target_get_coords(target, self, Some(&cells))
-            .is_some_and(|coord| {
-                cells.land_type(cells.lookup_world(coord.x, coord.y))
-                    == i32::from(LandType::Water.as_index())
-            })
-    }
+/// The cell arm's `DamageArea(&Location, BridgeStrength, source,
+/// C4Warhead, 1, NULL)` (`0x00489280`, the shared area damage owner),
+/// left for the world caller ([`DamageNote::Area`]). A missing
+/// `C4Warhead=` makes it return at once (`0x004892D7`).
+fn c4_cell_blast(
+    call_follow_ups: &mut CallFollowUps,
+    interner: &mut StringInterner,
+    source: Option<u64>,
+    at: DriveCoord,
+    rules: &RuleSet,
+) {
+    let Some(warhead) = rules.warhead(&rules.bridge_warheads.c4_name) else {
+        return;
+    };
+    let warhead_ref = interner.intern(&warhead.id);
+    call_follow_ups.damage(DamageNote::Area {
+        impact: ProjectileCoord::new(at.x, at.y, at.z),
+        damage: rules.bridge_rules.strength,
+        kind: crate::sim::combat::world_receiver::AreaDamageKind::Direct {
+            affects_tiberium: true,
+        },
+        origin: (
+            source.unwrap_or(crate::sim::combat::RAD_NO_ATTACKER),
+            None,
+            warhead_ref,
+        ),
+    });
+}
 
+/// `0x0051A738..0x0051A75E`: the land of the NavCom's cell
+/// (`Map[NavCom->GetCoords()]`, `+0xEC`) is Water.
+fn nav_com_cell_is_water(
+    entities: &EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    terrain_objects: &TerrainObjectStore,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    nav_com: NavTargetRef,
+) -> bool {
+    let Some(terrain) = resolved_terrain else {
+        return false;
+    };
+    let cells = NativeCellQuery::canonical(terrain);
+    let target = match nav_com {
+        NavTargetRef::Cell { rx, ry } => TargetKind::Cell(rx, ry),
+        NavTargetRef::Object { id } => TargetKind::Entity(id),
+    };
+    crate::sim::movement::ground_pose::target_get_coords(
+        target,
+        entities,
+        voxel_anims,
+        terrain_objects,
+        Some(&cells),
+    )
+    .is_some_and(|coord| {
+        cells.land_type(cells.lookup_world(coord.x, coord.y))
+            == i32::from(LandType::Water.as_index())
+    })
+}
+
+impl Simulation {
     /// The planter's `RearmTimer.Start(GetROF(1))` (vt+0x318;
     /// `0x0051A55E..0x0051A587`, `0x0051A61E..0x0051A647`): its slot-1
     /// weapon at its own burst index (`+0x3B8`). Outside FireAt that index is
     /// below the retail Sapper's `Burst=`, so GetROF takes its mid-burst arm
-    /// and draws `RandomRanged(3, 5)`; PTROOP's empty slot answers 1 without
-    /// a draw.
+    /// and draws `RandomRanged(3, 5)`; with Phobos an index of 0 answers 0
+    /// without a draw. PTROOP's empty slot answers 1 without a draw.
     ///
     /// GetROF's particle arms read the same actual links as FireAt.
     fn rearm_c4_planter(
@@ -654,7 +603,7 @@ impl Simulation {
         building: u64,
         rules: &RuleSet,
     ) {
-        let Some(planter) = substrate.entities.get(id) else {
+        let Some((planter, planter_hot)) = substrate.entities.get_with_hot(id) else {
             return;
         };
         let Some(obj) = interner.object_type(planter.type_ref(), rules) else {
@@ -670,6 +619,8 @@ impl Simulation {
         );
         let snap = crate::sim::combat::build_attacker_snapshot(
             planter,
+            planter_hot.body_facing(),
+            planter_hot.mission(),
             TargetKind::Entity(building),
             None,
         );
@@ -678,6 +629,7 @@ impl Simulation {
         let rof = crate::sim::combat::world_fire::snapshot_get_rof(
             scenario_rng,
             &*substrate,
+            interner,
             houses,
             rules,
             &snap,
@@ -687,9 +639,52 @@ impl Simulation {
             burst_index,
         );
         let frame = session.binary_frame() as i32;
-        if let Some(planter) = substrate.entities.get_mut(id) {
-            planter.seldom.rearm_timer.start(frame, rof);
+        if let Some(rearm_timer) = substrate.entities.rearm_timer_mut(id) {
+            rearm_timer.start(frame, rof);
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn c4_stand_in_for_test(&mut self, id: u64, building: u64) {
+        let anchor = self
+            .substrate
+            .entities
+            .get(building)
+            .map(|building| (building.position.rx(), building.position.ry()))
+            .expect("C4 target building");
+        let now = self.session.binary_frame();
+        self.substrate
+            .mission_assign_exact(id, MissionId::from_known(MissionType::Sabotage), now)
+            .expect("planter mission");
+        let planter = self.substrate.entities.get_mut(id).expect("C4 planter");
+        {
+            let (rx, ry) = anchor;
+            planter.position.set_rx_for_test(rx);
+            planter.position.set_ry_for_test(ry);
+        }
+        planter
+            .navigation
+            .set_nav_com_for_test(Some(crate::sim::components::NavTargetRef::object(building)));
+        planter
+            .locomotor
+            .as_mut()
+            .expect("planter locomotor")
+            .set_walk_destination(Some(crate::sim::components::DriveCoord::cell(
+                anchor.0, anchor.1, 0,
+            )));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn infantry_per_cell_c4_for_test(
+        &mut self,
+        id: u64,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) -> Result<bool, FrameAdvanceError> {
+        Ok(self
+            .infantry_per_cell_c4(id, rules, registry, effects)?
+            .returns)
     }
 }
 

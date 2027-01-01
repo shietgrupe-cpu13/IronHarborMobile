@@ -75,6 +75,17 @@ impl ModelSlots {
             )
             .flat_map(|pair| [&mut pair.vxl, &mut pair.hva])
     }
+
+    fn references(&self) -> impl Iterator<Item = u32> + '_ {
+        [&self.main, &self.auxiliary, &self.barrel]
+            .into_iter()
+            .chain(
+                self.indexed
+                    .iter()
+                    .flat_map(|gun| [&gun.turret, &gun.barrel]),
+            )
+            .flat_map(|pair| [pair.vxl, pair.hva])
+    }
 }
 
 /// The fields already read when TechnoType71609C calls the shared loader.
@@ -479,7 +490,7 @@ impl VoxelModelPlan {
         slots.main = source.unwrap_or_default();
     }
 
-    pub(crate) fn validate(&self) -> bool {
+    pub fn validate(&self) -> bool {
         if self.conditions.first() != Some(&Condition::False)
             || self.conditions.get(1) != Some(&Condition::True)
             || self.references.first() != Some(&Reference::Null)
@@ -539,7 +550,7 @@ impl VoxelModelPlan {
     }
 
     /// Retain only current slot alternatives and their retirement predicates.
-    pub(crate) fn compact<'a>(&mut self, slots: impl Iterator<Item = &'a mut ModelSlots>) {
+    pub fn compact<'a>(&mut self, slots: impl Iterator<Item = &'a mut ModelSlots>) {
         let old = std::mem::take(self);
         let mut copies = PlanCopies::default();
         for slots in slots {
@@ -612,11 +623,67 @@ impl VoxelModelPlan {
         out
     }
     #[cfg(test)]
-    pub(crate) fn node_count(&self) -> usize {
+    pub fn node_count(&self) -> usize {
         self.conditions.len() + self.references.len() + self.allocations.len()
     }
 
-    pub(crate) fn requests(&self) -> impl Iterator<Item = &LibraryRequest> {
+    /// Every library request `slots` can resolve to or depend on: their
+    /// allocations in every alternative, and the presence, validity and
+    /// retirement conditions that choose among them. VERA-only, experimental
+    /// (`docs/en/picture-model-art.md`): asset binding leaves unopened the VXL and
+    /// HVA files only a declared `Model=` type would read.
+    pub(crate) fn slot_requests<'a>(
+        &self,
+        slots: impl IntoIterator<Item = &'a ModelSlots>,
+    ) -> BTreeSet<LibraryRequest> {
+        let mut seen_references = vec![false; self.references.len()];
+        let mut seen_conditions = vec![false; self.conditions.len()];
+        let mut references: Vec<u32> = slots.into_iter().flat_map(ModelSlots::references).collect();
+        let mut conditions: Vec<u32> = Vec::new();
+        let mut out = BTreeSet::new();
+        loop {
+            if let Some(id) = references.pop() {
+                let Some(seen) = seen_references.get_mut(id as usize) else {
+                    continue;
+                };
+                if std::mem::replace(seen, true) {
+                    continue;
+                }
+                match &self.references[id as usize] {
+                    Reference::Null => {}
+                    Reference::Allocation(allocation) => {
+                        if let Some(allocation) = self.allocations.get(*allocation as usize) {
+                            out.insert(allocation.request.clone());
+                            conditions.push(allocation.retired);
+                        }
+                    }
+                    Reference::Select(condition, yes, no) => {
+                        conditions.push(*condition);
+                        references.extend([*yes, *no]);
+                    }
+                }
+            } else if let Some(id) = conditions.pop() {
+                let Some(seen) = seen_conditions.get_mut(id as usize) else {
+                    continue;
+                };
+                if std::mem::replace(seen, true) {
+                    continue;
+                }
+                match &self.conditions[id as usize] {
+                    Condition::False | Condition::True => {}
+                    Condition::Present(request) | Condition::Valid(request) => {
+                        out.insert(request.clone());
+                    }
+                    Condition::Not(a) => conditions.push(*a),
+                    Condition::And(a, b) | Condition::Or(a, b) => conditions.extend([*a, *b]),
+                }
+            } else {
+                return out;
+            }
+        }
+    }
+
+    pub fn requests(&self) -> impl Iterator<Item = &LibraryRequest> {
         self.allocations
             .iter()
             .map(|allocation| &allocation.request)
@@ -630,7 +697,7 @@ impl VoxelModelPlan {
             )
     }
 
-    pub(crate) fn resolve<'a>(
+    pub fn resolve<'a>(
         &'a self,
         mut probe: impl FnMut(&LibraryRequest, bool) -> bool,
     ) -> ResolvedPlan<'a> {
@@ -664,7 +731,7 @@ pub(crate) struct ResolvedPlan<'a> {
     conditions: Vec<bool>,
 }
 impl ResolvedPlan<'_> {
-    pub(crate) fn library(&self, mut reference: u32) -> Option<&LibraryRequest> {
+    pub fn library(&self, mut reference: u32) -> Option<&LibraryRequest> {
         loop {
             match self.plan.references[reference as usize] {
                 Reference::Null => return None,

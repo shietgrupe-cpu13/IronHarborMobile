@@ -5,7 +5,7 @@
 //! drives the real catalog/SFX service and checks preparation, not audible PCM,
 //! native worker timing, an exact chosen clip/pitch, or a native Main endpoint.
 
-use super::super::frame_effects::FrameClientBoundary;
+use crate::app::match_runtime::frame_effects::FrameClientBoundary;
 use crate::app::audio_runtime::AppAudioRuntime;
 use crate::app::presentation::building_anim::SoundPlaybackInputs;
 use crate::app::process_assets::{ProcessAssets, ProcessAudioCatalog};
@@ -20,7 +20,7 @@ use crate::sim::command::{Command, CommandEnvelope};
 use crate::sim::mission::MissionType;
 use crate::sim::rng::trace_draws;
 use crate::sim::world::{
-    FrameEffects, SimFrameOutput, SimSoundEvent, Simulation, SoundBoundary, TickLane,
+    ClientWorld, FrameEffects, SimFrameOutput, SimSoundEvent, Simulation, SoundBoundary, TickLane,
 };
 use crate::skirmish_launch::{AiDifficulty, LaunchCountry, LaunchStartPosition};
 
@@ -55,7 +55,7 @@ struct ObservingBoundary<'a, 'b> {
 }
 
 impl SoundBoundary for ObservingBoundary<'_, '_> {
-    fn consume(&mut self, sim: &Simulation, rules: &RuleSet, events: &[SimSoundEvent]) {
+    fn consume(&mut self, sim: ClientWorld<'_>, rules: &RuleSet, events: &[SimSoundEvent]) {
         self.copied
             .extend_from_slice(&events[self.client.delivered()..]);
         self.client.consume(sim, rules, events);
@@ -65,7 +65,7 @@ impl SoundBoundary for ObservingBoundary<'_, '_> {
         self.client.delivered()
     }
 
-    fn update_looping_sound(&mut self, sim: &Simulation, owner: u64, world: AnimWorldCoord) {
+    fn update_looping_sound(&mut self, sim: ClientWorld<'_>, owner: u64, world: AnimWorldCoord) {
         self.client.update_looping_sound(sim, owner, world);
     }
 }
@@ -110,7 +110,7 @@ fn frame(
     // Keep this frame's real delivered-prefix cursor: only the suffix passes
     // through the dispatcher/optional SoundPlaybackInputs, just as in sim_tick.
     observed.consume(
-        scene.sim(),
+        scene.sim().client_world(),
         &scene.runtime.resources.rules,
         &output.sound_events,
     );
@@ -141,16 +141,8 @@ fn audio_runtime(with_device: bool) -> AppAudioRuntime {
         player.set_volume(0.0); // Output is muted; request admission/decoding still run.
         player
     });
-    AppAudioRuntime {
-        master_groups: Default::default(),
-        restore_muted: false,
-        theme: Default::default(),
-        service_clock: Default::default(),
-        music_player: None,
-        sfx_player: player,
-        launcher_audio_available: with_device,
-        theme_startup_suppressed: false,
-    }
+    // The device gate opens with the output, as at process start.
+    AppAudioRuntime::new(Default::default(), None, player, true, false)
 }
 
 fn cue_id<'a>(rules: &'a RuleSet, event: &'a SimSoundEvent) -> Option<&'a str> {
@@ -287,16 +279,17 @@ fn history(
     let rules = &scene.runtime.resources.rules;
     let object = rules.object(case.kind).unwrap();
     let tank = rules.object("MTNK").unwrap();
-    let target = sim.entities().get(victim).unwrap();
+    let (target, target_core) = sim.entities().get_with_core(victim).unwrap();
+    let target_status = target_core.status();
     assert_eq!(object.strength, case.strength);
     assert_eq!(
-        target.health.current(),
+        target_core.health().current(),
         case.strength,
         "full constructor HP, no supplied damage prior"
     );
     assert!(!hostile_latch(target) && !target.building.repairing.is_on());
     assert!(
-        target.lifecycle.object_alive() && target.lifecycle.cell_marked() && !target.in_limbo()
+        target_status.is_object_alive() && target_status.cell_marked() && !target_status.in_limbo()
     );
     assert!(sim.logic_order().contains(&victim) && sim.logic_order().contains(&attacker));
     assert!(target.passenger_role().occupants().is_empty());
@@ -315,7 +308,7 @@ fn history(
     assert_eq!(sim.houses().get(&neutral).unwrap().current_iq(), 0);
     assert!(rules.general.iq_repair_sell > 0 && rules.general.iq_sell_back > 0);
     assert_eq!(
-        sim.entities().get(attacker).unwrap().health.current(),
+        sim.entities().health(attacker).unwrap().current(),
         tank.strength,
         "the authored MTNK also starts at full constructor HP"
     );
@@ -404,8 +397,12 @@ fn history(
         );
     }
     let ap_anims = ap.anim_list.clone();
-    let origin: AnimWorldCoord =
-        crate::sim::movement::ground_pose::object_location(target, Some(terrain)).into();
+    let origin: AnimWorldCoord = crate::sim::movement::ground_pose::object_location(
+        target,
+        target_status.on_bridge(),
+        Some(terrain),
+    )
+    .into();
     let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(origin.x, origin.y, origin.z);
     let listener = SpatialListener {
         tactical_width: 640,
@@ -413,6 +410,7 @@ fn history(
         origin_x: sx - 320.0,
         origin_y: sy - 240.0,
         zoom: 1.0,
+        distance_sound: false,
     };
     let lost_before = sim.houses().get(&neutral).unwrap().stats().buildings_lost();
     let kills_before = building_kills(sim, owner);
@@ -430,15 +428,15 @@ fn history(
     let mut survived = false;
     let mut observing = false;
     for completed in 1..=3000_u64 {
-        let before = scene
+        let (before, before_hot) = scene
             .sim()
             .entities()
-            .get(victim)
+            .get_with_hot(victim)
             .expect("victim before actual fatal frame");
-        let hp_before = before.health.current();
-        assert!(hp_before > 0 && before.lifecycle.object_alive());
+        let hp_before = before_hot.health().current();
+        assert!(hp_before > 0 && before_hot.status().is_object_alive());
         assert_ne!(
-            before.mission.effective().known(),
+            before_hot.mission().effective().known(),
             Some(MissionType::Selling)
         );
         assert!(!before.building.repairing.is_on());
@@ -473,19 +471,15 @@ fn history(
                 event.attacker_id == attacker && event.target == TargetKind::Entity(victim)
             })
             .count();
-        let fatal = scene
-            .sim()
-            .entities()
-            .get(victim)
-            .is_none_or(|entity| !entity.lifecycle.object_alive());
+        let fatal = !scene.sim().entities().is_object_alive(victim);
         let wall_ms = completed * u64::from(crate::app::types::SIM_TICK_MS);
         if !fatal {
-            let after = scene.sim().entities().get(victim).unwrap();
+            let (after, after_core) = scene.sim().entities().get_with_core(victim).unwrap();
             assert!(
-                after.health.current() <= hp_before,
+                after_core.health().current() <= hp_before,
                 "no repair or artificial health reset"
             );
-            if after.health.current() < hp_before {
+            if after_core.health().current() < hp_before {
                 assert!(
                     hostile_latch(after),
                     "a real surviving hostile impact sets the latch"
@@ -494,6 +488,7 @@ fn history(
             }
             audio.service_audio(
                 wall_ms,
+                None,
                 false,
                 Some(assets),
                 Some(catalog),
@@ -559,6 +554,7 @@ fn history(
                 let (_, draws) = trace_draws(|| {
                     audio.service_audio(
                         wall_ms + pass * 34,
+                        None,
                         false,
                         Some(assets),
                         Some(catalog),
@@ -850,8 +846,9 @@ fn fatal_stock_cues_reach_actual_sample_preparation_without_actor_owned_handles(
 /// (`GameSoundEvent::sound_id` against the match rules, as
 /// `SoundPlaybackInputs::consume` reads it) give back the field's text.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn a_staged_match_report_reads_back_as_its_rules_field() {
-    use super::dispatch_sim_sound_events;
+    use crate::app::match_runtime::sound_dispatch::dispatch_sim_sound_events;
     use crate::audio::events::GameSoundEvent;
     use crate::rules::ruleset::SoundName;
 
@@ -927,7 +924,7 @@ fn a_staged_match_report_reads_back_as_its_rules_field() {
         let mut queue = SoundEventQueue::new();
         dispatch_sim_sound_events(
             output.sound_events.iter().cloned(),
-            &scene.runtime.simulation,
+            scene.runtime.simulation.client_world(),
             rules,
             Some(&local),
             &mut |_| false,

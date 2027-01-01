@@ -91,6 +91,8 @@ pub struct SavedSeed {
     pub description: super::SeedDescription,
     /// Windows FILETIME ticks (100 ns since 1601), from the enumeration record.
     pub last_write_time: u64,
+    pub dimensions: Option<[u16; 2]>,
+    pub players: i32,
 }
 
 impl SavedSeed {
@@ -130,7 +132,28 @@ fn list_folder(dir: &Path, folder: SeedFolder) -> Vec<SavedSeed> {
                 .map_or(crate::rules::ini_parser::IniSection::empty(), |ini| {
                     ini.section_or_empty("RandomMap")
                 });
+            let players = section.read_int("NumPlayers", 0);
+            let dimensions = ini.as_ref().and_then(|_| {
+                let options = RmgOptions {
+                    num_players: players,
+                    width: section.read_int("Width", -1),
+                    height: section.read_int("Height", -1),
+                    map_type: section.read_int("MapType", -1),
+                    ..Default::default()
+                };
+                if !(2..=super::MAX_PLAYERS).contains(&players)
+                    || !(0..=super::MAX_SIZE_OPTION).contains(&options.width)
+                    || !(0..=super::MAX_SIZE_OPTION).contains(&options.height)
+                    || options.map_type < 0
+                {
+                    return None;
+                }
+                let (w, h) = super::MapGeometry::from_options(&options).map_size();
+                Some([w as u16, h as u16])
+            });
             Some(SavedSeed {
+                players,
+                dimensions,
                 // Read using the full enumeration name; actions use the bounded
                 // copy at 0x00597E96, even if the boundary splits an ANSI character.
                 file_name: SavedSeedFile {
@@ -287,10 +310,8 @@ pub fn allocate_seed_file_name(
 
 /// Read a saved seed's options.
 ///
-/// MapSeedClass load slot 0x00597A30 overlays the current record: missing keys
-/// retain the player's working values. The setup caller at 0x005969B1 then
-/// synchronizes controls through 0x00596E50, which normalizes the record.
-/// See RANDOM_MAP_SAVED_SEED_SLOTS_GHIDRA_REPORT.md sections 3.5 and 3.6.
+/// Missing ordinary settings keep the current values. The neutral sliders
+/// are omitted when off, so loading a seed restores those to zero instead.
 #[cfg(any(test, feature = "test-support"))]
 pub fn load_saved_seed(
     path: &Path,
@@ -352,128 +373,6 @@ mod tests {
     }
 
     #[test]
-    fn disk_load_uses_native_description_results_without_changing_numeric_defaults() {
-        let path = std::env::temp_dir().join(format!(
-            "vera20k-seed-description-{}-{}.sed",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let current = RmgOptions {
-            seed: 23,
-            width: 2,
-            description: "Prior map".into(),
-            ..RmgOptions::default()
-        };
-        for (encoded, expected) in [
-            (None, "Zufallskarte"),
-            (Some(""), "Zufallskarte"),
-            (Some("   "), "Zufallskarte"),
-            (Some(",,,"), ""),
-            (Some("z"), "\u{b573}"),
-            (Some("41,z,42,"), "AAB"),
-            (Some("41,0,42,"), "A"),
-            (Some("0x41,+42,"), "AB"),
-        ] {
-            let mut ini = "[RandomMap]\nSeed=42\n".to_owned();
-            if let Some(encoded) = encoded {
-                ini.push_str(&format!("Description={encoded}\n"));
-            }
-            std::fs::write(&path, &ini).unwrap();
-            let loaded = load_saved_seed(&path, &current, "Zufallskarte", false).unwrap();
-            assert_eq!(loaded.description, expected, "{encoded:?}");
-            assert_eq!(loaded.seed, 42);
-            assert_eq!(loaded.width, current.width);
-            // The other production consumer, loading/init.rs, parses a seed
-            // and applies it to constructor defaults directly. Its current
-            // empty Description fallback is preserved by this increment.
-            let mut direct = RmgOptions::default();
-            direct.apply_sed(&crate::rules::ini_parser::IniFile::from_str(&ini), false);
-            direct.normalize();
-            let direct_expected = if expected == "Zufallskarte" {
-                ""
-            } else {
-                expected
-            };
-            assert_eq!(direct.description, direct_expected, "direct {encoded:?}");
-            assert_eq!(direct.seed, 42);
-        }
-        assert_eq!(current.description, "Prior map");
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn partial_seed_preserves_current_integers_and_uses_localized_description_default() {
-        let path = std::env::temp_dir().join(format!(
-            "vera20k-partial-seed-{}-{}.sed",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(
-            &path,
-            b"[RandomMap]\nSeed=4660\nWaterAmount=73\nNumPlayers=99\n",
-        )
-        .unwrap();
-        let current = RmgOptions {
-            theater: 1,
-            map_type: 3,
-            resources: 2,
-            ruggedness: 67,
-            time: 3,
-            water_amount: 31,
-            num_players: 6,
-            tiberium: 47,
-            tiberium_layout: 19,
-            vegetation: 29,
-            urban_presence: 13,
-            urban_enabled: false,
-            fair_starts: false,
-            extras: Default::default(),
-            width: 2,
-            height: 1,
-            accessibility: 89,
-            region_size: 83,
-            seed: 42,
-            description: "Prior map".into(),
-            urban_areas: true,
-            tech_building_amount: 0,
-            derelict_amount: 0,
-            damage_amount: 0,
-            civilian_amount: 0,
-            animal_amount: 0,
-            wild_amount: 0,
-        };
-        let loaded = load_saved_seed(&path, &current, "Localized random map", true).unwrap();
-        let expected = RmgOptions {
-            seed: 4660,
-            water_amount: 73,
-            num_players: 99,
-            description: "Localized random map".into(),
-            ..current.clone()
-        };
-        assert_eq!(loaded, expected);
-        // Description has its own comma-hex reader/default contract.
-        std::fs::write(&path, b"[RandomMap]\nDescription=53,61,76,65,64,\n").unwrap();
-        assert_eq!(
-            load_saved_seed(&path, &current, "fallback", true)
-                .unwrap()
-                .description,
-            "Saved"
-        );
-        std::fs::remove_file(&path).unwrap();
-        assert!(load_saved_seed(&path, &current, "fallback", true).is_err());
-        assert_eq!(
-            current.seed, 42,
-            "loading never mutates the supplied record"
-        );
-    }
-
-    #[test]
     fn reserved_names_are_matched_regardless_of_case() {
         for name in ["RandMap.Sed", "RANDMAP.SED", "randmap.sed", "LastMap.sed"] {
             assert!(is_reserved_seed_name(name), "{name} is reserved");
@@ -516,6 +415,9 @@ mod tests {
         let listed = list_saved_seeds(&dir);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].description, "Desert Duel");
+        assert_eq!(listed[0].players, 6);
+        let (w, h) = super::super::MapGeometry::from_options(&options).map_size();
+        assert_eq!(listed[0].dimensions, Some([w as u16, h as u16]));
 
         let loaded =
             load_saved_seed(&path, &RmgOptions::default(), "Random Map", false).expect("load");
@@ -530,6 +432,68 @@ mod tests {
             "delete removes the entry"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chooser_and_editor_load_the_same_neutral_sliders() {
+        let maps = crate::util::test_fixture::TestDirectory::new("saved-neutral-sliders");
+        let editor = RmgOptions {
+            seed: 5,
+            tech_building_amount: 13,
+            derelict_amount: 100,
+            damage_amount: 31,
+            civilian_amount: 47,
+            animal_amount: 57,
+            wild_amount: 83,
+            ..Default::default()
+        };
+        let plain = RmgOptions {
+            seed: 251,
+            num_players: 4,
+            tiberium: 35,
+            description: "Four corners".into(),
+            ..Default::default()
+        };
+        let mixed = RmgOptions {
+            tech_building_amount: 80,
+            damage_amount: 60,
+            animal_amount: 10,
+            ..plain.clone()
+        };
+        let file = SavedSeedFile::in_random_maps("SAVE0010.SED".into());
+        for (saved, action) in [(&plain, SeedWrite::New), (&mixed, SeedWrite::Overwrite)] {
+            write_browser_seed(maps.path(), &file, saved, false, action).unwrap();
+            for current in [&RmgOptions::default(), &editor] {
+                let loaded = read_browser_seed(maps.path(), &file, current, "", false).unwrap();
+                assert_eq!(&loaded, saved);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_seeds_keep_ordinary_defaults_but_clear_omitted_neutral_sliders() {
+        let current = RmgOptions {
+            width: 3,
+            vegetation: 44,
+            urban_areas: true,
+            derelict_amount: 100,
+            wild_amount: 50,
+            ..Default::default()
+        };
+        let legacy =
+            options_from_bytes(b"[RandomMap]\nSeed=0\n", &current, "Legacy", true).unwrap();
+        assert_eq!((legacy.derelict_amount, legacy.wild_amount), (0, 0));
+        assert_eq!((legacy.width, legacy.vegetation), (3, 44));
+        assert!(legacy.urban_areas);
+
+        let bytes = b"[RandomMap]\nSeed=0\nVeraDerelicts=0\nVeraAnimals=150\n";
+        let loaded = options_from_bytes(bytes, &current, "Earlier map", true).unwrap();
+        assert_eq!((loaded.width, loaded.vegetation), (3, 44));
+        assert!(loaded.urban_areas);
+        assert_eq!(loaded.description, "Earlier map");
+        assert_eq!(loaded.derelict_amount, 0);
+        assert_eq!(loaded.animal_amount, 100);
+        assert_eq!(loaded.wild_amount, 0);
     }
 
     #[test]

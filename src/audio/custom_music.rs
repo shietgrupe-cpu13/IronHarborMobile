@@ -24,7 +24,7 @@ use crate::rules::theme_ini::ThemeEntry;
 /// Internal marker on a custom track's `Sound` stem. The character cannot
 /// occur in a retail INI value, so a player file named like a retail song
 /// never shadows that song when both are in the append playlist.
-pub(crate) const CUSTOM_STEM_PREFIX: &str = "\u{1}vera:";
+pub const CUSTOM_STEM_PREFIX: &str = "\u{1}vera:";
 
 /// One loadable music file found in `musics/`.
 #[derive(Clone)]
@@ -44,7 +44,7 @@ enum TrackSource {
 
 /// The indexed, immutable set of player-supplied tracks for one process.
 #[derive(Clone)]
-pub(crate) struct CustomMusicLibrary {
+pub struct CustomMusicLibrary {
     exclusive: bool,
     tracks: Vec<CustomTrack>,
 }
@@ -61,16 +61,20 @@ impl std::fmt::Debug for CustomMusicLibrary {
 
 impl CustomMusicLibrary {
     /// `ExclusiveMode=yes`: only these tracks feed the in-match random draw.
-    pub(crate) fn exclusive(&self) -> bool {
+    pub fn exclusive(&self) -> bool {
         self.exclusive
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.tracks.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
     /// Catalog-style entry for a virtual index past the retail catalog.
-    pub(crate) fn entry(&self, index: usize) -> Option<&ThemeEntry> {
+    pub fn entry(&self, index: usize) -> Option<&ThemeEntry> {
         self.tracks.get(index).map(|track| &track.entry)
     }
 
@@ -118,12 +122,12 @@ impl CustomMusicLibrary {
     }
 }
 
-/// Read `musics/music.ini` and index every loadable WAV/AUD file.
+/// Read `musics/music.ini` and index every loadable WAV/AUD/Opus file.
 ///
 /// Returns `None` when the config is absent, `enable` is off, no file is
 /// loadable, or the browser VFS has nothing indexed. Any such failure keeps
 /// the retail playlist in force.
-pub(crate) fn load(dir: &Path) -> Option<Arc<CustomMusicLibrary>> {
+pub fn load(dir: &Path) -> Option<Arc<CustomMusicLibrary>> {
     let config = crate::util::file_system::read_to_string(dir.join("music.ini")).ok()?;
     let ini = IniFile::from_str(&config);
     if !read_switch(&ini, "enable", false) {
@@ -135,14 +139,14 @@ pub(crate) fn load(dir: &Path) -> Option<Arc<CustomMusicLibrary>> {
     let listing = crate::util::file_system::read_dir(dir).ok()?;
     for entry in listing.flatten() {
         let path = entry.path();
-        let Some(stem) = music_stem(&path) else {
+        let Some((stem, opus)) = music_stem(&path) else {
             continue;
         };
         let Ok(data) = crate::util::file_system::read(&path) else {
             continue;
         };
         let bytes: SharedBytes = Arc::<[u8]>::from(data).into();
-        if !crate::audio::theme::track_bytes_loadable(&bytes) {
+        let Some(seconds) = crate::audio::theme::custom_track_duration(&bytes, opus) else {
             continue;
         }
         found.push((stem, TrackSource::Indexed(bytes)));
@@ -218,7 +222,7 @@ fn build_library(
                 side_name: None,
                 available: true,
             },
-        })
+        )
         .collect();
     Some(Arc::new(CustomMusicLibrary { exclusive, tracks }))
 }
@@ -238,14 +242,16 @@ fn read_switch(ini: &IniFile, key: &str, default: bool) -> bool {
     default
 }
 
-/// `.wav` and `.aud` are the two encodings the engine already decodes.
-fn music_stem(path: &Path) -> Option<String> {
+/// `.wav` and `.aud`, the engine's own encodings, and VERA's `.opus` (Ogg
+/// Opus, decoded by `assets::opus_file`); the flag says which kind.
+fn music_stem(path: &Path) -> Option<(String, bool)> {
     let extension = path.extension()?.to_str()?;
-    if !extension.eq_ignore_ascii_case("wav") && !extension.eq_ignore_ascii_case("aud") {
+    let opus = extension.eq_ignore_ascii_case("opus");
+    if !opus && !extension.eq_ignore_ascii_case("wav") && !extension.eq_ignore_ascii_case("aud") {
         return None;
     }
     let stem = path.file_stem()?.to_str()?;
-    (!stem.is_empty()).then(|| stem.to_string())
+    (!stem.is_empty()).then(|| (stem.to_string(), opus))
 }
 
 #[cfg(all(test, tests_audio))]
@@ -286,14 +292,16 @@ mod tests {
 
     #[test]
     fn music_stem_accepts_engine_formats_only() {
-        assert_eq!(music_stem(Path::new("Rock.WAV")).as_deref(), Some("Rock"));
-        assert_eq!(music_stem(Path::new("Theme.aud")).as_deref(), Some("Theme"));
+        let stem = |name: &str| music_stem(Path::new(name));
+        assert_eq!(stem("Rock.WAV"), Some(("Rock".to_string(), false)));
+        assert_eq!(stem("Theme.aud"), Some(("Theme".to_string(), false)));
+        assert_eq!(stem("Calm.Opus"), Some(("Calm".to_string(), true)));
         assert_eq!(music_stem(Path::new("notes.mp3")), None);
         assert_eq!(music_stem(Path::new("noextension")), None);
     }
 
     fn pcm_wav() -> Vec<u8> {
-        let samples: Vec<i16> = (0..512).map(|i| (i % 64) as i16).collect();
+        let samples: Vec<i16> = (0..22_050).map(|i| (i % 64) as i16).collect();
         let mut file = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0".to_vec();
         file.extend(1u16.to_le_bytes()); // PCM
         file.extend(1u16.to_le_bytes()); // mono

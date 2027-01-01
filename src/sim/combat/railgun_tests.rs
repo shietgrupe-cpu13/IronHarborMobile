@@ -8,6 +8,8 @@ use crate::sim::command::Command;
 use crate::sim::projectile::ProjectileCoord;
 use crate::sim::vision::FogState;
 use crate::sim::world::FrameEffects;
+use crate::sim::world::intern_rule_type_ids;
+use crate::sim::world::path_grid_snapshot;
 use crate::util::fixed_math::SimFixed;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -47,7 +49,7 @@ fn a_railgun_shot_strikes_the_line_and_holds_its_particle_system() {
     sim.fog = FogState::new(32, 32);
     let owner = sim.interner.intern("Americans");
     sim.session.set_current_house_for_test(Some(owner));
-    sim.intern_rule_type_ids(rules);
+    intern_rule_type_ids(&mut sim.interner, rules);
     sim.resolve_type_handles(rules);
     let source = sim
         .spawn_object("MTNK", "Americans", 16, 16, 64, rules)
@@ -71,9 +73,9 @@ fn a_railgun_shot_strikes_the_line_and_holds_its_particle_system() {
         Some(rules),
     ));
     let health = |sim: &crate::sim::world::Simulation, id| {
-        sim.substrate.entities.get(id).unwrap().health.current()
+        sim.substrate.entities.health(id).unwrap().current()
     };
-    let grid = sim.path_grid_snapshot().unwrap();
+    let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
     let fired = (0..64).find(|_| {
         sim.advance_tick(&[], Some(rules), Some(&grid), None, 67);
         sim.fire_events
@@ -103,7 +105,14 @@ fn a_railgun_shot_strikes_the_line_and_holds_its_particle_system() {
         rules.particle_system_type(held.type_id()).behaves_like,
         ParticleSystemBehavesLike::Railgun
     );
-    let aim = super::world_fire::object_get_coords(&sim, target).unwrap();
+    let aim = super::world_fire::object_get_coords(
+        &sim.substrate.entities,
+        &sim.substrate.voxel_anims,
+        &sim.terrain_objects,
+        sim.map.resolved_terrain.as_ref(),
+        target,
+    )
+    .unwrap();
     assert_eq!(held.target_coords().to_array(), [aim.x, aim.y, aim.z]);
 
     // The link holds while particles live (MaxEC 70 plus up to 9), so no
@@ -139,6 +148,7 @@ fn a_railgun_shot_strikes_the_line_and_holds_its_particle_system() {
 /// carries AmbientDamage, distance 0, the weapon's Warhead, the firer and no
 /// House, as `line_damage` passes them.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn railgun_line_damage_matches_native_hits_and_ground_stop() {
     let Some(patched) = railgun_rules() else {
         return;
@@ -159,7 +169,7 @@ fn railgun_line_damage_matches_native_hits_and_ground_stop() {
             rules.combat_damage.railgun_damage_radius
         );
         let mut sim = crate::sim::arena_fixture::rival_arena_with_size(rules, 1, 64);
-        sim.intern_rule_type_ids(rules);
+        intern_rule_type_ids(&mut sim.interner, rules);
         sim.resolve_type_handles(rules);
         let source = xyz(&case["source"]);
         // Native's firer is in no cell list; the source is passed explicitly.
@@ -181,8 +191,12 @@ fn railgun_line_damage_matches_native_hits_and_ground_stop() {
                 );
                 entity.set_owner_for_test(sim.interner.intern("Russians"));
                 entity.set_type_ref_for_test(sim.interner.intern("MTNK"));
-                entity.health.set_for_test(300);
                 sim.substrate.entities.insert(entity);
+                sim.substrate
+                    .entities
+                    .health_mut_for_test(id)
+                    .unwrap()
+                    .set_for_test(300);
                 id
             } else {
                 sim.spawn_object("MTNK", "Russians", rx, ry, 0, rules)
@@ -201,7 +215,7 @@ fn railgun_line_damage_matches_native_hits_and_ground_stop() {
             .map(|(name, &id)| {
                 (
                     name.clone(),
-                    sim.substrate.entities.get(id).unwrap().health.current(),
+                    sim.substrate.entities.health(id).unwrap().current(),
                 )
             })
             .collect();
@@ -231,7 +245,7 @@ fn railgun_line_damage_matches_native_hits_and_ground_stop() {
         let mut struck: Vec<_> = ids
             .iter()
             .filter(|(name, id)| {
-                sim.substrate.entities.get(**id).unwrap().health.current() == health[*name] - 150
+                sim.substrate.entities.health(**id).unwrap().current() == health[*name] - 150
             })
             .map(|(name, _)| name.as_str())
             .collect();
@@ -266,6 +280,7 @@ fn railgun_line_damage_matches_native_hits_and_ground_stop() {
 /// and builds its system without linking +0x314, so the next shot follows
 /// its ROF instead of waiting for the particles.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn a_detached_railgun_never_holds_its_particle_system() {
     let _ares = crate::rules::ares_switch::read_ares_way(true);
     let Some(patched) =
@@ -283,7 +298,7 @@ fn a_detached_railgun_never_holds_its_particle_system() {
     sim.fog = FogState::new(32, 32);
     let owner = sim.interner.intern("Americans");
     sim.session.set_current_house_for_test(Some(owner));
-    sim.intern_rule_type_ids(rules);
+    intern_rule_type_ids(&mut sim.interner, rules);
     sim.resolve_type_handles(rules);
     let source = sim
         .spawn_object("MTNK", "Americans", 16, 16, 64, rules)
@@ -300,7 +315,7 @@ fn a_detached_railgun_never_holds_its_particle_system() {
         },
         Some(rules),
     ));
-    let grid = sim.path_grid_snapshot().unwrap();
+    let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
     let mut shots = 0;
     for _ in 0..64 {
         sim.fire_events.clear_for_test();
@@ -319,5 +334,106 @@ fn a_detached_railgun_never_holds_its_particle_system() {
     assert!(
         shots >= 2,
         "only {shots} detached railgun shots in 64 ticks"
+    );
+}
+
+/// Phobos `AmbientDamage.Warhead`/`AmbientDamage.IgnoreTarget` on the railgun
+/// line: hooks `0x70C862`/`0x70CA8B`/`0x70CBDA`. `AmbientDamage.Warhead=`
+/// replaces `Warhead=` on every line hit (HE is 35% against the MCV's heavy
+/// armour instead of RailShot2's 100%); `AmbientDamage.IgnoreTarget=yes`
+/// keeps the line off the weapon's main target; `[General] Phobos=no` keeps
+/// both keys dormant.
+#[test]
+fn phobos_railgun_ambient_warhead_and_ignore_target() {
+    let hit_health = |general: &str, weapon_extra: &str| -> Option<(i32, i32)> {
+        let patch = IniFile::from_str(&format!(
+            "{general}[MTNK]\nPrimary=LtRail\n\
+             [LtRail]\nDamage=0\nAmbientDamage=150\nROF=60\nRange=6\n\
+             Projectile=InvisibleLow\nSpeed=100\nWarhead=RailShot2\nAnim=GUNFIRE\n\
+             IsRailgun=true\nAttachedParticleSystem=SmallRailgunSys\nReport=BIGGGUN1\n{weapon_extra}"
+        ));
+        let patched = crate::rules::retail_ini_fixture::retail_battle_rules_with_map_patch(&patch)?;
+        let rules = &patched.rules;
+        let mut sim = crate::sim::arena_fixture::rival_arena(rules, 0x7A11_6A00);
+        sim.fog = FogState::new(32, 32);
+        let owner = sim.interner.intern("Americans");
+        sim.session.set_current_house_for_test(Some(owner));
+        intern_rule_type_ids(&mut sim.interner, rules);
+        sim.resolve_type_handles(rules);
+        let source = sim
+            .spawn_object("MTNK", "Americans", 16, 16, 64, rules)
+            .unwrap();
+        let target = sim
+            .spawn_object("SMCV", "Russians", 20, 16, 192, rules)
+            .unwrap();
+        let on_line = sim
+            .spawn_object("SMCV", "Russians", 18, 16, 192, rules)
+            .unwrap();
+        sim.fog.mark_visible_for_owner(owner, 20, 16);
+        assert!(sim.apply_command(
+            "Americans",
+            &Command::Attack {
+                attacker_id: source,
+                target_id: target
+            },
+            Some(rules),
+        ));
+        let grid = path_grid_snapshot(&sim.map.path_grid).unwrap();
+        let fired = (0..64).find(|_| {
+            sim.advance_tick(&[], Some(rules), Some(&grid), None, 67);
+            sim.fire_events
+                .iter()
+                .any(|shot| shot.attacker_id == source)
+        });
+        assert!(fired.is_some(), "the railgun Grizzly did not fire");
+        let health = |id| sim.substrate.entities.health(id).unwrap().current();
+        Some((health(target), health(on_line)))
+    };
+
+    let Some((target, line)) = hit_health("", "") else {
+        return;
+    };
+    assert_eq!((target, line), (850, 850), "stock RailShot2 on every hit");
+
+    let Some((target, line)) = hit_health("[General]\nPhobos=yes\n", "AmbientDamage.Warhead=HE\n")
+    else {
+        return;
+    };
+    assert!(
+        (1..150).contains(&(1000 - target)) && target == line,
+        "AmbientDamage.Warhead=HE replaced RailShot2 equally: target {target}, line {line}"
+    );
+
+    let Some((target, line)) = hit_health("", "AmbientDamage.IgnoreTarget=yes\n") else {
+        return;
+    };
+    assert_eq!(
+        (target, line),
+        (1000, 850),
+        "IgnoreTarget skips the main target and keeps the rest of the line"
+    );
+
+    let Some((target, line)) = hit_health(
+        "[General]\nPhobos=yes\n",
+        "AmbientDamage.Warhead=HE\nAmbientDamage.IgnoreTarget=yes\n",
+    ) else {
+        return;
+    };
+    assert_eq!(target, 1000, "the ignored target takes no ambient damage");
+    assert!(
+        (1..150).contains(&(1000 - line)),
+        "the rest of the line still takes the HE-scaled hit: {line}"
+    );
+
+    let Some((target, line)) = hit_health(
+        "[General]\nPhobos=no\n",
+        "AmbientDamage.Warhead=HE\nAmbientDamage.IgnoreTarget=yes\n",
+    ) else {
+        return;
+    };
+    assert_eq!(
+        (target, line),
+        (850, 850),
+        "[General] Phobos=no keeps both keys dormant"
     );
 }

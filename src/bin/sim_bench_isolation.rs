@@ -25,13 +25,12 @@ pub(super) fn run(args: &Args) -> Result<(), String> {
     let assets = AssetManager::new(&args.ra2_dir, MediaArchiveMode::STOCK_DIGITAL)
         .map_err(|error| error.to_string())?;
     let audio = vera20k_core::rules::audio_sources::AudioDefinitions::select(&assets);
-    let (_, _, mut owner) = vera20k_core::rules::retail_sources::load_startup_rules(
+    let mut owner = vera20k_core::rules::retail_sources::load_startup_rules(
         &assets,
         std::sync::Arc::clone(audio.sounds()),
         std::sync::Arc::clone(audio.eva()),
     )
-    .ok_or("retail startup Rules unavailable")?
-    .into_parts();
+    .ok_or("retail startup Rules unavailable")?;
     let mut history = Vec::new();
     for map in &args.prior_maps {
         let mut scene = load(
@@ -124,6 +123,7 @@ fn load(
     scene.runtime.simulation.batch_path_searches();
     scene.runtime.simulation.batch_target_scans();
     scene.runtime.simulation.present_effect_anims();
+    scene.runtime.simulation.separate_turn_streams(true);
     Ok(scene)
 }
 
@@ -175,13 +175,13 @@ fn exercise(scene: &mut HeadlessScenario, ticks: u64, tick_ms: u32) -> Result<Va
             .map_err(|error| format!("frame {frame}: {error}"))?;
         frames.push(json!([frame, scene.sim().state_hash(), checksum]));
     }
-    let actor = scene
+    let (actor, actor_hot) = scene
         .sim()
         .entities()
-        .get(id)
+        .get_with_hot(id)
         .ok_or("fixture MTNK disappeared")?;
     Ok(
         json!({"commands":commands,"frames":frames,"final":snapshot(scene),
-        "actor":{"id":id,"origin":origin,"position":actor.position,"mission":actor.mission.current().raw()}}),
+        "actor":{"id":id,"origin":origin,"position":actor.position,"mission":actor_hot.mission().current().raw()}}),
     )
 }

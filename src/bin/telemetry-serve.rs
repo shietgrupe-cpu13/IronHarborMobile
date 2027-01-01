@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors.
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
+
 //! Headless telemetry demo: a live simulation with the browser dashboard,
 //! no retail assets required.
 //!
@@ -28,6 +32,12 @@ use vera20k_core::sim::house_state::HouseState;
 use vera20k_core::sim::runtime::{SimResources, SimRuntime};
 use vera20k_core::sim::telemetry::{SessionContext, TerrainGrid};
 use vera20k_core::sim::world::Simulation;
+
+fn session_local_owner(sim: &Simulation) -> Option<String> {
+    sim.session()
+        .current_house()
+        .map(|owner| sim.house_display_name(owner).to_owned())
+}
 
 /// Entities per house per category.
 const DEFAULT_PER_CATEGORY: u16 = 120;
@@ -240,7 +250,7 @@ fn stroll(sim: &mut Simulation, tick: u64, targets: &mut HashMap<u64, (f32, f32)
     let walkers: Vec<(u64, f32, f32)> = sim
         .entities()
         .values()
-        .filter(|entity| entity.category() != EntityCategory::Structure)
+        .filter(|entity| !entity.category().is_structure())
         .map(|entity| {
             let position = &entity.position;
             (
@@ -448,10 +458,7 @@ fn main() -> Result<(), String> {
                 game_speed: vera20k::sim::game_options::clamp_game_speed(
                     sim.session().game_options().game_speed,
                 ),
-                local_owner: sim
-                    .session()
-                    .current_house()
-                    .map(|owner| sim.interner().resolve(owner).to_owned()),
+                local_owner: session_local_owner(sim),
                 local_outcome: sim
                     .session()
                     .current_house()
@@ -459,6 +466,15 @@ fn main() -> Result<(), String> {
                     .map(|outcome| outcome.kind),
                 // Mirrors the app's `BUILD_STAMP`; the crate path is private.
                 build_stamp: concat!("VERA20K ", env!("CARGO_PKG_VERSION")).to_owned(),
+                // The demo server owns no waiting match.
+                held: false,
+                // ... and nothing a dashboard could pause: its clock runs on
+                // its own.
+                paused: false,
+                // Its own world always advances.
+                world_paused: false,
+                // The demo server owns no loadable match either.
+                live: false,
             });
             snapshot.profile = runtime.simulation.frame_profile().report();
             // A client that attached since the last publish needs the elevation

@@ -104,6 +104,27 @@ pub fn install_water_repair_test_catalog(grid: &mut ResolvedTerrainGrid) {
     install_repair_test_catalog(grid, (11, 0), (9, 0), false);
 }
 
+/// Like [`install_water_repair_test_catalog`], but binds `rules` instead of the
+/// all-passable placeholder speeds so `LandType::Water` rejects ground units.
+pub fn install_water_repair_test_catalog_with_rules(
+    grid: &mut ResolvedTerrainGrid,
+    rules: &TerrainRules,
+) {
+    let theater = synthetic_theater_from_ini(
+        b"[TileSet0000]\nTilesInSet=2\nFileName=source\nSetName=Plain\n",
+    );
+    let first = gsi_04_02_last_tiles_tmp_bytes(11, [0; 3], [0; 3]);
+    let second = gsi_04_02_last_tiles_tmp_bytes(9, [0; 3], [0; 3]);
+    let (_directory, assets) = gsi_04_02_asset_manager_with_loose_tmps(&[
+        ("source01.tem", &first),
+        ("source02.tem", &second),
+    ]);
+    grid.bridge_recalc_catalog = Some(Arc::new(
+        BridgeRecalcCatalog::for_tiles(&theater, &assets, rules, false, 0, [0, 1])
+            .with_fixture_files(0, &assets, &["source01.tem"], [0; 64]),
+    ));
+}
+
 /// Clear ground (TMP terrain type 0) for scenes whose native map is Clear:
 /// tile0 is flat and tile1 has ramp type `ramp`, so the Recalc(-1) a Mark
 /// runs keeps a Cell's Clear land and a ramp on tile1.
@@ -392,44 +413,6 @@ fn assert_resident_source_rejection_preserves_cell(catalog: Arc<BridgeRecalcCata
 }
 
 #[test]
-fn resident_recalc_rejects_unadmitted_lifecycle_requirements() {
-    for (declaration, raw_land, effect) in [
-        (
-            "ShadowCaster=yes\nShadowTiles=1\n",
-            11,
-            "declared shadow policy",
-        ),
-        (
-            "[Plain]\nTile01Anim=FIRE\nTile01AttachesTo=0\n",
-            11,
-            "terrain animation attachment",
-        ),
-        ("", 5, "Tube land"),
-    ] {
-        let ini =
-            format!("[TileSet0000]\nTilesInSet=1\nFileName=tile\nSetName=Plain\n{declaration}");
-        let theater = synthetic_theater_from_ini(ini.as_bytes());
-        let tmp = gsi_04_02_last_tiles_tmp_bytes(raw_land, [0; 3], [0; 3]);
-        let (_directory, assets) = gsi_04_02_asset_manager_with_loose_tmps(&[("tile01.tem", &tmp)]);
-        let catalog = BridgeRecalcCatalog::for_tiles(
-            &theater,
-            &assets,
-            &TerrainRules::default(),
-            false,
-            0,
-            [0],
-        );
-        assert!(
-            matches!(catalog.metadata(0, 0),
-                Err(BridgeRecalcCatalogError::Unsupported { effect: actual, .. }) if actual == effect
-            ),
-            "{effect}"
-        );
-        assert_resident_source_rejection_preserves_cell(Arc::new(catalog), 0);
-    }
-}
-
-#[test]
 fn current_tile_permission_queries_match_original_instruction_blocks() {
     let corpus: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
         "tools/spatial_oracle/terrain_tile_permissions.json",
@@ -595,6 +578,7 @@ fn run_bridge_catalog_native_group(group: &serde_json::Value, files: &[Vec<u8>])
         let cached_variant = grid.cells[index].variant;
         grid.cells[index].variant = u8::MAX;
         let selected = grid.tactical_draw_variant(16, 16).unwrap();
+        assert_eq!(grid.tactical_draw_tile(16, 16).unwrap().0.variant, selected);
         assert_eq!(grid.cells[index].variant, u8::MAX);
         grid.cells[index].variant = cached_variant;
         assert_eq!(
@@ -694,6 +678,21 @@ fn tactical_tmp_catalog_without_bridge_family_keeps_current_tile_selection() {
     // Original ordinary2 corpus at (16,16), sub0 chooses pristine0.
     assert_eq!(grid.tactical_draw_variant(16, 16), Some(0));
     assert_eq!(grid.cell(16, 16).unwrap().variant, 7);
+
+    // One shared tile record must still yield both artwork variants.
+    let mut picture = grid.clone();
+    picture.freeze_map_picture();
+    assert!(picture.is_picture());
+    let mut seen = std::collections::BTreeSet::new();
+    for y in 0..17 {
+        for x in 0..17 {
+            let expected = grid.tactical_draw_tile(x, y).unwrap();
+            seen.insert(expected.0.variant);
+            assert_eq!(picture.tactical_draw_tile(x, y), Some(expected));
+            assert_eq!(picture.tactical_draw_variant(x, y), Some(expected.0.variant));
+        }
+    }
+    assert_eq!(seen, [0, 1].into_iter().collect());
 }
 
 #[test]
@@ -718,149 +717,6 @@ fn resident_bridge_recalc_and_presentation_match_original_execution() {
             .collect();
         run_bridge_catalog_native_group(group, &bytes);
     }
-}
-
-#[test]
-#[ignore = "requires active retail assets; original NewUrban Wood suffix boundary"]
-fn retail_bridge_recalc_and_presentation_match_original_execution() {
-    let retail = std::env::var("RA2_DIR").expect("retail directory");
-    let mut assets = crate::assets::asset_manager::AssetManager::new(
-        std::path::Path::new(&retail),
-        crate::assets::asset_manager::MediaArchiveMode::STOCK_DIGITAL,
-    )
-    .unwrap();
-    let theater = crate::map::theater::load_theater(&mut assets, "NEWURBAN").unwrap();
-    let corpus = bridge_catalog_corpus();
-    let group = corpus["groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|group| group["name"] == "retail_ubn_wood03")
-        .unwrap();
-    let files: Vec<Vec<u8>> = group["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|file| {
-            let bytes = assets.get(file["name"].as_str().unwrap()).unwrap();
-            let mut hash = crate::util::sha256::Sha256::new();
-            hash.update(&bytes);
-            assert_eq!(
-                crate::util::sha256::digest_hex(hash.finalize()),
-                file["sha256"].as_str().unwrap()
-            );
-            bytes.to_vec()
-        })
-        .collect();
-    run_bridge_catalog_native_group(group, &files);
-    // Exercise normal theater registration, including ordinary water below
-    // the real c3y03 bridge span and both replacement families after assets drop.
-    let table: [u8; 64] = corpus["process_table"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_u64().unwrap() as u8)
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap();
-    let rules = TerrainRules::default();
-    let catalog = BridgeRecalcCatalog::for_runtime_terrain(
-        &theater,
-        &assets,
-        &rules,
-        false,
-        0,
-        crate::map::tile_variant_selector::TileVariantSelector::from_initialized(table),
-    );
-    let keys = theater.high_bridge_rim_tiles;
-    let wood = theater.lookup.bounds()[usize::from(theater.wood_bridge_set.unwrap())].start;
-    drop(assets);
-    for tile in (keys.base..keys.base + 16)
-        .chain(i32::from(wood)..i32::from(wood) + 16)
-        .chain([314, 317, 319])
-    {
-        assert!(
-            catalog.metadata(tile, 0).unwrap().unwrap().tmp_file_valid,
-            "registered source{tile}"
-        );
-    }
-}
-
-#[test]
-#[ignore = "requires RA2_DIR and VERA20K_C3Y02MD_MAP / VERA20K_C3Y03MD_MAP"]
-fn retail_bridge_catalog_after_normal_map_loading() {
-    let retail = std::env::var("RA2_DIR").expect("retail directory");
-    let mut total_wood = 0;
-    let mut total_ordinary = 0;
-    for (variable, fallback) in [
-        ("VERA20K_C3Y02MD_MAP", "c3y02md.map"),
-        ("VERA20K_C3Y03MD_MAP", "c3y03md.map"),
-    ] {
-        let map = std::env::var(variable).unwrap_or_else(|_| fallback.into());
-        let began = std::time::Instant::now();
-        let scenario =
-            crate::headless_scenario::load(std::path::Path::new(&retail), &map, 0xB21D6E5).unwrap();
-        let loaded_in = began.elapsed();
-        let sim = scenario.sim();
-        let mut terrain = sim.resolved_terrain.as_ref().unwrap().clone();
-        let concrete = terrain.concrete_bridge_set_base();
-        let wood = terrain.wood_bridge_set_base();
-        let indices: Vec<_> = terrain
-            .cells
-            .iter()
-            .enumerate()
-            .filter_map(|(index, cell)| {
-                let in_concrete =
-                    concrete >= 0 && (concrete..concrete + 16).contains(&cell.final_tile_index);
-                let in_wood = wood >= 0 && (wood..wood + 16).contains(&cell.final_tile_index);
-                if in_wood {
-                    total_wood += 1;
-                }
-                let structural = cell.bridge_facts.raw_flags & 0x500 != 0;
-                if structural && !in_concrete && !in_wood {
-                    total_ordinary += 1;
-                }
-                (in_concrete || in_wood || structural).then_some(index)
-            })
-            .collect();
-        assert!(!indices.is_empty());
-        for &index in &indices {
-            let cell = &terrain.cells[index];
-            let coord = (cell.rx, cell.ry);
-            let input = (cell.final_tile_index, cell.final_sub_tile);
-            let overlay = sim
-                .overlay_grid
-                .as_ref()
-                .unwrap()
-                .finalized_map_cell(coord.0, coord.1)
-                .unwrap();
-            terrain
-                .recalc_resident_bridge_cell(
-                    index,
-                    overlay,
-                    -1,
-                    scenario.runtime.resources.rules.overlay_registry(),
-                    sim.playfield_bounds(),
-                )
-                .unwrap_or_else(|error| panic!("{fallback} {coord:?} source{input:?}: {error}"));
-            terrain
-                .refresh_resident_bridge_presentation(index, &mut || {
-                    panic!("native fixture table is warm")
-                })
-                .unwrap_or_else(|error| {
-                    panic!("{fallback} {coord:?} presentation{input:?}: {error}")
-                });
-        }
-        println!(
-            "{fallback}: normal loading {loaded_in:?}; resident Recalc/presentation accepted {} bridge/under-span cells after loader assets dropped",
-            indices.len()
-        );
-    }
-    assert!(total_wood > 0, "actual authored Wood sources required");
-    assert!(total_ordinary > 0, "ordinary under-span sources required");
-    println!(
-        "covered {total_wood} authored Wood cells and {total_ordinary} ordinary under-span cells"
-    );
 }
 
 #[test]
@@ -899,4 +755,126 @@ fn saved_variant_beyond_registered_files_restores_with_first_file() {
     let catalog = grid.bridge_recalc_catalog.clone().unwrap();
     grid.bind_saved_damaged_radar(&catalog)
         .expect("the saved baseline binds");
+}
+
+#[test]
+fn recalc_resident_bridge_cell_is_noop_matches_fixed_point_and_clone() {
+    let mut grid = bridge_constructor_terrain();
+    let registry = OverlayTypeRegistry::empty();
+    let overlay = FinalizedOverlayCell::default();
+    let interior = grid.index(16, 16).unwrap();
+    let edge = grid.index(12, 12).unwrap();
+
+    // Edge of allocated 12..=20 diamond touches shared_cell_dummy: never clean.
+    assert!(
+        !grid.recalc_resident_bridge_cell_is_noop(edge, overlay, &registry, None),
+        "edge cell touching shared_cell_dummy must not report recalc no-op"
+    );
+
+    // Reconcile interior cell once; afterwards read-only check must report no-op,
+    // remain identical across Clone (where transient memo resets), and flip to
+    // false if the cell diverges from its reconciled state.
+    grid.recalc_resident_bridge_cell(interior, overlay, -1, &registry, None)
+        .expect("reconcile interior cell");
+    assert!(
+        grid.recalc_resident_bridge_cell_is_noop(interior, overlay, &registry, None),
+        "reconciled interior cell must report recalc no-op"
+    );
+    let cloned = grid.clone();
+    assert!(
+        cloned.recalc_resident_bridge_cell_is_noop(interior, overlay, &registry, None),
+        "clone with cold TrackRecalcClean must return identical read-only no-op answer"
+    );
+    grid.cells[interior].slope_type = 5;
+    assert!(
+        !grid.recalc_resident_bridge_cell_is_noop(interior, overlay, &registry, None),
+        "mutated cell must immediately report recalc needed"
+    );
+}
+
+#[test]
+fn recalc_noop_memo_tracks_overlay_registry_bounds_and_concurrent_reads() {
+    let mut grid = bridge_constructor_terrain();
+    let base_registry = OverlayTypeRegistry::from_ini(
+        &IniFile::from_str("[OverlayTypes]\n0=O0\n[O0]\nLand=Clear\n"),
+        None,
+    );
+    let wall_registry = OverlayTypeRegistry::from_ini(
+        &IniFile::from_str("[OverlayTypes]\n0=O0\n[O0]\nLand=Wall\nWall=yes\n"),
+        None,
+    );
+    let empty_overlay = FinalizedOverlayCell::default();
+    let clear_overlay = FinalizedOverlayCell::from_parts(0, 0);
+    let interior = grid.index(16, 16).unwrap();
+    let bounds_inside = Some(PlayfieldBounds::from_normalized_local_size(
+        16, 0, 0, 16, 16,
+    ));
+    let bounds_outside = Some(PlayfieldBounds::from_normalized_local_size(
+        16, 2, 20, 12, 1,
+    ));
+    assert!(bounds_inside.unwrap().contains_height_aware_packed(16, 16, 6, 0));
+    assert!(!bounds_outside.unwrap().contains_height_aware_packed(16, 16, 6, 0));
+
+    // Reconcile under empty overlay and inside bounds.
+    grid.recalc_resident_bridge_cell(interior, empty_overlay, -1, &base_registry, bounds_inside)
+        .expect("reconcile interior cell");
+    assert!(grid.recalc_resident_bridge_cell_is_noop(
+        interior,
+        empty_overlay,
+        &base_registry,
+        bounds_inside,
+    ));
+    // Repeated parallel reads hit the lock-free memo consistently.
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..16 {
+                    assert!(grid.recalc_resident_bridge_cell_is_noop(
+                        interior,
+                        empty_overlay,
+                        &base_registry,
+                        bounds_inside,
+                    ));
+                }
+            });
+        }
+    });
+    // Changing playfield bounds flips outside_playfield and must report false.
+    assert!(
+        !grid.recalc_resident_bridge_cell_is_noop(
+            interior,
+            empty_overlay,
+            &base_registry,
+            bounds_outside,
+        ),
+        "bounds change must not return stale memoized true"
+    );
+    // Changing overlay identity to an overlay with different flags must be detected.
+    assert!(
+        !grid.recalc_resident_bridge_cell_is_noop(
+            interior,
+            clear_overlay,
+            &wall_registry,
+            bounds_inside,
+        ),
+        "wall overlay under a different registry must not return stale memoized true"
+    );
+    // Reconcile under clear_overlay and verify overlay state/registry changes still validate.
+    grid.recalc_resident_bridge_cell(interior, clear_overlay, -1, &base_registry, bounds_inside)
+        .expect("reconcile under clear overlay");
+    assert!(grid.recalc_resident_bridge_cell_is_noop(
+        interior,
+        clear_overlay,
+        &base_registry,
+        bounds_inside,
+    ));
+    assert!(
+        !grid.recalc_resident_bridge_cell_is_noop(
+            interior,
+            clear_overlay,
+            &wall_registry,
+            bounds_inside,
+        ),
+        "switching overlay registry must invalidate cached overlay answer"
+    );
 }

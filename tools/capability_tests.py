@@ -9,10 +9,10 @@ coverage. `.github/workflows/capability-tests.yml` runs `check` daily and on dem
 
 Usage (from the checkout root, Python >= 3.12):
     python -m tools.capability_tests list
-    python -m tools.capability_tests build phobos
-    python -m tools.capability_tests test phobos
-    python -m tools.capability_tests test phobos -- --test-threads=8
-    python -m tools.capability_tests focus phobos
+    python -m tools.capability_tests build perf
+    python -m tools.capability_tests test perf
+    python -m tools.capability_tests test perf -- --test-threads=8
+    python -m tools.capability_tests focus perf
     python -m tools.capability_tests check
 
 `test <cap>` runs the whole library suite with the capability compiled in,
@@ -125,6 +125,29 @@ CAPABILITIES: tuple[Capability, ...] = (
         focus=("perf_recorder",),
     ),
     Capability(
+        "unit-ai-split",
+        ("unit-ai-split",),
+        "Nanosecond splits of the AI visit, the state hash and per-cell "
+        "arrival in sim-bench's frame profile (core's unit-ai-split, with its "
+        "telemetry); compilation coverage.",
+        test=False,
+    ),
+    Capability(
+        "video",
+        ("video",),
+        "Replay to MP4: the hidden --replay-video run, its ffmpeg encoder, "
+        "watermark and audio capture (docs/en/replay-video.md).",
+        focus=("replay_video",),
+    ),
+    Capability(
+        "ui-fonts",
+        ("ui-fonts",),
+        "The embedded Noto/Unifont fallback fonts on Android, where the app "
+        "library turns them on (docs/en/android.md#hd-map-previews); every other "
+        "build has them whatever its features, so desktop compiles it unchanged.",
+        test=False,
+    ),
+    Capability(
         "wasm",
         ("wasm",),
         "Browser host support; desktop feature-isolation compilation. The "
@@ -225,7 +248,7 @@ def command_focus(capability_name: str, extra: Sequence[str]) -> int:
     if not spec.focus:
         print(f"{capability_name} has no dedicated module selectors; use `test`")
         return 0
-    # One run over both crates: a selector may name tests in only one of them,
+    # One run over every crate: a selector may name tests in only some of them,
     # and tools/cargo_run.py fails a run in which no test matched at all.
     status = run_cargo(
         ["test", "--workspace", "--lib", "--features", spec.flag, "--", *spec.focus, *extra]

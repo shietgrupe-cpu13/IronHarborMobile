@@ -1,227 +1,6 @@
 use super::*;
-use crate::sim::combat::Health;
-use crate::sim::game_entity::GameEntity;
+use crate::sim::game_entity::GameEntityFixtures;
 use crate::sim::world::Simulation;
-
-#[test]
-fn ordinary_attack_click_honors_techno_legal_target_but_ctrl_bypasses_it() {
-    let Some((_, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
-        return;
-    };
-    let (rules, _, _, _) = crate::rules::retail_ini_fixture::retail_rules_owner(&assets)
-        .load_scenario(
-            crate::rules::process_owner::NativeScenarioRulesPrefix::Campaign(None),
-            &crate::rules::ini_parser::IniFile::from_str("[HTNK]\nLegalTarget=no\n"),
-        )
-        .unwrap()
-        .into_parts();
-    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 1);
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
-    let tank = sim
-        .spawn_object("MTNK", "Americans", 10, 10, 64, &rules)
-        .unwrap();
-    let target = sim
-        .spawn_object("HTNK", "Russians", 12, 10, 64, &rules)
-        .unwrap();
-    let ordinary = sim
-        .spawn_object("MTNK", "Russians", 12, 12, 64, &rules)
-        .unwrap();
-    let action = |target, forced| {
-        attack_action(
-            &sim,
-            &rules,
-            tank,
-            &TargetKind::Entity(target),
-            forced,
-            None,
-        )
-    };
-    assert_ne!(action(target, false), AttackAction::Attack);
-    assert_eq!(action(target, true), AttackAction::Attack);
-    assert_eq!(action(ordinary, false), AttackAction::Attack);
-}
-
-/// Without resolved terrain the attack cursor asks the shared mapless
-/// range (`sim::combat::mapless_in_range`), as the fire gate and the
-/// threat scan do: `Range=-2` reaches across the map, and MinimumRange
-/// refuses a target inside it.
-#[test]
-fn a_mapless_attack_cursor_takes_the_shared_range_answer() {
-    let rules =
-        crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-            "[InfantryTypes]\n[VehicleTypes]\n0=ASW\n1=ART\n2=MTNK\n\
-             [AircraftTypes]\n[BuildingTypes]\n\
-             [ASW]\nStrength=300\nPrimary=Depth\n[ART]\nStrength=300\nPrimary=Shell\n\
-             [MTNK]\nStrength=300\n\
-             [Depth]\nDamage=10\nROF=30\nRange=-2\nWarhead=WH\n\
-             [Shell]\nDamage=10\nROF=30\nRange=8\nMinimumRange=3\nWarhead=WH\n\
-             [WH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
-        ))
-        .unwrap();
-    let mut sim = Simulation::new();
-    let mut spawn = |kind: &str, owner: &str, rx: u16, ry: u16| {
-        sim.spawn_object(kind, owner, rx, ry, 0, &rules).unwrap()
-    };
-    let asw = spawn("ASW", "Americans", 5, 5);
-    let art = spawn("ART", "Americans", 5, 7);
-    let near = spawn("MTNK", "Russians", 6, 7);
-    let mid = spawn("MTNK", "Russians", 10, 7);
-    let far = spawn("MTNK", "Russians", 40, 5);
-    assert!(sim.resolved_terrain().is_none());
-    let in_range = |actor, target| {
-        resolved_unit_in_range(
-            &sim,
-            actor,
-            &TargetKind::Entity(target),
-            Some(&rules),
-            None,
-            None,
-            None,
-        )
-    };
-    assert!(in_range(asw, far), "35 cells away");
-    assert!(!in_range(art, near), "inside MinimumRange");
-    assert!(in_range(art, mid), "5 cells away");
-    assert!(!in_range(art, far), "beyond Range");
-}
-
-/// A Cell click asks each receiver's own What_Action ([`cell_harvest_order`]).
-/// Over revealed ore the player's War Miner sends MEGAMISSION Harvest with
-/// the Cell as Destination. Another player's War Miner, though selected,
-/// answers None and sends nothing: the event itself would run it, testing
-/// no owner. A Grizzly has no harvest rung. Where a tank holds the ore
-/// Cell, the player's War Miner answers NoMove, and its ClickedAction
-/// resolves a Cell to move to instead (`0x004D8065`).
-#[test]
-fn retail_ore_click_harvests_where_the_receivers_cell_action_does() {
-    use crate::sim::house_state::HouseState;
-    use crate::sim::world::{CellActionQuery, MoveAction};
-
-    let Some(battle) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")
-    else {
-        return;
-    };
-    let rules = &battle.rules;
-    let registry = crate::rules::overlay_types::OverlayTypeRegistry::from_ini(
-        &battle.processed_rules,
-        Some(&battle.fixed_art),
-    );
-    let mut sim = Simulation::with_seed(0);
-    sim.intern_rule_type_ids(rules);
-    sim.resolve_type_handles(rules);
-    sim.session_mut_for_test()
-        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
-    for name in ["Americans", "Russians"] {
-        let owner = sim.intern(name);
-        let side = rules
-            .country_side_index(name)
-            .expect("stock country Side")
-            .0;
-        sim.houses_mut_for_test()
-            .register(HouseState::new(owner, side, Some(owner), true, 0, 10));
-    }
-    let owner = sim.interner().get("Americans").unwrap();
-    sim.session_mut_for_test()
-        .set_current_house_for_test(Some(owner));
-    crate::sim::arena_fixture::flat_ground(&mut sim, rules);
-    *sim.fog_mut_for_test() = crate::sim::vision::FogState::new(32, 32);
-    sim.fog_mut_for_test().reveal_all_for_owner(owner);
-    let (open, taken) = ((12, 14), (16, 14));
-    let ore = registry.id_for_name("TIB01").unwrap();
-    for cell in [open, taken] {
-        sim.place_overlay_for_test(cell, ore, 6, &registry);
-    }
-    let own = sim
-        .spawn_object("HARV", "Americans", 10, 10, 0, rules)
-        .expect("the player's War Miner");
-    let other = sim
-        .spawn_object("HARV", "Russians", 14, 10, 0, rules)
-        .expect("another player's War Miner");
-    let tank = sim
-        .spawn_object_with_overlay_registry(
-            "MTNK",
-            "Americans",
-            taken.0,
-            taken.1,
-            0,
-            rules,
-            &registry,
-        )
-        .expect("the player's Grizzly on the ore");
-    sim.resolve_type_handles(rules);
-
-    let control = sim.control_projection();
-    let harvest = |id, cell| cell_harvest_order(&sim, &control, rules, owner, id, cell, false);
-    assert_eq!(
-        harvest(own, open),
-        Some(Command::clicked_mission(
-            own,
-            crate::sim::mission::MissionType::Harvest,
-            TargetKind::Cell(open.0, open.1),
-        ))
-    );
-    assert_eq!(harvest(other, open), None);
-    assert_eq!(harvest(tank, open), None);
-
-    let click = CellActionQuery {
-        mouse_over: false,
-        shift: false,
-    };
-    assert_eq!(
-        sim.cell_move_action(owner, own, taken, click, rules),
-        Ok(MoveAction::NoMove)
-    );
-    assert_eq!(harvest(own, taken), None);
-    assert!(
-        crate::app::input::commands::ordinary_cell_move_goal(
-            &sim, rules, owner, own, taken, false,
-        )
-        .is_some()
-    );
-}
-
-/// The native selection dispatcher clamps its shared Cell before asking
-/// receivers' What_Action and ClickedAction (`0x004AE77E`), then each Foot
-/// resolves from that same Cell (`0x004AE8BA`, `0x004AE921`, `0x004AE976`).
-/// At these retail edge clicks the raw Cell answers NoMove while the
-/// clamped one answers the receiver's real action; an interior Cell is
-/// unchanged. The click path's call site itself is not driven here.
-#[test]
-fn mobile_cell_dispatch_clamps_before_action_and_goal_resolution() {
-    use crate::sim::world::{CellActionQuery, MoveAction};
-
-    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
-        return;
-    };
-    let (mut sim, rules, _) = Simulation::walk_cell_input_test_scene_with(retail.rules, false);
-    let owner = sim.interner().get("Local").unwrap();
-    let tank = sim
-        .spawn_object("MTNK", "Local", 12, 4, 0, &rules)
-        .expect("retail tank spawns");
-    sim.resolve_type_handles(&rules);
-    let action = |cell| {
-        sim.cell_move_action(
-            owner,
-            tank,
-            cell,
-            CellActionQuery {
-                mouse_over: false,
-                shift: false,
-            },
-            &rules,
-        )
-        .unwrap()
-    };
-
-    for (raw, expected_action) in [((7, 0), MoveAction::NoMove), ((16, 0), MoveAction::Move)] {
-        let clamped = sim.clamped_click_cell(raw);
-        assert_ne!(clamped, raw, "fixed edge input {raw:?} must clamp");
-        assert_eq!(action(raw), MoveAction::NoMove, "raw edge {raw:?}");
-        assert_eq!(action(clamped), expected_action, "clamped edge {raw:?}");
-    }
-    assert_eq!(sim.clamped_click_cell((9, 5)), (9, 5));
-}
 
 /// An all-berserk selection's left release follows the best object's
 /// class rung: Infantry NoMove (`0x0051F05E`, cell `0x0051FAAB`), Unit
@@ -245,10 +24,8 @@ fn an_all_berserk_click_follows_the_best_objects_class() {
         let id = sim
             .spawn_object(kind, "Americans", rx, 5, 0, &rules)
             .unwrap();
-        sim.entity_mut_for_test(id)
-            .unwrap()
-            .berserk
-            .set_active_for_test(berserk);
+        sim.entities_mut_for_test()
+            .set_berserk_for_test(id, crate::sim::combat::BerserkState::for_test(berserk, 0));
         id
     };
     let gi = spawn("GI", 3, true);
@@ -275,11 +52,8 @@ fn an_all_berserk_click_follows_the_best_objects_class() {
     assert_eq!(click(&[tank, gi], None, (3, 5)), Dispatch);
     assert_eq!(click(&[gi, tank], None, (6, 5)), Nothing);
     // 0 over an object already selected does nothing (`0x004ABE0B`).
-    sim.entity_mut_for_test(friend)
-        .unwrap()
-        .seldom
-        .selection
-        .set_selected_for_test(true);
+    sim.entities_mut_for_test()
+        .set_selected_for_test(friend, true);
     assert_eq!(
         berserk_selection_click(&sim, &rules, &[orca], Some(&over_friend), (3, 5), owner),
         Nothing
@@ -2117,563 +1891,26 @@ fn order_voice_key_follows_the_committed_mission() {
     );
 }
 
-fn chord_rules() -> crate::rules::ruleset::RuleSet {
-    let ini = crate::rules::ini_parser::IniFile::from_str(
-        "[InfantryTypes]\n\
-         [VehicleTypes]\n\
-         0=MTNK\n\
-         1=HARV\n\
-         2=SECONLY\n\
-         3=CMIN\n\
-         4=SHAD\n\
-         5=SREF\n\
-         [AircraftTypes]\n\
-         0=ORCA\n\
-         [BuildingTypes]\n\
-         0=GAWEAP\n\
-         [MTNK]\n\
-         Strength=300\n\
-         Primary=105mm\n\
-         [HARV]\n\
-         Strength=1000\n\
-         Harvester=yes\n\
-         Primary=105mm\n\
-         [CMIN]\n\
-         Strength=1000\n\
-         Harvester=yes\n\
-         Primary=none\n\
-         [SHAD]\n\
-         Strength=200\n\
-         Primary=105mm\n\
-         PreventAttackMove=yes\n\
-         [SECONLY]\n\
-         Strength=200\n\
-         Secondary=105mm\n\
-         [SREF]\n\
-         Strength=200\n\
-         TurretCount=4\n\
-         WeaponCount=1\n\
-         Weapon1=105mm\n\
-         [ORCA]\n\
-         Strength=200\n\
-         Primary=105mm\n\
-         [GAWEAP]\n\
-         Strength=1000\n\
-         Primary=105mm\n\
-         [WeaponTypes]\n\
-         0=105mm\n\
-         [105mm]\n\
-         Damage=60\n\
-         Range=5\n",
-    );
-    crate::rules::ruleset::RuleSet::from_ini(&ini).expect("chord rules")
-}
-
-/// Insert an entity of an explicit category, so the building and aircraft
-/// halves of the type rule can be exercised directly.
-fn insert_typed(
-    sim: &mut Simulation,
-    stable_id: u64,
-    type_name: &str,
-    category: EntityCategory,
-) -> u64 {
-    let owner = sim.intern("Americans");
-    let type_ref = sim.intern(type_name);
-    sim.entities_mut_for_test()
-        .insert(GameEntity::new_at_frame_zero_for_test(
-            stable_id,
-            5,
-            5,
-            0,
-            0,
-            owner,
-            Health::new(300),
-            type_ref,
-            category,
-            0,
-            5,
-            true,
-        ));
-    stable_id
-}
-
-/// The retail per-type rule: a real `Primary=` and nothing else.
-///
-/// `Secondary=` is not consulted, `Primary=none` counts as unarmed, and
-/// being a harvester is irrelevant — the armed War Miner accepts the order
-/// while the Chrono Miner is refused for having no primary weapon.
-#[test]
-fn attack_move_eligibility_follows_the_primary_weapon() {
-    let rules = chord_rules();
-    let mut sim = Simulation::new();
-    sim.resolve_type_handles(&rules);
-
-    let tank = sim
-        .spawn_object("MTNK", "Americans", 5, 5, 0, &rules)
-        .expect("tank");
-    let war_miner = sim
-        .spawn_object("HARV", "Americans", 6, 5, 0, &rules)
-        .expect("armed miner");
-    let chrono_miner = sim
-        .spawn_object("CMIN", "Americans", 8, 5, 0, &rules)
-        .expect("unarmed miner");
-    let arty = sim
-        .spawn_object("SECONLY", "Americans", 7, 5, 0, &rules)
-        .expect("secondary-only unit");
-
-    assert!(entity_can_attack_move(&sim, Some(&rules), tank));
-    // An armed harvester is an ordinary member of a defended-expansion group.
-    assert!(entity_can_attack_move(&sim, Some(&rules), war_miner));
-    // `Primary=none` resolves to no weapon at all.
-    assert!(!entity_can_attack_move(&sim, Some(&rules), chrono_miner));
-    // A secondary-only type is refused: the rule reads Primary only.
-    assert!(!entity_can_attack_move(&sim, Some(&rules), arty));
-}
-
-/// GSI-08.02 regression: a `TurretCount>0` type carries its weapon in the
-/// `Primary` field even though it authors no `Primary=` key, because
-/// `Weapon1=` and `Primary=` are the same storage
-/// (`TechnoTypeClass::ReadINI`: cursor `0x007128D6 LEA EDI,[EBP+0xA94]`,
-/// base store `0x0071294A MOV [EDI-0x1FC],EAX`, and `0xA94-0x1FC = 0x898`
-/// which is the `Primary` field `Can_Attack_Move @ 0x00711E90` reads).
-///
-/// The group case is the one a player feels: `selection_can_attack_move` is
-/// an `.all(..)`, so a single Prism Tank answering "no" used to silently
-/// disable the attack-move chord for every other unit selected with it.
-#[test]
-fn gsi_08_02_turret_count_type_attack_moves_through_weapon_one() {
-    let rules = chord_rules();
-    let mut sim = Simulation::new();
-    sim.resolve_type_handles(&rules);
-
-    let prism = sim
-        .spawn_object("SREF", "Americans", 7, 6, 0, &rules)
-        .expect("TurretCount type");
-    let tank = sim
-        .spawn_object("MTNK", "Americans", 5, 5, 0, &rules)
-        .expect("tank");
-
-    assert!(entity_can_attack_move(&sim, Some(&rules), prism));
-    assert!(selection_can_attack_move(
-        &sim,
-        Some(&rules),
-        &[prism, tank]
-    ));
-}
-
-/// `TechnoTypeClass::Can_Attack_Move @ 0x00711E90` reads BOTH halves: a real
-/// `Primary=` and `PreventAttackMove=` off. The nine stock types that carry
-/// the key and are not aircraft — the three Engineers, the Spy, Boris and
-/// the four helicopters — all have a real primary, so the weapon half alone
-/// let every one of them through.
-#[test]
-fn gsi_07_34_prevent_attack_move_refuses_an_armed_type() {
-    let rules = chord_rules();
-    let mut sim = Simulation::new();
-    sim.resolve_type_handles(&rules);
-
-    let nighthawk = sim
-        .spawn_object("SHAD", "Americans", 5, 6, 0, &rules)
-        .expect("helicopter carrying PreventAttackMove=yes");
-    assert!(!entity_can_attack_move(&sim, Some(&rules), nighthawk));
-}
-
-/// Buildings and aircraft answer no unconditionally, whatever they are armed
-/// with.
-#[test]
-fn buildings_and_aircraft_never_attack_move() {
-    let rules = chord_rules();
-    let mut sim = Simulation::new();
-
-    let factory = insert_typed(&mut sim, 1, "GAWEAP", EntityCategory::Structure);
-    let orca = insert_typed(&mut sim, 2, "ORCA", EntityCategory::Aircraft);
-    let tank = insert_typed(&mut sim, 3, "MTNK", EntityCategory::Unit);
-
-    assert!(!entity_can_attack_move(&sim, Some(&rules), factory));
-    assert!(!entity_can_attack_move(&sim, Some(&rules), orca));
-    assert!(entity_can_attack_move(&sim, Some(&rules), tank));
-}
-
-/// The chord walks the whole selection — buildings included — and dies on
-/// the first member that refuses.
-#[test]
-fn attack_move_chord_requires_every_selected_object() {
-    let rules = chord_rules();
-    let mut sim = Simulation::new();
-    sim.resolve_type_handles(&rules);
-
-    let tank = sim
-        .spawn_object("MTNK", "Americans", 5, 5, 0, &rules)
-        .expect("tank");
-    let war_miner = sim
-        .spawn_object("HARV", "Americans", 6, 5, 0, &rules)
-        .expect("armed miner");
-    let chrono_miner = sim
-        .spawn_object("CMIN", "Americans", 8, 5, 0, &rules)
-        .expect("unarmed miner");
-    let factory = insert_typed(&mut sim, 900, "GAWEAP", EntityCategory::Structure);
-
-    assert!(selection_can_attack_move(
-        &sim,
-        Some(&rules),
-        &[tank, war_miner]
-    ));
-    assert!(!selection_can_attack_move(
-        &sim,
-        Some(&rules),
-        &[tank, chrono_miner]
-    ));
-    // A selected structure kills the chord for the whole group.
-    assert!(!selection_can_attack_move(
-        &sim,
-        Some(&rules),
-        &[tank, factory]
-    ));
-    // An empty selection cannot attack-move either.
-    assert!(!selection_can_attack_move(&sim, Some(&rules), &[]));
-}
-
-/// A chorded click on an enemy *object* attack-moves with the object as its
-/// target, because ClickedMission promotes a committed Attack just as it
-/// promotes a committed Move (`0x006FFC09..0x006FFC1E`). The promotion is
-/// per object: a member whose type refuses attack-move still commits the
-/// plain attack.
-#[test]
-fn chorded_click_on_an_enemy_object_attack_moves() {
-    let Some((retail, _)) = retail_entry_tests::retail() else {
-        return;
-    };
-    let rules = &retail.rules;
-    let mut sim = retail_entry_tests::arena(rules);
-    let tank = sim
-        .spawn_object("MTNK", "Americans", 16, 16, 0, rules)
-        .unwrap();
-    let target = sim
-        .spawn_object("E1", "Russians", 20, 16, 0, rules)
-        .unwrap();
-    let helicopter = sim
-        .spawn_object("SHAD", "Americans", 16, 20, 0, rules)
-        .unwrap();
-    let click = |mode, actor| object_click_payload(&sim, rules, mode, actor, target);
-    assert_eq!(
-        click(OrderMode::AttackMove, tank),
-        Some(Command::AttackMove {
-            entity_id: tank,
-            target: Some(TargetKind::Entity(target)),
-            destination: None,
-        })
-    );
-    assert_eq!(
-        click(OrderMode::AttackMove, helicopter),
-        Some(Command::Attack {
-            attacker_id: helicopter,
-            target_id: target,
-        })
-    );
-    // Outside the attack-move mode the Attack stays plain, forced or
-    // not: the mode's chord test passes before any key read
-    // (`0x00731BF0`).
-    assert_eq!(
-        click(OrderMode::Move, tank),
-        Some(Command::Attack {
-            attacker_id: tank,
-            target_id: target,
-        })
-    );
-}
-
-/// The attack-move promotion keeps a Move click's destination token
-/// (`0x006FFDA5..0x006FFDE6`), so an object stays the destination; a
-/// receiver whose type refuses attack-move commits the plain Move.
-#[test]
-fn attack_move_keeps_the_move_click_destination() {
-    let rules =
-        crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-            "[InfantryTypes]\n0=E1\n[VehicleTypes]\n0=AMCV\n\
-             [E1]\nStrength=125\nPrimary=M60\n\
-             [AMCV]\nStrength=1000\n",
-        ))
-        .unwrap();
-    let mut sim = Simulation::new();
-    sim.resolve_type_handles(&rules);
-    let gi = sim
-        .spawn_object("E1", "Americans", 5, 5, 0, &rules)
-        .unwrap();
-    let mcv = sim
-        .spawn_object("AMCV", "Americans", 9, 5, 0, &rules)
-        .unwrap();
-    let command = |id, mode, destination| move_click_command(&sim, &rules, mode, id, destination);
-
-    for destination in [TargetKind::Entity(mcv), TargetKind::Cell(12, 5)] {
-        assert_eq!(
-            command(gi, OrderMode::AttackMove, destination),
-            Command::AttackMove {
-                entity_id: gi,
-                target: None,
-                destination: Some(destination),
-            }
-        );
-    }
-    assert_eq!(
-        command(mcv, OrderMode::AttackMove, TargetKind::Entity(gi)),
-        Command::MoveToObject {
-            entity_id: mcv,
-            target_id: gi,
-        }
-    );
-    assert_eq!(
-        command(gi, OrderMode::Move, TargetKind::Cell(12, 5)),
-        Command::Move {
-            entity_id: gi,
-            target_rx: 12,
-            target_ry: 5,
-        }
-    );
-}
-
-/// A click on the selected object itself is its self action only while it
-/// is the one selected object and the local player's
-/// (`TechnoClass::What_Action_OnObject`, `0x007000B9..0x007000DF`); a click
-/// on one of several selected objects takes the tail instead
-/// (`a_self_click_in_a_larger_selection_dispatches_no_move`).
-#[test]
-fn self_click_needs_the_one_selected_own_object() {
-    let rules =
-        crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-            "[InfantryTypes]\n0=E1\n[VehicleTypes]\n0=AMCV\n\
-             [BuildingTypes]\n0=GACNST\n\
-             [E1]\nStrength=125\nDeployFire=yes\nDeployer=yes\n\
-             [AMCV]\nStrength=1000\nDeploysInto=GACNST\n\
-             [GACNST]\nStrength=1000\n[Clear]\nBuildable=yes\n",
-        ))
-        .unwrap();
-    let mut sim = Simulation::new();
-    sim.resolve_type_handles(&rules);
-    // Ground the MCV's yard may stand on (Unit What_Action's placement
-    // test, `0x0073FF9C`).
-    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
-    for house in ["Americans", "Soviets"] {
-        let id = sim.intern(house);
-        sim.houses_mut_for_test()
-            .register(crate::sim::house_state::HouseState::new(
-                id, 0, None, false, 0, 10,
-            ));
-    }
-    let americans = sim.interner().get("Americans").unwrap();
-    let mut spawn =
-        |kind: &str, owner: &str, rx: u16| sim.spawn_object(kind, owner, rx, 5, 0, &rules).unwrap();
-    let gi = spawn("E1", "Americans", 5);
-    let other_gi = spawn("E1", "Americans", 7);
-    let mcv = spawn("AMCV", "Americans", 9);
-    let enemy_mcv = spawn("AMCV", "Soviets", 20);
-    let hover = |stable_id| HoverTargetKindWithId {
-        kind: HoverTargetKind::FriendlyUnit,
-        stable_id,
-    };
-    let click = |selected: &[u64], target: u64| {
-        self_click_command(
-            &sim,
-            &rules,
-            None,
-            americans,
-            selected,
-            Some(&hover(target)),
-            false,
-        )
-    };
-
-    assert_eq!(
-        click(&[gi], gi),
-        Some(Command::ToggleInfantryDeploy { entity_id: gi })
-    );
-    assert_eq!(
-        click(&[mcv], mcv),
-        Some(Command::DeployMcv { entity_id: mcv })
-    );
-    assert_eq!(
-        click(&[gi, other_gi], gi),
-        None,
-        "a group click takes the tail"
-    );
-    assert_eq!(click(&[mcv, gi], mcv), None, "a group click takes the tail");
-    assert_eq!(click(&[gi], other_gi), None, "not the selected object");
-    assert_eq!(click(&[enemy_mcv], enemy_mcv), None, "not the player's");
-}
-
-/// Building447210 keeps Action4 for a lone selected own nonprimary
-/// factory. Click443410 then queues TargetEvent17 for that same building;
-/// its receiver toggles Building448160. This covers the input boundary,
-/// with existing FindFactory proving the initial primary independently.
-#[test]
-fn retail_nonprimary_war_factory_self_click_queues_its_primary_selection() {
-    use crate::rules::object_type::FactoryType;
-    use crate::sim::house_state::HouseState;
-
-    let Some(battle) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")
-    else {
-        return;
-    };
-    let rules = &battle.rules;
-    let factory = rules.object("GAWEAP").expect("stock Allied War Factory");
-    assert_eq!(factory.factory_type(), Some(FactoryType::UnitType));
-    assert!(!factory.naval && !factory.invisible_in_game);
-    let mut sim = Simulation::with_seed(0x0044_8160);
-    sim.intern_rule_type_ids(rules);
-    sim.resolve_type_handles(rules);
-    sim.session_mut_for_test()
-        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
-    for name in ["Americans", "Russians"] {
-        let owner = sim.intern(name);
-        let side = rules
-            .country_side_index(name)
-            .expect("stock country Side")
-            .0;
-        let mut house = HouseState::new(owner, side, Some(owner), true, 50_000, 10);
-        house.project_country_mults(rules, sim.interner());
-        sim.houses_mut_for_test().register(house);
-    }
-    let owner = sim.interner().get("Americans").unwrap();
-    sim.session_mut_for_test()
-        .set_current_house_for_test(Some(owner));
-    crate::sim::arena_fixture::flat_ground(&mut sim, rules);
-    let first = sim
-        .spawn_object("GAWEAP", "Americans", 6, 6, 0, rules)
-        .expect("first own retail War Factory");
-    let second = sim
-        .spawn_object("GAWEAP", "Americans", 20, 6, 0, rules)
-        .expect("second own retail War Factory");
-    sim.spawn_object("GAWEAP", "Russians", 20, 20, 0, rules)
-        .expect("foreign owner's initial primary War Factory");
-    let foreign = sim
-        .spawn_object("GAWEAP", "Russians", 6, 20, 0, rules)
-        .expect("foreign owner's nonprimary War Factory");
-    let product = sim
-        .spawn_object_limbo_at_height("MTNK", "Americans", 0, 0, 0, 0, rules)
-        .expect("actual retail tank for the existing producer query");
-    assert_eq!(
-        crate::sim::production::object_find_factory(&sim, rules, product, false, false),
-        Some(first),
-        "automatic initialization must preserve the first primary; without one FindFactory returns the last eligible building"
-    );
-    let hover = |stable_id| HoverTargetKindWithId {
-        kind: if stable_id == foreign {
-            HoverTargetKind::EnemyStructure
-        } else {
-            HoverTargetKind::FriendlyStructure
-        },
-        stable_id,
-    };
-    let click = |selected: &[u64], target| {
-        self_click_command(
-            &sim,
-            rules,
-            None,
-            owner,
-            selected,
-            Some(&hover(target)),
-            false,
-        )
-    };
-    assert_eq!(click(&[first], first), None, "already primary is Action0");
-    assert_eq!(
-        click(&[first, second], second),
-        None,
-        "a group takes the tail"
-    );
-    assert_eq!(click(&[first], second), None, "not the selected object");
-    assert_eq!(
-        click(&[foreign], foreign),
-        None,
-        "not the player's building"
-    );
-    let command = click(&[second], second)
-        .expect("native nonprimary GAWEAP self-click queues its target-bearing Event17");
-    assert_eq!(command, Command::TogglePrimaryFactory { entity_id: second });
-    assert_eq!(
-        order_voice_key(&command),
-        None,
-        "Event17 has no input voice"
-    );
-
-    use crate::app::input::cursor::{capability_cursor_for_hover, cursor_id_for_feedback};
-    use crate::app::types::{CursorFeedbackKind, CursorId};
-
-    let cursor = |selected: &[u64], target| {
-        capability_cursor_for_hover(
-            &sim,
-            selected,
-            selected.first().copied(),
-            &hover(target),
-            Some(rules),
-            None,
-            crate::app::input::context_order::OrderModifier::Normal,
-            false,
-            false,
-            &mut Default::default(),
-        )
-    };
-    let nonprimary_cursor = cursor(&[second], second);
-    assert_eq!(nonprimary_cursor, CursorFeedbackKind::Deploy);
-    assert_eq!(
-        cursor_id_for_feedback(nonprimary_cursor),
-        Some(CursorId::Deploy),
-        "native main-map Action4 uses the existing row27"
-    );
-    let primary_cursor = cursor(&[first], first);
-    assert_eq!(primary_cursor, CursorFeedbackKind::Default);
-    assert_eq!(
-        cursor_id_for_feedback(primary_cursor),
-        Some(CursorId::Default),
-        "already-primary Action0 uses row0"
-    );
-    assert_eq!(
-        cursor_id_for_feedback(cursor(&[first], second)),
-        Some(CursorId::Select),
-        "the hovered factory must be the selected object"
-    );
-    assert_ne!(
-        cursor(&[foreign], foreign),
-        CursorFeedbackKind::Deploy,
-        "a foreign nonprimary must not offer the local self action"
-    );
-    // DetermineAction692610 asks the best object alone; with two
-    // selected, Techno's self rung (0x007000C1) is closed and its tail
-    // answers 0 over a selected object (0x007005BF), which Building
-    // keeps (0x0044750D).
-    for id in [first, second] {
-        sim.entity_mut_for_test(id)
-            .unwrap()
-            .seldom
-            .selection
-            .set_selected_for_test(true);
-    }
-    let group = capability_cursor_for_hover(
-        &sim,
-        &[first, second],
-        Some(first),
-        &hover(second),
-        Some(rules),
-        None,
-        crate::app::input::context_order::OrderModifier::Normal,
-        false,
-        false,
-        &mut Default::default(),
-    );
-    assert_eq!(
-        cursor_id_for_feedback(group),
-        Some(CursorId::Default),
-        "a group hover over a selected factory is the arrow"
-    );
-}
-
 #[test]
 fn a_loaded_bio_reactor_self_click_and_hover_cursor_offer_unload() {
-    let rules =
-        crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+    loaded_absorber_offers_unload("InfantryAbsorb");
+}
+
+/// The original's click accepts either absorber flag, so a building that
+/// takes only vehicles lets them out the same way.
+#[test]
+fn a_loaded_unit_absorber_self_click_and_hover_cursor_offer_unload() {
+    loaded_absorber_offers_unload("UnitAbsorb");
+}
+
+fn loaded_absorber_offers_unload(absorb_key: &str) {
+    let rules = crate::rules::ruleset::RuleSet::from_ini(
+        &crate::rules::ini_parser::IniFile::from_str(&format!(
             "[BuildingTypes]\n0=YAPOWR\n[YAPOWR]\nStrength=1000\n\
-             InfantryAbsorb=yes\nPassengers=5\n",
-        ))
-        .expect("Bio Reactor input rules");
+             {absorb_key}=yes\nPassengers=5\n",
+        )),
+    )
+    .expect("absorber input rules");
     let mut sim = Simulation::new();
     sim.resolve_type_handles(&rules);
     let owner = sim.intern("Americans");
@@ -2681,7 +1918,7 @@ fn a_loaded_bio_reactor_self_click_and_hover_cursor_offer_unload() {
         .set_current_house_for_test(Some(owner));
     let reactor = sim
         .spawn_object_limbo_at_height("YAPOWR", "Americans", 10, 10, 0, 0, &rules)
-        .expect("Bio Reactor builds");
+        .expect("the absorber builds");
     let mut cargo = crate::sim::passenger::PassengerCargo::new(5, 0.0);
     cargo.board_forced_chain(&[(99, 1.0)]);
     sim.entity_mut_for_test(reactor)
@@ -3160,9 +2397,9 @@ fn engineer_hut_click_fixture(
     let hut = sim
         .spawn_object("CABHUT", owner, 10, 10, 0, &rules)
         .unwrap();
-    sim.entity_mut_for_test(hut)
+    sim.entities_mut_for_test()
+        .health_mut_for_test(hut)
         .unwrap()
-        .health
         .set_for_test(150);
     if relation == "allied" {
         sim.house_alliances_mut_for_test()
@@ -3432,20 +2669,23 @@ fn represented_infantry_controllability_gates_match_native_hut_clicks() {
                 ));
         }
         if gates["paralysis_start"].is_number() {
-            sim.entity_mut_for_test(engineer)
-                .unwrap()
-                .parasite
-                .set_paralysis_for_test(CdTimer::from_raw(
+            sim.entities_mut_for_test().set_paralysis_for_test(
+                engineer,
+                CdTimer::from_raw(
                     gates["paralysis_start"].as_i64().unwrap() as i32,
                     gates["paralysis_duration"].as_i64().unwrap() as i32,
-                ));
+                ),
+            );
         }
         if gates["warp_out"] == true {
-            sim.entity_mut_for_test(engineer)
-                .unwrap()
-                .set_temporal_for_test(crate::sim::temporal::TemporalState::warped_by_for_test(
-                    hover.stable_id,
-                ));
+            let (entity, status) = sim
+                .entities_mut_for_test()
+                .get_mut_with_status_for_test(engineer)
+                .unwrap();
+            entity.set_temporal_for_test(
+                status,
+                crate::sim::temporal::TemporalState::warped_by_for_test(hover.stable_id),
+            );
         }
         if gates["warp_in"] == true {
             sim.entity_mut_for_test(engineer)
@@ -3460,8 +2700,12 @@ fn represented_infantry_controllability_gates_match_native_hut_clicks() {
                 ));
         }
         if gates["slave_owner"] == true {
-            sim.entity_mut_for_test(engineer).unwrap().seldom.slave =
-                crate::sim::slave_manager::SlaveLink::for_test(Some(hover.stable_id), vec![]);
+            sim.entity_mut_for_test(engineer)
+                .unwrap()
+                .set_slave_for_test(crate::sim::slave_manager::SlaveLink::for_test(
+                    Some(hover.stable_id),
+                    vec![],
+                ));
         }
         if let Some(native_slots) = gates["spawn_slots"].as_array() {
             let mut slots = Vec::new();
@@ -3470,9 +2714,10 @@ fn represented_infantry_controllability_gates_match_native_hut_clicks() {
                     let child = sim
                         .spawn_object("ENGINEER", "Americans", 5 + index as u16, 12, 0, &rules)
                         .unwrap();
-                    sim.entity_mut_for_test(child)
+                    sim.entities_mut_for_test()
+                        .status_mut_for_test(child)
                         .unwrap()
-                        .lifecycle
+                        .lifecycle_mut_for_test()
                         .set_in_limbo_for_test(native_slot["limbo"] == true);
                     Some(child)
                 } else {
@@ -3491,8 +2736,10 @@ fn represented_infantry_controllability_gates_match_native_hut_clicks() {
                 ));
             }
             let spawn_type = sim.intern("ENGINEER");
-            sim.entity_mut_for_test(engineer).unwrap().spawn_manager =
-                Some(Box::new(SpawnManagerState::for_test(spawn_type, slots)));
+            sim.install_spawn_manager_for_test(
+                engineer,
+                SpawnManagerState::for_test(spawn_type, slots),
+            );
         }
         let before = sim.state_hash();
         let actor = serde_json::to_value(sim.entities().get(engineer).unwrap()).unwrap();
@@ -3563,59 +2810,78 @@ fn represented_infantry_controllability_gates_match_native_hut_clicks() {
     );
 }
 
-/// A hut's terminal action consumes each handled Engineer, while other
-/// selected actors continue through their own original action routes.
 #[test]
-fn engineer_hut_context_keeps_unhandled_actors_in_selection_order() {
-    for collapsed in [false, true] {
-        let (mut sim, rules, engineer, hover) =
-            engineer_hut_click_fixture("hostile", collapsed, true, true, "", "C4=yes");
-        // Unit Unlimbo requires configured playfield bounds; the hut
-        // action fixture otherwise only constructs Infantry/Buildings.
-        *sim.playfield_bounds_mut_for_test() = Some(crate::map::playfield::PlayfieldBounds {
-            base: 0,
-            off_fc: -100,
-            off_100: -100,
-            off_104: 200,
-            off_108: 200,
-        });
-        let first = sim
-            .spawn_object("TRUCK", "Americans", 4, 10, 0, &rules)
-            .unwrap();
-        let last = sim
-            .spawn_object("TRUCK", "Americans", 6, 10, 0, &rules)
-            .unwrap();
-        let second_engineer = sim
-            .spawn_object("ENGINEER", "Americans", 7, 10, 0, &rules)
-            .unwrap();
-        let mut selected = vec![first, engineer, last, second_engineer];
-        let before = sim.state_hash();
-        let commands = engineer_capture_orders(&sim, &rules, &mut selected, &hover).unwrap();
-        assert_eq!(selected, [first, last]);
-        let expected = if collapsed {
-            vec![
-                Command::CaptureBuilding {
-                    engineer_id: engineer,
-                    target_building_id: hover.stable_id,
-                },
-                Command::CaptureBuilding {
-                    engineer_id: second_engineer,
-                    target_building_id: hover.stable_id,
-                },
-            ]
-        } else {
-            vec![]
+fn move_together_preserves_mixed_clicks_and_keeps_each_drawn_point() {
+    use crate::app::input::state::MatchInputState;
+    use crate::sim::command::{
+        Command, CommandEnvelope, CommandRecord, MegaMissionOrder, MegaMissionRecord,
+        MegaMissionTarget, MoveTogetherRecord,
+    };
+    let targets = [(11_u64, 10_u16), (18, 12), (31, 14)];
+    let feedback = targets.map(|(entity_id, target_rx)| {
+        CommandEnvelope::new(
+            Default::default(),
+            82,
+            Command::Move {
+                entity_id,
+                target_rx,
+                target_ry: 9,
+            },
+        )
+    });
+    let mut encoded = targets.map(|(id, x)| {
+        let mut record = CommandRecord::encode(0, 0, 81, &[]).unwrap();
+        MegaMissionRecord {
+            house_id: 0,
+            frame: 81,
+            source_id: id as i32,
+            order: MegaMissionOrder::Move {
+                target_x: x as i16,
+                target_y: 9,
+            },
+            auxiliary: MegaMissionTarget::Null,
+        }
+        .write_into(&mut record)
+        .unwrap();
+        CommandEnvelope::synchronized(record, 82)
+    });
+    let original = encoded.clone();
+    let mut input = MatchInputState::new(Default::default());
+    assert!(!orders::coordinate_moves(
+        &mut input,
+        &mut encoded,
+        &feedback,
+        |id| id == 18
+    ));
+    assert_eq!(encoded, original);
+    assert!(orders::coordinate_moves(
+        &mut input,
+        &mut encoded,
+        &feedback,
+        |id| id != 18
+    ));
+    let decode = |order: &CommandEnvelope| {
+        let Command::SynchronizedRecord { record } = &order.payload else {
+            panic!("expected a synchronized move");
         };
-        assert_eq!(commands, expected);
-        assert_eq!(sim.state_hash(), before);
-        let before_selected = selected.clone();
-        assert_eq!(
-            engineer_capture_orders(&sim, &rules, &mut selected, &hover),
-            None
-        );
-        assert_eq!(
-            selected, before_selected,
-            "non-Engineers retain their next action route"
-        );
+        MoveTogetherRecord::decode(record).unwrap()
+    };
+    let group = decode(&encoded[0]).group;
+    for (order, (id, x)) in encoded.iter().zip(targets) {
+        let move_order = decode(order);
+        assert_eq!(move_order.actor, id as u32);
+        assert_eq!(move_order.group, group);
+        assert_eq!(move_order.destination, (x, 9));
+        assert_eq!(order.execute_tick, 82);
     }
+    // Same first member and execution tick, but a second click.
+    let mut second = original;
+    assert!(orders::coordinate_moves(
+        &mut input,
+        &mut second[..2],
+        &feedback[..2],
+        |_| true
+    ));
+    assert_ne!(decode(&second[0]).group, group);
+    assert_eq!(decode(&second[0]).group, decode(&second[1]).group);
 }

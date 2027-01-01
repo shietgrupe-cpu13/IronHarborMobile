@@ -8,11 +8,14 @@
 //!
 //! ## Dependency rules
 //! - Part of the app layer — may depend on everything.
-//! - Read-only access to sim state via `AppState`.
+//! - Read-only access to sim state via `MatchState`.
 
 use std::collections::BTreeMap;
 
-use crate::app::AppState;
+use crate::app::PlatformState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::world::PresentationMatch;
+use crate::app::renderer_state::RendererState;
 use crate::map::lighting::CellLightGrid;
 use crate::map::overlay::OverlayEntry;
 use crate::map::resolved_terrain::{ResolvedTerrainCell, ResolvedTerrainGrid};
@@ -21,7 +24,9 @@ use crate::render::batch::SpriteInstance;
 use crate::render::bridge_atlas::{BridgeAtlasLookup, is_high_bridge_body_identity};
 use crate::render::cell_window::{AnchorBounds, ArtExtent, CellWindow};
 use crate::render::overlay_atlas::OverlaySpriteEntry;
+use crate::render::palette_light::PaletteLight;
 use crate::render::tactical_draw_plan::RenderZPolicy;
+use crate::ui::game_screen::GameScreen;
 use crate::util::lepton::BRIDGE_DECK_HEIGHT_LEVELS;
 
 use super::helpers::{compute_sprite_depth_params, in_view};
@@ -72,7 +77,11 @@ fn compute_bridge_body_shp_frame(state: u8, rx: u16, ry: u16) -> u8 {
 /// State-dependent Y term in CellClass::Get_Draw_Offset480110.
 /// Projection owns signed level/camera; the atlas owns OverlayType Y bias.
 /// The unraised EF identity has its own -15 term, independently of IsRubble.
-pub(super) fn cell_overlay_y_offset(overlay: u8, flags: u32, state: u8) -> f32 {
+pub(super) fn cell_overlay_y_offset(
+    overlay: crate::rules::overlay_types::OverlayId,
+    flags: u32,
+    state: u8,
+) -> f32 {
     if flags & crate::map::bridge_facts::BRIDGE_FLAG_ANCHOR_SELF != 0 {
         match state {
             9..=17 => BRIDGE_BODY_Y_OFFSET_STATE_9_TO_17,
@@ -89,14 +98,16 @@ pub(super) fn cell_overlay_y_offset(overlay: u8, flags: u32, state: u8) -> f32 {
 /// pass 1). Reads the live CellClass identity and state byte post-tick from
 /// `live_grid`; without one no body draws.
 ///
-/// Takes only the fields the body builder actually needs from `AppState`
+/// Takes only the fields the body builder actually needs from `MatchState`
 /// so the function is exercisable in unit tests with a pure-data mock atlas
 /// (`BridgeAtlasLookup` trait). The shadow builder uses the same lookup seam.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bridge_body_instances_inner(
     terrain: &ResolvedTerrainGrid,
     live_grid: Option<&crate::sim::overlay_grid::OverlayGrid>,
     atlas: &dyn BridgeAtlasLookup,
-    overlay_names: &BTreeMap<u8, String>,
+    overlay_names: &BTreeMap<crate::rules::overlay_types::OverlayId, String>,
     lighting_grid: &CellLightGrid,
     origin_y: f32,
     world_height: f32,
@@ -106,33 +117,71 @@ pub(crate) fn build_bridge_body_instances_inner(
     sh: f32,
     out: &mut Vec<CellBody>,
 ) {
+    build_bridge_body_instances_inner_with_smooth(
+        terrain,
+        live_grid,
+        atlas,
+        overlay_names,
+        lighting_grid,
+        origin_y,
+        world_height,
+        cam_x,
+        cam_y,
+        sw,
+        sh,
+        false,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_bridge_body_instances_inner_with_smooth(
+    terrain: &ResolvedTerrainGrid,
+    live_grid: Option<&crate::sim::overlay_grid::OverlayGrid>,
+    atlas: &dyn BridgeAtlasLookup,
+    overlay_names: &BTreeMap<crate::rules::overlay_types::OverlayId, String>,
+    lighting_grid: &CellLightGrid,
+    origin_y: f32,
+    world_height: f32,
+    cam_x: f32,
+    cam_y: f32,
+    sw: f32,
+    sh: f32,
+    smooth_lighting: bool,
+    out: &mut Vec<CellBody>,
+) {
     // 0047F6A0 tests live Cell.flags 0x80, not structural admission or a
     // decoded simulation damage state. Frozen overlays retain these live
     // fields. The sweep orders the bodies (bridge_body_render.json scenes[0]).
     let admitted = |window: CellWindow| {
-        window.terrain_cells(terrain).filter_map(move |cell| {
-            if cell.bridge_facts.raw_flags & crate::map::bridge_facts::BRIDGE_FLAG_ANCHOR_SELF == 0
-            {
-                return None;
-            }
-            let (rx, ry) = (cell.rx, cell.ry);
-            let live = live_grid?.cell(rx, ry);
-            let overlay = live.overlay_id?;
-            let name = overlay_names.get(&overlay)?;
-            if !is_high_bridge_body_identity(overlay, name) {
-                return None;
-            }
-            let frame = compute_bridge_body_shp_frame(live.overlay_data, rx, ry);
-            let y_offset =
-                cell_overlay_y_offset(overlay, cell.bridge_facts.raw_flags, live.overlay_data);
-            // Get_Draw_Offset (0x00480110) projects the signed base level.
-            // On a corrected span the artwork retains its built-in deck lift.
-            let base_level = cell.high_bridge_art_base_level();
-            let (sx, sy) = terrain::iso_to_screen(rx, ry, base_level);
-            let sy = sy + y_offset;
-            in_view(sx, sy, 120.0, 120.0, cam_x, cam_y, sw, sh, 120.0)
-                .then_some((cell, name, frame, sx, sy, base_level))
-        })
+        window
+            .terrain_cells_where(terrain, move |rx, ry| {
+                live_grid.is_some_and(|grid| grid.cell(rx, ry).overlay_id.is_some())
+            })
+            .filter_map(move |cell| {
+                if cell.bridge_facts.raw_flags & crate::map::bridge_facts::BRIDGE_FLAG_ANCHOR_SELF
+                    == 0
+                {
+                    return None;
+                }
+                let (rx, ry) = (cell.rx, cell.ry);
+                let live = live_grid?.cell(rx, ry);
+                let overlay = live.overlay_id?;
+                let name = overlay_names.get(&overlay)?;
+                if !is_high_bridge_body_identity(overlay, name) {
+                    return None;
+                }
+                let frame = compute_bridge_body_shp_frame(live.overlay_data, rx, ry);
+                let y_offset =
+                    cell_overlay_y_offset(overlay, cell.bridge_facts.raw_flags, live.overlay_data);
+                // Get_Draw_Offset (0x00480110) projects the signed base level.
+                // On a corrected span the artwork retains its built-in deck lift.
+                let base_level = cell.high_bridge_art_base_level();
+                let (sx, sy) = terrain::iso_to_screen(rx, ry, base_level);
+                let sy = sy + y_offset;
+                in_view(sx, sy, 120.0, 120.0, cam_x, cam_y, sw, sh, 120.0)
+                    .then_some((cell, name, frame, sx, sy, base_level))
+            })
     };
     // The cull above admits anchors inside its 120 px box and margin, moved
     // up by at most the state 9..=17 body offset from the projected base.
@@ -169,10 +218,30 @@ pub(crate) fn build_bridge_body_instances_inner(
             crate::render::native_z::SHP_DRAW_Z_ADJUST_PX,
         );
         let depth = compute_sprite_depth_params(origin_y, world_height, body_y, base_level);
-        let tint: [f32; 3] = lighting_grid.bridge_body_tint_at((rx, ry));
+        // The tint uses the common scalar, but the high bridge uses bottom brightness.
+        let (tint, palette_light) = if smooth_lighting {
+            let deck_lift_px = (i32::from(base_level as i8) + BRIDGE_DECK_HEIGHT_LEVELS) * 15;
+            PaletteLight::cell_smooth_with_tint(
+                lighting_grid,
+                (rx, ry),
+                crate::map::lighting::CellLight::base_bottom_no_lights,
+                deck_lift_px,
+                crate::render::palette_light::SMOOTH_MODE_LIFT,
+            )
+        } else {
+            PaletteLight::cell_with_tint(lighting_grid, (rx, ry), |light| light.bottom_scalar)
+        };
+        let draw = CellBodyDraw {
+            atlas: if spr.page == 1 {
+                CellBodyAtlas::Bridge4x
+            } else {
+                CellBodyAtlas::Bridge
+            },
+            render_z: HIGH_BRIDGE_BODY_DRAW.render_z,
+        };
         out.push(CellBody {
             cell: (rx, ry),
-            draw: HIGH_BRIDGE_BODY_DRAW,
+            draw,
             instance: SpriteInstance {
                 position: [body_x, body_y],
                 size: spr.pixel_size,
@@ -180,17 +249,7 @@ pub(crate) fn build_bridge_body_instances_inner(
                 uv_size: spr.uv_size,
                 depth,
                 tint,
-                // Active high-bridge body 0047F7DA uses cell Convert/bottom10E.
-                palette_light: crate::render::palette_light::PaletteLight::cell(
-                    lighting_grid,
-                    (rx, ry),
-                    false,
-                )
-                .with_brightness(
-                    lighting_grid
-                        .cell_light_at((rx, ry))
-                        .map_or(1000, |l| l.bottom_scalar),
-                ),
+                palette_light,
                 alpha: 1.0,
                 z_adjust: z_adjust as f32,
                 z_gradient: crate::render::native_z::ZGradient::Flat as u32,
@@ -200,16 +259,16 @@ pub(crate) fn build_bridge_body_instances_inner(
     }
 }
 
-/// Thin `AppState` wrapper around `build_bridge_body_instances_inner`. Pulls
-/// the live fields the inner function needs out of `state` and forwards.
+/// Thin `MatchState` wrapper around `build_bridge_body_instances_inner`. Pulls
+/// the live fields the inner function needs out of `match_state` and forwards.
 pub(crate) fn build_bridge_body_instances(
-    state: &AppState,
+    match_state: PresentationMatch<'_>,
     sw: f32,
     sh: f32,
+    smooth_lighting: bool,
     out: &mut Vec<CellBody>,
 ) {
-    let Some(sim) = state
-        .match_state
+    let Some(sim) = match_state
         .sim_runtime
         .presentation()
         .map(|rt| &rt.simulation)
@@ -219,28 +278,28 @@ pub(crate) fn build_bridge_body_instances(
     let Some(terrain) = sim.resolved_terrain() else {
         return;
     };
-    let Some(atlas) = state.match_state.match_presentation.bridge_atlas.as_ref() else {
+    let Some(atlas) = match_state.match_presentation.atlases().bridge_atlas() else {
         return;
     };
-    let (origin_y, world_height) = state
-        .match_state
+    let (origin_y, world_height) = match_state
         .match_presentation
-        .terrain_grid
-        .as_ref()
+        .map_view()
+        .terrain_grid()
         .map(|g| (g.origin_y, g.world_height))
         .unwrap_or((0.0, 1.0));
-    build_bridge_body_instances_inner(
+    build_bridge_body_instances_inner_with_smooth(
         terrain,
         sim.overlay_grid(),
         atlas,
-        &state.match_state.match_presentation.overlay_names,
-        state.match_state.match_presentation.lighting.grid(),
+        match_state.match_presentation.map_view().overlay_names(),
+        match_state.match_presentation.effects().lighting().grid(),
         origin_y,
         world_height,
-        state.match_state.input.camera_x,
-        state.match_state.input.camera_y,
+        match_state.input.camera_x(),
+        match_state.input.camera_y(),
         sw,
         sh,
+        smooth_lighting,
         out,
     );
 }
@@ -280,7 +339,7 @@ pub(crate) fn build_bridge_shadow_instances_inner(
     window: CellWindow,
     terrain: &ResolvedTerrainGrid,
     atlas: &dyn BridgeAtlasLookup,
-    overlay_names: &BTreeMap<u8, String>,
+    overlay_names: &BTreeMap<crate::rules::overlay_types::OverlayId, String>,
     overlay_entries: &[OverlayEntry],
     live_grid: Option<&crate::sim::overlay_grid::OverlayGrid>,
     registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
@@ -300,7 +359,10 @@ pub(crate) fn build_bridge_shadow_instances_inner(
     // For a raised bridge, use the same base as the body for both terms so
     // adjoining stencils align while keeping the native per-row depth test.
     // Ordinary overlays still project from the live ground.
-    let anchor = |cell: &ResolvedTerrainCell, overlay: u8, raw_state: u8, level: u8| {
+    let anchor = |cell: &ResolvedTerrainCell,
+                  overlay: crate::rules::overlay_types::OverlayId,
+                  raw_state: u8,
+                  level: u8| {
         let (mut sx, mut sy) = terrain::iso_to_screen(cell.rx, cell.ry, level);
         sy += cell_overlay_y_offset(overlay, cell.bridge_facts.raw_flags, raw_state);
         if cell.bridge_facts.raw_flags & crate::map::bridge_facts::BRIDGE_FLAG_ANCHOR_SELF != 0 {
@@ -312,7 +374,9 @@ pub(crate) fn build_bridge_shadow_instances_inner(
         [sx, sy]
     };
     let mut cells: Vec<_> = window
-        .terrain_cells(terrain)
+        .terrain_cells_where(terrain, move |rx, ry| {
+            live_grid.is_some_and(|grid| grid.cell(rx, ry).overlay_id.is_some())
+        })
         .filter_map(|cell| {
             let live = live_grid?.cell(cell.rx, cell.ry);
             let overlay = live.overlay_id?;
@@ -459,9 +523,18 @@ pub(crate) fn build_bridge_shadow_instances_inner(
     }
 }
 
-pub(crate) fn build_bridge_shadow_instances(state: &AppState, out: &mut Vec<SpriteInstance>) {
-    let Some(sim) = state
-        .match_state
+pub(crate) fn build_bridge_shadow_instances(
+    platform: &PlatformState,
+    config: &crate::app::config::Config,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    match_state: PresentationMatch<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+    settings: &RetailOptionsProfile,
+    out: &mut Vec<SpriteInstance>,
+) {
+    let Some(sim) = match_state
         .sim_runtime
         .presentation()
         .map(|rt| &rt.simulation)
@@ -471,37 +544,40 @@ pub(crate) fn build_bridge_shadow_instances(state: &AppState, out: &mut Vec<Spri
     let Some(terrain) = sim.resolved_terrain() else {
         return;
     };
-    let Some(atlas) = state.match_state.match_presentation.bridge_atlas.as_ref() else {
+    let Some(atlas) = match_state.match_presentation.atlases().bridge_atlas() else {
         return;
     };
-    let (origin_y, world_height) = state
-        .match_state
+    let (origin_y, world_height) = match_state
         .match_presentation
-        .terrain_grid
-        .as_ref()
+        .map_view()
+        .terrain_grid()
         .map(|g| (g.origin_y, g.world_height))
         .unwrap_or((0.0, 1.0));
-    let (cam_x, cam_y) = (
-        state.match_state.input.camera_x,
-        state.match_state.input.camera_y,
-    );
+    let (cam_x, cam_y) = (match_state.input.camera_x(), match_state.input.camera_y());
     // The shadow window is cut from the camera, the frame's corner, so it
     // takes the centring size: the battlefield and its offset on both sides.
-    let (width, height) = crate::app::input::camera::tactical_centring_size(state);
-    let zoom = state.match_state.input.zoom_level.max(f32::EPSILON);
+    let (width, height) = crate::app::input::camera::tactical_centring_size(
+        platform,
+        renderer,
+        screen,
+        match_state.match_presentation.sidebar_layout_spec(),
+        settings,
+    );
+    let zoom = match_state.input.zoom_level().max(f32::EPSILON);
     let (sw, sh) = (width as f32 / zoom, height as f32 / zoom);
     let window = bridge_shadow_window(terrain, atlas.shadow_extent(), cam_x, cam_y, sw, sh);
-    // Translucent fog: the shadow sweep is a second overlay pass, so it needs
-    // the same wall-cell concealment as the body sweep.
-    let concealment = (state.translucent_fog_enabled()
-        && !state.match_state.sandbox_full_visibility)
+    // The shadow sweep needs the same visibility check as the body sweep.
+    let concealment = (config.fog_conceals_objects(sim.session())
+        && !match_state.sandbox_full_visibility())
         .then(|| {
-            (
-                crate::app::input::commands::preferred_local_owner_name(state)
+            let viewer =
+                crate::app::input::commands::preferred_local_owner_name(&match_state.sim_runtime)
                     .as_deref()
-                    .and_then(|name| sim.interner().get(name)),
-                state.overlay_registry(),
-                sim.session().game_options().fog_of_war,
+                    .and_then(|name| sim.interner().get(name));
+            (
+                viewer,
+                overlay_registry,
+                super::helpers::effective_fog_of_war(sim, viewer),
             )
         });
     let shown = |entry: &&OverlayEntry| {
@@ -514,29 +590,27 @@ pub(crate) fn build_bridge_shadow_instances(state: &AppState, out: &mut Vec<Spri
         else {
             return true;
         };
-        let wall = registry
-            .and_then(|registry| registry.flags(overlay))
-            .is_some_and(|flags| flags.wall);
-        !(wall
-            && super::helpers::translucent_fog_conceals_cell(
-                viewer,
-                Some(sim.fog()),
-                entry.rx,
-                entry.ry,
-                fog_of_war,
-            ))
+        !super::overlays::translucent_fog_conceals_overlay(
+            registry.and_then(|registry| registry.flags(overlay)),
+            live_cell.and_then(|cell| cell.wall_owner),
+            (entry.rx, entry.ry),
+            viewer,
+            Some(sim.fog()),
+            fog_of_war,
+            Some(terrain),
+        )
     };
-    let overlays = &state.match_state.match_presentation.overlays;
+    let overlays = match_state.match_presentation.map_view().overlays();
     let build = |window: CellWindow, entries: &[OverlayEntry], out: &mut Vec<SpriteInstance>| {
         build_bridge_shadow_instances_inner(
             window,
             terrain,
             atlas,
-            &state.match_state.match_presentation.overlay_names,
+            match_state.match_presentation.map_view().overlay_names(),
             entries,
             sim.overlay_grid(),
-            state.overlay_registry(),
-            state.rules().map(|rules| (rules, sim.interner())),
+            overlay_registry,
+            rules.map(|rules| (rules, sim.interner())),
             origin_y,
             world_height,
             cam_x,
@@ -607,6 +681,7 @@ mod tests {
                 shp: "CTHSE05.SHP".into(),
                 body_frame: 3,
                 shadow_frame: 7,
+                picture: None,
             },
         );
         let mut grid = crate::sim::overlay_grid::OverlayGrid::new(8, 8);
@@ -632,6 +707,7 @@ mod tests {
                 offset_y: -7.0,
                 draw_point_offset: [0; 2],
                 extended: false,
+                page: 0,
             },
             building: OverlaySpriteEntry {
                 uv_origin: [0.0; 2],
@@ -641,6 +717,7 @@ mod tests {
                 offset_y: 1.0,
                 draw_point_offset: [0; 2],
                 extended: false,
+                page: 0,
             },
         };
         let emit = |grid: &crate::sim::overlay_grid::OverlayGrid, viewport: [f32; 4]| {
@@ -755,6 +832,7 @@ mod tests {
                             offset_y: 0.0,
                             draw_point_offset: [0; 2],
                             extended: false,
+                            page: 0,
                         },
                     )
                 })
@@ -840,6 +918,7 @@ mod tests {
                     offset_y: 0.0,
                     draw_point_offset: [0; 2],
                     extended: false,
+                    page: 0,
                 },
                 frames: Default::default(),
             };
@@ -940,16 +1019,22 @@ mod tests {
             offset_y: -150.0,
             draw_point_offset: [0; 2],
             extended: false,
+            page: 0,
         });
         let names = BTreeMap::from([(0x18, "BRIDGE1".into()), (0x19, "BRIDGE2".into())]);
         let [cam_x, cam_y, sw, sh] = [0.0, 0.0, 600.0, 400.0];
+        let mut lights = CellLightGrid::new();
+        lights.insert_profiled_light(lifted, [1.; 3], 0.5);
+        let mut light = lights.cell_light_at(lifted).unwrap().clone();
+        light.bottom_scalar = 725;
+        lights.insert_light(lifted, light);
         let mut bodies = Vec::new();
         build_bridge_body_instances_inner(
             &terrain,
             Some(&live),
             &atlas,
             &names,
-            &CellLightGrid::new(),
+            &lights,
             0.0,
             5000.0,
             cam_x,
@@ -963,6 +1048,9 @@ mod tests {
             [(3, 10), (26, 16)]
         );
         let body = &bodies[1].instance;
+        assert_eq!(body.tint, [0.5; 3]);
+        assert_eq!(body.palette_light.brightness(), 725);
+        assert_eq!(bodies[0].instance.palette_light.brightness(), 1000);
         assert_eq!(body.position, [240.0, 359.0]);
         assert_eq!(body.z_adjust, -182.0);
         assert_eq!(
@@ -1007,7 +1095,7 @@ mod tests {
     }
 
     fn test_bridge_grid(
-        cells: &[((u16, u16), u8, u8)],
+        cells: &[((u16, u16), crate::rules::overlay_types::OverlayId, u8)],
     ) -> (ResolvedTerrainGrid, crate::sim::overlay_grid::OverlayGrid) {
         let width = cells.iter().map(|c| c.0.0).max().unwrap() + 1;
         let height = cells.iter().map(|c| c.0.1).max().unwrap() + 1;
@@ -1065,6 +1153,7 @@ mod tests {
                 offset_y: 0.0,
                 draw_point_offset: [0; 2],
                 extended: false,
+                page: 0,
             },
             body_queries: std::cell::RefCell::new(Vec::new()),
             shadow_queries: std::cell::RefCell::new(Vec::new()),

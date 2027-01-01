@@ -7,10 +7,13 @@
 //! `tools/rules_oracle/ares_factory_owners.md`. These branches draw no RNG or write timers;
 //! their enclosing constructor/opening/conversion owners retain those effects.
 
-use crate::map::entities::EntityCategory;
 use crate::rules::object_type::{FactoryType, ObjectType};
 use crate::rules::ruleset::{CountryIdx, RuleSet};
+use crate::sim::entity_store::EntityStore;
 use crate::sim::house_state::HouseState;
+use crate::sim::houses::Houses;
+use crate::sim::intern::StringInterner;
+#[cfg(all(test, tests_sim_c_g))]
 use crate::sim::world::Simulation;
 
 ///1004A776 and100244C9 use a single direct ParentCountry Find, not recursive
@@ -22,24 +25,73 @@ pub(crate) fn parent_or_self_country(rules: &RuleSet, country: &str) -> Option<C
         .or_else(|| rules.country_index(country))
 }
 
-impl Simulation {
-    /// Country indexes are stable within the restored Rules registry. Resolve
-    /// every saved reference before gameplay resumes, as native swizzling does.
-    pub(crate) fn validate_factory_country_references(
-        &self,
-        rules: &RuleSet,
-    ) -> Result<(), &'static str> {
-        for entity in self.substrate.entities.values() {
-            if entity
-                .original_factory_country()
-                .is_some_and(|country| rules.country_name(country).is_none())
-            {
-                return Err("Techno original Country is absent from Rules");
-            }
+/// Country indexes are stable within the restored Rules registry. Resolve
+/// every saved reference before gameplay resumes, as native swizzling does.
+pub(crate) fn validate_factory_country_references(
+    entities: &EntityStore,
+    houses: &Houses,
+    rules: &RuleSet,
+) -> Result<(), &'static str> {
+    for entity in entities.values() {
+        if entity
+            .original_factory_country()
+            .is_some_and(|country| rules.country_name(country).is_none())
+        {
+            return Err("Techno original Country is absent from Rules");
         }
-        for house in self.houses.values() {
-            if house
-                .permanent_factory_plans()
+    }
+    for house in houses.values() {
+        if house
+            .permanent_factory_plans()
+            .iter()
+            .any(|&country| rules.country_name(country).is_none())
+        {
+            return Err("House permanent plan Country is absent from Rules");
+        }
+    }
+    Ok(())
+}
+
+///10048E90 ->10045A80 copies TechnoExt+40, including null. Called at the
+///existing successful MCV/slave-manager transfer point, never on capture.
+pub(crate) fn transfer_factory_country(entities: &mut EntityStore, source: u64, target: u64) {
+    let Some(country) = entities
+        .get(source)
+        .map(|entity| entity.original_factory_country())
+    else {
+        return;
+    };
+    if let Some(target) = entities.get_mut(target) {
+        target.initialize_factory_country(country);
+    }
+}
+
+/// `100449D0` scans the building's base Type and its three installed
+/// upgrade pointers; one Permanent flag grants that building's preserved
+/// Country to its current House. Grand_Opening (`100100B0`) passes the
+/// building; the upgrade Put hook (`10014490`) passes the upgrade being
+/// put, with no upgrades of its own, not the host.
+pub(crate) fn grant_factory_plans(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    houses: &mut Houses,
+    id: u64,
+    rules: &RuleSet,
+) {
+    let Some(building) = entities.get(id) else {
+        return;
+    };
+    if !building.category().is_structure() {
+        return;
+    }
+    let Some(country) = building.original_factory_country() else {
+        return;
+    };
+    let grants = std::iter::once(building.type_ref())
+        .chain(
+            building
+                .building_upgrades()
+                .types()
                 .iter()
                 .any(|&country| rules.country_name(country).is_none())
             {
@@ -106,7 +158,8 @@ mod tests;
 /// The qualification suffix only. Success here does not imply that FindFactory,
 ///prerequisites or the build limit permit production. All consumers call CanBuild.
 pub(crate) fn qualifies(
-    sim: &Simulation,
+    entities: &EntityStore,
+    interner: &StringInterner,
     rules: &RuleSet,
     house: &HouseState,
     target: &ObjectType,
@@ -134,9 +187,9 @@ pub(crate) fn qualifies(
     //10022258 walks House.Buildings, without the later factory availability
     //gates (power, limbo, selling, Naval). HasAllPlans belongs to the base Type.
     house.base_projection().buildings().iter().any(|&id| {
-        sim.substrate.entities.get(id).is_some_and(|building| {
+        entities.get(id).is_some_and(|building| {
             accepts(building.original_factory_country())
-                && sim
+                && interner
                     .object_type(building.type_ref(), rules)
                     .is_some_and(|ty| {
                         ty.factory_has_all_plans()

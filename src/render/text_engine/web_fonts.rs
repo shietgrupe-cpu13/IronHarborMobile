@@ -8,19 +8,19 @@
 //! draw it without that font, usually GAME.FNT's missing-glyph box.
 //!
 //! Which font draws a character comes from the fonts' character maps, which
-//! build.rs reads (`font_coverage.rs`): fallback picks the first font in the
+//! src/render_build.rs reads (`font_coverage.rs`): fallback picks the first font in the
 //! order that maps it.
 //!
 //! Noto Sans and Unifont's CJK table draw GAME.FNT's missing letters, which
 //! are made when its font loads, so the browser build fetches those two
 //! before the game starts instead ([`preload`]): the host awaits
-//! `fonts_ready()` (`crate::web`) first.
+//! `fonts_ready()` (the client's `web`) first.
 //!
 //! An installer's build leaves the same fonts out, but for Noto Sans and
 //! Unifont's table, and fetches them from the languages folder
 //! ([`crate::i18n::installed_language_dir`]): at once, so the text that asks
-//! for a font draws from it. Other builds embed every font, so nothing is
-//! fetched there.
+//! for a font draws from it. Android also loads synchronously, from a
+//! compressed frame in the library. Neither needs a network connection.
 #![cfg_attr(
     not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
     expect(dead_code, reason = "only the browser build fetches fonts")
@@ -100,6 +100,19 @@ pub(super) fn fetched(place: usize) -> Option<Blob<u8>> {
     })
 }
 
+/// On Android each compressed font is shared across text engines. Finish
+/// decoding under the lock so a concurrent first layout sees the font too.
+#[cfg(packed_fonts)]
+pub(super) fn fetch(place: usize, _folder: Option<&Path>) {
+    let mut fetches = FETCHES.lock().unwrap_or_else(PoisonError::into_inner);
+    if !fetches.iter().any(|&(known, _)| known == place) {
+        let data = fonts::unpack(fonts::bundled()[place].file);
+        fetches.push((place, Fetch::Fetched(Blob::new(Arc::new(data)))));
+        ARRIVALS.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(not(packed_fonts))]
 /// Fetch bundled font `place`, unless it was asked for already: from the
 /// browser package, or elsewhere from `folder`.
 #[cfg_attr(
@@ -172,7 +185,7 @@ pub(super) fn preloaded(file: &str) -> &'static [u8] {
 }
 
 /// Whether every file [`preload`] fetches has come.
-pub(crate) fn preloads_arrived() -> bool {
+pub fn preloads_arrived() -> bool {
     PRELOADS.iter().all(|(_, bytes)| bytes.get().is_some())
 }
 
@@ -188,81 +201,51 @@ fn version(file: &str) -> &'static str {
 }
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-pub(crate) use browser::preload;
+pub use browser::preload;
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
 mod browser {
     use wasm_bindgen::prelude::*;
 
-    // A snippet sits in `pkg/snippets/<crate>-<hash>/`, so its own URL leads
-    // to `pkg/fonts/` wherever the page loads the package from.
-    #[wasm_bindgen(inline_js = "export function veraFetchFont(path) {
-        return fetch(new URL(`../../fonts/${path}`, import.meta.url)).then((response) => {
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            return response.arrayBuffer();
-        }).then((buffer) => new Uint8Array(buffer));
-    }")]
-    extern "C" {
-        #[wasm_bindgen(js_name = veraFetchFont)]
-        fn fetch_font(path: &str) -> js_sys::Promise;
-    }
-
-    thread_local! {
-        /// [`preload`]'s promise, made once. A thread-local because a JS
-        /// promise is a `!Send` handle on the browser's main thread, and the
-        /// host asks for it through a `#[wasm_bindgen]` export with no receiver.
-        static PRELOAD: std::cell::OnceCell<js_sys::Promise> = const { std::cell::OnceCell::new() };
-    }
-
-    /// Fetch the files the game needs before it starts ([`super::PRELOADS`]),
-    /// once: the promise resolves when both have come, and rejects if one
-    /// cannot be fetched or is not what it should be.
-    pub(crate) fn preload() -> js_sys::Promise {
-        PRELOAD.with(|promise| {
-            promise
-                .get_or_init(|| {
-                    let requests: Vec<_> = super::PRELOADS
-                        .iter()
-                        .map(|(file, _)| {
-                            (
-                                *file,
-                                fetch_font(&format!("{file}?v={}", super::version(file))),
-                            )
-                        })
-                        .collect();
-                    wasm_bindgen_futures::future_to_promise(async move {
-                        for (file, request) in requests {
-                            let bytes = wasm_bindgen_futures::JsFuture::from(request)
-                                .await
-                                .map_err(|error| {
-                                    JsValue::from_str(&format!("Could not fetch {file}: {error:?}"))
-                                })?;
-                            let bytes = js_sys::Uint8Array::new(&bytes).to_vec();
-                            if file == super::fonts::NOTO_SANS_FILE
-                                && swash::FontRef::from_index(&bytes, 0).is_none()
-                            {
-                                return Err(JsValue::from_str(&format!(
-                                    "The fetched {file} is not a font"
-                                )));
-                            }
-                            log::info!("Fetched {file} ({} bytes)", bytes.len());
-                            let slot = super::PRELOADS
-                                .iter()
-                                .find(|(known, _)| *known == file)
-                                .map(|(_, slot)| slot)
-                                .expect("a preloaded file");
-                            let _ = slot.set(Vec::leak(bytes));
-                        }
-                        Ok(JsValue::UNDEFINED)
-                    })
-                })
-                .clone()
-        })
+    /// Start both font requests immediately so they load alongside the ice
+    /// terrain. The startup promise in the client's `web::fonts_ready` runs this once.
+    pub fn preload() -> impl Future<Output = Result<JsValue, JsValue>> {
+        let requests: Vec<_> = super::PRELOADS
+            .iter()
+            .map(|(file, slot)| {
+                let path = format!("fonts/{file}?v={}", super::version(file));
+                let response = wasm_bindgen_futures::JsFuture::from(
+                    crate::render::web_host::fetch_package_file(&path, false),
+                );
+                (*file, slot, response)
+            })
+            .collect();
+        async move {
+            for (file, slot, response) in requests {
+                let data = response.await.map_err(|error| {
+                    JsValue::from_str(&format!("Could not fetch {file}: {error:?}"))
+                })?;
+                let bytes = data.unchecked_into::<js_sys::Uint8Array>().to_vec();
+                if file == super::fonts::NOTO_SANS_FILE
+                    && swash::FontRef::from_index(&bytes, 0).is_none()
+                {
+                    return Err(JsValue::from_str(&format!(
+                        "The fetched {file} is not a font"
+                    )));
+                }
+                log::info!("Fetched {file} ({} bytes)", bytes.len());
+                let _ = slot.set(Vec::leak(bytes));
+            }
+            Ok(JsValue::UNDEFINED)
+        }
     }
 
     /// Fetch `file`, versioned so that a browser keeps it until it changes.
     pub(super) fn fetch(place: usize, file: &'static str, version: &str) {
-        let request = fetch_font(&format!("{file}?v={version}"));
+        let request = crate::render::web_host::fetch_package_file(
+            &format!("fonts/{file}?v={version}"),
+            false,
+        );
         wasm_bindgen_futures::spawn_local(async move {
             let bytes = match wasm_bindgen_futures::JsFuture::from(request).await {
                 Ok(bytes) => Some(js_sys::Uint8Array::new(&bytes).to_vec()),
@@ -293,11 +276,34 @@ mod tests {
 
     use super::*;
 
+    #[cfg(packed_fonts)]
+    #[test]
+    fn offline_fonts_match_the_originals_on_first_use() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts");
+        for (place, font) in fonts::bundled().iter().enumerate() {
+            let original = std::fs::read(dir.join(font.file)).unwrap();
+            if place == 0 {
+                assert!(font.data.unwrap() == original);
+            } else {
+                assert!(font.data.is_none());
+                fetch(place, None);
+                assert!(fetched(place).unwrap().data() == original, "{}", font.file);
+            }
+        }
+        let table = super::super::fnt_fill::UNIFONT_CJK_FILE;
+        assert!(fonts::unpack(table) == std::fs::read(dir.join(table)).unwrap());
+    }
+
     /// build.rs reads each bundled font's character map as swash, which draws
     /// the glyphs, does.
     #[test]
     fn coverage_matches_each_fonts_character_map() {
         for (font, (_, ranges)) in fonts::bundled().iter().zip(BUNDLED.iter()) {
+            #[cfg(packed_fonts)]
+            let unpacked = fonts::unpack(font.file);
+            #[cfg(packed_fonts)]
+            let data = unpacked.as_slice();
+            #[cfg(not(packed_fonts))]
             let data = font.data.expect("native builds embed every font");
             let font_ref = swash::FontRef::from_index(data, 0).expect("bundled font parses");
             let mut mapped = BTreeSet::new();

@@ -3,8 +3,11 @@
 //! time, packets, commands and simulation advancement stay with the game.
 
 use super::*;
+use crate::app::diagnostics::shell_capture::host::ShellMatchMut;
 use crate::app::match_runtime::network_match;
 use crate::app::match_runtime::sim_host::SimWrite;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::{UiSounds, play_ui_sounds};
 use crate::net::live_commands::{LiveWaitInfo, LiveWaitKind};
 use crate::sim::command::{Command, CommandRecord, EXIT_OPCODE, REMOVE_PLAYER_OPCODE};
 use crate::sim::rng::SimRngLogicalState;
@@ -98,33 +101,38 @@ impl FailureCapture {
         self.peer_house.is_some()
     }
 
-    pub(super) fn arm(&mut self, state: &AppState) -> Result<()> {
-        let live = state
-            .match_state
+    pub(super) fn arm(
+        &mut self,
+        match_state: &ShellMatchView<'_>,
+        rules: Option<&crate::rules::ruleset::RuleSet>,
+        strings: &Strings,
+    ) -> Result<()> {
+        let live = match_state
             .live_network
-            .as_ref()
             .context("live failure transport")?;
         ensure!(live.peers().len() == 1, "failure prefix lost its peer");
-        let sim = &state
-            .match_state
+        let sim = &match_state
             .sim_runtime
             .runtime()
             .context("failure prefix world")?
             .simulation;
         let house = i32::from(live.peers()[0].house_id());
-        let source = network_match::house_source(&state.match_state.session, sim, house)
+        let source = network_match::house_source(match_state.session, sim, house)
             .context("failure peer source")?;
         let owner = sim.houses().order()[house as usize];
-        self.peer_name = crate::app::presentation::house_ui::house_ui_name(state, owner)
-            .context("failure peer UI name")?;
+        self.peer_name = crate::app::match_protocol::house_ui::house_ui_name(
+            match_state.sim_runtime,
+            rules,
+            strings,
+            owner,
+        )
+        .context("failure peer UI name")?;
         self.peer_house = Some(house);
         self.peer_source = Some(source);
         self.sent_before = live.sent_commands();
-        self.replay_cursor = state
-            .match_state
+        self.replay_cursor = match_state
             .match_diagnostics
-            .replay_log
-            .as_ref()
+            .replay_log()
             .context("failure capture requires production command recording")?
             .ticks
             .len();
@@ -141,148 +149,210 @@ impl FailureCapture {
 
     pub(super) fn step(
         &mut self,
-        state: &mut AppState,
+        host: &mut dyn ShellCaptureHost,
         render: u32,
         route: &mut Vec<Value>,
     ) -> Result<bool> {
         if self.mode == Mode::Desync {
-            return self.observe_checksum(state, render, route);
+            let mut owners = host.owners_mut();
+            let mut sounds = UiSounds::default();
+            let frontend = owners.frontend.as_view();
+            let observed = self.observe_checksum(
+                owners.platform,
+                owners.renderer,
+                &frontend,
+                owners.dialogs,
+                &owners.loading,
+                &mut owners.match_state,
+                &mut sounds,
+                render,
+                route,
+            );
+            play_ui_sounds(
+                crate::app::shell_rules::active_rules(
+                    crate::app::shell_rules::RulesSource::of(
+                        owners.frontend.chrome.shell_route(),
+                        owners.frontend.chrome.screen(),
+                    ),
+                    owners.shell_rules,
+                    owners.match_state.sim_runtime.rules(),
+                ),
+                owners.process_assets.audio_catalog(),
+                &mut owners.audio.sfx_player,
+                sounds,
+            );
+            return observed;
         }
         let now = (crate::app::match_runtime::frame_pacer::wall_clock_ms() as u32) >> 4;
         if self.quit.is_some() {
-            return self.observe_return(state, render, route);
+            let owners = host.owners();
+            return self.observe_return(
+                &owners.frontend,
+                owners.shell_layout,
+                &owners.loading,
+                &owners.match_state,
+                render,
+                route,
+            );
         }
-        self.observe_commands(state)?;
-        let sim = &state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .context("failure world")?
-            .simulation;
-        let live = state
-            .match_state
-            .live_network
-            .as_ref()
-            .context("failure live transport")?;
-        let frame = sim.session().binary_frame();
-        let private_peers = live.connections().peers().collect::<Vec<_>>();
-        let (global_sends, global_receives) = {
-            let global = live.global();
-            (global.queued_send_count(), global.queued_receive_count())
-        };
-        self.last_live = Some(json!({"frame":frame,"sent_commands":live.sent_commands(),
-            "private_peers":private_peers.into_iter().map(|(id,endpoint)|json!({"house":id,"endpoint":endpoint.to_string()})).collect::<Vec<_>>(),
-            "progress_peers":live.peers().len(),"global_sends":global_sends,
-            "global_receives":global_receives}));
-
-        if live.peers().is_empty() {
-            return self.observe_recovery(state, render, now, route);
-        }
-        ensure!(
-            state.frontend.screen == GameScreen::InGame,
-            "failure survivor left gameplay before peer removal"
-        );
-        ensure!(
-            live.peers().len() == 1 && self.removed.is_none(),
-            "failure peer membership changed twice"
-        );
-        let Some(info) = live.wait_info() else {
-            if self.wait.take().is_some() {
-                ensure!(
-                    self.dialog.is_none(),
-                    "peer resumed after its failure dialog opened"
-                );
-                route.push(json!({"render_frame":render,"native_frame":frame,"action":"transient wait finished before peer disappearance"}));
-            }
-            return Ok(false);
-        };
-        ensure!(
-            info.kind == LiveWaitKind::Ordinary,
-            "failure run returned to initial barrier"
-        );
-        if self
-            .wait
-            .as_ref()
-            .is_none_or(|wait| wait.info.entered_at != info.entered_at)
         {
-            ensure!(self.dialog.is_none(), "confirmed wait entry changed");
-            // Borrow the live wait owner's LAN/WOL row and sampled response.
-            // This observer never supplies time or changes either deadline.
-            let wait = HeldWait::new(info, sim);
-            let (period, timeout_period) = (wait.dialog_period, wait.timeout_period);
-            self.wait = Some(wait);
-            route.push(json!({"render_frame":render,"native_frame":frame,"action":"ordinary wait reached",
-                "entry_bucket":info.entered_at,"observed_bucket":now,"response":info.response_time_at_entry,
-                "dialog_period":period,"timeout_period":timeout_period,"mode":format!("{:?}",info.mode)}));
+            let mut owners = host.owners_mut();
+            self.observe_commands(&mut owners.match_state)?;
         }
-        let wait = self.wait.as_ref().context("observed wait")?;
-        ensure!(
-            sim.pending_network_wait(),
-            "live wait has no held simulation continuation"
-        );
-        ensure!(
-            frame == wait.frame && sim.session().tick() == wait.tick,
-            "held frame committed while waiting"
-        );
-        ensure!(
-            sim.clone_scenario_rng().logical_state() == wait.rng,
-            "held frame reran simulation RNG"
-        );
-        ensure!(
-            state
+        let quit_rect = {
+            let owners = host.owners();
+            let sim = &owners
                 .match_state
-                .session
-                .network_connected_source_indices()
-                .contains(&self.peer_source.context("peer source")?),
-            "peer removed before live progress"
-        );
-        let elapsed = now.wrapping_sub(info.entered_at);
-        if state.match_state.network_wait.page().is_some() && self.dialog.is_none() {
-            ensure!(
-                elapsed >= wait.dialog_period,
-                "EA dialog opened before native deadline"
-            );
-            let page = state.match_state.network_wait.page().context("EA")?;
-            self.dialog = Some(json!({"entry_bucket":info.entered_at,"observed_bucket":now,
-                "elapsed_buckets":elapsed,"held_frame":frame,"rows":page.rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
-                "row_sources":page.rows.iter().map(|row| row.source_index).collect::<Vec<_>>(),"countdown":page.countdown}));
-            route.push(json!({"render_frame":render,"native_frame":frame,"action":"real EA dialog opened","elapsed_buckets":elapsed}));
-            if self.mode == Mode::Quit {
-                let layout =
-                    crate::app::frontend::skirmish_shell_render::current_in_game_shell_layout(
-                        state,
-                    )
-                    .map(|shell| {
-                        crate::ui::shell::connection::connection_layout(
-                            shell.width,
-                            shell.height,
-                            shell.layout,
-                            shell.button_size,
-                        )
-                    })
-                    .context("EA Quit hit geometry")?;
-                let point = set_window_pointer_to_rect_center(state, layout.quit);
-                crate::app::input::dispatch::handle_cursor_moved_in_game(state);
-                for edge in [
-                    winit::event::ElementState::Pressed,
-                    winit::event::ElementState::Released,
-                ] {
-                    crate::app::input::dispatch::handle_mouse_input(state, MouseButton::Left, edge);
-                }
-                self.quit = Some(json!({"held_frame":frame,"observed_bucket":now,"point":point}));
-                route.push(json!({"render_frame":render,"native_frame":frame,"action":"real EA Quit Game clicked","point":point}));
+                .sim_runtime
+                .runtime()
+                .context("failure world")?
+                .simulation;
+            let live = owners
+                .match_state
+                .live_network
+                .context("failure live transport")?;
+            let frame = sim.session().binary_frame();
+            let private_peers = live.connections().peers().collect::<Vec<_>>();
+            let (global_sends, global_receives) = {
+                let global = live.global();
+                (global.queued_send_count(), global.queued_receive_count())
+            };
+            self.last_live = Some(json!({"frame":frame,"sent_commands":live.sent_commands(),
+                "private_peers":private_peers.into_iter().map(|(id,endpoint)|json!({"house":id,"endpoint":endpoint.to_string()})).collect::<Vec<_>>(),
+                "progress_peers":live.peers().len(),"global_sends":global_sends,
+                "global_receives":global_receives}));
+
+            if live.peers().is_empty() {
+                return self.observe_recovery(
+                    &owners.frontend,
+                    &owners.match_state,
+                    owners.strings,
+                    render,
+                    now,
+                    route,
+                );
             }
-        } else if elapsed < wait.dialog_period {
             ensure!(
-                state.match_state.network_wait.page().is_none(),
-                "EA visible before dialog period"
+                *owners.frontend.chrome.screen() == GameScreen::InGame,
+                "failure survivor left gameplay before peer removal"
             );
+            ensure!(
+                live.peers().len() == 1 && self.removed.is_none(),
+                "failure peer membership changed twice"
+            );
+            let Some(info) = live.wait_info() else {
+                if self.wait.take().is_some() {
+                    ensure!(
+                        self.dialog.is_none(),
+                        "peer resumed after its failure dialog opened"
+                    );
+                    route.push(json!({"render_frame":render,"native_frame":frame,"action":"transient wait finished before peer disappearance"}));
+                }
+                return Ok(false);
+            };
+            ensure!(
+                info.kind == LiveWaitKind::Ordinary,
+                "failure run returned to initial barrier"
+            );
+            if self
+                .wait
+                .as_ref()
+                .is_none_or(|wait| wait.info.entered_at != info.entered_at)
+            {
+                ensure!(self.dialog.is_none(), "confirmed wait entry changed");
+                // Borrow the live wait owner's LAN/WOL row and sampled response.
+                // This observer never supplies time or changes either deadline.
+                let wait = HeldWait::new(info, sim);
+                let (period, timeout_period) = (wait.dialog_period, wait.timeout_period);
+                self.wait = Some(wait);
+                route.push(json!({"render_frame":render,"native_frame":frame,"action":"ordinary wait reached",
+                    "entry_bucket":info.entered_at,"observed_bucket":now,"response":info.response_time_at_entry,
+                    "dialog_period":period,"timeout_period":timeout_period,"mode":format!("{:?}",info.mode)}));
+            }
+            let wait = self.wait.as_ref().context("observed wait")?;
+            ensure!(
+                sim.pending_network_wait(),
+                "live wait has no held simulation continuation"
+            );
+            ensure!(
+                frame == wait.frame && sim.session().tick() == wait.tick,
+                "held frame committed while waiting"
+            );
+            ensure!(
+                sim.clone_scenario_rng().logical_state() == wait.rng,
+                "held frame reran simulation RNG"
+            );
+            ensure!(
+                owners
+                    .match_state
+                    .session
+                    .network_connected_source_indices()
+                    .contains(&self.peer_source.context("peer source")?),
+                "peer removed before live progress"
+            );
+            let elapsed = now.wrapping_sub(info.entered_at);
+            if owners.match_state.network_wait.page().is_some() && self.dialog.is_none() {
+                ensure!(
+                    elapsed >= wait.dialog_period,
+                    "EA dialog opened before native deadline"
+                );
+                let page = owners.match_state.network_wait.page().context("EA")?;
+                self.dialog = Some(json!({"entry_bucket":info.entered_at,"observed_bucket":now,
+                    "elapsed_buckets":elapsed,"held_frame":frame,"rows":page.rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+                    "row_sources":page.rows.iter().map(|row| row.source_index).collect::<Vec<_>>(),"countdown":page.countdown}));
+                route.push(json!({"render_frame":render,"native_frame":frame,"action":"real EA dialog opened","elapsed_buckets":elapsed}));
+                if self.mode == Mode::Quit {
+                    let layout =
+                        crate::app::frontend::skirmish_shell_render::current_in_game_shell_layout(
+                            owners.platform,
+                            owners.renderer,
+                            owners.frontend.chrome.screen(),
+                            owners.match_state.sim_runtime,
+                            owners.match_state.match_presentation,
+                            owners.match_state.menus,
+                            crate::app::shell_rules::active_rules(
+                                crate::app::shell_rules::RulesSource::of(
+                                    owners.frontend.chrome.shell_route(),
+                                    owners.frontend.chrome.screen(),
+                                ),
+                                owners.shell_rules,
+                                owners.match_state.sim_runtime.rules(),
+                            ),
+                            owners.settings,
+                        )
+                        .map(|shell| {
+                            crate::ui::shell::connection::connection_layout(
+                                shell.width,
+                                shell.height,
+                                shell.layout,
+                                shell.button_size,
+                            )
+                        })
+                        .context("EA Quit hit geometry")?;
+                    Some((frame, layout.quit))
+                } else {
+                    None
+                }
+            } else {
+                if elapsed < wait.dialog_period {
+                    ensure!(
+                        owners.match_state.network_wait.page().is_none(),
+                        "EA visible before dialog period"
+                    );
+                }
+                None
+            }
+        };
+        if let Some((frame, quit)) = quit_rect {
+            let point = click_in_game(host, quit);
+            self.quit = Some(json!({"held_frame":frame,"observed_bucket":now,"point":point}));
+            route.push(json!({"render_frame":render,"native_frame":frame,"action":"real EA Quit Game clicked","point":point}));
         }
         Ok(false)
     }
 
-    fn observe_commands(&mut self, state: &mut AppState) -> Result<()> {
-        if let Some(log) = state.match_state.match_diagnostics.replay_log.as_ref() {
+    fn observe_commands(&mut self, match_state: &mut ShellMatchMut<'_>) -> Result<()> {
+        if let Some(log) = match_state.match_diagnostics.replay_log() {
             ensure!(
                 log.ticks.len() >= self.replay_cursor,
                 "failure replay prefix moved backwards"
@@ -317,8 +387,7 @@ impl FailureCapture {
                 "failure capture lost command recording before REMOVEPLAYER"
             );
         }
-        let sim = &mut state
-            .match_state
+        let sim = &mut match_state
             .sim_runtime
             .write_sim(SimWrite::Debug)
             .context("observed world retained")?
@@ -372,7 +441,9 @@ impl FailureCapture {
 
     fn observe_recovery(
         &mut self,
-        state: &AppState,
+        frontend: &ShellFrontendView<'_>,
+        match_state: &ShellMatchView<'_>,
+        strings: &Strings,
         render: u32,
         now: u32,
         route: &mut Vec<Value>,
@@ -386,21 +457,15 @@ impl FailureCapture {
             .as_ref()
             .context("peer vanished without an observed ordinary wait")?;
         ensure!(self.dialog.is_some(), "timeout removed peer without EA");
-        let sim = &state
-            .match_state
+        let sim = &match_state
             .sim_runtime
             .runtime()
             .context("survivor world")?
             .simulation;
         let frame = sim.session().binary_frame();
-        let live = state
-            .match_state
-            .live_network
-            .as_ref()
-            .context("survivor transport")?;
+        let live = match_state.live_network.context("survivor transport")?;
         ensure!(
-            !state
-                .match_state
+            !match_state
                 .session
                 .network_connected_source_indices()
                 .contains(&self.peer_source.context("peer source")?),
@@ -411,13 +476,12 @@ impl FailureCapture {
             "removed peer retains private connection"
         );
         let lost_line = crate::assets::csf_file::format_csf(
-            &state.csf_label("TXT_CONNECTION_LOST", "TXT_CONNECTION_LOST"),
+            &strings.label("TXT_CONNECTION_LOST", "TXT_CONNECTION_LOST"),
             &[crate::assets::csf_file::CsfArg::Str(&self.peer_name)],
         );
-        let lost_count = state
-            .match_state
-            .match_presentation
-            .message_list
+        let lost_count = match_state
+            .messages
+            .list()
             .messages()
             .iter()
             .filter(|message| message.text == lost_line)
@@ -434,7 +498,7 @@ impl FailureCapture {
             self.removal_frame = Some(frame);
             self.removed = Some(
                 json!({"observed_bucket":now,"elapsed_buckets":now.wrapping_sub(wait.info.entered_at),
-                "native_frame":frame,"message":lost_line,"connected_sources":state.match_state.session.network_connected_source_indices()}),
+                "native_frame":frame,"message":lost_line,"connected_sources":match_state.session.network_connected_source_indices()}),
             );
             route.push(json!({"render_frame":render,"native_frame":frame,"action":"real timeout removed peer","message":lost_line}));
         } else {
@@ -444,8 +508,8 @@ impl FailureCapture {
         let house = &sim.houses()[&owner];
         let alive = sim
             .entities()
-            .values_sorted()
-            .filter(|entity| entity.owner() == owner && entity.is_alive())
+            .iter_with_core()
+            .filter(|&(_, entity, core)| entity.owner() == owner && core.is_alive())
             .count();
         if self.death.is_none() && house.is_defeated() && alive == 0 {
             ensure!(
@@ -465,11 +529,11 @@ impl FailureCapture {
             route.push(json!({"render_frame":render,"native_frame":frame,"action":"ordinary REMOVEPLAYER House cleanup completed"}));
         }
         let recovered = frame.saturating_sub(self.removal_frame.context("removal frame")?);
-        let natural_result = state.frontend.score_page.is_some()
-            && matches!(state.frontend.screen, GameScreen::MissionResult { .. });
+        let natural_result = frontend.scores.score_page().is_some()
+            && matches!(frontend.chrome.screen(), GameScreen::MissionResult { .. });
         if self.death.is_some() && (recovered >= 50 || natural_result) {
             ensure!(
-                !state.match_state.network_wait.waiting() && !sim.pending_network_wait(),
+                !match_state.network_wait.waiting() && !sim.pending_network_wait(),
                 "recovery retained a held frame"
             );
             ensure!(
@@ -488,14 +552,19 @@ impl FailureCapture {
 
     fn observe_checksum(
         &mut self,
-        state: &mut AppState,
+        platform: &PlatformState,
+        renderer: &RendererState,
+        frontend: &ShellFrontendView<'_>,
+        dialogs: &mut crate::ui::shell::controller::DialogController,
+        loading: &ShellLoadingView<'_>,
+        match_state: &mut ShellMatchMut<'_>,
+        sounds: &mut UiSounds,
         render: u32,
         route: &mut Vec<Value>,
     ) -> Result<bool> {
         use crate::app::match_runtime::network_failure;
         let (frame, tick, rng, mismatch) = {
-            let sim = &state
-                .match_state
+            let sim = &match_state
                 .sim_runtime
                 .runtime()
                 .context("desync world")?
@@ -519,11 +588,11 @@ impl FailureCapture {
                 "checksum modal is not the expected admitted peer mismatch"
             );
             ensure!(
-                state.match_state.network_failure.is_some()
-                    && state.frontend.shell_controller.top_id() == Some(network_failure::DIALOG),
+                match_state.network_failure.is_some()
+                    && dialogs.top_id() == Some(network_failure::DIALOG),
                 "real checksum CE dialog is absent"
             );
-            let labels = network_failure::labels(state);
+            let labels = network_failure::labels(match_state.sim_runtime);
             ensure!(
                 labels.0.0 == "TXT_OUT_OF_SYNC" && labels.1.0 == "TXT_STOP",
                 "another error dialog replaced the checksum modal"
@@ -549,22 +618,61 @@ impl FailureCapture {
             }
             let rect = crate::ui::shell::modal::menu_message_box(
                 1,
-                state.render_width() as i32,
-                state.render_height() as i32,
+                renderer.render_width(frontend.chrome.screen()) as i32,
+                renderer.render_height(frontend.chrome.screen()) as i32,
             )
             .button(0);
-            set_window_pointer_to_rect_center(state, rect);
-            network_failure::cursor_moved(state);
+            set_window_pointer_to_rect_center(
+                renderer,
+                frontend.chrome.screen(),
+                match_state.input,
+                rect,
+            );
+            network_failure::cursor_moved(
+                platform,
+                renderer,
+                frontend.chrome.screen(),
+                dialogs,
+                match_state.sim_runtime,
+                match_state.input,
+                match_state.match_presentation,
+                match_state.network_failure,
+                sounds,
+            );
             if held.pressed_render.is_none() {
-                network_failure::mouse(state, MouseButton::Left, true);
+                network_failure::mouse(
+                    platform,
+                    renderer,
+                    frontend.chrome.screen(),
+                    dialogs,
+                    match_state.sim_runtime,
+                    match_state.input,
+                    match_state.match_presentation,
+                    match_state.network_failure,
+                    sounds,
+                    MouseButton::Left,
+                    true,
+                );
                 held.pressed_render = Some(render);
                 route.push(json!({"render_frame":render,"native_frame":frame,"action":"actual checksum CE Stop pressed; frame and RNG held"}));
             } else if held.released_render.is_none() {
-                network_failure::mouse(state, MouseButton::Left, false);
+                network_failure::mouse(
+                    platform,
+                    renderer,
+                    frontend.chrome.screen(),
+                    dialogs,
+                    match_state.sim_runtime,
+                    match_state.input,
+                    match_state.match_presentation,
+                    match_state.network_failure,
+                    sounds,
+                    MouseButton::Left,
+                    false,
+                );
                 held.released_render = Some(render);
                 route.push(json!({"render_frame":render,"native_frame":frame,"action":"actual checksum CE Stop released through normal input"}));
             }
-            MoviesCapture::restore_neutral_pointer(state);
+            MoviesCapture::restore_neutral_pointer(&renderer.gpu, match_state.input);
             return Ok(false);
         }
         let Some(held) = &self.checksum else {
@@ -574,7 +682,7 @@ impl FailureCapture {
             held.released_render.is_some(),
             "checksum continuation cleared without Stop acknowledgement"
         );
-        if state.frontend.screen != GameScreen::MainMenu || !lobby_settled(state) {
+        if *frontend.chrome.screen() != GameScreen::MainMenu || !lobby_settled(frontend) {
             return Ok(false);
         }
         ensure!(
@@ -582,16 +690,15 @@ impl FailureCapture {
             "checksum Stop did not commit exactly one native aborted tail"
         );
         ensure!(
-            state.match_state.live_network.is_none()
-                && state.match_state.lan_service.is_some()
-                && !state.match_state.network_wait.waiting()
-                && state.match_state.network_failure.is_none()
-                && state.frontend.shell_controller.top_id() != Some(network_failure::DIALOG)
-                && state.match_state.session.network_setup().is_none()
-                && state.frontend.loading_session.is_none()
-                && state.match_state.scenario_exit.is_none()
-                && !state
-                    .match_state
+            match_state.live_network.is_none()
+                && match_state.lan_service.is_some()
+                && !match_state.network_wait.waiting()
+                && match_state.network_failure.is_none()
+                && dialogs.top_id() != Some(network_failure::DIALOG)
+                && match_state.session.network_setup().is_none()
+                && !loading.is_loading()
+                && match_state.scenario_exit.is_none()
+                && !match_state
                     .sim_runtime
                     .runtime()
                     .context("returned desync world")?
@@ -610,43 +717,41 @@ impl FailureCapture {
 
     fn observe_return(
         &mut self,
-        state: &AppState,
+        frontend: &ShellFrontendView<'_>,
+        shell_layout: &crate::app::frontend::shell_layout::ShellLayout,
+        loading: &ShellLoadingView<'_>,
+        match_state: &ShellMatchView<'_>,
         render: u32,
         route: &mut Vec<Value>,
     ) -> Result<bool> {
         ensure!(
-            state.match_state.scenario_exit.is_none(),
+            match_state.scenario_exit.is_none(),
             "EA Quit started EXIT teardown"
         );
         ensure!(
-            matches!(
-                state.frontend.screen,
-                GameScreen::InGame | GameScreen::MainMenu
-            ),
+            matches!(frontend.chrome.screen(), GameScreen::InGame | GameScreen::MainMenu),
             "unexpected Quit destination"
         );
         let online = self.wait.as_ref().context("Quit held frame")?.info.mode
             == crate::net::live_commands::LiveCommandMode::Wol;
         // This host's VERA room comes back right after the match
         // (`return_after_match`), alone; the original-style room returns to BB.
-        let room = !online && !state.frontend.native_shell_ui;
+        let room = !online && !shell_layout.native_controls();
         let settled = if online {
-            super::online::online_lobby_settled(state)
+            super::online::online_lobby_settled(frontend)
         } else if room {
-            setup_settled(state, true)
-                && state
-                    .match_state
+            setup_settled(frontend, shell_layout, true)
+                && match_state
                     .session
                     .network_setup()
                     .is_some_and(|launch| launch.humans.len() == 1)
         } else {
-            state.frontend.lan.is_some() && lobby_settled(state)
+            frontend.lan.is_some() && lobby_settled(frontend)
         };
-        if state.frontend.screen != GameScreen::MainMenu || !settled {
+        if *frontend.chrome.screen() != GameScreen::MainMenu || !settled {
             return Ok(false);
         }
-        let sim = &state
-            .match_state
+        let sim = &match_state
             .sim_runtime
             .runtime()
             .context("returned world retained")?
@@ -657,20 +762,19 @@ impl FailureCapture {
             "EA Quit did not commit exactly one held tail"
         );
         ensure!(
-            !sim.pending_network_wait() && !state.match_state.network_wait.waiting(),
+            !sim.pending_network_wait() && !match_state.network_wait.waiting(),
             "EA Quit retained wait state"
         );
         ensure!(
-            state.match_state.live_network.is_none(),
+            match_state.live_network.is_none(),
             "EA Quit retained live command owner"
         );
         ensure!(
-            state.match_state.lan_service.is_some(),
+            match_state.lan_service.is_some(),
             "EA Quit dropped the portable LAN service"
         );
         ensure!(
-            (room || state.match_state.session.network_setup().is_none())
-                && state.frontend.loading_session.is_none(),
+            (room || match_state.session.network_setup().is_none()) && !loading.is_loading(),
             "EA Quit retained setup/loading"
         );
         self.returned = Some(
@@ -697,7 +801,7 @@ impl FailureCapture {
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_shell_capture))]
 mod tests {
     use super::*;
     use crate::net::live_commands::LiveCommandMode;

@@ -22,13 +22,14 @@
 //! it, it ends with the match, and it ends when the key is pressed on the
 //! same factories again or fewer than two of them are left.
 
-use crate::app::AppState;
-use crate::app::input::commands::{
-    command_executed_by, preferred_local_owner_name, try_schedule_command,
-};
+use crate::app::input::commands::{CommandBus, command_executed_by, try_schedule_command};
 use crate::app::input::dispatch::selected_stable_ids_in_order;
-use crate::app::match_audio::QuietSound;
-use crate::map::entities::EntityCategory;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_audio::{MatchAudioState, QuietSound};
+use crate::app::match_diagnostics::MatchDiagnosticsState;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::ui_sound::UiSounds;
+use crate::net::live_commands::LiveCommandSession;
 use crate::rules::object_type::{FactoryType, ObjectCategory};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::command::Command;
@@ -126,14 +127,14 @@ impl RotationGroup {
 
 /// The local player's rotation groups, at most one for each kind.
 #[derive(Debug, Default)]
-pub(crate) struct PrimaryRotationState {
+pub struct PrimaryRotationState {
     groups: Vec<RotationGroup>,
 }
 
 /// The member that takes over from `primary`: the next in order, wrapping
 /// round, or the first when the primary is not one of them. `None` when no
 /// other member can.
-pub(crate) fn next_primary(members: &[u64], primary: Option<u64>) -> Option<u64> {
+pub fn next_primary(members: &[u64], primary: Option<u64>) -> Option<u64> {
     let next = match primary.and_then(|id| members.iter().position(|&member| member == id)) {
         Some(at) => members[(at + 1) % members.len()],
         None => *members.first()?,
@@ -160,10 +161,10 @@ fn factory_kind(
     id: u64,
     owner: InternedId,
 ) -> Option<Kind> {
-    let entity = sim.entities().get(id)?;
-    if !entity.is_alive()
+    let (entity, core) = sim.entities().get_with_core(id)?;
+    if !core.is_alive()
         || !control.can_manage_primary_house(entity.owner(), owner)
-        || entity.category() != EntityCategory::Structure
+        || !entity.category().is_structure()
     {
         return None;
     }
@@ -296,7 +297,6 @@ impl PrimaryRotationState {
             }
         }
     }
-}
 
 /// Send the groups' orders; each one admitted leaves its "Primary building
 /// selected" line unheard on this game until frame `until`.
@@ -337,13 +337,60 @@ fn send(
     });
 }
 
+/// Send the groups' orders; each one admitted leaves its "Primary building
+/// selected" line unheard on this game until frame `until`.
+fn send(
+    sim_runtime: &mut SimHost,
+    match_diagnostics: &MatchDiagnosticsState,
+    live_network: Option<&LiveCommandSession>,
+    match_audio: &mut MatchAudioState,
+    rotation: &mut PrimaryRotationState,
+    owner_name: &str,
+    owner: InternedId,
+    turns: Vec<Turn>,
+    now: u64,
+) {
+    let until = command_executed_by(sim_runtime, live_network, now);
+    rotation.admit_turns(turns, until, |order| {
+        // A full local queue is backpressure: the order goes out later, and
+        // the turn is still owed. Any other refusal is permanent, and the
+        // group does not offer the turn again.
+        let no_room = sim_runtime
+            .runtime()
+            .is_some_and(|runtime| runtime.simulation.available_local_command_slots() == 0);
+        if try_schedule_command(sim_runtime, match_diagnostics, live_network, owner_name, order)
+            .is_none()
+        {
+            return if no_room {
+                Admitted::NoRoom
+            } else {
+                Admitted::Refused
+            };
+        }
+        match_audio.quiet_mut().expect(
+            QuietSound::HouseEva {
+                owner,
+                event: PRIMARY_SELECTED_EVA,
+            },
+            now,
+            until,
+        );
+        Admitted::Yes
+    });
+}
+
 /// The Rotate Primary key.
-pub(crate) fn hotkey_pressed(state: &mut AppState) {
-    let Some(owner_name) = preferred_local_owner_name(state) else {
+pub fn hotkey_pressed(
+    input: &mut MatchInputState,
+    match_audio: &mut MatchAudioState,
+    bus: &mut CommandBus<'_>,
+    sounds: &mut UiSounds,
+) {
+    let Some(owner_name) = bus.local_owner() else {
         return;
     };
-    let mut rotation = std::mem::take(&mut state.match_state.input.primary_rotation);
-    let result = state.match_state.sim_runtime.runtime().and_then(|runtime| {
+    let mut rotation = std::mem::take(input.primary_rotation_mut());
+    let result = bus.sim_runtime.runtime().and_then(|runtime| {
         let sim = &runtime.simulation;
         let rules = &runtime.resources.rules;
         let owner = sim.interner().get(&owner_name)?;
@@ -351,8 +398,8 @@ pub(crate) fn hotkey_pressed(state: &mut AppState) {
         let selected = selected_stable_ids_in_order(
             Some(sim),
             Some(rules),
-            &state.match_state.input.selection_order,
-            state.match_state.input.selection_order_pending,
+            input.selection_order(),
+            input.selection_order_pending(),
         );
         let (rotating, turns) = rotation.toggle(sim, rules, owner, &selected, now)?;
         Some((owner, now, rotating, turns))
@@ -369,15 +416,21 @@ pub(crate) fn hotkey_pressed(state: &mut AppState) {
 
 /// Once per logic frame: every [`CHECK_INTERVAL`] frames look at the groups
 /// and send their orders.
-pub(crate) fn frame_pass(state: &mut AppState) {
-    if state.match_state.input.primary_rotation.groups.is_empty() {
+pub fn frame_pass(
+    input: &mut MatchInputState,
+    sim_runtime: &mut SimHost,
+    match_diagnostics: &MatchDiagnosticsState,
+    live_network: Option<&LiveCommandSession>,
+    match_audio: &mut MatchAudioState,
+) {
+    if input.primary_rotation().groups.is_empty() {
         return;
     }
-    let Some(owner_name) = preferred_local_owner_name(state) else {
+    let Some(owner_name) = sim_runtime.local_player_owner().map(str::to_owned) else {
         return;
     };
-    let mut rotation = std::mem::take(&mut state.match_state.input.primary_rotation);
-    let result = state.match_state.sim_runtime.runtime().and_then(|runtime| {
+    let mut rotation = std::mem::take(input.primary_rotation_mut());
+    let result = sim_runtime.runtime().and_then(|runtime| {
         let sim = &runtime.simulation;
         let now = sim.session().tick();
         if now % CHECK_INTERVAL != 0 {

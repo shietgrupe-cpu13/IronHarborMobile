@@ -1,7 +1,12 @@
 //! User save/load requests; input and dialogs only select the operation.
 
-use crate::app::AppState;
-use crate::app::match_runtime::sim_host::SimWrite;
+use crate::app::audio_runtime::AppAudioRuntime;
+use crate::app::diagnostics::state::DiagnosticsState;
+use crate::app::match_runtime::state::MatchState;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::{AppState, PlatformState};
+use crate::ui::game_screen::GameScreen;
 
 use std::path::{Path, PathBuf};
 
@@ -27,28 +32,101 @@ pub(crate) enum SaveCommandError {
 }
 
 #[cfg(feature = "dev-overlays")]
-pub(crate) fn quicksave(state: &mut AppState) {
-    log_save_result("Quicksave", save(state, None, SaveDestination::New));
+pub(crate) fn quicksave(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    match_state: &mut MatchState,
+    persistence: &super::PersistenceState,
+    settings: &super::options_profile::RetailOptionsProfile,
+    audio: &AppAudioRuntime,
+    diag: &DiagnosticsState,
+    process_assets: &ProcessAssets,
+) {
+    log_save_result(
+        "Quicksave",
+        save(
+            platform,
+            renderer,
+            screen,
+            match_state,
+            persistence,
+            settings,
+            audio,
+            diag,
+            process_assets,
+            None,
+            SaveDestination::Player(None),
+        ),
+    );
 }
 
 /// UI save/create/explicit overwrite request. A new timestamp-name collision
 /// is an error, never implicit permission to overwrite an existing save.
 /// This is the VERA snapshot format; it does not claim native SAV compatibility.
 pub(crate) fn save_game(
-    state: &mut AppState,
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    match_state: &mut MatchState,
+    persistence: &super::PersistenceState,
+    settings: &super::options_profile::RetailOptionsProfile,
+    audio: &AppAudioRuntime,
+    diag: &DiagnosticsState,
+    process_assets: &ProcessAssets,
     description: &str,
     overwrite: Option<&Path>,
 ) -> Result<PathBuf, SaveCommandError> {
+    crate::util::crash::breadcrumb("save/player", 0);
     save(
-        state,
+        platform,
+        renderer,
+        screen,
+        match_state,
+        persistence,
+        settings,
+        audio,
+        diag,
+        process_assets,
         Some(description),
-        overwrite.map_or(SaveDestination::New, SaveDestination::Existing),
+        SaveDestination::Player(overwrite),
+    )
+}
+
+/// The opt-in autosave (`persistence::autosave`): the match under
+/// `description` in the one autosave slot.
+pub(crate) fn autosave_game(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    match_state: &mut MatchState,
+    persistence: &super::PersistenceState,
+    settings: &super::options_profile::RetailOptionsProfile,
+    audio: &AppAudioRuntime,
+    diag: &DiagnosticsState,
+    process_assets: &ProcessAssets,
+    description: &str,
+) -> Result<PathBuf, SaveCommandError> {
+    crate::util::crash::breadcrumb("save/autosave", 0);
+    save(
+        platform,
+        renderer,
+        screen,
+        match_state,
+        persistence,
+        settings,
+        audio,
+        diag,
+        process_assets,
+        Some(description),
+        SaveDestination::Autosave,
     )
 }
 
 enum SaveDestination<'a> {
-    New,
-    Existing(&'a Path),
+    Player(Option<&'a Path>),
+    /// `autosave::FILE_NAME`, replacing the previous autosave.
+    Autosave,
     InitialCampaign(&'a str),
 }
 
@@ -56,24 +134,32 @@ enum SaveDestination<'a> {
 /// Only the process Rules borrow escapes; this lets the frame mutate its world
 /// before the exact MainTick55DBCD save boundary.
 pub(crate) fn prepare_initial_campaign_save<'a>(
-    state: &AppState,
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    match_state: &MatchState,
+    persistence: &super::PersistenceState,
+    settings: &super::options_profile::RetailOptionsProfile,
+    audio: &AppAudioRuntime,
+    diag: &DiagnosticsState,
     rules_owner: Option<&'a crate::rules::process_owner::NativeRulesProcessOwner>,
 ) -> Option<Result<PreparedSave<'a>, SaveCommandError>> {
-    let campaign = state
-        .match_state
+    let campaign = match_state
         .sim_runtime
         .runtime()
         .is_some_and(|runtime| !runtime.simulation.session().game_mode_nonzero());
-    state
-        .persistence
+    persistence
         .initial_campaign_save_pending(campaign)
         .then(|| {
             prepare_save(
-                state,
-                Some(&format!(
-                    "[{}]",
-                    state.match_state.campaign_names.save_title()
-                )),
+                platform,
+                renderer,
+                screen,
+                match_state,
+                settings,
+                audio,
+                diag,
+                Some(&format!("[{}]", match_state.campaign_names.save_title())),
                 rules_owner,
             )
         })
@@ -118,20 +204,37 @@ fn initial_campaign_filename(scenario: &str) -> String {
 }
 
 fn save(
-    state: &mut AppState,
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    match_state: &mut MatchState,
+    persistence: &super::PersistenceState,
+    settings: &super::options_profile::RetailOptionsProfile,
+    audio: &AppAudioRuntime,
+    diag: &DiagnosticsState,
+    process_assets: &ProcessAssets,
     name: Option<&str>,
     destination: SaveDestination<'_>,
 ) -> Result<PathBuf, SaveCommandError> {
-    let prepared = prepare_save(state, name, state.process_assets.native_rules())?;
+    let prepared = prepare_save(
+        platform,
+        renderer,
+        screen,
+        match_state,
+        settings,
+        audio,
+        diag,
+        name,
+        process_assets.native_rules(),
+    )?;
     prepared.write(
-        &state
-            .match_state
+        &match_state
             .sim_runtime
             .runtime()
             .ok_or(SaveCommandError::MissingSimulation)?
             .simulation,
-        &state.persistence.repository,
-        &mut state.match_state.scenario_elapsed_clock,
+        &persistence.repository,
+        &mut match_state.scenario_elapsed_clock,
         destination,
     )
 }
@@ -150,52 +253,56 @@ pub(crate) struct PreparedSave<'a> {
     tactical_view: crate::sim::snapshot::SavedTacticalView,
     local_view: crate::sim::snapshot::saved_local_view::SavedLocalView,
     resources: crate::sim::snapshot::scenario_resources::SavedScenarioResourcesRef<'a>,
+    saved_laser_trails: Option<crate::sim::snapshot::SavedLaserTrails>,
 }
 
 fn prepare_save<'a>(
-    state: &AppState,
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    match_state: &MatchState,
+    settings: &super::options_profile::RetailOptionsProfile,
+    audio: &AppAudioRuntime,
+    diag: &DiagnosticsState,
     name: Option<&str>,
     rules_owner: Option<&'a crate::rules::process_owner::NativeRulesProcessOwner>,
 ) -> Result<PreparedSave<'a>, SaveCommandError> {
-    let sanitized = name.map(sanitize_save_name);
-    if sanitized.as_deref() == Some("") {
-        return Err(SaveCommandError::EmptyDescription);
-    }
-    let runtime = state
-        .match_state
+    let sanitized = name
+        .map(|raw| {
+            super::SaveRepository::filename_part(raw).ok_or(SaveCommandError::EmptyDescription)
+        })
+        .transpose()?;
+    let runtime = match_state
         .sim_runtime
         .runtime()
         .ok_or(SaveCommandError::MissingSimulation)?;
-    let map_hash = state
-        .match_state
-        .loaded_map_hash
+    let map_hash = match_state
+        .map_meta
+        .hash()
         .ok_or(SaveCommandError::MissingMapHash)?;
     let sim = &runtime.simulation;
     let now = crate::util::time::SystemTime::now()
         .duration_since(crate::util::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut sinking_waterlines = state
-        .match_state
-        .match_presentation
-        .sinking_waterlines
-        .borrow()
-        .saved();
+    let mut sinking_waterlines = match_state.match_presentation.saved_waterlines();
     sinking_waterlines.retain(|(id, _)| sim.entities().contains(*id));
-    let presentation = &state.match_state.match_presentation;
-    let active_tab = saved_active_tab(presentation.active_sidebar_tab);
+    let presentation = &match_state.match_presentation;
+    let active_tab = saved_active_tab(presentation.sidebar().active_tab());
     let sidebar_order = presentation
-        .sidebar_projection
+        .sidebar()
+        .projection()
+        .model
         .saved_order()
         .map(|order| order.with_active_tab(active_tab));
-    // Phobos keeps `SWSidebar_Enable` in the scenario extension, so it rides
-    // the local presentation envelope rather than the simulation hash.
-    #[cfg(feature = "phobos")]
-    let sidebar_order = sidebar_order.map(|mut order| {
-        order.set_sw_sidebar_expanded(state.match_state.match_presentation.sw_sidebar.expanded);
-        order
-    });
-    let tactical_view = crate::app::input::camera::saved_tactical_view(state);
+    let tactical_view = crate::app::input::camera::saved_tactical_view(
+        platform,
+        renderer,
+        screen,
+        &match_state.input,
+        match_state.match_presentation.sidebar_layout_spec(),
+        settings,
+    );
     let rules_owner = rules_owner.ok_or(SaveCommandError::MissingResources("process rules"))?;
     let processed =
         rules_owner
@@ -209,66 +316,70 @@ fn prepare_save<'a>(
         .as_ref()
         .ok_or(SaveCommandError::MissingResources("terrain template"))?
         .capture_saved_template()?;
-    let source = state
-        .match_state
-        .loaded_map_source
-        .as_ref()
+    let source = match_state
+        .map_meta
+        .source()
         .ok_or(SaveCommandError::MissingResources("map source"))?;
-    let presentation = &state.match_state.match_presentation;
-    let mut local_view = state.match_state.input.capture_saved_local_view(
+    let presentation = &match_state.match_presentation;
+    let mut local_view = match_state.input.capture_saved_local_view(
         sim,
         &runtime.resources.rules,
-        &presentation.sidebar_gadget_state,
+        presentation.sidebar().gadgets(),
     )?;
-    local_view.set_power_bar(presentation.power_bar_anim.saved());
+    local_view.set_power_bar(presentation.sidebar().power_bar_anim().saved());
     local_view.set_radar_housing(
         presentation
-            .radar_anim
-            .as_ref()
+            .radar()
+            .radar_anim()
             .map(crate::render::radar::anim::RadarAnimState::saved_housing),
     );
-    local_view.set_credits_counter(
-        state
-            .match_state
-            .local_player_owner()
-            .and_then(|owner| presentation.sidebar_projection.saved_credits_counter(owner)),
-    );
-    local_view.set_radar_events(presentation.minimap.as_ref().map_or_else(
+    local_view.set_credits_counter(match_state.local_player_owner().and_then(|owner| {
+        presentation
+            .sidebar()
+            .projection()
+            .model
+            .saved_credits_counter(owner)
+    }));
+    local_view.set_radar_events(presentation.radar().minimap().map_or_else(
         Default::default,
         crate::render::radar::minimap::MinimapRenderer::saved_radar_events,
     ));
     log::debug!(
         "Save: captured Power at {}ms: {:?}",
-        state.radar_presentation_ms(),
-        presentation.power_bar_anim,
+        crate::app::diagnostics::state::radar_presentation_ms(
+            diag,
+            match_state.sim_runtime.committed_tick(),
+        ),
+        presentation.sidebar().power_bar_anim(),
     );
     let map = crate::sim::snapshot::scenario_resources::SavedMapMetadata::capture(
         map_hash,
         source,
-        &state.match_state.map_basic,
-        &state.match_state.map_ranking,
-        &state.match_state.campaign_names,
-        &presentation.terrain_objects,
-        &presentation.house_roster,
-        &presentation.house_color_map,
-        presentation.lighting.saved_config(),
+        match_state.map_meta.basic(),
+        match_state.map_meta.ranking(),
+        &match_state.campaign_names,
+        presentation.map_view().terrain_objects(),
+        presentation.colors().house_roster(),
+        presentation.house_color_map(),
+        presentation.effects().lighting().saved_config(),
         0, // Patched from the authoritative clock at the actual save boundary.
-        state.match_state.session.local_player_name(),
-        state.audio.theme.saved_slots(),
-        presentation.radar_movies.scenario_hold(),
+        match_state.session.local_player_name(),
+        audio.theme.saved_slots(),
+        presentation.radar().radar_movies().scenario_hold(),
     )
     // Save_Game's VocClass::SaveStaticSounds (`0x00751620`): the map's
     // retained coordinate sounds, so a load can restart its ambient loops.
     // RESIDUAL: the audio owner keeps the list, so a session with no sound
     // device saves none and a later load with sound stays quiet there.
     .with_static_sounds(
-        state
-            .audio
+        audio
             .sfx_player
             .as_ref()
             .map(crate::audio::sfx::SfxPlayer::saved_static_sounds)
             .unwrap_or_default(),
-    );
+    )
+    .with_replay_start(match_state.match_diagnostics.replay_start_for_save());
+    let saved_laser_trails = presentation.effects().saved_laser_trails();
     let resources = crate::sim::snapshot::scenario_resources::SavedScenarioResourcesRef::capture(
         &runtime.resources,
         processed,
@@ -283,11 +394,12 @@ fn prepare_save<'a>(
         sanitized,
         timestamp: now,
         sinking_waterlines,
-        lighting: presentation.lighting.clone(),
+        lighting: presentation.effects().lighting().clone(),
         sidebar_order,
         tactical_view,
         local_view,
         resources,
+        saved_laser_trails,
     })
 }
 
@@ -296,7 +408,7 @@ fn prepare_save<'a>(
 ///
 /// [`SavedSidebarOrder::active_tab`]: crate::sim::snapshot::SavedSidebarOrder::active_tab
 pub(crate) fn saved_active_tab(tab: crate::ui::sidebar::SidebarTab) -> u8 {
-    tab.tab_index() as u8
+    tab.strip_index() as u8
 }
 
 impl PreparedSave<'_> {
@@ -328,7 +440,7 @@ impl PreparedSave<'_> {
             .set_elapsed_buckets(clock_save.accumulated_buckets());
         let (cell_lighting, anim_intensities) = self.lighting.saved_at(sim);
         self.local_view.set_lighting(cell_lighting);
-        let bytes = crate::sim::snapshot::GameSnapshot::save_validated_with_presentation(
+        let bytes = crate::sim::snapshot::GameSnapshot::save_validated_with_presentation_and_laser_trails(
             sim,
             self.map_hash,
             self.rules_hash,
@@ -340,23 +452,21 @@ impl PreparedSave<'_> {
             Some(&self.tactical_view),
             Some(&self.local_view),
             Some(&self.resources),
+            self.saved_laser_trails.as_ref(),
         );
         let result = bytes.map_err(SaveCommandError::Encode).and_then(|bytes| {
             match destination {
-                SaveDestination::Existing(path) => repository
-                    .overwrite_existing(path, &bytes)
-                    .map(|()| path.to_path_buf()),
+                SaveDestination::Player(overwrite) => repository.write_player_slot(
+                    overwrite,
+                    self.sanitized.as_deref(),
+                    sim.session().tick(),
+                    self.timestamp,
+                    &bytes,
+                ),
                 SaveDestination::InitialCampaign(filename) => {
                     repository.write_initial_campaign(filename, &bytes)
                 }
-                SaveDestination::New => {
-                    let tick = sim.session().tick();
-                    let filename = match self.sanitized {
-                        Some(name) => format!("save_{name}_tick{tick}_{}.bin", self.timestamp),
-                        None => format!("save_tick{tick}_{}.bin", self.timestamp),
-                    };
-                    repository.write_named(&filename, &bytes)
-                }
+                SaveDestination::Autosave => repository.write_autosave(&bytes),
             }
             .map_err(Into::into)
         });
@@ -367,6 +477,69 @@ impl PreparedSave<'_> {
         );
         result
     }
+}
+
+#[cfg(all(test, tests_app))]
+pub(crate) fn write_prepared_save_for_test(
+    runtime: &crate::sim::runtime::SimRuntime,
+    owner: &crate::rules::process_owner::NativeRulesProcessOwner,
+    map: &crate::sim::snapshot::scenario_resources::SavedMapMetadata,
+    name: &str,
+    lighting: crate::app::presentation::lighting::MatchLighting,
+    local_view: crate::sim::snapshot::saved_local_view::SavedLocalView,
+    saved_laser_trails: Option<crate::sim::snapshot::SavedLaserTrails>,
+    repository: &super::SaveRepository,
+) -> Result<PathBuf, SaveCommandError> {
+    let terrain = runtime
+        .resources
+        .terrain_template
+        .as_ref()
+        .ok_or(SaveCommandError::MissingResources("terrain template"))?
+        .capture_saved_template()?;
+    let processed = owner
+        .saved_scenario_rules()
+        .ok_or(SaveCommandError::MissingResources(
+            "processed scenario rules",
+        ))?;
+    let resources = crate::sim::snapshot::scenario_resources::SavedScenarioResourcesRef::capture(
+        &runtime.resources,
+        processed,
+        owner.fixed_art().content_hash(),
+        terrain,
+        map.clone(),
+    );
+    let sanitized =
+        super::SaveRepository::filename_part(name).ok_or(SaveCommandError::EmptyDescription)?;
+    let prepared = PreparedSave {
+        map_hash: map.map_hash(),
+        rules_hash: runtime.resources.rules.simulation_config_hash(),
+        description: name.to_owned(),
+        sanitized: Some(sanitized),
+        timestamp: 123,
+        sinking_waterlines: Vec::new(),
+        lighting,
+        sidebar_order: None,
+        tactical_view: crate::sim::snapshot::SavedTacticalView {
+            view_center_world_pixels: [0.0, 0.0],
+            zoom: 1.0,
+            focus_start: [0, 0],
+            focus_target: [0, 0],
+            focus_rate_bits: 0,
+            focus_progress_bits: 0.0f32.to_bits(),
+            last_ai_frame: 0,
+        },
+        local_view,
+        resources,
+        saved_laser_trails,
+    };
+    let mut clock =
+        crate::app::match_runtime::frame_pacer::ScenarioElapsedClock::from_saved_accumulator(0, 0);
+    prepared.write(
+        &runtime.simulation,
+        repository,
+        &mut clock,
+        SaveDestination::Player(None),
+    )
 }
 
 #[cfg(feature = "dev-overlays")]
@@ -385,93 +558,94 @@ fn log_save_result(label: &str, result: Result<PathBuf, SaveCommandError>) {
     }
 }
 
-/// Sanitize a user-typed save name for use in a filename.
-///
-/// Replaces Windows-reserved characters (`/ \ : * ? " < > |`) with `_`,
-/// trims surrounding whitespace, then caps at 64 chars. Returns an empty
-/// string for empty/whitespace-only input.
-fn sanitize_save_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars().take(64) {
-        match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => out.push('_'),
-            c if c.is_control() => out.push('_'),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
+#[cfg(test)]
+use crate::app::persistence::state::PendingSavedGameLoad;
 #[cfg(feature = "dev-overlays")]
-pub(crate) fn quickload(state: &mut AppState) {
-    let path = match state
-        .persistence
-        .repository
-        .quickload_path_by_modified_time()
+pub(crate) use crate::app::persistence::state::quickload;
+pub(crate) use crate::app::persistence::state::request_saved_game_load;
+
+/// Every event-loop turn: check whether an opt-in autosave is due.
+pub(crate) fn poll_autosave(
+    platform: &crate::app::PlatformState,
+    renderer: &crate::app::renderer_state::RendererState,
+    screen: &crate::ui::game_screen::GameScreen,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
+    persistence: &mut super::PersistenceState,
+    settings: &super::options_profile::RetailOptionsProfile,
+    audio: &crate::app::audio_runtime::AppAudioRuntime,
+    diag: &crate::app::diagnostics::state::DiagnosticsState,
+    process_assets: &crate::app::process_assets::ProcessAssets,
+) {
+    let minutes = settings.autosave_minutes();
+    let frame = match_state
+        .sim_runtime
+        .runtime()
+        .map(|runtime| runtime.simulation.session().binary_frame());
+    // While the player chooses a dropship loadout, the match has yet to begin.
+    let in_match = *screen == crate::ui::game_screen::GameScreen::InGame
+        && frame.is_some()
+        && !match_state.choosing_dropship_loadout();
+    let single_player = match_state.session_mode().is_single_player();
+    let now = crate::util::time::Instant::now();
+    if !in_match {
+        persistence.autosave.reset();
+        return;
+    }
+    if !persistence
+        .autosave
+        .should_save(now, minutes, single_player, frame)
     {
-        Some(p) => p,
-        None => {
-            log::warn!(
-                "Quickload: no save files found in {}/",
-                state.persistence.repository.directory().display()
-            );
-            return;
-        }
-    };
-    request_saved_game_load(state, path);
-}
-
-pub(crate) struct PendingSavedGameLoad {
-    path: PathBuf,
-    convert: bool,
-    presented: bool,
-}
-
-impl PendingSavedGameLoad {
-    fn new(path: PathBuf, convert: bool) -> Self {
-        Self {
-            path,
-            convert,
-            presented: false,
-        }
+        return;
     }
-
-    fn advance(&mut self, present: impl FnOnce() -> bool) -> Option<&Path> {
-        if !self.presented {
-            self.presented = present();
-            return None;
-        }
-        Some(self.path.as_path())
+    let map = match_state
+        .sim_runtime
+        .runtime()
+        .map(|runtime| runtime.simulation.session().map_name().to_owned())
+        .unwrap_or_default();
+    let map = map.rsplit_once('.').map_or(map.as_str(), |(stem, _)| stem);
+    match autosave_game(
+        platform,
+        renderer,
+        screen,
+        match_state,
+        persistence,
+        settings,
+        audio,
+        diag,
+        process_assets,
+        &format!("Autosave {map}"),
+    ) {
+        Ok(path) => log::info!("Autosave: {}", path.display()),
+        Err(error) => log::warn!("Autosave failed: {error}"),
     }
-}
-
-/// LoadOptions559D60 shows F0 before LoadGame67E440. Returning after that
-/// frame gives the browser a paint opportunity before synchronous restoration.
-pub(crate) fn request_saved_game_load(state: &mut AppState, path: PathBuf) {
-    queue_saved_game_load(state, path, false);
-}
-
-pub(crate) fn request_saved_game_conversion(state: &mut AppState, path: PathBuf) {
-    queue_saved_game_load(state, path, true);
-}
-
-fn queue_saved_game_load(state: &mut AppState, path: PathBuf, convert: bool) {
-    if state.persistence.pending_load.is_none() {
-        state.persistence.pending_load = Some(PendingSavedGameLoad::new(path, convert));
-        state.platform.window.request_redraw();
-    }
+    persistence
+        .autosave
+        .mark_saved(crate::util::time::Instant::now(), frame);
 }
 
 /// Called before ordinary frame service; the retained browser owns failure UI.
 pub(crate) fn pump_saved_game_load(state: &mut AppState) -> Option<bool> {
     let mut pending = state.persistence.pending_load.take()?;
-    let convert = pending.convert;
     let Some(path) = pending.advance(|| {
-        match crate::app::loading::pump::present_saved_game_loading(state) {
+        let rules_source = crate::app::shell_rules::RulesSource::of(
+            state.frontend.chrome.shell_route(),
+            state.frontend.chrome.screen(),
+        );
+        match crate::app::loading::pump::present_saved_game_loading(
+            &mut state.platform,
+            &mut state.renderer,
+            &mut state.shell_art,
+            &mut state.frontend,
+            &state.dialogs,
+            &state.shell_layout,
+            &mut state.match_state,
+            rules_source,
+            &state.shell_rules,
+            &state.process_assets,
+            &state.strings,
+            &state.settings,
+            &mut state.saved_games,
+        ) {
             Ok(presented) => presented,
             Err(error) => {
                 // Like missing native progress artwork, presentation failure
@@ -481,38 +655,81 @@ pub(crate) fn pump_saved_game_load(state: &mut AppState) -> Option<bool> {
             }
         }
     }) else {
-        let presented = pending.presented;
+        let presented = pending.is_presented();
         state.persistence.pending_load = Some(pending);
         state.platform.window.request_redraw();
         return Some(presented);
     };
-    let from_menu = state.frontend.screen == crate::ui::game_screen::GameScreen::MainMenu;
-    let from_browser = state
-        .match_state
-        .match_presentation
-        .saved_game_browser
-        .is_some();
-    let mut converted = None;
-    let result = (|| {
-        if convert {
-            if state.match_state.live_network.is_some() {
-                return Err(super::PreparedLoadError::NetworkMatch);
-            }
-            converted = Some(state.persistence.repository.migrate_for_load(path)?);
-        }
-        restore_save_file(state, converted.as_deref().unwrap_or(path))
-    })();
-    let was_converted = converted.is_some();
-    let path = converted.as_deref().unwrap_or(path);
+    let from_menu = *state.frontend.chrome.screen() == crate::ui::game_screen::GameScreen::MainMenu;
+    let from_browser = state.match_state.menus.saved_game_browser().is_some();
+    let result = restore_save_file(state, path);
+    let loaded = result.is_ok();
     if from_menu {
-        crate::app::App::finish_load_saved_game_from_menu(state, path, result, was_converted);
+        crate::app::shell_load_saved_game::finish_load_saved_game_from_menu(
+            state.frontend.chrome.screen(),
+            &mut state.saved_games,
+            &mut state.match_state.menus,
+            &state.strings,
+            path,
+            result,
+        );
     } else if from_browser {
-        crate::app::App::finish_saved_game_load(state, path, result, was_converted);
+        let rules_source = crate::app::shell_rules::RulesSource::of(
+            state.frontend.chrome.shell_route(),
+            state.frontend.chrome.screen(),
+        );
+        crate::app::App::finish_saved_game_load(
+            &mut state.platform,
+            &state.config,
+            &state.renderer,
+            &mut state.shell_art,
+            &mut state.frontend,
+            &mut state.saved_games,
+            &mut state.dialogs,
+            &state.shell_layout,
+            &mut state.match_state,
+            rules_source,
+            &state.shell_rules,
+            &state.process_assets,
+            &state.strings,
+            &mut state.audio,
+            &state.persistence,
+            &mut state.settings,
+            path,
+            result,
+        );
     } else if let Err(error) = result {
         #[cfg(feature = "dev-overlays")]
         log_prepared_load_error(path, &error);
         #[cfg(not(feature = "dev-overlays"))]
         log::warn!("Load: {}: {error}", path.display());
+    }
+    if loaded
+        && let Some(page) =
+            crate::app::loading::transitions::dropship_screen_page(&state.match_state)
+    {
+        let source = crate::app::shell_rules::RulesSource::of(
+            state.frontend.chrome.shell_route(),
+            state.frontend.chrome.screen(),
+        );
+        crate::app::App::enter_in_game_menu_state(
+            &mut state.platform,
+            &state.config,
+            &state.renderer,
+            &mut state.shell_art,
+            &mut state.frontend,
+            &mut state.dialogs,
+            &state.shell_layout,
+            &mut state.match_state,
+            source,
+            &state.shell_rules,
+            &state.process_assets,
+            &state.strings,
+            &mut state.audio,
+            &state.persistence,
+            &mut state.settings,
+            page,
+        );
     }
     state.platform.window.request_redraw();
     Some(false)
@@ -525,7 +742,26 @@ pub(crate) fn try_load_save_file(
     state: &mut AppState,
     path: &Path,
 ) -> Result<(), crate::app::persistence::PreparedLoadError> {
-    if let Err(error) = crate::app::loading::pump::present_saved_game_loading(state) {
+    crate::util::crash::breadcrumb("load/save", 0);
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
+    );
+    if let Err(error) = crate::app::loading::pump::present_saved_game_loading(
+        &mut state.platform,
+        &mut state.renderer,
+        &mut state.shell_art,
+        &mut state.frontend,
+        &state.dialogs,
+        &state.shell_layout,
+        &mut state.match_state,
+        rules_source,
+        &state.shell_rules,
+        &state.process_assets,
+        &state.strings,
+        &state.settings,
+        &mut state.saved_games,
+    ) {
         log::warn!("Saved-game loading dialog presentation failed: {error:#}");
     }
     restore_save_file(state, path)
@@ -543,10 +779,19 @@ fn restore_save_file(
     // UI559DBC->69BB40->5BF450 precedes the lower load, including failure;
     // a failed load leaves the radar to wind its clip down itself.
     let wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
-    crate::app::radar_movie::retire_for_load(state, wall_ms);
-    crate::app::chrono_screen::retire(state, wall_ms);
+    crate::app::radar_movie::retire_for_load(
+        &mut state.match_state.match_presentation,
+        &mut state.audio,
+        wall_ms,
+    );
+    crate::app::chrono_screen::retire(
+        state.frontend.chrome.screen(),
+        &mut state.match_state.presentation_mut(),
+        &mut state.audio,
+        wall_ms,
+    );
     use crate::app::persistence::{PreparedLoadError, PreparedSavedGame, SavedGamePreparationView};
-    let from_menu = state.frontend.screen == crate::ui::game_screen::GameScreen::MainMenu;
+    let from_menu = *state.frontend.chrome.screen() == crate::ui::game_screen::GameScreen::MainMenu;
     let Some(mut assets) = state.process_assets.lease_for_loading() else {
         return Err(PreparedLoadError::Resources(
             "retail assets are unavailable".into(),
@@ -562,7 +807,7 @@ fn restore_save_file(
             .native_rules()
             .ok_or(PreparedLoadError::MissingRules)?;
         let load_clock = crate::app::match_runtime::frame_pacer::wall_clock_ms;
-        PreparedSavedGame::from_repository(
+        let prepared = PreparedSavedGame::from_repository(
             SavedGamePreparationView {
                 repository: &state.persistence.repository,
                 current_simulation: state
@@ -570,10 +815,10 @@ fn restore_save_file(
                     .sim_runtime
                     .runtime()
                     .map(|runtime| &runtime.simulation),
-                frontend_main: &state.frontend.frontend_main_rng,
+                frontend_main: state.random.main(),
                 rules_owner,
                 tile_cache: &state.process_assets.tile_variant_selector_cache,
-                lighting: &state.match_state.match_presentation.lighting,
+                lighting: state.match_state.match_presentation.effects().lighting(),
                 load_clock: &load_clock,
             },
             &mut assets,
@@ -583,32 +828,43 @@ fn restore_save_file(
             state
                 .match_state
                 .match_presentation
-                .in_game_options
+                .in_game_options()
                 .detail_level,
-        )
+        )?;
+        #[cfg(target_os = "horizon")]
+        let prepared = {
+            // Sprites and sidebar art can reject a save. Keep the current
+            // match intact until those checks pass, then free its textures
+            // before uploading the incoming map's terrain.
+            crate::app::match_runtime::sim_tick_driver::finish_threaded_frame(state);
+            state
+                .match_state
+                .match_presentation
+                .drop_outgoing_match_gpu();
+            state.renderer.unit_frame.reset_world_art();
+            state.renderer.terrain_picture.clear();
+            state.shell_art.release_chrome();
+            let gpu = &state.renderer.gpu;
+            let submission = gpu.queue().submit(std::iter::empty());
+            let _ = gpu.device().poll(wgpu::PollType::Wait {
+                submission_index: submission,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            });
+            prepared.with_terrain_atlas(&assets, gpu, &state.renderer.batch_renderer)?
+        };
+        Ok::<_, PreparedLoadError>(prepared)
     })();
     // Every recoverable outcome returns this exact process manager. Its save
     // preparation guard has already restored outgoing lookup order on error.
     state.process_assets.return_from_loading(assets);
     let prepared = prepared?;
     crate::app::match_runtime::restore::commit_prepared_load(state, path, prepared, from_menu);
-    if from_menu {
-        let runtime = state
-            .match_state
-            .sim_runtime
-            .write_sim(SimWrite::Lifecycle)
-            .expect("saved world committed");
-        resume_menu_saved_game_rng(
-            &mut runtime.simulation,
-            &mut crate::app::match_bootstrap::OrdinaryMatchSeedClock,
-        );
-    }
     Ok(())
 }
 
 /// Main52E619 initializes the stock Scenario/Main streams after loading
 /// from the menu. The custom snapshot path retains its saved continuation.
-pub(super) fn resume_menu_saved_game_rng(
+pub(crate) fn resume_menu_saved_game_rng(
     simulation: &mut crate::sim::world::Simulation,
     clock: &mut impl crate::app::match_bootstrap::MatchSeedClock,
 ) {
@@ -630,16 +886,14 @@ fn log_prepared_load_error(
         PreparedLoadError::ReadFile(source) => {
             log::warn!("Load: could not read {}: {source}", path.display())
         }
-        PreparedLoadError::MissingRules
-        | PreparedLoadError::NetworkMatch
-        | PreparedLoadError::SaveMigration(_) => {
+        PreparedLoadError::MissingRules | PreparedLoadError::NetworkMatch => {
             log::warn!("Load: {error}")
         }
-        #[cfg(test)]
         PreparedLoadError::MissingCurrentSimulation
         | PreparedLoadError::MissingMapHash
         | PreparedLoadError::MissingTerrainTemplate => log::error!("Load: {error}"),
         PreparedLoadError::Snapshot(source) => log::error!("Load: {source}"),
+        PreparedLoadError::Migration(source) => log::error!("Load: converting old save: {source}"),
         PreparedLoadError::Restore(source) => {
             log::error!("Load: restoration validation failed: {source}")
         }
@@ -661,32 +915,41 @@ fn log_prepared_load_error(
 
 #[cfg(all(test, tests_app))]
 mod save_name_tests {
-    use super::sanitize_save_name;
+    use crate::app::persistence::SaveRepository;
     use crate::sim::snapshot::GameSnapshot;
     use crate::sim::world::Simulation;
 
     #[test]
-    fn empty_returns_empty() {
-        assert_eq!(sanitize_save_name(""), "");
-        assert_eq!(sanitize_save_name("   "), "");
-        assert_eq!(sanitize_save_name("\t\n"), "");
+    fn empty_description_has_no_filename() {
+        assert_eq!(SaveRepository::filename_part(""), None);
+        assert_eq!(SaveRepository::filename_part("   "), None);
+        assert_eq!(SaveRepository::filename_part("\t\n"), None);
     }
 
     #[test]
     fn strips_path_separators() {
-        assert_eq!(sanitize_save_name("../foo"), ".._foo");
-        assert_eq!(sanitize_save_name("a/b\\c"), "a_b_c");
+        assert_eq!(
+            SaveRepository::filename_part("../foo").as_deref(),
+            Some(".._foo")
+        );
+        assert_eq!(
+            SaveRepository::filename_part("a/b\\c").as_deref(),
+            Some("a_b_c")
+        );
     }
 
     #[test]
     fn strips_windows_reserved_chars() {
-        assert_eq!(sanitize_save_name("a:b*c?d\"e<f>g|h"), "a_b_c_d_e_f_g_h");
+        assert_eq!(
+            SaveRepository::filename_part("a:b*c?d\"e<f>g|h").as_deref(),
+            Some("a_b_c_d_e_f_g_h")
+        );
     }
 
     #[test]
     fn gsi_17_02_unicode_filename_cap_preserves_exact_envelope_description() {
         let raw_description = "保存".repeat(40);
-        let filename_part = sanitize_save_name(&raw_description);
+        let filename_part = SaveRepository::filename_part(&raw_description).unwrap();
         assert_eq!(filename_part.chars().count(), 64);
 
         let mut sim = Simulation::new();
@@ -699,6 +962,21 @@ mod save_name_tests {
 }
 
 #[cfg(all(test, tests_app))]
+mod saved_tab_tests {
+    use crate::ui::sidebar::SidebarTab;
+
+    /// A save made on the experimental Aircraft or Naval tab records the
+    /// Vehicles strip, so the file keeps the original four strips.
+    #[test]
+    fn the_aircraft_and_naval_tabs_save_as_the_vehicles_strip() {
+        let vehicles = super::saved_active_tab(SidebarTab::Vehicle);
+        assert_eq!(vehicles, 3);
+        assert_eq!(super::saved_active_tab(SidebarTab::Aircraft), vehicles);
+        assert_eq!(super::saved_active_tab(SidebarTab::Naval), vehicles);
+    }
+}
+
+#[cfg(all(test, tests_app))]
 mod pending_load_tests {
     use super::PendingSavedGameLoad;
     use std::path::PathBuf;
@@ -706,7 +984,7 @@ mod pending_load_tests {
     #[test]
     fn restoration_waits_for_a_presented_loading_frame() {
         for path in ["menu-save.bin", "in-game-save.sav"] {
-            let mut pending = PendingSavedGameLoad::new(PathBuf::from(path), false);
+            let mut pending = PendingSavedGameLoad::new(PathBuf::from(path));
             // A lost/minimized surface must retry the loading frame first.
             assert!(pending.advance(|| false).is_none());
             // Successful presentation still returns to the event loop.

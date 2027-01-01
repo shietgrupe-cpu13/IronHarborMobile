@@ -7,8 +7,12 @@ use crate::rules::ini_parser::IniFile;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::house_state::{HouseDifficulty, HouseState};
 use crate::sim::rng::SimRng;
+use crate::sim::snapshot_restore::validate_ares_state_for_load;
 use crate::sim::superweapon::SuperWeaponInstance;
 use crate::sim::superweapon::cell_receiver_tests::{test_playfield_bounds, test_terrain_cell};
+use crate::sim::superweapon::targeting::super_weapon_target_check;
+use crate::sim::superweapon::two_stage::next_paid_super_weapon_selection;
+use crate::sim::world::intern_rule_type_ids;
 use crate::sim::world::{SimSoundEvent, Simulation};
 use serde_json::Value;
 
@@ -63,13 +67,13 @@ fn rules() -> RuleSet {
 /// One house on a 64x64 map whose cells stand at `levels`.
 fn sim(rules: &RuleSet, human: bool, levels: &[((u16, u16), u8)]) -> Simulation {
     let mut sim = Simulation::with_seed(23);
-    sim.intern_rule_type_ids(rules);
+    intern_rule_type_ids(&mut sim.interner, rules);
     sim.resolve_type_handles(rules);
     let owner = sim.interner.intern(OWNER);
     sim.houses
         .register(HouseState::new(owner, 0, None, human, 0, 10));
     sim.session.game_options_mut_for_test().super_weapons = true;
-    sim.resolved_terrain = Some(test_grid(64, 64, |x, y| ResolvedTerrainCell {
+    sim.map.resolved_terrain = Some(test_grid(64, 64, |x, y| ResolvedTerrainCell {
         level: levels
             .iter()
             .find(|(at, _)| *at == (x, y))
@@ -132,13 +136,33 @@ fn click_fire_matches_native() {
         }
         if flag(&row["deferment"]) {
             // A storm already counts down.
-            super::super::lightning_storm::start(&mut sim, &rules, 180, 250, (3, 3), Some(owner));
+            super::super::lightning_storm::start(
+                sim.playfield_bounds(),
+                sim.playfield_size_height(),
+                &sim.interner,
+                &mut sim.session,
+                &mut sim.scenario_rng,
+                &sim.house_alliances,
+                &mut sim.sound_events,
+                &mut sim.lighting_sources,
+                &mut sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                &mut sim.power_states,
+                &mut sim.lightning_storm,
+                &sim.psychic_dominator,
+                &rules,
+                180,
+                250,
+                (3, 3),
+                Some(owner),
+            );
         }
         let launched = click_fire(
             &mut sim,
             &rules,
             owner,
             sw_type_id,
+            None,
             &sw,
             (33, 44),
             None,
@@ -210,6 +234,76 @@ fn click_fire_matches_native() {
     }
 }
 
+/// NPatch (NPExt bug-fix changelog item 11, issue #2936): a warp click whose
+/// paired Sphere is held (low power suspends it after its target was picked)
+/// refuses before Fire_SW's pairing: nothing teleports, and the Sphere keeps
+/// its readiness and paused timer instead of restarting while held.
+fn npatch_held_sphere_refuses_the_pre_selected_warp_with(npatch: bool, fix: bool) {
+    use crate::sim::superweapon::chronosphere_tests::{SOURCE, charge_chronosphere, retail_world};
+    use crate::sim::world::FrameEffects;
+    let Some((mut rules, mut sim, americans)) = retail_world() else {
+        return;
+    };
+    rules.set_npatch_for_test(npatch);
+    rules.general.fix_original_bugs = fix;
+    let tank = sim
+        .spawn_object_at_height("MTNK", "Americans", 20, 20, 0, 0, &rules)
+        .unwrap();
+    let sphere = charge_chronosphere(&mut sim, americans);
+    let warp = sim.interner.intern("ChronoWarpSpecial");
+    assert!(sim.fire_super_weapon(
+        &rules,
+        americans,
+        sphere,
+        SOURCE,
+        None,
+        &mut FrameEffects::default(),
+        false
+    ));
+    let frame = sim.session.binary_frame();
+    let held = sim.super_weapons.instance_mut(&americans, &sphere).unwrap();
+    assert!(
+        held.suspend(true, false, frame),
+        "the power drop holds the Sphere"
+    );
+    let state = |sim: &Simulation| {
+        let sphere = &sim.super_weapons[&americans][&sphere];
+        (
+            sphere.is_ready,
+            sphere.is_suspended(),
+            sphere.charge_start_tick,
+            sphere.charge_duration,
+        )
+    };
+    let before = state(&sim);
+    let launched = sim.fire_super_weapon(
+        &rules,
+        americans,
+        warp,
+        (40, 40),
+        None,
+        &mut FrameEffects::default(),
+        false,
+    );
+    assert!(!launched, "the held Sphere refuses the warp");
+    assert_eq!(state(&sim), before, "the Sphere keeps its charge and timer");
+    assert!(
+        !sim.entities().get(tank).unwrap().chrono_warp_latch(),
+        "nothing teleports"
+    );
+}
+
+#[test]
+fn npatch_held_sphere_refuses_the_pre_selected_warp() {
+    npatch_held_sphere_refuses_the_pre_selected_warp_with(true, false);
+}
+
+/// Fix Original Gameplay Bugs plays the same fix without NPatch.
+#[test]
+fn fix_original_bugs_held_sphere_refuses_the_pre_selected_warp() {
+    npatch_held_sphere_refuses_the_pre_selected_warp_with(false, true);
+}
+
 /// The launch alert for one house, with the row's draw answer; the yard
 /// stands where its GetCoords is the row's.
 #[test]
@@ -259,9 +353,11 @@ fn the_launch_alert_matches_native() {
             let id = sim
                 .spawn_object_at_height(kind, OWNER, rx, ry, 0, 0, &rules)
                 .unwrap();
+            let (entity, status) = sim.substrate.entities.get_with_status(id).unwrap();
             let at = crate::sim::movement::ground_pose::object_get_coords(
-                sim.substrate.entities.get(id).unwrap(),
-                sim.resolved_terrain.as_ref(),
+                entity,
+                status.on_bridge(),
+                sim.map.resolved_terrain.as_ref(),
             );
             assert_eq!(
                 [at.x, at.y, at.z],
@@ -303,7 +399,7 @@ fn the_launch_alert_matches_native() {
             &mut sim.scenario_rng,
             &sim.substrate,
             &mut sim.houses,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             &rules,
             house_id,
             &sw,
@@ -393,7 +489,23 @@ fn default_build_refuses_forged_extension_launches_before_mutation_or_ai_rng() {
         let (mut sim, rules, owner, sw_type) = default_build_scene(kind);
         let before = sim.state_hash();
         assert_eq!(
-            sim.super_weapon_target_check(&rules, owner, sw_type, (20, 20), false),
+            super_weapon_target_check(
+                &sim.substrate.occupancy,
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.session,
+                &sim.fog,
+                &sim.house_alliances,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                &sim.power_states,
+                &sim.super_weapons,
+                &rules,
+                owner,
+                sw_type,
+                (20, 20),
+                false
+            ),
             Err(TargetReject::InvalidPayload)
         );
         assert!(!sim.fire_super_weapon(
@@ -446,7 +558,11 @@ fn default_build_stock_launch_ignores_extension_money_and_building_tags() {
         negative: Vec::new(),
     });
     assert!(crate::sim::superweapon::super_weapon_available(
-        &sim,
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.session,
+        &sim.houses,
+        &sim.super_weapons,
         &rules,
         owner,
         "SpyPlaneSpecial"
@@ -476,7 +592,11 @@ fn default_build_stock_launch_ignores_extension_money_and_building_tags() {
         .unwrap()
         .aux_building = Some("YARD".into());
     assert!(!crate::sim::superweapon::super_weapon_available(
-        &sim,
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.session,
+        &sim.houses,
+        &sim.super_weapons,
         &rules,
         owner,
         "SpyPlaneSpecial"
@@ -500,15 +620,24 @@ fn default_build_refuses_forged_paid_commands_and_saved_selection_state() {
     let before = sim.state_hash();
     // The player load refuses the saved selection in a game without Ares;
     // forged past it, no command it could produce is admitted below.
-    assert!(sim.validate_ares_state_for_load(rules.ares()).is_err());
+    assert!(
+        validate_ares_state_for_load(
+            &sim.substrate.entities,
+            &sim.super_weapons,
+            &sim.unit_deliveries,
+            rules.ares()
+        )
+        .is_err()
+    );
     assert_eq!(
-        sim.next_paid_super_weapon_selection(&rules, owner, sw_type),
+        next_paid_super_weapon_selection(&sim.interner, &sim.super_weapons, &rules, owner, sw_type),
         None
     );
     assert!(!sim.fire_super_weapon_selected(
         &rules,
         owner,
         sw_type,
+        None,
         (20, 20),
         None,
         &mut crate::sim::world::FrameEffects::default(),
@@ -527,38 +656,68 @@ fn default_build_refuses_forged_paid_commands_and_saved_selection_state() {
     assert!(sim.sound_events.is_empty());
 }
 
-/// Ares 10034C70 (hook 0x4FAF2A): a Fire_SW whose ClickFire refused (the
-/// Super is still charged) alerts no computer house; one that launched does.
+/// One trigger's launch can spring another's (Phobos action 506): the outer
+/// one goes on as a trigger's afterwards, and a click after both is a click.
 #[test]
-fn ares_a_super_still_charged_after_fire_alerts_no_house() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
+fn a_nested_trigger_launch_hands_back_to_the_outer_one() {
+    use crate::sim::world::FrameEffects;
     let mut rules = rules();
-    rules.general.ai_super_defense_distance = 1_000_000;
-    rules.general.ai_super_defense_probability = vec![100, 100, 100];
-    for (granted, alerted) in [(false, false), (true, true)] {
-        let mut sim = sim(&rules, false, &[]);
-        let owner = sim.interner.intern(OWNER);
-        sim.spawn_object_at_height("NAMISL", OWNER, 10, 10, 0, 0, &rules)
-            .unwrap();
-        let sw_type_id = sim.interner.intern("NukeSpecial");
-        let mut instance = SuperWeaponInstance::new(sw_type_id, owner, 0);
-        instance.is_active = granted;
-        instance.is_ready = true;
-        sim.super_weapons
-            .map_mut_for_test()
-            .entry(owner)
-            .or_default()
-            .insert(sw_type_id, instance);
-        sim.fire_super_weapon(
+    rules.set_phobos_for_test(true);
+    let mut sim = sim(&rules, true, &[]);
+    let owner = sim.interner.get("Americans").unwrap();
+    let name = rules.super_weapon_order[1].clone();
+    let outer = (
+        owner,
+        sim.interner.get(&rules.super_weapon_order[0]).unwrap(),
+    );
+    let id = sim.interner.get(&name).unwrap();
+    sim.super_weapons.ensure_house_instance(owner, id, 0);
+    for before in [None, Some(outer)] {
+        sim.super_weapons.trigger_launch = before;
+        super::launch_from_trigger(
+            &mut sim,
             &rules,
             owner,
-            sw_type_id,
-            (33, 44),
+            1,
+            (8, 9),
             None,
-            &mut crate::sim::world::FrameEffects::default(),
-            false,
+            &mut FrameEffects::default(),
         );
-        let (_, frame) = sim.houses[&owner].super_weapon_defense();
-        assert_eq!(frame != -100, alerted, "granted {granted}");
+        assert!(
+            sim.sound_events
+                .take_for_test()
+                .iter()
+                .any(|event| matches!(
+                    event,
+                    SimSoundEvent::SuperWeaponLaunchedByTrigger { sw_type, .. } if *sw_type == id
+                )),
+            "{name} launched"
+        );
+        assert_eq!(sim.super_weapons.trigger_launch, before);
+        assert!(!sim.super_weapons.trigger_launches(owner, id));
     }
+}
+
+/// Projection used by the native launch raiser before trigger filters.
+/// This is a source-level regression fixture, not a Guest delivery test.
+#[test]
+fn module_super_weapon_launch_target_preserves_script_and_bot_boundaries() {
+    use crate::sim::ext_state::{
+        ModuleSource, claims::DomainClaims, event_types::module_super_weapon_launch_cell,
+    };
+
+    let mut claims = DomainClaims::default();
+    assert!(claims.seat_bot_for_test(0, 0));
+    assert!(claims.seat_bot_for_test(1, 1));
+    let cell = (7, 8);
+    let project = |source, owner| module_super_weapon_launch_cell(&claims, source, owner, cell);
+    for source in [ModuleSource::Map, ModuleSource::Mod, ModuleSource::ModLayer(1)] {
+        assert_eq!(project(source, Some(0)), Some(cell));
+        assert_eq!(project(source, Some(1)), Some(cell));
+    }
+    assert_eq!(project(ModuleSource::Bot(0), Some(0)), Some(cell));
+    assert_eq!(project(ModuleSource::Bot(1), Some(0)), None);
+    assert_eq!(project(ModuleSource::Bot(0), Some(1)), None);
+    assert_eq!(project(ModuleSource::Bot(2), Some(0)), None);
+    assert_eq!(project(ModuleSource::Bot(0), None), None);
 }

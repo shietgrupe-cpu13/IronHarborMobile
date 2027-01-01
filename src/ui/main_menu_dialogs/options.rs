@@ -7,7 +7,7 @@
 //! with the shared widget painter. The model owns no profile, filesystem,
 //! audio device, window or child-dialog callback.
 
-pub(crate) mod shell;
+pub mod shell;
 
 use crate::ui::shell::page::PageCue;
 use std::ops::{Index, IndexMut};
@@ -21,16 +21,16 @@ use std::ops::{Index, IndexMut};
 /// is VERA's [`Zoom`] list now. The last four are captions `0xD5` itself never
 /// shows: the in-game menu's Back and Game Controls page, and the Yes and No
 /// beside the boxes of VERA's Esc menu.
-pub(crate) const LAUNCHER_LABEL_SPECS: &[(&str, &str)] = &[
+pub const LAUNCHER_LABEL_SPECS: &[(&str, &str)] = &[
     ("GUI:OptionsMenu", "Options"),
     ("GUI:MainMenu", "Main Menu"),
     ("GUI:Keyboard", "Keyboard"),
+    ("GUI:Sound", "Sound"),
     ("GUI:DisplayOptions", "Display Options"),
     ("GUI:GameOptions", "Game Options"),
     ("GUI:UIOptions", "UI Options"),
     ("GUI:AudioOptions", "Audio Options"),
     ("GUI:VisualDetails", "Visual Details"),
-    ("GUI:Difficulty", "Difficulty"),
     ("GUI:Tooltips", "Tooltips"),
     ("GUI:ScrollRate", "Scroll Rate"),
     ("GUI:TargetLines", "Target Lines"),
@@ -41,9 +41,6 @@ pub(crate) const LAUNCHER_LABEL_SPECS: &[(&str, &str)] = &[
     ("GUI:Blank", ""),
     ("TXT_LOW", "Low"),
     ("TXT_HIGH", "High"),
-    ("TXT_EASY", "Easy"),
-    ("TXT_NORMAL", "Normal"),
-    ("TXT_HARD", "Hard"),
     ("TXT_SLOWEST", "Slowest"),
     ("TXT_SLOWER", "Slower"),
     ("TXT_SLOW", "Slow"),
@@ -60,35 +57,31 @@ pub(crate) const LAUNCHER_LABEL_SPECS: &[(&str, &str)] = &[
 const BROWSER: bool = cfg!(all(target_arch = "wasm32", target_os = "unknown"));
 /// The Display page's VSync (`GpuContext::set_vsync`). The browser presents
 /// with the page's own refresh, so its build has no box.
-pub(crate) const HAS_VSYNC: bool = !BROWSER;
+pub const HAS_VSYNC: bool = !BROWSER;
 /// The General page's HD Map Previews (`app::map_picture`). The browser
 /// build cannot start the hidden run that draws a map's picture.
-pub(crate) const HAS_HD_MAP_PREVIEWS: bool = !BROWSER;
+pub const HAS_HD_MAP_PREVIEWS: bool = !BROWSER;
 /// The General page's Check for Updates: the desktop updater
 /// (`app::updater`) checks once the dialog has slid out. The browser build
 /// has no updater, and the in-game menu shows it greyed: no slide-out
 /// happens there.
-pub(crate) const HAS_CHECK_FOR_UPDATES: bool = !BROWSER;
+pub const HAS_CHECK_FOR_UPDATES: bool = !BROWSER;
 /// The column's Mods button, which opens VERA's Mods page
 /// (`ui::mods_shell`). The browser build has no Mods folder.
-pub(crate) const HAS_MODS: bool = !BROWSER;
-/// The Gameplay page's RA2 Mode (`util::ra2_launch`). The browser build keeps
-/// one game instance across its starts, and its launcher probe reads no saved
-/// choice, so it has no box.
-pub(crate) const HAS_RA2_MODE: bool = !BROWSER;
+pub const HAS_MODS: bool = !BROWSER;
 /// The Esc menu's Set Window Size button. A browser tab's canvas takes its size
 /// from the page and an Android window fills the screen, so those builds have
 /// none.
-pub(crate) const HAS_SET_WINDOW_SIZE: bool = !BROWSER && !cfg!(target_os = "android");
+pub const HAS_SET_WINDOW_SIZE: bool = !BROWSER && !cfg!(target_os = "android");
 
 /// The `[VERA] Ares=` list's rows, top to bottom; the first is the default.
-pub(crate) fn ares_choices() -> Vec<crate::util::ares_launch::AresSetting> {
+pub fn ares_choices() -> Vec<crate::util::ares_launch::AresSetting> {
     use crate::util::ares_launch::AresSetting;
     vec![AresSetting::Auto, AresSetting::On, AresSetting::Off]
 }
 
 /// The `[VERA] Ares=` list's row text.
-pub(crate) fn ares_label(setting: crate::util::ares_launch::AresSetting) -> String {
+pub fn ares_label(setting: crate::util::ares_launch::AresSetting) -> String {
     use crate::util::ares_launch::AresSetting;
     crate::i18n::tr(match setting {
         AresSetting::Auto => "VERA:AresSettingAuto",
@@ -97,15 +90,78 @@ pub(crate) fn ares_label(setting: crate::util::ares_launch::AresSetting) -> Stri
     })
 }
 
+/// The `[VERA] Kratos=` list's rows, top to bottom; the first is the default.
+pub fn kratos_choices() -> Vec<crate::util::kratos_launch::KratosSetting> {
+    use crate::util::kratos_launch::KratosSetting;
+    vec![KratosSetting::Auto, KratosSetting::On, KratosSetting::Off]
+}
+
+/// The `[VERA] Kratos=` list's row text.
+pub fn kratos_label(setting: crate::util::kratos_launch::KratosSetting) -> String {
+    use crate::util::kratos_launch::KratosSetting;
+    crate::i18n::tr(match setting {
+        KratosSetting::Auto => "VERA:KratosSettingAuto",
+        KratosSetting::On => "VERA:KratosSettingOn",
+        KratosSetting::Off => "VERA:KratosSettingOff",
+    })
+}
+
+/// The `[VERA] NPatch=` list's rows, top to bottom; the first is the default.
+pub fn npatch_choices() -> Vec<crate::util::npatch_launch::NpatchSetting> {
+    use crate::util::npatch_launch::NpatchSetting;
+    vec![NpatchSetting::Auto, NpatchSetting::On, NpatchSetting::Off]
+}
+
+/// The `[VERA] NPatch=` list's row text.
+pub fn npatch_label(setting: crate::util::npatch_launch::NpatchSetting) -> String {
+    use crate::util::npatch_launch::NpatchSetting;
+    crate::i18n::tr(match setting {
+        NpatchSetting::Auto => "VERA:NPatchSettingAuto",
+        NpatchSetting::On => "VERA:NPatchSettingOn",
+        NpatchSetting::Off => "VERA:NPatchSettingOff",
+    })
+}
+
+/// The `[VERA] Phobos=` list's rows, top to bottom; the first is the default.
+pub fn phobos_choices() -> Vec<crate::util::phobos_launch::PhobosSetting> {
+    use crate::util::phobos_launch::PhobosSetting;
+    vec![PhobosSetting::Auto, PhobosSetting::On, PhobosSetting::Off]
+}
+
+/// The `[VERA] Phobos=` list's row text.
+pub fn phobos_label(setting: crate::util::phobos_launch::PhobosSetting) -> String {
+    use crate::util::phobos_launch::PhobosSetting;
+    crate::i18n::tr(match setting {
+        PhobosSetting::Auto => "VERA:PhobosSettingAuto",
+        PhobosSetting::On => "VERA:PhobosSettingOn",
+        PhobosSetting::Off => "VERA:PhobosSettingOff",
+    })
+}
+
 /// A Zoom row: the zoom and the battle's size in game pixels in this window,
 /// what `App::sync_zoom_pass` will give the match.
-pub(crate) fn zoom_label(zoom: Zoom, (width, height): (u32, u32), original_shape: bool) -> String {
+pub fn zoom_label(zoom: Zoom, screen: (u32, u32), original_shape: bool) -> String {
+    zoom_label_at_density(zoom, screen, original_shape, 100)
+}
+
+/// [`zoom_label`] at `density_percent` ([`Zoom::screen_density_percent`]).
+pub fn zoom_label_at_density(
+    zoom: Zoom,
+    (width, height): (u32, u32),
+    original_shape: bool,
+    density_percent: u32,
+) -> String {
     let shape = if original_shape {
         FrameShape::Original
     } else {
         FrameShape::Window
     };
-    let geometry = ZoomGeometry::new(width, height, zoom.percent(width, height), shape);
+    let geometry = ZoomGeometry::new(
+        width,
+        height,
+        zoom.percent_at_density(width, height, density_percent),
+        shape,
+    );
     let (width, height) = (&geometry.src_width, &geometry.src_height);
     match zoom {
         Zoom::Auto => {
@@ -126,7 +182,7 @@ pub(crate) fn zoom_label(zoom: Zoom, (width, height): (u32, u32), original_shape
 /// where it chooses anything ([`HAS_GRAPHICS_API`]); a pick applies at the
 /// next start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum GraphicsApi {
+pub enum GraphicsApi {
     #[default]
     Auto,
     Vulkan,
@@ -139,7 +195,7 @@ impl GraphicsApi {
     /// stands before Vulkan as the one a Windows player reaches for.
     const ALL: [Self; 4] = [Self::Auto, Self::DirectX12, Self::Vulkan, Self::OpenGl];
 
-    pub(crate) fn from_ini_value(value: &str) -> Self {
+    pub fn from_ini_value(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "vulkan" | "vk" => Self::Vulkan,
             "dx12" | "directx12" | "directx 12" | "d3d12" => Self::DirectX12,
@@ -148,7 +204,7 @@ impl GraphicsApi {
         }
     }
 
-    pub(crate) fn ini_value(self) -> &'static str {
+    pub fn ini_value(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Vulkan => "vulkan",
@@ -158,7 +214,7 @@ impl GraphicsApi {
     }
 
     /// The API asked for alone, when the key names one.
-    pub(crate) fn backend(self) -> Option<wgpu::Backend> {
+    pub fn backend(self) -> Option<wgpu::Backend> {
         match self {
             Self::Auto => None,
             Self::Vulkan => Some(wgpu::Backend::Vulkan),
@@ -168,12 +224,12 @@ impl GraphicsApi {
     }
 
     /// The list's rows, top to bottom.
-    pub(crate) fn choices() -> Vec<Self> {
+    pub fn choices() -> Vec<Self> {
         Self::ALL.to_vec()
     }
 
     /// The row's text.
-    pub(crate) fn label(self) -> String {
+    pub fn label(self) -> String {
         crate::i18n::tr(match self {
             Self::Auto => "VERA:GraphicsApiAuto",
             Self::DirectX12 => "VERA:GraphicsApiDirectX12",
@@ -186,47 +242,56 @@ impl GraphicsApi {
 /// The Graphics API list is on the Display page where the key chooses
 /// anything: Windows, with Vulkan and DirectX 12 to choose between and an
 /// OpenGL compatibility mode. Metal and the browser have one renderer each.
-pub(crate) const HAS_GRAPHICS_API: bool = cfg!(target_os = "windows");
+pub const HAS_GRAPHICS_API: bool = cfg!(target_os = "windows");
 
+/// The Output Device list: the desktop builds pick among the system's playback
+/// devices. The browser build plays through the browser's own output.
+pub const HAS_AUDIO_OUTPUT: bool = !cfg!(all(
+    feature = "wasm",
+    target_arch = "wasm32",
+    target_os = "unknown"
+));
+
+/// How often an open Options page reads the playback devices again.
+const AUDIO_OUTPUTS_REFRESH_MS: u64 = 1_000;
+
+/// One playback device the Output Device list offers, as the audio layer
+/// last listed it (`audio::output_health::list_outputs`): when the page
+/// opened, then once a second while it is open.
+/// VERA's own data: gamemd opens one DirectSound device and offers no choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputChoice {
+    /// `[VERA] AudioOutput=`'s value.
+    pub id: String,
+    /// The name the system shows, in the list's rows.
+    pub name: String,
+    /// Its short form, on the list's face, which is too narrow for most full
+    /// names.
+    pub short: String,
+}
 /// A button of the dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LauncherButton {
+pub enum LauncherButton {
     /// Keyboard, Mods or Main Menu: one of gamemd's parent exits.
     Exit(LauncherParentResult),
-    /// A category in the right-hand column: shows that category's page.
+    /// Show a settings category from the column or a Game Controls shortcut.
     Category(Category),
-    /// The in-game menu's Options, under its Game Controls: the main menu's
-    /// column takes the menu's place, on its first page.
-    InGameOptions,
-    /// The foot of that column, where Resume stands on the menu: the menu
-    /// and its Game Controls page again.
+    /// Step out of the categories or return to the pause menu.
     InGameBack,
     /// Check for Updates on the General page.
     CheckForUpdates,
     /// Edit Layout on the Interface page.
     EditLayout,
+    #[cfg(target_os = "android")]
+    ResetPlacementOffset,
     /// The Esc menu's Set Window Size: the window goes back to how a launch opens it.
     SetWindowSize,
-    /// The in-game menu's Keyboard, which opens gamemd's in-game `0xA3`.
+    /// Open the in-game Keyboard dialog.
     InGameKeyboard,
-    /// The in-game menu's Sound, which opens gamemd's Sound Controls (`0xB8`)
-    /// and its song list.
+    /// Open Themes, including music selection and the volume sliders.
     InGameSound,
-}
-
-impl LauncherButton {
-    /// Whether it sits among the page's own controls, rather than being one
-    /// of the right-hand column's.
-    pub(crate) const fn on_page(self) -> bool {
-        matches!(
-            self,
-            Self::CheckForUpdates
-                | Self::EditLayout
-                | Self::SetWindowSize
-                | Self::InGameKeyboard
-                | Self::InGameSound
-        )
-    }
+    /// Link from the in-game General page to Experimental settings.
+    InGameExperimental,
 }
 
 /// VERA's battle zoom: the Options combo that took the place of gamemd's
@@ -237,8 +302,11 @@ impl LauncherButton {
 /// between blend neighbouring pixels. The menus fit the window on their own.
 /// Saved as `[VERA] Zoom` in VERA.INI, a section gamemd never reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum Zoom {
+pub enum Zoom {
     /// The largest sharp zoom that still shows the original 800x600 view.
+    /// On Android, one game pixel per density-independent pixel instead
+    /// ([`Zoom::percent_at_density`]): a phone's pixels are far smaller than a
+    /// monitor's, so the size of the screen decides, not its pixel count.
     #[default]
     Auto,
     /// A fixed zoom in percent: a multiple of [`Zoom::STEP`], at least 100.
@@ -247,11 +315,11 @@ pub(crate) enum Zoom {
 
 impl Zoom {
     /// The gap between the fixed choices.
-    pub(crate) const STEP: u32 = 50;
+    pub const STEP: u32 = 50;
 
     /// The combo's rows for a window of `width` x `height`, top to bottom:
     /// Auto, then every step from 100% to the largest this window allows.
-    pub(crate) fn choices(width: u32, height: u32) -> Vec<Self> {
+    pub fn choices(width: u32, height: u32) -> Vec<Self> {
         std::iter::once(Self::Auto)
             .chain(
                 (100..=Self::largest_percent(width, height))
@@ -263,21 +331,48 @@ impl Zoom {
 
     /// The largest step that still shows gamemd's smallest mode, 640x480.
     fn largest_percent(width: u32, height: u32) -> u32 {
-        let fits = (width * 100 / 640).min(height * 100 / 480);
+        let fits = (width.saturating_mul(100) / 640).min(height.saturating_mul(100) / 480);
         (fits / Self::STEP * Self::STEP).max(100)
     }
 
-    /// The zoom in effect for a window of `width` x `height`, in percent. A
+    /// The window's scale factor (Android: dpi / 160), in percent.
+    pub fn screen_density_percent(scale_factor: f64) -> u32 {
+        if scale_factor.is_finite() && scale_factor > 0.0 {
+            (scale_factor * 100.0).round().min(f64::from(u32::MAX)) as u32
+        } else {
+            100
+        }
+    }
+
+    /// Auto on Android: a game pixel per dp, so menus, sidebar and command
+    /// bar keep the size a finger needs on any screen, down to gamemd's
+    /// smallest mode (640x480). Not a whole factor, so it blends; at phone
+    /// densities the blend is far below what an eye resolves.
+    fn auto_by_density(width: u32, height: u32, density_percent: u32) -> u32 {
+        let fits = (width.saturating_mul(100) / 640).min(height.saturating_mul(100) / 480);
+        density_percent.min(fits).max(100)
+    }
+
+    /// The zoom in effect for a window of `width` x `height` at
+    /// `density_percent` ([`Self::screen_density_percent`]), in percent. A
     /// fixed choice gives way only where it would cut the view below 640x480.
-    pub(crate) fn percent(self, width: u32, height: u32) -> u32 {
+    pub fn percent_at_density(self, width: u32, height: u32, density_percent: u32) -> u32 {
         match self {
+            Self::Auto if cfg!(target_os = "android") => {
+                Self::auto_by_density(width, height, density_percent)
+            }
             Self::Auto => (width / 800).min(height / 600).max(1) * 100,
             Self::Percent(percent) => percent.clamp(100, Self::largest_percent(width, height)),
         }
     }
 
+    /// [`Self::percent_at_density`] at 100% screen density.
+    pub fn percent(self, width: u32, height: u32) -> u32 {
+        self.percent_at_density(width, height, 100)
+    }
+
     /// The `[VERA] Zoom` value: 0 for Auto, otherwise the percent.
-    pub(crate) const fn ini_value(self) -> i32 {
+    pub const fn ini_value(self) -> i32 {
         match self {
             Self::Auto => 0,
             Self::Percent(percent) => percent as i32,
@@ -286,7 +381,7 @@ impl Zoom {
 
     /// 1 to 3 are the whole factors the first release saved. Any other value
     /// this build doesn't know reads as Auto.
-    pub(crate) fn from_ini_value(value: i32) -> Self {
+    pub fn from_ini_value(value: i32) -> Self {
         match u32::try_from(value) {
             Ok(factor @ 1..=3) => Self::Percent(factor * 100),
             Ok(percent @ 100..=10_000) if percent % Self::STEP == 0 => Self::Percent(percent),
@@ -384,24 +479,6 @@ impl ZoomGeometry {
             y * scale + self.origin.1 as f32,
         )
     }
-
-    /// The window pixels wholly inside source rect `(x, y, width, height)`
-    /// once scaled: one it shares with a neighbour keeps the zoom's blend.
-    pub(crate) fn window_rect(self, (x, y, width, height): (u32, u32, u32, u32)) -> [u32; 4] {
-        let (left, top) = self.source_to_window(x as f32, y as f32);
-        let (right, bottom) = self.source_to_window((x + width) as f32, (y + height) as f32);
-        let (frame_width, frame_height) = self.frame_size();
-        let left = left.ceil() as u32;
-        let top = top.ceil() as u32;
-        let right = (right.floor() as u32).min(self.origin.0 + frame_width);
-        let bottom = (bottom.floor() as u32).min(self.origin.1 + frame_height);
-        [
-            left,
-            top,
-            right.saturating_sub(left),
-            bottom.saturating_sub(top),
-        ]
-    }
 }
 
 /// VERA's sidebar size: how big a battle draws its sidebar, on top of the
@@ -409,7 +486,7 @@ impl ZoomGeometry {
 /// never leaves less than gamemd's smallest mode: it needs a battle frame of
 /// at least 640x480 at that size. Saved as `[VERA] Sidebar`, the percent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub(crate) enum SidebarSize {
+pub enum SidebarSize {
     #[default]
     Normal,
     Large,
@@ -421,7 +498,7 @@ impl SidebarSize {
     const ALL: [Self; 3] = [Self::Normal, Self::Large, Self::ExtraLarge];
 
     /// The row's text.
-    pub(crate) fn label(self) -> String {
+    pub fn label(self) -> String {
         crate::i18n::tr(
             [
                 "VERA:SidebarNormal",
@@ -443,7 +520,7 @@ impl SidebarSize {
     }
 
     /// The sizes a battle frame of `frame_width` x `frame_height` has room for.
-    pub(crate) fn choices(frame_width: u32, frame_height: u32) -> Vec<Self> {
+    pub fn choices(frame_width: u32, frame_height: u32) -> Vec<Self> {
         Self::ALL
             .into_iter()
             .filter(|size| size.fits(frame_width, frame_height))
@@ -452,7 +529,7 @@ impl SidebarSize {
 
     /// The size in effect: one the frame has no room for gives way to the
     /// largest that fits.
-    pub(crate) fn in_effect(self, frame_width: u32, frame_height: u32) -> Self {
+    pub fn in_effect(self, frame_width: u32, frame_height: u32) -> Self {
         Self::ALL
             .into_iter()
             .rev()
@@ -461,18 +538,18 @@ impl SidebarSize {
     }
 
     /// The sidebar's scale in effect, in percent.
-    pub(crate) fn percent(self, frame_width: u32, frame_height: u32) -> u32 {
+    pub fn percent(self, frame_width: u32, frame_height: u32) -> u32 {
         self.in_effect(frame_width, frame_height)
             .requested_percent()
     }
 
     /// The `[VERA] Sidebar` value: the percent.
-    pub(crate) const fn ini_value(self) -> i32 {
+    pub const fn ini_value(self) -> i32 {
         self.requested_percent() as i32
     }
 
     /// Any value this build doesn't know reads as Normal.
-    pub(crate) const fn from_ini_value(value: i32) -> Self {
+    pub const fn from_ini_value(value: i32) -> Self {
         match value {
             150 => Self::Large,
             200 => Self::ExtraLarge,
@@ -499,7 +576,7 @@ fn saved_row<T: Copy>(all: &[T], index: i32) -> T {
 /// Presentation only: it never reaches simulation state or the rules online
 /// players compare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum SidebarColumns {
+pub enum SidebarColumns {
     #[default]
     Two,
     Three,
@@ -512,7 +589,7 @@ impl SidebarColumns {
     const ALL: [Self; 4] = [Self::Two, Self::Three, Self::Four, Self::Five];
 
     /// The row's text.
-    pub(crate) fn label(self) -> String {
+    pub fn label(self) -> String {
         crate::i18n::tr(
             [
                 "VERA:SidebarColumnsTwo",
@@ -524,22 +601,22 @@ impl SidebarColumns {
     }
 
     /// The list's rows, top to bottom.
-    pub(crate) fn choices() -> Vec<Self> {
+    pub fn choices() -> Vec<Self> {
         Self::ALL.to_vec()
     }
 
     /// The columns the grid lays.
-    pub(crate) const fn count(self) -> usize {
+    pub const fn count(self) -> usize {
         self as usize + 2
     }
 
     /// The `[VERA] SidebarColumns` value.
-    pub(crate) const fn ini_value(self) -> i32 {
+    pub const fn ini_value(self) -> i32 {
         self.count() as i32
     }
 
     /// A value this build does not know reads as the original's two.
-    pub(crate) fn from_ini_value(value: i32) -> Self {
+    pub fn from_ini_value(value: i32) -> Self {
         saved_row(&Self::ALL, value - 2)
     }
 }
@@ -552,7 +629,7 @@ impl SidebarColumns {
 /// presentation extensions: they widen the same strip to the objects the local
 /// player can see. Nothing here reaches simulation state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum HealthBarMode {
+pub enum HealthBarMode {
     /// gamemd: selected objects draw the strip and bracket, the hovered object
     /// draws a bare strip, everything else draws nothing.
     #[default]
@@ -572,7 +649,7 @@ impl HealthBarMode {
     const ALL: [Self; 3] = [Self::Vanilla, Self::Always, Self::AlwaysExceptFull];
 
     /// The row's text.
-    pub(crate) fn label(self) -> String {
+    pub fn label(self) -> String {
         crate::i18n::tr(
             [
                 "VERA:HealthBarsOriginal",
@@ -583,19 +660,55 @@ impl HealthBarMode {
     }
 
     /// The list's rows, top to bottom.
-    pub(crate) fn choices() -> Vec<Self> {
+    pub fn choices() -> Vec<Self> {
         Self::ALL.to_vec()
     }
 
     /// The `[VERA] HealthBars` value: the row.
-    pub(crate) const fn ini_value(self) -> i32 {
+    pub const fn ini_value(self) -> i32 {
         self as i32
     }
 
     /// A value this build does not know reads as the native rule, so a
     /// hand-edited INI never hides the original strip.
-    pub(crate) fn from_ini_value(value: i32) -> Self {
+    pub fn from_ini_value(value: i32) -> Self {
         saved_row(&Self::ALL, value)
+    }
+}
+
+/// The HD art list (`render::hd_switch`, `[VERA] HdArtWithPack=`): Off, the
+/// original picture, or On, the HD art over the world and the HD sidebar. The
+/// HD art key (Page Up) flips the same setting in a match. Presentation only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HdLook {
+    #[default]
+    Off,
+    On,
+}
+
+impl HdLook {
+    const ALL: [Self; 2] = [Self::Off, Self::On];
+
+    /// The list's rows, top to bottom.
+    pub fn choices() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    /// Whether the row turns HD art on.
+    pub const fn is_on(self) -> bool {
+        matches!(self, Self::On)
+    }
+
+    /// The row for the switch's state.
+    pub const fn from_on(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+
+    pub fn label(self) -> String {
+        crate::i18n::tr(match self {
+            Self::Off => "VERA:HdLookOff",
+            Self::On => "VERA:HdLookOn",
+        })
     }
 }
 
@@ -608,7 +721,7 @@ impl HealthBarMode {
 /// in `render/`, so `ui/` owns only the enum and its strings and the app frame
 /// maps a mode to a matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ColorVisionMode {
+pub enum ColorVisionMode {
     /// The retail image; the pass is skipped entirely.
     #[default]
     Off,
@@ -633,7 +746,7 @@ impl ColorVisionMode {
     ];
 
     /// The row's text.
-    pub(crate) fn label(self) -> String {
+    pub fn label(self) -> String {
         crate::i18n::tr(
             [
                 "VERA:ColorVisionOff",
@@ -646,18 +759,18 @@ impl ColorVisionMode {
     }
 
     /// The list's rows, top to bottom.
-    pub(crate) fn choices() -> Vec<Self> {
+    pub fn choices() -> Vec<Self> {
         Self::ALL.to_vec()
     }
 
     /// The `[VERA] ColorVisionMode` value: the row.
-    pub(crate) const fn ini_value(self) -> i32 {
+    pub const fn ini_value(self) -> i32 {
         self as i32
     }
 
     /// A value this build does not know reads as `Off`, so a hand-edited INI
     /// never enables a filter the build has no matrix for.
-    pub(crate) fn from_ini_value(value: i32) -> Self {
+    pub fn from_ini_value(value: i32) -> Self {
         saved_row(&Self::ALL, value)
     }
 }
@@ -665,14 +778,14 @@ impl ColorVisionMode {
 /// One screen the Display list offers, as the window layer reported it when the
 /// page opened. VERA's own data: no profile or native code names a monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DisplayChoice {
+pub struct DisplayChoice {
     /// The window system's own name, `[VERA] Display=`'s value. Windows answers
     /// `\\.\DISPLAY1`; the list shows the part after the last backslash.
-    pub(crate) id: String,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
     /// The mode's refresh rate, when the window system reports one.
-    pub(crate) refresh_millihertz: Option<u32>,
+    pub refresh_millihertz: Option<u32>,
 }
 
 impl DisplayChoice {
@@ -681,7 +794,7 @@ impl DisplayChoice {
     /// macOS answers `Monitor #<model number>`, which means nothing to a
     /// player and is the same for two identical monitors. A screen that
     /// reports no refresh rate leaves it out instead of guessing one.
-    pub(crate) fn label(&self, number: usize) -> String {
+    pub fn label(&self, number: usize) -> String {
         let (width, height) = (&self.width, &self.height);
         match self.refresh_millihertz {
             // A rate the backend does not know, and the zero some virtual
@@ -706,7 +819,7 @@ impl DisplayChoice {
 
 /// Which screen the game opens on: the player's pick, or the window system's.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) enum DisplayTarget {
+pub enum DisplayTarget {
     /// `[VERA] Display=` absent or empty: no screen is named and the window
     /// is never moved, so it opens wherever the window system puts it, as in
     /// every build before this option.
@@ -720,7 +833,7 @@ pub(crate) enum DisplayTarget {
 
 impl DisplayTarget {
     /// The `[VERA] Display=` value: empty for Auto, otherwise the id.
-    pub(crate) fn ini_value(&self) -> &str {
+    pub fn ini_value(&self) -> &str {
         match self {
             Self::Auto => "",
             Self::Fixed(id) => id,
@@ -728,7 +841,7 @@ impl DisplayTarget {
     }
     /// An empty or absent key reads as Auto; any other value names a screen,
     /// whether or not it is attached now.
-    pub(crate) fn from_ini_value(value: &str) -> Self {
+    pub fn from_ini_value(value: &str) -> Self {
         if value.is_empty() {
             Self::Auto
         } else {
@@ -737,10 +850,168 @@ impl DisplayTarget {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ClientFont {
+    #[default]
+    Classic,
+    Noto,
+}
+
+impl ClientFont {
+    pub fn uses_noto(self) -> bool {
+        self == Self::Noto
+    }
+
+    pub const CHOICES: [Self; 2] = [Self::Classic, Self::Noto];
+
+    pub fn from_ini_value(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("NotoSansCJK") {
+            Self::Noto
+        } else {
+            Self::Classic
+        }
+    }
+
+    pub const fn ini_value(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Noto => "NotoSansCJK",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "VERA:FontClassic",
+            Self::Noto => "VERA:FontNoto",
+        }
+    }
+}
+
+/// `[VERA] LeftSupportPowerLayout=`: how the experimental Left Support Powers
+/// & Superweapons sidebar arranges columns. Client presentation only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LeftSupportPowerLayout {
+    /// Separate zones: Tactical Support (left) | Divider | Large Superweapons (right).
+    #[default]
+    Split,
+    /// Continuous multi-column grid flowing top-to-bottom, column-by-column.
+    Flow,
+}
+
+impl LeftSupportPowerLayout {
+    pub const CHOICES: [Self; 2] = [Self::Split, Self::Flow];
+
+    pub fn from_ini_value(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("flow") {
+            Self::Flow
+        } else {
+            Self::Split
+        }
+    }
+
+    pub const fn ini_value(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Flow => "flow",
+        }
+    }
+
+    pub fn label(self) -> String {
+        crate::i18n::tr(match self {
+            Self::Split => "VERA:LeftSupportPowerLayoutSplit",
+            Self::Flow => "VERA:LeftSupportPowerLayoutFlow",
+        })
+    }
+}
+
+/// `[VERA] LeftSupportPowerScale=`: cameo scale on the experimental Left
+/// Support Powers & Superweapons sidebar. Client presentation only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LeftSupportPowerScale {
+    /// 75% compact cameos (default) to fit more support powers per column.
+    #[default]
+    Compact75,
+    /// 100% full-size cameos matching the right sidebar.
+    Full100,
+}
+
+impl LeftSupportPowerScale {
+    pub const CHOICES: [Self; 2] = [Self::Compact75, Self::Full100];
+
+    pub fn from_ini_value(value: i32) -> Self {
+        if value == 100 {
+            Self::Full100
+        } else {
+            Self::Compact75
+        }
+    }
+
+    pub const fn ini_value(self) -> i32 {
+        match self {
+            Self::Compact75 => 75,
+            Self::Full100 => 100,
+        }
+    }
+
+    pub fn label(self) -> String {
+        crate::i18n::tr(match self {
+            Self::Compact75 => "VERA:LeftSupportPowerScale75",
+            Self::Full100 => "VERA:LeftSupportPowerScale100",
+        })
+    }
+}
+
+/// `[VERA] ChatBoxTopLeft=`: what the original top-left message area shows
+/// while the experimental chat box is on. Client presentation only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ChatBoxTopLeft {
+    /// Only system messages; chat goes to the chat box (default).
+    #[default]
+    SystemOnly,
+    /// Every message, as without the chat box.
+    Classic,
+    /// Nothing; the chat box carries every message.
+    Hidden,
+}
+
+impl ChatBoxTopLeft {
+    pub const CHOICES: [Self; 3] = [Self::SystemOnly, Self::Classic, Self::Hidden];
+
+    pub fn from_ini_value(value: &str) -> Self {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("classic") {
+            Self::Classic
+        } else if value.eq_ignore_ascii_case("hidden") {
+            Self::Hidden
+        } else {
+            Self::SystemOnly
+        }
+    }
+
+    pub const fn ini_value(self) -> &'static str {
+        match self {
+            Self::SystemOnly => "system",
+            Self::Classic => "classic",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    pub fn label(self) -> String {
+        crate::i18n::tr(match self {
+            Self::SystemOnly => "VERA:ChatBoxTopLeftSystem",
+            Self::Classic => "VERA:ChatBoxTopLeftClassic",
+            Self::Hidden => "VERA:ChatBoxTopLeftHidden",
+        })
+    }
+}
+
 /// The page's lists. Each list's rows, face and picks come from
 /// `OptionsDialogState::shell_list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LauncherComboId {
+pub enum LauncherComboId {
+    /// Switch the active Play Profile on the launcher main page.
+    Profile,
+    Font,
     Zoom,
     Sidebar,
     SidebarColumns,
@@ -748,24 +1019,47 @@ pub(crate) enum LauncherComboId {
     HealthBars,
     /// The whole-viewport colour filter.
     ColorVision,
+    /// HD art, Off or On (`[VERA] HdArtWithPack=`).
+    HdLook,
     /// VERA's interface language. Its rows are each language's own name for
     /// itself, so they need no translation.
     Language,
     /// The Ares extension setting, from the next start
     /// (`util::ares_launch::AresSetting`).
     Ares,
+    /// The Kratos extension setting, from the next start
+    /// (`util::kratos_launch::KratosSetting`).
+    Kratos,
+    /// The NPatch extension setting, from the next start
+    /// (`util::npatch_launch::NpatchSetting`).
+    Npatch,
+    /// The Phobos extension setting, from the next start
+    /// (`util::phobos_launch::PhobosSetting`).
+    Phobos,
     /// The `[VERA] GraphicsAPI=` list: the renderer, from the next start;
     /// on the page where it chooses anything ([`HAS_GRAPHICS_API`]).
     GraphicsApi,
+    /// The `[VERA] AudioOutput=` list: the system default, or one playback
+    /// device; applied at once ([`HAS_AUDIO_OUTPUT`]).
+    AudioOutput,
+    /// Experimental: layout mode for the Left Support Powers sidebar (`Split` / `Flow`).
+    LeftSupportPowerLayout,
+    /// Experimental: cameo icon scale for the Left Support Powers sidebar (`75%` / `100%`).
+    LeftSupportPowerScale,
+    /// Experimental: what the top-left message area shows while the chat box
+    /// is on (`[VERA] ChatBoxTopLeft=`).
+    ChatBoxTopLeft,
+    /// Player-installed co-pilot client module (`[VERA] Copilot=`, `Copilots/`).
+    Copilot,
 }
 
 /// The retail captions of [`LAUNCHER_LABEL_SPECS`], read from the string table
 /// when the dialog opens and again after a language change.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LauncherOptionsLabels(Vec<(&'static str, String)>);
+pub struct LauncherOptionsLabels(Vec<(&'static str, String)>);
 
 impl LauncherOptionsLabels {
-    pub(crate) fn resolve(csf: &dyn Fn(&str) -> Option<String>) -> Self {
+    pub fn resolve(csf: &dyn Fn(&str) -> Option<String>) -> Self {
         Self(
             LAUNCHER_LABEL_SPECS
                 .iter()
@@ -775,7 +1069,7 @@ impl LauncherOptionsLabels {
     }
 
     /// `key`'s text; empty for a key the table doesn't hold.
-    pub(crate) fn get(&self, key: &str) -> &str {
+    pub fn get(&self, key: &str) -> &str {
         self.0
             .iter()
             .find(|(k, _)| *k == key)
@@ -784,18 +1078,62 @@ impl LauncherOptionsLabels {
 
     /// Show `text` for `key`: VERA's Esc menu opens Options over a page, and
     /// its Main Menu button returns there as Back.
-    pub(crate) fn set(&mut self, key: &str, text: String) {
+    pub fn set(&mut self, key: &str, text: String) {
         if let Some(entry) = self.0.iter_mut().find(|(k, _)| *k == key) {
             entry.1 = text;
         }
     }
 }
 
+/// Android classic sidebar placement, in density-independent pixels from the finger.
+#[cfg(target_os = "android")]
+pub const DEFAULT_PLACEMENT_OFFSET: [i32; 2] = [-24, -32];
+#[cfg(target_os = "android")]
+pub const PLACEMENT_OFFSET_LIMIT: i32 = 64;
+
+/// Per-notch mouse-wheel zoom step in percent (`[VERA] WheelZoomStep=`,
+/// 1..=20%, default 4%).
+pub const WHEEL_ZOOM_STEP_MIN: u8 = 1;
+pub const WHEEL_ZOOM_STEP_DEFAULT: u8 = 4;
+pub const WHEEL_ZOOM_STEP_MAX: u8 = 20;
+
+/// Clamp a `[VERA] WheelZoomStep=` integer into the supported percentage range.
+pub fn clamp_wheel_zoom_step(value: i32) -> u8 {
+    value.clamp(i32::from(WHEEL_ZOOM_STEP_MIN), i32::from(WHEEL_ZOOM_STEP_MAX)) as u8
+}
+
+/// Wheel zoom spring smoothness (`[VERA] WheelZoomSmoothness=`, 0 = instant,
+/// 6 = default smooth glide, 10 = smoothest).
+pub const WHEEL_ZOOM_SMOOTHNESS_MIN: u8 = 0;
+pub const WHEEL_ZOOM_SMOOTHNESS_DEFAULT: u8 = 6;
+pub const WHEEL_ZOOM_SMOOTHNESS_MAX: u8 = 10;
+
+/// Clamp a `[VERA] WheelZoomSmoothness=` integer into the supported range.
+pub fn clamp_wheel_zoom_smoothness(value: i32) -> u8 {
+    value.clamp(
+        i32::from(WHEEL_ZOOM_SMOOTHNESS_MIN),
+        i32::from(WHEEL_ZOOM_SMOOTHNESS_MAX),
+    ) as u8
+}
+
+/// EVA Notification Compensation throttle level (`[VERA]
+/// EvaNotificationCompensation=`, 0 = Off, 1 = Low, 2 = Medium, 3 = High).
+pub const EVA_NOTIFICATION_COMPENSATION_MIN: u8 = 0;
+pub const EVA_NOTIFICATION_COMPENSATION_MAX: u8 = 3;
+pub const EVA_NOTIFICATION_COMPENSATION_DEFAULT: u8 = 0;
+
+/// Clamp a `[VERA] EvaNotificationCompensation=` integer into the supported range.
+pub fn clamp_eva_notification_compensation(value: i32) -> u8 {
+    value.clamp(
+        i32::from(EVA_NOTIFICATION_COMPENSATION_MIN),
+        i32::from(EVA_NOTIFICATION_COMPENSATION_MAX),
+    ) as u8
+}
+
 /// The sliders, in [`LauncherOptionsValues::positions`] order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LauncherTrackbarId {
+pub enum LauncherTrackbarId {
     Detail,
-    Difficulty,
     Scroll,
     Score,
     Sound,
@@ -805,6 +1143,16 @@ pub(crate) enum LauncherTrackbarId {
     HouseColorStrength,
     /// Number of build cameos shown per sidebar row.
     SidebarColumns,
+    /// Per-notch wheel zoom percentage (`1..=20`, default `4`).
+    WheelZoomStep,
+    /// Wheel zoom spring smoothness (`0..=10`, `0` = instant, default `6`).
+    WheelZoomSmoothness,
+    #[cfg(target_os = "android")]
+    PlacementOffsetX,
+    #[cfg(target_os = "android")]
+    PlacementOffsetY,
+    /// EVA Notification Compensation accessibility throttle (`0..=3`, `0` = Off).
+    EvaNotificationCompensation,
     /// The in-game menu's Game Speed, the slider of gamemd's Game Controls
     /// (`0xBBB` control `0x529`). The profile pack leaves it out: the menu
     /// sets it up with [`OptionsDialogState::set_in_game_controls`] and
@@ -813,18 +1161,16 @@ pub(crate) enum LauncherTrackbarId {
 }
 
 impl LauncherTrackbarId {
-    pub(crate) const COUNT: usize = Self::GameSpeed as usize + 1;
+    pub const COUNT: usize = Self::GameSpeed as usize + 1;
 
-    /// The names a plaque-less slider prints for its positions. The 0x497
-    /// init sets each trackbar's range and position; every change sends
-    /// WM_HSCROLL (0x0061E609..0x0061E6AF), whose handler (0x0055FF68) names
-    /// the position (tables 0x0082A248, of which Detail shows entries 0 and
-    /// 2, 0x0082A254 and 0x0082A260), so the resource captions never show.
-    /// Game Speed's names come from the in-game menu.
+    #[cfg(target_os = "android")]
+    pub const OFFSET_AXES: [Self; 2] = [Self::PlacementOffsetX, Self::PlacementOffsetY];
+
+    /// The available captions for sliders without a value plaque.
+    /// Game Speed gets its captions from the in-game menu.
     const fn steps(self) -> &'static [&'static str] {
         match self {
             Self::Detail => &["TXT_LOW", "TXT_HIGH"],
-            Self::Difficulty => &["TXT_EASY", "TXT_NORMAL", "TXT_HARD"],
             Self::Scroll => &[
                 "TXT_SLOWEST",
                 "TXT_SLOWER",
@@ -833,6 +1179,12 @@ impl LauncherTrackbarId {
                 "TXT_FAST",
                 "TXT_FASTER",
                 "TXT_FASTEST",
+            ],
+            Self::EvaNotificationCompensation => &[
+                "VERA:EvaNotificationCompensationOff",
+                "VERA:EvaNotificationCompensationLow",
+                "VERA:EvaNotificationCompensationMedium",
+                "VERA:EvaNotificationCompensationHigh",
             ],
             _ => &[],
         }
@@ -843,6 +1195,10 @@ impl LauncherTrackbarId {
             Self::Score | Self::Sound | Self::Voice => 10,
             Self::GameSpeed => crate::ui::shell::game_speed::MAX_POSITION as u8,
             Self::SidebarColumns => (SidebarColumns::ALL.len() - 1) as u8,
+            Self::WheelZoomStep => WHEEL_ZOOM_STEP_MAX - WHEEL_ZOOM_STEP_MIN,
+            Self::WheelZoomSmoothness => WHEEL_ZOOM_SMOOTHNESS_MAX - WHEEL_ZOOM_SMOOTHNESS_MIN,
+            #[cfg(target_os = "android")]
+            Self::PlacementOffsetX | Self::PlacementOffsetY => (PLACEMENT_OFFSET_LIMIT * 2) as u8,
             Self::HouseColorStrength => {
                 crate::rules::house_colors::STRENGTH_MAX - crate::rules::house_colors::STRENGTH_MIN
             }
@@ -856,15 +1212,20 @@ impl LauncherTrackbarId {
         match self {
             Self::HouseColorStrength => crate::rules::house_colors::STRENGTH_MIN as i32,
             Self::SidebarColumns => 2,
+            Self::WheelZoomStep => WHEEL_ZOOM_STEP_MIN as i32,
+            Self::WheelZoomSmoothness => WHEEL_ZOOM_SMOOTHNESS_MIN as i32,
+            #[cfg(target_os = "android")]
+            Self::PlacementOffsetX | Self::PlacementOffsetY => -PLACEMENT_OFFSET_LIMIT,
             _ => 0,
         }
     }
 
-    /// The value plaque's reserve; Detail, Difficulty and Scroll turn the
-    /// plaque off (`0x4AC` with 0). Sidebar Columns uses a value plaque.
-    pub(crate) const fn plaque_reserve(self) -> i32 {
+    /// Detail and Scroll show captions above their tracks instead of a plaque.
+    pub const fn plaque_reserve(self) -> i32 {
         match self {
             Self::Score | Self::Sound | Self::Voice | Self::SidebarColumns => 50,
+            #[cfg(target_os = "android")]
+            Self::PlacementOffsetX | Self::PlacementOffsetY => 50,
             _ => 0,
         }
     }
@@ -873,13 +1234,9 @@ impl LauncherTrackbarId {
         matches!(self, Self::Score | Self::Sound | Self::Voice)
     }
 
-    /// Whether a running match keeps it as the match began: the campaign
-    /// difficulty is taken when a game starts, and the team colour strength is
-    /// baked into a battle's colour tables when it loads, so the in-game menu
-    /// shows them greyed. gamemd's in-game menu has no Difficulty either, so a
-    /// mission's restart keeps its own.
-    pub(crate) const fn fixed_in_match(self) -> bool {
-        matches!(self, Self::Difficulty | Self::HouseColorStrength)
+    /// Team colour strength is baked into the colour tables at match load.
+    pub const fn fixed_in_match(self) -> bool {
+        matches!(self, Self::HouseColorStrength)
     }
 }
 
@@ -887,7 +1244,7 @@ impl LauncherTrackbarId {
 /// three apply with the accepted pack; VERA's take effect as they change
 /// (`app::persistence::options::launcher`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LauncherCheckboxId {
+pub enum LauncherCheckboxId {
     Tooltips,
     TargetLines,
     ShowHidden,
@@ -904,30 +1261,57 @@ pub(crate) enum LauncherCheckboxId {
     /// `render::skirmish_shell_chrome`), whatever the box says. Widening it
     /// needs the user's explicit request.
     YrOriginalStyle,
+    /// The music plays both editions' songs, Red Alert 2's and Yuri's
+    /// Revenge's; off, each edition plays only its own. Takes effect at once.
+    MixEditionPlaylists,
+    /// Blasts in sight carry further and the battle gets quieter as the
+    /// camera zooms out; off, the original's sound
+    /// (`audio::sfx::distance`). Takes effect at once.
+    DistanceSound,
     /// Shift + left click on a mobile build cameo queues several copies.
     ShiftQueue,
     /// The player's damaged buildings are sent the Repair order by themselves.
     AutoRepair,
-    /// The next start plays original Red Alert 2 (`[VERA] RA2Mode=`,
-    /// docs/ra2-mode.md).
+    /// Android applies the saved edition when the player next starts the app.
+    #[cfg(target_os = "android")]
     Ra2Mode,
     /// The wheel changes battle view distance.
     MouseWheelZoom,
+    /// Scrolling over a mobile unit cameo queues or cancels builds.
+    ScrollWheelQueue,
+    /// Android's battles play with touch buttons in place of the sidebar and
+    /// the command bar, from the next battle (`[VERA] TouchControls=`).
+    #[cfg(target_os = "android")]
+    TouchControls,
+    #[cfg(target_os = "android")]
+    TouchCameraStick,
+    #[cfg(target_os = "android")]
+    PinchZoom,
+    /// Optional touch gestures with the classic sidebar only.
+    #[cfg(target_os = "android")]
+    ClassicTouch,
     /// Alternative controls: left selects, right commands.
     RightClickOrders,
     /// In Place Beacon mode a left click on the radar places the beacon there.
     MinimapBeacons,
+    /// The cursors of players sharing the local House show on the battlefield.
+    TeammateCursors,
     /// The pointer stays inside the game window.
     LockCursor,
     /// The window, taskbar and Dock show VERA's artwork instead of the red star.
     VeraIcon,
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    DiscordPresence,
     /// A sidebar drawn at a whole multiple draws its radar at that multiple.
     HdRadar,
-    /// A sidebar drawn at a whole multiple draws from smoothed xBR copies.
-    SmoothSidebar,
     /// The online client's enlarged art draws lightly smoothed.
     SmoothOnlineMenus,
+    /// The main menu, Single Player, Movies & Credits, Skirmish and Options
+    /// fill a wide window.
+    WideMainMenu,
     VSync,
+    /// Moving tanks draw between two committed simulation poses.
+    RenderInterpolation,
     /// Battles draw at the monitor's refresh rate where draw time allows
     /// (`[VERA] HighRefreshRateInBattle=`), with either VSync setting.
     HighRefreshRateInBattle,
@@ -941,12 +1325,14 @@ pub(crate) enum LauncherCheckboxId {
     ShowStringKeys,
     /// VERA's `[EndGameScreens]` stages, each read when a match ends: the
     /// score page's picture, its music, and waiting for a beaten commander's
-    /// losing clip.
+    /// losing clip. They need a mod's or map's data, so only VERA.INI sets
+    /// them ([`Self::ini_only`]).
     CustomEndGameBanner,
     CustomEndGameScore,
     CustomEndGameMovie,
     /// A mod's or map's computer commanders play their clips in the radar in
-    /// skirmish (`docs/ini-commander-personalities.md`).
+    /// skirmish (`docs/en/ini-commander-personalities.md`). Set in VERA.INI
+    /// ([`Self::ini_only`]).
     CommanderFeedback,
     DetailedEvaText,
     /// Quick status rows (repair/reload countdowns today, more later).
@@ -960,10 +1346,83 @@ pub(crate) enum LauncherCheckboxId {
     /// super weapon type instead of one per Super. Default off; the next
     /// timer draw reads it.
     GroupedSuperTimers,
+    /// Android experimental: in 6-tab mode, non-production Touch HUD drawers
+    /// keep the 4-tab width rules (`[VERA] TouchHudCompactDrawers=`), under
+    /// `ExperimentalMaster` and `SidebarSixTabs`.
+    #[cfg(target_os = "android")]
+    TouchHudCompactDrawers,
+    /// VERA's switch over the experimental gameplay and UI features below
+    /// it (`[VERA] ExperimentalMaster=`). Default off; while off the boxes
+    /// under it grey out and keep their ticks
+    /// ([`OptionsDialogState::checkbox_enabled`]).
+    ExperimentalMaster,
+    /// Experimental: the sidebar splits Vehicles into Vehicles, Aircraft and
+    /// Naval tabs (`[VERA] SidebarSixTabs=`), under `ExperimentalMaster`.
+    SidebarSixTabs,
+    /// Experimental: every factory building has its own production queue
+    /// (`[VERA] PerFactoryQueues=`), under `ExperimentalMaster`. A rule
+    /// switch the next offline scenario reads (`rules::personal_rules`);
+    /// network games play without it.
+    PerFactoryQueues,
+    /// Experimental: moves support powers and superweapons to a C&C 3-style
+    /// unlimited multi-column left sidebar (`[VERA] LeftSupportPowerBar=`),
+    /// under `ExperimentalMaster`.
+    LeftSupportPowerBar,
+    /// Experimental: shows `#1..#N` silo index badges on multi-building
+    /// superweapon slots in the Left Support Powers bar
+    /// (`[VERA] LeftSupportPowerNumbers=`), default off.
+    LeftSupportPowerNumbers,
+    /// Experimental: draw the local player's build area perimeter while
+    /// placing a building (`[VERA] BuildPerimeter=`), default on.
+    BuildPerimeter,
+    /// Experimental: a tabbed chat box at the bottom left during matches
+    /// (`[VERA] ChatBox=`), under `ExperimentalMaster`, default off.
+    ChatBox,
+    /// Experimental: draw a translucent preview of the selected building while
+    /// placing (`[VERA] PlacementPreview=`), default off.
+    PlacementPreview,
+    /// `[VERA] SkirmishCheats=`: allow offline cheat codes and the in-game
+    /// Cheat Panel in offline Skirmish and Campaign. Default off; never
+    /// admitted in online matches or replays.
+    AllowCheats,
+    /// `[VERA] AutomationAllowed=`: allow Wasm client modules (including a
+    /// player co-pilot) to send automated orders in offline Skirmish. Online
+    /// rooms decide this per room (`HostRules::automation_allowed`).
+    AutomationAllowed,
 }
 
 impl LauncherCheckboxId {
-    pub(crate) const COUNT: usize = Self::GroupedSuperTimers as usize + 1;
+    pub const COUNT: usize = Self::AutomationAllowed as usize + 1;
+
+    /// Whether the box is an experimental feature under `ExperimentalMaster`.
+    pub const fn is_experimental(self) -> bool {
+        #[cfg(target_os = "android")]
+        if matches!(self, Self::TouchHudCompactDrawers) {
+            return true;
+        }
+        matches!(
+            self,
+            Self::SidebarSixTabs
+                | Self::PerFactoryQueues
+                | Self::LeftSupportPowerBar
+                | Self::LeftSupportPowerNumbers
+                | Self::BuildPerimeter
+                | Self::ChatBox
+                | Self::PlacementPreview
+        )
+    }
+
+    /// Whether only VERA.INI (or a Play Profile file) sets it: these do
+    /// nothing without a mod's or map's own data, so no menu shows them.
+    pub const fn ini_only(self) -> bool {
+        matches!(
+            self,
+            Self::CustomEndGameBanner
+                | Self::CustomEndGameScore
+                | Self::CustomEndGameMovie
+                | Self::CommanderFeedback
+        )
+    }
 
     /// Whether a toggle publishes: retail's three apply with the accepted
     /// pack (`0x0055FAA0`); VERA's publish each change.
@@ -974,7 +1433,7 @@ impl LauncherCheckboxId {
 
 /// One control of a page, named by the id its value and events go through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Setting {
+pub enum Setting {
     List(LauncherComboId),
     Slider(LauncherTrackbarId),
     Checkbox(LauncherCheckboxId),
@@ -983,25 +1442,31 @@ pub(crate) enum Setting {
 impl Setting {
     /// The setting's caption and status help (`0x00604729..0x00604838` for
     /// retail's).
-    pub(crate) fn text(self) -> (&'static str, &'static str) {
+    pub fn text(self) -> (&'static str, &'static str) {
         if self == Self::Slider(LauncherTrackbarId::SidebarColumns) {
             return ("VERA:SidebarColumns", "VERA:SidebarColumnsHelp");
+        }
+        if self == Self::List(LauncherComboId::Profile) {
+            return ("VERA:Profiles", "VERA:ProfileMenuHelp");
         }
         ROWS.iter()
             .find(|row| row.setting == self)
             .map_or(("", ""), |row| (row.caption, row.help))
     }
 
-    /// Whether this build has it: the browser's has no VSync, High Refresh
-    /// Rate or HD Map Previews, and only Windows has a Graphics API to pick.
-    const fn available(self) -> bool {
+    /// Whether this build exposes it in Options and desktop settings: the browser
+    /// build has no VSync, High Refresh Rate or HD Map Previews, and only Windows
+    /// has a Graphics API to pick. The [`LauncherCheckboxId::ini_only`] boxes
+    /// stay hidden while VERA.INI still reads them.
+    pub const fn available(self) -> bool {
         match self {
             Self::Checkbox(
                 LauncherCheckboxId::VSync | LauncherCheckboxId::HighRefreshRateInBattle,
             ) => HAS_VSYNC,
             Self::List(LauncherComboId::GraphicsApi) => HAS_GRAPHICS_API,
+            Self::List(LauncherComboId::AudioOutput) => HAS_AUDIO_OUTPUT,
             Self::Checkbox(LauncherCheckboxId::HdMapPreviews) => HAS_HD_MAP_PREVIEWS,
-            Self::Checkbox(LauncherCheckboxId::Ra2Mode) => HAS_RA2_MODE,
+            Self::Checkbox(id) => !id.ini_only(),
             _ => true,
         }
     }
@@ -1009,11 +1474,13 @@ impl Setting {
 
 /// A row of the settings table: a setting, the page it sits on, its caption
 /// and its status help, retail's string-table keys or VERA's own labels.
-pub(crate) struct Row {
-    pub(crate) setting: Setting,
-    pub(crate) page: Category,
-    pub(crate) caption: &'static str,
-    pub(crate) help: &'static str,
+pub struct Row {
+    /// Persistent desktop options protocol ID, independent of row order.
+    pub id: &'static str,
+    pub setting: Setting,
+    pub page: Category,
+    pub caption: &'static str,
+    pub help: &'static str,
 }
 
 /// A row; one named by `"Name"` alone takes VERA's `VERA:Name` caption and
@@ -1029,6 +1496,7 @@ macro_rules! row {
     };
     ($page:ident, $kind:ident($id:ident), $caption:expr, $help:expr) => {
         Row {
+            id: stringify!($id),
             setting: Setting::$kind($kind::$id),
             page: Category::$page,
             caption: $caption,
@@ -1045,7 +1513,7 @@ macro_rules! row {
 /// VSync, which the browser build lacks, so both builds put them in the same
 /// place: at 640x480's 0.8 fit a slider's place decides whether it keeps its
 /// frame art.
-pub(crate) const ROWS: &[Row] = {
+pub const ROWS: &[Row] = {
     use LauncherCheckboxId as Checkbox;
     use LauncherComboId as List;
     use LauncherTrackbarId as Slider;
@@ -1070,12 +1538,6 @@ pub(crate) const ROWS: &[Row] = {
         ),
         row!(Display, Checkbox(OriginalShape), "OriginalShape"),
         row!(Display, Checkbox(PerformanceStats), "PerformanceStats"),
-        row!(
-            Gameplay,
-            Slider(Difficulty),
-            "GUI:Difficulty",
-            "STT:MainOptSliderDifficulty"
-        ),
         row!(Gameplay, Checkbox(ShiftQueue), "ShiftQueue"),
         row!(
             Gameplay,
@@ -1083,8 +1545,19 @@ pub(crate) const ROWS: &[Row] = {
             "BuildingProductionQueue"
         ),
         row!(Gameplay, Checkbox(AutoRepair), "AutoRepair"),
+        #[cfg(target_os = "android")]
         row!(Gameplay, Checkbox(Ra2Mode), "Ra2Mode"),
         row!(Gameplay, List(Ares), "AresSetting"),
+        row!(Gameplay, List(Kratos), "KratosSetting"),
+        row!(Extensions, List(Npatch), "NPatchSetting"),
+        row!(Extensions, List(Phobos), "PhobosSetting"),
+        row!(Extensions, List(Copilot), "Copilot"),
+        row!(
+            Extensions,
+            Checkbox(AutomationAllowed),
+            "VERA:AllowAutomation",
+            "VERA:AllowAutomationHelp"
+        ),
         row!(
             Gameplay,
             Checkbox(CustomEndGameBanner),
@@ -1093,10 +1566,15 @@ pub(crate) const ROWS: &[Row] = {
         row!(Gameplay, Checkbox(CustomEndGameScore), "CustomEndGameScore"),
         row!(Gameplay, Checkbox(CustomEndGameMovie), "CustomEndGameMovie"),
         row!(Gameplay, Checkbox(CommanderFeedback), "CommanderFeedback"),
+        row!(
+            Gameplay,
+            Checkbox(AllowCheats),
+            "VERA:SkirmishCheats",
+            "VERA:SkirmishCheatsHelp"
+        ),
         row!(Interface, List(Sidebar), "Sidebar"),
         row!(Interface, List(SidebarColumns), "SidebarColumns"),
         row!(Interface, Checkbox(HdRadar), "HdRadar"),
-        row!(Interface, Checkbox(SmoothSidebar), "SmoothSidebar"),
         row!(Interface, List(HealthBars), "HealthBars"),
         row!(
             Interface,
@@ -1129,6 +1607,13 @@ pub(crate) const ROWS: &[Row] = {
         row!(Interface, Checkbox(DetailedEvaText), "DetailedEvaText"),
         row!(Interface, Checkbox(ConvenienceHelp), "ConvenienceHelp"),
         row!(
+            Interface,
+            Slider(EvaNotificationCompensation),
+            "EvaNotificationCompensation"
+        ),
+        row!(Interface, Checkbox(TeammateCursors), "TeammateCursors"),
+        row!(Audio, List(AudioOutput), "AudioOutput"),
+        row!(
             Audio,
             Slider(Score),
             "GUI:MusicVolume",
@@ -1146,6 +1631,8 @@ pub(crate) const ROWS: &[Row] = {
             "GUI:VoiceVolume",
             "STT:MainOptSliderVoice"
         ),
+        row!(Audio, Checkbox(MixEditionPlaylists), "MixEditionPlaylists"),
+        row!(Audio, Checkbox(DistanceSound), "DistanceSound"),
         row!(
             Controls,
             Slider(Scroll),
@@ -1155,14 +1642,81 @@ pub(crate) const ROWS: &[Row] = {
         row!(Controls, Checkbox(RightClickOrders), "RightClickOrders"),
         row!(Controls, Checkbox(MinimapBeacons), "MinimapBeacons"),
         row!(Controls, Checkbox(MouseWheelZoom), "MouseWheelZoom"),
+        row!(Controls, Slider(WheelZoomStep), "WheelZoomStep"),
+        row!(Controls, Slider(WheelZoomSmoothness), "WheelZoomSmoothness"),
+        row!(Controls, Checkbox(ScrollWheelQueue), "ScrollWheelQueue"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Checkbox(TouchControls), "TouchControls"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Checkbox(TouchCameraStick), "TouchCameraStick"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Checkbox(PinchZoom), "PinchZoom"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Checkbox(ClassicTouch), "ClassicTouch"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Slider(PlacementOffsetX), "PlacementOffsetX"),
+        #[cfg(target_os = "android")]
+        row!(Controls, Slider(PlacementOffsetY), "PlacementOffsetY"),
         row!(Controls, Checkbox(LockCursor), "LockCursor"),
         row!(General, List(Language), "Language"),
+        row!(General, List(Font), "Font"),
+        // VERA's HD art switch; Display is full at 640x480.
+        row!(General, List(HdLook), "HdLook"),
         row!(General, Checkbox(YrOriginalStyle), "YrOriginalStyle"),
+        row!(
+            General,
+            Checkbox(RenderInterpolation),
+            "RenderInterpolation"
+        ),
         row!(General, Checkbox(SmoothOnlineMenus), "SmoothOnlineMenus"),
+        row!(General, Checkbox(WideMainMenu), "WideMainMenu"),
         row!(General, Checkbox(HdMapPreviews), "HdMapPreviews"),
         row!(General, Checkbox(VeraIcon), "VeraIcon"),
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        row!(General, Checkbox(DiscordPresence), "DiscordPresence"),
         row!(General, Checkbox(SkipIntro), "SkipIntro"),
         row!(General, Checkbox(ShowStringKeys), "ShowStringKeys"),
+        // The features that change how the game plays, under their master
+        // switch: the in-game Experimental page, which General links to
+        // (`LauncherButton::InGameExperimental`). The main menu's Experimental
+        // page places them itself (`shell::launcher_pages`).
+        row!(
+            Experimental,
+            Checkbox(ExperimentalMaster),
+            "ExperimentalMaster"
+        ),
+        row!(Experimental, Checkbox(BuildPerimeter), "BuildPerimeter"),
+        row!(Experimental, Checkbox(PlacementPreview), "PlacementPreview"),
+        row!(Experimental, Checkbox(SidebarSixTabs), "SidebarSixTabs"),
+        row!(Experimental, Checkbox(PerFactoryQueues), "PerFactoryQueues"),
+        #[cfg(target_os = "android")]
+        row!(
+            Experimental,
+            Checkbox(TouchHudCompactDrawers),
+            "TouchHudCompactDrawers"
+        ),
+        row!(
+            Experimental,
+            Checkbox(LeftSupportPowerBar),
+            "LeftSupportPowerBar"
+        ),
+        row!(
+            Experimental,
+            List(LeftSupportPowerLayout),
+            "LeftSupportPowerLayout"
+        ),
+        row!(
+            Experimental,
+            List(LeftSupportPowerScale),
+            "LeftSupportPowerScale"
+        ),
+        row!(
+            Experimental,
+            Checkbox(LeftSupportPowerNumbers),
+            "LeftSupportPowerNumbers"
+        ),
+        row!(Experimental, Checkbox(ChatBox), "ChatBox"),
+        row!(Experimental, List(ChatBoxTopLeft), "ChatBoxTopLeft"),
         // The caption is the in-game menu's own; the help retail's for the Game
         // Options speed slider.
         row!(
@@ -1171,23 +1725,6 @@ pub(crate) const ROWS: &[Row] = {
             "",
             "STT:GameOptSliderSpeed"
         ),
-    ]
-};
-
-/// The in-game menu's Game Controls page: gamemd's `0xBBB` settings and the
-/// three volumes of its Sound child, each also on its own page.
-const GAME_CONTROLS: [Setting; 8] = {
-    use LauncherCheckboxId as Check;
-    use LauncherTrackbarId as Slider;
-    [
-        Setting::Slider(Slider::GameSpeed),
-        Setting::Slider(Slider::Scroll),
-        Setting::Slider(Slider::Score),
-        Setting::Slider(Slider::Sound),
-        Setting::Slider(Slider::Voice),
-        Setting::Checkbox(Check::TargetLines),
-        Setting::Checkbox(Check::ShowHidden),
-        Setting::Checkbox(Check::Tooltips),
     ]
 };
 
@@ -1204,15 +1741,16 @@ pub enum Category {
     General,
     LauncherMain,
     Enhancements,
+    /// VERA's Experimental page, beside Enhancements under the main menu's Options.
+    Experimental,
     Extensions,
-    /// The in-game menu's first page, which its own Game Controls button
-    /// shows ([`GAME_CONTROLS`]). No column button.
+    /// Quick settings reached from the pause menu.
     GameControls,
 }
 
 impl Category {
     /// Every page of the column, in its order.
-    pub(crate) const ALL: [Self; 6] = [
+    pub const ALL: [Self; 6] = [
         Self::Display,
         Self::Gameplay,
         Self::Interface,
@@ -1222,15 +1760,13 @@ impl Category {
     ];
 
     /// The page's controls, top to bottom: the build's own.
-    pub(crate) fn settings(self) -> Vec<Setting> {
-        let rows = ROWS
-            .iter()
-            .filter(|row| row.page == self && self != Self::GameControls)
-            .map(|row| row.setting);
-        let game_controls = GAME_CONTROLS
-            .into_iter()
-            .filter(|_| self == Self::GameControls);
-        rows.chain(game_controls)
+    pub fn settings(self) -> Vec<Setting> {
+        if self == Self::GameControls {
+            return shell::GAME_CONTROLS.map(|(setting, _)| setting).to_vec();
+        }
+        ROWS.iter()
+            .filter(|row| row.page == self)
+            .map(|row| row.setting)
             .filter(|setting| setting.available())
             .collect()
     }
@@ -1238,7 +1774,7 @@ impl Category {
     /// The page's name: retail's band heading for the four bands `0xD5` has,
     /// VERA's own for Controls and General, and the in-game menu's own button
     /// for Game Controls.
-    pub(crate) const fn heading(self) -> &'static str {
+    pub const fn heading(self) -> &'static str {
         match self {
             Self::Display => "GUI:DisplayOptions",
             Self::Gameplay => "GUI:GameOptions",
@@ -1247,7 +1783,8 @@ impl Category {
             Self::Controls => "VERA:Controls",
             Self::General => "VERA:General",
             Self::LauncherMain => "GUI:OptionsMenu",
-            Self::Enhancements => "VERA:EnhancementsDebug",
+            Self::Enhancements => "VERA:Enhancements",
+            Self::Experimental => "VERA:Experimental",
             Self::Extensions => "VERA:ExtensionsOptions",
             Self::GameControls => "GUI:GameControls",
         }
@@ -1255,7 +1792,7 @@ impl Category {
 
     /// The status help for the page's column button: what the page is for.
     /// Game Controls has no column button.
-    pub(crate) const fn help(self) -> Option<&'static str> {
+    pub const fn help(self) -> Option<&'static str> {
         match self {
             Self::Display => Some("VERA:DisplayPageHelp"),
             Self::Gameplay => Some("VERA:GameplayPageHelp"),
@@ -1263,9 +1800,22 @@ impl Category {
             Self::Audio => Some("VERA:AudioPageHelp"),
             Self::Controls => Some("VERA:ControlsPageHelp"),
             Self::General => Some("VERA:GeneralPageHelp"),
-            Self::Enhancements => Some("VERA:EnhancementsDebugHelp"),
+            Self::Enhancements => Some("VERA:EnhancementsHelp"),
+            Self::Experimental => Some("VERA:ExperimentalHelp"),
             Self::Extensions => Some("VERA:ExtensionsOptionsHelp"),
             Self::LauncherMain | Self::GameControls => None,
+        }
+    }
+
+    /// A default status-line reminder on pages holding graphics and GPU-memory
+    /// settings. Shown while no control has hover help, so it does not replace
+    /// the per-control descriptions.
+    pub const fn gpu_risk_hint(self) -> Option<&'static str> {
+        match self {
+            Self::Display | Self::General | Self::LauncherMain => {
+                Some("VERA:GpuMemoryRiskHintHelp")
+            }
+            _ => None,
         }
     }
 }
@@ -1275,25 +1825,51 @@ impl Category {
 /// `0x0055FDB0..0x0056047A`; owner `OptionsClass__ShowLauncherDialog @
 /// 0x0055FC80` consumes these before any parent-result teardown. A list's pick
 /// and a VERA box's change publish at once; see their ids for what each does.
-pub(crate) enum LauncherOptionsEvent {
+pub enum LauncherOptionsEvent {
     ZoomSelected(Zoom),
     SidebarSelected(SidebarSize),
     SidebarColumnsSelected(SidebarColumns),
     HealthBarModeSelected(HealthBarMode),
     /// Played from the next start.
     AresSelected(crate::util::ares_launch::AresSetting),
+    /// Played from the next start.
+    KratosSelected(crate::util::kratos_launch::KratosSetting),
+    NpatchSelected(crate::util::npatch_launch::NpatchSetting),
+    /// Played from the next start.
+    PhobosSelected(crate::util::phobos_launch::PhobosSetting),
     /// The `[VERA] GraphicsAPI=` list's pick, read at the next start.
     GraphicsApiSelected(GraphicsApi),
     ColorVisionModeSelected(ColorVisionMode),
+    /// The HD art list's pick, applied to the next frame.
+    HdLookSelected(HdLook),
+    FontSelected(ClientFont),
+    LeftSupportPowerLayoutSelected(LeftSupportPowerLayout),
+    LeftSupportPowerScaleSelected(LeftSupportPowerScale),
+    ChatBoxTopLeftSelected(ChatBoxTopLeft),
     DisplaySelected(DisplayTarget),
+    /// The Output Device list's pick: a device id, empty for the system
+    /// default. Both outputs move to it at once.
+    AudioOutputSelected(String),
     /// A language tag.
     LanguageSelected(String),
+    /// The main Options page applies this after committing its pending edits.
+    ProfileSelected(String),
+    /// A player co-pilot `.wasm` file name in `Copilots/`, or empty for Off.
+    CopilotSelected(String),
     /// A VERA box's new state ([`LauncherCheckboxId::publishes`]).
     Toggled(LauncherCheckboxId, bool),
     /// The Esc menu's Set Window Size button, applied to the window at once.
     SetWindowSizeRequested,
     /// VERA's team-colour strength, as the level the profile stores.
     HouseColorStrengthChanged(u8),
+    /// Per-notch wheel zoom percentage (`1..=20`).
+    WheelZoomStepChanged(u8),
+    /// Wheel zoom spring smoothness (`0..=10`).
+    WheelZoomSmoothnessChanged(u8),
+    /// EVA Notification Compensation throttle level (`0..=3`).
+    EvaNotificationCompensationChanged(u8),
+    #[cfg(target_os = "android")]
+    PlacementOffsetChanged([i32; 2]),
     ScorePreview(f32),
     SoundPreview(f32),
     VoicePreview(f32),
@@ -1310,43 +1886,56 @@ pub(crate) enum LauncherOptionsEvent {
 /// gamemd-derived: the distinct exits owned by
 /// `OptionsClass__ShowLauncherDialog @ 0x0055FC80`; every accepted result first
 /// projects through `OptionsClass__ApplyFromLauncherDialog @ 0x0055FAA0`.
-pub(crate) enum LauncherParentResult {
+pub enum LauncherParentResult {
     Back,
     Keyboard,
     /// VERA's own: the Mods page, a child of the dialog as Keyboard is. The
-    /// profile is written before it opens, since Use This Mod leaves the game
-    /// from there.
+    /// profile is written before it opens, since Play leaves the game from there.
     Mods,
+    /// VERA's own: the Play Profiles page, a child of the dialog as Mods is.
+    Profiles,
     Terminal,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LauncherOptionsFrameOutput {
+pub struct LauncherOptionsFrameOutput {
     /// The controls' sounds, which play before the events run.
-    pub(crate) cues: Vec<PageCue>,
-    pub(crate) events: Vec<LauncherOptionsEvent>,
-    pub(crate) result: Option<LauncherParentResult>,
+    pub cues: Vec<PageCue>,
+    pub events: Vec<LauncherOptionsEvent>,
+    pub result: Option<LauncherParentResult>,
     /// Check for Updates: the dialog slides out, then the updater checks.
-    pub(crate) check_for_updates: bool,
+    pub check_for_updates: bool,
 }
 
 /// The dialog's values: a state per box and a position per slider, indexed by
 /// their ids, and the lists' choices. Zoom, Display and Language live on the
 /// dialog, which knows their choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LauncherOptionsValues {
-    pub(crate) checks: [bool; LauncherCheckboxId::COUNT],
+pub struct LauncherOptionsValues {
+    pub checks: [bool; LauncherCheckboxId::COUNT],
     /// VERA's team-colour strength stands at its level less
     /// [`crate::rules::house_colors::STRENGTH_MIN`]: position 0 is gamemd's
     /// own bands.
-    pub(crate) positions: [u8; LauncherTrackbarId::COUNT],
-    pub(crate) sidebar: SidebarSize,
-    pub(crate) sidebar_columns: SidebarColumns,
-    pub(crate) health_bars: HealthBarMode,
-    pub(crate) ares: crate::util::ares_launch::AresSetting,
+    pub positions: [u8; LauncherTrackbarId::COUNT],
+    pub sidebar: SidebarSize,
+    pub sidebar_columns: SidebarColumns,
+    pub health_bars: HealthBarMode,
+    pub ares: crate::util::ares_launch::AresSetting,
+    pub kratos: crate::util::kratos_launch::KratosSetting,
+    pub npatch: crate::util::npatch_launch::NpatchSetting,
+    pub phobos: crate::util::phobos_launch::PhobosSetting,
     /// The Graphics API list's choice; it applies from the next start.
-    pub(crate) graphics_api: GraphicsApi,
-    pub(crate) color_vision: ColorVisionMode,
+    pub graphics_api: GraphicsApi,
+    pub color_vision: ColorVisionMode,
+    /// Whether HD art is on.
+    pub hd_look: HdLook,
+    pub font: ClientFont,
+    pub left_support_power_layout: LeftSupportPowerLayout,
+    pub left_support_power_scale: LeftSupportPowerScale,
+    pub chat_box_top_left: ChatBoxTopLeft,
+    /// Whether the running mod brings an HD art pack: without one the list
+    /// offers only Off and its help names what it needs.
+    pub hd_look_available: bool,
 }
 
 impl Default for LauncherOptionsValues {
@@ -1357,20 +1946,63 @@ impl Default for LauncherOptionsValues {
             C::Tooltips,
             C::TargetLines,
             C::VSync,
+            C::RenderInterpolation,
             C::HdMapPreviews,
             C::CommanderFeedback,
+            C::BuildPerimeter,
+            C::DistanceSound,
+            C::TeammateCursors,
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            C::DiscordPresence,
+            #[cfg(target_os = "android")]
+            C::TouchControls,
+            #[cfg(target_os = "android")]
+            C::TouchCameraStick,
+            #[cfg(target_os = "android")]
+            C::PinchZoom,
+            #[cfg(target_os = "android")]
+            C::TouchHudCompactDrawers,
         ] {
             checks[on as usize] = true;
         }
+        use LauncherTrackbarId as S;
+        let mut positions = [0; S::COUNT];
+        for (id, value) in [
+            (S::Detail, 1),
+            (S::Scroll, 3),
+            (S::Score, 4),
+            (S::Sound, 7),
+            (S::Voice, 7),
+            (S::WheelZoomStep, WHEEL_ZOOM_STEP_DEFAULT - WHEEL_ZOOM_STEP_MIN),
+            (
+                S::WheelZoomSmoothness,
+                WHEEL_ZOOM_SMOOTHNESS_DEFAULT - WHEEL_ZOOM_SMOOTHNESS_MIN,
+            ),
+        ] {
+            positions[id as usize] = value;
+        }
+        #[cfg(target_os = "android")]
+        for (id, value) in S::OFFSET_AXES.into_iter().zip(DEFAULT_PLACEMENT_OFFSET) {
+            positions[id as usize] = (value - id.value_base()) as u8;
+        }
         Self {
             checks,
-            positions: [1, 1, 3, 4, 7, 7, 0, 0, 0],
+            positions,
             sidebar: SidebarSize::default(),
             sidebar_columns: SidebarColumns::default(),
             health_bars: HealthBarMode::default(),
             ares: Default::default(),
+            kratos: Default::default(),
+            npatch: Default::default(),
+            phobos: Default::default(),
             graphics_api: GraphicsApi::default(),
             color_vision: ColorVisionMode::default(),
+            hd_look: HdLook::default(),
+            font: ClientFont::default(),
+            left_support_power_layout: LeftSupportPowerLayout::default(),
+            left_support_power_scale: LeftSupportPowerScale::default(),
+            chat_box_top_left: ChatBoxTopLeft::default(),
+            hd_look_available: false,
         }
     }
 }
@@ -1402,22 +2034,40 @@ impl IndexMut<LauncherTrackbarId> for LauncherOptionsValues {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct LauncherOptionsPacked {
-    pub(crate) detail_level: i32,
-    pub(crate) difficulty: i32,
-    pub(crate) unit_action_lines: bool,
-    pub(crate) show_hidden: bool,
-    pub(crate) tooltips: bool,
-    pub(crate) scroll_rate: i32,
-    pub(crate) score_volume: f32,
-    pub(crate) sound_volume: f32,
-    pub(crate) voice_volume: f32,
+pub struct LauncherOptionsPacked {
+    pub detail_level: i32,
+    pub unit_action_lines: bool,
+    pub show_hidden: bool,
+    pub tooltips: bool,
+    pub scroll_rate: i32,
+    pub score_volume: f32,
+    pub sound_volume: f32,
+    pub voice_volume: f32,
+}
+
+impl LauncherOptionsValues {
+    /// Compare the pending sliders and checkboxes to their projection on entry.
+    pub fn pack(&self) -> LauncherOptionsPacked {
+        use LauncherCheckboxId as C;
+        use LauncherTrackbarId as S;
+        let v = self;
+        LauncherOptionsPacked {
+            detail_level: if v[S::Detail] == 0 { 0 } else { 2 },
+            unit_action_lines: v[C::TargetLines],
+            show_hidden: v[C::ShowHidden],
+            tooltips: v[C::Tooltips],
+            scroll_rate: 6 - i32::from(v[S::Scroll]),
+            score_volume: f32::from(v[S::Score]) * 0.1,
+            sound_volume: f32::from(v[S::Sound]) * 0.1,
+            voice_volume: f32::from(v[S::Voice]) * 0.1,
+        }
+    }
 }
 
 /// gamemd-derived: the fresh launcher trackbars created by primary-proc slice
 /// `0x0055FDB0..0x0056047A` reject an out-of-range set-position request and
 /// retain constructor position zero rather than clamping it.
-pub(crate) fn admitted_initial_position(requested: i64, maximum: u8) -> u8 {
+pub fn admitted_initial_position(requested: i64, maximum: u8) -> u8 {
     u8::try_from(requested)
         .ok()
         .filter(|value| *value <= maximum)
@@ -1427,7 +2077,7 @@ pub(crate) fn admitted_initial_position(requested: i64, maximum: u8) -> u8 {
 /// gamemd-derived: launcher volume setup in primary-proc slice
 /// `0x0055FDB0..0x0056047A`, fed by setters `0x005FA4A0/0x005FA510/0x005FA590`,
 /// forms the x87 request `trunc(volume * 10 + 0.5)` before range admission.
-pub(crate) fn admitted_volume_position(volume: f32) -> u8 {
+pub fn admitted_volume_position(volume: f32) -> u8 {
     let request = f64::from(volume) * 10.0 + 0.5;
     if !request.is_finite() {
         return 0;
@@ -1436,7 +2086,7 @@ pub(crate) fn admitted_volume_position(volume: f32) -> u8 {
 }
 
 #[derive(Debug)]
-pub(crate) struct OptionsDialogState {
+pub struct OptionsDialogState {
     labels: LauncherOptionsLabels,
     values: LauncherOptionsValues,
     zoom: Zoom,
@@ -1448,14 +2098,26 @@ pub(crate) struct OptionsDialogState {
     /// use. Set by [`Self::set_languages`]; empty until then.
     languages: Vec<crate::i18n::LanguageChoice>,
     language: String,
+    /// The `.wasm` files in `Copilots/`, and the selected file name (empty: Off).
+    /// Set by [`Self::set_copilots`]; empty until then.
+    copilots: Vec<String>,
+    copilot: String,
+    other_automation: bool,
+    /// The playback devices the Output Device list offers, the system
+    /// default's name, and the saved pick (empty: the default). Set by
+    /// [`Self::set_audio_outputs`]; empty until then.
+    audio_outputs: Vec<AudioOutputChoice>,
+    audio_output_default: Option<AudioOutputChoice>,
+    audio_output: String,
+    /// When the app reads the devices again ([`Self::audio_outputs_due`]).
+    audio_outputs_next_ms: u64,
     /// The size this launch opened the window at, which the Esc menu's Set
     /// Window Size button names.
     launch_window_size: (u32, u32),
     /// The in-game menu's Game Speed caption and one value name per
-    /// position, and its Sound button caption.
+    /// position.
     game_speed_caption: String,
     game_speed_names: Vec<String>,
-    in_game_sound_label: String,
     /// Whether the dialog is the in-game menu's: a running match greys what
     /// it keeps as it began.
     in_match: bool,
@@ -1465,6 +2127,12 @@ pub(crate) struct OptionsDialogState {
     pending_result: Option<LauncherParentResult>,
     /// The category whose page shows.
     category: Category,
+    /// Resolved menu visibility governing Options, Pause, and Esc menus.
+    menu_plan: crate::util::play_profiles::MenuPlan,
+    /// Choices supplied by the same source as the Skirmish quick selector.
+    profile_choices: Vec<crate::ui::skirmish_shell::SkirmishProfileChoice>,
+    /// Whether any mod is installed or active (shows the Mods button in Basic).
+    has_installed_mods: bool,
     pending_update_check: bool,
     /// The controls on the GUI tree: hit tests, captures, hover, the open
     /// list and the status help.
@@ -1491,7 +2159,7 @@ impl OptionsDialogState {
     /// `0x0055FDB0..0x0056047A` admits initial positions; the sliders name
     /// their positions from the start. `displays` and `display` are VERA's own
     /// Display list, which gamemd's `0xD5` has no control for.
-    pub(crate) fn new(
+    pub fn new(
         labels: LauncherOptionsLabels,
         mut values: LauncherOptionsValues,
         zoom: Zoom,
@@ -1502,7 +2170,6 @@ impl OptionsDialogState {
         use LauncherTrackbarId as Slider;
         for id in [
             Slider::Detail,
-            Slider::Difficulty,
             Slider::Scroll,
             Slider::Score,
             Slider::Sound,
@@ -1510,10 +2177,15 @@ impl OptionsDialogState {
         ] {
             values[id] = admitted_initial_position(i64::from(values[id]), id.maximum());
         }
-        // VERA's own slider takes the top level for a position past its range:
-        // there is no boost above it to ask for.
-        let strength = Slider::HouseColorStrength;
-        values[strength] = values[strength].min(strength.maximum());
+        // VERA's own sliders clamp past-the-end positions to their top level.
+        for id in [
+            Slider::HouseColorStrength,
+            Slider::WheelZoomStep,
+            Slider::WheelZoomSmoothness,
+            Slider::EvaNotificationCompensation,
+        ] {
+            values[id] = values[id].min(id.maximum());
+        }
         Self {
             labels,
             values,
@@ -1522,39 +2194,183 @@ impl OptionsDialogState {
             display,
             languages: Vec::new(),
             language: String::new(),
+            copilots: Vec::new(),
+            copilot: String::new(),
+            other_automation: false,
+            audio_outputs: Vec::new(),
+            audio_output_default: None,
+            audio_output: String::new(),
+            audio_outputs_next_ms: 0,
             launch_window_size: (0, 0),
             game_speed_caption: String::new(),
             game_speed_names: Vec::new(),
-            in_game_sound_label: String::new(),
             in_match: false,
             launcher_audio_available,
             pending_cues: Vec::new(),
             pending_events: Vec::new(),
             pending_result: None,
             category: Category::ALL[0],
+            menu_plan: crate::util::play_profiles::MenuPlan::standard(),
+            profile_choices: Vec::new(),
+            has_installed_mods: true,
             pending_update_check: false,
             shell: shell::ShellGui::default(),
         }
     }
 
     /// What the Language list offers, and the tag of the language in use.
-    pub(crate) fn set_languages(
-        &mut self,
-        languages: Vec<crate::i18n::LanguageChoice>,
-        language: String,
-    ) {
+    pub fn set_languages(&mut self, languages: Vec<crate::i18n::LanguageChoice>, language: String) {
         self.languages = languages;
         self.language = language;
     }
 
+    /// Resolved menu visibility governing Options, Pause, and Esc menus.
+    pub fn menu_plan(&self) -> crate::util::play_profiles::MenuPlan {
+        self.menu_plan
+    }
+
+    /// Update the resolved menu visibility governing Options, Pause, and Esc menus.
+    pub fn set_menu_plan(&mut self, plan: crate::util::play_profiles::MenuPlan) {
+        self.menu_plan = plan;
+    }
+
+    pub fn set_profile_choices(
+        &mut self,
+        choices: Vec<crate::ui::skirmish_shell::SkirmishProfileChoice>,
+    ) {
+        self.profile_choices = choices;
+    }
+
+    /// Whether any mod is installed or active (used to show `Mods` in Basic).
+    pub fn has_installed_mods(&self) -> bool {
+        self.has_installed_mods
+    }
+
+    /// Update whether any mod is installed or active.
+    pub fn set_has_installed_mods(&mut self, has_mods: bool) {
+        self.has_installed_mods = has_mods;
+    }
+
+    /// What the Co-pilot list offers (`Copilots/*.wasm`), and the saved pick (empty: Off).
+    pub fn set_copilots(&mut self, copilots: Vec<String>, selected: String) {
+        // Keep the saved value until a pick. Explicitly choosing Off must clear
+        // a missing file too, even though the picker already displays Off.
+        self.copilot = selected;
+        self.copilots = copilots;
+    }
+
+    pub fn has_copilot(&self) -> bool {
+        !self.copilots.is_empty()
+    }
+
+    /// Mods, maps and separately configured controllers share this permission.
+    pub fn set_other_automation(&mut self, available: bool) {
+        self.other_automation = available;
+    }
+
+    pub fn shows_automation(&self) -> bool {
+        // The player can always revoke permission after removing a module.
+        self.has_copilot() || self.other_automation
+            || self.shell_checkbox_checked(LauncherCheckboxId::AutomationAllowed)
+    }
+
+    /// Off followed by the installed files. A stale preference is not a choice.
+    pub fn copilot_choices(&self) -> Vec<String> {
+        std::iter::once(String::new())
+            .chain(self.copilots.iter().cloned())
+            .collect()
+    }
+
+    pub fn copilot_label(&self, file: &str) -> String {
+        if file.is_empty() {
+            crate::i18n::tr("VERA:CopilotOff")
+        } else {
+            let choices = self.copilot_choices();
+            crate::bot_files::copilot_display_label(file, &choices)
+        }
+    }
+
+    pub fn copilot(&self) -> &str {
+        self.copilots
+            .iter()
+            .find(|file| file.eq_ignore_ascii_case(&self.copilot))
+            .map_or("", String::as_str)
+    }
+
+    /// What the Output Device list offers: the playback devices, the name of
+    /// the one the system uses by default, and the saved pick.
+    pub fn set_audio_outputs(
+        &mut self,
+        outputs: Vec<AudioOutputChoice>,
+        default: Option<AudioOutputChoice>,
+        saved: String,
+    ) {
+        self.audio_outputs = outputs;
+        self.audio_output_default = default;
+        self.audio_output = saved;
+    }
+
+    /// Whether the app should read the playback devices again, once a second
+    /// while the page is open, so a default changed in the system's sound
+    /// settings, or a device plugged in or out, shows without reopening it.
+    pub fn audio_outputs_due(&mut self, now_ms: u64) -> bool {
+        if now_ms < self.audio_outputs_next_ms {
+            return false;
+        }
+        self.audio_outputs_next_ms = now_ms.saturating_add(AUDIO_OUTPUTS_REFRESH_MS);
+        true
+    }
+
+    /// The Output Device list's rows, top to bottom: the system default
+    /// (empty), every device listed, then a saved device that is not
+    /// plugged in now, so the pick still shows.
+    pub fn audio_output_choices(&self) -> Vec<String> {
+        let listed = self.audio_outputs.iter().map(|output| output.id.clone());
+        let missing = (!self.audio_output.is_empty()
+            && !self
+                .audio_outputs
+                .iter()
+                .any(|output| output.id == self.audio_output))
+        .then(|| self.audio_output.clone());
+        std::iter::once(String::new())
+            .chain(listed)
+            .chain(missing)
+            .collect()
+    }
+
+    /// A row's text: `Headphones (2- G333) (Default)` for the system default
+    /// (or `System Default` when the system names none), a device by its
+    /// name, and a saved device not plugged in now as such. `short` gives the
+    /// face's shorter names.
+    pub fn audio_output_label(&self, id: &str, short: bool) -> String {
+        let name =
+            |output: &AudioOutputChoice| if short { &output.short } else { &output.name }.clone();
+        if id.is_empty() {
+            return match &self.audio_output_default {
+                Some(output) => {
+                    crate::i18n::tr_fill("VERA:AudioOutputDefault", &[("name", &name(output))])
+                }
+                None => crate::i18n::tr("VERA:AudioOutputSystemDefault"),
+            };
+        }
+        self.audio_outputs
+            .iter()
+            .find(|output| output.id == id)
+            .map_or_else(|| crate::i18n::tr("VERA:AudioOutputMissing"), name)
+    }
+
+    pub fn audio_output(&self) -> &str {
+        &self.audio_output
+    }
+
     /// The size this launch opened the window at, width then height.
-    pub(crate) fn set_launch_window_size(&mut self, size: (u32, u32)) {
+    pub fn set_launch_window_size(&mut self, size: (u32, u32)) {
         self.launch_window_size = size;
     }
 
     /// After a language change: the retail captions read from the string
     /// table again, and the slider steps they name with them.
-    pub(crate) fn set_labels(&mut self, labels: LauncherOptionsLabels) {
+    pub fn set_labels(&mut self, labels: LauncherOptionsLabels) {
         self.labels = labels;
     }
 
@@ -1572,7 +2388,15 @@ impl OptionsDialogState {
     /// `0x6B6300` does for its own three) enables the audio ones only with an
     /// output device (`Audio__HasOutputDevice @ 0x00407000`). VERA's in-game
     /// menu also greys the ones a match keeps as it began.
-    pub(crate) const fn trackbar_enabled(&self, id: LauncherTrackbarId) -> bool {
+    pub const fn trackbar_enabled(&self, id: LauncherTrackbarId) -> bool {
+        #[cfg(target_os = "android")]
+        if matches!(
+            id,
+            LauncherTrackbarId::PlacementOffsetX | LauncherTrackbarId::PlacementOffsetY
+        ) {
+            return self.values.checks[LauncherCheckboxId::ClassicTouch as usize]
+                && !self.values.checks[LauncherCheckboxId::TouchControls as usize];
+        }
         (!id.is_audio() || self.launcher_audio_available) && !(self.in_match && id.fixed_in_match())
     }
 
@@ -1581,11 +2405,15 @@ impl OptionsDialogState {
     /// in-game page's Sound button stands for it. VERA's Check for Updates
     /// leaves the main menu for the update check, which a match has no place
     /// for, and Edit Layout arranges a match screen, which only a match has.
-    pub(crate) const fn button_enabled(&self, id: LauncherButton) -> bool {
+    pub const fn button_enabled(&self, id: LauncherButton) -> bool {
         match id {
             LauncherButton::InGameSound => self.launcher_audio_available,
             LauncherButton::CheckForUpdates => !self.in_match,
             LauncherButton::EditLayout => self.in_match,
+            #[cfg(target_os = "android")]
+            LauncherButton::ResetPlacementOffset => {
+                self.trackbar_enabled(LauncherTrackbarId::PlacementOffsetX)
+            }
             _ => true,
         }
     }
@@ -1593,43 +2421,49 @@ impl OptionsDialogState {
     /// gamemd-derived: the parent snapshot consumed by
     /// `OptionsClass__ApplyFromLauncherDialog @ 0x0055FAA0` maps the six
     /// positions and three normalized checkboxes exactly as below.
-    pub(crate) fn pack(&self) -> LauncherOptionsPacked {
-        use LauncherCheckboxId as C;
-        use LauncherTrackbarId as S;
-        let v = &self.values;
-        LauncherOptionsPacked {
-            detail_level: if v[S::Detail] == 0 { 0 } else { 2 },
-            difficulty: i32::from(v[S::Difficulty]),
-            unit_action_lines: v[C::TargetLines],
-            show_hidden: v[C::ShowHidden],
-            tooltips: v[C::Tooltips],
-            scroll_rate: 6 - i32::from(v[S::Scroll]),
-            score_volume: f32::from(v[S::Score]) * 0.1,
-            sound_volume: f32::from(v[S::Sound]) * 0.1,
-            voice_volume: f32::from(v[S::Voice]) * 0.1,
-        }
+    pub fn pack(&self) -> LauncherOptionsPacked {
+        self.values.pack()
     }
 
     /// Make this the in-game menu's dialog: give its Game Speed slider its
-    /// caption, the name of each position's speed and where it stands, and
-    /// the Sound button its caption. A position past the slider's end shows
-    /// as its first.
-    pub(crate) fn set_in_game_controls(
+    /// caption, the name of each position's speed and where it stands.
+    /// The slider runs over the positions
+    /// named; a position past its end shows as its first.
+    pub fn set_in_game_controls(
         &mut self,
         speed_caption: String,
         speed_names: Vec<String>,
         speed_position: u8,
-        sound_label: String,
     ) {
         let speed = LauncherTrackbarId::GameSpeed;
         self.game_speed_caption = speed_caption;
         self.game_speed_names = speed_names;
-        self.values[speed] = admitted_initial_position(speed_position.into(), speed.maximum());
-        self.in_game_sound_label = sound_label;
+        self.values[speed] =
+            admitted_initial_position(speed_position.into(), self.trackbar_maximum(speed));
         self.in_match = true;
     }
 
-    pub(crate) fn trackbar_position(&self, id: LauncherTrackbarId) -> u8 {
+    /// After a language or String Keys change: refresh the in-game Game Speed
+    /// captions without moving the Game Speed slider.
+    pub fn set_in_game_labels(&mut self, speed_caption: String, speed_names: Vec<String>) {
+        self.game_speed_caption = speed_caption;
+        self.game_speed_names = speed_names;
+    }
+
+    /// The slider's last position. VERA: the in-game Game Speed slider ends
+    /// at its last named speed, which under the relay's clock is the lobby's
+    /// (`app::input::in_game_options`).
+    fn trackbar_maximum(&self, id: LauncherTrackbarId) -> u8 {
+        match id {
+            LauncherTrackbarId::GameSpeed if !self.game_speed_names.is_empty() => {
+                u8::try_from(self.game_speed_names.len() - 1)
+                    .map_or(id.maximum(), |last| last.min(id.maximum()))
+            }
+            _ => id.maximum(),
+        }
+    }
+
+    pub fn trackbar_position(&self, id: LauncherTrackbarId) -> u8 {
         if id == LauncherTrackbarId::SidebarColumns {
             return (self.values.sidebar_columns.count() - 2) as u8;
         }
@@ -1640,7 +2474,7 @@ impl OptionsDialogState {
     /// captions and queues preview/cue work only after the integer position
     /// actually changes; the accepted projection remains owned by `0x0055FAA0`.
     fn set_trackbar_position(&mut self, id: LauncherTrackbarId, position: u8) {
-        if position > id.maximum()
+        if position > self.trackbar_maximum(id)
             || !self.trackbar_enabled(id)
             || self.trackbar_position(id) == position
         {
@@ -1655,6 +2489,13 @@ impl OptionsDialogState {
             LauncherTrackbarId::Score => LauncherOptionsEvent::ScorePreview(volume),
             LauncherTrackbarId::Sound => LauncherOptionsEvent::SoundPreview(volume),
             LauncherTrackbarId::Voice => LauncherOptionsEvent::VoicePreview(volume),
+            #[cfg(target_os = "android")]
+            LauncherTrackbarId::PlacementOffsetX | LauncherTrackbarId::PlacementOffsetY => {
+                LauncherOptionsEvent::PlacementOffsetChanged(
+                    LauncherTrackbarId::OFFSET_AXES
+                        .map(|axis| i32::from(self.values[axis]) + axis.value_base()),
+                )
+            }
             LauncherTrackbarId::SidebarColumns => {
                 self.pending_cues.push(PageCue::ListClick);
                 let columns = SidebarColumns::ALL[usize::from(position)];
@@ -1662,27 +2503,80 @@ impl OptionsDialogState {
                 LauncherOptionsEvent::SidebarColumnsSelected(columns)
             }
             // 61E609..61E6DD: a changed position plays the cue. Game Speed
-            // applies when the menu closes. The strength is a once-per-drag
-            // setting rather than a live preview: the battle it applies to
-            // loads later, and the accept writes it out.
+            // applies when the menu closes. VERA's own sliders publish their
+            // stored value immediately.
             id => {
                 self.pending_cues.push(PageCue::ListClick);
-                if id != LauncherTrackbarId::HouseColorStrength {
-                    return;
+                match id {
+                    LauncherTrackbarId::HouseColorStrength => {
+                        LauncherOptionsEvent::HouseColorStrengthChanged(
+                            position + crate::rules::house_colors::STRENGTH_MIN,
+                        )
+                    }
+                    LauncherTrackbarId::WheelZoomStep => {
+                        LauncherOptionsEvent::WheelZoomStepChanged(position + WHEEL_ZOOM_STEP_MIN)
+                    }
+                    LauncherTrackbarId::WheelZoomSmoothness => {
+                        LauncherOptionsEvent::WheelZoomSmoothnessChanged(
+                            position + WHEEL_ZOOM_SMOOTHNESS_MIN,
+                        )
+                    }
+                    LauncherTrackbarId::EvaNotificationCompensation => {
+                        LauncherOptionsEvent::EvaNotificationCompensationChanged(position)
+                    }
+                    _ => return,
                 }
-                LauncherOptionsEvent::HouseColorStrengthChanged(
-                    position + crate::rules::house_colors::STRENGTH_MIN,
-                )
             }
         };
         self.pending_events.push(event);
     }
 
-    pub(crate) fn shell_checkbox_checked(&self, id: LauncherCheckboxId) -> bool {
+    pub fn shell_checkbox_checked(&self, id: LauncherCheckboxId) -> bool {
         self.values[id]
     }
 
+    /// Whether a box takes clicks: an experimental feature's greys out while
+    /// the master switch is off (or its prerequisite box is off) and keeps its tick.
+    pub(crate) fn checkbox_enabled(&self, id: LauncherCheckboxId) -> bool {
+        #[cfg(target_os = "android")]
+        if id == LauncherCheckboxId::TouchHudCompactDrawers {
+            return self.values[LauncherCheckboxId::ExperimentalMaster]
+                && self.values[LauncherCheckboxId::SidebarSixTabs];
+        }
+        match id {
+            #[cfg(target_os = "android")]
+            LauncherCheckboxId::ClassicTouch => !self.values[LauncherCheckboxId::TouchControls],
+            #[cfg(target_os = "android")]
+            LauncherCheckboxId::TouchCameraStick => self.values[LauncherCheckboxId::TouchControls],
+            LauncherCheckboxId::LeftSupportPowerNumbers => {
+                self.values[LauncherCheckboxId::ExperimentalMaster]
+                    && self.values[LauncherCheckboxId::LeftSupportPowerBar]
+            }
+            _ => !id.is_experimental() || self.values[LauncherCheckboxId::ExperimentalMaster],
+        }
+    }
+
+    /// Whether a list takes clicks: the Left Support Powers sidebar's sub-lists
+    /// grey out while either the master switch or the left bar box is off, and
+    /// keep their saved selections.
+    pub(crate) fn combo_enabled(&self, id: LauncherComboId) -> bool {
+        match id {
+            LauncherComboId::LeftSupportPowerLayout | LauncherComboId::LeftSupportPowerScale => {
+                self.values[LauncherCheckboxId::ExperimentalMaster]
+                    && self.values[LauncherCheckboxId::LeftSupportPowerBar]
+            }
+            LauncherComboId::ChatBoxTopLeft => {
+                self.values[LauncherCheckboxId::ExperimentalMaster]
+                    && self.values[LauncherCheckboxId::ChatBox]
+            }
+            _ => true,
+        }
+    }
+
     fn set_checkbox(&mut self, id: LauncherCheckboxId, checked: bool) {
+        if !self.checkbox_enabled(id) {
+            return;
+        }
         self.values[id] = checked;
         if id.publishes() {
             self.pending_events
@@ -1692,12 +2586,12 @@ impl OptionsDialogState {
 
     /// Follow a full-screen change the page didn't make (the window's own
     /// title-bar button), so the box shows what the window is.
-    pub(crate) fn sync_full_screen(&mut self, full_screen: bool) {
+    pub fn sync_full_screen(&mut self, full_screen: bool) {
         self.values[LauncherCheckboxId::FullScreen] = full_screen;
     }
 
     /// Follow Ctrl+Alt+F while the page is open, so the box shows the readout.
-    pub(crate) fn sync_performance_stats(&mut self, shown: bool) {
+    pub fn sync_performance_stats(&mut self, shown: bool) {
         self.values[LauncherCheckboxId::PerformanceStats] = shown;
     }
 
@@ -1715,12 +2609,32 @@ impl OptionsDialogState {
             E::SidebarColumnsSelected(columns) => v.sidebar_columns = *columns,
             E::HealthBarModeSelected(mode) => v.health_bars = *mode,
             E::AresSelected(setting) => v.ares = *setting,
+            E::KratosSelected(setting) => v.kratos = *setting,
+            E::NpatchSelected(setting) => v.npatch = *setting,
+            E::PhobosSelected(setting) => v.phobos = *setting,
             E::GraphicsApiSelected(api) => v.graphics_api = *api,
             E::ColorVisionModeSelected(mode) => v.color_vision = *mode,
+            E::HdLookSelected(look) => v.hd_look = *look,
+            E::FontSelected(font) => v.font = *font,
+            E::LeftSupportPowerLayoutSelected(layout) => v.left_support_power_layout = *layout,
+            E::LeftSupportPowerScaleSelected(scale) => v.left_support_power_scale = *scale,
+            E::ChatBoxTopLeftSelected(choice) => v.chat_box_top_left = *choice,
             E::DisplaySelected(display) if *display == self.display => return,
             E::DisplaySelected(display) => self.display = display.clone(),
+            E::AudioOutputSelected(id) if *id == self.audio_output => return,
+            E::AudioOutputSelected(id) => self.audio_output = id.clone(),
             E::LanguageSelected(tag) if *tag == self.language => return,
             E::LanguageSelected(tag) => self.language = tag.clone(),
+            E::ProfileSelected(id)
+                if self
+                    .profile_choices
+                    .iter()
+                    .any(|choice| choice.active && choice.id == *id) =>
+            {
+                return;
+            }
+            E::CopilotSelected(file) if *file == self.copilot => return,
+            E::CopilotSelected(file) => self.copilot = file.clone(),
             _ => {}
         }
         self.pending_events.push(event);
@@ -1729,7 +2643,7 @@ impl OptionsDialogState {
     /// The Display list's rows, top to bottom: Auto, then every screen the
     /// window layer reported. Auto is first so a profile whose saved screen is
     /// gone still shows a picked row.
-    pub(crate) fn display_choices(&self) -> Vec<DisplayTarget> {
+    pub fn display_choices(&self) -> Vec<DisplayTarget> {
         std::iter::once(DisplayTarget::Auto)
             .chain(
                 self.displays
@@ -1742,13 +2656,13 @@ impl OptionsDialogState {
     /// gamemd-derived: `OptionsClass__ShowLauncherDialog @ 0x0055FC80` gives
     /// Back, Keyboard, and terminal completion distinct parent results; the
     /// first admitted result owns the frame's teardown path.
-    pub(crate) fn request_result(&mut self, result: LauncherParentResult) {
+    pub fn request_result(&mut self, result: LauncherParentResult) {
         if !self.requested() {
             self.pending_result = Some(result);
         }
     }
 
-    pub(crate) const fn category(&self) -> Category {
+    pub const fn category(&self) -> Category {
         self.category
     }
 
@@ -1756,7 +2670,7 @@ impl OptionsDialogState {
     /// saved. A held slider, an open list and a pressed button don't carry
     /// over to the new page. A dialog rebuilt after Keyboard closes reopens
     /// on the page the player left the same way.
-    pub(crate) fn select_category(&mut self, category: Category) {
+    pub fn select_category(&mut self, category: Category) {
         if self.category == category {
             return;
         }
@@ -1766,7 +2680,7 @@ impl OptionsDialogState {
 
     /// Ask for Check for Updates; like a parent result, the first request of
     /// a frame wins.
-    pub(crate) fn request_update_check(&mut self) {
+    pub fn request_update_check(&mut self) {
         if !self.requested() {
             self.pending_update_check = true;
         }
@@ -1779,7 +2693,7 @@ impl OptionsDialogState {
     /// gamemd-derived: primary-proc slice `0x0055FDB0..0x0056047A` observes
     /// control notifications in order before owner `0x0055FC80` dispatches a
     /// parent result through accepted projection `0x0055FAA0`.
-    pub(crate) fn drain_output(&mut self) -> LauncherOptionsFrameOutput {
+    pub fn drain_output(&mut self) -> LauncherOptionsFrameOutput {
         LauncherOptionsFrameOutput {
             cues: std::mem::take(&mut self.pending_cues),
             events: std::mem::take(&mut self.pending_events),
@@ -1790,24 +2704,26 @@ impl OptionsDialogState {
 
     /// VERA's team-colour strength as the level the profile stores: the
     /// slider's position lifted onto the [`crate::rules::house_colors`] scale.
-    pub(crate) fn house_color_strength(&self) -> u8 {
+    pub fn house_color_strength(&self) -> u8 {
         self.values[LauncherTrackbarId::HouseColorStrength]
             + crate::rules::house_colors::STRENGTH_MIN
+    }
+
+    /// Per-notch wheel zoom percentage (`1..=20`).
+    pub fn wheel_zoom_step(&self) -> u8 {
+        self.values[LauncherTrackbarId::WheelZoomStep] + WHEEL_ZOOM_STEP_MIN
+    }
+
+    /// Wheel zoom spring smoothness (`0..=10`).
+    pub fn wheel_zoom_smoothness(&self) -> u8 {
+        self.values[LauncherTrackbarId::WheelZoomSmoothness] + WHEEL_ZOOM_SMOOTHNESS_MIN
     }
 }
 
 #[cfg(test)]
 impl OptionsDialogState {
-    /// The Display list's pick; one the window layer did not list changes
-    /// nothing.
-    pub(crate) fn select_display(&mut self, display: DisplayTarget) {
-        if self.display_choices().contains(&display) {
-            self.publish(LauncherOptionsEvent::DisplaySelected(display));
-        }
-    }
-
     /// The screens the Display list offers, in the window layer's order.
-    pub(crate) fn displays(&self) -> &[DisplayChoice] {
+    pub fn displays(&self) -> &[DisplayChoice] {
         &self.displays
     }
 }
@@ -1815,7 +2731,6 @@ impl OptionsDialogState {
 #[cfg(all(test, tests_ui))]
 mod tests {
     use super::*;
-    use crate::assets::csf_file::CsfFile;
     use crate::ui::main_menu_dialogs::options::shell::LauncherOptionsLayout;
     use crate::ui::shell::geom::RectPx;
 
@@ -1857,111 +2772,27 @@ mod tests {
         state.shell_mouse_up(rect.x + 5, rect.y + 5, &layout);
     }
 
-    fn build_single_label_csf(label: &str, value: &str) -> Vec<u8> {
-        let encoded_value: Vec<u8> = value
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .map(|byte| !byte)
-            .collect();
-        let mut data = Vec::new();
-        data.extend_from_slice(&0x4353_4620_u32.to_le_bytes());
-        data.extend_from_slice(&3_u32.to_le_bytes());
-        data.extend_from_slice(&1_u32.to_le_bytes());
-        data.extend_from_slice(&1_u32.to_le_bytes());
-        data.extend_from_slice(&0_u32.to_le_bytes());
-        data.extend_from_slice(&0_u32.to_le_bytes());
-        data.extend_from_slice(&0x4C42_4C20_u32.to_le_bytes());
-        data.extend_from_slice(&1_u32.to_le_bytes());
-        data.extend_from_slice(&(label.len() as u32).to_le_bytes());
-        data.extend_from_slice(label.as_bytes());
-        data.extend_from_slice(&0x5354_5220_u32.to_le_bytes());
-        data.extend_from_slice(&(value.encode_utf16().count() as u32).to_le_bytes());
-        data.extend_from_slice(&encoded_value);
-        data
-    }
-
     #[test]
-    fn loaded_nonempty_csf_missing_launcher_key_uses_local_fallback() {
-        let csf = CsfFile::from_bytes(&build_single_label_csf(
-            "GUI:OptionsMenu",
-            "Localized Options",
-        ))
-        .unwrap();
-        assert!(!csf.is_empty());
-        let labels = LauncherOptionsLabels::resolve(&|key| csf.get(key).map(str::to_owned));
-        assert_eq!(labels.get("GUI:OptionsMenu"), "Localized Options");
-        assert_eq!(labels.get("GUI:MainMenu"), "Main Menu");
-        assert_eq!(csf.text("GUI:MainMenu"), "MISSING:'GUI:MainMenu'");
-    }
-
-    /// VERA's strength slider holds positions 0..=9 and nothing else, and the
-    /// level it publishes is the profile's own 1..=10 scale.
-    #[test]
-    fn house_color_strength_stays_on_the_supported_range() {
-        use crate::rules::house_colors::{STRENGTH_MAX, STRENGTH_RETAIL};
-        let mut values = LauncherOptionsValues::default();
-        // A hand-edited profile or a stale caller can ask for more.
-        values[LauncherTrackbarId::HouseColorStrength] = 200;
-        let mut state = OptionsDialogState::new(
-            labels(),
-            values,
-            Zoom::Auto,
-            true,
-            Vec::new(),
-            DisplayTarget::Auto,
-        );
-        assert_eq!(state.house_color_strength(), STRENGTH_MAX);
-        state.set_trackbar_position(LauncherTrackbarId::HouseColorStrength, 4);
-        assert_eq!(state.house_color_strength(), STRENGTH_RETAIL + 4);
-        // Past the control's range the native guard rejects the set outright.
-        state.set_trackbar_position(LauncherTrackbarId::HouseColorStrength, 10);
-        assert_eq!(state.house_color_strength(), STRENGTH_RETAIL + 4);
-        // A real change publishes one notch click and one level: the click is
-        // the drag's only feedback, since a strength has nothing to audition.
-        assert_eq!(
-            drained(&mut state),
-            (
-                vec![PageCue::ListClick],
-                vec![LauncherOptionsEvent::HouseColorStrengthChanged(
-                    STRENGTH_RETAIL + 4
-                )]
-            )
-        );
-    }
-
-    #[test]
-    fn captions_name_the_position_from_the_start_and_only_changes_click() {
-        let mut values = LauncherOptionsValues::default();
-        values[LauncherTrackbarId::Detail] = 0;
-        values[LauncherTrackbarId::Difficulty] = 2;
-        values[LauncherTrackbarId::Scroll] = 0;
-        let mut state = OptionsDialogState::new(
-            labels(),
-            values,
-            Zoom::Auto,
-            true,
-            Vec::new(),
-            DisplayTarget::Auto,
-        );
-        // Retail opens with the positions named (TXT_LOW/HARD/SLOWEST here).
-        assert_eq!(state.slider_step(LauncherTrackbarId::Detail), "Low");
-        assert_eq!(state.slider_step(LauncherTrackbarId::Difficulty), "Hard");
-        assert_eq!(state.slider_step(LauncherTrackbarId::Scroll), "Slowest");
-
-        state.set_trackbar_position(LauncherTrackbarId::Detail, 1);
-        state.set_trackbar_position(LauncherTrackbarId::Difficulty, 2);
-        state.set_trackbar_position(LauncherTrackbarId::Scroll, 6);
-        assert_eq!(state.slider_step(LauncherTrackbarId::Detail), "High");
-        assert_eq!(
-            state.slider_step(LauncherTrackbarId::Difficulty),
-            "Hard",
-            "an unchanged move"
-        );
-        assert_eq!(state.slider_step(LauncherTrackbarId::Scroll), "Fastest");
-        assert_eq!(
-            drained(&mut state),
-            (vec![PageCue::ListClick, PageCue::ListClick], vec![])
-        );
+    fn gpu_risk_hint_is_shown_on_graphics_pages_only() {
+        for category in [Category::LauncherMain, Category::Display, Category::General] {
+            assert_eq!(
+                category.gpu_risk_hint(),
+                Some("VERA:GpuMemoryRiskHintHelp"),
+                "{category:?}"
+            );
+        }
+        for category in [
+            Category::Gameplay,
+            Category::Interface,
+            Category::Audio,
+            Category::Controls,
+            Category::Enhancements,
+            Category::Experimental,
+            Category::Extensions,
+            Category::GameControls,
+        ] {
+            assert_eq!(category.gpu_risk_hint(), None, "{category:?}");
+        }
     }
 
     #[test]
@@ -1980,105 +2811,19 @@ mod tests {
     #[test]
     fn thumb_down_captures_without_jump_and_captured_motion_is_x_only() {
         let mut state = state(true);
-        let layout = page(Category::Gameplay);
-        let id = LauncherTrackbarId::Difficulty;
+        let layout = page(Category::Controls);
+        let id = LauncherTrackbarId::Scroll;
         let rect = layout.trackbar_rect(id).unwrap();
         let before = state.trackbar_position(id);
         let left = state.shell_trackbar_thumb_left(id, rect, layout.scale);
         let y = rect.y + rect.h - 1;
         state.shell_mouse_down(rect.x + left + 5, y, &layout);
         assert_eq!(state.trackbar_position(id), before);
-        assert_eq!(
-            state.shell_trackbar_hold(),
-            Some((id, true))
-        );
+        assert_eq!(state.shell_trackbar_hold(), Some((id, true)));
         state.shell_mouse_move(rect.x + rect.w - 1, y - 400, &layout);
-        assert_eq!(state.trackbar_position(id), 2);
+        assert_eq!(state.trackbar_position(id), id.maximum());
         state.shell_mouse_up(rect.x + rect.w - 1, y - 400, &layout);
         assert_eq!(state.shell_trackbar_hold(), None);
-    }
-
-    #[test]
-    fn rail_jump_has_lower_strip_gate_and_holds_without_drag() {
-        let mut state = state(true);
-        let layout = page(Category::Controls);
-        let id = LauncherTrackbarId::Scroll;
-        let rect = layout.trackbar_rect(id).unwrap();
-        let held = Some((id, false));
-        let x = rect.x + rect.w - 2;
-        state.shell_mouse_down(x, rect.y + rect.h - 18, &layout);
-        assert_eq!(state.trackbar_position(id), 3, "strict lower edge rejects");
-        assert_eq!(state.shell_trackbar_hold(), held);
-        state.shell_mouse_up(x, rect.y + rect.h - 18, &layout);
-        state.shell_mouse_down(x, rect.y + rect.h - 17, &layout);
-        assert_eq!(state.trackbar_position(id), 6);
-        assert_eq!(state.shell_trackbar_hold(), held);
-        state.shell_mouse_move(rect.x, rect.y + rect.h - 17, &layout);
-        assert_eq!(state.trackbar_position(id), 6);
-    }
-
-    #[test]
-    fn common_audio_gate_rejects_every_audio_input_without_mutation() {
-        let mut state = state(false);
-        let before = state.values;
-        let layout = page(Category::Audio);
-        for id in [
-            LauncherTrackbarId::Score,
-            LauncherTrackbarId::Sound,
-            LauncherTrackbarId::Voice,
-        ] {
-            let rect = layout.trackbar_rect(id).unwrap();
-            let (x, y) = (rect.x + 67, rect.y + rect.h - 1);
-            state.shell_mouse_down(x, y, &layout);
-            state.shell_mouse_move(x, y, &layout);
-            state.shell_mouse_up(x, y, &layout);
-        }
-        assert_eq!(state.values, before);
-        assert!(state.drain_output().events.is_empty());
-    }
-
-    /// The in-game menu greys what a match keeps as it began, and a press
-    /// there changes nothing. The main menu's dialog still takes them.
-    #[test]
-    fn a_match_greys_what_it_keeps_and_ignores_presses_on_it() {
-        let mut main_menu = state(true);
-        let mut in_match = state(true);
-        in_match.set_in_game_controls(String::new(), Vec::new(), 0, String::new());
-        let before = in_match.values;
-        for (category, id) in [
-            (Category::Gameplay, LauncherTrackbarId::Difficulty),
-            (Category::Display, LauncherTrackbarId::HouseColorStrength),
-        ] {
-            // The track's far end, which the main menu's dialog jumps to.
-            let layout = page(category);
-            let rect = layout.trackbar_rect(id).unwrap();
-            let (x, y) = (
-                rect.x + rect.w - 1 - id.plaque_reserve(),
-                rect.y + rect.h - 1,
-            );
-            for dialog in [&mut in_match, &mut main_menu] {
-                dialog.shell_mouse_down(x, y, &layout);
-                dialog.shell_mouse_up(x, y, &layout);
-            }
-            assert!(!in_match.trackbar_enabled(id) && main_menu.trackbar_enabled(id));
-            assert_ne!(
-                main_menu.trackbar_position(id),
-                in_match.trackbar_position(id),
-                "{id:?}"
-            );
-        }
-        assert_eq!(in_match.values, before);
-        assert!(in_match.drain_output().events.is_empty());
-        assert!(!in_match.button_enabled(LauncherButton::CheckForUpdates));
-        assert!(main_menu.button_enabled(LauncherButton::CheckForUpdates));
-        // What the match does take still changes.
-        let layout = page(Category::Gameplay);
-        let rect = checkbox(&layout, LauncherCheckboxId::ShiftQueue);
-        in_match.shell_mouse_down(rect.x + 5, rect.y + 5, &layout);
-        assert_ne!(
-            in_match.values[LauncherCheckboxId::ShiftQueue],
-            before[LauncherCheckboxId::ShiftQueue]
-        );
     }
 
     #[test]
@@ -2101,167 +2846,6 @@ mod tests {
     }
 
     #[test]
-    fn combo_cues_then_toggles_from_anywhere_on_its_face() {
-        use LauncherComboId::{Sidebar, Zoom as ZoomList};
-        let mut state = state(true);
-        let layout = page(Category::Display);
-        let face = layout.combo_rect(ZoomList).unwrap();
-        let press = |state: &mut OptionsDialogState, layout: &LauncherOptionsLayout, x, y| {
-            state.shell_mouse_down(x, y, layout);
-            state.shell_mouse_up(x, y, layout);
-        };
-        press(&mut state, &layout, face.x + 4, face.y + 5);
-        assert_eq!(
-            state.shell_open_list(),
-            Some(ZoomList),
-            "the face opens the list, not only the arrow"
-        );
-        assert_eq!(drained(&mut state), (vec![PageCue::ComboOpen], vec![]));
-        press(&mut state, &layout, face.x + 161, face.y + 5);
-        assert_eq!(state.shell_open_list(), None, "a second press closes it");
-        press(&mut state, &layout, face.x + 180, face.y + 5);
-        assert_eq!(
-            state.shell_open_list(),
-            None,
-            "outside the face does nothing"
-        );
-        press(&mut state, &layout, face.x + 161, face.y + 5);
-        assert_eq!(state.shell_open_list(), Some(ZoomList));
-        let _ = state.drain_output();
-        let auto = state.shell_popup(&layout).unwrap().row_rect(0);
-        press(&mut state, &layout, auto.x + 10, auto.y + 5);
-        assert_eq!(state.shell_open_list(), None);
-        assert_eq!(state.zoom, Zoom::Auto);
-        assert_eq!(
-            drained(&mut state),
-            (
-                vec![PageCue::ComboClose],
-                vec![LauncherOptionsEvent::ZoomSelected(Zoom::Auto)]
-            )
-        );
-
-        // The Sidebar list works the same way, on its own value.
-        let interface = page(Category::Interface).with_battle_frame((1920, 1080));
-        let face = interface.combo_rect(Sidebar).unwrap();
-        press(&mut state, &interface, face.x + 4, face.y + 5);
-        assert_eq!(state.shell_open_list(), Some(Sidebar));
-        let large = state.shell_popup(&interface).unwrap().row_rect(1);
-        press(&mut state, &interface, large.x + 10, large.y + 5);
-        assert_eq!(state.shell_open_list(), None);
-        assert_eq!(state.values.sidebar, SidebarSize::Large);
-        assert_eq!(state.zoom, Zoom::Auto);
-        assert_eq!(
-            drained(&mut state),
-            (
-                vec![PageCue::ComboOpen, PageCue::ComboClose],
-                vec![LauncherOptionsEvent::SidebarSelected(SidebarSize::Large)]
-            )
-        );
-
-        // The Health Bars list works the same way, on its own value.
-        use LauncherComboId::HealthBars as HealthBarsList;
-        let face = interface.combo_rect(HealthBarsList).unwrap();
-        press(&mut state, &interface, face.x + 4, face.y + 5);
-        assert_eq!(state.shell_open_list(), Some(HealthBarsList));
-        let always = state.shell_popup(&interface).unwrap().row_rect(1);
-        press(&mut state, &interface, always.x + 10, always.y + 5);
-        assert_eq!(state.shell_open_list(), None);
-        assert_eq!(state.values.health_bars, HealthBarMode::Always);
-        assert_eq!(
-            drained(&mut state),
-            (
-                vec![PageCue::ComboOpen, PageCue::ComboClose],
-                vec![LauncherOptionsEvent::HealthBarModeSelected(
-                    HealthBarMode::Always
-                )]
-            )
-        );
-    }
-
-    /// The Graphics API list publishes its pick for the profile, as the Ares
-    /// list does: the game reads it at its next start. Its rows are the
-    /// key's four values, Auto first, each naming its own value.
-    #[test]
-    fn graphics_api_list_publishes_its_pick_for_the_next_start() {
-        let values: Vec<&str> = GraphicsApi::choices()
-            .iter()
-            .map(|api| api.ini_value())
-            .collect();
-        assert_eq!(values, ["auto", "dx12", "vulkan", "opengl"]);
-        for api in GraphicsApi::choices() {
-            assert_eq!(GraphicsApi::from_ini_value(api.ini_value()), api);
-        }
-        if !HAS_GRAPHICS_API {
-            return;
-        }
-        use LauncherComboId::GraphicsApi as GraphicsApiList;
-        let mut state = state(true);
-        let display = page(Category::Display);
-        let press = |state: &mut OptionsDialogState, layout: &LauncherOptionsLayout, x, y| {
-            state.shell_mouse_down(x, y, layout);
-            state.shell_mouse_up(x, y, layout);
-        };
-        let face = display.combo_rect(GraphicsApiList).unwrap();
-        press(&mut state, &display, face.x + 4, face.y + 5);
-        assert_eq!(state.shell_open_list(), Some(GraphicsApiList));
-        let dx12 = state.shell_popup(&display).unwrap().row_rect(1);
-        press(&mut state, &display, dx12.x + 10, dx12.y + 5);
-        assert_eq!(state.shell_open_list(), None);
-        assert_eq!(state.values.graphics_api, GraphicsApi::DirectX12);
-        assert_eq!(
-            drained(&mut state),
-            (
-                vec![PageCue::ComboOpen, PageCue::ComboClose],
-                vec![LauncherOptionsEvent::GraphicsApiSelected(
-                    GraphicsApi::DirectX12
-                )]
-            )
-        );
-    }
-
-    #[test]
-    fn sidebar_sizes_need_a_640x480_frame_at_that_size() {
-        use SidebarSize::{ExtraLarge, Large, Normal};
-        assert_eq!(SidebarSize::choices(800, 600), [Normal]);
-        assert_eq!(SidebarSize::choices(960, 720), [Normal, Large]);
-        assert_eq!(
-            SidebarSize::choices(1920, 1080),
-            [Normal, Large, ExtraLarge]
-        );
-        // A 3440x1440 window at 200% zoom has room for Large only.
-        assert_eq!(SidebarSize::choices(1720, 720), [Normal, Large]);
-        // A size the frame has no room for gives way to the largest that fits.
-        assert_eq!(ExtraLarge.in_effect(1720, 720), Large);
-        assert_eq!(ExtraLarge.percent(1720, 720), 150);
-        assert_eq!(Large.percent(800, 600), 100);
-        assert_eq!(ExtraLarge.percent(1920, 1080), 200);
-        // Normal fits even a tiny window.
-        assert_eq!(SidebarSize::choices(0, 0), [Normal]);
-        for size in [Normal, Large, ExtraLarge] {
-            assert_eq!(SidebarSize::from_ini_value(size.ini_value()), size);
-        }
-        assert_eq!(SidebarSize::from_ini_value(175), Normal);
-    }
-
-    #[test]
-    fn full_screen_box_reports_each_toggle_after_its_cue() {
-        let mut state = state(true);
-        click_display_box(&mut state, LauncherCheckboxId::FullScreen);
-        let on = LauncherOptionsEvent::Toggled(LauncherCheckboxId::FullScreen, true);
-        assert_eq!(
-            drained(&mut state),
-            (vec![PageCue::Checkbox], vec![on.clone()])
-        );
-        // The window's own button changes it with no event; the next click
-        // turns it off again.
-        state.sync_full_screen(false);
-        click_display_box(&mut state, LauncherCheckboxId::FullScreen);
-        assert_eq!(drained(&mut state), (vec![PageCue::Checkbox], vec![on]));
-        // The full-screen state is the window's, not part of the accepted pack.
-        assert_eq!(state.pack(), self::state(true).pack());
-    }
-
-    #[test]
     fn original_shape_box_reports_each_toggle_after_its_cue() {
         let mut state = state(true);
         for checked in [true, false] {
@@ -2276,81 +2860,20 @@ mod tests {
     }
 
     #[test]
-    fn zoom_steps_by_half_and_never_shows_less_than_640x480() {
-        let percent = |zoom: Zoom, w, h| zoom.percent(w, h);
-        // Auto stays sharp and keeps at least the original 800x600 view.
-        assert_eq!(percent(Zoom::Auto, 800, 600), 100);
-        assert_eq!(percent(Zoom::Auto, 1920, 1080), 100);
-        assert_eq!(percent(Zoom::Auto, 1600, 1200), 200);
-        assert_eq!(percent(Zoom::Auto, 3440, 1440), 200);
-        assert_eq!(percent(Zoom::Auto, 3840, 2160), 300);
-        // A fixed choice gives way only where it would cut below 640x480.
-        assert_eq!(percent(Zoom::Percent(100), 3840, 2160), 100);
-        assert_eq!(percent(Zoom::Percent(300), 3440, 1440), 300);
-        assert_eq!(percent(Zoom::Percent(300), 1920, 1080), 200);
-        assert_eq!(percent(Zoom::Percent(200), 1024, 768), 150);
-        // A minimised or tiny window still gets a usable zoom.
-        assert_eq!(percent(Zoom::Percent(300), 0, 0), 100);
-        // The list: Auto, then every step the window allows.
-        assert_eq!(Zoom::choices(800, 600), [Zoom::Auto, Zoom::Percent(100)]);
-        assert_eq!(
-            Zoom::choices(1920, 1080),
-            [
-                Zoom::Auto,
-                Zoom::Percent(100),
-                Zoom::Percent(150),
-                Zoom::Percent(200)
-            ]
-        );
-        let ultra = Zoom::choices(3840, 2160);
-        assert_eq!(ultra.last(), Some(&Zoom::Percent(450)));
-        for zoom in ultra {
-            assert_eq!(Zoom::from_ini_value(zoom.ini_value()), zoom);
-        }
-        // The first release saved whole factors.
-        assert_eq!(Zoom::from_ini_value(2), Zoom::Percent(200));
-        for unknown in [-1, 4, 99, 125, 10_050] {
-            assert_eq!(Zoom::from_ini_value(unknown), Zoom::Auto);
-        }
-    }
-
-    #[test]
-    fn audio_changes_emit_preview_without_generic_click_and_pack_exact_values() {
-        let mut state = state(true);
-        state.set_trackbar_position(LauncherTrackbarId::Score, 0);
-        state.set_trackbar_position(LauncherTrackbarId::Sound, 5);
-        state.set_trackbar_position(LauncherTrackbarId::Voice, 6);
-        assert_eq!(
-            state.drain_output().events,
-            [
-                LauncherOptionsEvent::ScorePreview(0.0),
-                LauncherOptionsEvent::SoundPreview(0.5),
-                LauncherOptionsEvent::VoicePreview(0.6),
-            ]
-        );
-        let packed = state.pack();
-        assert_eq!(packed.detail_level, 2);
-        assert_eq!(packed.difficulty, 1);
-        assert_eq!(packed.scroll_rate, 3);
-        assert_eq!(packed.score_volume.to_bits(), 0.0_f32.to_bits());
-        assert_eq!(packed.sound_volume.to_bits(), 0.5_f32.to_bits());
-        assert_eq!(packed.voice_volume.to_bits(), 0.6_f32.to_bits());
-    }
-
-    #[test]
-    fn the_first_request_of_a_frame_wins_across_results_and_the_update_check() {
-        let mut state = state(true);
-        state.request_update_check();
-        state.request_result(LauncherParentResult::Back);
-        let output = state.drain_output();
-        assert_eq!((output.result, output.check_for_updates), (None, true));
-        state.request_result(LauncherParentResult::Keyboard);
-        state.request_update_check();
-        let output = state.drain_output();
-        assert_eq!(
-            (output.result, output.check_for_updates),
-            (Some(LauncherParentResult::Keyboard), false)
-        );
+    fn android_auto_zoom_gives_a_dp_per_game_pixel_down_to_640x480() {
+        // A 420 dpi phone's 2400x1080 gets 225% (1066x480), not 100%; a 320
+        // dpi 2560x1600 tablet keeps 200%; an mdpi screen stays unzoomed.
+        assert_eq!(Zoom::auto_by_density(2400, 1080, 263), 225);
+        assert_eq!(Zoom::auto_by_density(1080, 2400, 263), 168);
+        assert_eq!(Zoom::auto_by_density(2560, 1600, 200), 200);
+        assert_eq!(Zoom::auto_by_density(1280, 800, 100), 100);
+        assert_eq!(Zoom::auto_by_density(400, 300, 263), 100);
+        assert_eq!(Zoom::auto_by_density(0, 0, 263), 100);
+        assert_eq!(Zoom::screen_density_percent(2.625), 263);
+        assert_eq!(Zoom::screen_density_percent(0.0), 100);
+        assert_eq!(Zoom::screen_density_percent(-1.0), 100);
+        assert_eq!(Zoom::screen_density_percent(f64::NAN), 100);
+        assert_eq!(Zoom::screen_density_percent(f64::INFINITY), 100);
     }
 
     #[test]
@@ -2390,18 +2913,6 @@ mod tests {
     }
 
     #[test]
-    fn display_rows_name_the_list_position_size_and_rate() {
-        let choices = display_settings();
-        // The list position names the screen; the device name only persists.
-        assert_eq!(choices[0].label(1), "Screen 1: 1920x1080 60Hz");
-        // A rate that is not a whole number of hertz still reads as its
-        // truncated figure, so a 143.999 Hz panel says 143Hz, not 144Hz.
-        assert_eq!(choices[1].label(2), "Screen 2: 2560x1440 143Hz");
-        // A screen that reports no rate leaves it out instead of inventing one.
-        assert_eq!(choices[2].label(3), "Screen 3: 800x600");
-    }
-
-    #[test]
     fn display_target_round_trips_through_its_ini_value() {
         assert_eq!(DisplayTarget::Auto.ini_value(), "");
         assert_eq!(DisplayTarget::from_ini_value(""), DisplayTarget::Auto);
@@ -2413,49 +2924,6 @@ mod tests {
             DisplayTarget::from_ini_value(named.ini_value()),
             named,
             "a retained name survives a restart"
-        );
-    }
-
-    #[test]
-    fn display_list_offers_auto_then_every_attached_screen() {
-        let mut state = OptionsDialogState::new(
-            labels(),
-            LauncherOptionsValues::default(),
-            Zoom::Auto,
-            true,
-            display_settings(),
-            DisplayTarget::Auto,
-        );
-        assert_eq!(state.displays().len(), 3);
-        assert_eq!(
-            state.display_choices(),
-            [
-                DisplayTarget::Auto,
-                DisplayTarget::Fixed("\\\\.\\DISPLAY1".to_owned()),
-                DisplayTarget::Fixed("\\\\.\\DISPLAY2".to_owned()),
-                DisplayTarget::Fixed("\\\\.\\DISPLAY3".to_owned()),
-            ]
-        );
-
-        // Picking a screen applies at once, like Zoom and Sidebar.
-        state.select_display(DisplayTarget::Fixed("\\\\.\\DISPLAY2".to_owned()));
-        assert_eq!(
-            state.drain_output().events,
-            [LauncherOptionsEvent::DisplaySelected(DisplayTarget::Fixed(
-                "\\\\.\\DISPLAY2".to_owned()
-            ))]
-        );
-        // Picking it again asks for nothing: the window is already there.
-        state.select_display(DisplayTarget::Fixed("\\\\.\\DISPLAY2".to_owned()));
-        assert!(state.drain_output().events.is_empty());
-        // A screen the window layer did not list cannot be picked.
-        state.select_display(DisplayTarget::Fixed("\\\\.\\DISPLAY9".to_owned()));
-        assert!(state.drain_output().events.is_empty());
-        // Auto is always available, so a stale saved name is recoverable.
-        state.select_display(DisplayTarget::Auto);
-        assert_eq!(
-            state.drain_output().events,
-            [LauncherOptionsEvent::DisplaySelected(DisplayTarget::Auto)]
         );
     }
 
@@ -2474,32 +2942,121 @@ mod tests {
         assert_eq!(state.display_choices().len(), 4);
     }
 
-    /// Every control is on exactly one page of the column: one the table
-    /// leaves out could not be reached, and one listed twice would show
-    /// twice. The in-game Game Controls page repeats rows of the column,
+    #[test]
+    fn the_master_switch_greys_its_features_and_keeps_their_ticks() {
+        use LauncherCheckboxId as C;
+        let mut state = OptionsDialogState::new(
+            labels(),
+            LauncherOptionsValues::default(),
+            Zoom::Auto,
+            true,
+            display_settings(),
+            DisplayTarget::Auto,
+        );
+        assert!(!state.checkbox_enabled(C::SidebarSixTabs));
+        state.set_checkbox(C::SidebarSixTabs, true);
+        assert!(!state.shell_checkbox_checked(C::SidebarSixTabs), "greyed");
+        state.set_checkbox(C::ExperimentalMaster, true);
+        #[cfg(target_os = "android")]
+        assert!(!state.checkbox_enabled(C::TouchHudCompactDrawers));
+        state.set_checkbox(C::SidebarSixTabs, true);
+        #[cfg(target_os = "android")]
+        {
+            assert!(state.checkbox_enabled(C::TouchHudCompactDrawers));
+            state.set_checkbox(C::SidebarSixTabs, false);
+            assert!(!state.checkbox_enabled(C::TouchHudCompactDrawers));
+            assert!(state.shell_checkbox_checked(C::TouchHudCompactDrawers));
+            state.set_checkbox(C::SidebarSixTabs, true);
+        }
+        state.set_checkbox(C::ExperimentalMaster, false);
+        assert!(!state.checkbox_enabled(C::SidebarSixTabs));
+        assert!(
+            state.shell_checkbox_checked(C::SidebarSixTabs),
+            "the tick stays"
+        );
+        assert!(state.checkbox_enabled(C::HdRadar), "other boxes stay live");
+        // Left Support Powers bar follows the master switch, and its sub-controls
+        // require both the master switch and the left bar box.
+        assert!(!state.checkbox_enabled(C::LeftSupportPowerBar));
+        assert!(!state.checkbox_enabled(C::LeftSupportPowerNumbers));
+        assert!(!state.combo_enabled(LauncherComboId::LeftSupportPowerLayout));
+        assert!(!state.combo_enabled(LauncherComboId::LeftSupportPowerScale));
+        state.set_checkbox(C::ExperimentalMaster, true);
+        assert!(state.checkbox_enabled(C::LeftSupportPowerBar));
+        assert!(!state.checkbox_enabled(C::LeftSupportPowerNumbers));
+        assert!(!state.combo_enabled(LauncherComboId::LeftSupportPowerLayout));
+        state.set_checkbox(C::LeftSupportPowerBar, true);
+        assert!(state.checkbox_enabled(C::LeftSupportPowerNumbers));
+        assert!(state.combo_enabled(LauncherComboId::LeftSupportPowerLayout));
+        assert!(state.combo_enabled(LauncherComboId::LeftSupportPowerScale));
+        state.set_checkbox(C::LeftSupportPowerNumbers, true);
+        state.set_checkbox(C::ExperimentalMaster, false);
+        assert!(state.shell_checkbox_checked(C::LeftSupportPowerBar));
+        assert!(state.shell_checkbox_checked(C::LeftSupportPowerNumbers));
+        assert!(!state.checkbox_enabled(C::LeftSupportPowerNumbers));
+        assert!(!state.combo_enabled(LauncherComboId::LeftSupportPowerLayout));
+        // The chat box follows the master switch; its top-left list needs both
+        // the master switch and the chat box, and keeps its pick.
+        assert!(!state.shell_checkbox_checked(C::ChatBox), "default off");
+        assert!(!state.checkbox_enabled(C::ChatBox));
+        assert!(!state.combo_enabled(LauncherComboId::ChatBoxTopLeft));
+        state.set_checkbox(C::ExperimentalMaster, true);
+        assert!(state.checkbox_enabled(C::ChatBox));
+        assert!(!state.combo_enabled(LauncherComboId::ChatBoxTopLeft));
+        state.set_checkbox(C::ChatBox, true);
+        assert!(state.combo_enabled(LauncherComboId::ChatBoxTopLeft));
+        state.set_checkbox(C::ExperimentalMaster, false);
+        assert!(state.shell_checkbox_checked(C::ChatBox), "the tick stays");
+        assert!(!state.checkbox_enabled(C::ChatBox));
+        assert!(!state.combo_enabled(LauncherComboId::ChatBoxTopLeft));
+    }
+
+    /// Every control is on exactly one page of the column or the in-game
+    /// Experimental page: one the table leaves out could not be reached, and
+    /// one listed twice would show twice. The in-game Game Controls page repeats rows of the column,
+
     /// Game Speed aside.
     #[test]
     fn every_control_is_on_exactly_one_page() {
         let placed: Vec<Setting> = Category::ALL
             .iter()
+            .chain([&Category::Experimental])
             .flat_map(|page| page.settings())
             .collect();
         let count = |kind: fn(&Setting) -> bool| placed.iter().filter(|s| kind(s)).count();
         let boxes = LauncherCheckboxId::COUNT
+            // The three end-game switches and Commander Clips stay in
+            // LauncherCheckboxId for VERA.INI while hidden from the Options UI.
+            - 4
+            // Allow Automation is on Extensions, which only the main menu has.
+            - 1
             - 2 * usize::from(!HAS_VSYNC)
             - usize::from(!HAS_HD_MAP_PREVIEWS);
         assert_eq!(count(|s| matches!(s, Setting::Checkbox(_))), boxes);
+        assert!(
+            !placed
+                .iter()
+                .any(|s| matches!(s, Setting::Checkbox(id) if id.ini_only()))
+        );
+        for setting in [
+            Setting::List(LauncherComboId::Copilot),
+            Setting::Checkbox(LauncherCheckboxId::AutomationAllowed),
+        ] {
+            assert!(Category::Extensions.settings().contains(&setting));
+        }
         // Every slider but Game Speed and Sidebar Columns, whose slider only
         // the launcher's Enhancements page shows (`shell::launcher_pages`);
-        // these pages keep its list. All eight lists, and Graphics API where
-        // the build has it.
+        // these pages keep its list.
         assert_eq!(
             count(|s| matches!(s, Setting::Slider(_))),
             LauncherTrackbarId::COUNT - 2
         );
         assert_eq!(
             count(|s| matches!(s, Setting::List(_))),
-            8 + usize::from(HAS_GRAPHICS_API)
+            // Fourteen common lists, including Font, HD Art, Left Support Power
+            // bar layout & scale and the chat box's top-left messages, plus the
+            // platform-dependent Graphics API and Output Device lists.
+            14 + usize::from(HAS_GRAPHICS_API) + usize::from(HAS_AUDIO_OUTPUT)
         );
         for (index, setting) in placed.iter().enumerate() {
             assert!(!placed[index + 1..].contains(setting), "{setting:?}");
@@ -2514,74 +3071,18 @@ mod tests {
     }
 
     #[test]
-    fn zoom_centres_whole_blocks_and_maps_points_both_ways() {
-        // An even window: the frame covers it exactly.
-        let wide = ZoomGeometry::new(3440, 1440, 200, FrameShape::Window);
+    fn eva_notification_compensation_slider_emits_its_level() {
+        let mut dialog = state(true);
+        for level in 1..=3 {
+            dialog.set_trackbar_position(LauncherTrackbarId::EvaNotificationCompensation, level);
+        }
         assert_eq!(
-            (wide.src_width, wide.src_height, wide.origin),
-            (1720, 720, (0, 0))
+            dialog.drain_output().events,
+            vec![
+                LauncherOptionsEvent::EvaNotificationCompensationChanged(1),
+                LauncherOptionsEvent::EvaNotificationCompensationChanged(2),
+                LauncherOptionsEvent::EvaNotificationCompensationChanged(3),
+            ]
         );
-        // An odd window keeps a border under one block, split evenly.
-        let odd = ZoomGeometry::new(1925, 1083, 300, FrameShape::Window);
-        assert_eq!(
-            (odd.src_width, odd.src_height, odd.origin),
-            (641, 361, (1, 0))
-        );
-        assert_eq!(odd.source_to_window(10.0, 20.0), (31.0, 60.0));
-        assert_eq!(odd.window_to_source(31.0, 60.0), (10.0, 20.0));
-        // The border clamps to the frame's edge pixels.
-        assert_eq!(odd.window_to_source(0.0, 1082.0), (0.0, 360.0));
-        // 100% is the identity.
-        let plain = ZoomGeometry::new(800, 600, 100, FrameShape::Window);
-        assert_eq!(
-            (plain.src_width, plain.src_height, plain.origin),
-            (800, 600, (0, 0))
-        );
-        assert_eq!(plain.window_to_source(399.5, 299.5), (399.5, 299.5));
-        assert!(plain.is_whole_window(800, 600));
-        assert!(!wide.is_whole_window(3440, 1440));
-        assert!(wide.is_sharp() && odd.is_sharp());
-    }
-
-    #[test]
-    fn a_step_between_whole_zooms_scales_smoothly_from_the_centre() {
-        let half = ZoomGeometry::new(1920, 1080, 150, FrameShape::Window);
-        assert_eq!(
-            (half.src_width, half.src_height, half.origin),
-            (1280, 720, (0, 0))
-        );
-        assert!(!half.is_sharp());
-        assert_eq!(half.frame_size(), (1920, 1080));
-        assert_eq!(half.source_to_window(10.0, 20.0), (15.0, 30.0));
-        assert_eq!(half.window_to_source(15.0, 30.0), (10.0, 20.0));
-        // A window the step doesn't divide keeps a border under one source
-        // pixel.
-        let odd = ZoomGeometry::new(1366, 768, 150, FrameShape::Window);
-        assert_eq!((odd.src_width, odd.src_height), (910, 512));
-        assert_eq!((odd.frame_size(), odd.origin), ((1365, 768), (0, 0)));
-        assert!(!odd.is_whole_window(1366, 768));
-    }
-
-    #[test]
-    fn original_shape_keeps_a_4_3_frame_between_centred_bars() {
-        let frame = |w, h, percent| {
-            let zoom = ZoomGeometry::new(w, h, percent, FrameShape::Original);
-            (zoom.src_width, zoom.src_height, zoom.origin)
-        };
-        // A widescreen gets bars at the sides, at any zoom.
-        assert_eq!(frame(1920, 1080, 100), (1440, 1080, (240, 0)));
-        assert_eq!(frame(1920, 1080, 200), (720, 540, (240, 0)));
-        assert_eq!(frame(1920, 1080, 150), (960, 720, (240, 0)));
-        // A taller screen gets them above and below.
-        assert_eq!(frame(1280, 1024, 100), (1280, 960, (0, 32)));
-        // A 4:3 window is unchanged, and at 100% needs no pass.
-        assert_eq!(frame(1600, 1200, 200), (800, 600, (0, 0)));
-        let whole = ZoomGeometry::new(1024, 768, 100, FrameShape::Original);
-        assert!(whole.is_whole_window(1024, 768));
-        let barred = ZoomGeometry::new(1920, 1080, 100, FrameShape::Original);
-        assert!(!barred.is_whole_window(1920, 1080));
-        // The bars clamp to the frame's edge, like the zoom's own border.
-        assert_eq!(barred.window_to_source(100.0, 500.0), (0.0, 500.0));
-        assert_eq!(barred.source_to_window(0.0, 0.0), (240.0, 0.0));
     }
 }

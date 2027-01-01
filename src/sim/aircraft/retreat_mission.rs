@@ -22,12 +22,21 @@
 //! same way).
 //!
 
+use crate::rules::object_type::AircraftEdgeMode;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::cell_rect::CellRef;
+use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::components::NavTargetRef;
-use crate::sim::world::FrameEffects;
-use crate::sim::world::Simulation;
-use crate::sim::world::edge_cell::Edge;
+use crate::sim::entity_store::EntityStore;
+use crate::sim::houses::Houses;
+use crate::sim::intern::StringInterner;
+use crate::sim::rng::SimRng;
+use crate::sim::world::CallFollowUp;
+use crate::sim::world::CallFollowUps;
+use crate::sim::world::WorldMap;
+use crate::sim::world::aircraft_house_waypoint_edge;
+use crate::sim::world::edge_cell::{Edge, find_aircraft_edge_cell};
+use crate::util::lepton::lepton_to_cell_packed;
 
 #[cfg(all(test, tests_sim_a_b))]
 #[path = "retreat_mission_tests.rs"]
@@ -46,24 +55,35 @@ enum RetreatNavCom {
 
 /// What a visit does beyond its own reads.
 trait RetreatHost {
-    /// PickCellOnEdge's cell on `edge`.
-    fn edge_cell(&mut self, edge: Edge) -> Option<(u16, u16)>;
+    /// PickCellOnEdge's cell on `edge`, with Phobos' mode and reference.
+    fn edge_cell(
+        &mut self,
+        edge: Edge,
+        mode: AircraftEdgeMode,
+        reference: Option<(i16, i16)>,
+    ) -> Option<(u16, u16)>;
     /// vt+0x480 `Assign_Destination(cell, 1)`, NULL for `None`.
     fn assign_destination(&mut self, cell: Option<(u16, u16)>);
 }
 
-/// One visit, given the NavCom, the house's `Edge=` (`+0x1E0`) and its
-/// waypoint edge (`+0x577C`).
+/// One visit, given the NavCom, the house's `Edge=` (`+0x1E0`), its
+/// waypoint edge (`+0x577C`), and Phobos' effective retreat mode and
+/// reference.
 fn retreat_visit(
     nav_com: RetreatNavCom,
     house_edge: i32,
     waypoint_edge: u8,
+    edge_mode: AircraftEdgeMode,
+    reference: Option<(i16, i16)>,
     host: &mut impl RetreatHost,
 ) -> i32 {
     match nav_com {
         RetreatNavCom::None => {
             let edge = Edge::authored_or_waypoint(house_edge, waypoint_edge);
-            if let Some(cell) = host.edge_cell(edge).filter(|&cell| cell != (0, 0)) {
+            if let Some(cell) = host
+                .edge_cell(edge, edge_mode, reference)
+                .filter(|&cell| cell != (0, 0))
+            {
                 host.assign_destination(Some(cell));
             }
         }
@@ -74,22 +94,31 @@ fn retreat_visit(
 }
 
 /// One visit of aircraft `id`: `AircraftClass::Mission_Retreat`
-/// (`0x00415A50`), which reads the NavCom (`+0x5A4`) first.
+/// (`0x00415A50`), which reads the NavCom (`+0x5A4`) first. Its
+/// Assign_Destination is its last act
+/// ([`CallFollowUp::AircraftDestination`]), which the caller applies right
+/// after the visit.
 pub(super) fn retreat(
-    sim: &mut Simulation,
-    id: u64,
+    playfield_bounds: Option<PlayfieldBounds>,
+    entities: &EntityStore,
+    call_follow_ups: &mut CallFollowUps,
+    rng: &mut SimRng,
+    houses: &Houses,
     rules: &RuleSet,
-    frame_effects: &mut FrameEffects<'_>,
+    interner: &StringInterner,
+    map: &WorldMap,
+    id: u64,
 ) -> i32 {
-    let entity = sim.substrate.entities.get(id).expect("aircraft dispatch");
+    let entity = entities.get(id).expect("aircraft dispatch");
+    // `GetCell` and `PickEdgeCellForPlane` both read this coordinate.
+    let here = crate::sim::movement::ground_pose::position_world_coord(&entity.position);
     let nav_com = match entity.navigation.nav_com() {
         None => RetreatNavCom::None,
         Some(nav_com) => {
             // GetCell: Map[coord] of the Location, whose miss is the dummy
             // cell no NavCom is.
-            let here = crate::sim::movement::ground_pose::position_world_coord(&entity.position);
             let own = crate::sim::cell_rect::get_cellclass_fallback_leptons(
-                sim.resolved_terrain.as_ref(),
+                map.resolved_terrain.as_ref(),
                 here.x,
                 here.y,
             );
@@ -103,42 +132,62 @@ pub(super) fn retreat(
             }
         }
     };
-    let waypoint_edge = sim.aircraft_house_waypoint_edge(id);
-    let house_edge = sim
-        .houses
+    let waypoint_edge = aircraft_house_waypoint_edge(entities, houses, id);
+    let house_edge = houses
         .get(&entity.owner())
         .map_or(-1, |house| house.authored_edge());
+    let edge_mode = rules.aircraft_edge_mode(interner.resolve(entity.type_ref()), true);
+    // `PickEdgeCellForPlane` receives the aircraft's current map cell.
+    let reference = Some((
+        lepton_to_cell_packed(here.x) as i16,
+        lepton_to_cell_packed(here.y) as i16,
+    ));
     retreat_visit(
         nav_com,
         house_edge,
         waypoint_edge,
+        edge_mode,
+        reference,
         &mut WorldRetreat {
-            sim,
+            playfield_bounds,
+            call_follow_ups,
+            rng,
+            map,
             id,
-            rules,
-            frame_effects: frame_effects.reborrow(),
         },
     )
 }
 
 struct WorldRetreat<'a> {
-    sim: &'a mut Simulation,
+    playfield_bounds: Option<PlayfieldBounds>,
+    call_follow_ups: &'a mut CallFollowUps,
+    rng: &'a mut SimRng,
+    map: &'a WorldMap,
     id: u64,
-    rules: &'a RuleSet,
-    frame_effects: FrameEffects<'a>,
 }
 
 impl RetreatHost for WorldRetreat<'_> {
-    fn edge_cell(&mut self, edge: Edge) -> Option<(u16, u16)> {
-        self.sim.aircraft_edge_cell(edge)
+    fn edge_cell(
+        &mut self,
+        edge: Edge,
+        mode: AircraftEdgeMode,
+        reference: Option<(i16, i16)>,
+    ) -> Option<(u16, u16)> {
+        find_aircraft_edge_cell(
+            self.playfield_bounds,
+            self.map.resolved_terrain.as_ref(),
+            edge,
+            mode,
+            reference,
+            self.rng,
+        )
     }
 
     fn assign_destination(&mut self, cell: Option<(u16, u16)>) {
-        self.sim.assign_aircraft_destination(
-            self.id,
-            cell.map(|(rx, ry)| NavTargetRef::cell(rx, ry)),
-            self.rules,
-            &mut self.frame_effects,
-        );
+        self.call_follow_ups
+            .push(CallFollowUp::AircraftDestination {
+                id: self.id,
+                target: cell.map(|(rx, ry)| NavTargetRef::cell(rx, ry)),
+            });
     }
 }

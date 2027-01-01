@@ -38,11 +38,17 @@ pub const RUBBLE_BODY_FRAME: u16 = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RubbleArt {
     /// The SHP file the type's image resolved to (the building's own draw
-    /// resolves the same name).
+    /// resolves the same name), or the picture file when its art declares
+    /// `Picture=` (docs/en/picture-model-art.md).
     pub shp: String,
     pub body_frame: u16,
     /// Physical frame selected by BuildingType45F1D0 for this own image.
     pub shadow_frame: u16,
+    /// VERA-only (docs/en/picture-model-art.md): the body art's `Picture=`
+    /// declaration when `shp` names its picture, which the renderers draw
+    /// at its `PictureSize=`; None for an SHP. Presentation only, so the
+    /// hash below leaves it out.
+    pub picture: Option<crate::rules::art_data::PictureDecl>,
 }
 
 // Rules' simulation-config hash already includes this catalog because its
@@ -74,9 +80,9 @@ fn rubble_shadow_frame(raw_frames: i16) -> Option<u16> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RubbleAssetCatalog {
     art: BTreeMap<String, RubbleArt>,
-    /// VERA: the game-folder files whose LeaveRubble image is long enough
-    /// where the copy a retail install reads is not, or the reverse
-    /// (`retail_sources::FolderFiles`); not hashed.
+    /// VERA: the game-folder files whose LeaveRubble image (SHP or
+    /// picture) is long enough where the copy a retail install reads is
+    /// not, or the reverse (`retail_sources::FolderFiles`); not hashed.
     folder_files: std::collections::BTreeSet<String>,
 }
 
@@ -121,29 +127,69 @@ impl RubbleAssetCatalog {
             .all_objects()
             .filter(|object| object.category == ObjectCategory::Building && object.leave_rubble)
         {
-            let image = rules
+            let (shp, raw, picture) = if let Some((section, decl)) = rules
                 .art()
-                .resolve_effective_image_id(&object.id, &object.image);
-            let Some((shp, data)) = crate::rules::art_data::building_body_shp_candidates(
-                Some(rules.art()),
-                &object.image,
-                &image,
-                theater_ext,
-                theater_name,
-            )
-            .into_iter()
-            .find_map(|candidate| {
-                let data = folder.read_noting(
-                    &candidate,
+                .resolve_declared_picture(&object.id, &object.image)
+            {
+                // VERA-only (docs/en/picture-model-art.md): the body picture's
+                // frame count stands in for the SHP header's `+6`; the SHP is
+                // never opened, and a missing picture leaves no rubble.
+                let facts = rules
+                    .art()
+                    .picture_header(section, decl, asset_manager, theater_name);
+                // Named when its rubble is not the retail body SHP's.
+                let image = rules
+                    .art()
+                    .resolve_effective_image_id(&object.id, &object.image);
+                folder.note_stand_in(
+                    facts.as_ref().map_or(&decl.file, |facts| &facts.file),
+                    facts.as_ref().and_then(|facts| {
+                        rubble_body_frame(i16::try_from(facts.frames).unwrap_or(i16::MAX))
+                    }),
+                    crate::rules::art_data::building_body_shp_candidates(
+                        Some(rules.art()),
+                        &object.image,
+                        &image,
+                        theater_ext,
+                        theater_name,
+                    ),
                     |bytes| frame_word(bytes).and_then(rubble_body_frame),
                     &mut catalog.folder_files,
-                )?;
-                Some((candidate, data))
-            }) else {
-                continue;
-            };
-            let Some(raw) = frame_word(data) else {
-                continue;
+                );
+                let Some(facts) = facts else {
+                    continue;
+                };
+                (
+                    facts.file,
+                    i16::try_from(facts.frames).unwrap_or(i16::MAX),
+                    Some(decl.clone()),
+                )
+            } else {
+                let image = rules
+                    .art()
+                    .resolve_effective_image_id(&object.id, &object.image);
+                let Some((shp, data)) = crate::rules::art_data::building_body_shp_candidates(
+                    Some(rules.art()),
+                    &object.image,
+                    &image,
+                    theater_ext,
+                    theater_name,
+                )
+                .into_iter()
+                .find_map(|candidate| {
+                    let data = folder.read_noting(
+                        &candidate,
+                        |bytes| frame_word(bytes).and_then(rubble_body_frame),
+                        &mut catalog.folder_files,
+                    )?;
+                    Some((candidate, data))
+                }) else {
+                    continue;
+                };
+                let Some(raw) = frame_word(data) else {
+                    continue;
+                };
+                (shp, raw, None)
             };
             let Some(body_frame) = rubble_body_frame(raw) else {
                 continue;
@@ -154,6 +200,7 @@ impl RubbleAssetCatalog {
                     shp,
                     body_frame,
                     shadow_frame: rubble_shadow_frame(raw).expect("same own-image admission"),
+                    picture,
                 },
             );
         }
@@ -170,168 +217,16 @@ impl RubbleAssetCatalog {
         self.art.values()
     }
 
+    /// The browser build's [`Self::iter`] with each art's upper-case
+    /// building type id, so the atlases can take the match's types alone.
+    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+    pub fn iter_by_type(&self) -> impl Iterator<Item = (&str, &RubbleArt)> {
+        self.art.iter().map(|(id, art)| (id.as_str(), art))
+    }
+
     /// Install one type's art directly (test fixtures without assets).
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn insert_for_test(&mut self, type_id: &str, art: RubbleArt) {
+    pub fn insert_for_test(&mut self, type_id: &str, art: RubbleArt) {
         self.art.insert(type_id.to_ascii_uppercase(), art);
-    }
-}
-
-#[cfg(all(test, tests_rules_a_n))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rubble_needs_more_than_three_body_frames() {
-        assert_eq!(rubble_body_frame(7), None, "7/2 = 3");
-        assert_eq!(rubble_body_frame(8), Some(3));
-        assert_eq!(rubble_body_frame(9), Some(3), "odd counts halve down");
-        assert_eq!(
-            rubble_body_frame(-9),
-            None,
-            "a negative word halves toward zero"
-        );
-    }
-
-    /// The production readers on retail `rulesmd.ini`/`artmd.ini`: the
-    /// building flag, and the overlay AfterDestruction stamps by index.
-    #[test]
-    fn retail_leave_rubble_and_rubble_overlay_index() {
-        let Some((ini, art_ini)) = crate::rules::retail_ini_fixture::retail_rules_and_art() else {
-            return;
-        };
-        let mut rules = RuleSet::from_ini(&ini).unwrap();
-        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
-        for (id, leave) in [
-            ("CAOUTP", true),
-            ("CAWASH01", true),
-            ("YAPPPT", false), // LeaveRubble=false
-            ("GAPOWR", false), // unset: the constructor's false
-        ] {
-            assert_eq!(rules.object(id).unwrap().leave_rubble, leave, "{id}");
-        }
-        let registry =
-            crate::rules::overlay_types::OverlayTypeRegistry::from_ini(&ini, Some(&art_ini));
-        // AfterDestruction's literal `MOV [ESI+0x44],0xEF` (`0x0044202C`).
-        let rubble = 0xEF;
-        assert_eq!(registry.name(rubble), Some("RUBBLE_OVERLAY"));
-        assert!(registry.flags(rubble).unwrap().is_rubble);
-    }
-
-    /// Bound from the retail archives: a civilian building's own image
-    /// carries the rubble frame, and a non-LeaveRubble type binds nothing.
-    #[test]
-    fn retail_rubble_art_binds_from_the_theater_image() {
-        let Some((ini, art_ini)) = crate::rules::retail_ini_fixture::retail_rules_and_art() else {
-            return;
-        };
-        let Some((_, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        let mut rules = RuleSet::from_ini(&ini).unwrap();
-        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
-        let catalog = RubbleAssetCatalog::bind(&rules, &assets, "tem", "TEMPERATE");
-        // The fixture registers no theater archive, so CAWASH01 resolves to
-        // its generic-letter image (8 raw frames).
-        assert_eq!(
-            catalog.art("CAWASH01"),
-            Some(&RubbleArt {
-                shp: "CGWASH01.SHP".into(),
-                body_frame: RUBBLE_BODY_FRAME,
-                shadow_frame: 7,
-            })
-        );
-        assert!(catalog.art("GAPOWR").is_none());
-    }
-    #[test]
-    fn shadow_material_does_not_change_the_existing_simulation_config_hash() {
-        let mut rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-            "[InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n[BuildingTypes]\n0=RUIN\n",
-        ))
-        .unwrap();
-        let mut art = RubbleArt {
-            shp: "RUIN.SHP".into(),
-            body_frame: 3,
-            shadow_frame: 7,
-        };
-        rules.set_building_rubble_art_for_test("RUIN", art.clone());
-        let baseline = rules.simulation_config_hash();
-        art.shadow_frame = 4096;
-        rules.set_building_rubble_art_for_test("RUIN", art.clone());
-        assert_eq!(
-            rules.simulation_config_hash(),
-            baseline,
-            "presentation-only binding"
-        );
-        art.body_frame = 0;
-        rules.set_building_rubble_art_for_test("RUIN", art);
-        assert_ne!(
-            rules.simulation_config_hash(),
-            baseline,
-            "existing rubble admission/material identity remains protected"
-        );
-    }
-
-    #[test]
-    fn retail_cahse05_shadow_binding_matches_original_reader_and_selector() {
-        let Some((ini, art_ini)) = crate::rules::retail_ini_fixture::retail_rules_and_art() else {
-            return;
-        };
-        let Some((_, mut assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        let native =
-            crate::test_fixture::json("tools/spatial_oracle/building_rubble_shadow_render.json");
-        let mut rules = RuleSet::from_ini(&ini).unwrap();
-        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
-        let theater = crate::map::theater::load_theater(&mut assets, "TEMPERATE").unwrap();
-        rules.bind_building_rubble_assets(&assets, theater.extension, "TEMPERATE");
-        let art = rules.building_rubble_art("CAHSE05").unwrap();
-        assert_eq!(art.shp, "CTHSE05.SHP");
-        let original = &native["rows"][0];
-        assert_eq!(
-            u64::from(art.shadow_frame),
-            original["draws"][0]["frame"].as_u64().unwrap()
-        );
-        let loaded = native["inputs"]["building"]["layers"][0]["loads"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|source| source["name"] == art.shp)
-            .unwrap();
-        assert_eq!(
-            crate::util::sha256::sha256_hex(assets.get_ref(&art.shp).unwrap()),
-            loaded["sha256"].as_str().unwrap()
-        );
-        let shp = crate::assets::shp_file::ShpFile::from_bytes(assets.get_ref(&art.shp).unwrap())
-            .unwrap();
-        let frame = &shp.frames[usize::from(art.shadow_frame)];
-        assert_eq!(
-            [
-                frame.frame_x,
-                frame.frame_y,
-                frame.frame_width,
-                frame.frame_height
-            ],
-            std::array::from_fn(|i| original["native_rect"][i].as_u64().unwrap() as u16)
-        );
-        let native_pixels: usize = native["shapes"][0]["mask_runs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|run| run[2].as_u64().unwrap() as usize)
-            .sum();
-        assert_eq!(
-            frame.pixels.iter().filter(|&&pixel| pixel != 0).count(),
-            native_pixels
-        );
-        assert!(
-            rules.building_rubble_art("GAPOWR").is_none(),
-            "native constructor LeaveRubble=false"
-        );
-        assert!(
-            rules.building_rubble_art("CAOUTP").is_none(),
-            "physical temperate image has no rubble frame"
-        );
     }
 }

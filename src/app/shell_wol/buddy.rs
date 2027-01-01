@@ -9,17 +9,27 @@
 //! [`crate::ui::wol_buddy`]; the mirror is [`super::buddies`]. No RNG is
 //! drawn on these paths.
 
-use crate::app::shell_route::ShellRoute;
-use crate::util::time::{Duration, Instant};
-
-use super::WolPage;
 use super::leaf::{self, Pointer};
 use super::service;
-use crate::app::frontend::{shell_layout, shell_transition};
-use crate::app::{App, AppState};
-use crate::ui::shell::page::{PageCue, PageEvent};
+use super::{WolEffects, WolPage, WolRuntime, WolShellOwners, WolSlide, WolVisit};
+use crate::app::frontend::online_owners::{WolAccountOwner, WolArtOwner};
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_chrome::ShellChromeOwner;
+use crate::app::frontend::shell_layout::{self, ShellLayout};
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::shell_route::ShellRoute;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::{UiSound, UiSounds};
+use crate::render::gpu::GpuContext;
+use crate::ui::shell::controller::DialogController;
+use crate::ui::shell::page::PageEvent;
+use crate::ui::shell::static_reveal::PresentedKind1Static;
 use crate::ui::wol_buddy::*;
 use crate::ui::wol_shell::WolMode;
+use crate::util::time::{Duration, Instant};
 use vera20k_gui::NodeId;
 use winit::keyboard::KeyCode;
 
@@ -30,53 +40,71 @@ const REFRESH_HOLD: Duration = Duration::from_millis(3000);
 
 /// `0x116` while it runs: its children and its two timers.
 #[derive(Debug, Clone)]
-pub(crate) struct BuddyDialog {
-    pub(crate) ui: WolBuddyPage,
+pub struct BuddyDialog {
+    pub ui: WolBuddyPage,
     timer_at: Instant,
     refresh_at: Option<Instant>,
 }
 
-pub(crate) fn page(state: &AppState) -> Option<&BuddyDialog> {
-    match &state.frontend.wol.as_ref()?.page {
+pub fn page(wol: Option<&WolVisit>) -> Option<&BuddyDialog> {
+    match &wol?.page {
         WolPage::Buddy(dialog) => Some(dialog),
         _ => None,
     }
 }
 
-fn page_mut(state: &mut AppState) -> Option<&mut BuddyDialog> {
-    match &mut state.frontend.wol.as_mut()?.page {
+fn page_mut(wol: Option<&mut WolVisit>) -> Option<&mut BuddyDialog> {
+    match &mut wol?.page {
         WolPage::Buddy(dialog) => Some(dialog),
         _ => None,
     }
 }
 
-pub(super) fn page_open(state: &AppState) -> bool {
-    page(state).is_some()
+pub(super) fn page_open(wol: Option<&WolVisit>) -> bool {
+    page(wol).is_some()
 }
 
-pub(crate) fn layout(state: &AppState) -> WolBuddyLayout {
-    shell_layout::on(state, WolBuddyLayout::new)
+pub fn layout(gpu: &GpuContext) -> WolBuddyLayout {
+    shell_layout::on(gpu, WolBuddyLayout::new)
 }
 
 /// Builds and places `0x116`'s widgets; the root.
-pub(crate) fn sync(state: &mut AppState) -> Option<NodeId> {
-    let layout = layout(state);
-    leaf::sync(state, DIALOG, layout.page.scale, spec, |id| {
-        layout.rect_of(id)
-    })
+pub fn sync(
+    wol: Option<&WolVisit>,
+    dialogs: &mut DialogController,
+    renderer: &RendererState,
+) -> Option<NodeId> {
+    let layout = layout(&renderer.gpu);
+    let root = leaf::sync(
+        dialogs,
+        &renderer.bit_font,
+        DIALOG,
+        layout.page.scale,
+        spec,
+        |id| layout.rect_of(id),
+    )?;
+    // The painter's nodes, found once the tree is built.
+    if let Some(dialog) = page(wol) {
+        dialog.ui.nodes(dialogs.gui(), root);
+    }
+    Some(root)
 }
 
 /// Shows the page in its widgets (under `0x115` too).
-fn present(state: &mut AppState) {
-    let unknown = state.csf_text(UNKNOWN_STATS_KEY);
-    sync(state);
-    let image = layout(state).rect_of(crate::ui::wol_buddy::OBSERVER_IMAGE);
-    let frontend = &mut state.frontend;
-    let Some(root) = frontend.shell_controller.root_in(DIALOG) else {
+fn present(
+    wol: Option<&WolVisit>,
+    dialogs: &mut DialogController,
+    strings: &Strings,
+    renderer: &RendererState,
+) {
+    let unknown = strings.text(UNKNOWN_STATS_KEY);
+    sync(wol, dialogs, renderer);
+    let image = layout(&renderer.gpu).rect_of(crate::ui::wol_buddy::OBSERVER_IMAGE);
+    let Some(root) = dialogs.root_in(DIALOG) else {
         return;
     };
     // The observer image 0x75F toggles on a press anywhere on it.
-    let gui = frontend.shell_controller.gui_mut();
+    let gui = dialogs.gui_mut();
     let hit = vera20k_gui::Value::Rect(image.unwrap_or_default());
     crate::ui::shell::page::set(
         gui,
@@ -85,10 +113,8 @@ fn present(state: &mut AppState) {
         vera20k_gui::Prop::HitRect,
         hit,
     );
-    if let Some(WolPage::Buddy(dialog)) = frontend.wol.as_ref().map(|visit| &visit.page) {
-        dialog
-            .ui
-            .present(frontend.shell_controller.gui_mut(), root, &unknown);
+    if let Some(WolPage::Buddy(dialog)) = wol.map(|visit| &visit.page) {
+        dialog.ui.present(dialogs.gui_mut(), root, &unknown);
     }
 }
 
@@ -96,17 +122,45 @@ fn present(state: &mut AppState) {
 /// channel in `[0xB77DD0]` first (`WOL:LeavingChannel`); no entry here is
 /// in one, since the lobby's Buddy List left its channel (API+0x24) and the
 /// welcome and `0x114` have none, so that wait is not modelled.
-pub(super) fn lobbies_listed(state: &mut AppState) {
-    open_dialog(state);
+pub(super) fn lobbies_listed(owners: &mut WolShellOwners<'_>, rt: &mut WolRuntime<'_>) {
+    open_dialog(
+        rt.shell_art,
+        owners.chrome,
+        owners.wol.as_mut(),
+        owners.wol_art,
+        owners.wol_buddies,
+        owners.multiplayer_shell_runtime,
+        rt.dialogs,
+        rt.shell_layout,
+        &rt.platform.window,
+        rt.process_assets,
+        rt.strings,
+        rt.renderer,
+        rt.settings,
+    );
 }
 
 /// The dialog loop (`0x0079F312`): the art, then `0x116` and its init
 /// (`0x0079E62D..0x0079E7FE`): the mirror restarts and the 1000 ms timer
 /// runs. The rows wait for the buddy list.
-pub(super) fn open_dialog(state: &mut AppState) {
-    super::lobby::buddy_dialog_opens(state);
-    let observer = state.frontend.multiplayer_shell_runtime.lan_observer();
-    let Some(visit) = state.frontend.wol.as_mut() else {
+pub(super) fn open_dialog(
+    shell_art: &mut ShellArt,
+    chrome: &mut ShellChromeOwner,
+    mut wol: Option<&mut WolVisit>,
+    wol_art: &mut WolArtOwner,
+    wol_buddies: &mut super::buddies::WolBuddies,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    window: &crate::app::state::PlatformWindow,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    renderer: &RendererState,
+    options_profile: &RetailOptionsProfile,
+) {
+    super::lobby::buddy_dialog_opens(wol.as_deref_mut());
+    let observer = multiplayer_shell_runtime.lan_observer();
+    let Some(visit) = wol.as_deref_mut() else {
         return;
     };
     visit.page = WolPage::Buddy(Box::new(BuddyDialog {
@@ -114,148 +168,272 @@ pub(super) fn open_dialog(state: &mut AppState) {
         timer_at: Instant::now() + TIMER_PERIOD,
         refresh_at: None,
     }));
-    state.frontend.shell_route = ShellRoute::Wol;
-    let _ = App::ensure_skirmish_shell_chrome(state);
-    super::leaf::open_art(state, DIALOG);
-    state.frontend.shell_controller.reset_to(DIALOG);
-    super::buddies::restart(state);
-    present(state);
-    state.platform.window.request_redraw();
+    chrome.set_shell_route(ShellRoute::Wol);
+    let _ = crate::app::shell_skirmish::ensure_skirmish_shell_chrome(
+        renderer,
+        shell_art,
+        process_assets,
+        options_profile,
+    );
+    super::leaf::open_art(wol_art, shell_layout, process_assets, renderer, DIALOG);
+    dialogs.reset_to(DIALOG);
+    super::buddies::restart(wol.as_deref_mut(), wol_buddies);
+    present(wol.as_deref(), dialogs, strings, renderer);
+    window.request_redraw();
 }
 
 /// `0x116` has ended (`0x00622720`) and its art is released (`0x0072C0B0`):
 /// the runner continues over the empty backdrop.
-pub(super) fn dialog_ended(state: &mut AppState) {
-    if let Some(visit) = state.frontend.wol.as_mut() {
+pub(super) fn dialog_ended(
+    chrome: &mut ShellChromeOwner,
+    mut wol: Option<&mut WolVisit>,
+    wol_art: &mut WolArtOwner,
+    dialogs: &mut DialogController,
+) {
+    if let Some(visit) = wol.as_deref_mut() {
         visit.page = WolPage::Lobby;
     }
-    super::page::close_received(state);
-    super::leaf::free_art(state, DIALOG);
-    state.frontend.shell_route = ShellRoute::Wol;
+    super::page::close_received(wol, dialogs);
+    super::leaf::free_art(wol_art, DIALOG);
+    chrome.set_shell_route(ShellRoute::Wol);
 }
 
 /// The stop paths of Create and Join (`0x0079F4D7`), a failed or refused
 /// Join and C2/C9 Back: back to the dialog loop.
 /// RESIDUAL: Create's stop path shows a set `[0xB77AD0]` in a box first;
 /// no path here leaves one set.
-pub(crate) fn stopped(state: &mut AppState) {
-    if state.frontend.shell_route == ShellRoute::NetworkSetup {
-        crate::app::shell_network_setup::abandon_for_wol_runner(state);
+pub fn stopped(owners: &mut WolShellOwners<'_>, rt: &mut WolRuntime<'_>) {
+    if owners.chrome.shell_route() == ShellRoute::NetworkSetup {
+        crate::app::shell_network_setup::abandon_for_wol_runner(
+            rt.shell_art,
+            owners.wol.as_ref(),
+            owners.multiplayer_shell_runtime,
+            owners.multiplayer_setup,
+            owners.network_setup_protocol,
+            owners.skirmish_shell_state,
+            rt.shell_layout,
+            rt.maps,
+            rt.lan_service,
+            rt.session,
+            rt.session_mode,
+        );
     }
-    dialog_ended(state);
-    super::lobby::buddy_runner_resumes(state);
-    open_dialog(state);
+    dialog_ended(owners.chrome, owners.wol.as_mut(), owners.wol_art, rt.dialogs);
+    super::lobby::buddy_runner_resumes(owners.wol.as_mut());
+    open_dialog(
+        rt.shell_art,
+        owners.chrome,
+        owners.wol.as_mut(),
+        owners.wol_art,
+        owners.wol_buddies,
+        owners.multiplayer_shell_runtime,
+        rt.dialogs,
+        rt.shell_layout,
+        &rt.platform.window,
+        rt.process_assets,
+        rt.strings,
+        rt.renderer,
+        rt.settings,
+    );
 }
 
 /// The runner returned 0 with mode 5: `WOL_Main` takes the return mode and
 /// clears it (`0x0077B491..0x0077B4A6`). Mode 4 keeps the login and runs
 /// the custom lobby; mode 6 is My Information's driver; mode 0 is the
 /// welcome.
-fn returned(state: &mut AppState) {
-    super::leaf::free_art(state, DIALOG);
-    let Some(visit) = state.frontend.wol.as_mut() else {
+fn returned(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+) {
+    super::leaf::free_art(owners.wol_art, DIALOG);
+    let Some(visit) = owners.wol.as_mut() else {
         return;
     };
     let mode = visit.return_mode.take();
-    super::lobby::drop_runner(state);
+    super::lobby::drop_runner(owners.wol.as_mut());
     match mode {
-        Some(WolMode::CustomMatch) => super::reopen_lobby(state),
+        Some(WolMode::CustomMatch) => super::reopen_lobby(owners, rt, effects),
         Some(WolMode::MyInformation) => {
-            if let Some(visit) = state.frontend.wol.as_mut() {
+            if let Some(visit) = owners.wol.as_mut() {
                 visit.mode = Some(WolMode::MyInformation);
                 visit.page = WolPage::Backdrop { wait: None };
             }
-            super::apply_wol_preferences(state);
-            service::begin_my_information(state);
+            super::apply_wol_preferences(owners.wol.as_mut(), owners.wol_preferences, rt.audio);
+            service::begin_my_information(owners, rt, effects);
         }
         _ => {
-            state.match_state.session.leave_network();
-            App::reopen_wol_welcome(state);
+            rt.session.leave_network();
+            super::reopen_wol_welcome(owners, rt, effects);
         }
     }
 }
 
 /// `0x116`'s teardown has run with the button that ended it.
-pub(crate) fn commit_close(state: &mut AppState, control: u16) {
+pub fn commit_close(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+    control: u16,
+) {
     match control {
         // 0x0079FB06: back to the lobby rejoins its lobby whatever its
         // population.
         BACK => {
-            if let Some(visit) = state.frontend.wol.as_mut()
+            if let Some(visit) = owners.wol.as_mut()
                 && visit.return_mode == Some(WolMode::CustomMatch)
             {
                 visit.lobby_joined_before = false;
             }
-            returned(state);
+            returned(owners, rt, effects);
         }
         CREATE => {
-            dialog_ended(state);
-            super::lobby::begin_create(state);
+            dialog_ended(owners.chrome, owners.wol.as_mut(), owners.wol_art, rt.dialogs);
+            super::lobby::begin_create(owners, rt);
         }
-        JOIN => join_selected(state),
+        JOIN => join_selected(owners, rt, effects),
         _ => {
-            dialog_ended(state);
-            open_dialog(state);
+            dialog_ended(owners.chrome, owners.wol.as_mut(), owners.wol_art, rt.dialogs);
+            open_dialog(
+                rt.shell_art,
+                owners.chrome,
+                owners.wol.as_mut(),
+                owners.wol_art,
+                owners.wol_buddies,
+                owners.multiplayer_shell_runtime,
+                rt.dialogs,
+                rt.shell_layout,
+                &rt.platform.window,
+                rt.process_assets,
+                rt.strings,
+                rt.renderer,
+                rt.settings,
+            );
         }
     }
 }
 
 /// Join (`0x0079F566`) for `[0xB76E24]` with its record and status.
-fn join_selected(state: &mut AppState) {
-    dialog_ended(state);
-    let buddies = &state.frontend.wol_buddies;
-    let name = buddies.selected.clone();
+fn join_selected(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+) {
+    dialog_ended(owners.chrome, owners.wol.as_mut(), owners.wol_art, rt.dialogs);
+    let buddies = &*owners.wol_buddies;
+    let name = buddies.selected().to_owned();
     let status = buddies.status(&name);
     let Some(channel) = buddies.channel(&name).cloned().filter(|_| !name.is_empty()) else {
-        open_dialog(state);
+        open_dialog(
+            rt.shell_art,
+            owners.chrome,
+            owners.wol.as_mut(),
+            owners.wol_art,
+            owners.wol_buddies,
+            owners.multiplayer_shell_runtime,
+            rt.dialogs,
+            rt.shell_layout,
+            &rt.platform.window,
+            rt.process_assets,
+            rt.strings,
+            rt.renderer,
+            rt.settings,
+        );
         return;
     };
     match status {
         // 0x0079FA75: mode 4 through the return mode; the buddy's chat
         // lobby, when listed, is the one the picker rejoins.
         Some(4) => {
-            let listed = super::lobby::lobbies(state).iter().any(|lobby| {
-                crate::util::native_string::crt_strcmpi(&lobby.name, &channel.name).is_eq()
-            });
+            let listed = super::lobby::lobbies(owners.wol.as_ref())
+                .iter()
+                .any(|lobby| {
+                    crate::util::native_string::crt_strcmpi(&lobby.name, &channel.name).is_eq()
+                });
             if listed {
-                state.frontend.wol_lobby_globals.lobby_number = channel
-                    .name
-                    .get(crate::ui::wol_lobby::LOBBY_PREFIX.len()..)
-                    .map(crate::rules::ini_value::crt_atoi)
-                    .unwrap_or_default();
+                owners.wol_lobby_globals.set_lobby_number(
+                    channel
+                        .name
+                        .get(crate::ui::wol_lobby::LOBBY_PREFIX.len()..)
+                        .map(crate::rules::ini_value::crt_atoi)
+                        .unwrap_or_default(),
+                );
             }
-            if let Some(visit) = state.frontend.wol.as_mut() {
+            if let Some(visit) = owners.wol.as_mut() {
                 visit.return_mode = Some(WolMode::CustomMatch);
                 if listed {
                     visit.lobby_joined_before = false;
                 }
             }
-            returned(state);
+            returned(owners, rt, effects);
         }
-        Some(5) => game_listed(state, &channel.name, false),
-        _ => open_dialog(state),
+        Some(5) => game_listed(owners, rt, effects, &channel.name, false),
+        _ => {
+            open_dialog(
+                rt.shell_art,
+                owners.chrome,
+                owners.wol.as_mut(),
+                owners.wol_art,
+                owners.wol_buddies,
+                owners.multiplayer_shell_runtime,
+                rt.dialogs,
+                rt.shell_layout,
+                &rt.platform.window,
+                rt.process_assets,
+                rt.strings,
+                rt.renderer,
+                rt.settings,
+            );
+        }
     }
 }
 
 /// A buddy's game is searched in the game list (`strcmpi`): found, the
 /// lobby's Join runs; missing the first time, the list is asked again;
 /// missing again (`again`), the loop goes on without a box.
-pub(super) fn game_listed(state: &mut AppState, name: &str, again: bool) {
-    let game = super::lobby::games(state)
+pub(super) fn game_listed(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+    name: &str,
+    again: bool,
+) {
+    let game = super::lobby::games(owners.wol.as_ref())
         .iter()
         .find(|game| crate::util::native_string::crt_strcmpi(&game.name, name).is_eq())
         .cloned();
     match (game, again) {
-        (Some(game), _) => super::lobby::buddy_join(state, game),
-        (None, false) => super::lobby::buddy_find_game(state, name.to_owned()),
+        (Some(game), _) => super::lobby::buddy_join(owners, rt, effects, game),
+        (None, false) => {
+            super::lobby::buddy_find_game(
+                owners.wol.as_mut(),
+                rt.dialogs,
+                rt.strings,
+                name.to_owned(),
+            );
+        }
         (None, true) => {
             log::debug!("WOL Buddy List Join: no game {name} (Find Channel by name failed)");
-            open_dialog(state);
+            open_dialog(
+                rt.shell_art,
+                owners.chrome,
+                owners.wol.as_mut(),
+                owners.wol_art,
+                owners.wol_buddies,
+                owners.multiplayer_shell_runtime,
+                rt.dialogs,
+                rt.shell_layout,
+                &rt.platform.window,
+                rt.process_assets,
+                rt.strings,
+                rt.renderer,
+                rt.settings,
+            );
         }
     }
 }
 
-fn texts(state: &AppState) -> BuddyTexts {
+fn texts(wol: Option<&WolVisit>, strings: &Strings) -> BuddyTexts {
     let [
         find_disabled,
         offline,
@@ -263,7 +441,7 @@ fn texts(state: &AppState) -> BuddyTexts {
         playing,
         quick_matching,
         unknown,
-    ] = BuddyTexts::KEYS.map(|key| state.csf_text(key));
+    ] = BuddyTexts::KEYS.map(|key| strings.text(key));
     BuddyTexts {
         find_disabled,
         offline,
@@ -271,31 +449,46 @@ fn texts(state: &AppState) -> BuddyTexts {
         playing,
         quick_matching,
         unknown,
-        lobby_names: super::lobby::base_names(state),
+        lobby_names: super::lobby::base_names(wol, strings),
     }
 }
 
 /// The mirror changed: an open `0x116` rebuilds its rows (`0x0079AF10`);
 /// after the buddy list Refresh is enabled again (`KillTimer(0x704)`).
-pub(super) fn buddies_changed(state: &mut AppState, list_arrived: bool) {
-    if !page_open(state) {
+pub(super) fn buddies_changed(
+    mut wol: Option<&mut WolVisit>,
+    buddies: &super::buddies::WolBuddies,
+    lobby_globals: &super::lobby::WolLobbyGlobals,
+    runtime: &crate::app::frontend::skirmish_session::MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    strings: &Strings,
+    renderer: &RendererState,
+    list_arrived: bool,
+) {
+    if !page_open(wol.as_deref()) {
         return;
     }
-    rows(state);
-    if list_arrived && let Some(dialog) = page_mut(state) {
+    rows(wol.as_deref_mut(), buddies, lobby_globals, runtime, strings);
+    if list_arrived && let Some(dialog) = page_mut(wol.as_deref_mut()) {
         dialog.refresh_at = None;
         dialog.ui.set_enabled(REFRESH, true);
     }
-    present(state);
-    state.platform.window.request_redraw();
+    present(wol.as_deref(), dialogs, strings, renderer);
+    window.request_redraw();
 }
 
 /// `0x0079AF10`: every buddy's row, the selection found again, then the
 /// enables and statistics.
-fn rows(state: &mut AppState) {
-    let texts = texts(state);
-    let games = super::lobby::games(state);
-    let buddies = &state.frontend.wol_buddies;
+fn rows(
+    mut wol: Option<&mut WolVisit>,
+    buddies: &super::buddies::WolBuddies,
+    lobby_globals: &super::lobby::WolLobbyGlobals,
+    runtime: &crate::app::frontend::skirmish_session::MultiplayerShellRuntime,
+    strings: &Strings,
+) {
+    let texts = texts(wol.as_deref(), strings);
+    let games = super::lobby::games(wol.as_deref());
     let rows: Vec<WolBuddyRow> = buddies
         .names()
         .iter()
@@ -309,19 +502,24 @@ fn rows(state: &mut AppState) {
             )
         })
         .collect();
-    let selected = buddies.selected.clone();
-    if let Some(dialog) = page_mut(state) {
+    let selected = buddies.selected().to_owned();
+    if let Some(dialog) = page_mut(wol.as_deref_mut()) {
         dialog.ui.update_rows(rows, &selected);
     }
-    enables(state);
+    enables(wol, buddies, lobby_globals, runtime, strings);
 }
 
 /// The Remove, Join and Page enables, then `0x0079C040`.
-fn enables(state: &mut AppState) {
-    let observer = state.frontend.multiplayer_shell_runtime.lan_observer();
-    let games = super::lobby::games(state);
-    let buddies = &state.frontend.wol_buddies;
-    let selected = buddies.selected.as_str();
+fn enables(
+    mut wol: Option<&mut WolVisit>,
+    buddies: &super::buddies::WolBuddies,
+    lobby_globals: &super::lobby::WolLobbyGlobals,
+    runtime: &crate::app::frontend::skirmish_session::MultiplayerShellRuntime,
+    strings: &Strings,
+) {
+    let observer = runtime.lan_observer();
+    let games = super::lobby::games(wol.as_deref());
+    let selected = buddies.selected();
     let status = buddies.status(selected);
     let join = join_enabled(
         selected,
@@ -329,31 +527,44 @@ fn enables(state: &mut AppState) {
         buddies.channel(selected),
         games,
         observer,
-        super::lobby::squad_id(state),
+        super::lobby::squad_id(wol.as_deref()),
     );
     let page = page_enabled(selected, status);
     let remove = !selected.is_empty();
-    if let Some(dialog) = page_mut(state) {
+    if let Some(dialog) = page_mut(wol.as_deref_mut()) {
         dialog.ui.set_enables(remove, join, page);
     }
-    stats(state);
+    stats(wol, buddies, lobby_globals, strings);
 }
 
 /// The ladder sink while `0x116` is open: `0x0079C040`.
-pub(super) fn stats_changed(state: &mut AppState) {
-    if page_open(state) {
-        stats(state);
-        present(state);
-        state.platform.window.request_redraw();
+pub(super) fn stats_changed(
+    mut wol: Option<&mut WolVisit>,
+    buddies: &super::buddies::WolBuddies,
+    lobby_globals: &super::lobby::WolLobbyGlobals,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    strings: &Strings,
+    renderer: &RendererState,
+) {
+    if page_open(wol.as_deref()) {
+        stats(wol.as_deref_mut(), buddies, lobby_globals, strings);
+        present(wol.as_deref(), dialogs, strings, renderer);
+        window.request_redraw();
     }
 }
 
 /// `0x0079C040`: no selection empties the heading and statistics;
 /// otherwise `GUI:UserProfileLabel` names the buddy and the ladder table
 /// (by lowered name) gives the five values, or `GUI:UnknownStats`.
-fn stats(state: &mut AppState) {
+fn stats(
+    wol: Option<&mut WolVisit>,
+    buddies: &super::buddies::WolBuddies,
+    lobby_globals: &super::lobby::WolLobbyGlobals,
+    strings: &Strings,
+) {
     use crate::assets::csf_file::{CsfArg, format_csf};
-    let selected = state.frontend.wol_buddies.selected.clone();
+    let selected = buddies.selected().to_owned();
     let texts = if selected.is_empty() {
         [HEADING]
             .into_iter()
@@ -362,14 +573,10 @@ fn stats(state: &mut AppState) {
             .collect()
     } else {
         let heading = format_csf(
-            &state.csf_text("GUI:UserProfileLabel"),
+            &strings.text("GUI:UserProfileLabel"),
             &[CsfArg::Str(&selected)],
         );
-        let record = state
-            .frontend
-            .wol_lobby_globals
-            .ladder
-            .get(&selected.to_ascii_lowercase());
+        let record = lobby_globals.ladder().get(&selected.to_ascii_lowercase());
         let values = match record {
             Some(record) => [
                 record.wins,
@@ -379,106 +586,143 @@ fn stats(state: &mut AppState) {
                 record.points,
             ]
             .map(|value| value.to_string()),
-            None => std::array::from_fn(|_| state.csf_text(UNKNOWN_STATS_KEY)),
+            None => std::array::from_fn(|_| strings.text(UNKNOWN_STATS_KEY)),
         };
         std::iter::once((HEADING, heading))
             .chain(STATS.into_iter().zip(values))
             .collect()
     };
-    if let Some(dialog) = page_mut(state) {
+    if let Some(dialog) = page_mut(wol) {
         dialog.ui.texts = Some(texts);
     }
 }
 
-fn local_nickname(state: &AppState) -> String {
-    state.frontend.wol_account.nickname.clone()
+fn local_nickname(account: &WolAccountOwner) -> String {
+    account.nickname().to_owned()
 }
 
-fn apply(state: &mut AppState, action: WolBuddyAction) {
+fn apply(
+    mut wol: Option<&mut WolVisit>,
+    wol_account: &WolAccountOwner,
+    wol_buddies: &mut super::buddies::WolBuddies,
+    wol_lobby_globals: &super::lobby::WolLobbyGlobals,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    status_line: &mut PresentedKind1Static,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    strings: &Strings,
+    renderer: &RendererState,
+    effects: &mut WolEffects,
+    action: WolBuddyAction,
+) {
     match action {
         WolBuddyAction::End(control) => {
-            App::leave_shell_dialog(
-                state,
-                shell_transition::ShellSlideKind::WolBuddyList,
-                move |state| crate::app::shell_wol::buddy::commit_close(state, control),
-            );
+            effects.request_slide(WolSlide::BuddyClose(control));
         }
         WolBuddyAction::Select(name) => {
-            state.frontend.wol_buddies.selected = name;
-            enables(state);
+            wol_buddies.set_selected(name);
+            enables(
+                wol.as_deref_mut(),
+                wol_buddies,
+                wol_lobby_globals,
+                multiplayer_shell_runtime,
+                strings,
+            );
         }
-        WolBuddyAction::Page => super::page::open_received_modal(state),
+        WolBuddyAction::Page => super::page::open_received_modal(
+            wol.as_deref_mut(),
+            wol_buddies,
+            dialogs,
+            window,
+            renderer,
+        ),
         WolBuddyAction::OpenAdd => {
-            if let Some(dialog) = page_mut(state) {
+            if let Some(dialog) = page_mut(wol.as_deref_mut()) {
                 dialog.ui.add = Some(WolAddBuddy);
             }
             // 0x115 runs over 0x116, which keeps its list but loses the
             // pointer: no hover, so no status help, while the box is up.
-            let controller = &mut state.frontend.shell_controller;
-            controller.drop_pointer_in(DIALOG);
-            controller.push(ADD_DIALOG);
-            if sync_add(state).is_some() {
-                leaf::focus(state, ADD_DIALOG, Some(NAME));
+            dialogs.drop_pointer_in(DIALOG);
+            dialogs.push(ADD_DIALOG);
+            if sync_add(dialogs, renderer).is_some() {
+                leaf::focus(dialogs, ADD_DIALOG, Some(NAME));
             }
         }
         WolBuddyAction::Add(name) => {
-            close_add(state);
-            let local = local_nickname(state);
-            if state.frontend.wol_buddies.valid_new(&name, &local) {
-                super::buddies::add(state, name);
+            close_add(wol.as_deref_mut(), dialogs);
+            let local = local_nickname(wol_account);
+            if wol_buddies.valid_new(&name, &local) {
+                super::buddies::add(wol.as_deref_mut(), wol_buddies, name);
             }
-            rows(state);
+            rows(
+                wol.as_deref_mut(),
+                wol_buddies,
+                wol_lobby_globals,
+                multiplayer_shell_runtime,
+                strings,
+            );
         }
         WolBuddyAction::CloseAdd => {
-            close_add(state);
-            rows(state);
+            close_add(wol.as_deref_mut(), dialogs);
+            rows(
+                wol.as_deref_mut(),
+                wol_buddies,
+                wol_lobby_globals,
+                multiplayer_shell_runtime,
+                strings,
+            );
         }
         WolBuddyAction::Remove(name) => {
-            super::buddies::remove(state, &name);
-            state.frontend.wol_buddies.selected.clear();
-            if let Some(dialog) = page_mut(state) {
+            super::buddies::remove(wol.as_deref_mut(), wol_buddies, &name);
+            wol_buddies.clear_selected();
+            if let Some(dialog) = page_mut(wol.as_deref_mut()) {
                 dialog.ui.delete_row(&name);
             }
-            rows(state);
+            rows(
+                wol.as_deref_mut(),
+                wol_buddies,
+                wol_lobby_globals,
+                multiplayer_shell_runtime,
+                strings,
+            );
         }
         WolBuddyAction::Refresh => {
-            super::buddies::refresh(state);
-            if let Some(dialog) = page_mut(state) {
+            super::buddies::refresh(wol.as_deref_mut(), wol_buddies);
+            if let Some(dialog) = page_mut(wol.as_deref_mut()) {
                 dialog.refresh_at = Some(Instant::now() + REFRESH_HOLD);
             }
         }
-        WolBuddyAction::Observer(observer) => state
-            .frontend
-            .multiplayer_shell_runtime
-            .set_lan_observer(observer),
+        WolBuddyAction::Observer(observer) => {
+            multiplayer_shell_runtime.set_lan_observer(observer);
+        }
     }
-    present(state);
-    state.frontend.shell_status_line.repaint();
-    state.platform.window.request_redraw();
+    present(wol.as_deref(), dialogs, strings, renderer);
+    status_line.repaint();
+    window.request_redraw();
 }
 
 /// `0x115`'s modal loop ends; `0x116` is current again.
-fn close_add(state: &mut AppState) {
-    if let Some(dialog) = page_mut(state) {
+fn close_add(wol: Option<&mut WolVisit>, dialogs: &mut DialogController) {
+    if let Some(dialog) = page_mut(wol) {
         dialog.ui.add = None;
     }
-    let controller = &mut state.frontend.shell_controller;
-    if controller.top_id() == Some(ADD_DIALOG) {
-        controller.pop();
+    if dialogs.top_id() == Some(ADD_DIALOG) {
+        dialogs.pop();
     }
-    controller.ensure_active(DIALOG);
+    dialogs.ensure_active(DIALOG);
 }
 
 /// Builds and places `0x115`'s widgets (the box's retail pixels); its
 /// NewEdit keeps its caret in view (`0x00623880`).
-fn sync_add(state: &mut AppState) -> Option<NodeId> {
+fn sync_add(controller: &mut DialogController, renderer: &RendererState) -> Option<NodeId> {
     let (width, height) = (
-        state.renderer.gpu.config.width as i32,
-        state.renderer.gpu.config.height as i32,
+        renderer.gpu.config().width as i32,
+        renderer.gpu.config().height as i32,
     );
     let layout = crate::ui::shell::modal::wol_add_buddy_layout(width, height);
     leaf::sync(
-        state,
+        controller,
+        &renderer.bit_font,
         ADD_DIALOG,
         crate::ui::shell::geom::RETAIL_SCALE,
         add_spec,
@@ -486,48 +730,94 @@ fn sync_add(state: &mut AppState) -> Option<NodeId> {
     )
 }
 
-fn add_open(state: &AppState) -> bool {
-    page(state).is_some_and(|dialog| dialog.ui.add.is_some())
+fn add_open(wol: Option<&WolVisit>) -> bool {
+    page(wol).is_some_and(|dialog| dialog.ui.add.is_some())
 }
 
-pub(super) fn cursor_moved(state: &mut AppState) {
-    if add_open(state) {
-        sync_add(state);
+pub(super) fn cursor_moved(
+    wol: Option<&WolVisit>,
+    status_line: &mut PresentedKind1Static,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    cursor_px: (i32, i32),
+    renderer: &RendererState,
+    sounds: &mut UiSounds,
+) {
+    if add_open(wol) {
+        sync_add(dialogs, renderer);
     } else {
-        sync(state);
+        sync(wol, dialogs, renderer);
     }
-    leaf::pointer(state, Pointer::Move);
+    leaf::pointer(status_line, dialogs, window, cursor_px, sounds, Pointer::Move);
 }
 
-pub(super) fn mouse(state: &mut AppState, pressed: bool) {
-    if shell_transition::blocks_shell_input(state) {
-        return;
-    }
+pub(super) fn mouse(
+    mut wol: Option<&mut WolVisit>,
+    wol_account: &WolAccountOwner,
+    wol_buddies: &mut super::buddies::WolBuddies,
+    wol_lobby_globals: &super::lobby::WolLobbyGlobals,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    status_line: &mut PresentedKind1Static,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    cursor_px: (i32, i32),
+    strings: &Strings,
+    renderer: &RendererState,
+    effects: &mut WolEffects,
+    pressed: bool,
+) {
     let at = if pressed { Pointer::Down } else { Pointer::Up };
-    if add_open(state) {
-        sync_add(state);
-        for event in leaf::pointer(state, at) {
+    if add_open(wol.as_deref()) {
+        sync_add(dialogs, renderer);
+        let events = leaf::pointer(
+            status_line,
+            dialogs,
+            window,
+            cursor_px,
+            &mut effects.sounds,
+            at,
+        );
+        for event in events {
             if let PageEvent::Activated(id) = event
-                && let Some(action) =
-                    WolAddBuddy::activate(&mut state.frontend.shell_controller, id)
+                && let Some(action) = WolAddBuddy::activate(dialogs, id)
             {
-                apply(state, action);
+                apply(
+                    wol.as_deref_mut(),
+                    wol_account,
+                    wol_buddies,
+                    wol_lobby_globals,
+                    multiplayer_shell_runtime,
+                    status_line,
+                    dialogs,
+                    window,
+                    strings,
+                    renderer,
+                    effects,
+                    action,
+                );
             }
         }
         return;
     }
-    if sync(state).is_none() {
+    if sync(wol.as_deref(), dialogs, renderer).is_none() {
         return;
     }
-    present(state);
-    let events = leaf::pointer(state, at);
+    present(wol.as_deref(), dialogs, strings, renderer);
+    let events = leaf::pointer(
+        status_line,
+        dialogs,
+        window,
+        cursor_px,
+        &mut effects.sounds,
+        at,
+    );
     for event in events {
-        let Some(ui) = page_mut(state).map(|dialog| &mut dialog.ui) else {
+        let Some(ui) = page_mut(wol.as_deref_mut()).map(|dialog| &mut dialog.ui) else {
             return;
         };
         let (action, doubled) = match event {
             PageEvent::Cue(cue) => {
-                App::play_page_cue(state, cue);
+                effects.sounds.push(UiSound::from(cue));
                 continue;
             }
             // LBN_SELCHANGE runs first, then LBN_DBLCLK.
@@ -537,55 +827,137 @@ pub(super) fn mouse(state: &mut AppState, pressed: bool) {
             _ => continue,
         };
         if doubled {
-            App::play_page_cue(state, PageCue::ListClick);
+            effects.sounds.push(UiSound::GenericClick);
         }
         if let Some(action) = action {
-            apply(state, action);
+            apply(
+                wol.as_deref_mut(),
+                wol_account,
+                wol_buddies,
+                wol_lobby_globals,
+                multiplayer_shell_runtime,
+                status_line,
+                dialogs,
+                window,
+                strings,
+                renderer,
+                effects,
+                action,
+            );
         }
         if doubled {
-            double_click(state);
+            double_click(
+                wol.as_deref_mut(),
+                wol_account,
+                wol_buddies,
+                wol_lobby_globals,
+                multiplayer_shell_runtime,
+                status_line,
+                dialogs,
+                window,
+                strings,
+                renderer,
+                effects,
+            );
         }
     }
-    present(state);
+    present(wol.as_deref(), dialogs, strings, renderer);
 }
 
 /// `LBN_DBLCLK` (`0x0079EB52`) after the selection.
-fn double_click(state: &mut AppState) {
-    let enabled =
-        page(state).map(|dialog| (dialog.ui.enabled(JOIN), dialog.ui.enabled(PAGE_BUTTON)));
+fn double_click(
+    mut wol: Option<&mut WolVisit>,
+    wol_account: &WolAccountOwner,
+    wol_buddies: &mut super::buddies::WolBuddies,
+    wol_lobby_globals: &super::lobby::WolLobbyGlobals,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    status_line: &mut PresentedKind1Static,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    strings: &Strings,
+    renderer: &RendererState,
+    effects: &mut WolEffects,
+) {
+    let enabled = page(wol.as_deref())
+        .map(|dialog| (dialog.ui.enabled(JOIN), dialog.ui.enabled(PAGE_BUTTON)));
     let Some((join, page_enabled)) = enabled else {
         return;
     };
-    let action = page_mut(state).and_then(|dialog| dialog.ui.double_click(join, page_enabled));
+    let action = page_mut(wol.as_deref_mut())
+        .and_then(|dialog| dialog.ui.double_click(join, page_enabled));
     if let Some(action) = action {
-        apply(state, action);
+        apply(
+            wol,
+            wol_account,
+            wol_buddies,
+            wol_lobby_globals,
+            multiplayer_shell_runtime,
+            status_line,
+            dialogs,
+            window,
+            strings,
+            renderer,
+            effects,
+            action,
+        );
     }
 }
 
 /// Keys reach only `0x115`'s edit while it runs.
-pub(super) fn key_press(state: &mut AppState, code: Option<KeyCode>, text: Option<&str>) {
-    if shell_transition::blocks_shell_input(state) {
-        return;
-    }
-    let local = local_nickname(state);
-    let names = state.frontend.wol_buddies.names().to_vec();
+pub(super) fn key_press(
+    wol: Option<&mut WolVisit>,
+    wol_account: &WolAccountOwner,
+    wol_buddies: &mut super::buddies::WolBuddies,
+    wol_lobby_globals: &super::lobby::WolLobbyGlobals,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    status_line: &mut PresentedKind1Static,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    shift: bool,
+    strings: &Strings,
+    renderer: &RendererState,
+    effects: &mut WolEffects,
+    code: Option<KeyCode>,
+    text: Option<&str>,
+) {
+    let local = local_nickname(wol_account);
+    let names = wol_buddies.names().to_vec();
     let valid = |name: &str| super::buddies::valid_new_buddy(&names, name, &local);
-    let shift = state.platform.live_modifiers.shift_key();
     let event = crate::ui::shell::controller::gui_input(code, shift, text);
-    let Some(event) = event.filter(|_| add_open(state)) else {
+    let Some(event) = event.filter(|_| add_open(wol.as_deref())) else {
         return;
     };
-    if let Some(action) = WolAddBuddy::input(&mut state.frontend.shell_controller, event, &valid) {
-        apply(state, action);
+    if let Some(action) = WolAddBuddy::input(dialogs, event, &valid) {
+        apply(
+            wol,
+            wol_account,
+            wol_buddies,
+            wol_lobby_globals,
+            multiplayer_shell_runtime,
+            status_line,
+            dialogs,
+            window,
+            strings,
+            renderer,
+            effects,
+            action,
+        );
     }
-    sync_add(state);
+    sync_add(dialogs, renderer);
 }
 
 /// `0x116`'s timers (the 1000 ms status refresh and Refresh's 3000 ms
 /// hold) and the list's scroll repeats.
-pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
+pub(super) fn poll(
+    mut wol: Option<&mut WolVisit>,
+    wol_buddies: &mut super::buddies::WolBuddies,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    strings: &Strings,
+    renderer: &RendererState,
+) -> Option<Instant> {
     let now = Instant::now();
-    let dialog = page_mut(state)?;
+    let dialog = page_mut(wol.as_deref_mut())?;
     let mut tick = false;
     if now >= dialog.timer_at {
         dialog.timer_at = now + TIMER_PERIOD;
@@ -599,14 +971,14 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
     let deadlines = [
         Some(dialog.timer_at),
         dialog.refresh_at,
-        leaf::poll(state, true),
+        leaf::poll(dialogs, window, true),
     ];
     if tick {
-        super::buddies::timer(state, now);
+        super::buddies::timer(wol.as_deref_mut(), wol_buddies, now);
     }
     if reenabled {
-        present(state);
-        state.platform.window.request_redraw();
+        present(wol.as_deref(), dialogs, strings, renderer);
+        window.request_redraw();
     }
     deadlines.into_iter().flatten().min()
 }

@@ -9,39 +9,101 @@ use super::object_references::{
     RestoredObjectIndex, restore_object_references, validate_passenger_size_tables,
 };
 use super::{SnapshotMapRestoreOutput, SnapshotRestoreError, SnapshotTerrainAssetPreparation};
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
+use crate::sim::ares_firestorm::ares_firestorm_restore_zone_classes;
+use crate::sim::cell_rect::PlayfieldBounds;
+use crate::sim::entity_store::EntityStore;
+use crate::sim::factory_owners::validate_factory_country_references;
+use crate::sim::game_entity::validate_attached_stats_after_restore;
+use crate::sim::occupancy::OccupancyGrid;
+use crate::sim::ore_growth::OreGrowthConfig;
+use crate::sim::ore_growth::OreGrowthState;
+use crate::sim::overlay_grid::OverlayGrid;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::superweapon::SuperWeapons;
+use crate::sim::superweapon::unit_delivery::UnitDeliveryState;
+use crate::sim::superweapon::validate_paid_super_weapon_selections;
+use crate::sim::superweapon::validate_paid_super_weapon_selections_for_load;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::trigger_runtime::validate_restored_trigger_runtime;
 use crate::sim::world::Simulation;
+use crate::sim::world::map_size_diamond;
+use crate::sim::world::validate_restored_spotlights;
 
-impl Simulation {
-    /// BuildingLoad453ECF invokes NoInit43B680 after the saved global Frame
-    /// has loaded. Reconstruct its independent repair Stage at the player-file
-    /// boundary, preserving mission state, radio links and internal continuations.
-    pub(super) fn reconstruct_building_repair_progress_after_player_load(&mut self) {
-        let frame = self.session.binary_frame() as i32;
-        for entity in self.substrate.entities.values_mut() {
-            entity
+/// An ordinary player-file load re-anchors object-owned clocks after the
+/// global Frame has been read. Internal checkpoints keep their epochs.
+pub(super) fn restore_object_timers_after_player_load(
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    binary_frame: u32,
+) {
+    let frame = binary_frame as i32;
+    substrate.entities.for_each_entry_mut(
+        |_| true,
+        |entry| {
+            let actor = entry.into_mut();
+            if let Some(cloak) = actor.cloak_mut() {
+                cloak.restart_progress_after_player_load(frame);
+            }
+            actor
                 .mission_leaf
                 .reconstruct_building_repair_progress_after_player_load(frame);
-        }
-    }
+            if let Some(manager) = actor.capture_manager_mut() {
+                manager.restart_timers_after_load(frame);
+            }
+        },
+    );
+    substrate.spawn_managers.restart_after_player_load(frame);
+    substrate.slave_managers.restart_after_player_load(frame);
+}
 
-    /// Saved Ares state (a delivery base override, an attached superweapon,
-    /// a pending unit delivery, a paid superweapon selection) loads only into
-    /// a game Ares plays in; the player load checks it with the loading
-    /// game's switch before restoring.
-    pub(crate) fn validate_ares_state_for_load(
+/// Saved Ares state (a delivery base override, an attached superweapon,
+/// a pending unit delivery, a paid superweapon selection) loads only into
+/// a game Ares plays in; the player load checks it with the loading
+/// game's switch before restoring.
+pub fn validate_ares_state_for_load(
+    entities: &EntityStore,
+    super_weapons: &SuperWeapons,
+    unit_deliveries: &UnitDeliveryState,
+    ares: bool,
+) -> Result<(), SnapshotRestoreError> {
+    entities
+        .validate_ares_compatibility(ares)
+        .map_err(SnapshotRestoreError::InvalidUnitDelivery)?;
+    unit_deliveries
+        .validate_ares_compatibility(ares)
+        .map_err(SnapshotRestoreError::InvalidUnitDelivery)?;
+    validate_paid_super_weapon_selections_for_load(super_weapons, ares)
+        .map_err(SnapshotRestoreError::InvalidPaidSuperWeaponSelection)?;
+    Ok(())
+}
+
+impl Simulation {
+    /// NPatch's extra Side is a dynamically sized registry, so a save made
+    /// with it must not be admitted into a smaller one: the native load would
+    /// index a House's saved Side past the rebuilt array. Stock three-Side
+    /// games keep their old admission path; a save or rules set that reaches
+    /// side index 3 checks every saved non-negative Side index before Houses
+    /// restore.
+    pub(crate) fn validate_side_registry_for_load(
         &self,
-        ares: bool,
+        rules: &crate::rules::ruleset::RuleSet,
     ) -> Result<(), SnapshotRestoreError> {
-        for (_, entity) in self.substrate.entities.iter_sorted() {
-            entity
-                .validate_ares_compatibility(ares)
-                .map_err(SnapshotRestoreError::InvalidUnitDelivery)?;
+        let side_count = rules.allocated_sides().count();
+        let reaches_fourth =
+            side_count > 3 || self.houses.iter().any(|(_, house)| house.side_index() >= 3);
+        if !reaches_fourth {
+            return Ok(());
         }
-        self.unit_deliveries
-            .validate_ares_compatibility(ares)
-            .map_err(SnapshotRestoreError::InvalidUnitDelivery)?;
-        self.validate_paid_super_weapon_selections_for_load(ares)
-            .map_err(SnapshotRestoreError::InvalidPaidSuperWeaponSelection)?;
+        for (&owner, house) in &self.houses {
+            let side = house.side_index();
+            if side >= 0 && usize::try_from(side).unwrap_or(usize::MAX) >= side_count {
+                return Err(SnapshotRestoreError::InvalidHouseSide {
+                    owner,
+                    side,
+                    side_count,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -91,9 +153,26 @@ impl Simulation {
     /// Custom sessions resume authoritative state instead of running the
     /// resets that mimic a stock player load.
     pub fn retains_snapshot_continuation(&self) -> bool {
-        !self.session.has_stock_rule_policy() || self.session.has_custom_control_grants()
+        retains_snapshot_continuation(&self.session)
     }
+}
 
+/// Custom sessions resume authoritative state instead of running the
+/// resets that mimic a stock player load.
+pub fn retains_snapshot_continuation(session: &ScenarioSession) -> bool {
+    !session.has_stock_rule_policy() || session.has_custom_control_grants()
+}
+
+/// A stock load drops temporary targeting lists and the shared formation
+/// click. Each mobile unit keeps its own destination and queued route.
+pub(super) fn clear_transient_orders_after_load(entity: &mut crate::sim::game_entity::GameEntity) {
+    entity.clear_distributed_fire_after_load();
+    if entity.category().is_foot() {
+        entity.navigation.clear_nav_com_aux();
+    }
+}
+
+impl Simulation {
     /// Validate and re-register a deserialized simulation before it can resume.
     ///
     /// Native load registers old identities and pointer slots, resolves them,
@@ -102,8 +181,19 @@ impl Simulation {
     /// rejects any unmatched modeled native pointer, cleans only deliberate
     /// weak/derived identities, and reconstructs skipped indexes in dependency
     /// order.
-    pub(crate) fn restore_after_snapshot_load(&mut self) -> Result<(), SnapshotRestoreError> {
-        let retain_continuation = self.retains_snapshot_continuation();
+    pub fn restore_after_snapshot_load(&mut self) -> Result<(), SnapshotRestoreError> {
+        self.restore_snapshot_references(retains_snapshot_continuation(&self.session))
+    }
+
+    pub(super) fn restore_snapshot_references(
+        &mut self,
+        retain_continuation: bool,
+    ) -> Result<(), SnapshotRestoreError> {
+        // Wasm extension modules come back with their memory and globals;
+        // no module code runs.
+        self.restore_ext_modules_after_load()
+            .map_err(SnapshotRestoreError::ExtModule)?;
+        self.restore_fuel_speed();
         for (_, entity) in self.substrate.entities.iter_sorted() {
             if !entity.seldom.type_facts.foundation().valid() {
                 return Err(SnapshotRestoreError::InvalidFoundation {
@@ -111,21 +201,22 @@ impl Simulation {
                 });
             }
         }
-        self.validate_paid_super_weapon_selections()
+        validate_paid_super_weapon_selections(&self.houses, &self.super_weapons)
             .map_err(SnapshotRestoreError::InvalidPaidSuperWeaponSelection)?;
         self.super_weapons
             .validate_ares_launch_history()
             .map_err(SnapshotRestoreError::InvalidSuperWeaponLaunchHistory)?;
         self.unit_deliveries
-            .validate(self)
+            .validate(&self.interner, &self.houses)
             .map_err(SnapshotRestoreError::InvalidUnitDelivery)?;
-        self.validate_restored_spotlights()
-            .map_err(
-                |(object_id, reason)| SnapshotRestoreError::InvalidSpotlightState {
-                    object_id,
-                    reason,
-                },
-            )?;
+        validate_restored_spotlights(
+            &self.substrate.logic,
+            &self.substrate.entities,
+            &self.substrate.spotlights,
+        )
+        .map_err(
+            |(object_id, reason)| SnapshotRestoreError::InvalidSpotlightState { object_id, reason },
+        )?;
         self.projectiles
             .validate_scalable_runtime(&self.interner)
             .map_err(SnapshotRestoreError::InvalidScalableProjectileRuntime)?;
@@ -134,7 +225,14 @@ impl Simulation {
             .map_err(SnapshotRestoreError::InvalidRadiationSiteOrder)?;
         self.validate_planning_references()
             .map_err(|reason| SnapshotRestoreError::InvalidPlanningReferences { reason })?;
+        self.wake_teams().map_err(|error| {
+            log::warn!("the saved teams do not restore: {error}");
+            SnapshotRestoreError::InvalidTeamState {
+                reason: "the saved teams do not restore",
+            }
+        })?;
         self.team_script_vm
+            .definitions()
             .validate_restored_task_forces()
             .map_err(|reason| SnapshotRestoreError::InvalidTeamState { reason })?;
         if let Some(owner) = self.session.current_house()
@@ -149,6 +247,13 @@ impl Simulation {
         }
         self.validate_frame_continuation_for_restore()
             .map_err(|reason| SnapshotRestoreError::InvalidFrameContinuation { reason })?;
+        // The save holds the match's speed. Animation delays, building
+        // construction and EVA timing read it as a SpeedNormalize column
+        // (`GameOptions::speed_normalize`), which panics on any other value.
+        let speed = self.session.game_options().game_speed;
+        if !crate::sim::game_options::is_stored_game_speed(speed) {
+            return Err(SnapshotRestoreError::InvalidGameSpeed { speed });
+        }
         if self
             .session
             .observer_houses()
@@ -183,9 +288,14 @@ impl Simulation {
         // UnInit's. A live infantryman with it would take the vehicle death
         // path; his corpse is an ordinary IsAlive object at Health 0.
         for (object_id, entity) in self.substrate.entities.iter_sorted() {
-            if entity.category() == crate::map::entities::EntityCategory::Infantry
-                && entity.death.is_dying()
-                && entity.lifecycle.object_alive()
+            let status = self
+                .substrate
+                .entities
+                .status(object_id)
+                .unwrap_or_default();
+            if entity.category().is_infantry()
+                && status.is_dying()
+                && status.is_object_alive()
             {
                 return Err(SnapshotRestoreError::InvalidInfantryDyingMark { object_id });
             }
@@ -222,17 +332,12 @@ impl Simulation {
         }
 
         let (index, identities) = RestoredObjectIndex::build(self)?;
-        let seen_logic = self
-            .substrate
+        self.substrate
             .validate_restored_counters_and_logic(index.highest_id, &identities)?;
-        let pending_delete_ids = self
-            .substrate
-            .pending_delete
-            .object_tickets()
-            .collect::<BTreeSet<_>>();
+        let deletions = &self.substrate.pending_delete;
         for (object_id, _, alive, in_limbo) in self.substrate.particle_systems.detached_particles()
         {
-            if seen_logic.contains(&object_id)
+            if self.substrate.logic.contains(object_id)
                 || (in_limbo && self.display_layers().layer_of(object_id).is_some())
                 || (!alive && !in_limbo)
             {
@@ -241,14 +346,14 @@ impl Simulation {
                     reason: "detached body remains in Logic, limbo body remains in Display, or dead body is not in limbo",
                 });
             }
-            if !alive && !pending_delete_ids.contains(&object_id) {
+            if !alive && !deletions.contains_object(&object_id) {
                 return Err(SnapshotRestoreError::MissingDeferredDeleteIdentity {
                     registry: "ParticleSystemStore.detached",
                     object_id,
                 });
             }
         }
-        for ticket in self.substrate.pending_delete.retained_tickets() {
+        for ticket in deletions.retained_tickets() {
             use crate::sim::world::DeferredDeleteTicket;
             let (registry, identity, resolves) = match ticket {
                 DeferredDeleteTicket::Object(id) => ("Object", id, identities.contains_key(&id)),
@@ -272,18 +377,18 @@ impl Simulation {
                 });
             }
         }
-        if let Some(grid) = &self.smudge_grid {
+        if let Some(grid) = &self.map.smudge_grid {
             for (object_id, object) in grid.objects() {
                 if object.object_alive() || !object.in_limbo() {
                     return Err(SnapshotRestoreError::InvalidSmudgeLifetime { object_id });
                 }
-                if seen_logic.contains(&object_id) {
+                if self.substrate.logic.contains(object_id) {
                     return Err(SnapshotRestoreError::InactiveLogicIdentity {
                         registry: "SmudgeGrid",
                         object_id,
                     });
                 }
-                if !pending_delete_ids.contains(&object_id) {
+                if !deletions.contains_object(&object_id) {
                     return Err(SnapshotRestoreError::MissingDeferredDeleteIdentity {
                         registry: "SmudgeGrid",
                         object_id,
@@ -291,15 +396,22 @@ impl Simulation {
                 }
             }
         }
-        let cell_grid = self.cell_grid();
+        let cell_grid = crate::sim::world::cell_grid(
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            self.map.resolved_terrain.as_ref(),
+        );
         self.terrain_objects.configure_cell_grid(cell_grid);
         self.houses.configure_cell_grid(cell_grid);
+        for (&owner, house) in self.houses.iter() {
+            self.interner.bind_house_passivity(owner, house.multiplay_passive());
+        }
         self.terrain_objects
             .validate_membership()
             .map_err(|reason| SnapshotRestoreError::InvalidCellMembership { reason })?;
         for terrain in self.terrain_objects.objects().values() {
-            let in_logic = seen_logic.contains(&terrain.stable_id());
-            let pending_delete = pending_delete_ids.contains(&terrain.stable_id());
+            let in_logic = self.substrate.logic.contains(terrain.stable_id());
+            let pending_delete = deletions.contains_object(&terrain.stable_id());
             if !terrain.is_live() && in_logic {
                 return Err(SnapshotRestoreError::InactiveLogicIdentity {
                     registry: "TerrainObjectStore",
@@ -322,51 +434,43 @@ impl Simulation {
                 });
             }
         }
-        for (&object_id, _) in self.projectiles.iter() {
-            let in_logic = seen_logic.contains(&object_id);
-            let pending_delete = pending_delete_ids.contains(&object_id);
-            if !in_logic && !pending_delete {
-                return Err(SnapshotRestoreError::MissingRequiredLogicIdentity {
-                    registry: "ProjectileStore",
-                    object_id,
-                });
-            }
-            if in_logic && pending_delete {
-                return Err(SnapshotRestoreError::DeferredDeleteLogicIdentity {
-                    registry: "ProjectileStore",
-                    object_id,
-                });
-            }
-        }
-        for (&object_id, _) in self.waves.iter() {
-            let in_logic = seen_logic.contains(&object_id);
-            let pending_delete = pending_delete_ids.contains(&object_id);
-            if !in_logic && !pending_delete {
-                return Err(SnapshotRestoreError::MissingRequiredLogicIdentity {
-                    registry: "WaveStore",
-                    object_id,
-                });
-            }
-            if in_logic && pending_delete {
-                return Err(SnapshotRestoreError::DeferredDeleteLogicIdentity {
-                    registry: "WaveStore",
-                    object_id,
-                });
+        // A fired projectile or wave is either scheduled or awaiting destruction.
+        let shots = self
+            .projectiles
+            .iter()
+            .map(|(&id, _)| (id, "ProjectileStore"));
+        let waves = self.waves.iter().map(|(&id, _)| (id, "WaveStore"));
+        for (object_id, registry) in shots.chain(waves) {
+            match (
+                self.substrate.logic.contains(object_id),
+                deletions.contains_object(&object_id),
+            ) {
+                (false, false) => {
+                    return Err(SnapshotRestoreError::MissingRequiredLogicIdentity {
+                        registry,
+                        object_id,
+                    });
+                }
+                (true, true) => {
+                    return Err(SnapshotRestoreError::DeferredDeleteLogicIdentity {
+                        registry,
+                        object_id,
+                    });
+                }
+                _ => {}
             }
         }
 
-        validate_passenger_size_tables(self)?;
-        // Concrete Unit74451C/Aircraft41B4DC/Infantry521A0C/Building453ECF
-        // Load reconstructs Techno's three empty vectors through NoInit
-        //6F43AB..6F4410. Their raw headers have no element swizzles; discard
-        // them before validating strong references, retaining real TarCom.
+        validate_passenger_size_tables(&self.substrate.entities)?;
+        // Only the surviving references must resolve in the restored world.
         if !retain_continuation {
             // Each reset writes only its own object, so visit order is free.
             for entity in self.substrate.entities.values_mut() {
-                entity.clear_distributed_fire_after_load();
+                clear_transient_orders_after_load(entity);
             }
         }
-        restore_object_references(self, &identities)?;
+        restore_object_references(self)?;
+        self.restore_air_tracker_buckets();
 
         // EntityStore already restored its indexes during Deserialize (Clone
         // retains them too). Reference restoration above changes no indexed identity.
@@ -387,14 +491,14 @@ impl Simulation {
                 self.substrate.restore_move_sound_state_after_load(id);
                 // ParasiteClass Load6295DB..6295F3 leaves a bite due and
                 // drops suppression on a stock player load.
-                if let Some(entity) = self.substrate.entities.get_mut(id) {
-                    entity.parasite.restart_timers_after_load(frame);
-                }
+                self.substrate
+                    .entities
+                    .restart_parasite_timers_after_load(id, frame);
             }
         }
-        self.rebuild_logic_membership();
-        self.substrate.rebuild_building_anim_slot_indices();
-        Self::rebuild_bomb_carriers(&self.substrate, &mut self.bombs);
+        self.bind_turn_kinds();
+        #[cfg(debug_assertions)]
+        self.substrate.debug_assert_spawn_managers();
         if !retain_continuation {
             // The kamikaze tracker's Load (`0x0054E7B0`) follows its Clear.
             self.kamikaze.restart_after_load(frame);
@@ -417,13 +521,19 @@ impl Simulation {
     /// through the dynamic terrain cells above, and its overlay identity and
     /// state byte through OverlayGrid.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn restore_map_authority_after_snapshot_load(
+    pub fn restore_map_authority_after_snapshot_load(
         &mut self,
         rules: &crate::rules::ruleset::RuleSet,
         overlay_registry: &crate::rules::overlay_types::OverlayTypeRegistry,
         prepare_terrain_assets: Option<&mut SnapshotTerrainAssetPreparation<'_>>,
     ) -> Result<SnapshotMapRestoreOutput, SnapshotRestoreError> {
-        self.restore_map_authority_after_load(rules, overlay_registry, prepare_terrain_assets, None)
+        self.restore_map_authority_after_load(
+            rules,
+            overlay_registry,
+            prepare_terrain_assets,
+            None,
+            retains_snapshot_continuation(&self.session),
+        )
     }
 
     /// Player-file CellLoad4839F0 / Map no-init565190 crate resets.
@@ -441,15 +551,17 @@ impl Simulation {
             overlay_registry,
             prepare_terrain_assets,
             Some(saved_land),
+            retains_snapshot_continuation(&self.session),
         )
     }
 
-    fn restore_map_authority_after_load(
+    pub(super) fn restore_map_authority_after_load(
         &mut self,
         rules: &crate::rules::ruleset::RuleSet,
         overlay_registry: &crate::rules::overlay_types::OverlayTypeRegistry,
         prepare_terrain_assets: Option<&mut SnapshotTerrainAssetPreparation<'_>>,
         saved_land: Option<crate::map::resolved_terrain::SavedCellLandValues>,
+        retain_continuation: bool,
     ) -> Result<SnapshotMapRestoreOutput, SnapshotRestoreError> {
         self.validate_type_tech_levels(rules)?;
         for (id, name, _) in self.voxel_type_damage_identity_entries() {
@@ -467,7 +579,7 @@ impl Simulation {
         // TerrainLoad71CDA0 preserves the separately saved Display/Logic
         // vectors. Only ObjectUnlimbo5F4FEF..5F5040's eligible spawners need
         // Logic; validate with restored type state without rebuilding order.
-        if let Some(grid) = self.resolved_terrain.as_ref() {
+        if let Some(grid) = self.map.resolved_terrain.as_ref() {
             for &(x, y) in self.terrain_objects.cell_index().keys() {
                 if grid.native_fixed_cell_index(x as i16, y as i16).is_none() {
                     return Err(SnapshotRestoreError::InvalidCellMembership {
@@ -498,11 +610,12 @@ impl Simulation {
                     reason: error.to_string(),
                 }
             })?;
-            if !terrain.in_logic_vector()
+            if !self.in_logic_vector(terrain.stable_id())
                 && terrain.joins_logic_on_unlimbo(
                     terrain_type,
                     self.session.rule_policy(),
                     rules.ares_form(),
+                    rules.phobos(),
                 )
             {
                 return Err(SnapshotRestoreError::MissingRequiredLogicIdentity {
@@ -513,16 +626,22 @@ impl Simulation {
         }
         let ares = rules.ares_form();
         if ares {
-            self.validate_attached_stats_after_restore(rules)
-                .map_err(
-                    |(object_id, reason)| SnapshotRestoreError::InvalidAttachedStatsState {
-                        object_id,
-                        reason,
-                    },
-                )?;
-            self.validate_factory_country_references(rules)
+            validate_attached_stats_after_restore(
+                &self.substrate.entities,
+                &self.substrate.pending_delete,
+                &self.interner,
+                rules,
+            )
+            .map_err(|(object_id, reason)| {
+                SnapshotRestoreError::InvalidAttachedStatsState { object_id, reason }
+            })?;
+            validate_factory_country_references(&self.substrate.entities, &self.houses, rules)
                 .map_err(|reason| SnapshotRestoreError::InvalidFactoryCountry { reason })?;
         }
+        if rules.phobos() {
+            self.rebuild_phobos_stat_multipliers(rules);
+        }
+        self.restore_phobos_anim_state_after_load(rules);
         self.validate_disk_lasers_after_restore(rules)
             .map_err(
                 |(object_id, reason)| SnapshotRestoreError::InvalidDiskLaserState {
@@ -531,6 +650,7 @@ impl Simulation {
                 },
             )?;
         let (overlay_width, overlay_height, overlay_cell_count, retained_wall_count) = self
+            .map
             .overlay_grid
             .as_ref()
             .map(|grid| {
@@ -538,7 +658,7 @@ impl Simulation {
                     grid.width(),
                     grid.height(),
                     grid.cell_storage_len(),
-                    grid.retained_neighbor_count_storage_len(),
+                    grid.retained_neighbor_counts().len(),
                 )
             })
             .ok_or(SnapshotRestoreError::MissingMapAuthorityComponent {
@@ -562,6 +682,7 @@ impl Simulation {
             });
         }
         let (terrain_width, terrain_height) = self
+            .map
             .resolved_terrain
             .as_ref()
             .map(|terrain| (terrain.width(), terrain.height()))
@@ -577,11 +698,11 @@ impl Simulation {
             });
         }
 
-        if let Some(saved_land) = saved_land.as_ref() {
+        if saved_land.is_some() {
             // MouseLoad restores Map+68/raw rows before LoadContent67E8CD's
             // hierarchy pass. A user file cannot invent that saved topology
             // from the Cell+4C values which CellLoad has just reset to zero.
-            let zones = self.zone_grid.as_ref().ok_or(
+            let zones = self.map.zone_grid.as_ref().ok_or(
                 SnapshotRestoreError::MissingMapAuthorityComponent {
                     component: "ZoneGrid",
                 },
@@ -600,9 +721,11 @@ impl Simulation {
 
         // Reproject runtime isometric replacements onto the pristine
         // app-supplied map before overlay, bridge, and zone reconstruction.
-        self.dynamic_terrain_cells
+        self.map
+            .dynamic_terrain_cells
             .apply_to(
-                self.resolved_terrain
+                self.map
+                    .resolved_terrain
                     .as_mut()
                     .expect("validated terrain cache"),
             )
@@ -614,13 +737,15 @@ impl Simulation {
         // app callback binds retail assets and can consume only this candidate's
         // Main draws; legacy/headless callers already carry their catalogs.
         if let Some(prepare_terrain_assets) = prepare_terrain_assets {
-            let (size_width, _) = self.map_size_diamond().ok_or(
-                SnapshotRestoreError::MissingMapAuthorityComponent {
-                    component: "Map Size",
-                },
-            )?;
+            let (size_width, _) =
+                map_size_diamond(self.playfield_bounds(), self.playfield_size_height()).ok_or(
+                    SnapshotRestoreError::MissingMapAuthorityComponent {
+                        component: "Map Size",
+                    },
+                )?;
             prepare_terrain_assets(
-                self.resolved_terrain
+                self.map
+                    .resolved_terrain
                     .as_mut()
                     .expect("validated terrain cache"),
                 &mut self.main_rng,
@@ -634,10 +759,11 @@ impl Simulation {
         // not route through GetCell or SetBridgeDirection: those would stamp
         // the process-global dummy that Resize reconstructs at commit.
         if !self
+            .map
             .resolved_terrain
             .as_mut()
             .expect("validated terrain cache")
-            .restore_real_cell_bridge_flags_0x1180(&self.real_cell_bridge_flags_0x1180)
+            .restore_real_cell_bridge_flags_0x1180(&self.map.real_cell_bridge_flags_0x1180)
         {
             return Err(SnapshotRestoreError::RealCellBridgeFlagAuthorityMismatch);
         }
@@ -647,6 +773,7 @@ impl Simulation {
         // its CellClass-derived cache before overlay and zone reconstruction.
         if let Some(bounds) = self.playfield_bounds() {
             let _ = self
+                .map
                 .resolved_terrain
                 .as_mut()
                 .expect("validated terrain cache")
@@ -654,8 +781,13 @@ impl Simulation {
         }
 
         {
-            let overlay_grid = self.overlay_grid.as_mut().expect("validated overlay cache");
+            let overlay_grid = self
+                .map
+                .overlay_grid
+                .as_mut()
+                .expect("validated overlay cache");
             let resolved_terrain = self
+                .map
                 .resolved_terrain
                 .as_mut()
                 .expect("validated terrain cache");
@@ -673,103 +805,146 @@ impl Simulation {
         }
 
         if let Some(saved_land) = saved_land {
-            self.resolved_terrain
+            self.map
+                .resolved_terrain
                 .as_mut()
                 .expect("validated terrain cache")
                 .restore_user_loaded_land(&saved_land)
                 .map_err(|error| SnapshotRestoreError::InvalidSavedCellLand(error.to_string()))?;
         }
 
+        // A save written before the veinhole runtime existed carries the
+        // `VEINHOLE` overlay but no monster instance. Rebuild one from the
+        // restored overlay exactly as a fresh map does; an already-saved
+        // runtime is retained through its centre index (or the linear scan).
+        crate::sim::veinhole::construct_monsters(self, rules, overlay_registry, false);
+
         // Ares 3.0 10014B70 (hook 0x483D94): a powered firestorm section's
         // Impassable class is a Recalc product the template lacks.
         if ares {
-            self.ares_firestorm_restore_zone_classes(rules);
+            ares_firestorm_restore_zone_classes(
+                &self.substrate.occupancy,
+                &self.substrate.entities,
+                &self.substrate.voxel_anims,
+                &self.interner,
+                &self.terrain_objects,
+                &mut self.map.resolved_terrain,
+                &self.ares_firestorm,
+                rules,
+            );
         }
         if !self.rebuild_dynamic_navigation(rules) {
             return Err(SnapshotRestoreError::NavigationAuthorityPublicationFailed);
         }
 
         let occupied_overlays = self
+            .map
             .overlay_grid
             .as_ref()
             .expect("validated overlay cache")
             .occupied_entries();
-        let native_tiberium_stats = if self.retains_snapshot_continuation() {
+        let native_tiberium_stats = if retain_continuation {
             crate::sim::ore_growth::NativeTiberiumRebuildStats::default()
         } else {
-            self.rebuild_native_tiberium_queues_after_snapshot_load(rules, overlay_registry)?
+            rebuild_native_tiberium_queues_after_snapshot_load(
+                self.playfield_bounds(),
+                self.playfield_size_height(),
+                &self.substrate.occupancy,
+                &self.terrain_objects,
+                &self.ore_growth_config,
+                &mut self.ore_growth_state,
+                self.map.resolved_terrain.as_ref(),
+                self.map.overlay_grid.as_ref(),
+                self.session.binary_frame(),
+                rules,
+                overlay_registry,
+            )?
         };
         // CellTag identities are meaningful only after the canonical Cell
         // allocation is restored. Keep their final owner validation in this
         // shared admission seam, before an app can publish the candidate.
-        self.validate_restored_trigger_runtime(rules.ares_form())
-            .map_err(|reason| SnapshotRestoreError::InvalidTriggerRuntime { reason })?;
+        validate_restored_trigger_runtime(
+            &self.substrate.object_stores(
+                &self.terrain_objects,
+                &self.projectiles,
+                &self.waves,
+                self.map.smudge_grid.as_ref(),
+            ),
+            &self.substrate.pending_delete,
+            &*self.team_script_vm,
+            &self.houses,
+            self.map.resolved_terrain.as_ref(),
+            &self.trigger_runtime,
+            rules.ares_form(),
+        )
+        .map_err(|reason| SnapshotRestoreError::InvalidTriggerRuntime { reason })?;
         Ok(SnapshotMapRestoreOutput {
             occupied_overlays,
             native_tiberium_stats,
         })
     }
+}
 
-    /// Replace serialized Tiberium queue stores with their native post-load
-    /// cell-derived result. This consumes no RNG and leaves both class timers
-    /// due at the restored binary frame.
-    ///
-    /// gamemd-derived: `TiberiumClass::Load @ 0x00721E80` discards both
-    /// dynamic queue stores and calls `InitGrowthQueues_All @ 0x00722D00` then
-    /// `InitSpreadQueues_All @ 0x00722240`. Spread admission reads the ground
-    /// CellClass object list, never the bridge/AltObject list.
-    fn rebuild_native_tiberium_queues_after_snapshot_load(
-        &mut self,
-        rules: &crate::rules::ruleset::RuleSet,
-        overlay_registry: &crate::rules::overlay_types::OverlayTypeRegistry,
-    ) -> Result<crate::sim::ore_growth::NativeTiberiumRebuildStats, SnapshotRestoreError> {
-        let overlay_grid = self.overlay_grid.as_ref().ok_or(
-            SnapshotRestoreError::MissingMapAuthorityComponent {
-                component: "OverlayGrid",
-            },
-        )?;
-        let resolved_terrain = self.resolved_terrain.as_ref().ok_or(
-            SnapshotRestoreError::MissingMapAuthorityComponent {
-                component: "ResolvedTerrainGrid",
-            },
-        )?;
-        let mut source_object_cells: BTreeSet<(u16, u16)> =
-            self.terrain_objects.cell_index().keys().copied().collect();
-        source_object_cells.extend(
-            self.substrate
-                .occupancy
-                .occupied_cells_on_layer(crate::sim::movement::locomotor::MovementLayer::Ground),
+/// Replace serialized Tiberium queue stores with their native post-load
+/// cell-derived result. This consumes no RNG and leaves both class timers
+/// due at the restored binary frame.
+///
+/// gamemd-derived: `TiberiumClass::Load @ 0x00721E80` discards both
+/// dynamic queue stores and calls `InitGrowthQueues_All @ 0x00722D00` then
+/// `InitSpreadQueues_All @ 0x00722240`. Spread admission reads the ground
+/// CellClass object list, never the bridge/AltObject list.
+pub(super) fn rebuild_native_tiberium_queues_after_snapshot_load(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    occupancy: &OccupancyGrid,
+    terrain_objects: &TerrainObjectStore,
+    ore_growth_config: &OreGrowthConfig,
+    ore_growth_state: &mut OreGrowthState,
+    terrain: Option<&ResolvedTerrainGrid>,
+    overlays: Option<&OverlayGrid>,
+    binary_frame: u32,
+    rules: &crate::rules::ruleset::RuleSet,
+    overlay_registry: &crate::rules::overlay_types::OverlayTypeRegistry,
+) -> Result<crate::sim::ore_growth::NativeTiberiumRebuildStats, SnapshotRestoreError> {
+    let overlay_grid = overlays.ok_or(SnapshotRestoreError::MissingMapAuthorityComponent {
+        component: "OverlayGrid",
+    })?;
+    let resolved_terrain = terrain.ok_or(SnapshotRestoreError::MissingMapAuthorityComponent {
+        component: "ResolvedTerrainGrid",
+    })?;
+    let mut source_object_cells: BTreeSet<(u16, u16)> =
+        terrain_objects.cell_index().keys().copied().collect();
+    source_object_cells.extend(
+        occupancy.occupied_cells_on_layer(crate::sim::movement::locomotor::MovementLayer::Ground),
+    );
+
+    let grows = ore_growth_config.grows();
+    let spreads = ore_growth_config.spreads();
+    let current_frame = binary_frame;
+    // The stores are sized and walked from the native `MapRect` (`[Map]
+    // Size`), never the cell-array extent in `session.map_*`. The rect the
+    // fresh load rebuilt with is serialized; a zero rect (no rebuild ever
+    // ran) falls back to the retained MapClass Size dimensions.
+    let mut native_rect = ore_growth_state.native_rect();
+    if native_rect == (0, 0)
+        && let (Some(bounds), Some(height)) = (playfield_bounds, playfield_size_height)
+    {
+        native_rect = (
+            u16::try_from(bounds.base).unwrap_or(0),
+            u16::try_from(height).unwrap_or(0),
         );
-
-        let grows = self.ore_growth_config.grows();
-        let spreads = self.ore_growth_config.spreads();
-        let current_frame = self.session.binary_frame();
-        // The stores are sized and walked from the native `MapRect` (`[Map]
-        // Size`), never the cell-array extent in `session.map_*`. The rect the
-        // fresh load rebuilt with is serialized; a zero rect (no rebuild ever
-        // ran) falls back to the retained MapClass Size dimensions.
-        let mut native_rect = self.ore_growth_state.native_rect();
-        if native_rect == (0, 0)
-            && let (Some(bounds), Some(height)) =
-                (self.playfield_bounds(), self.playfield_size_height())
-        {
-            native_rect = (
-                u16::try_from(bounds.base).unwrap_or(0),
-                u16::try_from(height).unwrap_or(0),
-            );
-        }
-        Ok(self
-            .ore_growth_state
-            .rebuild_native_tiberium_queues_from_overlays(
-                overlay_grid,
-                overlay_registry,
-                &rules.tiberium_types,
-                Some(resolved_terrain),
-                &source_object_cells,
-                grows,
-                spreads,
-                current_frame,
-                native_rect,
-            )?)
     }
+    Ok(
+        ore_growth_state.rebuild_native_tiberium_queues_from_overlays(
+            overlay_grid,
+            overlay_registry,
+            &rules.tiberium_types,
+            Some(resolved_terrain),
+            &source_object_cells,
+            grows,
+            spreads,
+            current_frame,
+            native_rect,
+        )?,
+    )
 }

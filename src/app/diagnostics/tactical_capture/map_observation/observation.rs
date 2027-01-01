@@ -24,6 +24,13 @@ pub(in crate::app::diagnostics::tactical_capture::session) struct MapObservation
     pub(super) audio_tail_started: Option<Instant>,
     pub(super) audio_tail_draws: u32,
     pub(super) audio: Option<Value>,
+    pub(super) dropship_loadout: Option<MapDropshipCapture>,
+}
+
+pub(super) struct MapDropshipCapture {
+    pub(super) open: Vec<u8>,
+    pub(super) picked: Vec<u8>,
+    pub(super) receipt: Value,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -34,10 +41,8 @@ pub(super) struct MapClock {
 }
 
 impl MapClock {
-    pub(super) fn capture(state: &AppState) -> Result<Self> {
-        let session = &state
-            .match_state
-            .sim_runtime
+    pub(super) fn capture(sim_runtime: &SimHost) -> Result<Self> {
+        let session = &sim_runtime
             .runtime()
             .context("clock simulation absent")?
             .simulation
@@ -60,28 +65,30 @@ pub(super) struct MapLoadSegment {
     pub(super) restored_audio_state: Option<Value>,
 }
 
-pub(super) fn sound_state(state: &AppState, profile: &MapCaptureProfile) -> Result<Value> {
-    let sim = &state
-        .match_state
-        .sim_runtime
+pub(super) fn sound_state(
+    sim_runtime: &SimHost,
+    sfx_player: Option<&crate::audio::sfx::SfxPlayer>,
+    profile: &MapCaptureProfile,
+) -> Result<Value> {
+    let sim = &sim_runtime
         .runtime()
         .context("sound observation simulation absent")?
         .simulation;
     let rng = sim.rng_views();
     let actors = sim.entities().iter_sorted().filter_map(|(id, entity)| {
-        let owner = sim.interner().resolve(entity.owner());
+        let owner_key = sim.interner().resolve(entity.owner());
+        let owner = sim.house_display_name(entity.owner());
         let type_id = sim.interner().resolve(entity.type_ref());
-        (profile.observe_owners().iter().any(|watch| watch == owner)
+        (profile.observes_owner(owner_key, owner)
             && profile.observe_types.as_ref().is_none_or(|types| types.iter().any(|watch| watch == type_id)))
-            .then(|| json!({"stable_id": id, "body_counter": entity.body_frame_counter,
-                "active": entity.move_sound.is_active(), "countdown": entity.move_sound.countdown(),
-                "gattling_stage": entity.gattling.stage(), "gattling_value": entity.gattling.value()}))
+            .then(|| {
+                let hot = sim.entities().hot_of(id).unwrap_or_default();
+                json!({"stable_id": id, "body_counter": hot.body_frame_counter(),
+                    "active": hot.move_sound().is_active(), "countdown": hot.move_sound().countdown(),
+                    "gattling_stage": sim.entities().gattling(id).stage(), "gattling_value": sim.entities().gattling(id).value()})
+            })
     }).collect::<Vec<_>>();
-    let mut coordinate_requests = state
-        .audio
-        .sfx_player
-        .as_ref()
-        .map(|sfx| sfx.coordinate_sound_observation());
+    let mut coordinate_requests = sfx_player.map(|sfx| sfx.coordinate_sound_observation());
     if let (Some(audio), Some(rows)) = (&profile.observe_audio, &mut coordinate_requests) {
         audio.retain_coordinate_requests(rows);
     }
@@ -123,8 +130,8 @@ pub(super) struct MapDrawTime {
 
 /// Read the actual post-render service and its existing coordinate/fog owners.
 /// No hit-test, tooltip update, canonical Dummy stamp or presentation mutation.
-pub(super) fn capture_tooltip(state: &AppState) -> Result<Value> {
-    let view = state
+pub(super) fn capture_tooltip(match_state: &TacticalMatchView<'_>) -> Result<Value> {
+    let view = match_state
         .sim_view()
         .context("tooltip observation lost simulation")?;
     let terrain = view
@@ -134,19 +141,15 @@ pub(super) fn capture_tooltip(state: &AppState) -> Result<Value> {
         .session()
         .current_house()
         .context("tooltip observation lost current House")?;
-    let input = &state.match_state.input;
-    let world = crate::app::match_runtime::sim_tick::screen_point_to_world(
-        state,
-        input.cursor_x,
-        input.cursor_y,
-    );
+    let input = match_state.input;
+    let world =
+        crate::app::input::camera::screen_point_to_world(input, input.cursor_x(), input.cursor_y());
     let point = crate::map::terrain::screen_to_plane_leptons(world.0, world.1);
     let cells = crate::map::resolved_terrain::NativeCellQuery::isolated(terrain);
     let cell = cells.lookup_world(point.x, point.y);
-    let active = state
-        .match_state
+    let active = match_state
         .match_presentation
-        .tooltips
+        .tooltips()
         .active()
         .map(|tip| {
             json!({"id": tip.id, "text": tip.text, "cursor_px": [tip.x, tip.y],
@@ -154,12 +157,12 @@ pub(super) fn capture_tooltip(state: &AppState) -> Result<Value> {
         });
     Ok(json!({
         "cursor_px": input.cursor_px(),
-        "camera_top_left": [input.camera_x, input.camera_y],
-        "camera_zoom": input.zoom_level,
-        "cursor_coordinates": input.cursor_coordinates,
-        "captured": input.tactical_mouse.captured,
+        "camera_top_left": [input.camera_x(), input.camera_y()],
+        "camera_zoom": input.zoom_level(),
+        "cursor_coordinates": input.cursor_coordinates_enabled(),
+        "captured": input.tactical_mouse().is_captured(),
         "input_locked": view.session().input_locked(),
-        "camera_blocks_tooltip": input.pending_camera_scroll.blocks_tactical_tooltip(),
+        "camera_blocks_tooltip": input.pending_camera_scroll().blocks_tactical_tooltip(),
         "plane_xyz": point.to_array(), "plane_cell": cells.coord(cell),
         "ground_unshrouded": crate::sim::vision::cell_ground_mapped(view.fog(), terrain, viewer, cell),
         "active": active,
@@ -205,11 +208,12 @@ impl MapObservation {
         &self,
         profile: &MapCaptureProfile,
         id: u64,
-        owner: &str,
+        owner_key: &str,
+        owner_name: &str,
         type_name: &str,
     ) -> bool {
         self.observed_ids.contains(&id)
-            || (profile.observe_owners().iter().any(|watch| watch == owner)
+            || (profile.observes_owner(owner_key, owner_name)
                 && profile
                     .observe_types
                     .as_ref()

@@ -6,6 +6,9 @@ use crate::sim::combat::TargetKind;
 use crate::sim::command::Command;
 use crate::sim::components::NavTargetRef;
 use crate::sim::mission::{MissionId, MissionType};
+use crate::sim::world::entry_click_action;
+use crate::sim::world::intern_rule_type_ids;
+use crate::sim::world::rng_state;
 use crate::sim::world::{EntryBaseAction, EntryClickAction, FrameEffects, Simulation};
 
 /// Infantry51D455 can retarget the paid Walk head without dropping the Enter
@@ -39,7 +42,7 @@ fn civilian_scatter_into_gate_requests_aircraft_retreat_without_boarding() {
             crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
         );
         sim.session.game_options_mut_for_test().short_game = false;
-        sim.intern_rule_type_ids(rules);
+        intern_rule_type_ids(&mut sim.interner, rules);
         sim.resolve_type_handles(rules);
         let gate = sim
             .spawn_object_with_overlay_registry(
@@ -69,14 +72,40 @@ fn civilian_scatter_into_gate_requests_aircraft_retreat_without_boarding() {
         // contact, mission, navigation and paid head below have no fixture writes.
         crate::sim::gate_runtime::request_gate_open_for_test(&mut sim, (15, 15), man, rules);
         for _ in 0..30 {
-            if sim.substrate.entities.get(gate).unwrap().is_open_gate() {
+            if sim
+                .substrate
+                .entities
+                .get(gate)
+                .unwrap()
+                .is_open_gate(sim.substrate.entities.mission(gate).unwrap())
+            {
                 break;
             }
             sim.advance_tick(&[], Some(rules), None, Some(&registry), 67);
         }
-        assert!(sim.substrate.entities.get(gate).unwrap().is_open_gate());
+        assert!(
+            sim.substrate
+                .entities
+                .get(gate)
+                .unwrap()
+                .is_open_gate(sim.substrate.entities.mission(gate).unwrap())
+        );
         assert_eq!(
-            sim.entry_click_action(man, plane, EntryBaseAction::Select, rules),
+            entry_click_action(
+                &sim.substrate.occupancy,
+                &sim.substrate.entities,
+                &sim.substrate.spawn_managers,
+                &sim.interner,
+                &sim.session,
+                &sim.house_alliances,
+                &*sim.team_script_vm,
+                &sim.houses,
+                &sim.ares_tunnels,
+                man,
+                plane,
+                EntryBaseAction::Select,
+                rules
+            ),
             Some(EntryClickAction::Enter)
         );
         assert!(sim.apply_command(
@@ -100,7 +129,10 @@ fn civilian_scatter_into_gate_requests_aircraft_retreat_without_boarding() {
         }
         let head = head_at_gate(&sim).expect("ordinary Enter commits a Walk head in the open gate");
         let actor = sim.substrate.entities.get(man).unwrap();
-        assert_eq!(actor.mission.current().known(), Some(MissionType::Enter));
+        assert_eq!(
+            sim.substrate.entities.mission(man).unwrap().current().known(),
+            Some(MissionType::Enter)
+        );
         assert_eq!(actor.seldom.radio_contacts.slot(0), Some(plane));
         assert_eq!(
             actor.navigation.nav_com(),
@@ -117,7 +149,10 @@ fn civilian_scatter_into_gate_requests_aircraft_retreat_without_boarding() {
         ));
         assert_eq!(sim.scenario_rng.state(), expected_rng.state());
         let actor = sim.substrate.entities.get(man).unwrap();
-        assert_eq!(actor.mission.current().known(), Some(MissionType::Enter));
+        assert_eq!(
+            sim.substrate.entities.mission(man).unwrap().current().known(),
+            Some(MissionType::Enter)
+        );
         assert_eq!(actor.seldom.radio_contacts.slot(0), Some(plane));
         assert_eq!(actor.locomotor.as_ref().unwrap().step_head(), Some(head));
         assert_eq!(actor.navigation.nav_com(), Some(NavTargetRef::cell(15, 15)));
@@ -142,24 +177,25 @@ fn civilian_scatter_into_gate_requests_aircraft_retreat_without_boarding() {
         );
         let actor = sim.substrate.entities.get(man).unwrap();
         assert_eq!((actor.position.rx(), actor.position.ry()), (15, 15));
-        assert!(!actor.in_limbo());
+        assert!(!sim.substrate.entities.in_limbo(man));
         assert!(actor.passenger_role().inside_transport().is_none());
         let aircraft = sim.substrate.entities.get(plane).unwrap();
+        let aircraft_mission = sim.substrate.entities.mission(plane).unwrap();
         assert_eq!(aircraft.passenger_role().cargo().unwrap().count(), 0);
         if survivor {
             assert_ne!(
-                aircraft.mission.queued(),
+                aircraft_mission.queued(),
                 MissionId::from_known(MissionType::Retreat)
             );
             assert_ne!(
-                aircraft.mission.current().known(),
+                aircraft_mission.current().known(),
                 Some(MissionType::Retreat)
             );
         } else {
-            assert!(aircraft.attack_target.target().is_none());
+            assert!(sim.substrate.entities.attack_target_of(plane).is_none());
             assert!(aircraft.navigation.nav_com().is_none());
             assert_eq!(
-                aircraft.mission.queued(),
+                aircraft_mission.queued(),
                 MissionId::from_known(MissionType::Retreat)
             );
         }
@@ -182,7 +218,7 @@ fn civilian_scatter_into_gate_requests_aircraft_retreat_without_boarding() {
     sim.assign_target_represented(plane, Some(target), rules, &mut effects)
         .unwrap();
     sim.assign_aircraft_destination(plane, Some(destination), rules, &mut effects);
-    let queued = sim.substrate.entities.get(plane).unwrap().mission.queued();
+    let queued = sim.substrate.entities.mission(plane).unwrap().queued();
     let mut dock = |sim: &mut Simulation, sender| {
         super::receive::receive_radio(
             sim,
@@ -195,7 +231,7 @@ fn civilian_scatter_into_gate_requests_aircraft_retreat_without_boarding() {
         )
     };
     let door_ticks = rules.object("CARGOPLANE").unwrap().deploy_time_ticks as i32;
-    let rng = sim.rng_state();
+    let rng = rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng);
     for sender in [None, Some(plane)] {
         let aircraft = sim.substrate.entities.get_mut(plane).unwrap();
         aircraft.open_door(0, now);
@@ -207,16 +243,16 @@ fn civilian_scatter_into_gate_requests_aircraft_retreat_without_boarding() {
             aircraft.door_timer_fields(),
             (now as i32, door_ticks, door_ticks)
         );
-        assert_eq!(aircraft.attack_target.target(), Some(target));
+        assert_eq!(sim.substrate.entities.attack_target_of(plane), Some(target));
         assert_eq!(aircraft.navigation.nav_com(), Some(destination));
-        assert_eq!(aircraft.mission.queued(), queued);
+        assert_eq!(sim.substrate.entities.mission(plane).unwrap().queued(), queued);
     }
     assert_eq!(dock(&mut sim, Some(civilian)), RadioResponse::Code5);
     let aircraft = sim.substrate.entities.get(plane).unwrap();
-    assert!(aircraft.attack_target.target().is_none());
+    assert!(sim.substrate.entities.attack_target_of(plane).is_none());
     assert!(aircraft.navigation.nav_com().is_none());
     assert_eq!(
-        aircraft.mission.queued(),
+        sim.substrate.entities.mission(plane).unwrap().queued(),
         MissionId::from_known(MissionType::Retreat)
     );
     // The early current-mission gate precedes door effects and even raw5.
@@ -230,7 +266,10 @@ fn civilian_scatter_into_gate_requests_aircraft_retreat_without_boarding() {
         aircraft.door_phase(),
         crate::sim::door::DoorPhase::OpenStable
     );
-    assert!(aircraft.attack_target.target().is_none());
+    assert!(sim.substrate.entities.attack_target_of(plane).is_none());
     assert!(aircraft.navigation.nav_com().is_none());
-    assert_eq!(sim.rng_state(), rng);
+    assert_eq!(
+        rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng),
+        rng
+    );
 }

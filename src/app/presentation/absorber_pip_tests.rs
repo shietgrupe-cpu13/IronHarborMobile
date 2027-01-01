@@ -2,6 +2,7 @@
 //! departure use the existing production commands and ordinary frame owner.
 use crate::rules::ruleset::RuleSet;
 use crate::sim::command::Command;
+use crate::sim::vision_fixtures::FogStateFixtures;
 use crate::sim::world::{FrameEffects, Simulation, TickLane};
 use std::collections::BTreeMap;
 
@@ -181,9 +182,9 @@ fn stock_bio_reactor_pips_follow_boarding_cargo_head_departure_and_selection() {
                     break;
                 }
             }
-            let rider = sim.entities().get(passenger).unwrap();
+            let (rider, rider_status) = sim.entities().get_with_status(passenger).unwrap();
             assert_eq!(rider.passenger_role().inside_transport_id(), Some(reactor));
-            assert!(rider.lifecycle.in_limbo());
+            assert!(rider_status.in_limbo());
             assert_eq!(&frames(&sim, rules, reactor, None), &expected[&types]);
         }
         assert_eq!(
@@ -240,9 +241,9 @@ fn stock_bio_reactor_pips_follow_boarding_cargo_head_departure_and_selection() {
                 .is_empty()
         );
         for passenger in [engineer, initiate] {
-            let rider = sim.entities().get(passenger).unwrap();
+            let (rider, rider_status) = sim.entities().get_with_status(passenger).unwrap();
             assert!(!rider.passenger_role().is_inside_transport());
-            assert!(!rider.lifecycle.in_limbo());
+            assert!(!rider_status.in_limbo());
         }
         assert_eq!(&frames(&sim, rules, reactor, None), empty);
         assert!(sim.apply_command(

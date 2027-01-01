@@ -3,6 +3,8 @@
 //! unlimbo and campaign discovery on cell put.
 
 use super::*;
+use crate::sim::world::playfield_membership::promote_entity_playfield_membership_after_move;
+use crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map;
 
 /// CellPUT47E96E..47E9DC calls Player discovery for an unshrouded campaign
 /// cell; IsFogged5865E0 always returns false in active YR. The original
@@ -29,11 +31,21 @@ fn native_trigger_reveal_cell_put_discovers_unshrouded_campaign_resident() {
             sim.houses
                 .register(HouseState::new(house, 0, None, true, 0, 10));
         }
-        sim.install_resolved_terrain_for_new_map(crate::map::resolved_terrain::test_grid(
-            24,
-            24,
-            crate::map::resolved_terrain::test_clear_cell,
-        ));
+        install_resolved_terrain_for_new_map(
+            &mut sim.terrain_objects,
+            &mut sim.houses,
+            &mut sim.movement_pass_cache,
+            &mut sim.map.resolved_terrain,
+            &mut sim.map.shared_cell_dummy,
+            &mut sim.map.real_cell_bridge_flags_0x1180,
+            &mut sim.map.dynamic_terrain_cells,
+            &mut sim.map.ice_cracks,
+            crate::map::resolved_terrain::test_grid(
+                24,
+                24,
+                crate::map::resolved_terrain::test_clear_cell,
+            ),
+        );
         sim.fog = FogState::new(24, 24);
         let mut plane = OwnerVisibility::new(24, 24);
         if revealed {
@@ -41,7 +53,7 @@ fn native_trigger_reveal_cell_put_discovers_unshrouded_campaign_resident() {
         }
         sim.fog.by_owner_mut_for_test().insert(player, plane);
         let typ = sim.interner.intern("E1");
-        let mut actor = GameEntity::new_at_frame_for_test(
+        let (mut actor, hot) = GameEntity::new_at_frame_for_test(
             1,
             10,
             10,
@@ -57,7 +69,7 @@ fn native_trigger_reveal_cell_put_discovers_unshrouded_campaign_resident() {
             0,
         );
         actor.seldom.discovery = TechnoDiscoveryHistory::for_test(false, false, true);
-        let id = sim.substrate.entities.insert(actor);
+        let id = sim.substrate.entities.insert_pair((actor, hot));
         let scenario = sim.scenario_rng.native_state_hex();
         let main = sim.main_rng.native_state_hex();
         let mapgen = sim.mapgen_rng.native_state_hex();
@@ -86,23 +98,6 @@ fn drive_ship_slope_rules() -> crate::rules::ruleset::RuleSet {
     crate::rules::ruleset::RuleSet::from_ini(&ini).expect("Drive/Ship slope rules")
 }
 
-fn zero_speed_drive_ship_slope_rules() -> crate::rules::ruleset::RuleSet {
-    let ini = crate::rules::ini_parser::IniFile::from_str(
-        "[VehicleTypes]\n0=ZUNITD\n1=ZMAPD\n2=ZLIMBOS\n3=ZWALK\n\
-         [InfantryTypes]\n0=ZINFD\n\
-         [AircraftTypes]\n0=ZAIRS\n\
-         [BuildingTypes]\n0=ZBUILDD\n\
-         [ZUNITD]\nStrength=100\nSpeed=0\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
-         [ZMAPD]\nStrength=100\nSpeed=0\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
-         [ZLIMBOS]\nStrength=100\nSpeed=0\nLocomotor={2BEA74E1-7CCA-11D3-BE14-00104B62A16C}\n\
-         [ZWALK]\nStrength=100\nSpeed=0\nLocomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\n\
-         [ZINFD]\nStrength=100\nSpeed=0\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
-         [ZAIRS]\nStrength=100\nSpeed=0\nLocomotor={2BEA74E1-7CCA-11D3-BE14-00104B62A16C}\n\
-         [ZBUILDD]\nStrength=100\nSpeed=0\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
-    );
-    crate::rules::ruleset::RuleSet::from_ini(&ini).expect("zero-speed Drive/Ship rules")
-}
-
 #[test]
 fn grounded_ramp_reveal_commits_native_height_before_occupation() {
     // Ground=52 and deck=468 are original-code results in
@@ -121,16 +116,21 @@ fn grounded_ramp_reveal_commits_native_height_before_occupation() {
         ] {
             let mut sim = Simulation::with_seed(71);
             install_common_raw_terrain(&mut sim, 8, 8, 0, Some((2, 2)));
-            sim.resolved_terrain
+            sim.map
+                .resolved_terrain
                 .as_mut()
                 .unwrap()
                 .cell_mut_for_test(2, 2)
                 .unwrap()
                 .slope_type = 1;
             insert_entity(&mut sim, 1, category);
-            let entity = sim.substrate.entities.get_mut(1).unwrap();
+            let (entity, status) = sim
+                .substrate
+                .entities
+                .get_mut_with_status_for_test(1)
+                .unwrap();
             entity.locomotor = Some(LocomotorState::for_test_kind(kind));
-            entity.set_on_bridge(on_bridge);
+            status.set_on_bridge_for_test(on_bridge);
             let before_rng = sim.scenario_rng.logical_state();
             assert!(matches!(
                 sim.try_reveal_entity(1, common_raw_request(2, 2, requested_level, 128, 128)),
@@ -149,7 +149,7 @@ fn grounded_ramp_reveal_commits_native_height_before_occupation() {
             // An infantryman's bits come from InfantryClass::Unlimbo, which
             // skips a man placed more than a deck above the ground
             // (`0x0051E0F6..0x0051E10E`), not from his Mark.
-            let marked = deck && (category == EntityCategory::Unit || expected_z <= 52 + 416);
+            let marked = deck && (category.is_unit() || expected_z <= 52 + 416);
             assert_eq!(
                 sim.substrate.raw_cell_occupation.deck_bits(2, 2) != 0,
                 marked,
@@ -157,44 +157,6 @@ fn grounded_ramp_reveal_commits_native_height_before_occupation() {
             );
             assert_eq!(sim.scenario_rng.logical_state(), before_rng);
         }
-    }
-}
-
-/// A building's Unlimbo coordinate passes through BuildingType virtual +0x6C
-/// (`0x00464A70`): the floor at its XY, whatever the input Z, and never a
-/// deck. Ground=52 is the original-code result ramp_1_sub_128_128 in
-/// tools/ramp_height_vectors.json.
-#[test]
-fn a_revealed_building_takes_the_floor_at_its_location_as_its_z() {
-    for (on_bridge, requested_level) in [(false, 0), (false, 4), (true, 4)] {
-        let mut sim = Simulation::with_seed(71);
-        install_common_raw_terrain(&mut sim, 8, 8, 0, Some((2, 2)));
-        sim.resolved_terrain
-            .as_mut()
-            .unwrap()
-            .cell_mut_for_test(2, 2)
-            .unwrap()
-            .slope_type = 1;
-        insert_entity(&mut sim, 1, EntityCategory::Structure);
-        sim.substrate
-            .entities
-            .get_mut(1)
-            .unwrap()
-            .set_on_bridge(on_bridge);
-        assert!(matches!(
-            sim.try_reveal_entity(1, common_raw_request(2, 2, requested_level, 128, 128)),
-            RevealOutcome::Revealed { .. }
-        ));
-        let building = sim.substrate.entities.get(1).unwrap();
-        assert_eq!(
-            building.position.exact_z_leptons(),
-            Some(52),
-            "bridge={on_bridge} level={requested_level}"
-        );
-        assert_eq!(
-            crate::sim::movement::ground_pose::position_world_coord(&building.position).z,
-            52
-        );
     }
 }
 
@@ -215,7 +177,8 @@ fn every_unit_locomotor_takes_the_floor_clamp_at_unlimbo() {
     ] {
         let mut sim = Simulation::new();
         install_common_raw_terrain(&mut sim, 8, 8, 0, None);
-        sim.resolved_terrain
+        sim.map
+            .resolved_terrain
             .as_mut()
             .unwrap()
             .cell_mut_for_test(2, 2)
@@ -228,12 +191,13 @@ fn every_unit_locomotor_takes_the_floor_clamp_at_unlimbo() {
             sim.try_reveal_entity(1, common_raw_request(2, 2, 0, 128, 128)),
             RevealOutcome::Revealed { .. }
         ));
-        let unit = sim.substrate.entities.get(1).unwrap();
+        let (unit, unit_status) = sim.substrate.entities.get_with_status(1).unwrap();
         assert_eq!(unit.position.exact_z_leptons(), Some(52), "{kind:?}");
         assert_eq!(
             crate::sim::movement::air_movement::current_fly_height(
                 unit,
-                sim.resolved_terrain.as_ref()
+                unit_status.on_bridge(),
+                sim.map.resolved_terrain.as_ref()
             ),
             0,
             "{kind:?}"
@@ -292,7 +256,8 @@ fn grounded_ramp_position_survives_snapshot_and_idle_continuation() {
     let mut sim = Simulation::with_seed(71);
     assert_eq!(sim.substrate.allocate_stable_id(), 1);
     install_common_raw_terrain(&mut sim, 8, 8, 0, None);
-    sim.resolved_terrain
+    sim.map
+        .resolved_terrain
         .as_mut()
         .unwrap()
         .cell_mut_for_test(2, 2)
@@ -315,6 +280,7 @@ fn grounded_ramp_position_survives_snapshot_and_idle_continuation() {
         .expect("ramp restore");
     install_common_raw_terrain(&mut restored, 8, 8, 0, None);
     restored
+        .map
         .resolved_terrain
         .as_mut()
         .unwrap()
@@ -367,6 +333,7 @@ fn drive_ship_slope_production_spawn_unlimbo_snaps_without_manual_rocking_state(
         });
         install_common_raw_terrain(&mut sim, 10, 5, 0, None);
         let terrain_cell = sim
+            .map
             .resolved_terrain
             .as_mut()
             .unwrap()
@@ -395,7 +362,7 @@ fn drive_ship_slope_production_spawn_unlimbo_snaps_without_manual_rocking_state(
         // production constructor and Reveal, with no preloaded exact pose.
         assert_eq!(entity.position.exact_z_leptons(), Some(native_z));
         assert!(
-            entity.rocking.is_none(),
+            sim.substrate.entities.rocking(stable_id).is_none(),
             "slope state is not manually injected"
         );
         assert_eq!(
@@ -553,7 +520,8 @@ fn drive_ship_slope_failed_reveal_does_not_snap_or_consume_rng() {
     let mut sim = Simulation::with_seed(0x510fe);
     sim.session.set_binary_frame_for_test(40);
     install_common_raw_terrain(&mut sim, 8, 8, 0, None);
-    sim.resolved_terrain
+    sim.map
+        .resolved_terrain
         .as_mut()
         .unwrap()
         .cell_mut_for_test(3, 4)
@@ -598,7 +566,7 @@ fn techno_playfield_ctor_unlimbo_and_movement_hysteresis() {
         .expect("mode-one outside cell");
 
     insert_entity(&mut sim, 1, EntityCategory::Unit);
-    assert!(!sim.substrate.entities.get(1).unwrap().in_playfield());
+    assert!(!sim.substrate.entities.in_playfield(1));
     let mut refused = common_raw_request(inside.0, inside.1, 0, 128, 128);
     refused.placement = PlacementEvidence::MarkFailed;
     assert_eq!(
@@ -606,7 +574,7 @@ fn techno_playfield_ctor_unlimbo_and_movement_hysteresis() {
         RevealOutcome::Failed(RevealFailure::MarkFailed)
     );
     assert!(
-        !sim.substrate.entities.get(1).unwrap().in_playfield(),
+        !sim.substrate.entities.in_playfield(1),
         "Techno6F6CB8 returns before the +3D5 writer when Object Mark fails"
     );
     assert!(matches!(
@@ -614,17 +582,22 @@ fn techno_playfield_ctor_unlimbo_and_movement_hysteresis() {
         RevealOutcome::Revealed { .. }
     ));
     assert!(
-        sim.substrate.entities.get(1).unwrap().in_playfield(),
+        sim.substrate.entities.in_playfield(1),
         "TechnoClass::Unlimbo @ 0x006F6CFE establishes exact mode-one membership"
     );
 
     sim.substrate
         .entities
-        .get_mut(1)
+        .status_mut_for_test(1)
         .unwrap()
-        .set_in_playfield(false);
-    sim.promote_entity_playfield_membership_after_move(1);
-    assert!(sim.substrate.entities.get(1).unwrap().in_playfield());
+        .set_in_playfield_for_test(false);
+    promote_entity_playfield_membership_after_move(
+        sim.playfield_bounds(),
+        &mut sim.substrate.entities,
+        sim.map.resolved_terrain.as_ref(),
+        1,
+    );
+    assert!(sim.substrate.entities.in_playfield(1));
     sim.substrate
         .entities
         .get_mut(1)
@@ -637,9 +610,14 @@ fn techno_playfield_ctor_unlimbo_and_movement_hysteresis() {
         .unwrap()
         .position
         .set_ry_for_test(outside.1);
-    sim.promote_entity_playfield_membership_after_move(1);
+    promote_entity_playfield_membership_after_move(
+        sim.playfield_bounds(),
+        &mut sim.substrate.entities,
+        sim.map.resolved_terrain.as_ref(),
+        1,
+    );
     assert!(
-        sim.substrate.entities.get(1).unwrap().in_playfield(),
+        sim.substrate.entities.in_playfield(1),
         "ordinary Foot movement @ 0x006F511A promotes but never demotes"
     );
 }

@@ -21,8 +21,6 @@ use crate::rules::projectile_type::ProjectileArtState;
 use crate::rules::rules_type_references::RulesTypeReferences;
 use crate::rules::superweapon_type::AresSuperWeaponMetadata;
 use crate::rules::superweapon_type::AresSuperWeaponPresentation;
-#[cfg(feature = "phobos")]
-use crate::rules::superweapon_type::PhobosSuperWeaponAvailability;
 use crate::rules::superweapon_type::SuperWeaponBuildingRequirements;
 use crate::rules::superweapon_type::UnitDeliveryRules;
 use crate::util::native_x87::NativeF64Bits;
@@ -40,7 +38,7 @@ impl ProcessedRulesLayers {
     /// Allocated AnimTypes and whether their fixed-ART body has actually been
     /// read, in native registry order. A present ART section alone is not
     /// evidence of a read: later Type readers can allocate after the Anim sweep.
-    pub(crate) fn anim_type_art_read_states(&self) -> impl Iterator<Item = (&str, bool)> {
+    pub fn anim_type_art_read_states(&self) -> impl Iterator<Item = (&str, bool)> {
         self.native_type_construction_trace
             .registry_state()
             .anim_type_art_read_states()
@@ -53,7 +51,7 @@ impl ProcessedRulesLayers {
     }
 
     /// Retained Bullet/ObjectType Image and ART fields after each native pass.
-    pub(crate) fn projectile_art_states(
+    pub fn projectile_art_states(
         &self,
     ) -> impl Iterator<Item = (&str, &ProjectileArtState, &ObjectImageState)> {
         self.native_type_construction_trace
@@ -84,14 +82,14 @@ impl ProcessedRulesLayers {
             .map(|member| (member.native_stored_id.as_str(), &member.secret_lab))
     }
 
-    pub(crate) fn secret_lab_choices(&self) -> &[Vec<String>; 3] {
+    pub fn secret_lab_choices(&self) -> &[Vec<String>; 3] {
         &self.general_type_lists().secret_lab_choices
     }
 
     /// BuildingType +EF0 after each reached ReadINI body, retained with its
     /// native process registry rather than reconstructed from merged Rules keys.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn building_foundation_states(&self) -> impl Iterator<Item = (&str, u8)> {
+    pub fn building_foundation_states(&self) -> impl Iterator<Item = (&str, u8)> {
         self.building_foundation_geometries()
             .map(|(name, foundation)| (name, foundation.selector()))
     }
@@ -212,7 +210,7 @@ impl ProcessedRulesLayers {
 
     /// Unit747620's retained frame fields after the last reached Rules body.
     /// Missing Rules sections skip ART; the fixed ART itself is never layered.
-    pub(crate) fn unit_shp_read_states(
+    pub fn unit_shp_read_states(
         &self,
     ) -> impl Iterator<Item = (&str, &crate::rules::shp_vehicle_sequence::UnitShpReadState)> {
         self.native_type_construction_trace
@@ -241,7 +239,15 @@ impl ProcessedRulesLayers {
     /// source keys cannot reconstruct this process-resident result.
     pub(crate) fn gunner_turret_states(
         &self,
-    ) -> impl Iterator<Item = (ObjectCategory, &str, &GunnerTurrets)> {
+    ) -> impl Iterator<
+        Item = (
+            ObjectCategory,
+            &str,
+            &GunnerTurrets,
+            &crate::rules::ini_parser::IniSection,
+            i32,
+        ),
+    > {
         let families = &self
             .native_type_construction_trace
             .registry_state()
@@ -264,6 +270,8 @@ impl ProcessedRulesLayers {
                         category,
                         member.native_stored_id.as_str(),
                         &member.gunner_turrets,
+                        &member.body,
+                        member.weapon_slots.weapon_count,
                     )
                 })
         })
@@ -396,7 +404,7 @@ impl ProcessedRulesLayers {
     }
 
     /// Native715320 recopies the turret controls on every reached rules pass.
-    pub(crate) fn recoil_states(
+    pub fn recoil_states(
         &self,
     ) -> impl Iterator<Item = (ObjectCategory, &str, crate::rules::recoil::RecoilConfig)> {
         self.native_type_construction_trace
@@ -508,6 +516,19 @@ impl ProcessedRulesLayers {
             })
     }
 
+    /// Original RA2's base defense values (`[AntiAir, AntiArmor,
+    /// AntiInfantry]`) of every BuildingType after the last Rules pass; all 0
+    /// outside RA2 Mode (`RulesPassProcessor::derive_ra2_base_defense_values`).
+    pub(crate) fn ra2_base_defense_states(&self) -> impl Iterator<Item = (&str, [i32; 3])> {
+        self.native_type_construction_trace
+            .registry_state()
+            .families
+            .get(&RulesTypeFamily::Building)
+            .into_iter()
+            .flatten()
+            .map(|member| (member.native_stored_id.as_str(), member.ra2_base_defense))
+    }
+
     /// Ares insignia state after every reached TechnoType ReadINI pass.
     pub(crate) fn techno_ares_insignia_states(
         &self,
@@ -537,7 +558,6 @@ impl ProcessedRulesLayers {
     }
 
     /// Phobos insignia state after every reached TechnoType ReadINI pass.
-    #[cfg(feature = "phobos")]
     pub(crate) fn techno_insignia_states(
         &self,
     ) -> impl Iterator<
@@ -850,12 +870,16 @@ impl ProcessedRulesLayers {
         })
     }
 
-    #[cfg(feature = "phobos")]
-    pub(crate) fn phobos_super_weapon_availability_states(
+    pub(crate) fn phobos_super_weapon_states(
         &self,
-    ) -> impl Iterator<Item = (&str, PhobosSuperWeaponAvailability)> {
+    ) -> impl Iterator<
+        Item = (
+            &str,
+            crate::rules::phobos_superweapon::PhobosSuperWeaponMetadata,
+        ),
+    > {
         self.member_states(RulesTypeFamily::SuperWeapon, |member| {
-            member.super_weapon_phobos_availability.clone()
+            member.super_weapon_phobos.clone()
         })
     }
 
@@ -866,7 +890,6 @@ impl ProcessedRulesLayers {
     }
 
     /// Phobos `UnitTypeExt`'s `OreGathering.*` vectors, one per VehicleType.
-    #[cfg(feature = "phobos")]
     pub(crate) fn ore_gathering_states(
         &self,
     ) -> impl Iterator<Item = (&str, &crate::rules::object_type::PhobosOreGathering)> {
@@ -959,7 +982,7 @@ impl ProcessedRulesLayers {
 
     /// `[CombatDamage] AmmoCrateDamage=` (ReadCombatDamage 66BBDE) after the
     /// last pass.
-    pub(crate) fn ammo_crate_damage(&self) -> i32 {
+    pub fn ammo_crate_damage(&self) -> i32 {
         self.native_type_construction_trace
             .registry_state()
             .rules_ammo_crate_damage
@@ -967,7 +990,7 @@ impl ProcessedRulesLayers {
 
     /// `[CombatDamage] TiberiumExplosionDamage=` (Rules+568, ReadCombatDamage
     /// 66BC37) after the last pass.
-    pub(crate) fn tiberium_explosion_damage(&self) -> i32 {
+    pub fn tiberium_explosion_damage(&self) -> i32 {
         self.native_type_construction_trace
             .registry_state()
             .rules_tiberium_explosion_damage
@@ -1023,7 +1046,7 @@ impl ProcessedRulesLayers {
 
     /// The RulesClass Type pointers and lists of [`RulesTypeReferences`]
     /// after the last pass.
-    pub(crate) fn rules_type_references(&self) -> &RulesTypeReferences {
+    pub fn rules_type_references(&self) -> &RulesTypeReferences {
         &self
             .native_type_construction_trace
             .registry_state()
@@ -1041,7 +1064,7 @@ impl ProcessedRulesLayers {
     /// `BuildingTypeClass::FindIndex @ 0x0045E7B0`, `InfantryTypeClass::Find`
     /// and `UnitTypeClass::Find`, as Ares' `[Urban]` lists use them
     /// (Ares.dll 1006AAD0, hook 0x5A66B0).
-    pub(crate) fn registers_urban_type(&self, kind: UrbanTypeKind, name: &str) -> bool {
+    pub fn registers_urban_type(&self, kind: UrbanTypeKind, name: &str) -> bool {
         let family = match kind {
             UrbanTypeKind::Building => RulesTypeFamily::Building,
             UrbanTypeKind::Infantry => RulesTypeFamily::Infantry,
@@ -1073,6 +1096,7 @@ impl ProcessedRulesLayers {
             &[String],
             &[NativeF64Bits; 11],
             Option<&AresWarheadVerses>,
+            Option<crate::rules::warhead_type::WarheadWeb>,
         ),
     > {
         self.native_type_construction_trace
@@ -1091,6 +1115,7 @@ impl ProcessedRulesLayers {
                     member.warhead_anim.debris_types.as_slice(),
                     &member.warhead_verses,
                     member.ares_verses.as_ref(),
+                    member.warhead_anim.web,
                 )
             })
     }
@@ -1110,6 +1135,51 @@ impl ProcessedRulesLayers {
                     member.warhead_particle.as_deref(),
                 )
             })
+    }
+
+    /// Phobos `WarheadTypeExt::Parasite.*` values after the ordered passes:
+    /// particle-system name, disable override, culling target and nullable
+    /// grapple animation.
+    pub(crate) fn warhead_parasite_states(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &str,
+            Option<&str>,
+            Option<bool>,
+            crate::rules::phobos_crit::AffectedTarget,
+            Option<Option<&str>>,
+        ),
+    > {
+        self.native_type_construction_trace
+            .registry_state()
+            .families
+            .get(&RulesTypeFamily::Warhead)
+            .into_iter()
+            .flatten()
+            .map(|member| {
+                let state = &member.warhead_parasite;
+                (
+                    member.native_stored_id.as_str(),
+                    state.particle_system.as_deref(),
+                    state.disable_particle_system,
+                    state.culling_target,
+                    state.grapple_anim.as_ref().map(|name| name.as_deref()),
+                )
+            })
+    }
+
+    /// Phobos `WarheadTypeExt::Jumpjet*` overrides after the ordered passes.
+    pub(crate) fn warhead_jumpjet_states(
+        &self,
+    ) -> impl Iterator<Item = (&str, &crate::rules::jumpjet_params::JumpjetOverride)> {
+        self.native_type_construction_trace
+            .registry_state()
+            .families
+            .get(&RulesTypeFamily::Warhead)
+            .into_iter()
+            .flatten()
+            .map(|member| (member.native_stored_id.as_str(), &member.warhead_jumpjet))
     }
 
     pub(crate) fn ares_spotlight_states(
@@ -1367,6 +1437,60 @@ impl ProcessedRulesLayers {
                         member.turret_rot_override,
                         member.aircraft_crashable,
                         member.curtain_modifiers,
+                    )
+                })
+            })
+    }
+
+    pub(crate) fn techno_phobos_drop_pod_states(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            ObjectCategory,
+            &str,
+            &crate::rules::object_type::PhobosDropPod,
+        ),
+    > {
+        self.native_type_construction_trace
+            .registry_state()
+            .families
+            .iter()
+            .filter_map(|(family, members)| {
+                family.object_category().map(|category| (category, members))
+            })
+            .flat_map(|(category, members)| {
+                members.iter().map(move |member| {
+                    (
+                        category,
+                        member.native_stored_id.as_str(),
+                        &member.phobos_drop_pod,
+                    )
+                })
+            })
+    }
+
+    pub(crate) fn techno_phobos_initial_strength_states(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            ObjectCategory,
+            &str,
+            crate::rules::phobos_initial_strength::PhobosInitialStrengthState,
+        ),
+    > {
+        self.native_type_construction_trace
+            .registry_state()
+            .families
+            .iter()
+            .filter_map(|(family, members)| {
+                family.object_category().map(|category| (category, members))
+            })
+            .flat_map(|(category, members)| {
+                members.iter().map(move |member| {
+                    (
+                        category,
+                        member.native_stored_id.as_str(),
+                        member.phobos_initial_strength,
                     )
                 })
             })

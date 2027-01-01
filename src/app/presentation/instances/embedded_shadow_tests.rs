@@ -3,7 +3,7 @@
 //! the real dispatcher are checked by the retail GPU and normal-game runs.
 use super::*;
 use crate::app::presentation::frame::ObjectRecord;
-use crate::map::resolved_terrain::{NativeCellQuery, test_flat_cell, test_grid};
+use crate::map::resolved_terrain::{test_flat_cell, test_grid};
 use crate::render::draw_state::DrawDecision;
 use crate::render::sprite_atlas::{ShpPaletteContext, ShpSpriteEntry, SpriteAtlas};
 use crate::render::tactical_draw_plan::RenderZPolicy;
@@ -19,6 +19,7 @@ fn atlas() -> (SpriteAtlas, ShpSpriteKey, ShpSpriteEntry) {
         house_color: HouseColorIndex(0),
     };
     let entry = ShpSpriteEntry {
+        custom_palette: false,
         uv_origin: [0.0; 2],
         uv_size: [1.0; 2],
         pixel_size: [2.0; 2],
@@ -33,7 +34,14 @@ fn atlas() -> (SpriteAtlas, ShpSpriteKey, ShpSpriteEntry) {
     shadow_key.frame = 1;
     let mut atlas = SpriteAtlas::from_test_entries(HashMap::from([
         (key.clone(), entry),
-        (shadow_key, ShpSpriteEntry { page: 1, ..entry }),
+        (
+            shadow_key,
+            ShpSpriteEntry {
+                custom_palette: false,
+                page: 1,
+                ..entry
+            },
+        ),
     ]));
     atlas.set_object_shp_frame_count_for_test("MGTK", 2);
     (atlas, key, entry)
@@ -75,6 +83,7 @@ fn infantry_embedded_shadow_matches_original_positive_and_no_shadow_controls() {
                 native_visual_state: 0,
             },
             BlitPolicy::z_read(SpriteEncoding::Plain),
+            crate::render::locomotor_visual::HighTerrainLift::Native,
         );
         let expected = row["draws"].as_array().unwrap().get(1);
         assert_eq!(piece.is_some(), expected.is_some(), "{}", row["name"]);
@@ -109,7 +118,6 @@ fn unit_shadow_matches_original_type_gate_point_and_read_only_policy() {
         cell.level = 4;
         cell
     });
-    let cells = NativeCellQuery::isolated(&terrain);
     let (atlas, key, entry) = atlas();
     for row in original["drawing"].as_array().unwrap() {
         let input = &row["input"];
@@ -142,7 +150,7 @@ fn unit_shadow_matches_original_type_gate_point_and_read_only_policy() {
             &atlas,
             rules.object("MGTK"),
             &ObjectRecord::of_test_in(&entity, Some(&terrain), &rules),
-            Some(&cells),
+            None,
             &key,
             &entry,
             SpriteInstance {
@@ -159,6 +167,7 @@ fn unit_shadow_matches_original_type_gate_point_and_read_only_policy() {
                 native_visual_state: 0,
             },
             BlitPolicy::z_read(SpriteEncoding::Plain),
+            crate::render::locomotor_visual::HighTerrainLift::Native,
         );
         assert_eq!(piece.is_some(), draws.len() == 2, "{}", row["name"]);
         if let Some(piece) = piece {
@@ -202,7 +211,6 @@ fn unit_and_infantry_shadow_query_live_ground_and_bridge_height() {
         cell.level = 4;
         cell
     });
-    let cells = NativeCellQuery::isolated(&terrain);
     let decision = DrawDecision {
         visible: true,
         state: DrawState::default(),
@@ -219,16 +227,19 @@ fn unit_and_infantry_shadow_query_live_ground_and_bridge_height() {
             (832, true, true),
         ] {
             entity.position.set_exact_z_leptons_for_test(Some(z));
-            entity.set_on_bridge(bridge);
+            let mut status = crate::sim::entity_store::HotStatus::default();
+            status.set_on_bridge_for_test(bridge);
             assert_eq!(
                 embedded_shp_shadow_admitted(
                     None,
-                    &ObjectRecord::of_test_in(
+                    &ObjectRecord::of_test_in_with_hot(
                         &entity,
+                        crate::sim::movement::FacingClass::default(),
+                        status,
                         Some(&terrain),
                         crate::rules::ruleset::RuleSet::empty_for_test()
                     ),
-                    Some(&cells),
+                    None,
                     decision
                 ),
                 admitted,
@@ -280,6 +291,7 @@ fn a_visceroid_refuses_the_embedded_shadow_but_the_turreted_one_has_no_gate() {
             frame: None,
         },
         &ObjectRecord::of_test_in(&entity, None, &rules),
+        None,
         &key,
         [10.0, 20.0],
         SpriteInstance::default(),
@@ -303,6 +315,19 @@ fn a_visceroid_refuses_the_embedded_shadow_but_the_turreted_one_has_no_gate() {
 /// then the shadow half. Drawn as a Display member, or as the cargo a
 /// Carryall draws at its body point `carrier`.
 fn stock_turreted_shp_pieces(carrier: Option<[f32; 2]>) -> Vec<ObjectPieceInstance> {
+    stock_turreted_shp_pieces_lit(
+        carrier.map(|carrier| (carrier, None)),
+        &crate::map::lighting::CellLightGrid::new(),
+    )
+}
+
+/// [`stock_turreted_shp_pieces`] in `lighting`, the Unit standing in cell
+/// (10, 20). A cargo is lit at the point `carried` gives with its carrier's
+/// body point, as a smoothed Carryall gives it.
+fn stock_turreted_shp_pieces_lit(
+    carried: Option<([f32; 2], Option<crate::sim::components::DriveCoord>)>,
+    lighting: &crate::map::lighting::CellLightGrid,
+) -> Vec<ObjectPieceInstance> {
     use crate::app::presentation::frame::PresentationFrame;
     use crate::rules::ini_parser::IniFile;
     use crate::rules::ruleset::RuleSet;
@@ -335,6 +360,7 @@ fn stock_turreted_shp_pieces(carrier: Option<[f32; 2]>) -> Vec<ObjectPieceInstan
     // Eight body frames, the 32-frame turret ring from frame 8, then the
     // shadow half.
     let entry = ShpSpriteEntry {
+        custom_palette: false,
         uv_origin: [0.0; 2],
         uv_size: [1.0; 2],
         pixel_size: [2.0; 2],
@@ -357,6 +383,7 @@ fn stock_turreted_shp_pieces(carrier: Option<[f32; 2]>) -> Vec<ObjectPieceInstan
                         house_color: HouseColorIndex(0),
                     },
                     ShpSpriteEntry {
+                        custom_palette: false,
                         page: u8::from(frame >= 40),
                         offset_y: if (8..40).contains(&frame) { -3.0 } else { 0.0 },
                         ..entry
@@ -372,13 +399,13 @@ fn stock_turreted_shp_pieces(carrier: Option<[f32; 2]>) -> Vec<ObjectPieceInstan
         crate::map::houses::HouseColorMap::from([("Americans".to_owned(), HouseColorIndex(0))]);
     let mut draws = crate::app::presentation::render::draw_plan_lowering::PlannedObjects::default();
     let input = ShpInputs {
+        motion: None,
+        diagnostics: None,
         runtime: &runtime,
         frame: &frame,
         atlas: Some(&atlas),
         overlay_atlas: None,
         unit_atlas: None,
-        voxel_images: &Default::default(),
-        zshape_skips: &Default::default(),
         depth_tested_images: None,
         camera,
         render_size: [800, 600],
@@ -386,7 +413,6 @@ fn stock_turreted_shp_pieces(carrier: Option<[f32; 2]>) -> Vec<ObjectPieceInstan
         building_viewport: crate::app::presentation::render::tactical_world_viewport(
             camera,
             [0, 0, 800, 600],
-            None,
         ),
         axis: crate::render::batch::DepthAxis {
             origin_y: 0.0,
@@ -394,7 +420,7 @@ fn stock_turreted_shp_pieces(carrier: Option<[f32; 2]>) -> Vec<ObjectPieceInstan
         },
         local_owner: Some("Americans"),
         ignore_visibility: true,
-        lighting: &crate::map::lighting::CellLightGrid::new(),
+        lighting,
         house_colors: &colors,
         building_zshape: None,
     };
@@ -404,8 +430,10 @@ fn stock_turreted_shp_pieces(carrier: Option<[f32; 2]>) -> Vec<ObjectPieceInstan
         cargo.on_carryall = true;
         let mut pieces = Vec::new();
         shp_visitor(&input, order)(
+            &mut Default::default(),
             ShpDraw::Carried {
                 carrier,
+                light_at,
                 pieces: &mut pieces,
             },
             &cargo,
@@ -473,4 +501,37 @@ fn a_carried_shp_unit_hangs_below_its_carryall_with_its_shadow_at_it() {
         [[x, y], [x, y + 14.0], [x, y + 14.0 - 3.0]],
         "shadow, body, turret"
     );
+}
+
+/// A carried Unit has its Carryall's Location (AircraftClass::AI, SetLocation
+/// vt+0x1B4 at `0x004151AA`) and is drawn at its Carryall's body point, so a
+/// smoothed Carryall's cargo is lit by the cell the Carryall is drawn in.
+#[test]
+fn a_carried_shp_unit_is_lit_where_its_carryall_is_drawn() {
+    use crate::map::lighting::CellLightGrid;
+    use crate::sim::components::DriveCoord;
+    // A grid with one dim cell; the cells it lacks take the full light.
+    let dim = |cell: (u16, u16)| {
+        let mut grid = CellLightGrid::new();
+        grid.insert_profiled_light(cell, [1.0; 3], 0.6);
+        grid
+    };
+    let body_tint = |light_at: Option<DriveCoord>, lighting: &CellLightGrid| {
+        stock_turreted_shp_pieces_lit(Some(([500.0, 200.0], light_at)), lighting)[1]
+            .instance
+            .tint
+    };
+    let in_cell = |rx: i32, ry: i32| DriveCoord {
+        x: rx * 256 + 40,
+        y: ry * 256 + 200,
+        z: 0,
+    };
+    let dim_12_20 = dim((12, 20));
+    // Unsmoothed: the cargo's own cell, (10, 20).
+    let own = body_tint(None, &dim_12_20);
+    assert_eq!(body_tint(Some(in_cell(10, 20)), &dim_12_20), own);
+    // Its Carryall drawn in (12, 20): lit as if it stood there.
+    let drawn = body_tint(Some(in_cell(12, 20)), &dim_12_20);
+    assert_ne!(drawn, own, "the two cells' lights differ");
+    assert_eq!(drawn, body_tint(None, &dim((10, 20))));
 }

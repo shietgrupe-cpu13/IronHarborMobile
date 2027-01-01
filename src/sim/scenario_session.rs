@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::Hash;
+pub use vera20k_sim_world::sim::scenario_session_state::{ExecutionTopology, ScenarioGameMode};
 
 use crate::rules::rule_policy::{BootstrapRuleProfile, RulePolicy};
 use crate::sim::control_authority::{
@@ -638,140 +639,6 @@ impl Default for ScenarioLightingState {
     }
 }
 
-/// The scenario's execution semantics. Replaying a LAN/WOL game preserves
-/// its lockstep semantics without requiring live transport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub enum ExecutionTopology {
-    LocalOffline,
-    LockstepNetwork,
-}
-
-impl ExecutionTopology {
-    pub const fn is_lockstep(self) -> bool {
-        matches!(self, Self::LockstepNetwork)
-    }
-
-    /// Queue_AI at 0x00647260 uses the multiplayer body for lockstep.
-    pub const fn command_queue_route(self) -> crate::sim::world::CommandQueueRoute {
-        match self {
-            Self::LockstepNetwork => crate::sim::world::CommandQueueRoute::Multiplayer,
-            Self::LocalOffline => crate::sim::world::CommandQueueRoute::SinglePlayer,
-        }
-    }
-}
-
-/// SessionClass GameMode A8B238. The exact active mode survives startup and
-/// save/restore; zero/nonzero tests are projections of this single value.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum ScenarioGameMode {
-    #[default]
-    Campaign,
-    Lan,
-    Wol,
-    Skirmish,
-    Other,
-}
-
-impl ScenarioGameMode {
-    pub const fn from_game_mode(raw: i32) -> Self {
-        match raw {
-            0 => Self::Campaign,
-            3 => Self::Lan,
-            4 => Self::Wol,
-            5 => Self::Skirmish,
-            _ => Self::Other,
-        }
-    }
-    /// Compatibility input for callers that only described offline sessions.
-    pub const fn from_legacy_nonzero(nonzero: bool) -> Self {
-        if nonzero {
-            Self::Skirmish
-        } else {
-            Self::Campaign
-        }
-    }
-    /// `g_GameMode` 0 or 5: campaign or skirmish.
-    pub const fn is_single_player(self) -> bool {
-        matches!(self, Self::Campaign | Self::Skirmish)
-    }
-    pub const fn is_network(self) -> bool {
-        self.execution_topology().is_lockstep()
-    }
-    pub const fn execution_topology(self) -> ExecutionTopology {
-        match self {
-            Self::Lan | Self::Wol => ExecutionTopology::LockstepNetwork,
-            Self::Campaign | Self::Skirmish | Self::Other => ExecutionTopology::LocalOffline,
-        }
-    }
-    pub const fn stock_rule_policy(
-        self,
-        class: Option<crate::skirmish_modes::MpModeClass>,
-    ) -> RulePolicy {
-        self.stock_rule_policy_for_bootstrap(self.bootstrap_rule_profile(), class)
-    }
-    pub const fn stock_rule_policy_for_bootstrap(
-        self,
-        profile: BootstrapRuleProfile,
-        class: Option<crate::skirmish_modes::MpModeClass>,
-    ) -> RulePolicy {
-        let lockstep = self.execution_topology().is_lockstep();
-        let rules = match profile {
-            BootstrapRuleProfile::Campaign => RulePolicy::stock_campaign(),
-            BootstrapRuleProfile::Multiplayer => RulePolicy::stock_multiplayer(),
-        }
-        .with_allows_ownerless_terrain_logic(self.is_single_player());
-        // A recorded multiplayer execution mode can rebuild a campaign map.
-        // Campaign construction never uses the multiplayer mode object's rules.
-        if matches!(profile, BootstrapRuleProfile::Campaign) {
-            return rules.with_counts_player_control_as_human(!lockstep);
-        }
-        match class {
-            Some(class) => {
-                let policy = class.policy();
-                rules
-                    .with_mod_map_additions(
-                        rules.mod_map_additions() && policy.allows_mod_map_additions,
-                    )
-                    .with_shared_allied_victory(policy.shared_allied_victory)
-                    .with_skips_network_score_dialog(policy.skips_network_score_dialog)
-                    .with_paranoid_ignores_allies_allowed(policy.permits_all_allied)
-                    .with_network_diplomacy_briefing(policy.restates_mission_for_diplomacy)
-                    .with_starting_house_role_alliances(policy.allies_starting_houses_by_role)
-                    .with_ares_psychic_reveal_exclusions(
-                        rules.ares_psychic_reveal_exclusions() && !policy.permits_all_allied,
-                    )
-            }
-            // A legacy network startup can lack an MPGameMode object.
-            None if lockstep => rules.with_ares_psychic_reveal_exclusions(false),
-            None => rules,
-        }
-    }
-    pub const fn is_nonzero(self) -> bool {
-        !matches!(self, Self::Campaign)
-    }
-    pub const fn bootstrap_rule_profile(self) -> BootstrapRuleProfile {
-        match self {
-            Self::Campaign => BootstrapRuleProfile::Campaign,
-            Self::Lan | Self::Wol | Self::Skirmish | Self::Other => {
-                BootstrapRuleProfile::Multiplayer
-            }
-        }
-    }
-    /// The stable wire spelling shared by every consumer that names a session's
-    /// `GameMode` as text (dashboard telemetry).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Campaign => "campaign",
-            Self::Lan => "lan",
-            Self::Wol => "wol",
-            Self::Skirmish => "skirmish",
-            Self::Other => "other",
-        }
-    }
-}
-
 /// Everything the app layer decides about a session before the sim exists.
 /// Built from the lobby/launch flow and the selected map file — never
 /// hardcoded inside sim/.
@@ -811,18 +678,13 @@ pub struct ScenarioDescriptor {
     pub ice_growth_enabled: Option<bool>,
     /// Basic.VeinGrowthEnabled, constructor68384F true.
     pub vein_growth_enabled: Option<bool>,
-    /// Native `ScenarioClass` flags bit `0x40` (`[SpecialFlags] TiberiumGrows`,
-    /// bit layout from the writer `0x006B8B30`). Every skirmish/multiplayer
-    /// start forces it on (`OR 0xC0` at `0x005E74CD` on the ordinary skirmish
-    /// path, `0x005B6ACF`/`0x005B7326`/`0x005BB209` on the network/modem
-    /// paths; `Full_Init @ 0x00687C23` copies the session dword into the
-    /// scenario when GameMode != 0). Its only reader is the growth driver's
-    /// timer reload (`0x00722CA4`: `Growth * 0.3` when set, `* 1.0` when not).
-    /// Campaign (GameMode 0) stores the map key here instead (`0x006B8CA0`).
+    /// Native TiberiumGrows bit 0x40. GrowthDriver 0x00722CA4 reloads
+    /// Growth * 0.3 when set and Growth when clear. Ordinary offline mode 5
+    /// takes the staged word at 0x00687C29 without passing through the
+    /// network PregameSetup 0x005E74CD. Campaign reads its map's flag.
     pub tiberium_grows_flag: bool,
-    /// Native `ScenarioClass` flags bit `0x80` (`TiberiumSpreads`), forced on
-    /// by the same skirmish/multiplayer sites. Gates
-    /// `CellClass::CanSpreadTiberium @ 0x00483690`.
+    /// TiberiumSpreads bit 0x80, set in both cold and network staging.
+    /// CellClass::CanSpreadTiberium 0x00483690 tests it.
     pub tiberium_spreads_flag: bool,
     /// Native `ScenarioClass` flags bit `0x800`. Campaign reads the map's
     /// `[SpecialFlags] HarvesterImmune=` (`0x006B8EBF..0x006B8ED7`); a
@@ -854,6 +716,26 @@ pub struct ScenarioDescriptor {
     pub mp_start_waypoints: BTreeMap<u32, (u16, u16)>,
 }
 
+/// The two ore bits in the Scenario word copied by Full_Init 0x00687C29.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TiberiumFlags {
+    pub accelerated_growth: bool,
+    pub spreads: bool,
+}
+
+impl TiberiumFlags {
+    /// Parse_Command_Line 0x0052F634 initializes staging to 0x8088.
+    pub const COLD: Self = Self {
+        accelerated_growth: false,
+        spreads: true,
+    };
+    /// PregameSetup 0x005E74CD sets both bits on a network start or co-op continuation.
+    pub const NETWORK_PREGAME: Self = Self {
+        accelerated_growth: true,
+        spreads: true,
+    };
+}
+
 impl ScenarioDescriptor {
     /// Resolve the scenario bits copied from the room staging word at
     /// Full_Init 0x00687C16 or read from the map at 0x006B8CA0.
@@ -861,19 +743,29 @@ impl ScenarioDescriptor {
         mut self,
         flags: &crate::map::basic::SpecialFlagsSection,
         harvester_truce: bool,
+        mode: ScenarioGameMode,
+        supplied_tiberium: Option<TiberiumFlags>,
     ) -> Self {
-        if self.rule_policy.uses_room_options() {
+        let tiberium = if self.rule_policy.uses_room_options() {
             self.no_damage = false;
             self.harvester_immune = harvester_truce;
-            // PregameSetup sets TiberiumGrows|TiberiumSpreads at 0x005E74CD.
-            self.tiberium_grows_flag = true;
-            self.tiberium_spreads_flag = true;
+            if mode.is_single_player() {
+                TiberiumFlags::COLD
+            } else {
+                // The modem setup also sets both bits (0x005B7326/0x005BB209).
+                TiberiumFlags::NETWORK_PREGAME
+            }
         } else {
             self.no_damage = flags.inert.unwrap_or(false);
             self.harvester_immune = flags.harvester_immune.unwrap_or(false);
-            self.tiberium_grows_flag = flags.tiberium_grows.unwrap_or(false);
-            self.tiberium_spreads_flag = flags.tiberium_spreads.unwrap_or(true);
-        }
+            TiberiumFlags {
+                accelerated_growth: flags.tiberium_grows.unwrap_or(false),
+                spreads: flags.tiberium_spreads.unwrap_or(true),
+            }
+        };
+        let tiberium = supplied_tiberium.unwrap_or(tiberium);
+        self.tiberium_grows_flag = tiberium.accelerated_growth;
+        self.tiberium_spreads_flag = tiberium.spreads;
         self
     }
 
@@ -882,7 +774,7 @@ impl ScenarioDescriptor {
     /// Map bounds, theater, objects, and active registration order are rebuilt
     /// by the ordinary map loader; a recording is never a snapshot restore.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn from_native_replay_header(header: &crate::sim::replay::NativeReplayHeader) -> Self {
+    pub fn from_native_replay_header(header: &vera20k_sim_world::sim::replay::NativeReplayHeader) -> Self {
         Self {
             seed: header.seed,
             map_name: header.scenario_name(),
@@ -956,6 +848,11 @@ pub struct ScenarioSession {
     /// Values changed only by admitted TIMING / PROCESS_TIME events. Startup
     /// installs their roster once; a new scenario discards the old measurements.
     network_command_timing: Option<crate::sim::command_queue::NetworkCommandTiming>,
+    /// VERA: the frame at which each player's game last said that its player
+    /// is here, by command source ([`crate::sim::stand_in`]); `None` for one
+    /// who said that they leave for now. Empty until the first such sign.
+    #[serde(default)]
+    player_signs: BTreeMap<i8, Option<u32>>,
     /// VERA shared control: the House index each command sender (network
     /// source) controls, when players share Houses. Empty otherwise: every
     /// sender is then its House index, as in gamemd. Launch installs it once.
@@ -1005,7 +902,8 @@ pub struct ScenarioSession {
     tiberium_death_to_visceroid: bool,
     /// Scenario+34A8. Execute87 stores the literal low byte at6DDBE1;
     /// Basic's bool reader normalizes only when it actually reads a value.
-    /// Retain the byte even though no ice-growth simulation leaf is ported.
+    /// gamemd has no reader; the Firestorm ice chain's Grow and Solidify
+    /// read it (Firestorm 2.0 Scenario+0x1D84, docs/en/ts-ice.md).
     ice_growth: u8,
     /// Scenario34A7. Native Veinhole74D80A reads this byte; that separate
     /// TS mechanism is not ported. Do not fabricate growth from this switch.
@@ -1020,15 +918,21 @@ pub struct ScenarioSession {
     harvester_immune: bool,
     /// Scenario+11E0: a computer slot has a team. Cleared at `0x00683A3A`;
     /// `Create_Houses` sets it for a computer slot whose team (`+0x60`) is
-    /// not -1 (`0x006881F5..0x00688209`). Computer_Paranoid is its only
-    /// reader (`0x0050166D`).
+    /// not -1 (`0x006881F5..0x00688209`). Computer_Paranoid reads it
+    /// (`0x0050166D`), and VERA's RA2 Mode enemy search, which then passes
+    /// the computer's allies (`house_strategy::pick_enemy`).
     computer_slot_has_team: bool,
+    /// Scenario `StartingDropships`/`AllowableUnits`/`AllowableUnitMaximums`,
+    /// their running counts and every House's dropship loadouts (gamemd's
+    /// Scenario+0x34D0..0x350C and House `DropshipLoadouts`/`CurrentDropship`).
+    #[serde(default)]
+    dropship_loadouts: crate::sim::dropship_loadout::DropshipLoadouts,
     /// `[0xB779C4]`: OnGameStart's copy of the WOL channel's tournament
     /// value `+0x14`, or 2 in a clan room (`0x007A7D0E..0x007A7D49`). Its
     /// in-match readers all gate on GameMode 4 ([`Self::wol_tournament_game`]).
     wol_tournament: i32,
     /// `[0xB77A04]`/`[0xB76568]`: Start Game Now's two clan name lists
-    /// (`0x00795250..0x0079546E`), read by [`Simulation::apply_squad_alliances`].
+    /// (`0x00795250..0x0079546E`), read by [`crate::sim::house_diplomacy::apply_squad_alliances`].
     wol_squad_lists: [Vec<String>; 2],
     /// Scenario flags bit `0x400` (FixedAlliance): set by Apply_Squad_Alliances
     /// (`0x0069B4DB..0x0069B4E5`); it refuses the Ally requests `0x00731840`
@@ -1050,6 +954,16 @@ pub struct ScenarioSession {
     /// private, saved table rather than maintaining subsystem copies. Omitted
     /// slots retain the native zero coordinate.
     waypoints: BTreeMap<u32, (i16, i16)>,
+    /// Each cell's lowest defined waypoint ([`Self::waypoint_at`]), derived
+    /// from `waypoints` on first use. Not saved: a load rebuilds it, and
+    /// `install_waypoints` resets it.
+    #[serde(skip)]
+    waypoint_cells: std::sync::OnceLock<BTreeMap<(i16, i16), u32>>,
+    /// The cell [`Self::ACTION_CELL_WAYPOINT`] names while a stock action a
+    /// module aimed at a plain cell runs; `None` between actions, so it is
+    /// neither saved nor hashed.
+    #[serde(skip)]
+    action_cell: Option<(i16, i16)>,
     /// Start waypoint index -> owning house, filled during launch application
     /// (after the random-assignment draws), before tick 0.
     start_slot_houses: BTreeMap<u32, InternedId>,
@@ -1073,13 +987,20 @@ pub struct ScenarioSession {
     /// Scenario+1224/+122C, restarted before RegrowFog by
     /// LogicClass::AI55B2DF..55B326. Save/load retains its frame anchor.
     fog_regrow_timer: CdTimer,
+    /// The Firestorm ice growth timer (docs/en/ts-ice.md), Firestorm 2.0
+    /// Scenario+0x7D4/+0x7DC, restarted by LogicClass::AI 0x506f06..0x506f20
+    /// before Grow. None until a map that runs ice first polls it: the
+    /// Firestorm constructor (0x5daaf0..0x5daafb) leaves it started at its
+    /// frame with no delay, so that first poll expires.
+    ice_growth_timer: Option<CdTimer>,
     /// Monotonic Rust-side simulation ordinal. This is kept separately from
     /// the wrapping native frame so long-running diagnostics and command
     /// bookkeeping do not lose their ordering at the 32-bit wrap.
     tick: u64,
-    /// Diagnostic accumulation of the nominal milliseconds supplied by the
-    /// host for each admitted frame. Gameplay must not derive timer state,
-    /// cadence, or the native frame from this value.
+    /// Simulated time. One admitted frame is one native logic frame, so this
+    /// reads `frames * 1000 / 15`, not the milliseconds the host paced the
+    /// frame at. Gameplay must not derive timer state, cadence, or the native
+    /// frame from this value.
     total_sim_ms: u64,
     /// Wrapping native gameplay-frame counter. One admitted `advance_tick`
     /// executes entirely under frame N, then commits N+1 at the late tail.
@@ -1099,27 +1020,30 @@ pub(crate) enum NativePlayerIdentity {
 /// Process-local House identity, shared-House sender and observer presentation.
 /// The session owns these fields and excludes them from the shared hash.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct LocalViewIdentity {
+pub struct LocalViewIdentity {
     /// Native A83D4C: this process's current HouseClass identity. Campaign
     /// Basic.Player and multiplayer participant index0 choose it at creation;
     /// 67F802/67F9F3 save/load the pointer and 67FA0E swizzles it. It is not
     /// the presentation viewer and cannot be rebound from selection each frame.
     /// Evidence: docs/research/PHASE3_CURRENT_HOUSE_IDENTITY_GHIDRA_REPORT.md.
-    pub(crate) current_house: Option<InternedId>,
+    pub current_house: Option<InternedId>,
     /// This process's own sender while players share Houses; `None`
     /// otherwise, when its sender is its current House's index. Local
     /// identity, like `current_house`.
-    pub(crate) shared_house_source: Option<i8>,
-    /// VERA watching (docs/Networking.md "Watching"): this process watches
+    pub shared_house_source: Option<i8>,
+    /// VERA watching (docs/en/Networking.md "Watching"): this process watches
     /// the match and sends no command records, so no record's sender is its
     /// own, not even the followed player's. Local identity, like
     /// `current_house`, outside the shared hash.
-    pub(crate) watching: bool,
+    pub watching: bool,
     /// VERA watching: the watcher shows the observer's sidebar, Tab's stop
     /// after the last player ([`crate::sim::world::Simulation::observe`]),
     /// while its world keeps the House it last followed. Local identity, like
     /// the current House, outside the shared hash.
-    pub(crate) observer_sidebar: bool,
+    pub observer_sidebar: bool,
+    /// Full-map presentation of a replay opened by the game shell.
+    #[serde(skip)]
+    replay_observer: bool,
 }
 
 impl ScenarioSession {
@@ -1182,6 +1106,73 @@ impl ScenarioSession {
             .collect()
     }
 
+    /// VERA's No Harvester Auto-Attack ([`GameOptions::no_harvester_auto_attack`]),
+    /// which a match plays only where it plays its room's options, as the
+    /// session's Harvester Truce reaches bit `0x800` only there
+    /// ([`ScenarioDescriptor::with_authored_special_flags`]); a campaign
+    /// never plays it.
+    pub const fn no_harvester_auto_attack(&self) -> bool {
+        self.rule_policy.uses_room_options() && self.game_options.no_harvester_auto_attack
+    }
+
+    /// Whether No Harvester Auto-Attack keeps automatic target picks (the
+    /// threat scan, the Hunter Seeker's pick, a team script's hijack search)
+    /// off an object of `category` and `ty`. VERA's own set, wider than the
+    /// truce's lists: a vehicle with `Harvester=yes` (the War Miner and
+    /// Chrono Miner) or `Enslaves=` (Yuri's Slave Miner, not its deployed
+    /// refinery) and an infantryman with `Slaved=yes`, freed or not.
+    pub fn no_harvester_auto_attack_spares(
+        &self,
+        category: crate::map::entities::EntityCategory,
+        ty: &crate::rules::object_type::ObjectType,
+    ) -> bool {
+        use crate::map::entities::EntityCategory;
+        self.no_harvester_auto_attack()
+            && match category {
+                EntityCategory::Unit => ty.harvester || ty.enslaves.is_some(),
+                EntityCategory::Infantry => ty.slaved,
+                _ => false,
+            }
+    }
+
+    /// VERA's Upgrade Crate Limit ([`GameOptions::upgrade_crate_limit`]):
+    /// `Some(n)` lets an object take each upgrade crate up to `n` times;
+    /// `None` plays gamemd's own arms, once. As No Harvester Auto-Attack, a
+    /// match plays it only where it plays its room's options. With Extra
+    /// Upgrade Crates on, every upgrade crate counts (at least once), since
+    /// the HP crate shares the Armor crate's multiplier.
+    pub const fn upgrade_crate_limit(&self) -> Option<u16> {
+        // A room's or save's value plays clamped, as the menu admits it.
+        let limit = crate::sim::game_options::admitted_upgrade_crate_limit(
+            self.game_options.upgrade_crate_limit as i64,
+        );
+        if !self.rule_policy.uses_room_options() {
+            None
+        } else if limit > 1 {
+            Some(limit)
+        } else if self.game_options.extra_upgrade_crates {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// VERA's Extra Upgrade Crates ([`GameOptions::extra_upgrade_crates`]),
+    /// played only where the match plays its room's options.
+    pub const fn extra_upgrade_crates(&self) -> bool {
+        self.rule_policy.uses_room_options() && self.game_options.extra_upgrade_crates
+    }
+
+    /// VERA's Computer Takeover ([`GameOptions::computer_takeover`]), played
+    /// only between people, where the match plays its room's options, and never
+    /// in a tournament game, whose result names who left.
+    pub fn computer_takeover(&self) -> bool {
+        self.rule_policy.uses_room_options()
+            && self.game_options.computer_takeover
+            && self.execution_topology().is_lockstep()
+            && !self.wol_tournament_game()
+    }
+
     pub const fn lighting(&self) -> &ScenarioLightingState {
         &self.lighting
     }
@@ -1206,10 +1197,10 @@ impl ScenarioSession {
     }
 
     /// `[Map] Size` width plus height past the original engine's 512 limit, so
-    /// only VERA's map extension reads it ([docs/map-format.md]). The session
+    /// only VERA's map extension reads it ([docs/en/map-format.md]). The session
     /// stores that sum as the canonical cell-array extent, not the raw axis.
     ///
-    /// [docs/map-format.md]: ../../docs/map-format.md
+    /// [docs/en/map-format.md]: ../../docs/en/map-format.md
     pub const fn map_exceeds_original_size(&self) -> bool {
         self.map_width > 512
     }
@@ -1224,6 +1215,18 @@ impl ScenarioSession {
 
     pub const fn game_options(&self) -> &GameOptions {
         &self.game_options
+    }
+
+    /// Skirmish and network players share the match's Fog of War choice.
+    /// Campaign maps keep their own discovery rules, including in replays.
+    pub fn uses_match_fog(&self) -> bool {
+        self.game_options.fog_of_war
+            && self.rule_policy.bootstrap().uses_multiplayer_rules()
+            && !self.rule_policy.uses_campaign_discovery()
+    }
+
+    pub fn uses_spy_sat_passes(&self, rules: &crate::rules::ruleset::RuleSet) -> bool {
+        rules.general.spy_sat_passes && self.uses_match_fog()
     }
 
     pub const fn fog_regrow_timer(&self) -> CdTimer {
@@ -1246,14 +1249,28 @@ impl ScenarioSession {
         self.binary_frame
     }
 
+    /// VERA: the frames the battle has run, [`Self::binary_frame`] less the
+    /// closed dropship loadout phase. What a map or a plan times from the
+    /// match's start counts these.
+    pub fn battle_frame(&self) -> u32 {
+        self.binary_frame
+            .saturating_sub(self.dropship_loadouts.phase_length())
+    }
+
     // ---- Operations ------------------------------------------------------
 
     /// The late frame commit (Main_Tick's tail): the wrapping native frame
-    /// advances after every phase observed frame N; host milliseconds are
-    /// diagnostic only.
-    pub(crate) fn commit_native_frame(&mut self, tick_ms: u32) {
-        self.total_sim_ms = self.total_sim_ms.saturating_add(u64::from(tick_ms));
+    /// advances after every phase observed frame N.
+    ///
+    /// The simulated clock follows that native frame. `host_tick_ms` is the
+    /// step the caller paced the frame at — 22 ms in the client, 66 ms in
+    /// headless tools, a relay's `1000 / FPS` online — and it does not set the
+    /// clock, so a client trace, a headless digest and a capture report the
+    /// same simulated time for the same frame count.
+    pub(crate) fn commit_native_frame(&mut self, _host_tick_ms: u32) {
         self.binary_frame = self.binary_frame.wrapping_add(1);
+        self.total_sim_ms = u64::from(self.binary_frame).saturating_mul(1000)
+            / u64::from(crate::util::fixed_math::RA2_LOGIC_FRAMES_PER_SECOND);
     }
 
     /// The Rust tick ordinal reaches the executed tick after the drain.
@@ -1284,6 +1301,18 @@ impl ScenarioSession {
         true
     }
 
+    /// Firestorm 2.0 LogicClass::AI 0x506edb..0x506f20: test the ice growth
+    /// timer against the native frame and, once it has expired, restart it
+    /// with `interval_frames` before the caller runs Grow.
+    pub(crate) fn poll_ice_growth(&mut self, interval_frames: i32) -> bool {
+        let frame = self.binary_frame as i32;
+        if !self.ice_growth_timer.unwrap_or_default().expired(frame) {
+            return false;
+        }
+        self.ice_growth_timer = Some(CdTimer::started(frame, interval_frames));
+        true
+    }
+
     /// LogicClass::AI55B228..55B278: restart before the shared GrowShroud
     /// body can raise discovery callbacks. Admission leaves disabled timers alone.
     pub(crate) fn poll_shroud_growth(&mut self, interval_frames: i32) -> bool {
@@ -1302,12 +1331,12 @@ impl ScenarioSession {
 
     /// A83D4C at House creation: the launch participant index0 or the
     /// campaign's Basic.Player. Never rebound from selection.
-    pub(crate) fn install_current_house(&mut self, owner: Option<InternedId>) {
+    pub fn install_current_house(&mut self, owner: Option<InternedId>) {
         self.view.current_house = owner;
     }
 
     /// Fresh Scenario identity; ownership/viewer changes do not rebind it.
-    pub(crate) fn install_scenario_side(&mut self, side: i32) {
+    pub fn install_scenario_side(&mut self, side: i32) {
         self.scenario_side = side;
     }
 
@@ -1441,8 +1470,38 @@ impl ScenarioSession {
     pub const fn game_mode(&self) -> ScenarioGameMode {
         self.game_mode
     }
+    /// GameMode 4's exact legacy gate for Make_Ally's live tail, kept at the
+    /// session boundary instead of a second raw-mode read in its caller.
+    pub(crate) const fn is_wol_game_mode(&self) -> bool {
+        matches!(self.game_mode, ScenarioGameMode::Wol)
+    }
     pub const fn execution_topology(&self) -> ExecutionTopology {
         self.game_mode.execution_topology()
+    }
+
+    /// One machine's skirmish against computer players. Only this session can
+    /// continue exactly from a checkpoint.
+    pub const fn is_offline_skirmish(&self) -> bool {
+        matches!(self.game_mode, ScenarioGameMode::Skirmish)
+    }
+
+    /// A local network room's match.
+    pub const fn is_lan_match(&self) -> bool {
+        matches!(self.game_mode, ScenarioGameMode::Lan)
+    }
+
+    /// A match between lobby seats, offline or over a network. Campaign
+    /// missions keep their triggers and teams outside an action recording.
+    pub const fn is_battle(&self) -> bool {
+        matches!(
+            self.game_mode,
+            ScenarioGameMode::Skirmish | ScenarioGameMode::Lan | ScenarioGameMode::Wol
+        )
+    }
+
+    /// A fullscreen trigger movie can suspend only the local campaign session.
+    pub(crate) const fn can_suspend_for_campaign_movie(&self) -> bool {
+        matches!(self.game_mode, ScenarioGameMode::Campaign)
     }
 
     /// The original campaign uses PlayerPtr discovery for local physics.
@@ -1453,7 +1512,7 @@ impl ScenarioSession {
 
     /// TeamClass::AI Script 22 (0x006E9583) can read Map580BC0's
     /// process-local view in the supported single-player modes.
-    pub(crate) const fn local_team_scout_view(&self) -> Option<&LocalViewIdentity> {
+    pub const fn local_team_scout_view(&self) -> Option<&LocalViewIdentity> {
         match self.game_mode {
             ScenarioGameMode::Campaign | ScenarioGameMode::Skirmish => Some(&self.view),
             _ => None,
@@ -1472,6 +1531,32 @@ impl ScenarioSession {
         self.rule_policy
     }
 
+    /// Keep campaign and extension orders on their authored rules.
+    pub(crate) fn stock_battle_orders(&self, rules: &crate::rules::ruleset::RuleSet) -> bool {
+        !self.uses_campaign_world()
+            && !rules.ares()
+            && !rules.ares_form()
+            && !rules.phobos()
+            && !rules.kratos()
+            && !rules.npatch()
+    }
+
+    /// Repeated orders can share a turn in very large corridor battles.
+    /// This decision reads only game state. Campaign scripts, modules
+    /// and extensions keep their authored timings.
+    pub fn can_stagger_orders(
+        &self,
+        rules: &crate::rules::ruleset::RuleSet,
+        modules: &crate::sim::ext_state::ExtModules,
+        objects: usize,
+    ) -> bool {
+        objects >= 32_768
+            && rules.general.astar_corridor
+            && self.rule_policy.allows_idle_object_sleep()
+            && modules.is_empty()
+            && self.stock_battle_orders(rules)
+    }
+
     /// Map House construction and campaign presentation survive a lockstep
     /// admission. A stock slot launch can independently use campaign rules.
     pub const fn uses_campaign_world(&self) -> bool {
@@ -1479,13 +1564,13 @@ impl ScenarioSession {
             || (self.multiplayer_mode_class.is_none()
                 && !self.rule_policy.bootstrap().uses_multiplayer_rules())
     }
-    pub(crate) const fn local_view_identity(&self) -> &LocalViewIdentity {
+    pub const fn local_view_identity(&self) -> &LocalViewIdentity {
         &self.view
     }
 
     /// A campaign recording clears the process view. Playback keeps the view
     /// supplied by the fresh loader while replacing the shared admission.
-    pub(super) fn with_replay_view(mut self, reconstructed: Option<&Self>) -> Self {
+    pub fn with_replay_view(mut self, reconstructed: Option<&Self>) -> Self {
         self.view = reconstructed.map_or_else(LocalViewIdentity::default, |session| session.view);
         self
     }
@@ -1499,7 +1584,7 @@ impl ScenarioSession {
         self.install_admission(mode, class, mode.stock_rule_policy(class));
     }
 
-    pub(crate) fn install_admission(
+    pub fn install_admission(
         &mut self,
         mode: ScenarioGameMode,
         class: Option<crate::skirmish_modes::MpModeClass>,
@@ -1518,15 +1603,20 @@ impl ScenarioSession {
         if !lockstep {
             self.network_max_ahead_frames = None;
             self.network_command_timing = None;
+            self.player_signs.clear();
             self.control_authority = ControlAuthority::default();
         }
     }
 
-    pub(crate) fn has_stock_rule_policy(&self) -> bool {
+    pub fn has_stock_rule_policy(&self) -> bool {
+        // Both generations of the Brutal commander and of bot seats can play
+        // a stock session.
         self.rule_policy
             == self
                 .game_mode
                 .stock_rule_policy(self.multiplayer_mode_class)
+                .with_vera_commander_player_rules(self.rule_policy.vera_commander_player_rules())
+                .with_bot_seat_player_economy(self.rule_policy.bot_seat_player_economy())
     }
 
     pub fn install_network_timing(&mut self, max_ahead_frames: i32) {
@@ -1552,12 +1642,30 @@ impl ScenarioSession {
             ahead as u16,
             houses,
         ));
+        self.player_signs.clear();
     }
 
     pub fn network_command_timing(
         &self,
     ) -> Option<&crate::sim::command_queue::NetworkCommandTiming> {
         self.network_command_timing.as_ref()
+    }
+
+    pub(crate) fn player_signs(&self) -> &BTreeMap<i8, Option<u32>> {
+        &self.player_signs
+    }
+
+    /// Every player still in the match counts as heard at `frame`.
+    pub(crate) fn start_player_signs(&mut self, frame: u32) {
+        let players = self
+            .network_command_timing
+            .iter()
+            .flat_map(|timing| timing.admitted_sources());
+        self.player_signs = players.map(|player| (player, Some(frame))).collect();
+    }
+
+    pub(crate) fn note_player_sign(&mut self, player: i8, sign: Option<u32>) {
+        self.player_signs.insert(player, sign);
     }
 
     /// EventClass::Add @0x00652230 (gamemd.exe instructions65223A..652258):
@@ -1575,7 +1683,7 @@ impl ScenarioSession {
             .wrapping_mul(rate)
     }
 
-    pub(crate) fn configure_sequenced_clock(&mut self, frames_per_second: u16) {
+    pub fn configure_sequenced_clock(&mut self, frames_per_second: u16) {
         let ahead = self.network_max_ahead_frames.expect("installed timing") as u16;
         let timing = self
             .network_command_timing
@@ -1593,7 +1701,7 @@ impl ScenarioSession {
         );
     }
 
-    pub(crate) fn install_shared_house_sources(
+    pub fn install_shared_house_sources(
         &mut self,
         source_houses: Vec<u8>,
         local_source: Option<i8>,
@@ -1637,7 +1745,7 @@ impl ScenarioSession {
 
     /// A save retains the admitted grants, but it cannot bypass the source
     /// roster and stable House-slot checks used by a fresh launch.
-    pub(crate) fn validate_restored_control_grants(
+    pub fn validate_restored_control_grants(
         &self,
         houses: &Houses,
     ) -> Result<(), ControlGrantError> {
@@ -1673,7 +1781,7 @@ impl ScenarioSession {
     fn control_grant_source_house(&self, houses: &Houses, source: i8) -> Option<usize> {
         let index = self.network_source_house(source)?;
         let house = houses.order().get(index)?;
-        (houses.get(house)?.is_human() && !self.observers.contains(house)).then_some(index)
+        (houses.get(house)?.is_player_seat() && !self.observers.contains(house)).then_some(index)
     }
 
     pub(crate) fn control_scope_for_source(
@@ -1706,11 +1814,11 @@ impl ScenarioSession {
         })
     }
 
-    pub(crate) fn admitted_control_source_count(&self) -> Option<usize> {
+    pub fn admitted_control_source_count(&self) -> Option<usize> {
         self.control_authority.admitted_source_count()
     }
 
-    pub(crate) fn control_grants(&self) -> &[ControlGrant] {
+    pub fn control_grants(&self) -> &[ControlGrant] {
         self.control_authority.grants()
     }
 
@@ -1753,7 +1861,7 @@ impl ScenarioSession {
     }
 
     /// This process's sender while players share Houses.
-    pub(crate) fn local_shared_house_source(&self) -> Option<i8> {
+    pub fn local_shared_house_source(&self) -> Option<i8> {
         self.view.shared_house_source
     }
 
@@ -1766,6 +1874,12 @@ impl ScenarioSession {
         self.view.watching = true;
     }
 
+    /// Whether this local session is watching a live match as a drop-in
+    /// spectator (either in Observer Mode or following a player's sidebar).
+    pub fn is_watching(&self) -> bool {
+        self.view.watching
+    }
+
     /// VERA watching: the watcher shows the observer's sidebar.
     pub fn watcher_observes(&self) -> bool {
         self.view.observer_sidebar
@@ -1776,12 +1890,47 @@ impl ScenarioSession {
         self.view.observer_sidebar = shown;
     }
 
+    /// Whether the app is showing this replay through its observer view.
+    pub fn replay_observer(&self) -> bool {
+        self.view.replay_observer
+    }
+
+    /// Whether the local view is an all-seeing observer view: live watch in
+    /// Observer Mode, replay in Observer Mode, or a seated multiplayer
+    /// observer house.
+    pub fn is_observer_view(&self) -> bool {
+        self.watcher_observes()
+            || self.replay_observer()
+            || self
+                .current_house()
+                .is_some_and(|house| self.is_observer_house(house))
+    }
+
+    /// The playing house the local view represents, or `None` while in any
+    /// observer view (`watcher_observes`, `replay_observer`, or a seated
+    /// observer house).
+    pub fn active_player_view_house(&self) -> Option<InternedId> {
+        (!self.watcher_observes() && !self.replay_observer())
+            .then(|| self.current_house())
+            .flatten()
+            .filter(|&house| !self.is_observer_house(house))
+    }
+
+    pub(crate) fn enter_replay_observer_view(&mut self) {
+        self.view.replay_observer = true;
+    }
+
+    pub(crate) fn leave_replay_observer_view(&mut self) {
+        self.view.replay_observer = false;
+    }
+
     /// Retire the existing admitted timing row at a shared EXIT/REMOVEPLAYER
     /// tail. Local transport loss alone must not change shared timing state.
     pub(crate) fn retire_network_command_source(&mut self, house: i8) {
         if let Some(timing) = self.network_command_timing.as_mut() {
             timing.retire_source(house);
         }
+        self.player_signs.remove(&house);
     }
 
     /// EventClass::Execute4C800C / 4C80B1. Transport validates source headers;
@@ -1825,7 +1974,7 @@ impl ScenarioSession {
         self.start_header
     }
 
-    pub(crate) fn install_start_header(
+    pub fn install_start_header(
         &mut self,
         header: crate::map::preview::ScenarioStartHeader,
     ) {
@@ -1845,7 +1994,7 @@ impl ScenarioSession {
     pub fn observer_houses(&self) -> &[InternedId] {
         &self.observers
     }
-    pub(crate) fn install_multiplayer_house_identity(
+    pub fn install_multiplayer_house_identity(
         &mut self,
         class: crate::skirmish_modes::MpModeClass,
         observers: Vec<InternedId>,
@@ -1856,7 +2005,13 @@ impl ScenarioSession {
             let use_stock = self.has_stock_rule_policy();
             self.multiplayer_mode_class = Some(class);
             if use_stock {
-                self.rule_policy = self.game_mode.stock_rule_policy(Some(class));
+                self.rule_policy = self
+                    .game_mode
+                    .stock_rule_policy(Some(class))
+                    .with_vera_commander_player_rules(
+                        self.rule_policy.vera_commander_player_rules(),
+                    )
+                    .with_bot_seat_player_economy(self.rule_policy.bot_seat_player_economy());
             }
         }
         self.observers = observers;
@@ -1872,18 +2027,56 @@ impl ScenarioSession {
                 (index < crate::map::waypoints::WAYPOINT_SLOT_COUNT)
                     .then_some((index, (waypoint.rx as i16, waypoint.ry as i16)))
             }));
+        self.waypoint_cells = std::sync::OnceLock::new();
+    }
+
+    /// The lowest defined waypoint ([`Self::waypoint_is_valid`]) on `cell`,
+    /// from an index of the waypoint table built on first use, so a read
+    /// costs one lookup however many waypoint slots there are.
+    pub fn waypoint_at(&self, cell: (i16, i16)) -> Option<u32> {
+        self.waypoint_cells
+            .get_or_init(|| {
+                let mut cells = BTreeMap::new();
+                for (&index, &at) in self
+                    .waypoints
+                    .range(..crate::map::waypoints::WAYPOINT_SLOT_COUNT)
+                {
+                    if at != (0, 0) {
+                        cells.entry(at).or_insert(index);
+                    }
+                }
+                cells
+            })
+            .get(&cell)
+            .copied()
+    }
+
+    /// The waypoint number of a stock action's plain cell, past every slot a
+    /// map can hold ([`Self::set_action_cell`]).
+    pub(crate) const ACTION_CELL_WAYPOINT: i32 = i32::MAX;
+
+    /// Lets [`Self::ACTION_CELL_WAYPOINT`] name `cell` for one stock action
+    /// and answers the cell it named before, which the caller puts back.
+    pub(crate) fn set_action_cell(&mut self, cell: Option<(i16, i16)>) -> Option<(i16, i16)> {
+        std::mem::replace(&mut self.action_cell, cell)
     }
 
     /// Scenario::GetWaypointCoords68BCC0 copies the packed signed words. An
     /// unset slot inside VERA's waypoint allocation is `(0, 0)`.
     pub fn waypoint_cell(&self, index: i32) -> Option<(i16, i16)> {
+        if index == Self::ACTION_CELL_WAYPOINT {
+            return self.action_cell;
+        }
         let index = crate::map::waypoints::waypoint_slot(index)?;
         Some(self.waypoints.get(&index).copied().unwrap_or((0, 0)))
     }
 
     /// Scenario IsWaypointValid68BD80: a bounded slot whose packed pair is
     /// different from the initialized empty cell B05458=(0,0).
-    pub(crate) fn waypoint_is_valid(&self, index: i32) -> bool {
+    pub fn waypoint_is_valid(&self, index: i32) -> bool {
+        if index == Self::ACTION_CELL_WAYPOINT {
+            return self.action_cell.is_some_and(|cell| cell != (0, 0));
+        }
         crate::map::waypoints::waypoint_is_defined(index, |index| {
             self.waypoints.get(&index).copied()
         })
@@ -1930,11 +2123,11 @@ impl ScenarioSession {
         self.game_mode == ScenarioGameMode::Wol && self.wol_tournament != 0
     }
 
-    pub(crate) const fn wol_tournament(&self) -> i32 {
+    pub const fn wol_tournament(&self) -> i32 {
         self.wol_tournament
     }
 
-    pub(crate) fn wol_squad_lists(&self) -> &[Vec<String>; 2] {
+    pub fn wol_squad_lists(&self) -> &[Vec<String>; 2] {
         &self.wol_squad_lists
     }
 
@@ -1967,7 +2160,7 @@ impl ScenarioSession {
         self.input_locked = locked;
     }
 
-    pub(crate) fn chrono_screen(
+    pub fn chrono_screen(
         &self,
     ) -> &crate::sim::superweapon::chrono_screen::ChronoScreenState {
         &self.chrono_screen
@@ -2012,7 +2205,7 @@ impl ScenarioSession {
         self.started = false;
     }
 
-    pub(super) fn initialize_campaign_startup(
+    pub fn initialize_campaign_startup(
         &mut self,
         difficulty: i32,
         mission_counter: i32,
@@ -2101,7 +2294,7 @@ impl ScenarioSession {
         self.view.current_house
     }
 
-    pub(crate) const fn outcome_request(
+    pub const fn outcome_request(
         &self,
     ) -> Option<crate::sim::house_state::HouseOutcomeKind> {
         use crate::sim::house_state::HouseOutcomeKind;
@@ -2161,11 +2354,16 @@ impl ScenarioSession {
             b"network-command-timing-v1".hash(hasher);
             timing.hash(hasher);
         }
+        // Only in a match whose players say that they are here.
+        if !s.player_signs.is_empty() {
+            b"scenario-player-signs-v1".hash(hasher);
+            s.player_signs.hash(hasher);
+        }
         s.start_header.hash(hasher);
         // observer_houses, like current_house, selects process-local presentation
         // and accepted outcome, and skips the observer's terminal score draw
         // (every peer holds the same node data, and the RNG state is hashed).
-        // VERA's network_ai_alone also asks it of every House for the shared
+        // VERA's only_ai_play also asks it of every House for the shared
         // MPlayer_Defeated and Computer_Paranoid decisions; every peer holds
         // the same list, built from the room's roster.
         // It is saved and reference-validated, not shared CRC input.
@@ -2184,6 +2382,12 @@ impl ScenarioSession {
         if s.input_locked {
             b"scenario-input-lock-v1".hash(hasher);
         }
+        // ScenarioClass::Compute_CRC folds StartingDropships; VERA folds the
+        // whole loadout owner, and only while a map turns it on.
+        if s.dropship_loadouts.enabled() {
+            b"scenario-dropship-loadouts-v1".hash(hasher);
+            s.dropship_loadouts.hash(hasher);
+        }
         if s.chrono_screen.active() {
             b"scenario-chrono-screen-v1".hash(hasher);
             s.chrono_screen.hash(hasher);
@@ -2199,6 +2403,10 @@ impl ScenarioSession {
         if s.fog_regrow_timer != initial_map_regrowth_timer() {
             b"scenario-fog-regrow-timer-v1".hash(hasher);
             s.fog_regrow_timer.hash(hasher);
+        }
+        if let Some(timer) = s.ice_growth_timer {
+            b"scenario-ice-growth-timer-v1".hash(hasher);
+            timer.hash(hasher);
         }
         let (money, cap) = s.campaign_money_policy();
         if money != crate::util::native_x87::NativeF64Bits::POSITIVE_ZERO || cap != 0 {
@@ -2356,6 +2564,21 @@ impl ScenarioSession {
         opts.game_speed.hash(hasher);
         opts.ai_difficulty.hash(hasher);
         opts.ai_players.hash(hasher);
+        // VERA's own option, folded only while on, so a match without it
+        // hashes as it did before the option.
+        if opts.no_harvester_auto_attack {
+            b"no-harvester-auto-attack-v1".hash(hasher);
+        }
+        if opts.upgrade_crate_limit != 0 {
+            b"upgrade-crate-limit-v1".hash(hasher);
+            opts.upgrade_crate_limit.hash(hasher);
+        }
+        if opts.extra_upgrade_crates {
+            b"extra-upgrade-crates-v1".hash(hasher);
+        }
+        if opts.computer_takeover {
+            b"computer-takeover-v1".hash(hasher);
+        }
     }
 
     /// Scenario+34B4 (`[Basic] IgnoreGlobalAITriggers=`): the computer's
@@ -2384,9 +2607,22 @@ impl ScenarioSession {
             map_value.unwrap_or(tiberium_death_to_visceroid_default());
     }
 
-    /// Retained native Scenario+34A8; not a claim of an active ice grower.
+    /// Scenario+34A8, which the Firestorm ice chain's Grow and Solidify read.
     pub const fn ice_growth_enabled(&self) -> bool {
         self.ice_growth != 0
+    }
+
+    /// Weak patches belong to the map. Its size and first start survive
+    /// player loads even when the process replaces the random seed.
+    pub fn ice_layout_seed(&self) -> u32 {
+        let size = (u32::from(self.map_width) << 16) | u32::from(self.map_height);
+        let (x, y) = self
+            .mp_start_waypoints
+            .values()
+            .next()
+            .copied()
+            .unwrap_or_default();
+        size.rotate_left(7) ^ (u32::from(x) << 16) ^ u32::from(y)
     }
 
     /// Execute97@6DD8EE and its shared6E3B20 entry: ignore all operands.
@@ -2405,8 +2641,31 @@ impl ScenarioSession {
     }
 
     /// Execute87@6DDBD5 and6E0290: no clamp or truth normalization.
-    pub(crate) fn set_ice_growth(&mut self, value: i32) {
+    pub fn set_ice_growth(&mut self, value: i32) {
         self.ice_growth = value as u8;
+    }
+
+    /// The dropship loadout owner ([`crate::sim::dropship_loadout`]).
+    pub fn dropship_loadouts(&self) -> &crate::sim::dropship_loadout::DropshipLoadouts {
+        &self.dropship_loadouts
+    }
+
+    pub(crate) fn dropship_loadouts_mut(
+        &mut self,
+    ) -> &mut crate::sim::dropship_loadout::DropshipLoadouts {
+        &mut self.dropship_loadouts
+    }
+
+    /// `Read_INI_Basic`'s dropship keys (`0x0068A2AD..0x0068A6C8`) for a
+    /// freshly read scenario.
+    pub(crate) fn read_map_dropship_loadouts(
+        &mut self,
+        basic: &crate::map::basic::BasicSection,
+        rules: &crate::rules::ruleset::RuleSet,
+        house_types: &[(InternedId, &str)],
+    ) {
+        self.dropship_loadouts =
+            crate::sim::dropship_loadout::DropshipLoadouts::from_basic(basic, rules, house_types);
     }
 
     /// Destination Basic policy, retained with the scenario across save/load.
@@ -2432,6 +2691,7 @@ impl ScenarioSession {
             observers: Vec::new(),
             network_max_ahead_frames: None,
             network_command_timing: None,
+            player_signs: BTreeMap::new(),
             shared_house_sources: Vec::new(),
             control_authority: ControlAuthority::default(),
             view: LocalViewIdentity::default(),
@@ -2457,6 +2717,7 @@ impl ScenarioSession {
             tiberium_spreads_flag: desc.tiberium_spreads_flag,
             harvester_immune: desc.harvester_immune,
             computer_slot_has_team: false,
+            dropship_loadouts: Default::default(),
             wol_tournament: 0,
             wol_squad_lists: Default::default(),
             fixed_alliance: false,
@@ -2466,6 +2727,8 @@ impl ScenarioSession {
             map_height: desc.map_height,
             mp_start_waypoints: desc.mp_start_waypoints.clone(),
             waypoints: BTreeMap::new(),
+            waypoint_cells: std::sync::OnceLock::new(),
+            action_cell: None,
             start_slot_houses: BTreeMap::new(),
             victory_requested: false,
             defeat_requested: false,
@@ -2473,6 +2736,7 @@ impl ScenarioSession {
             game_options: GameOptions::default(),
             shroud_growth_timer: initial_map_regrowth_timer(),
             fog_regrow_timer: initial_map_regrowth_timer(),
+            ice_growth_timer: None,
             tick: 0,
             total_sim_ms: 0,
             binary_frame: 0,
@@ -2485,70 +2749,6 @@ mod tests {
     use super::*;
     use crate::sim::world::Simulation;
 
-    fn shared_source_grant_fixture() -> (Simulation, InternedId) {
-        use crate::sim::control_authority::ControlGrantLevel;
-        use crate::sim::house_state::HouseState;
-
-        let mut sim = Simulation::new();
-        for (index, name, human) in [
-            (0, "Primary", true),
-            (1, "Alternate", true),
-            (2, "AI", false),
-        ] {
-            let owner = sim.intern(name);
-            sim.houses
-                .register(HouseState::new(owner, index, None, human, 0, 1));
-        }
-        sim.install_session_mode(ScenarioGameMode::Lan);
-        sim.session
-            .install_shared_house_sources(vec![0, 0], Some(0));
-        sim.install_control_grants(vec![ControlGrant {
-            source: 1,
-            house: 2,
-            level: ControlGrantLevel::FullControl,
-        }])
-        .unwrap();
-        let target = sim.interner.get("AI").unwrap();
-        (sim, target)
-    }
-
-    #[test]
-    fn switching_off_lockstep_clears_the_admitted_grants() {
-        let (mut sim, target) = shared_source_grant_fixture();
-        assert_eq!(
-            sim.control_scope_for_source(1, target),
-            ControlScope::FullControl
-        );
-
-        sim.install_session_mode(ScenarioGameMode::Skirmish);
-
-        assert!(!sim.session.has_custom_control_grants());
-        assert_eq!(sim.control_scope_for_source(1, target), ControlScope::None);
-        sim.session
-            .validate_restored_control_grants(&sim.houses)
-            .unwrap();
-    }
-
-    #[test]
-    fn admitted_grants_keep_the_source_roster_but_allow_local_view_changes() {
-        let (mut sim, target) = shared_source_grant_fixture();
-        let hash = sim.state_hash();
-
-        sim.session
-            .install_shared_house_sources(vec![0, 1], Some(1));
-        assert_eq!(sim.session.network_source_house(1), Some(0));
-        assert_eq!(sim.session.local_shared_house_source(), Some(0));
-        assert_eq!(
-            sim.control_scope_for_source(1, target),
-            ControlScope::FullControl
-        );
-
-        sim.session
-            .install_shared_house_sources(vec![0, 0], Some(1));
-        assert_eq!(sim.session.local_shared_house_source(), Some(1));
-        assert_eq!(sim.state_hash(), hash);
-    }
-
     #[test]
     fn custom_authority_hash_distinguishes_the_admitted_source_roster_width() {
         use crate::sim::control_authority::ControlGrantLevel;
@@ -2557,9 +2757,16 @@ mod tests {
         let mut narrow = Simulation::new();
         for (index, (name, human)) in [("Player", true), ("Third", false)].into_iter().enumerate() {
             let id = narrow.intern(name);
-            narrow.register_house(HouseState::new(id, index as u8, None, human, 0, 1));
+            crate::sim::world::register_house(
+                &mut narrow.houses,
+                HouseState::new(id, index as u8, None, human, 0, 1),
+            );
         }
-        narrow.install_session_mode(ScenarioGameMode::Lan);
+        crate::sim::world::install_session_mode(
+            &mut narrow.session,
+            &mut narrow.mapgen_rng,
+            ScenarioGameMode::Lan,
+        );
         let added = narrow.intern("Additional");
         let mut wide = narrow.clone();
         let late_house = HouseState::new(added, 2, None, true, 0, 1);
@@ -2569,8 +2776,8 @@ mod tests {
             level: ControlGrantLevel::FullControl,
         };
         narrow.install_control_grants(vec![grant]).unwrap();
-        narrow.register_house(late_house.clone());
-        wide.register_house(late_house);
+        crate::sim::world::register_house(&mut narrow.houses, late_house.clone());
+        crate::sim::world::register_house(&mut wide.houses, late_house);
         wide.install_control_grants(vec![grant]).unwrap();
 
         assert_eq!(
@@ -2599,17 +2806,28 @@ mod tests {
             .enumerate()
         {
             let id = sim.intern(name);
-            sim.register_house(HouseState::new(id, index as u8, None, human, 0, 1));
+            crate::sim::world::register_house(
+                &mut sim.houses,
+                HouseState::new(id, index as u8, None, human, 0, 1),
+            );
         }
-        sim.install_session_mode(ScenarioGameMode::Lan);
-        sim.install_network_timing(10);
+        crate::sim::world::install_session_mode(
+            &mut sim.session,
+            &mut sim.mapgen_rng,
+            ScenarioGameMode::Lan,
+        );
+        crate::sim::world::install_network_timing(&mut sim.session, 10);
         sim.network_command_queues()
             .install_timing(0, std::num::NonZeroU8::MIN, [0, 1]);
-        sim.install_control_grants(vec![ControlGrant {
-            source: 0,
-            house: 2,
-            level: ControlGrantLevel::FullControl,
-        }])
+        crate::sim::world::install_control_grants(
+            &mut sim.session,
+            &sim.houses,
+            vec![ControlGrant {
+                source: 0,
+                house: 2,
+                level: ControlGrantLevel::FullControl,
+            }],
+        )
         .unwrap();
         let mut serialized = serde_json::to_value(&sim.session).unwrap();
         serialized["control_authority"]["delegated"]["source_count"] = 1.into();
@@ -2724,161 +2942,6 @@ mod tests {
             assert_eq!(sim.state_hash(), hash);
             assert_eq!(sim.session.campaign_mission_counter(), None);
         }
-    }
-
-    #[test]
-    fn cncnet_campaign_options_enter_the_session_owner_and_survive_persistence() {
-        let mut sim = Simulation::from_descriptor(&ScenarioDescriptor::default());
-        let options = GameOptions {
-            game_speed: 5,
-            build_off_ally: false,
-            ..Default::default()
-        };
-        sim.session
-            .initialize_campaign_startup(
-                1,
-                1,
-                Some(&options),
-                0,
-                crate::sim::campaign_carry_over::CampaignCarryOver::CLEARED,
-                None,
-            )
-            .unwrap();
-        assert_eq!(sim.projected_in_game_options_speed(), Some(5));
-        assert!(!sim.session.game_options.build_off_ally);
-        let hash = sim.state_hash();
-        let encoded = serde_json::to_vec(&sim.session).unwrap();
-        sim.session = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(sim.state_hash(), hash);
-        assert_eq!(sim.projected_in_game_options_speed(), Some(5));
-        let other = GameOptions {
-            game_speed: 2,
-            ..Default::default()
-        };
-        assert!(
-            sim.session
-                .initialize_campaign_startup(
-                    1,
-                    1,
-                    Some(&other),
-                    0,
-                    crate::sim::campaign_carry_over::CampaignCarryOver::CLEARED,
-                    None,
-                )
-                .is_err()
-        );
-        assert_eq!(
-            sim.state_hash(),
-            hash,
-            "failed admission must not overwrite live options"
-        );
-    }
-
-    #[test]
-    fn campaign_startup_resets_fog_and_reads_the_authored_special_flag() {
-        let options = GameOptions {
-            game_speed: 5,
-            fog_of_war: true,
-            ..Default::default()
-        };
-        for (body, expected) in [("", false), ("FogOfWar=yes", true)] {
-            let mut sim = Simulation::from_descriptor(&ScenarioDescriptor::default());
-            let map =
-                crate::rules::ini_parser::IniFile::from_str(&format!("[SpecialFlags]\n{body}"));
-            let flags = crate::map::basic::parse_special_flags_section(&map);
-            sim.session
-                .initialize_campaign_startup(
-                    1,
-                    1,
-                    Some(&options),
-                    0,
-                    crate::sim::campaign_carry_over::CampaignCarryOver::CLEARED,
-                    flags.fog_of_war,
-                )
-                .unwrap();
-            assert_eq!(sim.session.game_options().fog_of_war, expected);
-            assert_eq!(sim.session.game_options().game_speed, 5);
-        }
-    }
-
-    #[test]
-    fn house_classification_cannot_read_local_player_control_in_lockstep() {
-        let mut session = ScenarioSession::from_descriptor(&ScenarioDescriptor::default());
-        let mode = ScenarioGameMode::Skirmish;
-        let policy = mode
-            .stock_rule_policy(None)
-            .with_counts_player_control_as_human(true);
-        session.install_admission(mode, None, policy);
-        assert!(session.rule_policy().counts_player_control_as_human());
-
-        session.install_admission(ScenarioGameMode::Lan, None, policy);
-        assert!(!session.rule_policy().counts_player_control_as_human());
-    }
-
-    #[test]
-    fn campaign_bootstrap_ignores_multiplayer_class_and_projects_lockstep_player_control() {
-        let cooperative = Some(crate::skirmish_modes::MpModeClass::Cooperative);
-        let profile = BootstrapRuleProfile::Campaign;
-        assert_eq!(
-            ScenarioGameMode::Campaign.stock_rule_policy_for_bootstrap(profile, cooperative),
-            RulePolicy::stock_campaign()
-        );
-        for mode in [ScenarioGameMode::Lan, ScenarioGameMode::Wol] {
-            let rules = mode.stock_rule_policy_for_bootstrap(profile, cooperative);
-            assert_eq!(
-                rules,
-                RulePolicy::stock_campaign()
-                    .with_allows_ownerless_terrain_logic(false)
-                    .with_counts_player_control_as_human(false)
-            );
-        }
-    }
-
-    #[test]
-    fn from_descriptor_equals_with_seed_widened() {
-        let mut a = Simulation::from_descriptor(&ScenarioDescriptor {
-            seed: 0xDEAD_BEEF,
-            ..Default::default()
-        });
-        let b = Simulation::with_seed(0xDEAD_BEEF);
-        assert_eq!(a.session.seed, 0xDEAD_BEEF_u64);
-        assert_eq!(a.scenario_rng.state(), b.scenario_rng.state());
-        assert_eq!(a.main_rng.state(), b.main_rng.state());
-        assert_eq!(a.mapgen_rng.state(), b.mapgen_rng.state());
-        // A production descriptor awaits its native Full_Init prefix; the
-        // test/dev constructor explicitly supplies a synthetic cursor. That
-        // authoritative difference must remain hashed. Compare the remaining
-        // constructor state only after declaring the same fixture boundary.
-        assert!(a.native_unique_ids.is_none());
-        assert_eq!(b.native_unique_ids.as_ref().unwrap().current_raw(), 0);
-        assert_ne!(a.state_hash(), b.state_hash());
-        a.native_unique_ids =
-            Some(crate::sim::native_identity::NativeUniqueIdCursor::for_synthetic_simulation());
-        assert_eq!(a.state_hash(), b.state_hash());
-    }
-
-    #[test]
-    fn gsi_04_20_lighting_defaults_and_due_rungs_clamp_both_directions() {
-        let mut lighting = ScenarioLightingState::default();
-        assert_eq!(lighting.normal, ScenarioLightProfileUnits::normal_default());
-        assert_eq!(lighting.ion, ScenarioLightProfileUnits::ion_default());
-        assert_eq!(lighting.transition_timer, CdTimer::started(0, 0));
-
-        lighting.select(ScenarioLightingProfile::Ion);
-        assert!(lighting.advance_transition_if_due(0, true, 180, 20));
-        assert_eq!(lighting.current_ambient, 87);
-        assert_eq!(lighting.transition_timer, CdTimer::started(0, 180));
-
-        lighting.select(ScenarioLightingProfile::Normal);
-        assert!(!lighting.advance_transition_if_due(179, true, 180, 20));
-        assert_eq!(lighting.current_ambient, 87);
-        assert!(lighting.advance_transition_if_due(180, true, 180, 20));
-        assert_eq!(lighting.current_ambient, 100);
-
-        lighting.select(ScenarioLightingProfile::Ion);
-        assert!(!lighting.advance_transition_if_due(360, false, 180, 20));
-        assert_eq!(lighting.current_ambient, 100);
-        assert_eq!(lighting.transition_timer, CdTimer::started(180, 180));
     }
 
     #[test]
@@ -3018,44 +3081,6 @@ mod tests {
         assert_eq!(hash(rooted), hash("spawnmap.ini"));
     }
 
-    #[test]
-    fn scenario_identity_is_sim_resident() {
-        let desc = ScenarioDescriptor {
-            seed: 9,
-            map_name: "tournamentb.map".into(),
-            pixel_conversion_bounds: crate::util::pixel_conversion::PixelConversionBounds {
-                width: 640,
-                height: 480,
-            },
-            theater: "SNOW".into(),
-            map_width: 100,
-            map_height: 100,
-            mp_start_waypoints: [(0u32, (10u16, 12u16)), (1, (88, 90))]
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        };
-        let mut sim = Simulation::from_descriptor(&desc);
-        // Native in-scenario load restarts Scenario RNG from Seed0; isolate
-        // descriptor persistence on that same post-load cursor.
-        sim.scenario_rng = crate::sim::rng::SimRng::new(0);
-        let bytes = crate::sim::snapshot::GameSnapshot::save(&sim, 1, 2, "tournamentb.map", 0);
-        let restored = crate::sim::snapshot::GameSnapshot::load(&bytes)
-            .expect("snapshot load")
-            .sim;
-        assert_eq!(restored.session.map_name, "tournamentb.map");
-        assert_eq!(restored.session.theater, "SNOW");
-        assert_eq!(
-            restored.session.pixel_conversion_bounds,
-            desc.pixel_conversion_bounds
-        );
-        assert_eq!(
-            restored.session.mp_start_waypoints,
-            sim.session.mp_start_waypoints
-        );
-        assert_eq!(restored.state_hash(), sim.state_hash());
-    }
-
     /// AT-6: the MP start-waypoint table is hashed lockstep state — a one-cell
     /// difference diverges the desync detector — and round-trips save/load.
     #[test]
@@ -3110,7 +3135,7 @@ mod tests {
         let mut json = serde_json::to_value(&sim.session).unwrap();
         json.as_object_mut().unwrap().remove("free_radar");
         assert!(serde_json::from_value::<ScenarioSession>(json).is_err());
-        let header = crate::sim::replay::NativeReplayHeader::new(0, "radar.map");
+        let header = vera20k_sim_world::sim::replay::NativeReplayHeader::new(0, "radar.map");
         assert!(
             !ScenarioDescriptor::from_native_replay_header(&header).free_radar,
             "recording header does not contain this map field"
@@ -3119,7 +3144,7 @@ mod tests {
 
     #[test]
     fn gsi_04_10_replay_scenario_no_damage_roundtrips_and_changes_hash() {
-        let mut header = crate::sim::replay::NativeReplayHeader::new(0x1234_5678, "inert.map");
+        let mut header = vera20k_sim_world::sim::replay::NativeReplayHeader::new(0x1234_5678, "inert.map");
         header.special_flags = 0x20;
         let descriptor = ScenarioDescriptor::from_native_replay_header(&header);
         assert!(descriptor.no_damage);
@@ -3150,7 +3175,7 @@ mod tests {
     /// lockstep-visible, and survive a snapshot.
     #[test]
     fn gsi_09_04_tiberium_flag_bits_roundtrip_and_change_hash() {
-        let mut header = crate::sim::replay::NativeReplayHeader::new(0x1234_5678, "skirmish.map");
+        let mut header = vera20k_sim_world::sim::replay::NativeReplayHeader::new(0x1234_5678, "skirmish.map");
         header.special_flags = 0xC0;
         let descriptor = ScenarioDescriptor::from_native_replay_header(&header);
         assert!(descriptor.tiberium_grows_flag);
@@ -3188,7 +3213,7 @@ mod tests {
     /// with the field defaulting clear like an older snapshot's absent word.
     #[test]
     fn scenario_harvester_immune_bit_roundtrips_and_changes_hash() {
-        let mut header = crate::sim::replay::NativeReplayHeader::new(0x1234_5678, "truce.map");
+        let mut header = vera20k_sim_world::sim::replay::NativeReplayHeader::new(0x1234_5678, "truce.map");
         header.special_flags = 0x800;
         let descriptor = ScenarioDescriptor::from_native_replay_header(&header);
         assert!(descriptor.harvester_immune);
@@ -3215,20 +3240,7 @@ mod tests {
         json.as_object_mut().unwrap().remove("harvester_immune");
         assert!(serde_json::from_value::<ScenarioSession>(json).is_err());
     }
-
-    /// `[Map] Size` width plus height exactly 512 is still readable by the
-    /// original; the session stores that sum as the canonical extent, so only
-    /// one past it turns the map VERA-only.
-    #[test]
-    fn map_exceeds_original_size_holds_the_512_sum_boundary() {
-        let mut sim = Simulation::new();
-        sim.session.set_map_width_for_test(512);
-        sim.session.set_map_height_for_test(512);
-        assert!(!sim.session.map_exceeds_original_size());
-        sim.session.set_map_width_for_test(513);
-        sim.session.set_map_height_for_test(513);
-        assert!(sim.session.map_exceeds_original_size());
-    }
 }
 
 mod pause;
+pub use pause::ScenarioPauseChange;

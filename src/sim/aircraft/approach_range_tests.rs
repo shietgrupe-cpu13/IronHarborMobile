@@ -9,6 +9,8 @@ use crate::sim::intern::test_interner;
 use crate::sim::movement::locomotor::LocomotorState;
 use crate::sim::snapshot::GameSnapshot;
 use crate::sim::world::Simulation;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::set_next_stable_object_id_for_test;
 use crate::util::fixed_math::SimFixed;
 use serde_json::Value;
 
@@ -62,10 +64,6 @@ fn fixture(row: &Value) -> (Simulation, RuleSet) {
         .veterancy
         .set_rank_for_test((case["veterancy"].as_u64().unwrap_or(0) * 100) as u16);
     source.install_ammo_for_test(Some(TechnoAmmo::new(2)));
-    source.mission.set_current_for_test(
-        crate::sim::mission::MissionId::from_known(crate::sim::mission::MissionType::Attack),
-        3,
-    );
     source.locomotor = Some(LocomotorState::from_object_type(
         rules.object("ORCA").unwrap(),
         0,
@@ -106,21 +104,35 @@ fn fixture(row: &Value) -> (Simulation, RuleSet) {
             TargetKind::Entity(2)
         }
     };
-    source.attack_target.set_for_test(Some(match target {
-        TargetKind::Entity(id) => TargetKind::Entity(id),
-        TargetKind::Cell(x, y) => TargetKind::Cell(x, y),
-    }));
+    let source_id = source.stable_id();
     sim.substrate.entities.insert(source);
+    sim.substrate
+        .entities
+        .mission_mut_for_test(source_id)
+        .unwrap()
+        .set_current_for_test(
+            crate::sim::mission::MissionId::from_known(crate::sim::mission::MissionType::Attack),
+            3,
+        );
+    sim.substrate
+        .entities
+        .attack_target_mut_for_test(source_id)
+        .unwrap()
+        .set_for_test(Some(match target {
+            TargetKind::Entity(id) => TargetKind::Entity(id),
+            TargetKind::Cell(x, y) => TargetKind::Cell(x, y),
+        }));
     sim.interner = test_interner();
-    sim.set_next_stable_object_id_for_test(3);
+    set_next_stable_object_id_for_test(&mut sim.substrate.next_stable_object_id, 3);
     sim.set_logic_order_for_test(vec![1]);
     (sim, rules)
 }
 
 fn assert_native_in_range_result(sim: &Simulation, row: &Value) {
     let aircraft = sim.substrate.entities.get(1).unwrap();
+    let mission = sim.substrate.entities.mission(1).unwrap();
     assert!(row["in_range"].as_bool().unwrap());
-    let Some(sub_state) = crate::sim::aircraft::attack_state(aircraft) else {
+    let Some(sub_state) = crate::sim::aircraft::attack_state(aircraft, mission) else {
         panic!("unexpected mission for {row}");
     };
     assert_eq!(sub_state, 4, "{row}");
@@ -137,15 +149,23 @@ fn assert_native_in_range_result(sim: &Simulation, row: &Value) {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn selected_strafe_range_branch_matches_native_and_dispatches_when_in_range() {
     let rows = native_rows();
     assert_eq!(rows.len(), 235);
     for row in rows {
         let (mut sim, rules) = fixture(&row);
         let aircraft = sim.substrate.entities.get(1).unwrap();
-        let target = aircraft.attack_target.target().unwrap();
-        let distance =
-            crate::sim::combat::object_distance_to(aircraft.stable_id(), &target, &sim).unwrap();
+        let target = sim.substrate.entities.attack_target_of(1).unwrap();
+        let distance = crate::sim::combat::object_distance_to(
+            aircraft.stable_id(),
+            &target,
+            &sim.substrate.entities,
+            &sim.terrain_objects,
+            &sim.projectiles,
+            sim.map.resolved_terrain.as_ref(),
+        )
+        .unwrap();
         assert_eq!(distance, row["distance"].as_i64().unwrap() as i32, "{row}");
         let weapon = crate::sim::combat::combat_weapon::primary_for_tier(
             rules.object("ORCA").unwrap(),
@@ -165,7 +185,12 @@ fn selected_strafe_range_branch_matches_native_and_dispatches_when_in_range() {
         // This older native corpus stops before the out-of-range setter.
         // Complete state3 effects are compared in aircraft_approach_tests.
         if row["in_range"].as_bool().unwrap() {
-            crate::sim::aircraft::tick_aircraft_missions(&mut sim, &rules);
+            crate::sim::aircraft::dispatch_mission(
+                &mut sim,
+                1,
+                &rules,
+                &mut crate::sim::world::ObjectAiCtx::default(),
+            );
             assert_native_in_range_result(&sim, &row);
         }
     }
@@ -185,8 +210,18 @@ fn pending_approach_range_decision_survives_save_restore() {
         let mut restored = GameSnapshot::load(&saved).unwrap().sim;
         restored.restore_after_snapshot_load().unwrap();
         assert_eq!(sim.state_hash(), restored.state_hash());
-        crate::sim::aircraft::tick_aircraft_missions(&mut sim, &rules);
-        crate::sim::aircraft::tick_aircraft_missions(&mut restored, &rules);
+        crate::sim::aircraft::dispatch_mission(
+            &mut sim,
+            1,
+            &rules,
+            &mut crate::sim::world::ObjectAiCtx::default(),
+        );
+        crate::sim::aircraft::dispatch_mission(
+            &mut restored,
+            1,
+            &rules,
+            &mut crate::sim::world::ObjectAiCtx::default(),
+        );
         assert_native_in_range_result(&restored, &row);
         assert_eq!(sim.state_hash(), restored.state_hash());
     }

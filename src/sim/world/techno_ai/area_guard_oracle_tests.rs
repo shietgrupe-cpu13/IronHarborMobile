@@ -11,6 +11,10 @@ use crate::sim::command::{
     Command, CommandRecord, MegaMissionOrder, MegaMissionRecord, MegaMissionTarget,
 };
 use crate::sim::snapshot::GameSnapshot;
+use crate::sim::world::command_schedule::pending_command_snapshot;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::command_schedule::take_frame_commands_for_test;
+use crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map;
 
 fn corpus() -> &'static Value {
     crate::test_fixture::json("tools/input_oracle/area_guard.json")
@@ -58,7 +62,7 @@ fn fixture(row: &Value, state: &Value, rules: &RuleSet) -> SuppliedFootFixture {
     install_recorded_cell_coordinates(&mut f);
     // Extend the shared fixture only with independent, pre-case Cell input
     // observations. A destination result never supplies its own height input.
-    let mut terrain = f.sim.resolved_terrain.as_ref().unwrap().clone();
+    let mut terrain = f.sim.map.resolved_terrain.as_ref().unwrap().clone();
     for receipt in corpus()["histories"]["post_cells"].as_array().unwrap() {
         let before = &receipt["before"];
         let (x, y) = f.cells[before["pointer"].as_str().unwrap()];
@@ -81,7 +85,9 @@ fn fixture(row: &Value, state: &Value, rules: &RuleSet) -> SuppliedFootFixture {
         let coordinate = crate::sim::movement::nav_target_coordinate(
             NavTargetRef::cell(x, y),
             None,
-            &f.sim,
+            &f.sim.substrate.entities,
+            &f.sim.substrate.voxel_anims,
+            &f.sim.terrain_objects,
             Some(&terrain),
             Some((rules, &f.sim.interner)),
         )
@@ -91,7 +97,17 @@ fn fixture(row: &Value, state: &Value, rules: &RuleSet) -> SuppliedFootFixture {
             xyz(&receipt["returned_xyz"])
         );
     }
-    f.sim.install_resolved_terrain_for_new_map(terrain);
+    install_resolved_terrain_for_new_map(
+        &mut f.sim.terrain_objects,
+        &mut f.sim.houses,
+        &mut f.sim.movement_pass_cache,
+        &mut f.sim.map.resolved_terrain,
+        &mut f.sim.map.shared_cell_dummy,
+        &mut f.sim.map.real_cell_bridge_flags_0x1180,
+        &mut f.sim.map.dynamic_terrain_cells,
+        &mut f.sim.map.ice_cracks,
+        terrain,
+    );
     f.sim
         .session
         .set_binary_frame_for_test(state["frame"].as_u64().unwrap() as u32);
@@ -127,16 +143,18 @@ fn fixture(row: &Value, state: &Value, rules: &RuleSet) -> SuppliedFootFixture {
         let suspended_target = f.target(&pointer(&before["suspended_target"]));
         let suspended_nav = f.nav(&pointer(&before["suspended_nav"]));
         let aux = f.nav(&pointer(&before["navigation"]["aux"]));
-        let actor = f.sim.substrate.entities.get_mut(id).unwrap();
+        let (actor, mut hot) = f.sim.substrate.entities.hot_slot_mut_for_test(id).unwrap();
         // Pose and active-list/cell registration come from the existing
         // original Unlimbo observations; these histories do not relocate them.
         let coord = crate::sim::movement::ground_pose::position_world_coord(&actor.position);
         assert_eq!([coord.x, coord.y, coord.z], xyz(&before["position"]));
-        actor.lifecycle.set_in_limbo_for_test(before["limbo"] != 0);
-        actor
-            .lifecycle
+        hot.status_mut()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(before["limbo"] != 0);
+        hot.status_mut()
+            .lifecycle_mut_for_test()
             .set_object_alive_for_test(before["alive"] != 0);
-        actor.mission.apply_test_fixture(MissionTestFixture {
+        hot.mission_mut().apply_test_fixture(MissionTestFixture {
             current: MissionId::from_raw(signed(&before["mission"])),
             suspended: MissionId::from_raw(signed(&before["suspended_mission"])),
             queued: MissionId::from_raw(signed(&before["queued"])),
@@ -150,7 +168,7 @@ fn fixture(row: &Value, state: &Value, rules: &RuleSet) -> SuppliedFootFixture {
             ),
         });
         actor.set_archive_target(archive);
-        actor.attack_target.set_for_test(target);
+        hot.attack_target_mut().set_for_test(target);
         actor
             .seldom
             .suspended_attack_target
@@ -190,14 +208,9 @@ fn fixture(row: &Value, state: &Value, rules: &RuleSet) -> SuppliedFootFixture {
         path.set_retries_left_for_test(signed(&before["navigation"]["retry"]) as u32);
         assert_eq!(before["loco_head"], json!([0, 0, 0]));
         assert_eq!(before["navigation"]["destination"], json!([0, 0, 0]));
-        actor
-            .passive_scan
-            .set_passive_scan_timer_for_test(MissionTimer::armed(
-                signed(&before["targeting_timer"][0]) as u32,
-                signed(&before["targeting_timer"][2]) as u32,
-            ));
         assert_eq!(before["scan"], 0);
-        actor.set_on_bridge(before["on_bridge"] != 0);
+        hot.status_mut()
+            .set_on_bridge_for_test(before["on_bridge"] != 0);
         actor
             .mission_leaf
             .set_foot_firing_sequence(signed(&before["firing"]) as u8);
@@ -211,6 +224,15 @@ fn fixture(row: &Value, state: &Value, rules: &RuleSet) -> SuppliedFootFixture {
                 .set_infantry_doing_verified(signed(&before["doing"]))
                 .unwrap();
         }
+        f.sim
+            .substrate
+            .entities
+            .passive_scan_mut_for_test(id)
+            .unwrap()
+            .set_passive_scan_timer_for_test(MissionTimer::armed(
+                signed(&before["targeting_timer"][0]) as u32,
+                signed(&before["targeting_timer"][2]) as u32,
+            ));
     }
     f
 }
@@ -224,9 +246,9 @@ fn assert_state(f: &mut SuppliedFootFixture, row: &Value, state: &Value) {
             f,
             &json!({"input": {"name": format!("{}:{name}", row["name"])}, "after": expected, "rng_after": streams(row, state)}),
         );
-        let actor = f.sim.substrate.entities.get(f.actor).unwrap();
+        let (actor, actor_hot) = f.sim.substrate.entities.get_with_hot(f.actor).unwrap();
         assert_eq!(
-            actor.mission.suspended().raw(),
+            actor_hot.mission().suspended().raw(),
             signed(&expected["suspended_mission"]),
             "{name}: retained suspended selector"
         );
@@ -496,15 +518,27 @@ fn area_guard_snapshot_retains_pending_order_post_and_retask_references() {
     let mut restored = GameSnapshot::load(&saved).unwrap().sim;
     restored.restore_after_snapshot_load().unwrap();
     assert_eq!(
-        restored.pending_command_snapshot(),
-        f.sim.pending_command_snapshot()
+        pending_command_snapshot(
+            &restored.substrate.entities,
+            &restored.session,
+            &restored.houses,
+            &restored.pending_commands,
+            &restored.local_commands
+        ),
+        pending_command_snapshot(
+            &f.sim.substrate.entities,
+            &f.sim.session,
+            &f.sim.houses,
+            &f.sim.pending_commands,
+            &f.sim.local_commands
+        )
     );
     // The Scenario reset and process RNG policy belong to the load owner.
     // Compare persisted references here; neither a no-load RNG continuation
     // nor native raw-save wire equivalence is inferred from this roundtrip.
-    let actor = restored.substrate.entities.get(1).unwrap();
-    let original = f.sim.substrate.entities.get(1).unwrap();
-    assert_eq!(actor.mission, original.mission);
+    let (actor, actor_hot) = restored.substrate.entities.get_with_hot(1).unwrap();
+    let (original, original_hot) = f.sim.substrate.entities.get_with_hot(1).unwrap();
+    assert_eq!(actor_hot.mission(), original_hot.mission());
     assert_eq!(
         actor.seldom.suspended_attack_target.target(),
         original.seldom.suspended_attack_target.target()
@@ -518,7 +552,16 @@ fn area_guard_snapshot_retains_pending_order_post_and_retask_references() {
     let owner = f.sim.interner.resolve(owner).to_owned();
     // This receiver-only checkpoint excludes world AI; extract its scheduled
     // tail command explicitly instead of draining production frame ingress.
-    let pending = f.sim.take_frame_commands_for_test();
+    let pending = take_frame_commands_for_test(
+        &f.sim.substrate.entities,
+        &f.sim.session,
+        &f.sim.houses,
+        &mut f.sim.pending_commands,
+        &mut f.sim.local_commands,
+        &f.sim.dispatch_reserved_slots,
+        &mut f.sim.frame_command_admissions,
+        f.sim.replaying_recorded_commands,
+    );
     assert_eq!(pending.len(), 1);
     assert!(
         f.sim
@@ -527,13 +570,22 @@ fn area_guard_snapshot_retains_pending_order_post_and_retask_references() {
     let saved = GameSnapshot::save(&f.sim, 0, 0, "Area Guard committed post", 0);
     let mut restored = GameSnapshot::load(&saved).unwrap().sim;
     restored.restore_after_snapshot_load().unwrap();
-    let actor = restored.substrate.entities.get(1).unwrap();
-    let original = f.sim.substrate.entities.get(1).unwrap();
-    assert_eq!(actor.mission, original.mission);
+    let (actor, actor_hot) = restored.substrate.entities.get_with_hot(1).unwrap();
+    let (original, original_hot) = f.sim.substrate.entities.get_with_hot(1).unwrap();
+    assert_eq!(actor_hot.mission(), original_hot.mission());
     assert_eq!(actor.archive_target(), original.archive_target());
     assert_eq!(actor.navigation.nav_com(), original.navigation.nav_com());
     assert!(actor.archive_target().is_some());
     assert!(actor.seldom.suspended_attack_target.target().is_none());
     assert!(actor.navigation.suspended_nav_com().is_none());
-    assert!(restored.pending_command_snapshot().is_empty());
+    assert!(
+        pending_command_snapshot(
+            &restored.substrate.entities,
+            &restored.session,
+            &restored.houses,
+            &restored.pending_commands,
+            &restored.local_commands
+        )
+        .is_empty()
+    );
 }

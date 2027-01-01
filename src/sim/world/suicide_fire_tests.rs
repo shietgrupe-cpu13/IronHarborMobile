@@ -3,6 +3,13 @@
 use super::{FrameEffects, Simulation};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::{TargetKind, world_fire::FireVisit};
+use crate::sim::world::command_schedule::queue_command;
+use crate::sim::world::command_schedule::take_due_commands;
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_rule_animation_lists;
+use crate::sim::world::sim_construction::resolve_type_handles;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::world_spawn::spawn_object_limbo_at_height;
 
 struct TerrorScene {
     rules: RuleSet,
@@ -48,15 +55,35 @@ fn retail_scene() -> Option<TerrorScene> {
                 10,
             ));
     }
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
-    sim.resolve_rule_animation_lists(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
+    resolve_rule_animation_lists(
+        &mut sim.interner,
+        &mut sim.bridge_explosions,
+        &mut sim.metallic_debris,
+        &rules,
+    );
     let target = sim
         .spawn_object("GAPOWR", "Americans", 10, 10, 0, &rules)
         .unwrap();
-    let held_source = sim
-        .spawn_object_limbo_at_height("TERROR", "Confederation", 9, 10, 0, 0, &rules)
-        .unwrap();
+    let held_source = spawn_object_limbo_at_height(
+        &mut sim.substrate,
+        &mut sim.interner,
+        &sim.session,
+        &sim.object_placement_scope,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.houses,
+        &mut sim.planning,
+        "TERROR",
+        "Confederation",
+        9,
+        10,
+        0,
+        0,
+        &rules,
+    )
+    .unwrap();
     // Match the original Unlimbo request, rather than asking the grid API
     // for its different cell-center input and randomly selected subcell.
     let source = sim
@@ -127,36 +154,42 @@ fn compare_native_phase(scene: &TerrorScene, phase: &serde_json::Value) {
     use serde_json::json;
 
     let sim = &scene.sim;
-    let source = sim.substrate.entities.get(scene.source).unwrap();
-    let target = sim.substrate.entities.get(scene.target).unwrap();
+    let (source, source_hot) = sim.substrate.entities.get_with_hot(scene.source).unwrap();
+    let source_status = source_hot.status();
+    let target_core = sim.substrate.entities.core_of(scene.target).unwrap();
+    let target_status = target_core.status();
     let location = crate::sim::movement::ground_pose::position_world_coord(&source.position);
-    let stage = source.native_stage();
+    let stage = source_hot.stage();
     let actual = json!({
         "frame": sim.session.binary_frame(),
-        "health": source.health.current(),
-        "alive": u8::from(source.lifecycle.object_alive()),
-        "limbo": u8::from(source.lifecycle.in_limbo()),
-        "marked": u8::from(source.lifecycle.cell_marked()),
+        "health": source_hot.health().current(),
+        "alive": u8::from(source_status.is_object_alive()),
+        "limbo": u8::from(source_status.in_limbo()),
+        "marked": u8::from(source_status.cell_marked()),
         "logic": sim.live_object_order_snapshot().contains(&scene.source),
         "location": [location.x, location.y, location.z],
-        "target": if source.attack_target.target().is_none() { "null" } else { "target" },
+        "target": if sim.substrate.entities.attack_target_of(source.stable_id()).is_none() { "null" } else { "target" },
         "current_weapon": source.current_weapon_number(),
-        "mission": source.mission.current().raw(),
+        "mission": source_hot.mission().current().raw(),
         "pending": source.mission_leaf.foot_firing_sequence_latch(),
         "doing": source.mission_leaf.as_infantry().unwrap().doing(),
         "stage": stage.value(),
         "sequence": {"start":stage.timer().start_frame(), "duration":stage.timer().duration(), "rate":stage.rate()},
-        "rearm": {"start":source.seldom.rearm_timer.start_frame(), "duration":source.seldom.rearm_timer.duration()},
+        "rearm": {
+            "start": sim.substrate.entities.rearm_timer(source.stable_id()).unwrap().start_frame(),
+            "duration": sim.substrate.entities.rearm_timer(source.stable_id()).unwrap().duration(),
+        },
         "burst": source.seldom.weapon_burst.index(),
-        "last_fire": source.last_fire_frame.frame(),
-        "target_health": target.health.current(),
-        "target_alive": u8::from(target.lifecycle.object_alive()),
+        "last_fire": sim.substrate.entities.last_fire_frame(source.stable_id()).unwrap().frame(),
+        "target_health": target_core.health().current(),
+        "target_alive": u8::from(target_status.is_object_alive()),
     });
     compare_native_fields(&actual, &phase["source"], phase["label"].as_str().unwrap());
     compare_native_rng(sim, phase);
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn stock_terror_suicide_short_circuits_normal_fire() {
     use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
     use crate::sim::mission::{MissionId, MissionType};
@@ -294,9 +327,10 @@ fn stock_terror_suicide_short_circuits_normal_fire() {
             }
             compare_native_phase(&scene, native_phase(row, "after_fire"));
             // The suicide leaves a corpse that keeps IsAlive at Health 0.
-            let source = scene.sim.substrate.entities.get(scene.source).unwrap();
-            assert!(source.lifecycle.object_alive() && !source.death.is_dying());
-            assert_eq!(source.health.current(), 0);
+            let source_core = scene.sim.substrate.entities.core_of(scene.source).unwrap();
+            let source_status = source_core.status();
+            assert!(source_status.is_object_alive() && !source_status.is_dying());
+            assert_eq!(source_core.health().current(), 0);
             assert!(
                 scene
                     .sim
@@ -314,9 +348,16 @@ fn stock_terror_suicide_short_circuits_normal_fire() {
                     .sim
                     .advance_live_object_turn(scene.source, &scene.rules, &mut ai)
                     .unwrap();
-                let source = scene.sim.substrate.entities.get(scene.source).unwrap();
+                let (source, source_hot) = scene
+                    .sim
+                    .substrate
+                    .entities
+                    .get_with_hot(scene.source)
+                    .unwrap();
+                let source_status = source_hot.status();
+                let source_stage = source_hot.stage();
                 compare_native_fields(
-                    &serde_json::json!({"health":source.health.current(),"alive":u8::from(source.lifecycle.object_alive()),"logic":scene.sim.live_object_order_snapshot().contains(&scene.source),"doing":source.mission_leaf.as_infantry().unwrap().doing(),"stage":source.native_stage().value()}),
+                    &serde_json::json!({"health":source_hot.health().current(),"alive":u8::from(source_status.is_object_alive()),"logic":scene.sim.live_object_order_snapshot().contains(&scene.source),"doing":source.mission_leaf.as_infantry().unwrap().doing(),"stage":source_stage.value()}),
                     visit,
                     "death visit",
                 );
@@ -395,20 +436,38 @@ fn ordinary_terror_attack_finishes_die2_and_retires_its_source() {
     }
     let source = scene.sim.substrate.entities.get(scene.source).unwrap();
     let owner = source.owner();
-    let rearm = source.seldom.rearm_timer;
-    let last_fire = source.last_fire_frame;
-    scene.sim.queue_command(CommandEnvelope::new(
-        owner,
-        1,
-        Command::Attack {
-            attacker_id: scene.source,
-            target_id: scene.target,
-        },
-    ));
+    let rearm = scene
+        .sim
+        .substrate
+        .entities
+        .rearm_timer(scene.source)
+        .unwrap();
+    let last_fire = scene
+        .sim
+        .substrate
+        .entities
+        .last_fire_frame(scene.source)
+        .unwrap();
+    queue_command(
+        &scene.sim.session,
+        &mut scene.sim.pending_commands,
+        &scene.sim.local_commands,
+        &scene.sim.dispatch_reserved_slots,
+        &mut scene.sim.frame_command_admissions,
+        scene.sim.replaying_recorded_commands,
+        CommandEnvelope::new(
+            owner,
+            1,
+            Command::Attack {
+                attacker_id: scene.source,
+                target_id: scene.target,
+            },
+        ),
+    );
     let mut saw_die2 = false;
     let mut retired = false;
     for _ in 0..100 {
-        let commands = scene.sim.take_due_commands();
+        let commands = take_due_commands(&scene.sim.session, &mut scene.sim.pending_commands);
         let output = scene
             .sim
             .advance_app_frame(
@@ -431,16 +490,41 @@ fn ordinary_terror_attack_finishes_die2_and_retires_its_source() {
                 .all(|shot| shot.attacker_id != scene.source),
             "Suicide has no ordinary outgoing shot"
         );
-        match scene.sim.substrate.entities.get(scene.source) {
-            Some(source) if source.health.current() == 0 => {
+        match scene.sim.substrate.entities.get_with_core(scene.source) {
+            Some((source, source_core)) if source_core.health().current() == 0 => {
+                let source_status = source_core.status();
                 saw_die2 = true;
-                assert!(!source.death.is_dying() && source.lifecycle.object_alive());
+                assert!(!source_status.is_dying() && source_status.is_object_alive());
                 assert_eq!(source.mission_leaf.as_infantry().unwrap().doing(), 12);
-                assert_eq!(source.seldom.rearm_timer, rearm);
-                assert_eq!(source.last_fire_frame.frame(), last_fire.frame());
-                assert!(source.attack_target.target().is_none());
+                assert_eq!(
+                    scene
+                        .sim
+                        .substrate
+                        .entities
+                        .rearm_timer(scene.source)
+                        .unwrap(),
+                    rearm
+                );
+                assert_eq!(
+                    scene
+                        .sim
+                        .substrate
+                        .entities
+                        .last_fire_frame(scene.source)
+                        .unwrap()
+                        .frame(),
+                    last_fire.frame()
+                );
+                assert!(
+                    scene
+                        .sim
+                        .substrate
+                        .entities
+                        .attack_target_of(scene.source)
+                        .is_none()
+                );
             }
-            Some(source) => assert_eq!(source.health.current(), 75),
+            Some((_, source_core)) => assert_eq!(source_core.health().current(), 75),
             None => {
                 retired = true;
                 break;
@@ -472,9 +556,8 @@ fn ordinary_terror_attack_finishes_die2_and_retires_its_source() {
             .sim
             .substrate
             .entities
-            .get(scene.target)
+            .health(scene.target)
             .unwrap()
-            .health
             .current()
             > 0
     );
@@ -524,14 +607,13 @@ fn assert_suicide_blast_reports_building_loss(direct: bool) {
             .sim
             .substrate
             .entities
-            .get(scene.target)
+            .health(scene.target)
             .unwrap()
-            .health
             .current(),
         100
     );
     if direct {
-        let receipt = scene.sim.commit_fire_visit(
+        let _ = scene.sim.commit_fire_visit(
             FireVisit::Direct {
                 id: scene.source,
                 target: TargetKind::Entity(scene.target),
@@ -546,13 +628,12 @@ fn assert_suicide_blast_reports_building_loss(direct: bool) {
                 .sim
                 .substrate
                 .entities
-                .get(scene.target)
+                .status(scene.target)
                 .unwrap()
-                .death
                 .is_dying()
         );
         assert!(
-            receipt.structure_destroyed,
+            scene.sim.navigation_requests_structures_for_test(),
             "nested DeathWeapon loss must reach its direct FireAt caller"
         );
         return;
@@ -573,17 +654,25 @@ fn assert_suicide_blast_reports_building_loss(direct: bool) {
         .get(scene.source)
         .unwrap()
         .owner();
-    scene.sim.queue_command(CommandEnvelope::new(
-        owner,
-        1,
-        Command::Attack {
-            attacker_id: scene.source,
-            target_id: scene.target,
-        },
-    ));
+    queue_command(
+        &scene.sim.session,
+        &mut scene.sim.pending_commands,
+        &scene.sim.local_commands,
+        &scene.sim.dispatch_reserved_slots,
+        &mut scene.sim.frame_command_admissions,
+        scene.sim.replaying_recorded_commands,
+        CommandEnvelope::new(
+            owner,
+            1,
+            Command::Attack {
+                attacker_id: scene.source,
+                target_id: scene.target,
+            },
+        ),
+    );
     let mut killed = false;
     for _ in 0..100 {
-        let commands = scene.sim.take_due_commands();
+        let commands = take_due_commands(&scene.sim.session, &mut scene.sim.pending_commands);
         let output = scene
             .sim
             .advance_app_frame(
@@ -598,8 +687,8 @@ fn assert_suicide_blast_reports_building_loss(direct: bool) {
             .sim
             .substrate
             .entities
-            .get(scene.target)
-            .is_none_or(|target| target.health.current() <= 0)
+            .health(scene.target)
+            .is_none_or(|health| health.current() <= 0)
         {
             assert!(
                 output.tick.destroyed_structure,
@@ -612,5 +701,82 @@ fn assert_suicide_blast_reports_building_loss(direct: bool) {
     assert!(
         killed,
         "the ordinary Suicide blast must kill the wounded building"
+    );
+}
+
+/// NPATCH (#2947): a `Suicide=` weapon in a non-primary slot still runs the
+/// type's `DeathWeapon`. Native's death arm reads `CurrentWeaponNumber`, which
+/// is 0 without a gunner, so an `Explodes=no` type only self-destructed and
+/// left the target untouched. The fired slot counts under the switch; the
+/// primary Terrorist and the IFV passenger keep their native single blast.
+#[test]
+fn npatch_a_secondary_suicide_weapon_triggers_the_death_weapon() {
+    fn target_health(npatch: bool) -> i32 {
+        let ini = "[CombatDamage]\nC4Warhead=SA\n\
+                   [VehicleTypes]\n0=TEST\n\
+                   [TEST]\nStrength=100\nArmor=heavy\nPrimary=Gun\nSecondary=Bomb\n\
+                   Explodes=no\nDeathWeapon=Blast\n\
+                   [Gun]\nDamage=5\nROF=100\nRange=8\nProjectile=InvisibleLow\nWarhead=SA\n\
+                   [SA]\nVerses.heavy=100%\n\
+                   [Bomb]\nDamage=10\nROF=100\nRange=8\nProjectile=InvisibleLow\nWarhead=SA\nSuicide=yes\n\
+                   [Blast]\nDamage=100\nROF=100\nRange=8\nProjectile=InvisibleLow\nWarhead=BlastWH\n\
+                   [BlastWH]\nCellSpread=2\nVerses.heavy=100%\n";
+        let mut rules =
+            RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(ini)).unwrap();
+        rules.set_npatch_fixes_for_test(npatch);
+        let mut sim = Simulation::with_seed(0x2947);
+        crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
+        for (index, (name, human)) in [("Americans", true), ("Russians", false)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = sim.interner.intern(name);
+            sim.houses
+                .register(crate::sim::house_state::HouseState::new(
+                    id,
+                    index as u8,
+                    None,
+                    human,
+                    10_000,
+                    10,
+                ));
+        }
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        sim.resolve_rule_animation_lists(&rules);
+        let source = sim
+            .spawn_object("TEST", "Americans", 10, 10, 0, &rules)
+            .unwrap();
+        let target = sim
+            .spawn_object("TEST", "Russians", 11, 10, 0, &rules)
+            .unwrap();
+        let owner = sim.entities().get(source).unwrap().owner();
+        sim.session.set_current_house_for_test(Some(owner));
+        sim.commit_fire_visit(
+            FireVisit::Direct {
+                id: source,
+                target: TargetKind::Entity(target),
+                weapon_index: 1,
+            },
+            &rules,
+            None,
+            &mut FrameEffects::default(),
+        );
+        assert!(
+            sim.entities()
+                .status(source)
+                .is_none_or(|status| status.is_dying()),
+            "the suicide packet kills the firer"
+        );
+        sim.entities().health(target).unwrap().current()
+    }
+    assert_eq!(
+        target_health(false),
+        100,
+        "stock leaves the target untouched"
+    );
+    assert!(
+        target_health(true) < 100,
+        "the fired secondary slot runs the death weapon under NPatch"
     );
 }

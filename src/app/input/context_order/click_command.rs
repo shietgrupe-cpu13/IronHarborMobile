@@ -56,10 +56,7 @@ pub(super) fn object_guard_command(
     receiver: u64,
     target_id: u64,
 ) -> Option<Command> {
-    (!sim
-        .entities()
-        .get(receiver)
-        .is_some_and(|entity| entity.berserk.is_active())
+    (!sim.entities().berserk_is_active(receiver)
         && sim.local_techno_is_active_with(control, receiver, rules)
         && sim.local_techno_controllable_with(control, receiver, rules))
     .then_some(Command::Guard {
@@ -72,10 +69,10 @@ pub(super) fn object_guard_command(
 /// infantryman's AttackSupport over an object
 /// ([`crate::sim::world::InfantryHealAction::AttackSupport`]): Area Guard on
 /// the healer itself when the Damage of its GetWeapon(0) (vt+0x3F8) heals,
-/// else Guard on itself. The case asks neither IsActive nor vt+0xA0.
-///
-/// RESIDUAL: VERA sends no Guard order, so a healer whose Secondary heals
-/// and whose Primary does not orders nothing. Only a mod's healers reach it.
+/// else Guard on itself, as when its Secondary heals and its Primary does
+/// not (mission `5 + 6`, `0x004D7C93`). Either is a MEGAMISSION with the
+/// healer as Target (vt+0x378). The case asks neither IsActive nor vt+0xA0.
+/// Only a mod's healers reach it.
 pub(super) fn attack_support_command(
     sim: &crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
@@ -83,7 +80,7 @@ pub(super) fn attack_support_command(
 ) -> Option<Command> {
     let entity = sim.entities().get(receiver)?;
     let object = sim.interner().object_type(entity.type_ref(), rules)?;
-    crate::sim::combat::combat_weapon::get_weapon(
+    let heals = crate::sim::combat::combat_weapon::get_weapon(
         entity,
         object,
         0,
@@ -91,11 +88,52 @@ pub(super) fn attack_support_command(
         rules,
         sim.interner(),
     )
-    .is_some_and(|weapon| weapon.damage < 0)
-    .then_some(Command::Guard {
-        entity_id: receiver,
-        target: Some(TargetKind::Entity(receiver)),
+    .is_some_and(|weapon| weapon.damage < 0);
+    let target = Some(TargetKind::Entity(receiver));
+    Some(if heals {
+        Command::Guard {
+            entity_id: receiver,
+            target,
+        }
+    } else {
+        Command::MegaMission {
+            entity_id: receiver,
+            mission: crate::sim::mission::MissionType::Guard,
+            target,
+            destination: None,
+        }
     })
+}
+
+/// A receiver's order for an Alt or Ctrl+Alt click on a Terrain object when
+/// it is a healer: its key rungs answer, and the healer arm replaces that
+/// answer with AttackSupport ([`healer_supports_over_terrain`]), which Foot's
+/// case 0x3B sends ([`attack_support_command`]). None leaves the receiver to
+/// its key answer, as does Shift's ToggleSelect, which returns before the arm.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn healer_terrain_key_order(
+    sim: &crate::sim::world::Simulation,
+    control: &ControlProjection<'_>,
+    rules: &crate::rules::ruleset::RuleSet,
+    receiver: u64,
+    terrain: u64,
+    modifier: OrderModifier,
+    force_move_key: bool,
+) -> Option<Command> {
+    let key_action = object_key_action_with(
+        sim,
+        control,
+        rules,
+        receiver,
+        terrain,
+        None,
+        modifier,
+        force_move_key,
+    )?;
+    (key_action != ObjectKeyAction::ToggleSelect
+        && healer_supports_over_terrain(sim, control, rules, receiver, terrain))
+    .then(|| attack_support_command(sim, rules, receiver))
+    .flatten()
 }
 
 /// What Techno What_Action_OnObject's key rungs answer
@@ -164,8 +202,8 @@ pub(super) fn object_key_action_with(
     modifier: OrderModifier,
     force_move_key: bool,
 ) -> Option<ObjectKeyAction> {
-    let actor = sim.entities().get(actor_id)?;
-    if actor.berserk.is_active() || actor.is_warped_out() {
+    let (actor, status) = sim.entities().get_with_status(actor_id)?;
+    if sim.entities().berserk_is_active(actor_id) || status.is_warped_out() {
         return None;
     }
     let human = control.can_order(actor.owner());
@@ -213,6 +251,7 @@ pub(super) fn object_key_target(
 ) -> Option<(u64, Option<u64>)> {
     match object {
         HoverObject::Terrain(id) => Some((id, None)),
+        HoverObject::Contact(_) => None,
         HoverObject::Techno(_) => hover
             .filter(|target| target.kind != HoverTargetKind::HiddenEnemy)
             .map(|target| (target.stable_id, Some(target.stable_id))),
@@ -237,7 +276,7 @@ pub(super) fn guard_area_admitted(
     let Some(actor) = sim.entities().get(actor_id) else {
         return false;
     };
-    if actor.berserk.is_active()
+    if sim.entities().berserk_is_active(actor_id)
         || !control.can_order(actor.owner())
         || !sim.local_techno_controllable_with(control, actor_id, rules)
     {
@@ -247,7 +286,7 @@ pub(super) fn guard_area_admitted(
         // The ally test (`Is_Ally_ByObject @ 0x004F9A90`) has no identity
         // check: in a group, Ctrl+Alt on a member guards that member.
         Some(target_id) => {
-            actor.category() != EntityCategory::Aircraft
+            !actor.category().is_aircraft()
                 && sim.entities().get(target_id).is_some_and(|target| {
                     crate::map::houses::is_allied_with(
                         sim.house_alliances().as_map(),
@@ -300,7 +339,7 @@ pub(super) fn cell_guard_area_action_with(
     let Some(actor) = sim.entities().get(actor_id) else {
         return false;
     };
-    let rewritten = if actor.category() == EntityCategory::Structure {
+    let rewritten = if actor.category().is_structure() {
         sim.interner()
             .object_type(actor.type_ref(), rules)
             .is_some_and(|object| object.has_rally_line())
@@ -380,7 +419,7 @@ pub(super) fn object_click_payload(
     // the resulting Attack5 asks IsActive7010D0 before ClickedMission.
     // Infantry capture/sabotage return before this owner; Cell Attack4D80B1
     // and Building44343C do not have this Foot gate. Never recheck on receipt.
-    if actor.category() != EntityCategory::Structure
+    if !actor.category().is_structure()
         && !sim.local_techno_is_active(attacker_id, rules)
     {
         return None;

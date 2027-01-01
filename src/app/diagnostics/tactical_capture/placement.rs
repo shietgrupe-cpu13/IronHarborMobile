@@ -3,7 +3,6 @@
 //! The iterator owns only candidate order. The live simulation remains the
 //! placement authority through `production::placement_preview_for_owner_with_overlays`.
 
-use crate::map::entities::EntityCategory;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::pathfinding::PathGrid;
@@ -135,12 +134,16 @@ pub(crate) fn first_valid_placement(
     if path_grid.width() == 0 || path_grid.height() == 0 {
         return Err(PlacementSearchError::EmptyPathGrid);
     }
-    let anchor_valid = sim.entities().get(anchor_yard_id).is_some_and(|entity| {
-        entity.is_active()
-            && entity.category() == EntityCategory::Structure
-            && sim.interner().resolve(entity.owner()) == owner
-            && (entity.position.rx(), entity.position.ry()) == anchor_cell
-    });
+    let anchor_valid =
+        sim.entities()
+            .get_with_status(anchor_yard_id)
+            .is_some_and(|(entity, status)| {
+                status.is_active()
+                    && entity.category().is_structure()
+                    && (sim.interner().resolve(entity.owner()) == owner
+                        || sim.house_display_name(entity.owner()) == owner)
+                    && (entity.position.rx(), entity.position.ry()) == anchor_cell
+            });
     if !anchor_valid {
         return Err(PlacementSearchError::AnchorYardMissing {
             anchor_yard_id,
@@ -148,14 +151,15 @@ pub(crate) fn first_valid_placement(
             anchor_ry: anchor_cell.1,
         });
     }
-    let ready_count = production::ready_buildings_for_owner(sim, rules, owner)
-        .iter()
-        .filter(|ready| {
-            sim.interner()
-                .resolve(ready.type_id)
-                .eq_ignore_ascii_case(type_id)
-        })
-        .count();
+    let ready_count =
+        production::ready_buildings_for_owner(sim.interner(), sim.production(), rules, owner)
+            .iter()
+            .filter(|ready| {
+                sim.interner()
+                    .resolve(ready.type_id)
+                    .eq_ignore_ascii_case(type_id)
+            })
+            .count();
     if ready_count == 0 {
         return Err(PlacementSearchError::TargetNotReady {
             owner: owner.to_string(),
@@ -203,7 +207,7 @@ pub(crate) fn first_valid_placement(
     })
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_tactical_capture))]
 mod placement_tests {
     use super::*;
     use crate::rules::ini_parser::IniFile;

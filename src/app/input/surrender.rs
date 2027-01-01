@@ -1,17 +1,21 @@
-//! The WOL tournament Surrender box: State_Machine state 2
-//! (`0x0048CB3A..0x0048CC2A`, jump table `0x0048CC84` entry 2), which B5's
-//! Abort requests in a tournament game (`0x004F16C0..0x004F16EA`).
-//! `0x005C60D0` runs ShellMessageBox `0x005D3490` with `TXT_SURRENDER` and
-//! `TXT_OK`/`TXT_CANCEL` on controls `0x5AE` and 2 (`0x005D35AE..0x005D35CA`);
-//! only OK (result 0) surrenders. The box's callback `0x005D36A0` answers
-//! controls 1 and 2 with result 1, so Cancel, Enter and Escape cancel.
+//! Tournament surrender confirmation box: layout, sync, and input (`Layer::Menus`).
 //!
-//! RESIDUAL: the box is drawn over the running battlefield like the
-//! in-match `0xCF`; what native shows behind it after B5 closes is not
-//! captured.
+//! Only OK triggers surrender (self-destruct + leave); Cancel, Enter, and
+//! Escape return to gameplay.
 
-use crate::app::{App, AppState};
+use crate::app::PlatformState;
+use crate::app::audio_runtime::AppAudioRuntime;
+use crate::app::input::menus_state::MatchMenusState;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::presentation::state::MatchPresentationState;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::ui_sound::{UiSounds, play_ui_sounds};
+use crate::rules::ruleset::RuleSet;
+use crate::ui::game_screen::GameScreen;
 use crate::ui::pause_menu::{InGameMenuState, ModalOutcome};
+use crate::ui::shell::controller::DialogController;
 use crate::ui::shell::descriptor::DialogResourceId;
 use crate::ui::shell::geom::RectPx;
 use crate::ui::shell::modal::{BoxParts, message_box_parts};
@@ -20,25 +24,24 @@ use crate::ui::shell::page::PageEvent;
 const DIALOG: DialogResourceId = DialogResourceId(0x120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SurrenderButton {
-    /// `0x5AE`.
+pub enum SurrenderButton {
     Ok = 0x5AE,
-    /// Control 2 (IDCANCEL).
     Cancel = 2,
 }
 
-/// State 2's arm. An observer (`[0xAC10C8]`) leaves at once through
-/// Queue_Exit (`0x0048CB3A..0x0048CB47`); a House that is defeated, flagged
-/// to die, has won or has lost (`+0x1F5..+0x1F8`) returns to state 0;
-/// otherwise the box opens.
-pub(crate) fn open(state: &mut AppState) {
-    if state.frontend.multiplayer_shell_runtime.lan_observer() {
-        App::apply_in_game_modal_outcome(state, ModalOutcome::LeaveMatch { destruct: false });
-        return;
+/// Resolve opening the tournament surrender dialog: an observer leaves
+/// immediately without self-destructing; an already finished house returns to
+/// gameplay; otherwise open the surrender confirmation box.
+pub fn open_outcome(lan_observer: bool, sim_runtime: &SimHost) -> ModalOutcome {
+    let observer_or_watcher = lan_observer
+        || sim_runtime.runtime().is_some_and(|rt| {
+            let session = rt.simulation.session();
+            session.is_watching() || session.is_observer_view()
+        });
+    if observer_or_watcher {
+        return ModalOutcome::LeaveMatch { destruct: false };
     }
-    let finished = state
-        .match_state
-        .sim_runtime
+    let finished = sim_runtime
         .runtime()
         .and_then(|runtime| {
             let sim = &runtime.simulation;
@@ -46,74 +49,116 @@ pub(crate) fn open(state: &mut AppState) {
             Some(house.is_defeated() || house.is_to_die() || house.has_won() || house.has_lost())
         })
         .unwrap_or(true);
-    App::enter_in_game_menu_state(
-        state,
-        if finished {
-            InGameMenuState::Closed
-        } else {
-            InGameMenuState::Surrender
-        },
-    );
+    ModalOutcome::Enter(if finished {
+        InGameMenuState::Closed
+    } else {
+        InGameMenuState::Surrender
+    })
 }
 
-/// `0x120` centred over the frame the battlefield draws into.
-pub(crate) fn layout(state: &AppState) -> BoxParts {
-    let (w, h) = (state.render_width() as i32, state.render_height() as i32);
+/// Center the surrender message box over the match render frame.
+pub fn layout(renderer: &RendererState, screen: &GameScreen) -> BoxParts {
+    let (w, h) = (
+        renderer.render_width(screen) as i32,
+        renderer.render_height(screen) as i32,
+    );
     message_box_parts(2, RectPx::new(0, 0, w, h))
 }
 
-/// One pointer message on the box (`down`: `None` moves).
-pub(super) fn pointer(state: &mut AppState, down: Option<bool>) {
-    let layout = layout(state);
-    let (x, y) = state.match_state.input.cursor_px();
-    let event = super::dialog_page::event_at(x, y, down);
-    let ui = &mut state.match_state.match_presentation.dialog_ui;
-    let button = |id: SurrenderButton| {
-        vera20k_gui::NodeSpec::new(vera20k_gui::NodeKind::Button).id(id as i32)
-    };
-    let nodes = || {
-        vera20k_gui::NodeSpec::new(vera20k_gui::NodeKind::Dialog)
-            .child(button(SurrenderButton::Ok))
-            .child(button(SurrenderButton::Cancel))
-    };
-    let rect = |id| match id {
+/// Body text static control ID (takes no pointer input).
+pub const BODY: u16 = 0x5B0;
+
+fn nodes() -> vera20k_gui::NodeSpec {
+    use vera20k_gui::{NodeKind, NodeSpec, Prop, Value};
+    let button = |id: SurrenderButton| NodeSpec::new(NodeKind::Button).id(id as i32);
+    NodeSpec::new(NodeKind::Dialog)
+        .child(
+            NodeSpec::new(NodeKind::Text)
+                .id(BODY.into())
+                .with(Prop::Align, Value::Int(0)),
+        )
+        .child(button(SurrenderButton::Ok))
+        .child(button(SurrenderButton::Cancel))
+}
+
+fn rect_of(layout: &BoxParts, id: u16) -> Option<RectPx> {
+    match id {
+        BODY => Some(layout.body),
         0x5AE => Some(layout.button(0)),
         2 => Some(layout.button(1)),
         _ => None,
-    };
+    }
+}
+
+/// Synchronize the surrender box's nodes before painting.
+pub fn sync(
+    renderer: &RendererState,
+    screen: &GameScreen,
+    menus: &MatchMenusState,
+    dialog_ui: &mut DialogController,
+) {
+    if menus.in_game_menu() != InGameMenuState::Surrender {
+        return;
+    }
+    let layout = layout(renderer, screen);
+    let rect = |id| rect_of(&layout, id);
+    super::dialog_page::sync_dialog(dialog_ui, DIALOG, nodes, rect, super::dialog_page::no_sync);
+}
+
+/// Root node of the active surrender dialog.
+pub fn root(presentation: &MatchPresentationState) -> Option<vera20k_gui::NodeId> {
+    presentation.dialog_ui().root_in(DIALOG)
+}
+
+/// Route one pointer message (`down`: `None` for move) on the surrender box
+/// and return any modal outcomes to apply.
+pub fn pointer(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    input: &MatchInputState,
+    presentation: &mut MatchPresentationState,
+    rules: Option<&RuleSet>,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    down: Option<bool>,
+) -> Vec<ModalOutcome> {
+    let layout = layout(renderer, screen);
+    let (x, y) = input.cursor_px();
+    let event = super::dialog_page::event_at(x, y, down);
+    let ui = presentation.dialog_ui_mut();
+    let rect = |id| rect_of(&layout, id);
     let events =
         super::dialog_page::route(ui, DIALOG, nodes, rect, super::dialog_page::no_sync, event);
-    for event in super::dialog_page::play_cues(state, events) {
+    let mut sounds = UiSounds::default();
+    let events = super::dialog_page::take_cues(&mut sounds, events);
+    play_ui_sounds(rules, process_assets.audio_catalog(), &mut audio.sfx_player, sounds);
+    let mut outcomes = Vec::new();
+    for event in events {
         match event {
-            PageEvent::Activated(0x5AE) => activate(state, SurrenderButton::Ok),
-            PageEvent::Activated(2) => activate(state, SurrenderButton::Cancel),
+            PageEvent::Activated(0x5AE) => outcomes.push(resolve_button(SurrenderButton::Ok)),
+            PageEvent::Activated(2) => outcomes.push(resolve_button(SurrenderButton::Cancel)),
             _ => {}
         }
     }
-    state.platform.window.request_redraw();
+    platform.window.request_redraw();
+    outcomes
 }
 
-/// Whether `button` shows pushed.
-pub(crate) fn pressed(state: &AppState, button: SurrenderButton) -> bool {
-    super::dialog_page::pressed(
-        &state.match_state.match_presentation.dialog_ui,
-        button as u16,
-    )
+/// Whether `button` currently shows pushed.
+pub fn pressed(presentation: &MatchPresentationState, button: SurrenderButton) -> bool {
+    super::dialog_page::pressed(presentation.dialog_ui(), button as u16)
 }
 
-/// Enter (IDOK) and Escape (IDCANCEL) both give result 1.
-pub(crate) fn key(state: &mut AppState) {
-    activate(state, SurrenderButton::Cancel);
+/// Enter and Escape both cancel the surrender box.
+pub fn key() -> ModalOutcome {
+    resolve_button(SurrenderButton::Cancel)
 }
 
-/// OK queues EVENT_DESTRUCT for the player and Queue_Exit, clearing the
-/// latch (`0x0048CBAE..0x0048CC23`); anything else returns to state 0.
-fn activate(state: &mut AppState, button: SurrenderButton) {
-    App::apply_in_game_modal_outcome(
-        state,
-        match button {
-            SurrenderButton::Ok => ModalOutcome::LeaveMatch { destruct: true },
-            SurrenderButton::Cancel => ModalOutcome::Enter(InGameMenuState::Closed),
-        },
-    );
+/// OK queues self-destruct and leaves the match; Cancel closes the box.
+pub fn resolve_button(button: SurrenderButton) -> ModalOutcome {
+    match button {
+        SurrenderButton::Ok => ModalOutcome::LeaveMatch { destruct: true },
+        SurrenderButton::Cancel => ModalOutcome::Enter(InGameMenuState::Closed),
+    }
 }

@@ -1,4 +1,6 @@
 use super::CarryallTote;
+use crate::sim::aircraft::carryall::carryall_drawn_cargo;
+use crate::sim::aircraft::carryall::carryall_tote_action;
 use crate::sim::command::Command;
 use crate::sim::radio::{RadioMessage, RadioPayload, RadioResponse};
 use crate::sim::world::Simulation;
@@ -69,7 +71,7 @@ impl Fixture {
 
     /// Ticks until `done`, at most `frames`; whether it got there.
     fn run_until(&mut self, frames: u32, done: impl Fn(&Simulation) -> bool) -> bool {
-        let grid = self.sim.path_grid.clone();
+        let grid = self.sim.map.path_grid.clone();
         for _ in 0..frames {
             if done(&self.sim) {
                 return true;
@@ -104,7 +106,17 @@ fn carryall_totes_an_allied_tank_and_sets_it_down() {
     let carryall = fx.spawn("CARRY", 15, 15);
     let tank = fx.spawn("TANK", 18, 15);
     assert_eq!(
-        fx.sim.carryall_tote_action(carryall, tank, &fx.rules),
+        carryall_tote_action(
+            &fx.sim.substrate.occupancy,
+            &fx.sim.substrate.entities,
+            &fx.sim.interner,
+            &fx.sim.session,
+            &fx.sim.house_alliances,
+            &fx.sim.houses,
+            carryall,
+            tank,
+            &fx.rules
+        ),
         Some(CarryallTote::Tote)
     );
     fx.order(Command::MoveToObject {
@@ -115,12 +127,28 @@ fn carryall_totes_an_allied_tank_and_sets_it_down() {
         fx.run_until(1500, |sim| carried(sim, carryall, tank)),
         "the Carryall picks the tank up"
     );
-    let cargo = fx.sim.substrate.entities.get(tank).unwrap();
-    assert!(cargo.lifecycle.in_limbo());
+    let (cargo, cargo_status) = fx.sim.substrate.entities.get_with_status(tank).unwrap();
+    assert!(cargo_status.in_limbo());
     assert!(cargo.is_on_carryall());
     // `AircraftClass::Draw_It` draws it under the Carryall (`0x0041461D`).
-    assert_eq!(fx.sim.carryall_drawn_cargo(carryall, &fx.rules), Some(tank));
-    assert_eq!(fx.sim.carryall_drawn_cargo(tank, &fx.rules), None);
+    assert_eq!(
+        carryall_drawn_cargo(
+            &fx.sim.substrate.entities,
+            &fx.sim.interner,
+            carryall,
+            &fx.rules
+        ),
+        Some(tank)
+    );
+    assert_eq!(
+        carryall_drawn_cargo(
+            &fx.sim.substrate.entities,
+            &fx.sim.interner,
+            tank,
+            &fx.rules
+        ),
+        None
+    );
 
     fx.order(Command::Move {
         entity_id: carryall,
@@ -128,19 +156,20 @@ fn carryall_totes_an_allied_tank_and_sets_it_down() {
         target_ry: 15,
     });
     assert!(
-        fx.run_until(1500, |sim| {
-            !sim.substrate
-                .entities
-                .get(tank)
-                .unwrap()
-                .lifecycle
-                .in_limbo()
-        }),
+        fx.run_until(1500, |sim| !sim.substrate.entities.in_limbo(tank)),
         "the Carryall sets the tank down"
     );
     let cargo = fx.sim.substrate.entities.get(tank).unwrap();
     assert!(!cargo.is_on_carryall());
-    assert_eq!(fx.sim.carryall_drawn_cargo(carryall, &fx.rules), None);
+    assert_eq!(
+        carryall_drawn_cargo(
+            &fx.sim.substrate.entities,
+            &fx.sim.interner,
+            carryall,
+            &fx.rules
+        ),
+        None
+    );
     assert!(
         cargo.position.rx().abs_diff(21) <= 1 && cargo.position.ry().abs_diff(15) <= 1,
         "set down at the Move's cell: {:?}",
@@ -175,14 +204,7 @@ fn a_loaded_carryall_sets_its_cargo_down_on_unload() {
         transport_id: carryall,
     });
     assert!(
-        fx.run_until(600, |sim| {
-            !sim.substrate
-                .entities
-                .get(tank)
-                .unwrap()
-                .lifecycle
-                .in_limbo()
-        }),
+        fx.run_until(600, |sim| !sim.substrate.entities.in_limbo(tank)),
         "the Carryall sets the tank down"
     );
     let cargo = fx.sim.substrate.entities.get(tank).unwrap();
@@ -235,18 +257,140 @@ fn ares_carryall_keys_gate_the_tote() {
     let tank = fx.spawn("TANK", 18, 15);
     let big = fx.spawn("BIGTANK", 18, 17);
     assert_eq!(
-        fx.sim.carryall_tote_action(carryall, tank, &fx.rules),
+        carryall_tote_action(
+            &fx.sim.substrate.occupancy,
+            &fx.sim.substrate.entities,
+            &fx.sim.interner,
+            &fx.sim.session,
+            &fx.sim.house_alliances,
+            &fx.sim.houses,
+            carryall,
+            tank,
+            &fx.rules
+        ),
         Some(CarryallTote::Tote)
     );
     assert_eq!(
-        fx.sim.carryall_tote_action(carryall, big, &fx.rules),
+        carryall_tote_action(
+            &fx.sim.substrate.occupancy,
+            &fx.sim.substrate.entities,
+            &fx.sim.interner,
+            &fx.sim.session,
+            &fx.sim.house_alliances,
+            &fx.sim.houses,
+            carryall,
+            big,
+            &fx.rules
+        ),
         Some(CarryallTote::Kept)
     );
     let mut fx = Fixture::new("", "Carryall.Allowed=no\n");
     let carryall = fx.spawn("CARRY", 15, 15);
     let tank = fx.spawn("TANK", 18, 15);
     assert_eq!(
-        fx.sim.carryall_tote_action(carryall, tank, &fx.rules),
+        carryall_tote_action(
+            &fx.sim.substrate.occupancy,
+            &fx.sim.substrate.entities,
+            &fx.sim.interner,
+            &fx.sim.session,
+            &fx.sim.house_alliances,
+            &fx.sim.houses,
+            carryall,
+            tank,
+            &fx.rules
+        ),
         Some(CarryallTote::Kept)
+    );
+}
+
+#[test]
+fn stock_aircraft_entry_click_checks_dock_list_on_unit_repair_buildings() {
+    let rules = crate::rules::ruleset::RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[AircraftTypes]\n0=ORCA\n\
+         [BuildingTypes]\n0=HELIPAD\n1=DEPOT\n\
+         [ORCA]\nStrength=150\nSpeed=14\nDock=HELIPAD\nLandable=yes\n\
+         Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
+         [HELIPAD]\nStrength=800\nUnitRepair=yes\nHelipad=yes\nNumberOfDocks=1\n\
+         [DEPOT]\nStrength=800\nUnitRepair=yes\nNumberOfDocks=1\n",
+    ))
+    .unwrap();
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 60);
+    crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
+    sim.resolve_type_handles(&rules);
+    let orca = sim.spawn_object("ORCA", "Americans", 12, 10, 0, &rules).unwrap();
+    let helipad = sim
+        .spawn_object("HELIPAD", "Americans", 16, 10, 0, &rules)
+        .unwrap();
+    let depot = sim
+        .spawn_object("DEPOT", "Americans", 22, 10, 0, &rules)
+        .unwrap();
+    let control = sim.control_projection();
+
+    assert_eq!(
+        sim.entry_click_action_with(
+            &control,
+            orca,
+            helipad,
+            crate::sim::world::EntryBaseAction::Select,
+            &rules
+        ),
+        Some(crate::sim::world::EntryClickAction::Enter),
+        "stock aircraft targeting a UnitRepair=yes building in its Dock= list gets Enter"
+    );
+    assert_eq!(
+        sim.entry_click_action_with(
+            &control,
+            orca,
+            depot,
+            crate::sim::world::EntryBaseAction::Select,
+            &rules
+        ),
+        Some(crate::sim::world::EntryClickAction::NoEnter),
+        "stock aircraft targeting a UnitRepair=yes building outside its Dock= list gets NoEnter"
+    );
+}
+
+#[test]
+fn aircraft_unload_passengers_clears_destination_and_target_like_megamission() {
+    let mut fx = Fixture::new("", "");
+    let carryall = fx.spawn("CARRY", 15, 15);
+    let tank = fx.spawn("TANK", 18, 15);
+    fx.order(Command::MoveToObject {
+        entity_id: carryall,
+        target_id: tank,
+    });
+    assert!(fx.run_until(1500, |sim| carried(sim, carryall, tank)));
+    fx.order(Command::Move {
+        entity_id: carryall,
+        target_rx: 24,
+        target_ry: 15,
+    });
+    assert!(fx.run_until(5, |sim| {
+        sim.substrate
+            .entities
+            .get(carryall)
+            .unwrap()
+            .navigation
+            .nav_com()
+            .is_some()
+    }));
+
+    fx.order(Command::UnloadPassengers {
+        transport_id: carryall,
+    });
+    assert!(
+        fx.sim
+            .substrate
+            .entities
+            .get(carryall)
+            .unwrap()
+            .navigation
+            .nav_com()
+            .is_none(),
+        "aircraft UnloadPassengers must clear destination via the megamission path"
+    );
+    assert!(
+        fx.run_until(600, |sim| !sim.substrate.entities.in_limbo(tank)),
+        "aircraft UnloadPassengers must promote and unload cargo"
     );
 }

@@ -12,6 +12,8 @@ use crate::sim::superweapon::chronosphere_tests::{
     charge_super, click, retail_rules_binding, step, world_with,
 };
 use crate::sim::superweapon::invulnerability::InvulnKind;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::assess_power_for_test;
 use crate::sim::world::{SimSoundEvent, Simulation};
 use serde_json::Value;
 
@@ -100,6 +102,55 @@ fn the_walk_matches_native() {
         }
     }
 }
+/// A power plant is 2x2. The original measures to its middle, so one whose
+/// near edge is 4 cells away stays out, and asks whether its owner counts the
+/// player as an ally. Ares takes every building with a cell in the circle, of
+/// the owners the player counts as allies, that is not being warped away.
+#[test]
+fn an_ares_force_shield_reaches_buildings_by_their_cells() {
+    let Some(mut rules) = retail_rules_binding(&[("FORCSHLD", 20)]) else {
+        return;
+    };
+    for ares in [false, true] {
+        rules.set_ares_for_test(ares);
+        let (world_rules, mut sim, _) = world_with(rules, 64, &[]);
+        rules = world_rules;
+        let russians = sim.interner.intern("Russians");
+        let caster = sim.houses.get_mut(&russians).unwrap();
+        caster.set_is_human_for_test(true);
+        // The Russians count the Americans as allies, not the other way round.
+        sim.house_alliances_mut_for_test()
+            .entry("RUSSIANS".to_string())
+            .or_default()
+            .insert("AMERICANS".to_string());
+        let mut spawn = |kind: &str, owner: &str, at: (u16, u16)| {
+            sim.spawn_object_at_height(kind, owner, at.0, at.1, 0, 0, &rules)
+                .unwrap()
+        };
+        spawn("NATECH", "Russians", (10, 10));
+        let near = spawn("GAPOWR", "Russians", (37, 40));
+        let edge = spawn("GAPOWR", "Russians", (44, 40));
+        let out = spawn("GAPOWR", "Russians", (40, 45));
+        let ally = spawn("GAPOWR", "Americans", (40, 36));
+        let tank = spawn("MTNK", "Russians", (41, 41));
+        let warping = spawn("GAPOWR", "Russians", (42, 38));
+        let status = sim.substrate.entities.status_mut(warping).unwrap();
+        status.set_warped_out_for_test(true);
+        assess_power_for_test(
+            &mut sim.substrate.entities,
+            &sim.interner,
+            &mut sim.power_states,
+            sim.session.binary_frame(),
+            &rules,
+        );
+        charge_super(&mut sim, russians, FORCE_SHIELD);
+        click(&mut sim, &rules, russians, FORCE_SHIELD, (40, 40));
+        let shielded = [near, edge, out, ally, tank, warping]
+            .map(|id| sim.substrate.entities.invulnerability(id).is_some());
+        let expected = [true, ares, false, ares, false, !ares];
+        assert_eq!(shielded, expected, "ares {ares}");
+    }
+}
 
 /// SuperClass::AI's head called once a frame: the countdown after each call,
 /// and the call on which `SpecialSound=` plays at the stored coordinate.
@@ -159,7 +210,7 @@ fn the_launch_matches_native() {
         let (world_rules, mut sim, _) = world_with(rules, 64, &[(cell, level as u8)]);
         rules = world_rules;
         if row["bridge"].as_bool().unwrap()
-            && let Some(terrain) = sim.resolved_terrain.as_mut()
+            && let Some(terrain) = sim.map.resolved_terrain.as_mut()
         {
             let index = terrain.index(cell.0, cell.1).unwrap();
             terrain.cells_mut_for_test()[index].bridge_facts.raw_flags =
@@ -169,7 +220,29 @@ fn the_launch_matches_native() {
         let sw_type = charge_super(&mut sim, russians, FORCE_SHIELD);
         let frame = sim.session.binary_frame();
         assert!(launch(
-            &mut sim,
+            sim.object_placement_scope_depth(),
+            &mut sim.substrate,
+            &mut sim.interner,
+            &mut sim.terrain_objects,
+            &sim.ore_growth_config,
+            &mut sim.ore_growth_state,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            &sim.fog,
+            &sim.house_alliances,
+            &mut sim.lifecycle_test_events,
+            &mut sim.sound_events,
+            &mut sim.projectiles,
+            &sim.houses,
+            &mut sim.map.resolved_terrain,
+            &sim.map.shared_cell_dummy,
+            &mut sim.map.overlay_grid,
+            &mut sim.map.smudge_grid,
+            &mut sim.dirty_cells,
+            &mut sim.power_states,
+            &mut sim.super_weapons,
+            &mut sim.alpha_shapes,
             &rules,
             russians,
             cell.0,
@@ -222,6 +295,7 @@ fn the_launch_matches_native() {
 /// `ForceShieldFading` plays at the cell on the 425th frame after the launch
 /// frame, once.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_force_shield_shields_allied_buildings_and_fades() {
     let Some(mut rules) = retail_rules_binding(&[("FORCSHLD", 20)]) else {
         return;
@@ -263,7 +337,13 @@ fn retail_force_shield_shields_allied_buildings_and_fades() {
         let far = spawn(&mut sim, "GAPOWR", "Russians", (44, 40));
         // Supply settled power before the launch-only charged fixture.
         // Building registration already counts the lab's native drain.
-        sim.assess_power_for_test(&rules);
+        assess_power_for_test(
+            &mut sim.substrate.entities,
+            &sim.interner,
+            &mut sim.power_states,
+            sim.session.binary_frame(),
+            &rules,
+        );
         assert!(!sim.power_states[&russians].is_low_power());
         charge_super(&mut sim, russians, FORCE_SHIELD);
         let launch_frame = sim.session.binary_frame();
@@ -272,8 +352,7 @@ fn retail_force_shield_shields_allied_buildings_and_fades() {
         let shield = |sim: &Simulation, id: u64| {
             sim.substrate
                 .entities
-                .get(id)
-                .and_then(|entity| entity.invulnerability.as_ref())
+                .invulnerability(id)
                 .map(|state| (state.kind(), state.timer().duration()))
         };
         let shielded = Some((InvulnKind::ForceShield, 500));
@@ -318,7 +397,11 @@ fn a_bridge_cell_walks_from_the_ground_centre() {
         return;
     };
     let (rules, mut sim, _) = world_with(rules, 64, &[]);
-    let terrain = sim.resolved_terrain.as_mut().expect("the world has a map");
+    let terrain = sim
+        .map
+        .resolved_terrain
+        .as_mut()
+        .expect("the world has a map");
     let index = terrain.index(40, 40).unwrap();
     terrain.cells_mut_for_test()[index].bridge_facts.raw_flags =
         crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL;
@@ -337,7 +420,13 @@ fn a_bridge_cell_walks_from_the_ground_centre() {
         .spawn_object_at_height("GAPOWR", "Russians", 43, 41, 0, 0, &rules)
         .unwrap();
     // This sparse geometry fixture supplies assessed power, then charge.
-    sim.assess_power_for_test(&rules);
+    assess_power_for_test(
+        &mut sim.substrate.entities,
+        &sim.interner,
+        &mut sim.power_states,
+        sim.session.binary_frame(),
+        &rules,
+    );
     assert!(!sim.power_states[&russians].is_low_power());
     let sw_type = charge_super(&mut sim, russians, FORCE_SHIELD);
     click(&mut sim, &rules, russians, FORCE_SHIELD, (40, 40));
@@ -345,8 +434,7 @@ fn a_bridge_cell_walks_from_the_ground_centre() {
     assert_eq!(
         sim.substrate
             .entities
-            .get(plant)
-            .and_then(|entity| entity.invulnerability.as_ref())
+            .invulnerability(plant)
             .map(|state| state.kind()),
         Some(InvulnKind::ForceShield)
     );
@@ -367,8 +455,30 @@ fn a_grant_keeps_the_countdown_and_releases_the_anim() {
     let (rules, mut sim, _) = world_with(rules, 64, &[]);
     let russians = sim.interner.intern("Russians");
     let sw_type = sim.interner.intern(FORCE_SHIELD);
-    let anim = super::super::spawn_super_anim(&mut sim, &rules, "FORCSHLD", [10368, 10368, 5])
-        .expect("FORCSHLD constructs");
+    let anim = super::super::spawn_super_anim(
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &mut sim.interner,
+        &mut sim.terrain_objects,
+        &sim.ore_growth_config,
+        &mut sim.ore_growth_state,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.sound_events,
+        &mut sim.projectiles,
+        &mut sim.map.resolved_terrain,
+        &sim.map.shared_cell_dummy,
+        &mut sim.map.overlay_grid,
+        &mut sim.map.smudge_grid,
+        &mut sim.dirty_cells,
+        &mut sim.alpha_shapes,
+        &rules,
+        "FORCSHLD",
+        [10368, 10368, 5],
+    )
+    .expect("FORCSHLD constructs");
     let mut instance = SuperWeaponInstance::new(sw_type, russians, 0);
     instance.arm_fade(100, [10368, 10368, 416]);
     instance.placement_anim = Some(anim);
@@ -380,7 +490,16 @@ fn a_grant_keeps_the_countdown_and_releases_the_anim() {
     sim.spawn_object_at_height("NATECH", "Russians", 20, 20, 0, 0, &rules)
         .unwrap();
 
-    super::super::grant_provided_supers(&mut sim, &rules, russians);
+    super::super::grant_provided_supers(
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.session,
+        &sim.houses,
+        &sim.power_states,
+        &mut sim.super_weapons,
+        &rules,
+        russians,
+    );
 
     let instance = &sim.super_weapons[&russians][&sw_type];
     assert!(instance.is_active);
@@ -447,7 +566,7 @@ mod sound_reference_history {
         assert_eq!(sw.start_sound.as_deref(), Some(expected_start));
         assert_eq!(sw.special_sound.as_deref(), Some(expected_fade));
         let mut sim = crate::sim::arena_fixture::rival_arena(rules, 23);
-        sim.intern_rule_type_ids(rules);
+        crate::sim::world::intern_rule_type_ids(&mut sim.interner, rules);
         sim.resolve_type_handles(rules);
         sim.session.set_game_mode(ScenarioGameMode::Skirmish);
         sim.session.game_options_mut_for_test().super_weapons = true;
@@ -456,7 +575,15 @@ mod sound_reference_history {
             let house = sim.houses.get_mut(&owner).unwrap();
             house.set_is_human_for_test(true);
             house.set_player_control_for_test(true);
-            construct_house_supers(&mut sim, rules, owner, false);
+            construct_house_supers(
+                &mut sim.interner,
+                &mut sim.native_unique_ids,
+                &mut sim.super_weapons,
+                sim.session.binary_frame(),
+                rules,
+                owner,
+                false,
+            );
         }
         let owner = sim.interner.get(OWNER).unwrap();
         sim.session.set_current_house_for_test(Some(owner));
@@ -479,18 +606,21 @@ mod sound_reference_history {
                 .any(|view| view.type_id == type_id && view.can_fire)
         );
         sim.sound_events.clear_for_test();
-        assert!(sim.apply_command_with_overlays(
-            None,
-            OWNER,
-            &Command::LaunchSuperWeapon {
-                sw_type_id: type_id,
-                target_rx: 10,
-                target_ry: 10
-            },
-            rules,
-            None,
-            &mut FrameEffects::default(),
-        ));
+        assert!(
+            (sim.apply_command_with_overlays(
+                crate::sim::command::CommandSender::Player(None),
+                OWNER,
+                &Command::LaunchSuperWeapon {
+                    sw_type_id: type_id,
+                    target_rx: 10,
+                    target_ry: 10
+                },
+                rules,
+                None,
+                &mut FrameEffects::default(),
+            ))
+            .is_ok()
+        );
         // StartSound is expanded by the app from this actual Launch fact and
         // the bound type. Its cue consumer is tested in sound_dispatch; core
         // owns the real delayed SpecialSound producer6CBCA8..6CBCCF below.
@@ -514,10 +644,7 @@ mod sound_reference_history {
         assert_eq!(
             sim.substrate
                 .entities
-                .get(provider)
-                .unwrap()
-                .invulnerability
-                .as_ref()
+                .invulnerability(provider)
                 .unwrap()
                 .kind(),
             crate::sim::superweapon::invulnerability::InvulnKind::ForceShield

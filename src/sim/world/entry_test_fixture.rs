@@ -1,6 +1,9 @@
 //! Shared native-shaped world fixture for live cell entry and bridge publication tests.
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::{ini_parser::IniFile, locomotor_type::MovementZone, ruleset::RuleSet};
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_type_handles;
+use crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map;
 use crate::sim::{
     bridge_state::BridgeRuntimeState,
     overlay_grid::OverlayGrid,
@@ -9,7 +12,7 @@ use crate::sim::{
 };
 use std::sync::Arc;
 
-pub(crate) fn fixture() -> (
+pub fn fixture() -> (
     Simulation,
     RuleSet,
     crate::rules::overlay_types::OverlayTypeRegistry,
@@ -17,7 +20,7 @@ pub(crate) fn fixture() -> (
     fixture_with_rules("")
 }
 
-pub(crate) fn fixture_with_rules(
+pub fn fixture_with_rules(
     extra: &str,
 ) -> (
     Simulation,
@@ -27,8 +30,35 @@ pub(crate) fn fixture_with_rules(
     fixture_with_rules_and_fixed_art(extra, &IniFile::from_str(""))
 }
 
+/// Phobos gattling vehicle whose stage-1 weapon (`Weapon3`) can damage walls
+/// while its primary (`Weapon1`) cannot, with OverlayTypes id 0 as a wooden
+/// wall. Used by the Phobos wall-hook call-site regression tests.
+pub fn gattling_wall_fixture() -> (
+    Simulation,
+    RuleSet,
+    crate::rules::overlay_types::OverlayTypeRegistry,
+) {
+    fixture_with_rules(
+        "[General]\nPhobos=yes\n\
+         [VehicleTypes]\n0=GAT\n\
+         [GAT]\nStrength=100\nSpeedType=Track\nSpeed=5\nTurretCount=1\n\
+         IsGattling=yes\nWeaponCount=4\n\
+         Weapon1=W0\nWeapon2=W1\nWeapon3=W2\nWeapon4=W3\n\
+         [WeaponTypes]\n0=W0\n1=W1\n2=W2\n3=W3\n\
+         [W0]\nDamage=10\nROF=20\nRange=5\nProjectile=P\nWarhead=SA\n\
+         [W1]\nDamage=10\nROF=20\nRange=5\nProjectile=P\nWarhead=SA\n\
+         [W2]\nDamage=10\nROF=20\nRange=5\nProjectile=P\nWarhead=Super\n\
+         [W3]\nDamage=10\nROF=20\nRange=5\nProjectile=P\nWarhead=Super\n\
+         [SA]\nWall=no\nWood=no\n\
+         [Super]\nWall=yes\nWood=yes\n\
+         [Projectiles]\n0=P\n\
+         [P]\nAG=yes\nAA=no\n\
+         [O0]\nWall=yes\nArmor=Wood\n",
+    )
+}
+
 /// Build the ordinary entry fixture with explicit ART available to native type reads.
-pub(crate) fn fixture_with_rules_and_fixed_art(
+pub fn fixture_with_rules_and_fixed_art(
     extra: &str,
     art: &IniFile,
 ) -> (
@@ -50,19 +80,29 @@ pub(crate) fn fixture_with_rules_and_fixed_art(
     let mut sim = Simulation::with_seed(31);
     // Match production initialization: every registered type exists before
     // building the derived table, including types first spawned after load.
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
     sim.playfield_bounds = Some(parts.bounds);
     // Map Size height, which map load installs with the bounds
     // (`install_playfield_from_map_header`).
     sim.playfield_size_height = Some(16);
     sim.session.set_map_width_for_test(33);
     sim.session.set_map_height_for_test(33);
-    sim.overlay_grid = Some(OverlayGrid::new(33, 33));
-    sim.bridge_state = Some(parts.bridges.clone());
-    sim.zone_grid = Some(parts.zones.clone().into());
-    sim.path_grid = Some(Arc::new(parts.path.clone()));
-    sim.install_resolved_terrain_for_new_map(terrain);
+    sim.map.overlay_grid = Some(OverlayGrid::new(33, 33));
+    sim.map.bridge_state = Some(parts.bridges.clone());
+    sim.map.zone_grid = Some(parts.zones.clone().into());
+    sim.map.path_grid = Some(Arc::new(parts.path.clone()));
+    install_resolved_terrain_for_new_map(
+        &mut sim.terrain_objects,
+        &mut sim.houses,
+        &mut sim.movement_pass_cache,
+        &mut sim.map.resolved_terrain,
+        &mut sim.map.shared_cell_dummy,
+        &mut sim.map.real_cell_bridge_flags_0x1180,
+        &mut sim.map.dynamic_terrain_cells,
+        &mut sim.map.ice_cracks,
+        terrain,
+    );
     // Map load also sizes the ore queue stores from the same `[Map] Size`
     // rect (`initialize_native_tiberium_queues`); this map holds no ore.
     let frame = sim.session.binary_frame();
@@ -75,10 +115,75 @@ pub(crate) fn fixture_with_rules_and_fixed_art(
         assert!(crate::sim::cell_rect::cell_is_in_playfield_height_aware(
             (p.0, p.1),
             sim.playfield_bounds,
-            sim.resolved_terrain.as_ref()
+            sim.map.resolved_terrain.as_ref()
         ));
     }
     (sim, rules, parts.rules.overlay_registry().clone())
+}
+
+/// The row of the bridge in [`broken_bridge_beside_a_ford`].
+pub const FORD_BRIDGE_ROW: u16 = 19;
+
+/// A river over columns 18 to 21 with a broken high bridge across it on
+/// [`FORD_BRIDGE_ROW`] and a ford from row 26 on, and an Engineer at the
+/// bridge's west end.
+pub fn broken_bridge_beside_a_ford() -> (Simulation, RuleSet, u64) {
+    use crate::map::bridge_rim_tiles::HighBridgeRimTiles;
+    use crate::map::resolved_terrain::zone_class;
+    use crate::rules::terrain_rules::LandType;
+    use crate::sim::sim_geo::{BridgeEndpointRecord, BridgeRecordKind};
+
+    let (mut sim, rules, _) =
+        fixture_with_rules("[Water]\nFoot=0%\nTrack=0%\nWheel=0%\nFloat=100%\nBuildable=no\n");
+    sim.native_unique_ids =
+        Some(crate::sim::native_identity::NativeUniqueIdCursor::test_at_current_value(1000));
+    let engineer = sim
+        .spawn_object("ENGINEER", "Americans", 17, FORD_BRIDGE_ROW, 0, &rules)
+        .unwrap();
+    let terrain = sim.map.resolved_terrain.as_mut().unwrap();
+    crate::map::resolved_terrain::install_water_repair_test_catalog_with_rules(
+        terrain,
+        &rules.terrain_rules,
+    );
+    terrain.set_land_speed_rules_for_test(&rules.terrain_rules);
+    let water = LandType::Water.as_index();
+    let costs = terrain.land_speed_costs(i32::from(water));
+    for y in 0..26 {
+        for x in 18..=21 {
+            let cell = terrain.cell_mut_for_test(x, y).unwrap();
+            cell.final_tile_index = 1;
+            cell.land_type = water;
+            cell.base_land_type = water;
+            cell.speed_costs = costs;
+            cell.base_speed_costs = costs;
+            cell.zone_type = zone_class::WATER;
+            cell.ground_walk_blocked = true;
+        }
+    }
+    terrain.test_set_high_bridge_rim_tiles(HighBridgeRimTiles {
+        base: 100,
+        top_left: [8, 8],
+        bottom_right: [7, 7],
+        ..HighBridgeRimTiles::ABSENT
+    });
+    for (x, tile, sub, flags) in [(17, 107, 8, 0x180), (22, 106, 4, 0)] {
+        let cell = terrain.cell_mut_for_test(x, FORD_BRIDGE_ROW).unwrap();
+        cell.final_tile_index = tile;
+        cell.final_sub_tile = sub;
+        cell.bridge_facts.raw_flags |= flags;
+    }
+    sim.map
+        .bridge_state
+        .as_mut()
+        .unwrap()
+        .test_set_endpoint_records(vec![BridgeEndpointRecord {
+            endpoint_a: (17, FORD_BRIDGE_ROW),
+            endpoint_b: (22, FORD_BRIDGE_ROW),
+            active: false,
+            bridge_kind: BridgeRecordKind::High,
+        }]);
+    assert!(sim.rebuild_dynamic_navigation(&rules));
+    (sim, rules, engineer)
 }
 
 /// The rules and map of one entry fixture.

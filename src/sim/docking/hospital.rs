@@ -5,9 +5,11 @@
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::mission::authority::LiveReadyInputProvider;
+use crate::sim::mission::authority::mission_queue_exact;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::passenger::{DepartureRoute, depart_cargo_head};
 use crate::sim::radio::{self, RadioMessage, RadioResponse};
+use crate::sim::world::house_is_human_player;
 use crate::sim::world::{FrameEffects, SimSoundEvent, Simulation};
 use crate::util::native_x87::{
     MaskedX87Chop53 as X87, MaskedX87Ordering as Ordering, NativeF64Bits,
@@ -22,19 +24,32 @@ pub(super) fn mission_repair(
 ) -> i32 {
     let now = sim.session.binary_frame();
     //44BA44 reads the live BuildingType+684 Ammo, not an instance cache.
-    let type_ammo = sim
+    // Phobos' 0x44B8F1 hook replaces the stock Rules+0x16F0 load at44B8F1,
+    // so the same threshold consumes the building's Units.RepairRate.
+    let (type_ammo, repair_rate) = sim
         .substrate
         .entities
         .get(hospital)
         .and_then(|building| sim.object_type(building.type_ref(), rules))
-        .map_or(-1, |object| object.ammo);
-    let Some(building) = sim.substrate.entities.get_mut(hospital) else {
+        .map_or((-1, rules.general.infantry_repair_rate), |object| {
+            (
+                object.ammo,
+                if rules.phobos() {
+                    object
+                        .phobos_units_repair_rate
+                        .unwrap_or(rules.general.infantry_repair_rate)
+                } else {
+                    rules.general.infantry_repair_rate
+                },
+            )
+        });
+    let Some((building, mission)) = sim.substrate.entities.get_mut_with_mission(hospital) else {
         return 1;
     };
-    let state = building.mission.handler_state();
+    let state = mission.handler_state();
     if state == 0 {
         //44BA0B: status2, ready0, progress0, stage rate/increment1.
-        building.mission.set_handler_state(2);
+        mission.set_handler_state(2);
         building.mission_leaf.set_building_ready_latch(0);
         building
             .mission_leaf
@@ -52,9 +67,7 @@ pub(super) fn mission_repair(
         //44B8E6: compare the unrounded double rate*900 with the signed
         //Stage value, including the native unordered branch.
         let threshold = X87::mul(
-            X87::load_f64(NativeF64Bits::from_bits(
-                rules.general.infantry_repair_rate.to_bits(),
-            )),
+            X87::load_f64(NativeF64Bits::from_bits(repair_rate.to_bits())),
             X87::load_i32(900),
         );
         if X87::compare(threshold, X87::load_i32(progress)) == Ordering::Greater {
@@ -72,7 +85,7 @@ pub(super) fn mission_repair(
         ) {
             if response == RadioResponse::RepairComplete
                 && let Some(building) = sim.substrate.entities.get(hospital)
-                && sim.house_is_human_player(building.owner())
+                && house_is_human_player(&sim.session, &sim.houses, building.owner())
             {
                 //44B939/50B6F0: player-house gate covers radar/EVA AND HealCrateSound;
                 //EVA itself is further gated by the app's radar admission.
@@ -99,7 +112,7 @@ pub(super) fn mission_repair(
                 }
                 // MissionRepair44B9A3 plays after radar/EVA and before the
                 // patient is removed from cargo at44B9B7.
-                effects.flush_sound(sim, rules);
+                effects.flush_sound(|| sim.client_world(), rules);
             }
             //44B9A8/44B9E0: pop first, call the existing443C60 exit,
             //ignore its return. A blocked exit is not an absorber retry.
@@ -123,7 +136,14 @@ pub(super) fn mission_repair(
                 effects,
             );
             if response != RadioResponse::InsufficientFunds {
-                let _ = sim.mission_queue_exact(
+                let _ = mission_queue_exact(
+                    &sim.substrate.occupancy,
+                    &mut sim.substrate.entities,
+                    &mut sim.substrate.miners,
+                    &sim.interner,
+                    &sim.houses,
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.session.binary_frame(),
                     hospital,
                     MissionId::from_known(MissionType::Guard),
                     0,
@@ -136,13 +156,12 @@ pub(super) fn mission_repair(
     }
     //44C819: initial/other states use this mission's configured Rate;
     //subsequent state2 visits return literal1, without random draws.
-    sim.substrate.entities.get(hospital).map_or(1, |building| {
-        rules.mission_control.rate_frames(
-            building
-                .mission
-                .current()
-                .known()
-                .unwrap_or(MissionType::Repair),
-        )
-    })
+    sim.substrate
+        .entities
+        .mission(hospital)
+        .map_or(1, |mission| {
+            rules
+                .mission_control
+                .rate_frames(mission.current().known().unwrap_or(MissionType::Repair))
+        })
 }

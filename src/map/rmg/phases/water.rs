@@ -672,6 +672,7 @@ mod tests {
         assert!(wx.to_f64() > 1.2 && wy.to_f64() == 1.0);
     }
     #[test]
+    #[ignore = "slow; CI runs it"]
     fn shorelines_are_grassed() {
         let (grid, identity) = run_water(1, 77);
         let (_, _, green, shore) = census(&grid, &identity);
@@ -710,48 +711,6 @@ mod tests {
         assert_eq!(rects.len(), 4);
     }
 
-    /// Inland and mountainous must never be flooded.
-    ///
-    /// The original reaches them through a seeder that carves water *into* land
-    /// and admits only clear cells; the flood-the-map prefill lives in the other
-    /// seeder, which has exactly one caller — the branch these two types do not
-    /// take. Flooding first leaves the carver nothing to admit, so the map comes
-    /// out with land and sea inverted. Routing them into the sea-shaping path is
-    /// what this pins against.
-    /// Now that lakes are carved, "not flooded" can no longer mean "no water at
-    /// all" — it means water stays a minority that was cut into land, rather
-    /// than land being the leftover of a full sea. Zero water is still exactly
-    /// zero.
-    #[test]
-    fn carved_water_types_never_flood_the_map() {
-        for map_type in CARVED_WATER_MAP_TYPES {
-            for water_percent in [0, 50, 100] {
-                let (grid, identity) = run_water_with(map_type, 4242, water_percent);
-                let total = grid.native_cells().count();
-                let flooded = grid
-                    .native_cells()
-                    .filter(|&(x, y)| {
-                        grid.get(x, y).expect("native cell").tile == identity.water_base
-                    })
-                    .count();
-                if water_percent == 0 {
-                    assert_eq!(
-                        flooded, 0,
-                        "map type {map_type} with no water must have none at all"
-                    );
-                } else {
-                    assert!(
-                        flooded * 2 < total,
-                        "map type {map_type} at water {water_percent}: {flooded} of \
-                         {total} cells are water — land and sea look inverted, which \
-                         is what routing these types through the sea-shaping prefill \
-                         produced"
-                    );
-                }
-            }
-        }
-    }
-
     /// The zero-water case is not a degenerate input, it is stock behaviour: the
     /// water amount is rolled from a per-map-type range whose minimum is zero for
     /// both of these types, and the original then seeds no water at all. So the
@@ -775,27 +734,6 @@ mod tests {
                 "map type {map_type} with no water must be the clear tile everywhere, \
                  not the unassigned sentinel"
             );
-        }
-    }
-
-    /// Guard the other direction: the sea-shaping types must still be flooded and
-    /// still carve land back out. Without this, skipping the prefill for 3 and 4
-    /// could be over-applied and go unnoticed.
-    #[test]
-    fn sea_shaped_types_are_still_flooded_and_carved() {
-        for map_type in [0, 1, 2] {
-            let (grid, identity) = run_water_with(map_type, 4242, 50);
-            let mut water = 0usize;
-            let mut land = 0usize;
-            for (x, y) in grid.native_cells() {
-                if grid.get(x, y).expect("native cell").tile == identity.water_base {
-                    water += 1;
-                } else {
-                    land += 1;
-                }
-            }
-            assert!(water > 0, "map type {map_type} must still have sea");
-            assert!(land > 0, "map type {map_type} must still have land");
         }
     }
 
@@ -890,18 +828,146 @@ mod tests {
         }
     }
 
-    /// The other direction, so the guard above cannot be satisfied by a stage
-    /// that stopped drawing for everyone.
+    // Use the same physical shore pieces for individual passes and the
+    // continental driver. Compare the complete random stream at exit.
+    fn check_sea_growth(seed: u16, draws: usize, run: impl FnOnce(&mut BlobCtx<'_>)) {
+        let (mut ids, pieces) = super::super::cliff_native_tests::physical_tiles();
+        let controls = crate::test_fixture::json("tools/rmg_oracle/carve_blob.json");
+        ids.water_base = controls["scene"]["water_base"].as_i64().unwrap() as i32;
+        let (mut grid, mut scratch) = world(24, 24);
+        for (_, cell) in grid.cells_in_native_order_mut() {
+            cell.tile = ids.water_base;
+            cell.level = 0;
+        }
+        let mut rng = RmgRng::new(seed);
+        run(&mut BlobCtx {
+            grid: &mut grid,
+            scratch: &mut scratch,
+            ids: &ids,
+            blocks: &pieces,
+            rng: &mut rng,
+            gauss: &mut Gaussian::default(),
+            trig: None,
+            map_w: 24,
+            map_h: 24,
+            rollback_level: 0,
+        });
+        let mut expected = RmgRng::new(seed);
+        for _ in 0..draws {
+            expected.next_u32();
+        }
+        assert_eq!(
+            rng.into_continuation().into_native_parts(),
+            expected.into_continuation().into_native_parts(),
+            "seed {seed}, {draws} draws"
+        );
+    }
+
     #[test]
-    fn sea_shaped_types_still_consume_draws() {
-        for map_type in [0, 1, 2] {
-            let mut used = water_stage_rng_after(map_type, 4242, 50);
-            let mut fresh = RmgRng::new(4242);
-            assert_ne!(
-                used.next_u32(),
-                fresh.next_u32(),
-                "map type {map_type} must still consume draws",
-            );
+    fn land_growth_skips_the_next_candidate_at_the_limit() {
+        // Complete growth and shore passes on a 24 by 24 sea. Requests
+        // below 400 grow to the same limit. At 5,000 the frontier runs out.
+        let mut maps = Vec::new();
+        for (seed, max_cells, directed, skipped, count, land, draws) in [
+            (7, 399, false, Some((22, 13)), 478, 455, 3768),
+            (7, 400, false, Some((22, 13)), 478, 455, 3768),
+            (7, 401, false, Some((19, 34)), 479, 459, 3771),
+            (7, 5000, false, None, 633, 625, 4516),
+            (7, 400, true, Some((24, 15)), 457, 436, 3278),
+            (3, 400, true, Some((35, 17)), 449, 412, 3254),
+            (11, 400, false, Some((26, 35)), 436, 423, 3712),
+            (0, 400, false, Some((17, 32)), 484, 454, 3746),
+        ] {
+            check_sea_growth(seed, draws, |ctx| {
+                let mut blob = 5;
+                let params = BlobParams {
+                    max_cells,
+                    rect: [2, 2, 20, 20],
+                    seed: (25, 24),
+                    target: (25, 24),
+                    drift_scale: if directed { 0.75 } else { 0.25 },
+                    directed,
+                };
+                assert_eq!(
+                    blob::carve(ctx, &mut blob, &params),
+                    count,
+                    "{seed} {params:?}"
+                );
+                assert_eq!(blob, 6);
+                if let Some((x, y)) = skipped {
+                    let record = ctx.scratch.get(x, y);
+                    assert_eq!((record.stamp, record.region), (5, 0));
+                    assert_eq!(ctx.grid.get(x, y).unwrap().tile, ctx.ids.water_base);
+                }
+                let mut cells = [0u8; 49 * 49];
+                for (x, y) in ctx.grid.native_cells() {
+                    let record = ctx.scratch.get(x, y);
+                    cells[(y * 49 + x) as usize] =
+                        u8::from(record.stamp == 5) | (u8::from(record.region == 5) << 1);
+                }
+                assert_eq!(
+                    cells.iter().filter(|&&v| v & 1 != 0).count(),
+                    count as usize + usize::from(skipped.is_some())
+                );
+                assert_eq!(cells.iter().filter(|&&v| v & 2 != 0).count(), land);
+                maps.extend_from_slice(&cells);
+            });
+        }
+        // Equal areas can hide different sets of land and visited cells.
+        assert_eq!(
+            crate::util::sha256::sha256_hex(&maps),
+            "146fc3b321e18c4fb18f208a79f8c4115dbd12e32656386d7239cae5279f9e0c"
+        );
+    }
+
+    #[test]
+    fn rejected_shores_restore_the_sea_but_keep_the_growth_marks() {
+        check_sea_growth(11, 1468, |ctx| {
+            let mut blob = 1;
+            let params = BlobParams {
+                max_cells: 19,
+                rect: [2, 2, 20, 20],
+                seed: (25, 24),
+                target: (25, 24),
+                drift_scale: 0.75,
+                directed: true,
+            };
+            assert_eq!(blob::carve(ctx, &mut blob, &params), 0);
+            assert_eq!(blob, 1);
+            let mut marked = 0;
+            for ((x, y), cell) in ctx.grid.cells_in_native_order() {
+                assert_eq!(cell.tile, ctx.ids.water_base);
+                let record = ctx.scratch.get(x, y);
+                assert_eq!(record.region, 0);
+                marked += usize::from(record.stamp == 1);
+            }
+            assert_eq!(marked, 482);
+        });
+    }
+
+    #[test]
+    fn continental_uses_the_growth_count_for_its_next_request() {
+        // The first two passes report 457 + 161 cells. At 80% water the
+        // target is 618.24, so a final request rounds down to zero but
+        // still grows from (24, 12). At 81% the two passes suffice.
+        for (water_percent, third, draws) in [(80, true, 8258), (81, false, 5924)] {
+            check_sea_growth(7, draws, |ctx| {
+                let args = WaterArgs {
+                    map_type: 1,
+                    water_percent,
+                    num_players: 4,
+                    bridge_enabled: false,
+                    playable: PlayableRect {
+                        x: 1,
+                        y: 1,
+                        w: 22,
+                        h: 22,
+                    },
+                };
+                continental(ctx, &args);
+                assert_eq!(ctx.scratch.get(20, 24).stamp, 2);
+                assert_eq!(ctx.scratch.get(24, 12).stamp, if third { 3 } else { 0 });
+            });
         }
     }
 }

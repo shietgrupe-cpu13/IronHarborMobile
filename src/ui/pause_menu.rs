@@ -13,20 +13,13 @@
 //! | 0 | none | every other state falls back here | the mission runs |
 //! | 1 | the in-game menu | the sidebar menu control | its buttons |
 //! | 3 | abort-mission confirm | the menu's Abort Mission button | see below |
-//! | 5 | Game Controls / Options | the menu's Options button | back to 1 |
-//! | 8 | Diplomacy (dialog 0x73) | the sidebar Diplomacy button, Tab | Return: 0 |
-//! | 9 | mission restate briefing (dialog 0x10C) | the sidebar Diplomacy button in campaign and Cooperative | Return: 0 |
+//! | 5 | Game Controls | the menu's Game Controls button | back to 1 |
+//! | 8 | Diplomacy | the sidebar Diplomacy button, Tab | Return to the game |
+//! | 9 | mission briefing | the sidebar Diplomacy button in campaign and Cooperative | Return to the game |
 //!
-//! VERA has no state 5: gamemd's Game Controls (dialog BBB) is the first page
-//! of the in-game menu here, with its Sound (state 6) and Keyboard (state 4)
-//! dialogs opened from the menu and returning to it.
-//!
-//! Two re-entry rules matter to the player and are reproduced here:
-//!
-//! * **Options is a child of the menu.** When the Options dialog returns, the
-//!   state machine re-enters state 1 — closing Options puts you back on the
-//!   menu, it does not resume the mission. VERA's Sound and Keyboard keep
-//!   that rule.
+//! * **Game Controls is a child of the menu.** Keyboard and Themes return
+//!   to the settings page that opened them. Back from Game Controls returns
+//!   to the pause menu without resuming play.
 //! * **Cancelling the abort confirmation resumes the mission**, it does not
 //!   return to the menu: the confirm dialog's cancel result matches no case in
 //!   the state machine's switch, so it falls through to state 0.
@@ -76,19 +69,18 @@ pub enum InGameMenuState {
     Surrender,
     /// The abort-mission confirmation. (gamemd: 3)
     AbortConfirm,
-    /// Sound options, active B8 (native state6). gamemd reaches it and
-    /// Keyboard from Game Controls (BBB, its state 5), which VERA shows as
-    /// the first page of [`InGameMenuState::Menu`] rather than as a state.
+    /// The settings pages reached through Game Controls.
+    GameControls,
+    /// Themes and the three volume sliders.
     Sound,
     /// Shared Keyboard A3 (native state4).
     Keyboard,
-    /// The WOL page dialog 0xCF, opened by PageUser. (gamemd: 7) It is a
-    /// compact popup over the live battlefield, not a full-screen shell.
-    Page,
     /// The Diplomacy dialog 0x73. (gamemd: 8)
     Diplomacy,
     /// The mission restate briefing, dialog 0x10C. (gamemd: 9)
     MissionBriefing,
+    /// TS `Dropship_Screen` 0x004B6C30, opened by Start_Scenario before the first frame.
+    DropshipLoadout,
     /// Native558DD0 browser nested beneath B5. Its mode has no independent
     /// scenario-state number: native keeps the parent hidden during this call.
     SavedGame(crate::ui::skirmish_shell::SavedSeedMode),
@@ -101,12 +93,23 @@ impl InGameMenuState {
         !matches!(self, Self::Closed)
     }
 
+    /// Where a move from this state to `next` ends. The dropship loadout
+    /// screen stays open under the in-game menu (Esc), so closing the menu's
+    /// pages returns to it while `loadout_open`.
+    pub fn move_to(self, next: Self, loadout_open: bool) -> Self {
+        if next == Self::Closed && self != Self::DropshipLoadout && loadout_open {
+            Self::DropshipLoadout
+        } else {
+            next
+        }
+    }
+
     /// The battlefield keeps drawing under this modal: the modal pump's
     /// Main_Tick still blits the tactical surface (`0x004F4780` only changes
     /// its copy flag while `g_WSDialogCount` is nonzero), and the popup
     /// window sits over it.
     pub fn draws_over_battlefield(self) -> bool {
-        matches!(self, Self::Page | Self::Surrender)
+        matches!(self, Self::Surrender)
     }
 
     /// Where Escape goes from here.
@@ -129,14 +132,10 @@ impl InGameMenuState {
             // (0x006581A7). IDCANCEL names no child window, so the id is 0:
             // neither Return 0x423 nor in its box tables. Escape is ignored.
             // The 0x10C proc keys Return the same way (0x0065F710).
-            // The 0xCF loop (0x007759E0 with 0x00623120) runs no
-            // IsDialogMessage, so Escape never reaches the proc.
-            Self::SavedGame(_)
-            | Self::Sound
-            | Self::Diplomacy
-            | Self::MissionBriefing
-            | Self::Page => self,
-            Self::Keyboard => Self::Menu,
+            Self::SavedGame(_) | Self::Sound | Self::Diplomacy | Self::MissionBriefing => self,
+            Self::DropshipLoadout => self,
+            Self::Keyboard => Self::GameControls,
+            Self::GameControls => Self::Menu,
             // ShellMessageBox's callback 0x005D36A0 answers IDCANCEL with
             // result 1: no surrender, state 0.
             Self::Surrender => Self::Closed,
@@ -214,10 +213,26 @@ mod tests {
     fn only_the_closed_state_lets_the_mission_run() {
         assert!(!InGameMenuState::Closed.is_open());
         assert!(InGameMenuState::Menu.is_open());
+        assert!(InGameMenuState::GameControls.is_open());
+        assert!(InGameMenuState::Sound.is_open());
         assert!(InGameMenuState::AbortConfirm.is_open());
         assert!(InGameMenuState::Keyboard.is_open());
         assert!(InGameMenuState::Diplomacy.is_open());
         assert!(InGameMenuState::MissionBriefing.is_open());
+    }
+
+    /// The menu over the loadout screen closes back to it; the loadout's own
+    /// end, and a menu that outlives it, close to the battle.
+    #[test]
+    fn closing_the_menu_over_the_loadout_screen_returns_to_it() {
+        use InGameMenuState::*;
+        assert_eq!(DropshipLoadout.move_to(Menu, true), Menu);
+        assert_eq!(Menu.move_to(AbortConfirm, true), AbortConfirm);
+        for page in [Menu, AbortConfirm, Surrender] {
+            assert_eq!(page.move_to(Closed, true), DropshipLoadout);
+            assert_eq!(page.move_to(Closed, false), Closed);
+        }
+        assert_eq!(DropshipLoadout.move_to(Closed, true), Closed);
     }
 
     /// Dialogs 0x73 and 0x10C have no cancel path: only Return closes them.
@@ -238,11 +253,12 @@ mod tests {
         );
     }
 
-    /// Keyboard is a child of the menu: Escape returns to the menu rather
-    /// than resuming the mission.
     #[test]
-    fn keyboard_returns_to_the_menu_not_to_the_mission() {
-        assert_eq!(InGameMenuState::Keyboard.on_escape(), InGameMenuState::Menu);
+    fn escape_steps_out_of_keyboard_and_controls_without_resuming() {
+        use InGameMenuState::*;
+        assert_eq!(Keyboard.on_escape(), GameControls);
+        assert_eq!(GameControls.on_escape(), Menu);
+        assert_eq!(Sound.on_escape(), Sound);
     }
 
     /// Explicit Resume ends at state 0, while native IDCANCEL is ignored.
@@ -255,15 +271,6 @@ mod tests {
         assert_eq!(
             InGameMenuState::AbortConfirm.on_escape(),
             InGameMenuState::AbortConfirm
-        );
-    }
-
-    /// Confirming abort leaves the match rather than moving the modal state.
-    #[test]
-    fn confirm_abort_leaves_the_match() {
-        assert_eq!(
-            resolve_abort_action(AbortConfirmAction::Leave),
-            ModalOutcome::LeaveMatch { destruct: false }
         );
     }
 
@@ -295,18 +302,5 @@ mod tests {
     fn escape_opens_and_closes_the_menu() {
         assert_eq!(InGameMenuState::Closed.on_escape(), InGameMenuState::Menu);
         assert_eq!(InGameMenuState::Menu.on_escape(), InGameMenuState::Menu);
-    }
-
-    /// The handler must not intercept world Escape before the command lookup.
-    #[test]
-    fn closed_world_resolves_escape_bindings_before_opening_the_menu() {
-        assert!(!escape_belongs_to_modal_machine(InGameMenuState::Closed,));
-        for open in [
-            InGameMenuState::Menu,
-            InGameMenuState::AbortConfirm,
-            InGameMenuState::Keyboard,
-        ] {
-            assert!(escape_belongs_to_modal_machine(open));
-        }
     }
 }

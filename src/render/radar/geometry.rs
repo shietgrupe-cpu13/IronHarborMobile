@@ -21,7 +21,7 @@ const ONE_OVER_CELL_BITS: u32 = 0x3b80_0000;
 /// 0x00654490`, `GenerateTerrainSurface @ 0x006547C0`, and
 /// `RebuildRadarSurfaces @ 0x00654650`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(in crate::render) struct NativeRadarSurfaceGeometry {
+pub struct NativeRadarSurfaceGeometry {
     raw_offset_x: i32,
     raw_offset_y: i32,
     raw_width: i32,
@@ -56,16 +56,16 @@ impl NativeRadarSurfaceGeometry {
         // mode 1 to `MapClass::IsCellInPlayfield @ 0x00578460`. This is
         // deliberately distinct from the mode-zero terrain/overlay surface.
         let valid_cells: Vec<(i32, i32)> = terrain
-            .iter()
-            .filter(|cell| {
+            .surface_cells()
+            .filter(|&((x, y), cell)| {
                 bounds.contains_height_aware_packed(
-                    i32::from(cell.rx),
-                    i32::from(cell.ry),
+                    i32::from(x),
+                    i32::from(y),
                     cell.level as i8,
                     cell.slope_type,
                 )
             })
-            .map(|cell| (i32::from(cell.rx as i16), i32::from(cell.ry as i16)))
+            .map(|((x, y), _)| (i32::from(x as i16), i32::from(y as i16)))
             .collect();
         let raw_offset_y = valid_cells.iter().map(|&(x, y)| x.wrapping_add(y)).min()?;
 
@@ -104,7 +104,7 @@ impl NativeRadarSurfaceGeometry {
         )
     }
 
-    pub(in crate::render) fn from_raw_rect(
+    pub fn from_raw_rect(
         raw_offset_x: i32,
         raw_offset_y: i32,
         raw_width: i32,
@@ -153,6 +153,23 @@ impl NativeRadarSurfaceGeometry {
         (pixel_x, pixel_y)
     }
 
+    /// Where the map shows on this surface drawn over a rect of any size: the
+    /// point of cell (0, 0)'s corner, and how far a step of x - y goes right
+    /// and one of x + y down. Unlike [`Self::cell_to_surface_pixel`] it rounds
+    /// nothing.
+    pub fn projection_over(self, [x, y, width, height]: [f32; 4]) -> ([f32; 2], [f32; 2]) {
+        let step = [
+            self.zoom * width / self.generated_width as f32,
+            self.zoom * height / self.generated_height as f32,
+        ];
+        // A cell is two raw pixels wide around its middle and one high.
+        let origin = [
+            x + (self.raw_offset_x + 1) as f32 * step[0],
+            y - (self.raw_offset_y as f32 + 0.5) * step[1],
+        ];
+        (origin, step)
+    }
+
     /// Raw `FillTerrainColors @ 0x00654EA0` footprint origin before the
     /// function clips its native two-by-one cell rectangle.
     pub const fn cell_to_raw_pixel(self, cell: (u16, u16)) -> (i32, i32) {
@@ -162,6 +179,31 @@ impl NativeRadarSurfaceGeometry {
             self.raw_offset_x.wrapping_sub(y).wrapping_add(x),
             y.wrapping_sub(self.raw_offset_y).wrapping_add(x),
         )
+    }
+
+    /// Radar_Cell (`0x006565A0`): clip the two raw columns, then mark
+    /// the scaled rectangle and its one-pixel fringe on the primary surface.
+    pub(super) fn dirty_cell_pixels(self, cell: (u16, u16)) -> Option<[i32; 4]> {
+        let [left, top, right, bottom] = self.terrain_patch_pixels(cell)?;
+        Some([(left - 1).max(0), (top - 1).max(0), right, bottom])
+    }
+
+    /// The scaled intersection returned by GenerateTerrainSurface (0x006547C0)
+    /// for the two raw columns processed by ProcessDirtyCells (0x00655250).
+    pub fn terrain_patch_pixels(self, cell: (u16, u16)) -> Option<[i32; 4]> {
+        let (x, y) = self.cell_to_raw_pixel(cell);
+        let left = x.max(0);
+        let right = (x + 2).min(self.raw_width);
+        if left >= right || y < 0 || y >= self.raw_height {
+            return None;
+        }
+        let scaled = |v| native_ftol(X87Chop53::mul(X87Chop53::load_i32(v), load_f32(self.zoom)));
+        Some([
+            scaled(left),
+            scaled(y),
+            (scaled(right) + 1).min(self.generated_width),
+            (scaled(y + 1) + 1).min(self.generated_height),
+        ])
     }
 
     /// `RenderCellPixel @ 0x00655CB8..0x00655D03` inverse used for the
@@ -216,13 +258,10 @@ impl NativeRadarSurfaceGeometry {
         let raw_y = world_y_leptons
             .wrapping_sub(self.raw_offset_y.wrapping_mul(256))
             .wrapping_add(world_x_leptons);
-        let project = |raw| {
-            native_ftol(X87Chop53::mul(
-                X87Chop53::mul(X87Chop53::load_i32(raw), load_f32(self.zoom)),
-                load_constant(ONE_OVER_CELL_BITS),
-            ))
-        };
-        let mut pixel = (project(raw_x), project(raw_y));
+        let mut pixel = (
+            surface_pixel(raw_x, self.zoom),
+            surface_pixel(raw_y, self.zoom),
+        );
         if clamp {
             // `0x006557F0` raises to 0, then lowers to the image's last pixel:
             // an empty image gives -1 (`i32::clamp` would panic on it).
@@ -320,6 +359,46 @@ fn native_aspect_fit(raw_width: i32, raw_height: i32) -> (f32, i32, i32) {
         ));
         (height_zoom, generated_width, MAX_RADAR_HEIGHT)
     }
+}
+
+/// `0x006557F0`'s pixel for one raw coordinate: `ftol(raw * zoom * 2^-8)`
+/// on the x87, at 53-bit precision with truncation toward zero. Below 2^61
+/// the product's truncation to 53 bits drops only bits under 2^8, which the
+/// division by 256 and `ftol` drop anyway, so the pixel is the exact
+/// product's truncation, taken here in integers. Debug builds check it
+/// against the x87 model ([`x87_surface_pixel`]).
+fn surface_pixel(raw: i32, zoom: f32) -> i32 {
+    let bits = zoom.to_bits();
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    // A normal zoom is its 24-bit significand times 2^(exponent - 150), so
+    // the pixel is raw times the significand over 2^(158 - exponent). From
+    // 2 up the product, below 2^31 * 2^(exponent - 126), stays below 2^61.
+    let shift = 158 - exponent;
+    if exponent == 0 || exponent == 0xff || !(2..63).contains(&shift) {
+        return x87_surface_pixel(raw, zoom);
+    }
+    let significand = i64::from((bits & 0x7f_ffff) | 0x80_0000);
+    let signed = if bits >> 31 == 0 {
+        significand
+    } else {
+        -significand
+    };
+    // Below 2^55 in magnitude; `/` truncates toward zero as `ftol` does.
+    let pixel = (i64::from(raw) * signed / (1_i64 << shift)) as i32;
+    debug_assert_eq!(
+        pixel,
+        x87_surface_pixel(raw, zoom),
+        "raw {raw}, zoom {zoom}"
+    );
+    pixel
+}
+
+/// [`surface_pixel`] in the x87 model, operation by operation.
+fn x87_surface_pixel(raw: i32, zoom: f32) -> i32 {
+    native_ftol(X87Chop53::mul(
+        X87Chop53::mul(X87Chop53::load_i32(raw), load_f32(zoom)),
+        load_constant(ONE_OVER_CELL_BITS),
+    ))
 }
 
 fn load_constant(bits: u32) -> X87Value {

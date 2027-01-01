@@ -28,7 +28,7 @@ impl MatchSession {
     /// takes the mode default (`+0x34`/`+0x2C`). In a VERA room with Teams
     /// set, a pick outside its teams is no team instead, and the room seats
     /// the player on its smallest team. No sound, text or reply.
-    pub(crate) fn accept_network_peer_choices(
+    pub fn accept_network_peer_choices(
         &mut self,
         index: usize,
         choices: SkirmishLocalSlot,
@@ -62,7 +62,7 @@ impl MatchSession {
     /// VERA's host watching, or playing again from the spectators, as a
     /// guest asking would ([`Self::accept_lan_peer_choices`]), with `choices`
     /// its own.
-    pub(crate) fn move_network_host(
+    pub fn move_network_host(
         &mut self,
         choices: SkirmishLocalSlot,
         observer: bool,
@@ -88,7 +88,7 @@ impl MatchSession {
     /// with the same color/start collision checks as WOL. It does not perform
     /// WOL's observer row moves or mode country/team validation; VERA's rooms
     /// move a guest asking to observe (country -3) or to play as WOL does.
-    pub(crate) fn accept_lan_peer_choices(
+    pub fn accept_lan_peer_choices(
         &mut self,
         index: usize,
         choices: SkirmishLocalSlot,
@@ -135,7 +135,8 @@ impl MatchSession {
         if was_observer && !observer {
             change.roster = true;
             change.options = true;
-            if self.network_no_open_player_row() {
+            let in_place = self.network_no_open_player_row();
+            if in_place && !self.network_playable_spectator_rows().contains(&row) {
                 // VERA's rooms keep the spectator watching, in the join
                 // queue for the next free seat.
                 if self.network_several_observers() {
@@ -156,9 +157,13 @@ impl MatchSession {
                 observer_row.unwrap_or(row)
             };
             self.change_network_row_kind(left, NetworkRowKind::OpenObserver, own_move)?;
-            let free = self
-                .network_free_row(false)
-                .ok_or_else(|| anyhow::anyhow!("no Open row after 0x5E9510"))?;
+            let free = if in_place {
+                row
+            } else {
+                self.network_free_row(false).ok_or_else(|| {
+                    anyhow::anyhow!("no Open player row after leaving the spectator seat")
+                })?
+            };
             let human = &mut self.editable_network_setup()?.humans[index];
             human.set_observer(false);
             human.slot.country_random = true;
@@ -189,6 +194,11 @@ impl MatchSession {
                 } else {
                     observer_row.unwrap_or(target)
                 });
+                // In VERA's rooms a watcher holds no start: the launch would
+                // give it to the watcher's view (`keep_to_map_seats`).
+                if several {
+                    human.slot.start_position = crate::skirmish_launch::LaunchStartPosition::Auto;
+                }
             }
             self.keep_spectator_row()?;
             return Ok(change);
@@ -229,7 +239,7 @@ impl MatchSession {
         ))
     }
 
-    pub(crate) fn network_vacancy(&self, row: u8) -> Option<NetworkVacancy> {
+    pub fn network_vacancy(&self, row: u8) -> Option<NetworkVacancy> {
         let NetworkPhase::Setup {
             launch,
             vacancies,
@@ -251,7 +261,7 @@ impl MatchSession {
         Some(vacancies[usize::from(row)])
     }
 
-    pub(crate) fn network_display_ai(
+    pub fn network_display_ai(
         &self,
         row: u8,
     ) -> Option<crate::skirmish_launch::AiDifficulty> {
@@ -262,7 +272,7 @@ impl MatchSession {
     }
 
     ///69B600 shared by peer-choice changes and5E96A0 new-node admission.
-    pub(crate) fn network_color_in_use(&self, color: u8) -> bool {
+    pub fn network_color_in_use(&self, color: u8) -> bool {
         let Some(NetworkSession {
             phase:
                 NetworkPhase::Setup {
@@ -278,7 +288,7 @@ impl MatchSession {
         network_color_in_use(launch, inactive_ai_options, color, self.lobby_color_count)
     }
 
-    pub(crate) fn network_row_choices(&self, row: u8) -> Option<SkirmishLocalSlot> {
+    pub fn network_row_choices(&self, row: u8) -> Option<SkirmishLocalSlot> {
         let NetworkPhase::Setup {
             launch,
             inactive_choices,
@@ -297,21 +307,14 @@ impl MatchSession {
         if self.network_display_ai(row).is_some()
             && let Some(ai) = launch.opponents.iter().find(|ai| ai.raw_slot_index == row)
         {
-            return Some(SkirmishLocalSlot {
-                country: ai.country,
-                country_random: ai.country_random,
-                color_index: ai.color_index,
-                color_random: ai.color_random,
-                start_position: ai.start_position,
-                team: ai.team,
-            });
+            return Some(ai.choices());
         }
         inactive_choices.get(usize::from(row)).cloned()
     }
 
     /// Build_Options_String5DBD5C reads the AI arrays even where a human
     /// occupies the same display row. Human start/team never leak into them.
-    pub(crate) fn network_ai_options(&self, row: u8) -> Option<NetworkAiOptions> {
+    pub fn network_ai_options(&self, row: u8) -> Option<NetworkAiOptions> {
         let NetworkPhase::Setup {
             launch,
             inactive_ai_options,
@@ -328,7 +331,7 @@ impl MatchSession {
 
     ///5E5BAB..5E5C3C retains every received AI word. Active rows have already
     /// entered HostSetup's opponents; only the inactive words need retention.
-    pub(crate) fn accept_network_inactive_ai_options<const N: usize>(
+    pub fn accept_network_inactive_ai_options<const N: usize>(
         &mut self,
         incoming: [NetworkAiOptions; N],
     ) -> anyhow::Result<()> {
@@ -361,7 +364,7 @@ impl MatchSession {
     /// LAN/WOL roster receiver5E8EA0 replaces the eight display pointers,
     /// retaining source-list order, node acknowledgements and endpoints.
     /// Unknown names enter as Waiting; a later type3 admission binds its row.
-    pub(crate) fn accept_network_roster<const N: usize>(
+    pub fn accept_network_roster<const N: usize>(
         &mut self,
         rows: [NetworkRosterEntry; N],
     ) -> anyhow::Result<()> {
@@ -416,7 +419,7 @@ impl MatchSession {
     /// leavingAI/human/observer resets vacant choices, and every transition
     /// reapplies the mode's team default via5EE510. Returned peers need the
     /// caller's already-authorized service kick; no transport lives here.
-    pub(crate) fn set_network_row_kind(
+    pub fn set_network_row_kind(
         &mut self,
         row: u8,
         kind: NetworkRowKind,
@@ -541,7 +544,7 @@ impl MatchSession {
     /// takes `country` (None is Random) in its combo and its node
     /// (`NodeNameTag__SetCountry`), whoever owns the row. Without `ai_rows`
     /// the AI rows keep theirs.
-    pub(crate) fn reset_network_countries(
+    pub fn reset_network_countries(
         &mut self,
         country: Option<crate::skirmish_launch::LaunchCountry>,
         ai_rows: bool,
@@ -584,7 +587,7 @@ impl MatchSession {
 
     /// VERA's room bans on the host: each player, AI and inactive row whose
     /// chosen country is `banned` goes back to Random.
-    pub(crate) fn random_for_network_countries(
+    pub fn random_for_network_countries(
         &mut self,
         banned: impl Fn(crate::skirmish_launch::LaunchCountry) -> bool,
     ) -> anyhow::Result<()> {
@@ -617,7 +620,7 @@ impl MatchSession {
         Ok(())
     }
 
-    pub(crate) fn set_network_row_choices(
+    pub fn set_network_row_choices(
         &mut self,
         row: u8,
         choices: SkirmishLocalSlot,
@@ -655,12 +658,7 @@ impl MatchSession {
                 .iter_mut()
                 .find(|ai| ai.raw_slot_index == row)
             {
-                ai.country = choices.country;
-                ai.country_random = choices.country_random;
-                ai.color_index = choices.color_index;
-                ai.color_random = choices.color_random;
-                ai.start_position = choices.start_position;
-                ai.team = choices.team;
+                ai.set_choices(choices);
             } else {
                 inactive_choices[usize::from(row)] = choices;
             }
@@ -668,7 +666,7 @@ impl MatchSession {
         Ok(())
     }
 
-    pub(crate) fn set_network_vacancy(
+    pub fn set_network_vacancy(
         &mut self,
         row: u8,
         vacancy: NetworkVacancy,
@@ -689,15 +687,40 @@ impl MatchSession {
         self.set_network_row_kind(row, kind).map(|_| ())
     }
 
-    pub(crate) fn set_network_options(
+    pub fn set_network_options(
         &mut self,
         options: SkirmishLaunchOptions,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(self.host, "only the host may change game options");
+        let mut options = options;
+        // A Teams count this build does not offer leaves Teams Off.
+        options.teams = options
+            .teams
+            .filter(|teams| crate::skirmish_launch::ROOM_TEAMS.contains(teams));
         self.editable_network_setup()?.options = options;
         // Native host publishes changes; a guest later invalidates its own
         // readiness and sends A0. Do not optimistically clear every peer here.
         Ok(())
+    }
+
+    /// VERA: this player hosts the room and ticked its Dropships.
+    pub fn hosts_network_dropships(&self) -> bool {
+        self.host
+            && self
+                .network_setup()
+                .is_some_and(|launch| launch.options.host_rules.dropship_loadout)
+    }
+
+    /// VERA: the host's room is back after a match played with Dropships, which
+    /// every new room opens without (`HostRules::from_own`). Call it before the
+    /// setup publishes its first options. Without a hosted setup, which could
+    /// not open, it does nothing.
+    pub fn keep_network_dropships(&mut self) {
+        if self.host
+            && let Ok(launch) = self.editable_network_setup()
+        {
+            launch.options.host_rules.dropship_loadout = true;
+        }
     }
 }
 
@@ -709,7 +732,7 @@ impl MatchSession {
     /// (`matchbot`, `0x007A6DE2..0x007A6DF3`). In WOL the options also bind
     /// the rows, as the roster `'L'` (`0x5E8EA0`) does, so they replace the
     /// AI display rows too; a LAN guest takes those from its roster packet.
-    pub(crate) fn accept_network_host_setup<const N: usize>(
+    pub fn accept_network_host_setup<const N: usize>(
         &mut self,
         mut incoming: SkirmishLaunchSession,
         incoming_vacancies: [NetworkVacancy; N],
@@ -806,7 +829,7 @@ impl MatchSession {
 
     /// Mode callbacks write node+6B independently of the team selection at+63.
     /// FFA uses source indices; Siege uses defender/attacker groups1/2.
-    pub(crate) fn accept_network_human_role(
+    pub fn accept_network_human_role(
         &mut self,
         index: usize,
         role: crate::skirmish_launch::LaunchHumanRole,

@@ -241,6 +241,13 @@ pub enum GameSoundEvent {
         sound_id: SoundName,
         source: Option<SoundSource>,
     },
+    /// [`Self::VocAt`] for one player alone, about something of their own: the
+    /// repair wrench's click, a sale, a crate picked up
+    /// ([`Self::is_own_cue`]).
+    OwnCue {
+        sound_id: SoundName,
+        source: SoundSource,
+    },
     /// One independent `VocClass::PlayAtCoord750E20` request. Unlike
     /// direct7509E0, it retains its source and re-drives/reaps at750EC0.
     /// Selected damage callers702760/7027A9/442706 use this route.
@@ -319,7 +326,7 @@ pub enum GameSoundEvent {
     /// A superweapon fired: its `[AudioVisual]` cue and/or its EVA warning.
     ///
     /// `SuperClass::Launch @ 0x006CC390` decides both per `Type=` case; see
-    /// [`crate::app::match_runtime::sound_dispatch::superweapon_launch_cue`] for the
+    /// the app's `match_runtime::sound_dispatch::superweapon_launch_cue` for the
     /// case-by-case table and its addresses. Every cue in that table is played
     /// by `VocClass::PlayAtCoord @ 0x00750E20` (or `PlayAt @ 0x007509E0` for
     /// `ForceShield`) at the target coordinate, hence `source`.
@@ -329,7 +336,7 @@ pub enum GameSoundEvent {
     /// launch, so the cue is played only when the deferment expires
     /// (`0x0053A044`, `VocClass::PlayAtPos @ 0x00750920`, pan `0x2000`, volume
     /// `1.0f` — centred and full-volume). See
-    /// [`crate::sim::world::SimSoundEvent::LightningStormBegan`].
+    /// `SimSoundEvent::LightningStormBegan` in the simulation.
     ///
     /// The EVA line is not gated on the launching house: native calls
     /// `VoxClass::PlayEVA` behind `[0x00A8B538]` only, a client-side flag that
@@ -365,7 +372,7 @@ pub enum GameSoundEvent {
 impl GameSoundEvent {
     /// Resolve without changing the simulation or consuming RNG. Missing local
     /// audio is silent; the authored request still lives in the shared world.
-    pub(crate) fn resolve_trigger_audio(
+    pub fn resolve_trigger_audio(
         &self,
         sounds: &crate::rules::sound_ini::SoundRegistry,
         eva: &crate::rules::sound_ini::EvaRegistry,
@@ -440,6 +447,7 @@ impl GameSoundEvent {
             | Self::CloakSound { sound_id, .. }
             | Self::WallCrushed { sound_id, .. }
             | Self::VocAt { sound_id, .. }
+            | Self::OwnCue { sound_id, .. }
             | Self::VocAtCoord { sound_id, .. }
             | Self::UiSound { sound_id }
             | Self::CreditTick { sound_id }
@@ -475,6 +483,17 @@ impl GameSoundEvent {
         }
     }
 
+    /// Whether only the player hears this, about something of their own: a
+    /// promotion, a building garrisoned or an [`Self::OwnCue`]. It plays where
+    /// it happened but belongs to the interface, so Distance Sound leaves it
+    /// be.
+    pub fn is_own_cue(&self) -> bool {
+        matches!(
+            self,
+            Self::OwnCue { .. } | Self::UnitPromoted { .. } | Self::BuildingGarrisonedSfx { .. }
+        )
+    }
+
     /// Get the positional source for spatial audio, if this event has one.
     pub fn source(&self) -> Option<SoundSource> {
         match self {
@@ -495,7 +514,7 @@ impl GameSoundEvent {
             | Self::ChuteSound { source, .. }
             | Self::BridgeRepaired { source, .. }
             | Self::SuperWeaponActivated { source, .. } => *source,
-            Self::VocAtCoord { source, .. } => Some(*source),
+            Self::OwnCue { source, .. } | Self::VocAtCoord { source, .. } => Some(*source),
             _ => None,
         }
     }
@@ -660,8 +679,9 @@ impl GameSoundEvent {
 ///   [`GameSoundEvent::CreditTick`] — reader `CreditsClass::Draw @ 0x004A24F4`;
 ///   `ImpactWaterSound`/`ImpactLandSound` (`+0x200`/`+0x204`) are the crash
 ///   impact's fallbacks, see above.)
-/// - **Other silent stock-default leads:** `IceCrackSounds` (`+0x644`) is
-///   **empty** in stock `rulesmd.ini`;
+/// - **Other silent stock-default leads:** `IceCrackSounds` (`+0x648`) is
+///   **empty** in stock `rulesmd.ini`; the Firestorm ice chain plays it
+///   when a map runs ice (`sim/world/ice.rs`);
 ///   `GateUp`/`GateDown` (`+0x404`/`+0x408`) and `Construction` (`+0x6C8`) are
 ///   `Dummy`; `LeaveGrinderSound` is empty. `Dummy` is one of
 ///   the eight `[SoundList]` ids with no usable `Sounds=`, so it registers
@@ -674,9 +694,9 @@ impl GameSoundEvent {
 ///
 /// **Superweapon launch cues are landed** — see
 /// [`GameSoundEvent::SuperWeaponActivated`] and
-/// [`crate::app::match_runtime::sound_dispatch::superweapon_launch_cue`]. Their
+/// the app's `match_runtime::sound_dispatch::superweapon_launch_cue`. Their
 /// EVA suppression flag `[0x00A8B538]` is the current house's defeat
-/// ([`crate::sim::world::Simulation::local_player_defeated`]).
+/// (`Simulation::local_player_defeated`).
 #[derive(Debug, Default)]
 pub struct SoundEventQueue {
     events: Vec<GameSoundEvent>,

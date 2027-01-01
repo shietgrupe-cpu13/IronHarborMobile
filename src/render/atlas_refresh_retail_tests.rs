@@ -17,7 +17,7 @@
 //! admits nearly every stock voxel model.
 //!
 //! Run (release, so timings resemble the shipped game):
-//! RA2_DIR=<retail root> cargo test -p vera20k --lib --release \
+//! RA2_DIR=<retail root> cargo test -p vera20k-render --lib --release \
 //!     retail_atlas_refresh_costs -- --ignored --nocapture
 
 use std::collections::{HashMap, HashSet};
@@ -40,8 +40,8 @@ fn retail_root() -> PathBuf {
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            crate::util::config::GameConfig::load()
-                .expect("set RA2_DIR or provide config.toml for this ignored test")
+            crate::test_fixture::game_config()
+                .expect("set RA2_DIR or provide VERA.INI for this ignored test")
                 .paths
                 .ra2_dir
         })
@@ -70,7 +70,7 @@ fn headless_device() -> (wgpu::Device, wgpu::Queue) {
 
 /// Block until every queued upload has executed, so a timing includes it.
 fn settle(device: &wgpu::Device, queue: &wgpu::Queue) {
-    queue.submit(std::iter::empty());
+    let _ = queue.submit(std::iter::empty());
     device
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("device poll");
@@ -96,7 +96,7 @@ fn retail_atlas_refresh_costs() {
     let batch =
         BatchRenderer::new_with_device(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
 
-    let crate::sim::runtime::SimRuntime {
+    let crate::sim_runtime::runtime::SimRuntime {
         simulation: sim,
         resources,
     } = &mut scenario.runtime;
@@ -133,21 +133,22 @@ fn retail_atlas_refresh_costs() {
         .expect("owned anchor");
     // Place `type_id` on the first free cell of growing rings around the
     // player's first object, two cells apart.
-    let spawn_near = |sim: &mut crate::sim::world::Simulation, type_id: &str, reach: i32| {
-        (1..=reach)
-            .flat_map(|ring| {
-                (-ring..=ring).flat_map(move |d| [(d, -ring), (d, ring), (-ring, d), (ring, d)])
-            })
-            .any(|(dx, dy)| {
-                let rx = i32::from(anchor.0) + dx * 2;
-                let ry = i32::from(anchor.1) + dy * 2;
-                rx > 0
-                    && ry > 0
-                    && sim
-                        .spawn_object(type_id, &owner, rx as u16, ry as u16, 64, rules)
-                        .is_some()
-            })
-    };
+    let spawn_near =
+        |sim: &mut crate::sim_runtime::world::Simulation, type_id: &str, reach: i32| {
+            (1..=reach)
+                .flat_map(|ring| {
+                    (-ring..=ring).flat_map(move |d| [(d, -ring), (d, ring), (-ring, d), (ring, d)])
+                })
+                .any(|(dx, dy)| {
+                    let rx = i32::from(anchor.0) + dx * 2;
+                    let ry = i32::from(anchor.1) + dy * 2;
+                    rx > 0
+                        && ry > 0
+                        && sim
+                            .spawn_object(type_id, &owner, rx as u16, ry as u16, 64, rules)
+                            .is_some()
+                })
+        };
     let refresh_vehicles = ["HTNK", "MTNK", "APOC", "LTNK", "FV"];
     if std::env::var("VERA20K_ATLAS_PRELOAD").is_ok_and(|value| value == "voxels") {
         let voxel_types: Vec<String> = rules
@@ -179,6 +180,7 @@ fn retail_atlas_refresh_costs() {
         &queue,
         &batch,
         sim.entities(),
+        false,
         &assets,
         &theater.unit_palette,
         theater_ext,
@@ -200,11 +202,12 @@ fn retail_atlas_refresh_costs() {
         "initial sprite atlas: {:.0} ms, {} sprites on {} pages",
         ms(started.elapsed()),
         sprites.sprite_count(),
-        sprites.page_count()
+        sprites.pages().len()
     );
 
     let max_texture_dimension_2d = device.limits().max_texture_dimension_2d;
-    let admit = |sim: &crate::sim::world::Simulation, units: &mut Option<unit_atlas::UnitAtlas>| {
+    let admit = |sim: &crate::sim_runtime::world::Simulation,
+                 units: &mut Option<unit_atlas::UnitAtlas>| {
         unit_atlas::admit_world_models(
             units,
             sim.entities(),
@@ -258,7 +261,7 @@ fn retail_atlas_refresh_costs() {
     assert!(spawn_near(sim, new_vehicle, 6), "{new_vehicle} placed");
 
     // The whole-world check a refresh runs before it grows anything.
-    let covers = |sim: &crate::sim::world::Simulation,
+    let covers = |sim: &crate::sim_runtime::world::Simulation,
                   sprites: &sprite_atlas::SpriteAtlas,
                   units: &unit_atlas::UnitAtlas| {
         let extra = sprite_atlas::deployable_building_types(Some(rules));
@@ -266,10 +269,12 @@ fn retail_atlas_refresh_costs() {
         let sprites_covered = sprite_atlas::atlas_covers_world(
             Some(sprites),
             sim.entities(),
+            false,
             &house_colors,
             &extra,
             &remaps,
             Some(sim.interner()),
+            Some(rules),
         );
         let units_covered = unit_atlas::atlas_covers_world(
             Some(units),
@@ -301,7 +306,7 @@ fn retail_atlas_refresh_costs() {
     // voxel models admitted on this thread. This thread's share is the start
     // and the publish; the wall time runs until the last publish.
     let start = |growth: &mut EntityAtlasGrowth,
-                 sim: &crate::sim::world::Simulation,
+                 sim: &crate::sim_runtime::world::Simulation,
                  sprites: &Option<sprite_atlas::SpriteAtlas>,
                  units: &mut Option<unit_atlas::UnitAtlas>| {
         admit(sim, units);
@@ -319,7 +324,7 @@ fn retail_atlas_refresh_costs() {
         );
     };
     let grow = |growth: &mut EntityAtlasGrowth,
-                sim: &crate::sim::world::Simulation,
+                sim: &crate::sim_runtime::world::Simulation,
                 sprites: &mut Option<sprite_atlas::SpriteAtlas>,
                 units: &mut Option<unit_atlas::UnitAtlas>,
                 label: &str| {
@@ -329,7 +334,7 @@ fn retail_atlas_refresh_costs() {
         let started = growth.running();
         while growth.running() {
             let publishing = Instant::now();
-            if growth.publish(&device, &queue, &batch, sprites, false) {
+            if growth.publish(&device, || &queue, &batch, sprites, false) {
                 this_thread += publishing.elapsed();
             } else {
                 std::thread::sleep(Duration::from_millis(1));
@@ -344,14 +349,14 @@ fn retail_atlas_refresh_costs() {
             ms(this_thread),
             ms(published),
             sprites.sprite_count(),
-            sprites.page_count(),
+            sprites.pages().len(),
             units.sprite_count(),
-            units.page_count()
+            units.pages().len()
         );
         started
     };
     let mut growth = EntityAtlasGrowth::default();
-    let resident_pages = sprites.page_count();
+    let resident_pages = sprites.pages().len();
     let before = sprites.sprite_count();
     let (mut sprites, mut units) = (Some(sprites), Some(units));
     assert!(grow(
@@ -363,7 +368,7 @@ fn retail_atlas_refresh_costs() {
     ));
     let grown_sprites = sprites.as_ref().unwrap();
     assert!(grown_sprites.sprite_count() > before);
-    let growth_pages = grown_sprites.page_count() - resident_pages;
+    let growth_pages = grown_sprites.pages().len() - resident_pages;
     assert!(growth_pages <= 1, "one growth page holds one refresh");
     assert_eq!(
         covers(sim, grown_sprites, units.as_ref().unwrap()),
@@ -418,7 +423,13 @@ fn retail_atlas_refresh_costs() {
     assert!(growth.running(), "a new building type starts a growth");
     growth.cancel();
     assert!(
-        !growth.publish(&device, &queue, &batch, &mut sprites, true),
+        !growth.publish(
+            &device,
+            || panic!("a cancelled growth must not wait for the queue"),
+            &batch,
+            &mut sprites,
+            true,
+        ),
         "a cancelled growth never publishes"
     );
     assert!(!covers(sim, sprites.as_ref().unwrap(), units.as_ref().unwrap()).0);
@@ -477,6 +488,7 @@ fn retail_atlas_refresh_costs() {
         &queue,
         &batch,
         sim.entities(),
+        false,
         &assets,
         &theater.unit_palette,
         theater_ext,
@@ -548,8 +560,7 @@ fn retail_atlas_refresh_costs() {
     admit(sim, &mut loaded_units);
     let loaded_units = loaded_units.expect("map-load unit atlas of the grown world");
     assert!(
-        units.admitted_keys() == loaded_units.admitted_keys(),
+        units.same_model_frames(&loaded_units),
         "the admissions hold the keys a map load of the same world admits"
     );
-    assert_eq!(units.frame_counts, loaded_units.frame_counts);
 }

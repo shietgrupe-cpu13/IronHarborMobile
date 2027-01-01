@@ -11,6 +11,7 @@ fn view() -> TacticalViewport {
 
 fn lines(sim: &Simulation, rules: &RuleSet, planning: bool, time: u32) -> Vec<SurfaceStroke> {
     build_target_line_strokes(
+        None,
         &TargetLineState::default(),
         planning,
         Some(sim),
@@ -20,6 +21,7 @@ fn lines(sim: &Simulation, rules: &RuleSet, planning: bool, time: u32) -> Vec<Su
         &HouseColorMap::new(),
         time,
         view(),
+        None,
         None,
     )
 }
@@ -68,9 +70,9 @@ fn an_enemy_tank_sensed_by_a_psychic_sensor_draws_its_detection_line() {
     house.set_is_human_for_test(false);
     house.set_player_control_for_test(false);
 
-    sim.entity_mut_for_test(tank)
+    sim.entities_mut_for_test()
+        .attack_target_mut_for_test(tank)
         .unwrap()
-        .attack_target
         .set_for_test(Some(crate::sim::combat::TargetKind::Cell(30, 30)));
     assert!(lines(&sim, &rules, false, 0x200).is_empty(), "out of range");
 }

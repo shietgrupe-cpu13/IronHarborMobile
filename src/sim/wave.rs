@@ -6,12 +6,13 @@
 
 use std::collections::BTreeMap;
 use std::hash::Hash;
+pub use vera20k_sim_world::sim::wave_state::{sonic_wave_table, wave_sine_table};
 
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::sim::cell_rect::{CellRef, get_cellclass_fallback};
 use crate::sim::combat::TargetKind;
 use crate::sim::projectile::ProjectileCoord;
-use crate::sim::touch_log::{TouchLogs, Touched};
+use crate::sim::touch_log::{TouchLog, Touched};
 use crate::util::native_coord::interpolate as interpolate_axes;
 use crate::util::native_x87::{
     NativeF32Bits, NativeF64Bits, X87Chop53, X87Ordering, X87Value, adjust_for_z_standard,
@@ -158,6 +159,9 @@ pub struct WaveUpdateContext {
     pub target_position: Option<ProjectileCoord>,
     /// Native What_Am_I==1 reverses type3's geometry arguments.
     pub target_is_unit: bool,
+    /// NPATCH (#2986): the owner's weapon 0 `Range=`, the magnetic wave's
+    /// tracking bound. `None` unless `RuleSet::bounds_magnetic_wave_tracking`.
+    pub magnetic_range_leptons: Option<i32>,
     /// Ares WaveClass_Update_Beam's verdict for a wave with WaveExt data;
     /// `None` unless Ares plays.
     pub ares: Option<AresWaveTracking>,
@@ -181,8 +185,6 @@ pub struct AresWaveTracking {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Wave {
     id: u64,
-    #[serde(skip)]
-    in_logic_vector: bool,
     wave_type: u8,
     owner_id: Option<u64>,
     target_ref: Option<TargetKind>,
@@ -209,6 +211,13 @@ pub struct Wave {
     /// 10055160) registered for this wave before its constructor.
     #[serde(default)]
     ares_weapon: Option<crate::sim::intern::InternedId>,
+    /// NPatch bug-fix item 14 (#2944): FireAt's weapon index, under
+    /// `RuleSet::waves_follow_emitting_weapon`. Native re-reads `GetFLH(0)`
+    /// and `GetWeapon(0)` regardless of the emitting slot; the fix follows
+    /// this index instead. `None` otherwise, which keeps the primary and
+    /// leaves the state hash alone.
+    #[serde(default)]
+    emitting_weapon_index: Option<i32>,
 }
 
 impl Wave {
@@ -238,11 +247,6 @@ impl Wave {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn set_in_logic_vector_for_test(&mut self, value: bool) {
-        self.in_logic_vector = value;
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
     pub fn set_lifetime_for_test(&mut self, value: i32) {
         self.lifetime = value;
     }
@@ -257,19 +261,8 @@ impl Wave {
         self.target_ref = value;
     }
 
-    /// LogicClass membership: RegisterObject sets it (`0x0055BAC6`),
-    /// UnregisterObject clears it (`0x0055BB27`). Only the logic vector's
-    /// owner writes it, and a load rebuilds it from the saved vector.
-    pub(crate) fn mark_logic_membership(&mut self, member: bool) {
-        self.in_logic_vector = member;
-    }
-
     pub const fn id(&self) -> u64 {
         self.id
-    }
-
-    pub const fn in_logic_vector(&self) -> bool {
-        self.in_logic_vector
     }
 
     pub const fn wave_type(&self) -> u8 {
@@ -353,7 +346,6 @@ impl Wave {
     pub const fn new(wave_type: u8, first: ProjectileCoord, second: ProjectileCoord) -> Self {
         Self {
             id: 0,
-            in_logic_vector: false,
             wave_type,
             owner_id: None,
             target_ref: None,
@@ -370,7 +362,19 @@ impl Wave {
             intensity: Self::DEFAULT_LASER_INTENSITY,
             recorded_cells: Vec::new(),
             ares_weapon: None,
+            emitting_weapon_index: None,
         }
+    }
+
+    /// NPatch item 14 (#2944): remember FireAt's weapon index so the wave's
+    /// geometry and sonic damage read the emitting slot, not the primary.
+    pub(crate) fn with_emitting_weapon_index(mut self, index: i32) -> Self {
+        self.emitting_weapon_index = Some(index);
+        self
+    }
+
+    pub const fn emitting_weapon_index(&self) -> Option<i32> {
+        self.emitting_weapon_index
     }
 
     /// CreateWave 10055160 registers the firing weapon in WaveExt.
@@ -591,6 +595,28 @@ impl Wave {
             self.decaying = true;
         }
 
+        // NPATCH (NPExt bug-fix changelog item 85, issue #2986): the magnetic
+        // wave decays once its held target leaves the range of the owner's
+        // weapon 0, the slot the wave code reads (GetWeapon(0) at
+        // `0x0075F330`). Native skips type 3 in the tracking-distance decay, so a
+        // magnetron beam followed its target at any distance. The 2172-lepton
+        // bound of the other types would end beams inside the retail
+        // MagneticBeam's 12-cell range. The context carries `Some` only under
+        // `RuleSet::bounds_magnetic_wave_tracking`.
+        if self.active_geometry
+            && self.wave_type == 3
+            && let (Some(range), Some(owner), Some(target)) = (
+                context.magnetic_range_leptons,
+                context.owner_position,
+                context.target_position,
+            )
+            && distance_3d_leptons([owner.x, owner.z, owner.y], [target.x, target.z, target.y])
+                > range
+        {
+            self.active_geometry = false;
+            self.decaying = true;
+        }
+
         if self.active_geometry {
             if let (Some(owner), Some(target)) =
                 (context.owner_fire_coordinate, context.target_position)
@@ -736,6 +762,56 @@ pub struct WaveTickResult {
     pub uninitialized: bool,
 }
 
+/// Stable form of TechnoClass +0x324: owner stable id -> exact Wave stable
+/// id. The native link is installed even for a constructor-short Wave and
+/// is cleared only by exact pointer-expiry cleanup.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ActiveWaveLinks(BTreeMap<u64, u64>);
+
+impl ActiveWaveLinks {
+    /// The existing Techno+324 link, including its native dying/deferred
+    /// interval. Readers must not reconstruct it from the Wave registry.
+    #[inline]
+    pub fn wave_of(&self, owner_id: u64) -> Option<u64> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(&owner_id).copied()
+    }
+
+    /// Every link, by owner.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.0.iter().map(|(&owner, &wave)| (owner, wave))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// FireAt stores the Wave it made, even a constructor-short one.
+    pub(in crate::sim) fn link(&mut self, owner_id: u64, wave_id: u64) {
+        self.0.insert(owner_id, wave_id);
+    }
+
+    /// Clears `owner_id`'s link when it is to `wave_id`.
+    pub(in crate::sim) fn unlink(&mut self, owner_id: u64, wave_id: u64) {
+        if self.0.get(&owner_id) == Some(&wave_id) {
+            self.0.remove(&owner_id);
+        }
+    }
+
+    /// Clears every link to `wave_id`.
+    pub(in crate::sim) fn clear_wave(&mut self, wave_id: u64) {
+        self.0
+            .retain(|_, linked_wave_id| *linked_wave_id != wave_id);
+    }
+}
+
 /// Waves by id. Every `&mut Wave` goes through the store, which notes it in
 /// a touch log.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -745,7 +821,7 @@ pub struct WaveStore {
     /// the pointer-expiry listener index. Transient: never saved, compared or
     /// hashed.
     #[serde(skip)]
-    touched: TouchLogs<1>,
+    touched: TouchLog,
 }
 
 impl std::hash::Hash for Wave {
@@ -770,6 +846,10 @@ impl std::hash::Hash for Wave {
             b"ares-wave-weapon-v1".hash(state);
             weapon.hash(state);
         }
+        if let Some(index) = self.emitting_weapon_index {
+            b"npatch-wave-emitting-slot-v1".hash(state);
+            index.hash(state);
+        }
     }
 }
 
@@ -790,16 +870,11 @@ impl WaveStore {
         self.waves.iter()
     }
 
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&u64, &mut Wave)> {
-        self.touched.note_all();
-        self.waves.iter_mut()
-    }
-
     pub(crate) fn get(&self, id: u64) -> Option<&Wave> {
         self.waves.get(&id)
     }
 
-    pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut Wave> {
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut Wave> {
         let stored = self.waves.len();
         let wave = self.waves.get_mut(&id)?;
         self.touched.note(id, stored);
@@ -816,7 +891,7 @@ impl WaveStore {
 
     /// Take the touch log, leaving it empty.
     pub(crate) fn take_touched(&mut self) -> Touched {
-        self.touched.take(0)
+        self.touched.take()
     }
 
     /// gamemd-derived: `WaveClass::PointerExpired @ 0x0075F610` clears only
@@ -840,7 +915,6 @@ impl WaveStore {
 
     pub fn spawn(&mut self, id: u64, mut wave: Wave) -> u64 {
         wave.id = id;
-        wave.in_logic_vector = false;
         self.touched.note(id, self.waves.len());
         self.waves.insert(id, wave);
         id
@@ -849,12 +923,16 @@ impl WaveStore {
     /// Ares WaveClass_Update (Ares.dll 100571A0, hook 0x760F50): the cells
     /// the previous update recorded, for the damage it runs before updating.
     /// A wave without an owner damages nothing (DamageArea's +0x1D4 test).
-    pub(crate) fn ares_damage_request(&self, id: u64) -> Option<WaveDamageRequest> {
-        let wave = self.get(id)?;
+    ///
+    /// The request takes the wave's cell list; [`Self::return_damage_cells`]
+    /// puts it back once the damage is committed.
+    pub(crate) fn ares_damage_request(&mut self, id: u64) -> Option<WaveDamageRequest> {
+        let firer_id = self.get(id)?.owner_id?;
+        let wave = self.get_mut(id)?;
         Some(WaveDamageRequest {
             wave_id: id,
-            firer_id: wave.owner_id?,
-            recorded_cells: wave.recorded_cells.clone(),
+            firer_id,
+            recorded_cells: std::mem::take(&mut wave.recorded_cells),
             // DamageArea75F3C6 reads B4.Z, here still the previous update's.
             wave_z: wave.source.z,
             ares_weapon: wave.ares_weapon,
@@ -873,7 +951,7 @@ impl WaveStore {
             wave.owner_id.map(|firer_id| WaveDamageRequest {
                 wave_id: id,
                 firer_id,
-                recorded_cells: wave.recorded_cells.clone(),
+                recorded_cells: std::mem::take(&mut wave.recorded_cells),
                 // DamageArea75F3C6 reads B4.Z, not the C0+50 endpoint.
                 wave_z: wave.source.z,
                 ares_weapon: None,
@@ -882,6 +960,18 @@ impl WaveStore {
             None
         };
         Some((request, result))
+    }
+
+    /// Give a damage request's cells back to its wave. The request holds the
+    /// list while its commit runs receivers that take `&mut Simulation`;
+    /// nothing in that commit reads or rebuilds the wave's own list (only the
+    /// wave's update does, and that runs after), so lending it out changes no
+    /// answer. A wave removed meanwhile drops the list with its body.
+    pub(crate) fn return_damage_cells(&mut self, request: WaveDamageRequest) {
+        if let Some(wave) = self.waves.get_mut(&request.wave_id) {
+            debug_assert!(wave.recorded_cells.is_empty(), "a lent list was rebuilt");
+            wave.recorded_cells = request.recorded_cells;
+        }
     }
 }
 
@@ -915,28 +1005,6 @@ fn interpolate(a: ProjectileCoord, b: ProjectileCoord, t: NativeF64Bits) -> Proj
 
 fn lepton_cell(coord: ProjectileCoord) -> (i32, i32) {
     (coord.x / 256, coord.y / 256)
-}
-
-/// `WaveClass::Init_Tables @ 0x0075F020`'s sine tables: entry `i` is
-/// `ftol(SinFromTable(i * frequency) * 12.0 + 0.49)` (`0x0075F087..0x0075F0B4`).
-pub fn wave_sine_table<const N: usize>(frequency: NativeF64Bits) -> [i16; N] {
-    std::array::from_fn(|i| {
-        let frequency = X87Chop53::load_f64(frequency).unwrap();
-        let angle =
-            X87Chop53::store_f64(X87Chop53::mul(X87Chop53::load_i32(i as i32), frequency)).unwrap();
-        let sine = TrigTable::embedded().sin_from_table(X87Chop53::load_f64(angle).unwrap());
-        let amplitude =
-            X87Chop53::load_f64(NativeF64Bits::from_bits(0x4028_0000_0000_0000)).unwrap();
-        let bias = X87Chop53::load_f64(NativeF64Bits::from_bits(0x3fdf_5c28_f5c2_8f5c)).unwrap();
-        X87Chop53::ftol_i32_low_masked(X87Chop53::add(X87Chop53::mul(sine, amplitude), bias)) as i16
-    })
-}
-
-/// The 500-entry Sonic table at `0x00B46254` (frequency 0.125). WaveClass's
-/// Sonic pixel displacement and AI_Fire's stream wobble (`0x0062FC90`) read it.
-pub fn sonic_wave_table() -> &'static [i16; 500] {
-    static TABLE: crate::util::sync::OnceLock<[i16; 500]> = crate::util::sync::OnceLock::new();
-    TABLE.get_or_init(|| wave_sine_table(NativeF64Bits::from_bits(0x3fc0_0000_0000_0000)))
 }
 
 // Direction75F230 calls Sin4CACB0/Cos4CAD00(pi/8): retail entries512/2560

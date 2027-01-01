@@ -4,7 +4,7 @@
 
 use super::NetworkMapAdmission;
 use super::validate_network_rows;
-use crate::skirmish_launch::SkirmishLaunchSession;
+use crate::skirmish_launch::{SkirmishLaunchSession, SkirmishLocalSlot};
 use std::sync::Arc;
 
 use super::{
@@ -13,10 +13,54 @@ use super::{
     admit_network_start_roster,
 };
 
+/// A host's setup before and after its start drew the Random picks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StartDraw {
+    picked: SkirmishLaunchSession,
+    drawn: SkirmishLaunchSession,
+}
+
+impl StartDraw {
+    /// Each player and computer still in `launch` gets back what it had
+    /// picked before the draw.
+    fn undo(&self, launch: &mut SkirmishLaunchSession) {
+        for (picked, drawn) in self.picked.humans.iter().zip(&self.drawn.humans) {
+            let mut humans = launch.humans.iter_mut();
+            if let Some(human) = humans.find(|human| human.name == drawn.name) {
+                undo_draw(&mut human.slot, &picked.slot, &drawn.slot);
+            }
+        }
+        for (picked, drawn) in self.picked.opponents.iter().zip(&self.drawn.opponents) {
+            let mut opponents = launch.opponents.iter_mut();
+            if let Some(ai) = opponents.find(|ai| ai.raw_slot_index == drawn.raw_slot_index) {
+                let mut choices = ai.choices();
+                undo_draw(&mut choices, &picked.choices(), &drawn.choices());
+                ai.set_choices(choices);
+            }
+        }
+    }
+}
+
+/// Puts back what a seat had picked where it still shows what was drawn: a
+/// player can pick again while the host's countdown runs.
+fn undo_draw(slot: &mut SkirmishLocalSlot, picked: &SkirmishLocalSlot, drawn: &SkirmishLocalSlot) {
+    if (slot.country, slot.country_random) == (drawn.country, drawn.country_random) {
+        slot.country = picked.country;
+        slot.country_random = picked.country_random;
+    }
+    if (slot.color_index, slot.color_random) == (drawn.color_index, drawn.color_random) {
+        slot.color_index = picked.color_index;
+        slot.color_random = picked.color_random;
+    }
+    if slot.start_position == drawn.start_position {
+        slot.start_position = picked.start_position;
+    }
+}
+
 impl MatchSession {
     /// Host-local assignment completion or a received resolved start. Source
     /// order/identity, options and map cannot change at this seam.
-    pub(crate) fn accept_network_assignments(
+    pub fn accept_network_assignments(
         &mut self,
         mut resolved: SkirmishLaunchSession,
     ) -> anyhow::Result<()> {
@@ -59,7 +103,20 @@ impl MatchSession {
         Ok(())
     }
 
-    pub(crate) fn set_network_player_ready(
+    /// VERA: the host's setup before its start drew the Random picks, kept
+    /// beside what the setup now holds in case the start fails
+    /// ([`Self::undo_wol_start`]).
+    pub fn keep_start_draw(&mut self, picked: SkirmishLaunchSession) {
+        if let Some(NetworkPhase::Setup {
+            launch, start_draw, ..
+        }) = self.network.as_mut().map(|network| &mut network.phase)
+        {
+            let drawn = launch.clone();
+            *start_draw = Some(Box::new(StartDraw { picked, drawn }));
+        }
+    }
+
+    pub fn set_network_player_ready(
         &mut self,
         index: usize,
         ready: bool,
@@ -79,7 +136,7 @@ impl MatchSession {
     /// (`0x7A620D`), so a guest clears every node, its own included. A LAN
     /// host calls it on a guest's preview request `0x1B` (`0x005E014B`);
     /// otherwise LAN peers retract acceptance through packet A0.
-    pub(crate) fn clear_guest_readiness(&mut self) -> anyhow::Result<()> {
+    pub fn clear_guest_readiness(&mut self) -> anyhow::Result<()> {
         let Some(NetworkSession {
             phase: NetworkPhase::Setup {
                 launch, admission, ..
@@ -102,7 +159,7 @@ impl MatchSession {
     /// even when a local optimistic edit made its echoed values compare equal.
     /// The host remains implicitly ready, as in clear_guest_readiness; each
     /// participant must publish fresh map/rules proof for this revision.
-    pub(crate) fn invalidate_network_agreement(&mut self) -> anyhow::Result<()> {
+    pub fn invalidate_network_agreement(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.network.as_ref().is_some_and(|network| matches!(
                 network.return_context.session_mode(),
@@ -128,7 +185,7 @@ impl MatchSession {
         Ok(())
     }
 
-    pub(crate) fn set_network_map_status(
+    pub fn set_network_map_status(
         &mut self,
         index: usize,
         status: u8,
@@ -143,7 +200,7 @@ impl MatchSession {
     /// every options revision, which says nothing new. Native admission
     /// (0x5E5500) has every guest report RandMap.Sed present, so an online
     /// guest's K0 for it, sent while the host's map is on its way, is not.
-    pub(crate) fn report_network_map_status(
+    pub fn report_network_map_status(
         &mut self,
         index: usize,
         status: u8,
@@ -173,7 +230,7 @@ impl MatchSession {
 }
 
 impl MatchSession {
-    pub(crate) fn network_player_ready(&self, index: usize) -> bool {
+    pub fn network_player_ready(&self, index: usize) -> bool {
         match self.network.as_ref().map(|network| &network.phase) {
             Some(NetworkPhase::Setup { admission, .. }) => {
                 admission.get(index).is_some_and(|entry| entry.ready)
@@ -182,7 +239,7 @@ impl MatchSession {
         }
     }
 
-    pub(crate) fn network_map_status(&self, index: usize) -> Option<u8> {
+    pub fn network_map_status(&self, index: usize) -> Option<u8> {
         match self.network.as_ref().map(|network| &network.phase) {
             Some(NetworkPhase::Setup { admission, .. }) => {
                 admission.get(index).map(|entry| entry.map_status)
@@ -193,7 +250,7 @@ impl MatchSession {
 
     /// Accept the final local response-time observations at host5DD48D or
     /// guest5DD2CD. The received host GO budget is not the guest's final timing.
-    pub(crate) fn prepare_network_timing(
+    pub fn prepare_network_timing(
         &mut self,
         protocol: i32,
         response_time: impl FnMut() -> u32,
@@ -214,25 +271,25 @@ impl MatchSession {
         Ok(())
     }
 
-    pub(crate) fn latency_fudge(&self) -> i32 {
+    pub fn latency_fudge(&self) -> i32 {
         self.latency_fudge
     }
 
     /// EVENT_LATENCYFUDGE's write (`0x004C7F4F`). The event itself, its
     /// broadcast and the remote-sender message `TXT_PLAYER_CHANGED_LATENCY`
     /// (`0x004C7F7D`) travel through the transport, outside this owner.
-    pub(crate) fn set_latency_fudge(&mut self, value: i32) {
+    pub fn set_latency_fudge(&mut self, value: i32) {
         self.latency_fudge = value;
     }
 
-    pub(crate) fn pause_event_limiters_mut(&mut self) -> &mut PauseEventLimiters {
+    pub fn pause_event_limiters_mut(&mut self) -> &mut PauseEventLimiters {
         &mut self.pause_event_limiters
     }
     /// WOL Start Game Now timing block (`0x794F6F..0x7951F0`): MaxAhead
     /// comes from the agreed game speed, identical for host and guest.
     /// Return the transport's outputs to its existing service owner. VERA's
     /// extended roster uses the same signed maximum across every peer ping.
-    pub(crate) fn prepare_wol_timing(
+    pub fn prepare_wol_timing(
         &mut self,
         pings: impl IntoIterator<Item = i32>,
         channel_owner: bool,
@@ -257,14 +314,45 @@ impl MatchSession {
 
     /// OnGameStart's `[0xB779C4]` and Start Game Now's clan lists for the
     /// accepted WOL start.
-    pub(crate) fn set_wol_start(&mut self, terms: WolStartTerms) {
+    pub fn set_wol_start(&mut self, terms: WolStartTerms) {
         if let Some(network) = self.network.as_mut() {
             network.wol_start = terms;
         }
     }
 
+    /// VERA: a WOL start failed before its match began and its room stays
+    /// open, so what that start fixed goes: its terms, its timing, the
+    /// players' relay addresses and, on the host, what it drew for their
+    /// Random picks. An address follows a player's place in the start's
+    /// order, which changes once somebody leaves, and the next start could
+    /// not give a stale one to anyone else. Returns whether a pick is Random
+    /// again, which the room has to hear from its host.
+    pub fn undo_wol_start(&mut self) -> bool {
+        let Some(network) = self.network.as_mut() else {
+            return false;
+        };
+        let NetworkPhase::Setup {
+            launch, start_draw, ..
+        } = &mut network.phase
+        else {
+            return false;
+        };
+        network.wol_start = WolStartTerms::default();
+        network.max_ahead_frames = None;
+        network.endpoints.clear();
+        // A campaign start draws nothing: what is kept then is from a start
+        // aborted before the room changed to its mode.
+        let draw = start_draw.take();
+        let Some(draw) = draw.filter(|draw| draw.drawn.mode == launch.mode) else {
+            return false;
+        };
+        let before = launch.clone();
+        draw.undo(launch);
+        *launch != before
+    }
+
     /// The WOL start terms: the setup's, then the frozen start's.
-    pub(crate) fn network_wol_start(&self) -> Option<&WolStartTerms> {
+    pub fn network_wol_start(&self) -> Option<&WolStartTerms> {
         let network = self.network.as_ref()?;
         match &network.phase {
             NetworkPhase::Frozen { startup, .. } => Some(startup.wol_start()),
@@ -272,11 +360,11 @@ impl MatchSession {
         }
     }
 
-    pub(crate) fn network_max_ahead_frames(&self) -> Option<i32> {
+    pub fn network_max_ahead_frames(&self) -> Option<i32> {
         self.network.as_ref()?.max_ahead_frames
     }
 
-    pub(crate) fn network_campaign_carry_over(
+    pub fn network_campaign_carry_over(
         &self,
     ) -> Option<crate::sim::campaign_carry_over::CampaignCarryOver> {
         let NetworkPhase::Frozen { startup, .. } = &self.network.as_ref()?.phase else {
@@ -285,7 +373,16 @@ impl MatchSession {
         startup.carry_over().copied()
     }
 
-    pub(crate) fn set_network_start_seed(&mut self, seed: u32) -> anyhow::Result<()> {
+    pub fn network_continuation_locals(
+        &self,
+    ) -> Option<crate::sim::trigger_runtime::RetainedLocalVariables> {
+        let NetworkPhase::Frozen { startup, .. } = &self.network.as_ref()?.phase else {
+            return None;
+        };
+        startup.continuation_locals().cloned()
+    }
+
+    pub fn set_network_start_seed(&mut self, seed: u32) -> anyhow::Result<()> {
         let network = self
             .network
             .as_mut()
@@ -298,15 +395,15 @@ impl MatchSession {
         Ok(())
     }
 
-    pub(crate) fn campaign_room(
+    pub fn campaign_room(
         &self,
-    ) -> Option<&crate::app::shell_network_setup::campaign_room::CampaignRoom> {
+    ) -> Option<&crate::app::match_protocol::campaign_room::CampaignRoom> {
         self.network.as_ref()?.campaign_room.as_ref()
     }
 
-    pub(crate) fn accept_campaign_room(
+    pub fn accept_campaign_room(
         &mut self,
-        room: Option<crate::app::shell_network_setup::campaign_room::CampaignRoom>,
+        room: Option<crate::app::match_protocol::campaign_room::CampaignRoom>,
         game_speed: i32,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -331,13 +428,13 @@ impl MatchSession {
         Ok(())
     }
 
-    pub(crate) fn network_start_seed(&self) -> Option<u32> {
+    pub fn network_start_seed(&self) -> Option<u32> {
         self.network.as_ref()?.proposed_seed
     }
 
     /// An accepted start freezes resolved host assignments and the agreed
     /// host seed. It never samples local time or resolves guest choices again.
-    pub(crate) fn freeze_network_start(
+    pub fn freeze_network_start(
         &mut self,
         agreed_seed: u32,
         campaign: Option<crate::app::match_bootstrap::PreparedCampaignStart>,
@@ -386,6 +483,9 @@ impl MatchSession {
             launch.opponents.clear();
             launch.ai_player_count = 0;
             launch.use_live_house_rows();
+        } else {
+            // Every peer freezes the host's choice before loading or recording.
+            launch.options.apply_fog_start();
         }
         let startup = crate::app::match_bootstrap::PreparedNetworkStartup::new(
             launch,
@@ -412,7 +512,9 @@ impl MatchSession {
             startup: Arc::clone(&startup),
             room_return: NetworkRoomReturn::Lobby,
             campaign_abort_pending: false,
+            begun: false,
         };
+        self.staged_tiberium = crate::sim::scenario_session::TiberiumFlags::NETWORK_PREGAME;
         Ok(crate::app::match_bootstrap::LoadingStartup::Network(
             startup,
         ))
@@ -421,7 +523,7 @@ impl MatchSession {
     /// Read-only identity gate for a synchronous loader resuming after normal
     /// network reducers ran. A retired/replaced admission cannot install its
     /// old finished result, even when its local progress already reached100.
-    pub(crate) fn admits_network_start(
+    pub fn admits_network_start(
         &self,
         startup: &Arc<crate::app::match_bootstrap::PreparedNetworkStartup>,
     ) -> bool {
@@ -433,7 +535,7 @@ impl MatchSession {
     /// A scoped departure from a required player retires the frozen attempt
     /// before presentation can publish a finished local loader result. A
     /// viewer reads departures from the historical journal after restoration.
-    pub(crate) fn retire_network_start_on_departure(&mut self, source: usize) -> bool {
+    pub fn retire_network_start_on_departure(&mut self, source: usize) -> bool {
         if self.local_connection_watches() {
             return false;
         }
@@ -456,7 +558,7 @@ impl MatchSession {
 
     /// The loader borrows the same frozen owner as the shell. It cannot adopt
     /// a second mutable setup or rewrite LAN/WOL/host identity during loading.
-    pub(crate) fn assert_network_start(
+    pub fn assert_network_start(
         &self,
         startup: &Arc<crate::app::match_bootstrap::PreparedNetworkStartup>,
     ) {
@@ -468,7 +570,7 @@ impl MatchSession {
         assert_eq!(self.host, startup.host());
     }
 
-    pub(crate) fn take_network_send_requests(&mut self) -> Vec<NetworkSendRequest> {
+    pub fn take_network_send_requests(&mut self) -> Vec<NetworkSendRequest> {
         self.network.as_mut().map_or_else(Vec::new, |network| {
             std::mem::take(&mut network.send_requests)
         })
@@ -476,13 +578,13 @@ impl MatchSession {
 
     /// Loading reports keep their own queue, so the held loader can send them
     /// while the other requests wait for the ordinary service pass.
-    pub(crate) fn take_network_loading_progress_reports(&mut self) -> Vec<i32> {
+    pub fn take_network_loading_progress_reports(&mut self) -> Vec<i32> {
         self.network.as_mut().map_or_else(Vec::new, |network| {
             std::mem::take(&mut network.loading_reports)
         })
     }
 
-    pub(crate) fn report_network_loading_progress(&mut self, percent: i32) {
+    pub fn report_network_loading_progress(&mut self, percent: i32) {
         if self.local_connection_watches() {
             return;
         }
@@ -504,36 +606,43 @@ impl MatchSession {
 
     /// 0x0064AAE0's kick proposal for participant `target_source`, sent to
     /// every other connected node.
-    pub(crate) fn request_kick_proposal(&mut self, target_source: usize) {
+    pub fn request_kick_proposal(&mut self, target_source: usize) {
         self.queue_frozen_request(NetworkSendRequest::ProposeKick { target_source });
     }
 
     /// One in-battle chat packet to `recipients`.
-    pub(crate) fn request_chat(&mut self, recipients: Vec<usize>, text: String) {
+    pub fn request_chat(
+        &mut self,
+        recipients: Vec<usize>,
+        text: String,
+        scope: crate::net::lan_messages::ingame::ChatScope,
+    ) {
         if let Some(network) = self.network.as_mut()
             && matches!(
                 network.phase,
                 NetworkPhase::Frozen { .. } | NetworkPhase::CooperativeRound { .. }
             )
         {
-            network
-                .send_requests
-                .push(NetworkSendRequest::Chat { recipients, text });
+            network.send_requests.push(NetworkSendRequest::Chat {
+                recipients,
+                text,
+                scope,
+            });
         }
     }
 
-    pub(crate) fn request_beacon(
+    pub fn request_beacon(
         &mut self,
         record: crate::net::lan_messages::ingame::BeaconRecord,
     ) {
         self.queue_frozen_request(NetworkSendRequest::Beacon(record));
     }
 
-    pub(crate) fn request_beacon_text(&mut self, house: i8, slot: i8, text: Vec<u16>) {
+    pub fn request_beacon_text(&mut self, house: i8, slot: i8, text: Vec<u16>) {
         self.queue_frozen_request(NetworkSendRequest::BeaconText { house, slot, text });
     }
 
-    pub(crate) fn request_taunt(&mut self, recipients: Vec<usize>, byte: u8) {
+    pub fn request_taunt(&mut self, recipients: Vec<usize>, byte: u8) {
         self.queue_frozen_request(NetworkSendRequest::Taunt { recipients, byte });
     }
 }

@@ -1,6 +1,7 @@
 //! Installed Ares TechnoClass_Update1004B320, through the ordinary AI host.
 use super::*;
 use crate::rules::terrain_rules::LandType;
+use crate::sim::world::sim_construction::take_looks;
 
 #[test]
 fn surface_conversion_ai_handles_water_beach_bridge_and_land_in_place() {
@@ -35,25 +36,29 @@ fn check_surface_conversion(ares: bool) {
         .as_mut()
         .unwrap()
         .power_off();
-    sim.resolved_terrain
+    sim.map
+        .resolved_terrain
         .as_mut()
         .unwrap()
         .cell_mut_for_test(10, 10)
         .unwrap()
         .land_type = LandType::Water.as_index();
     sim.take_lifecycle_outputs_for_test();
-    sim.take_looks();
+    take_looks(&mut sim.substrate.entities, &mut sim.substrate.anims);
     // The new descriptor reaches attached effects in the same AI head.
     for frame in 100..103 {
         sim.session.set_binary_frame_for_test(frame);
         sim.object_ai_stage(Some(&rules));
     }
-    let actor = sim.entities().get(id).unwrap();
+    let (actor, actor_core) = sim.entities().get_with_core(id).unwrap();
     assert_eq!(
         sim.interner.resolve(actor.type_ref()),
         if rules.ares() { "WATER" } else { "LAND" }
     );
-    assert_eq!(actor.health.current(), if rules.ares() { 200 } else { 100 });
+    assert_eq!(
+        actor_core.health().current(),
+        if rules.ares() { 200 } else { 100 }
+    );
     assert_eq!(actor.owner(), owner);
     assert_eq!(sim.entities().len(), 1);
     assert!(!actor.locomotor.as_ref().unwrap().is_powered());
@@ -64,20 +69,19 @@ fn check_surface_conversion(ares: bool) {
         );
         // The atlas check learns of the new model.
         assert_eq!(
-            sim.take_looks().entities,
+            take_looks(&mut sim.substrate.entities, &mut sim.substrate.anims).entities,
             crate::sim::Touched::Ids(vec![id])
         );
         // A self pointer must not call ConvertTechno again and overwrite
         // the existing damage reservation with actual health.
         sim.substrate
             .entities
-            .get_mut(id)
+            .estimated_health_mut_for_test(id)
             .unwrap()
-            .estimated_health
             .reset(7);
         sim.session.set_binary_frame_for_test(104); // no stock recovery pulse
         sim.object_ai_stage(Some(&rules));
-        assert_eq!(sim.entities().get(id).unwrap().estimated_health.get(), 7);
+        assert_eq!(sim.entities().estimated_health(id).unwrap().get(), 7);
     }
     // OnBridge overrides the water beneath; Beach is water off the bridge.
     // Finish on actual land, exercising the reverse binding once more.
@@ -88,10 +92,11 @@ fn check_surface_conversion(ares: bool) {
     ] {
         sim.substrate
             .entities
-            .get_mut(id)
+            .status_mut_for_test(id)
             .unwrap()
-            .set_on_bridge(bridge);
-        sim.resolved_terrain
+            .set_on_bridge_for_test(bridge);
+        sim.map
+            .resolved_terrain
             .as_mut()
             .unwrap()
             .cell_mut_for_test(10, 10)

@@ -1,9 +1,11 @@
 //! Paid Walk75BFA9..75C0CB step, between admission/completion and placement.
 //!
-//! RESIDUAL: the gate in front of it is not ported. With the head still 17
-//! leptons or more away (0x75BD70), an owner under EMP (vt+0x37C, Techno
-//! 0x0070EFD0: +0x504 > 0) clears Walk +0x36 and Foot +0x68A and returns
-//! without stepping (0x75BF85..0x75BFA6).
+//! RESIDUAL: the EMP term of the gate in front of it is not ported. With the
+//! head still 17 leptons or more away (0x75BD70; with Phobos, farther than
+//! this frame's step), an owner under EMP (vt+0x37C,
+//! Techno 0x0070EFD0: +0x504 > 0) clears Walk +0x36 and Foot +0x68A and
+//! returns without stepping (0x75BF85..0x75BFA6). The movement tick holds a
+//! webbed walker there (Firestorm's Is_Immobilized, `docs/en/ts-webs.md`).
 //! - Trigger: a walking infantryman under an EMP effect.
 //! - Effect: it keeps stepping, and its Walk sequence, instead of freezing.
 //! - Frequency: none with retail data: `EMEffect=` is set only on the
@@ -47,12 +49,102 @@ fn idle_walk(entity: &GameEntity) -> bool {
     })
 }
 
+/// Pure read-only result of one paid Walk step (`Walk75BFA9..75C0CB`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PureWalkStep {
+    pub(super) new_pos: crate::sim::components::Position,
+    pub(super) new_facing: super::facing_class::FacingClass,
+    pub(super) same_cell: bool,
+}
+
+/// The leptons a Walk covers in a frame at `fraction` of its speed.
+pub(super) fn walk_speed(
+    entity: &GameEntity,
+    fraction: crate::util::native_x87::NativeF64Bits,
+    adjusted_speed: SimFixed,
+    speed_limit: i32,
+    prone_crawls: Option<bool>,
+    prone_multiplier: Option<f64>,
+) -> i32 {
+    let speed = super::foot_speed::owner_current_speed_from_native_fraction(
+        adjusted_speed,
+        fraction,
+        entity.effect_speed_multiplier(),
+    );
+    prone_crawls
+        .map_or(speed, |crawls| {
+            crate::sim::infantry::apply_prone_speed(
+                SimFixed::from_num(speed),
+                crawls,
+                prone_multiplier,
+            )
+            .to_num::<i32>()
+        })
+        .min(speed_limit)
+}
+
+/// Pure read-only evaluation of one paid Walk step for parallel movement.
+pub(super) fn advance_pure(
+    entity: &GameEntity,
+    on_bridge: bool,
+    body_facing: super::facing_class::FacingClass,
+    adjusted_speed: SimFixed,
+    speed_limit: i32,
+    prone_crawls: Option<bool>,
+    prone_multiplier: Option<f64>,
+    native_frame: u32,
+    terrain: Option<&ResolvedTerrainGrid>,
+    grid: Option<&PathGrid>,
+) -> PureWalkStep {
+    let head = entity
+        .locomotor
+        .as_ref()
+        .and_then(|loco| loco.step_head())
+        .expect("paid Walk requires its admitted head");
+    let mut foot_speed = entity.foot_speed.clone();
+    foot_speed.set_speed_fraction(SIM_ONE);
+    let speed = walk_speed(
+        entity,
+        foot_speed.native_applied_fraction(),
+        adjusted_speed,
+        speed_limit,
+        prone_crawls,
+        prone_multiplier,
+    );
+    let current = super::ground_pose::position_world_xy(&entity.position);
+    let desired = crate::util::direction_tables::facing16_from_delta(
+        head.x.wrapping_sub(current[0]),
+        head.y.wrapping_sub(current[1]),
+    );
+    let mut new_facing = body_facing;
+    new_facing.snap(desired, native_frame);
+    let proposed = crate::util::native_trig::facing_step_world_xy(current, desired, speed);
+    let mut new_pos = entity.position;
+    new_pos.put_cell_offset(
+        SimFixed::from_num(proposed[0] - i32::from(new_pos.rx()) * 256),
+        SimFixed::from_num(proposed[1] - i32::from(new_pos.ry()) * 256),
+    );
+    let same_cell = proposed[0] / 256 == i32::from(new_pos.rx())
+        && proposed[1] / 256 == i32::from(new_pos.ry());
+    if same_cell {
+        new_pos.set_height(on_bridge, 0, terrain, grid);
+    }
+    PureWalkStep {
+        new_pos,
+        new_facing,
+        same_cell,
+    }
+}
+
 /// Publish Foot speed/facing and the provisional numeric step. The caller owns
 /// the ordinary completion and boundary transactions; same-cell height is paid
 /// here before that continuation. No new retained movement representation.
 pub(super) fn advance(
     entity: &mut GameEntity,
+    on_bridge: bool,
+    body_facing: &mut super::facing_class::FacingClass,
     adjusted_speed: SimFixed,
+    speed_limit: i32,
     prone_crawls: Option<bool>,
     // Phobos `ProneSpeed`: the resolved multiplier, `None` for the retail
     // integer arms.
@@ -61,47 +153,23 @@ pub(super) fn advance(
     terrain: Option<&ResolvedTerrainGrid>,
     grid: Option<&PathGrid>,
 ) {
-    let head = entity
-        .locomotor
-        .as_ref()
-        .and_then(|loco| loco.step_head())
-        .expect("paid Walk requires its admitted head");
-    entity.foot_speed.set_speed_fraction(SIM_ONE); // owner +578 / Foot4D3710
-    let speed = super::foot_speed::owner_current_speed_from_native_fraction(
+    let step = advance_pure(
+        entity,
+        on_bridge,
+        *body_facing,
         adjusted_speed,
-        entity.foot_speed.native_applied_fraction(),
-        entity.phobos_speed_multiplier(),
+        speed_limit,
+        prone_crawls,
+        prone_multiplier,
+        native_frame,
+        terrain,
+        grid,
     );
-    let speed = prone_crawls.map_or(speed, |crawls| {
-        crate::sim::infantry::apply_prone_speed(SimFixed::from_num(speed), crawls, prone_multiplier)
-            .to_num::<i32>()
-    });
+    entity.foot_speed.set_speed_fraction(SIM_ONE); // owner +578 / Foot4D3710
     entity.navigation.path_runtime_mut().clear_blockage(); //75BFD1; retain grace timer.
-    let current = super::ground_pose::position_world_xy(&entity.position);
-    let desired = crate::util::direction_tables::facing16_from_delta(
-        head.x.wrapping_sub(current[0]),
-        head.y.wrapping_sub(current[1]),
-    );
-    // Walk75AE00 snaps the body, but SI still supplies the desired direction to
-    // the displacement even if snap's equality branch retains an old target.
-    super::locomotor_turn::walk_do_turn(entity, desired, native_frame);
-    let proposed = crate::util::native_trig::facing_step_world_xy(current, desired, speed);
-    // A boundary step's staged sub-cell only feeds the crossing test, which
-    // restores the old Location for walk_host's SetLocation (0x0075C12E). A
-    // same-cell step's is its Location, which native sets through
-    // FootClass::SetLocation at 0x0075C20F.
-    // RESIDUAL: this direct write skips that call's OpenTopped rider tail.
-    // Dormant: retail rulesmd.ini makes only the Drive BFRT OpenTopped=yes.
-    entity.position.put_cell_offset(
-        SimFixed::from_num(proposed[0] - i32::from(entity.position.rx()) * 256),
-        SimFixed::from_num(proposed[1] - i32::from(entity.position.ry()) * 256),
-    );
-    if proposed[0] / 256 == i32::from(entity.position.rx())
-        && proposed[1] / 256 == i32::from(entity.position.ry())
-    {
-        // Native clears +74 around this SetCoords/SetHeight pair (75C1FB..75C227).
-        let on_bridge = entity.on_bridge();
-        entity.position.set_height(on_bridge, 0, terrain, grid);
+    *body_facing = step.new_facing;
+    entity.position = step.new_pos;
+    if step.same_cell {
         //75C22F follows the same-cell SetCoords/SetHeight callbacks. A
         //boundary step retains the byte until its world placement completes.
         entity.navigation.path_runtime_mut().clear_scold_latch();

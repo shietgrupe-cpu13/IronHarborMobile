@@ -9,6 +9,7 @@ use crate::rules::mission_data::MissionType;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::components::DriveCoord;
 use crate::sim::mission::MissionId;
+use crate::sim::movement::find_path_goal_for_answer;
 use crate::sim::world::Simulation;
 
 fn human_house(sim: &mut Simulation) {
@@ -97,7 +98,7 @@ fn far_failure_stops_walk_clears_target_and_queues_guard_for_a_human_house() {
     for _ in 0..30 {
         sim.advance_tick(&[], Some(&rules), None, Some(&registry), 67);
         frames += 1;
-        let mission = sim.substrate.entities.get(id).unwrap().mission.clone();
+        let mission = sim.substrate.entities.mission(id).unwrap();
         if mission.queued() == guard || mission.current() == guard {
             break;
         }
@@ -106,12 +107,12 @@ fn far_failure_stops_walk_clears_target_and_queues_guard_for_a_human_house() {
     // current at the return (oracle far row); the per-object AI host then
     // promotes the queued Guard at its Ready->Commence, which the frame loop
     // above may already have run.
-    let e = sim.substrate.entities.get(id).unwrap();
+    let (e, e_hot) = sim.substrate.entities.get_with_hot(id).unwrap();
     assert!(
-        e.mission.current() == guard || e.mission.queued() == guard,
+        e_hot.mission().current() == guard || e_hot.mission().queued() == guard,
         "no Guard after {frames} frames: {:?}/{:?}",
-        e.mission.current(),
-        e.mission.queued()
+        e_hot.mission().current(),
+        e_hot.mission().queued()
     );
     // 0x51DBB2 Walk Stop, then 0x4D413A SetDestination(NULL,1) and the outer
     // Process cancellation: destination and NavCom are gone.
@@ -120,7 +121,12 @@ fn far_failure_stops_walk_clears_target_and_queues_guard_for_a_human_house() {
     assert!(e.navigation.nav_com().is_none());
     assert!(crate::sim::movement::motion_query::is_moving(&e) != Some(true));
     // 0x4D4149 Assign_Target(NULL).
-    assert!(e.attack_target.target().is_none());
+    assert!(
+        sim.substrate
+            .entities
+            .attack_target_of(e.stable_id())
+            .is_none()
+    );
     // A Clear current cell answers 0 at 0x51DBAC.
     assert!(!e.infantry.as_ref().unwrap().cell_entry_blocked());
     // The failure tail never touches +64C; the oracle far row keeps 10.
@@ -148,15 +154,31 @@ fn obstructed_target_beyond_close_enough_redirects_only_when_the_nearby_cell_is_
     // leptons from the target: closer than the actor (0x4D3C39), same zone
     // (EstimateZoneCost = Chebyshev), so SetDestination(cell, 1) retargets.
     order_walk(&mut sim, &rules, id, (13, 10));
-    let goal = sim
-        .find_path_goal_for_answer(
-            id,
-            DriveCoord::cell(13, 10, 0),
-            6,
-            &rules,
-            &mut crate::sim::world::FrameEffects::default(),
-        )
-        .unwrap();
+    let goal = find_path_goal_for_answer(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &sim.substrate.occupancy,
+        &sim.substrate.raw_cell_occupation,
+        &sim.substrate.entities,
+        &mut sim.substrate.call_follow_ups,
+        &sim.substrate.voxel_anims,
+        &sim.interner,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.house_alliances,
+        &*sim.team_script_vm,
+        &sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        id,
+        DriveCoord::cell(13, 10, 0),
+        6,
+        &rules,
+    )
+    .unwrap();
+    sim.apply_call_follow_ups_for_test(&rules);
     assert_eq!((goal.x / 256, goal.y / 256), (12, 10));
     let e = sim.substrate.entities.get(id).unwrap();
     let destination = e.locomotor.as_ref().unwrap().walk_destination().unwrap();
@@ -167,44 +189,52 @@ fn obstructed_target_beyond_close_enough_redirects_only_when_the_nearby_cell_is_
     );
     // Within CloseEnough the obstructed target is searched unchanged.
     order_walk(&mut sim, &rules, id, (12, 10));
-    let goal = sim
-        .find_path_goal_for_answer(
-            id,
-            DriveCoord::cell(12, 10, 0),
-            6,
-            &rules,
-            &mut crate::sim::world::FrameEffects::default(),
-        )
-        .unwrap();
+    let goal = find_path_goal_for_answer(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &sim.substrate.occupancy,
+        &sim.substrate.raw_cell_occupation,
+        &sim.substrate.entities,
+        &mut sim.substrate.call_follow_ups,
+        &sim.substrate.voxel_anims,
+        &sim.interner,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.house_alliances,
+        &*sim.team_script_vm,
+        &sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        id,
+        DriveCoord::cell(12, 10, 0),
+        6,
+        &rules,
+    )
+    .unwrap();
     assert_eq!((goal.x / 256, goal.y / 256), (12, 10));
 }
 
 #[test]
 fn near_failure_returns_before_the_null_setter_and_guard_queue() {
-    let (mut sim, rules, registry) = fixture();
+    let (mut sim, rules, _) = fixture();
     human_house(&mut sim);
     let id = engineer_at(&mut sim, &rules, (10, 10));
     order_walk(&mut sim, &rules, id, (11, 10));
-    sim.infantry_stop_driver(
-        id,
-        &rules,
-        Some(&registry),
-        &mut crate::sim::world::FrameEffects::default(),
-    )
-    .unwrap();
+    sim.infantry_stop_driver(id, &rules).unwrap();
     // 0x4D40A6..0x4D40D4: Chebyshev 1 to a non-structural target returns.
-    sim.finish_find_path_failure(
+    sim.finish_find_path_failure_for_test(
         id,
         DriveCoord::cell(11, 10, 0),
         &rules,
-        Some(&registry),
         &mut crate::sim::world::FrameEffects::default(),
     )
     .unwrap();
-    let e = sim.substrate.entities.get(id).unwrap();
-    assert_eq!(e.mission.queued(), MissionId::NONE);
+    let (e, e_hot) = sim.substrate.entities.get_with_hot(id).unwrap();
+    assert_eq!(e_hot.mission().queued(), MissionId::NONE);
     assert_eq!(
-        e.mission.current(),
+        e_hot.mission().current(),
         MissionId::from_known(MissionType::Move)
     );
     // The receiver's Stop already cleared the Walk destination; NavCom is
@@ -216,13 +246,14 @@ fn near_failure_returns_before_the_null_setter_and_guard_queue() {
 
 #[test]
 fn receiver_records_an_impassable_current_cell() {
-    let (mut sim, rules, registry) = fixture();
+    let (mut sim, rules, _) = fixture();
     human_house(&mut sim);
     let id = engineer_at(&mut sim, &rules, (10, 10));
     // The oracle's current_water rows: LandType 2 with Foot speed 0 makes the
     // current-cell Can_Enter_Cell answer 7, so 0x51DBBE stores 1.
     {
         let cell = sim
+            .map
             .resolved_terrain
             .as_mut()
             .unwrap()
@@ -234,13 +265,7 @@ fn receiver_records_an_impassable_current_cell() {
     }
     order_walk(&mut sim, &rules, id, (11, 10));
     let before = sim.state_hash();
-    sim.infantry_stop_driver(
-        id,
-        &rules,
-        Some(&registry),
-        &mut crate::sim::world::FrameEffects::default(),
-    )
-    .unwrap();
+    sim.infantry_stop_driver(id, &rules).unwrap();
     let e = sim.substrate.entities.get(id).unwrap();
     assert!(e.infantry.as_ref().unwrap().cell_entry_blocked());
     assert!(e.locomotor.as_ref().unwrap().walk_destination().is_none());
@@ -288,8 +313,8 @@ fn jumpjet_infantry_damage_scatter_takes_the_infantry_setter() {
         Some(&registry),
         &mut Vec::new(),
     );
-    let e = sim.substrate.entities.get(victim).unwrap();
-    assert!(e.health.current() < 125);
+    let (e, e_hot) = sim.substrate.entities.get_with_hot(victim).unwrap();
+    assert!(e_hot.health().current() < 125);
     assert!(
         matches!(e.navigation.nav_com(), Some(NavTargetRef::Cell { .. })),
         "Scatter published the cell NavCom"
@@ -301,7 +326,10 @@ fn jumpjet_infantry_damage_scatter_takes_the_infantry_setter() {
         1,
         "Scatter's immediate Process lifted him off"
     );
-    assert_eq!(e.mission.queued(), MissionId::from_known(MissionType::Move));
+    assert_eq!(
+        e_hot.mission().queued(),
+        MissionId::from_known(MissionType::Move)
+    );
 }
 
 #[test]
@@ -331,17 +359,20 @@ fn infantry_damage_scatter_reaches_the_ordinary_walk_process() {
             sim.session.binary_frame(),
         )
         .unwrap();
-    let e = sim.substrate.entities.get_mut(victim).unwrap();
+    let (e, attack_target) = sim
+        .substrate
+        .entities
+        .get_mut_with_attack_target(victim)
+        .unwrap();
     e.mission_leaf.set_infantry_doing_verified(-1).unwrap();
     // A Target for the hit, so TechnoClass::ReceiveDamage's own scatter tail
     // refuses (`0x00702C58`) and the source Scatter is the only one. That
     // Scatter reads it only in a non-Fraidycat gate (`0x0051D19A`) and in
     // Can_Enter_Cell against candidate occupants (`0x0051C3C2`); the
     // attacker is two cells away.
-    e.attack_target
-        .set_for_test(Some(crate::sim::combat::TargetKind::Entity(attacker)));
+    attack_target.set_for_test(Some(crate::sim::combat::TargetKind::Entity(attacker)));
     let before = position_world_coord(&e.position);
-    let facing = e.body_facing;
+    let facing = sim.substrate.entities.body_facing(victim).unwrap();
     let attacker_house = sim.substrate.entities.get(attacker).unwrap().owner();
     let warhead = sim.interner.intern("SA");
     let event = EntityDamageEvent::area(victim, 10, 0, attacker, Some(attacker_house), warhead);
@@ -354,9 +385,13 @@ fn infantry_damage_scatter_reaches_the_ordinary_walk_process() {
         Some(&registry),
         &mut Vec::new(),
     );
-    let e = sim.substrate.entities.get(victim).unwrap();
-    assert_eq!(e.health.current(), 65);
-    assert_eq!(e.body_facing, facing, "Scatter setter does not snap facing");
+    let (e, e_hot) = sim.substrate.entities.get_with_hot(victim).unwrap();
+    assert_eq!(e_hot.health().current(), 65);
+    assert_eq!(
+        e_hot.body_facing(),
+        facing,
+        "Scatter setter does not snap facing"
+    );
     assert_eq!(
         position_world_coord(&e.position),
         before,
@@ -374,14 +409,21 @@ fn infantry_damage_scatter_reaches_the_ordinary_walk_process() {
         "first path belongs to Process"
     );
     assert_eq!(e.locomotor.as_ref().unwrap().step_head(), None);
-    assert_eq!(e.mission.queued(), MissionId::from_known(MissionType::Move));
+    assert_eq!(
+        e_hot.mission().queued(),
+        MissionId::from_known(MissionType::Move)
+    );
     assert_eq!(e.infantry.as_ref().unwrap().fear_level(), 300);
     // Isolate the damage-created destination's ordinary Walk continuation.
     // The independently native-compared5200B0 panic tail can issue another
     // NULL Scatter immediately on arrival while this Fraidycat's fear>50.
-    let e = sim.substrate.entities.get_mut(victim).unwrap();
+    let (e, attack_target) = sim
+        .substrate
+        .entities
+        .get_mut_with_attack_target(victim)
+        .unwrap();
     e.infantry.as_mut().unwrap().set_fear_level_for_test(0);
-    e.attack_target.set_for_test(None);
+    attack_target.set_for_test(None);
     // The same production tick host that handles normal orders must consume
     // the damage-created request. The native corpus proves the first FindPath
     // boundary; this regression continues through our real search/head/step.

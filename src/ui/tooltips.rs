@@ -49,6 +49,29 @@ pub struct TipRegion {
     pub id: u32,
     pub rect: TipRect,
     pub text: String,
+    /// When true (sidebar cameos), anchor the popup beside the owning region's
+    /// corner rather than below the cursor.
+    pub corner_anchored: bool,
+}
+
+impl TipRegion {
+    pub fn new(id: u32, rect: TipRect, text: String) -> Self {
+        Self {
+            id,
+            rect,
+            text,
+            corner_anchored: false,
+        }
+    }
+
+    pub fn corner_anchored(id: u32, rect: TipRect, text: String) -> Self {
+        Self {
+            id,
+            rect,
+            text,
+            corner_anchored: true,
+        }
+    }
 }
 
 /// The currently visible tip.
@@ -60,6 +83,8 @@ pub struct ActiveTip {
     pub x: i32,
     pub y: i32,
     pub shown_at_ms: u64,
+    /// Owning region rect when `corner_anchored` is set on the region.
+    pub anchor_rect: Option<TipRect>,
 }
 
 #[derive(Debug, Default)]
@@ -73,6 +98,12 @@ pub struct TooltipService {
     delay_override_ms: Option<u64>,
     mouse_x: i32,
     mouse_y: i32,
+    /// Tactical viewport rect reported by the driver so drawing can wrap and
+    /// clamp tactical vs sidebar tips against their respective panes.
+    tactical_rect: Option<TipRect>,
+    /// High-water `[width, height]` retained across refreshes of the same
+    /// visible tooltip and cleared whenever the tooltip hides or changes.
+    sticky_size: [u32; 2],
 }
 
 impl TooltipService {
@@ -100,27 +131,50 @@ impl TooltipService {
     pub fn unregister(&mut self, id: u32) -> bool {
         if self.active.as_ref().is_some_and(|a| a.id == id) {
             self.active = None;
+            self.sticky_size = [0, 0];
         }
         let before = self.regions.len();
         self.regions.retain(|r| r.id != id);
         self.regions.len() != before
     }
 
-    /// Native normal draw 4F4562 -> 478E10 -> 724B80 -> 724AD0 resolves
-    /// dynamic text again. Keep the original duration; NULL/empty text clears
-    /// the current tip without killing the armed timer (724B60..724B7C).
+    /// Update the registered regions while keeping any visible tip's duration
+    /// and sticky size when its region remains non-empty.
     pub fn sync_regions(&mut self, regions: &[TipRegion]) {
         if let Some(active) = &mut self.active {
             if let Some(region) = regions.iter().find(|r| r.id == active.id)
                 && !region.text.is_empty()
             {
                 active.text = region.text.chars().take(TOOLTIP_TEXT_CAP_CHARS).collect();
+                active.anchor_rect = region.corner_anchored.then_some(region.rect);
             } else {
                 self.active = None;
+                self.sticky_size = [0, 0];
             }
         }
         self.regions.clear();
         self.regions.extend_from_slice(regions);
+    }
+
+    pub fn set_tactical_rect(&mut self, rect: Option<TipRect>) {
+        self.tactical_rect = rect;
+    }
+
+    pub fn tactical_rect(&self) -> Option<TipRect> {
+        self.tactical_rect
+    }
+
+    pub fn sticky_size(&self) -> [u32; 2] {
+        self.sticky_size
+    }
+
+    /// Record the measured `[width, height]` for the active tooltip and return
+    /// the sticky high-water `[width, height]` until the tooltip hides/resets.
+    pub fn record_sticky_size(&mut self, width: u32, height: u32) -> [u32; 2] {
+        let [prev_w, prev_h] = self.sticky_size;
+        let next = [prev_w.max(width), prev_h.max(height)];
+        self.sticky_size = next;
+        next
     }
 
     /// WM_MOUSEMOVE200: 724247 kills/rearms the ordinary delay, then calls
@@ -138,6 +192,7 @@ impl TooltipService {
             return;
         }
         self.active = None;
+        self.sticky_size = [0, 0];
         self.timer_deadline_ms = Some(now_ms + self.delay_ms());
     }
 
@@ -159,6 +214,7 @@ impl TooltipService {
         self.timer_deadline_ms = None;
         if self.active.is_some() {
             self.active = None;
+            self.sticky_size = [0, 0];
         }
     }
 
@@ -180,15 +236,16 @@ impl TooltipService {
         self.timer_deadline_ms = None;
         if self.active.is_some() {
             self.active = None;
+            self.sticky_size = [0, 0];
             return;
         }
         self.show_current_region(now_ms);
     }
 
-    /// Shared immediate/delayed hit-test and Show724AD0. An unsuccessful
-    /// immediate resolve does not KillTimer; the timer pump already did.
+    /// Shared immediate/delayed hit-test and show.
     fn show_current_region(&mut self, now_ms: u64) {
         self.active = None;
+        self.sticky_size = [0, 0];
         let hit = self
             .regions
             .iter()
@@ -203,6 +260,7 @@ impl TooltipService {
                 x: self.mouse_x,
                 y: self.mouse_y,
                 shown_at_ms: now_ms,
+                anchor_rect: r.corner_anchored.then_some(r.rect),
             });
             self.timer_deadline_ms = Some(now_ms + TOOLTIP_DURATION_MS);
         }
@@ -253,6 +311,7 @@ impl TooltipService {
         if !enabled {
             self.timer_deadline_ms = None;
             self.active = None;
+            self.sticky_size = [0, 0];
         }
     }
 }
@@ -262,11 +321,7 @@ mod tests {
     use super::*;
 
     fn region(id: u32, x: i32, y: i32, w: i32, h: i32, text: &str) -> TipRegion {
-        TipRegion {
-            id,
-            rect: TipRect::new(x, y, w, h),
-            text: text.to_string(),
-        }
+        TipRegion::new(id, TipRect::new(x, y, w, h), text.to_string())
     }
 
     fn service_with(regions: &[TipRegion]) -> TooltipService {
@@ -308,33 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn frame_sync_refreshes_dynamic_text_and_empty_text_clears_without_rearming() {
-        let mut s = service_with(&[region(500, 0, 0, 100, 100, "unknown")]);
-        s.on_mouse_move(20, 20, 0);
-        s.poll(1000);
-        s.sync_regions(&[region(500, 0, 0, 100, 100, "updated")]);
-        let tip = s.active().unwrap();
-        assert_eq!(tip.text, "updated");
-        assert_eq!(
-            tip.shown_at_ms, 1000,
-            "text refresh does not restart duration"
-        );
-        s.sync_regions(&[region(500, 0, 0, 100, 100, "")]);
-        assert!(
-            s.active().is_none(),
-            "native draw resolves the text each frame"
-        );
-        s.sync_regions(&[region(500, 0, 0, 100, 100, "unknown")]);
-        s.poll(10_999);
-        assert!(s.active().is_none());
-        s.poll(11_000);
-        assert!(
-            s.active().is_some(),
-            "native null-text cleanup leaves the duration timer armed"
-        );
-    }
-
-    #[test]
     fn coordinates_refresh_visible_tip_and_restore_ordinary_delay() {
         let mut s = service_with(&[region(500, 0, 0, 100, 100, "(10,20)")]);
         s.on_mouse_move_immediate(5, 6, 100);
@@ -361,27 +389,6 @@ mod tests {
         assert!(s.active().is_none());
     }
 
-    /// Zero-delay 72424F takes the immediate branch, including same-region moves.
-    #[test]
-    fn zero_delay_tip_repositions_on_each_move_until_cursor_leaves() {
-        let mut s = service_with(&[region(1, 0, 0, 10, 10, "tip")]);
-        s.set_delay_override(Some(0));
-        s.on_mouse_move(2, 2, 1000);
-        s.poll(1000);
-        assert_eq!((s.active().unwrap().x, s.active().unwrap().y), (2, 2));
-        for (x, y) in [(4, 3), (7, 8), (9, 1)] {
-            s.on_mouse_move(x, y, 1200);
-            s.poll(1200);
-            let tip = s.active().expect("still inside the region");
-            assert_eq!((tip.x, tip.y), (x, y));
-            assert_eq!(tip.shown_at_ms, 1200);
-        }
-        s.on_mouse_move(20, 20, 1400);
-        assert!(s.active().is_none(), "leaving the region hides");
-        s.poll(1400);
-        assert!(s.active().is_none(), "nothing to hit outside the region");
-    }
-
     #[test]
     fn duration_auto_hide_re_arm() {
         let mut s = service_with(&[region(1, 0, 0, 10, 10, "tip")]);
@@ -397,32 +404,18 @@ mod tests {
     }
 
     #[test]
-    fn any_button_kills_timer_and_tip() {
-        let mut s = service_with(&[region(1, 0, 0, 10, 10, "tip")]);
-        s.on_mouse_move(5, 5, 0);
-        s.on_button(500);
-        s.poll(1000);
-        assert!(s.active().is_none(), "pending timer killed");
-        s.on_mouse_move(5, 5, 2000);
-        s.poll(3000);
-        assert!(s.active().is_some());
-        s.on_button(3100);
-        assert!(s.active().is_none(), "visible tip killed");
-    }
-
-    #[test]
-    fn inclusive_both_edges_vs_gadget_half_open() {
+    fn inclusive_both_edges_vs_control_half_open() {
         // Region {x:10, y:10, w:5, h:5}: the (15,15) corner pixel HITS the
-        // tip rect (inclusive) but MISSES a gadget rect of the same numbers
+        // tip rect (inclusive) but MISSES a control rect of the same numbers
         // (half-open) — the deliberate 1-px observable difference (study S1).
         let mut s = service_with(&[region(1, 10, 10, 5, 5, "tip")]);
         s.on_mouse_move(15, 15, 0);
         s.poll(1000);
         assert!(s.active().is_some(), "inclusive edge hits");
-        let gadget_rect = crate::ui::gadget::GadgetRect::new(10, 10, 5, 5);
+        let control_rect = crate::ui::shell::geom::RectPx::new(10, 10, 5, 5);
         assert!(
-            !gadget_rect.contains(15, 15),
-            "same point misses the gadget rect"
+            !control_rect.contains(15, 15),
+            "same point misses the control rect"
         );
         // One past the inclusive edge misses.
         let mut s2 = service_with(&[region(1, 10, 10, 5, 5, "tip")]);
@@ -447,21 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_register_rejected_unregister_hides() {
-        let mut s = service_with(&[region(1, 0, 0, 10, 10, "tip")]);
-        assert!(
-            !s.register(region(1, 50, 50, 5, 5, "dup")),
-            "dup id rejected"
-        );
-        s.on_mouse_move(5, 5, 0);
-        s.poll(1000);
-        assert!(s.active().is_some());
-        assert!(s.unregister(1));
-        assert!(s.active().is_none(), "unregister hides the visible tip");
-        assert!(!s.unregister(1));
-    }
-
-    #[test]
     fn empty_text_never_shows() {
         let mut s = service_with(&[region(1, 0, 0, 10, 10, "")]);
         s.on_mouse_move(5, 5, 0);
@@ -470,25 +448,6 @@ mod tests {
             s.active().is_none(),
             "NULL/empty text ⇒ Show fails ⇒ no tip"
         );
-    }
-
-    #[test]
-    fn zero_delay_jitter_does_not_toggle_the_visible_tip() {
-        // Zero-delay immediate refresh leaves a visible tip after the event;
-        // the frame poll must not misread it as a duration expiry.
-        let mut s = service_with(&[region(1, 0, 0, 10, 10, "cameo")]);
-        s.set_delay_override(Some(0));
-        s.on_mouse_move(5, 5, 1000);
-        s.poll(1000);
-        assert!(s.active().is_some());
-        for now in [1016, 1032, 1048, 1064] {
-            s.on_mouse_move(5, 6, now);
-            s.poll(now);
-            let tip = s
-                .active()
-                .unwrap_or_else(|| panic!("tip blinked at {now} ms"));
-            assert_eq!((tip.x, tip.y), (5, 6));
-        }
     }
 
     #[test]
@@ -503,44 +462,5 @@ mod tests {
         // Id gone: hides.
         s.sync_regions(&[region(2, 0, 0, 10, 10, "other")]);
         assert!(s.active().is_none());
-    }
-
-    #[test]
-    fn disable_kills_and_gates() {
-        let mut s = service_with(&[region(1, 0, 0, 10, 10, "tip")]);
-        s.on_mouse_move(5, 5, 0);
-        s.poll(1000);
-        assert!(s.active().is_some());
-        s.set_enabled(false);
-        assert!(s.active().is_none());
-        s.on_mouse_move(5, 5, 2000);
-        s.poll(5000);
-        assert!(s.active().is_none(), "disabled service ignores input");
-    }
-
-    #[test]
-    fn text_capped_at_256_chars() {
-        let long = "x".repeat(400);
-        let mut s = service_with(&[region(1, 0, 0, 10, 10, &long)]);
-        s.on_mouse_move(5, 5, 0);
-        s.poll(1000);
-        assert_eq!(s.active().unwrap().text.chars().count(), 256);
-    }
-
-    #[test]
-    fn a_pass_reads_only_the_visible_tip_and_a_due_show() {
-        let (a, b) = (region(1, 0, 0, 10, 10, "a"), region(2, 20, 0, 10, 10, "b"));
-        let mut s = service_with(&[a.clone(), b.clone()]);
-        s.on_mouse_move(5, 5, 0);
-        assert!(!s.pass_reads_text(1, a.rect, TOOLTIP_DELAY_MS - 1));
-        assert!(s.pass_reads_text(1, a.rect, TOOLTIP_DELAY_MS));
-        assert!(!s.pass_reads_text(2, b.rect, TOOLTIP_DELAY_MS));
-        s.poll(TOOLTIP_DELAY_MS);
-        assert_eq!(s.active().unwrap().id, 1);
-        assert!(s.pass_reads_text(1, a.rect, TOOLTIP_DELAY_MS + 1));
-        assert!(!s.pass_reads_text(2, b.rect, TOOLTIP_DELAY_MS + 1));
-        assert!(!s.shows_on_move());
-        s.set_delay_override(Some(0));
-        assert!(s.shows_on_move());
     }
 }

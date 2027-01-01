@@ -134,6 +134,101 @@ fn hidden_auto_fire_super_does_not_flash_the_defense_tab() {
     assert!(!gadgets.tab_flashes[1].is_active());
 }
 
+#[test]
+fn left_sw_bar_suppresses_superweapon_tab_flash_while_preserving_defense_building_flash() {
+    for ares in [false, true] {
+        let _ares = crate::rules::ares_switch::read_ares_way(ares);
+        let ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[Countries]\n0=Americans\n[Sides]\nGDI=Americans\n\
+             [Americans]\nSide=GDI\n[SuperWeaponTypes]\n\
+             0=SpyPlaneSpecial\n1=NukeSpecial\n\
+             [SpyPlaneSpecial]\nType=SpyPlane\nFlashSidebarTabFrames=-1\n\
+             [NukeSpecial]\nType=MultiMissile\nFlashSidebarTabFrames=-1\n",
+        );
+        let rules = crate::rules::ruleset::RuleSet::from_ini(&ini).unwrap();
+        let mut sim = Simulation::with_seed(0x006A_8D07);
+        sim.intern_rule_type_ids(&rules);
+        let owner = sim.intern("Americans");
+        let spy_id = add_flash_super(&mut sim, owner, "SpyPlaneSpecial", 0, true);
+        let _nuke_id = add_flash_super(&mut sim, owner, "NukeSpecial", 0, true);
+        sim.session_mut_for_test().set_binary_frame_for_test(50);
+
+        let mut gadgets = SidebarGadgetState::default();
+        let frame = sim.session().binary_frame() as i32;
+
+        // Baseline (Left Bar OFF): ready support power / superweapon flashes Tab 1.
+        let off_views = super::filter_right_tab_superweapons(
+            crate::sim::superweapon::superweapon_views_for_owner(&sim, &rules, &owner),
+            false,
+            |_| false,
+        );
+        super::update_tab_flashes_for_owner(&mut gadgets, [false, false], &off_views, 1, frame);
+        assert!(
+            gadgets.tab_flashes[1].is_active(),
+            "baseline OFF should flash Tab 1 (ares={ares})"
+        );
+
+        // Left Bar ON (suppress_all = true): ready powers/superweapons must NOT
+        // flash Tab 1, and any prior superweapon-only flash stops immediately.
+        let on_views = super::filter_right_tab_superweapons(
+            crate::sim::superweapon::superweapon_views_for_owner(&sim, &rules, &owner),
+            true,
+            |_| false,
+        );
+        assert!(on_views.is_empty());
+        super::update_tab_flashes_for_owner(&mut gadgets, [false, false], &on_views, 1, frame + 1);
+        assert!(
+            !gadgets.tab_flashes[1].is_active(),
+            "Left Bar ON must suppress ready superweapon Tab 1 flash (ares={ares})"
+        );
+
+        // Left Bar ON + completed Defense structure waiting to be placed:
+        // Tab 1 MUST still flash for the Defense structure.
+        super::update_tab_flashes_for_owner(&mut gadgets, [false, true], &on_views, 1, frame + 2);
+        assert!(
+            gadgets.tab_flashes[1].is_active(),
+            "Left Bar ON must preserve Tab 1 flash for ready Defense building (ares={ares})"
+        );
+
+        // Defense structure placed while superweapons remain ready: Tab 1 stops flashing.
+        super::update_tab_flashes_for_owner(&mut gadgets, [false, false], &on_views, 1, frame + 3);
+        assert!(
+            !gadgets.tab_flashes[1].is_active(),
+            "Tab 1 must stop flashing once Defense building is placed (ares={ares})"
+        );
+
+        // Defensive per-type claim filter: claiming only SpyPlane leaves unclaimed
+        // ready Nuke flashing; claiming both stops the flash.
+        let partial_views = super::filter_right_tab_superweapons(
+            crate::sim::superweapon::superweapon_views_for_owner(&sim, &rules, &owner),
+            false,
+            |id| id == spy_id,
+        );
+        super::update_tab_flashes_for_owner(
+            &mut gadgets,
+            [false, false],
+            &partial_views,
+            1,
+            frame + 4,
+        );
+        assert!(gadgets.tab_flashes[1].is_active());
+
+        let all_claimed_views = super::filter_right_tab_superweapons(
+            crate::sim::superweapon::superweapon_views_for_owner(&sim, &rules, &owner),
+            false,
+            |_| true,
+        );
+        super::update_tab_flashes_for_owner(
+            &mut gadgets,
+            [false, false],
+            &all_claimed_views,
+            1,
+            frame + 5,
+        );
+        assert!(!gadgets.tab_flashes[1].is_active());
+    }
+}
+
 fn update_flash(
     gadgets: &mut SidebarGadgetState,
     sim: &Simulation,
@@ -189,10 +284,12 @@ fn sidebar_action_runs_once_per_frame_offline_and_once_per_pass_online() {
     assert_eq!(sidebar_action_visits(false, false, 41, 40), 0);
 }
 
-/// GScreen Input reaches Sidebar Action, and so the power bar, the strip
-/// scroll and the credits counter, only with the window active (A8ED80), no
-/// in-game menu (A8EDA0, online too), the scenario running (55D82E..55D877)
-/// and no Wait_For_Players dialog (6497EC), whether or not a frame runs.
+/// The power bar, strip scroll and credits counter step with the world: a
+/// deactivated window keeps them running unless a focus freeze is configured,
+/// matching how production progress keeps counting. They stop on a configured
+/// freeze, an in-game menu (A8EDA0, online too), a paused scenario
+/// (55D82E..55D877) or an open Wait_For_Players dialog (6497EC), whether or
+/// not a frame runs.
 #[test]
 fn sidebar_action_gate_matrix() {
     use super::sidebar_action_visits;
@@ -230,7 +327,8 @@ fn sidebar_action_gate_matrix() {
         ..admitting
     };
     for (case, inputs, ticks, expected) in [
-        // A deactivated window keeps an unfrozen world running, unpolled.
+        // A deactivated window keeps its UI clocks stepping with the unfrozen
+        // world, so credits keep rolling behind another window by default.
         (
             "background frame",
             RuntimePassInputs {
@@ -238,13 +336,24 @@ fn sidebar_action_gate_matrix() {
                 ..admitting
             },
             1,
-            0,
+            1,
         ),
         (
             "online background frame",
             RuntimePassInputs {
                 window_active: false,
                 ..lan
+            },
+            1,
+            1,
+        ),
+        // A configured focus freeze is the one gate that stops them, offline.
+        (
+            "focus-frozen background frame",
+            RuntimePassInputs {
+                window_active: false,
+                focus_frozen: true,
+                ..admitting
             },
             1,
             0,

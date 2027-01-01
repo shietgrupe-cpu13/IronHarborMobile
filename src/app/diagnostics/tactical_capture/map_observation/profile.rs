@@ -2,6 +2,7 @@
 //! gestures and sidebar targets), literal key parsing and profile validation.
 
 use super::*;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -18,10 +19,29 @@ pub(super) struct MapAudioProfile {
     pub(super) coordinate_request_scope: Option<MapCoordinateRequestScope>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MapDropshipLoadoutProfile {
+    pub(super) picks: Vec<String>,
+    /// Optional pointer messages, in capture pixels, sent to the screen
+    /// after the picks and before the "picked" frame: a hover, a drag or a
+    /// right click to show the screen's frames and tooltip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) pointer: Vec<MapDropshipPointer>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MapDropshipPointer {
+    pub(super) at: [i32; 2],
+    /// `move`, `down`, `up` or `right`.
+    pub(super) button: String,
+}
+
 /// The battle's Options presentation choices for one capture, as their
 /// `[VERA]` values. Absent, a capture keeps zoom 100%, the Normal sidebar,
-/// the native radar and the sidebar's own pixels.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+/// the native radar, the sidebar's own pixels and the stock view distance.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MapPresentationProfile {
     /// `Zoom=`: 0 for Auto, otherwise a percent.
@@ -31,9 +51,18 @@ pub(super) struct MapPresentationProfile {
     /// `HdRadar=`: optional, off when absent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) hd_radar: bool,
-    /// `SmoothSidebar=`: optional, off when absent.
+    /// Opt in to the smoothing used in play. Omit for a native reference.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) smooth_sidebar: bool,
+    /// Optional mouse-wheel view distance (`MouseWheelZoom=`), as the
+    /// multiple of the stock view the battlefield shows: any value whose
+    /// camera zoom (1 / `wheel_zoom`) lies in the wheel's range
+    /// (`camera::MIN_ZOOM`..=`camera::MAX_ZOOM`). The battlefield and viewport
+    /// determine the farthest distance after loading. An f64, so the
+    /// receipt echoes the profile's decimal exactly (an f32 0.8 reads back as
+    /// 0.800000011920929).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wheel_zoom: Option<f64>,
 }
 
 impl MapPresentationProfile {
@@ -47,19 +76,99 @@ impl MapPresentationProfile {
             SidebarSize::from_ini_value(self.sidebar).ini_value() == self.sidebar,
             "presentation.sidebar must be 100, 150 or 200"
         );
+        self.wheel_camera_zoom()?;
         Ok(())
     }
 
-    pub(super) fn apply(&self, state: &mut AppState) {
-        use crate::ui::main_menu_dialogs::options::{SidebarSize, Zoom};
-        state.platform.capture_presentation = crate::app::state::CapturePresentation {
-            zoom: Zoom::from_ini_value(self.zoom),
-            sidebar: SidebarSize::from_ini_value(self.sidebar),
-            hd_radar: self.hd_radar,
-            smooth_sidebar: self.smooth_sidebar,
-            map_picture: false,
+    /// The camera zoom `wheel_zoom` names, if any.
+    fn wheel_camera_zoom(&self) -> Result<Option<f32>> {
+        use crate::app::input::camera::{MAX_ZOOM, MIN_ZOOM};
+        self.wheel_zoom
+            .map(|scale| {
+                let zoom = (1.0 / scale) as f32;
+                ensure!(
+                    scale.is_finite() && scale > 0.0 && (MIN_ZOOM..=MAX_ZOOM).contains(&zoom),
+                    "presentation.wheel_zoom {scale} must be a view distance from {} to {}",
+                    1.0 / MAX_ZOOM,
+                    1.0 / MIN_ZOOM
+                );
+                Ok(zoom)
+            })
+            .transpose()
+    }
+
+    /// Select `wheel_zoom` once the battle has loaded, before the first
+    /// observed frame: the wheel's ease around the battlefield's centre
+    /// (`camera::ease_zoom_to_centre`, the owner turning wheel zoom off and
+    /// HD art's start use; a capture's cursor would move a cursor-anchored
+    /// zoom), then the production ease (`animate_zoom`) until it settles, so
+    /// every observed frame shows the selected distance.
+    pub(super) fn apply_wheel_zoom(
+        &self,
+        platform: &PlatformState,
+        renderer: &RendererState,
+        screen: &GameScreen,
+        match_state: &mut TacticalMatchMut<'_>,
+        settings: &RetailOptionsProfile,
+    ) -> Result<()> {
+        use crate::app::input::camera;
+        let Some(target) = self.wheel_camera_zoom()? else {
+            return Ok(());
         };
-        crate::app::App::sync_zoom_pass(state);
+        ensure!(
+            match_state.input.zoom_target() == 1.0,
+            "presentation.wheel_zoom requires the loaded battle at the stock view distance"
+        );
+        camera::ease_zoom_to_centre(
+            platform,
+            renderer,
+            screen,
+            match_state.input,
+            match_state.match_presentation.sidebar_layout_spec(),
+            settings,
+            target,
+        );
+        for _ in 0..256 {
+            if camera::zoom_settled(match_state.input) {
+                break;
+            }
+            let (input, world) = match_state.camera_mut();
+            camera::animate_zoom(
+                platform,
+                renderer,
+                screen,
+                input,
+                world,
+                settings,
+                camera::ZoomClock::ExactStep,
+            );
+        }
+        let zoom = match_state.input.zoom_level();
+        ensure!(
+            camera::zoom_settled(match_state.input) && (zoom - target).abs() <= 1e-6,
+            "presentation.wheel_zoom settled at zoom {zoom}, not {target} \
+             (the view stops at the playable map edges)"
+        );
+        Ok(())
+    }
+
+    pub(super) fn apply(
+        &self,
+        platform: &mut PlatformState,
+        renderer: &mut RendererState,
+        options_profile: &RetailOptionsProfile,
+    ) {
+        use crate::ui::main_menu_dialogs::options::{SidebarSize, Zoom};
+        platform
+            .capture
+            .choose_presentation(crate::app::state::CapturePresentation {
+                zoom: Zoom::from_ini_value(self.zoom),
+                sidebar: SidebarSize::from_ini_value(self.sidebar),
+                hd_radar: self.hd_radar,
+                smooth_sidebar: self.smooth_sidebar,
+                map_picture: false,
+            });
+        crate::app::renderer_state::sync_zoom_pass(platform, renderer, options_profile);
     }
 }
 
@@ -251,19 +360,13 @@ impl MapGesture {
 /// Press or release literal modifiers through the shared modifier-key owner,
 /// releasing in reverse order.
 pub(super) fn literal_modifier_edges(
-    state: &mut AppState,
+    platform: &mut PlatformState,
+    input: &mut crate::app::input::state::MatchInputState,
     codes: &[winit::keyboard::KeyCode],
     pressed: bool,
 ) {
     let mut edge = |code| {
-        crate::app::input::hotkeys::record_modifier_key(
-            &mut state.platform.held_modifier_keys,
-            &mut state.platform.live_modifiers,
-            &mut state.match_state.input.hotkey_modifiers,
-            code,
-            pressed,
-            false,
-        );
+        input.record_modifier_key(&mut platform.modifiers, code, None, pressed, false);
     };
     if pressed {
         codes.iter().copied().for_each(&mut edge);
@@ -370,6 +473,8 @@ pub(super) fn sidebar_tab_name(tab: crate::ui::sidebar::SidebarTab) -> &'static 
         SidebarTab::Defense => "defense",
         SidebarTab::Infantry => "infantry",
         SidebarTab::Vehicle => "vehicle",
+        SidebarTab::Aircraft => "aircraft",
+        SidebarTab::Naval => "naval",
     }
 }
 
@@ -589,6 +694,12 @@ pub(crate) struct MapCaptureProfile {
         skip_serializing_if = "Option::is_none"
     )]
     pub(super) presentation: Option<MapPresentationProfile>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) dropship_loadout: Option<MapDropshipLoadoutProfile>,
 }
 
 impl MapCaptureProfile {
@@ -642,7 +753,8 @@ impl MapCaptureProfile {
                     && self.observe_super_weapons.is_none()
                     && self.observe_diplomacy.is_none()
                     && self.observe_sidebar_steps.is_none()
-                    && self.presentation.is_none(),
+                    && self.presentation.is_none()
+                    && self.dropship_loadout.is_none(),
                 "map observation profile v1 cannot declare v2 extension fields"
             );
         }
@@ -651,6 +763,27 @@ impl MapCaptureProfile {
             ensure!(
                 self.gestures.is_none() && self.cursor_position.is_none(),
                 "presentation cannot combine with gestures or cursor_position"
+            );
+        }
+        if let Some(loadout) = &self.dropship_loadout {
+            ensure!(
+                loadout.picks.len() <= 45,
+                "dropship loadout has too many picks"
+            );
+            ensure!(
+                loadout
+                    .picks
+                    .iter()
+                    .all(|id| !id.is_empty() && id.len() <= 128),
+                "dropship picks require nonempty type IDs of at most 128 bytes"
+            );
+            ensure!(
+                loadout.pointer.len() <= 32
+                    && loadout.pointer.iter().all(|step| matches!(
+                        step.button.as_str(),
+                        "move" | "down" | "up" | "right"
+                    )),
+                "dropship pointer takes at most 32 move/down/up/right steps"
             );
         }
         ensure!(
@@ -717,6 +850,7 @@ impl MapCaptureProfile {
                         | Command::SellBuilding { .. }
                         | Command::LaunchSuperWeapon { .. }
                         | Command::TogglePrimaryFactory { .. }
+                        | Command::HandOver { .. }
                 ),
                 "command is outside the map observation's ordinary order coverage"
             );
@@ -991,6 +1125,16 @@ impl MapCaptureProfile {
 
     pub(super) fn observe_owners(&self) -> &[String] {
         self.observe_owners.as_deref().unwrap_or_default()
+    }
+
+    /// Profile owner selectors name loaded Houses. Repeated `[Houses]` entries
+    /// keep distinct internal owner keys but share the stored scenario name,
+    /// so a stored-name selector watches every matching House while an
+    /// explicit identity-key selector still watches its own key.
+    pub(super) fn observes_owner(&self, key: &str, display_name: &str) -> bool {
+        self.observe_owners()
+            .iter()
+            .any(|watch| watch == key || watch == display_name)
     }
 
     pub(super) fn terrain_cells(&self) -> &[[u16; 2]] {

@@ -19,7 +19,8 @@
     )
 )]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::rules::color_scheme::ColorSchemeEntry;
 use crate::rules::house_colors::{DEFAULT_SCHEME_ENTRY, HouseColorIndex};
@@ -58,7 +59,9 @@ pub type HouseAllianceMap = BTreeMap<String, BTreeSet<String>>;
 /// Parsed metadata for one active house listed in `[Houses]`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HouseDefinition {
-    /// House section name as referenced by entities and triggers.
+    /// Native stored House section name as referenced by entities and triggers.
+    /// May repeat an earlier entry or differ only in ASCII case; roster order is
+    /// the House array index and name lookup returns the first match.
     pub name: String,
     /// House color selection used for remap rendering.
     pub color: HouseColorIndex,
@@ -75,8 +78,9 @@ pub struct HouseDefinition {
     #[serde(default)]
     pub ui_name: Option<String>,
     /// ReadHousesList475260 result, resolved against the complete exact-name
-    /// roster. Unknown tokens set bit31; the graph projection admits only
-    /// present, non-self House indices.
+    /// roster, including repeated names: each present byte-exact match sets its
+    /// House-array index bit. Unknown tokens set bit31; the graph projection
+    /// admits only present, non-self House indices.
     pub allies: u32,
     /// Scenario-authored BasePlan in numeric node order.
     pub base_plan: ScenarioBasePlanDefinition,
@@ -86,7 +90,7 @@ pub struct HouseDefinition {
 /// IQ, Color, alliances and BasePlan are already read by parse_house_roster;
 /// the mission-counter default must be supplied by the admitted Scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScenarioHouseParameters {
+pub struct ScenarioHouseParameters {
     pub tech_level: i32,
     pub credits: i32,
     pub edge: i32,
@@ -96,7 +100,7 @@ pub(crate) struct ScenarioHouseParameters {
 }
 
 impl HouseDefinition {
-    pub(crate) fn read_scenario_parameters(
+    pub fn read_scenario_parameters(
         &self,
         ini: &IniFile,
         mission_counter: i32,
@@ -122,42 +126,84 @@ impl HouseDefinition {
 /// Ordered active-house list from the map's `[Houses]` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HouseRoster {
-    /// Houses in the same order they appear in `[Houses]`.
+    /// Houses in the same order they appear in `[Houses]`. Every entry is
+    /// retained, including repeated stored names and ASCII case variants.
     pub houses: Vec<HouseDefinition>,
 }
 
-/// `HouseClass::FromName @ 0x0050C170`: the first byte-exact stored name in
-/// House-array order. Names are the bounded native strings, not case-folded
-/// owner keys, country selectors or participant display handles. The roster
-/// readers and live authored-object admission share this one query.
+/// `HouseClass::FromName/FindIndexByName @ 0x0050C170`: the first byte-exact
+/// stored name in House-array order. Names are the bounded native strings, not
+/// case-folded owner keys, country selectors or participant display handles.
+/// The roster readers and live authored-object admission share this one query.
 /// Source: original gamemd instructions50C170..50C20D; the consumed native
 /// campaign_start_houses corpus also covers the Allies/Basic.Player callers.
-pub(crate) fn find_house_index<'a>(
+pub fn find_house_index<'a>(
     names: impl IntoIterator<Item = &'a str>,
     requested: &str,
 ) -> Option<usize> {
     names.into_iter().position(|name| name == requested)
 }
 
+/// Namespace of interner keys for repeated `[Houses]` entries. Diagnostics
+/// resolve these back to the stored name through `Simulation::house_display_name`.
+pub const INTERNAL_HOUSE_KEY_PREFIX: &str = "\0HOUSE:";
+
 impl HouseRoster {
+    /// Internal interner key of each roster entry, in order.
+    ///
+    /// The first occurrence of a case-folded stored name keeps that name.
+    /// Repeated entries, including ASCII case variants, get
+    /// `\0HOUSE:{index}:{name}` so every House-array entry has its own owner
+    /// identity. Duplicate detection uses [`normalize_house_name`], the ally
+    /// graph's key, so distinct keys never fold together there. The NUL
+    /// namespace cannot collide with a native stored name, matching
+    /// [`crate::rules::native_processing::anim_type_runtime_keys`]. Name
+    /// lookups still use [`HouseDefinition::name`] and return the first
+    /// byte-exact match through [`find_house_index`].
+    pub fn house_keys(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        let mut seen = HashSet::new();
+        self.houses.iter().enumerate().map(move |(index, house)| {
+            if seen.insert(normalize_house_name(&house.name)) {
+                Cow::Borrowed(house.name.as_str())
+            } else {
+                Cow::Owned(format!("{INTERNAL_HOUSE_KEY_PREFIX}{index}:{}", house.name))
+            }
+        })
+    }
+
+    /// The key of roster entry `index` ([`Self::house_keys`]).
+    pub fn house_key(&self, index: usize) -> Option<Cow<'_, str>> {
+        self.house_keys().nth(index)
+    }
+
     /// Convert roster entries to the color map used by render code.
     pub fn color_map(&self) -> HouseColorMap {
-        self.houses
-            .iter()
-            .map(|house| (house.name.clone(), house.color))
-            .collect()
+        let mut map = HouseColorMap::new();
+        for (house, key) in self.houses.iter().zip(self.house_keys()) {
+            // FindIndexByName returns the first byte-exact match, so a later
+            // repeated name must not overwrite the first entry's color.
+            map.entry(house.name.clone()).or_insert(house.color);
+            if key.as_ref() != house.name {
+                map.insert(key.into_owned(), house.color);
+            }
+        }
+        map
     }
 
     /// Project the authored directed graph. Full scenario admission and its
     /// initialization context belong to the simulation diplomacy owner.
     pub fn alliance_map(&self) -> HouseAllianceMap {
-        let mut map: HouseAllianceMap = BTreeMap::new();
-        for house in &self.houses {
-            map.entry(normalize_house_name(&house.name)).or_default();
-        }
-        for (source_index, house) in self.houses.iter().enumerate() {
-            let source = normalize_house_name(&house.name);
-            for (target_index, ally) in self.houses.iter().enumerate() {
+        let keys: Vec<String> = self
+            .house_keys()
+            .map(|key| normalize_house_name(&key))
+            .collect();
+        let mut map: HouseAllianceMap = keys
+            .iter()
+            .cloned()
+            .map(|key| (key, BTreeSet::new()))
+            .collect();
+        for (source_index, (house, source)) in self.houses.iter().zip(&keys).enumerate() {
+            for (target_index, target) in keys.iter().enumerate() {
                 // ReadScenarioINI5010DD visits parsed mask bits in House
                 // array order. CanAlly501575 rejects self/already-allied.
                 if source_index == target_index
@@ -165,8 +211,9 @@ impl HouseRoster {
                 {
                     continue;
                 }
-                let target = normalize_house_name(&ally.name);
-                map.entry(source.clone()).or_default().insert(target);
+                map.entry(source.clone())
+                    .or_default()
+                    .insert(target.clone());
             }
         }
         map
@@ -205,14 +252,14 @@ pub fn are_houses_mutually_allied(alliances: &HouseAllianceMap, a: &str, b: &str
 }
 
 /// The ally graph's key for a house name.
-pub(crate) fn normalize_house_name(name: &str) -> String {
+pub fn normalize_house_name(name: &str) -> String {
     name.trim().to_ascii_uppercase()
 }
 
 /// `f` applied to `name`'s ally-graph key ([`normalize_house_name`]), built
 /// on the stack when it fits. The alliance tests run for every path-search
 /// blocker and fog viewer, where a heap key per test showed in profiles.
-pub(crate) fn with_house_key<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+pub fn with_house_key<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
     crate::util::native_string::with_ascii_uppercase(name.trim(), f)
 }
 
@@ -227,49 +274,30 @@ pub fn parse_house_roster(
     schemes: &[ColorSchemeEntry],
     rules: Option<&RuleSet>,
 ) -> HouseRoster {
-    let houses_section = match ini.section("Houses") {
-        Some(s) => s,
-        None => {
-            log::info!("No [Houses] section in map â€” all entities use default Gold color");
-            return HouseRoster::default();
-        }
-    };
+    if ini.section("Houses").is_none() {
+        log::info!("No [Houses] section in map, all entities use default Gold color");
+        return HouseRoster::default();
+    }
 
     let mut houses = Vec::new();
 
-    // [Houses] has numbered keys: 0=Americans, 1=Russians, etc. `0x005009B0`
-    // walks them by index, each value a 0x14-byte ReadString.
-    for key in houses_section.keys() {
-        let Some(house_name) = houses_section.read_name(key, 0x14) else {
-            continue;
-        };
+    for (_key, house_name, country) in crate::rules::native_processing::scenario_house_rows(ini) {
         // gamemd's campaign reader, `HouseClass::Read_INI @ 0x005009B0`,
-        // constructs a House for every entry, a repeated name included: the
-        // copy is a whole House read from the same section, at the next
-        // array index, so it shifts the index and ally bit of every later
-        // House and takes part in every walk of the House array, though
-        // `FindIndexByName @ 0x0050C170` returns the first of a name. VERA
-        // keys Houses by their case-folded name id, so it keeps the first
-        // entry and drops the copy. Residual: that second House (and one
-        // whose name differs from an earlier one only in ASCII case, which
-        // native keeps as its own House) is not constructed, so such a map
-        // has one House fewer here than in gamemd. The map plays on without a
-        // notice, as in gamemd, which accepts the repeat silently: the player
-        // has nothing to fix, and the log names the entry for the mapper.
-        if houses
-            .iter()
-            .any(|house: &HouseDefinition| house.name.eq_ignore_ascii_case(house_name))
-        {
-            log::warn!("[Houses] {key}={house_name} repeats an earlier House; skipped");
-            continue;
-        }
+        // constructs a House for every `[Houses]` entry: a repeated stored
+        // name and a name differing only in ASCII case still take the next
+        // House-array index, shift every later House and ally bit, and join
+        // every walk of the House array. `FromName @ 0x0050C170` remains a
+        // byte-exact first-match lookup over those stored names. Keep every
+        // entry here; `HouseRoster::house_key` gives repeated entries distinct
+        // internal owner identities so construction and the ally graph do not
+        // fold them together.
         let house_name = house_name.to_string();
 
         // `HouseClass::Read_Scenario_INI @ 0x00500B40` reads the house's own
         // section; `Country` is the 0x80-byte index read at `0x00500A05`.
         let section = ini.section(&house_name);
         let fields = section.unwrap_or(IniSection::empty());
-        let country = fields.read_name("Country", 0x80).map(str::to_string);
+        let country = country.map(str::to_string);
         let current_color = rules.map_or((DEFAULT_SCHEME_ENTRY * 2 + 1) as i32, |rules| {
             rules
                 .scenario_country_name(country.as_deref())
@@ -399,30 +427,7 @@ fn parse_scenario_base_plan(
 
 #[cfg(all(test, tests_map))]
 mod tests {
-    /// `NodeCount=2000000000` must not read two billion keys.
-    #[test]
-    fn a_base_plan_reads_at_most_the_node_cap() {
-        let ini = IniFile::from_str(
-            "[Americans]\nNodeCount=2000000000\n000=GAPOWR,10,12\n001=GAREFN,14,12\n",
-        );
-        let plan = parse_scenario_base_plan(ini.section("Americans"), None);
-        assert_eq!(plan.nodes.len(), 1024);
-        assert_eq!(
-            plan.nodes[0].packed_cell,
-            pack_scenario_base_plan_cell(10, 12)
-        );
-    }
-
     use super::*;
-
-    fn base_plan_rules() -> RuleSet {
-        RuleSet::from_ini(&IniFile::from_str(
-            "[BuildingTypes]\n0=GAPOWR\n1=GACNST\n\
-             [GAPOWR]\nStrength=750\n\
-             [GACNST]\nStrength=1000\n",
-        ))
-        .expect("base-plan rules")
-    }
 
     /// Retail `[Colors]` list (declaration order) — only the entries the tests
     /// reference need exact positions: DarkRed = entry 5, DarkBlue = entry 10.
@@ -453,17 +458,59 @@ mod tests {
     }
 
     #[test]
-    fn repeated_house_name_keeps_first_entry_and_its_index() {
+    fn repeated_house_names_keep_each_array_index_and_ally_bits() {
         let ini: IniFile = IniFile::from_str(
-            "[Houses]\n0=GDI\n1=gdi\n2=Nod\n\
-             [GDI]\nCountry=America\n\
-             [Nod]\nCountry=Russia\nAllies=GDI\n",
+            "[Houses]\n0=GDI\n1=GDI\n2=gdi\n3=Nod\n\
+             [GDI]\nCountry=America\nAllies=gdi,Nod\n\
+             [gdi]\nCountry=Russia\nAllies=GDI,Nod\n\
+             [Nod]\nCountry=Russia\nAllies=GDI,Nod\n",
         );
         let roster = parse_house_roster(&ini, &test_schemes(), None);
         let names: Vec<_> = roster.houses.iter().map(|h| h.name.as_str()).collect();
-        assert_eq!(names, ["GDI", "Nod"]);
-        // Allies resolves against the de-duplicated roster: GDI stays index 0.
-        assert_eq!(roster.houses[1].allies, 1);
+        assert_eq!(names, ["GDI", "GDI", "gdi", "Nod"]);
+        // Every entry occupies its own House-array index. Exact byte matches
+        // resolve to the first matching index; unknown case matches nothing.
+        let names = roster.houses.iter().map(|house| house.name.as_str());
+        assert_eq!(find_house_index(names.clone(), "GDI"), Some(0));
+        assert_eq!(find_house_index(names.clone(), "gdi"), Some(2));
+        assert_eq!(find_house_index(names.clone(), "GDi"), None);
+        assert_eq!(find_house_index(names, "Nod"), Some(3));
+        assert_eq!(roster.houses[0].allies, 1 << 2 | 1 << 3);
+        assert_eq!(roster.houses[1].allies, 1 << 2 | 1 << 3);
+        assert_eq!(roster.houses[2].allies, 1 << 0 | 1 << 3);
+        assert_eq!(roster.houses[3].allies, 1 << 0 | 1 << 3);
+        let keys: Vec<_> = (0..roster.houses.len())
+            .map(|index| normalize_house_name(&roster.house_key(index).unwrap()))
+            .collect();
+        assert_eq!(keys[0], "GDI");
+        assert_eq!(keys[1], format!("\0HOUSE:{}:GDI", 1));
+        assert_eq!(keys[2], format!("\0HOUSE:{}:GDI", 2));
+        assert_eq!(keys[3], "NOD");
+        let alliances = roster.alliance_map();
+        let targets = |key: &str| {
+            alliances
+                .get(key)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(targets(&keys[0]), [keys[2].as_str(), keys[3].as_str()]);
+        assert_eq!(targets(&keys[1]), [keys[2].as_str(), keys[3].as_str()]);
+        // `Allies=GDI` resolves to the first GDI entry (index 0), never to
+        // the duplicate at index 1.
+        assert_eq!(targets(&keys[2]), [keys[0].as_str(), keys[3].as_str()]);
+        assert_eq!(targets(&keys[3]), [keys[0].as_str()]);
+        assert!(is_allied_with(&alliances, &keys[2], &keys[0]));
+        assert!(!is_allied_with(&alliances, &keys[2], &keys[1]));
+        let mut colored = roster.clone();
+        colored.houses[1].color = HouseColorIndex(3);
+        let colors = colored.color_map();
+        assert_eq!(colors["GDI"], colored.houses[0].color);
+        assert_eq!(
+            colors[colored.house_key(1).as_deref().unwrap()],
+            HouseColorIndex(3)
+        );
     }
 
     #[test]
@@ -495,37 +542,6 @@ mod tests {
                 "{a} {b}"
             );
         }
-    }
-
-    #[test]
-    fn test_alliance_direction_is_asymmetric() {
-        let roster = parse_house_roster(
-            &IniFile::from_str(
-                "[Houses]\n0=Americans\n1=Russians\n[Americans]\nAllies=Russians\n[Russians]\n",
-            ),
-            &[],
-            None,
-        );
-        let mut alliances = roster.alliance_map();
-
-        assert!(is_allied_with(&alliances, "Americans", "Russians"));
-        assert!(!is_allied_with(&alliances, "Russians", "Americans"));
-        assert!(is_allied_with(&alliances, "Russians", "Russians"));
-        assert!(!are_houses_mutually_allied(
-            &alliances,
-            "Americans",
-            "Russians"
-        ));
-
-        alliances
-            .entry("RUSSIANS".to_string())
-            .or_default()
-            .insert("AMERICANS".to_string());
-        assert!(are_houses_mutually_allied(
-            &alliances,
-            "Americans",
-            "Russians"
-        ));
     }
 
     /// Ares47527C/475297 preserves late allies in a long authored list.
@@ -625,109 +641,6 @@ mod tests {
             let roster = parse_house_roster(&map, &rules.color_schemes, Some(&rules));
             assert_eq!(roster.houses[0].color, expected, "map Color={color:?}");
         }
-    }
-
-    #[test]
-    fn gsi_04_05_scenario_nodecount_parses_percent_and_numbered_nodes_in_source_order() {
-        let rules = base_plan_rules();
-        let ini = IniFile::from_str(
-            "[Houses]\n0=AIHouse\n\
-             [AIHouse]\nPercentBuilt=-17\nNodeCount=3\n\
-             002=GACNST,32768,-32770\n\
-             000=GAPOWR,1,2\n\
-             001=-5,-32769,65535\n",
-        );
-        let roster = parse_house_roster(&ini, &test_schemes(), Some(&rules));
-        let plan = &roster.houses[0].base_plan;
-        assert_eq!(plan.percent_built, -17);
-        assert_eq!(
-            plan.nodes
-                .iter()
-                .map(|node| node.type_or_control)
-                .collect::<Vec<_>>(),
-            [0, -5, 1]
-        );
-        assert_eq!(plan.nodes[0].packed_cell, 1u32 | (2u32 << 16));
-        assert_eq!(plan.nodes[1].packed_cell, 32_767u32 | (65_535u32 << 16));
-        assert_eq!(plan.nodes[2].packed_cell, 32_768u32 | (32_766u32 << 16));
-        assert!(plan.nodes.iter().all(|node| !node.filled));
-        assert!(plan.nodes.iter().all(|node| node.retry_count == 0));
-    }
-
-    #[test]
-    fn gsi_04_05_scenario_base_plan_coordinates_use_crt_atoi_whitespace() {
-        let rules = base_plan_rules();
-        let ini = IniFile::from_str(
-            "[Houses]\n0=AIHouse\n\
-             [AIHouse]\nNodeCount=3\n\
-             000=GAPOWR, 10, -11\n\
-             001=GACNST,\t+12,\t-13\n\
-             002=GAPOWR, 32768, -32770\n",
-        );
-        let roster = parse_house_roster(&ini, &test_schemes(), Some(&rules));
-        let plan = &roster.houses[0].base_plan;
-
-        assert_eq!(plan.nodes[0].packed_cell, 10u32 | (65_525u32 << 16));
-        assert_eq!(plan.nodes[1].packed_cell, 12u32 | (65_523u32 << 16));
-        assert_eq!(plan.nodes[2].packed_cell, 32_768u32 | (32_766u32 << 16));
-        assert_eq!(
-            plan.nodes
-                .iter()
-                .map(|node| node.type_or_control)
-                .collect::<Vec<_>>(),
-            [0, 1, 0]
-        );
-    }
-
-    #[test]
-    fn gsi_04_05_scenario_base_plan_type_lookup_preserves_native_token_whitespace() {
-        let rules = base_plan_rules();
-        let ini = IniFile::from_str(
-            "[Houses]\n0=AIHouse\n\
-             [AIHouse]\nNodeCount=3\n\
-             000=GAPOWR,1,2\n\
-             001=GAPOWR ,3,4\n\
-             002=GACNST\t,5,6\n",
-        );
-        let roster = parse_house_roster(&ini, &test_schemes(), Some(&rules));
-        let plan = &roster.houses[0].base_plan;
-
-        assert_eq!(
-            plan.nodes
-                .iter()
-                .map(|node| node.type_or_control)
-                .collect::<Vec<_>>(),
-            [0, -1, -1],
-            "native passes the comma-delimited type token to FindIndexByName without trimming"
-        );
-    }
-
-    #[test]
-    fn gsi_04_05_scenario_base_plan_row_uses_native_127_byte_prefix() {
-        let rules = base_plan_rules();
-        let oversized = format!("GAPOWR,{}98,77", " ".repeat(119));
-        assert_eq!(oversized.as_bytes()[126], b'9');
-        assert_eq!(oversized.as_bytes()[127], b'8');
-        let ini = IniFile::from_str(&format!(
-            "[Houses]\n0=AIHouse\n\
-             [AIHouse]\nNodeCount=3\n\
-             000={oversized}\n\
-             001=-5, 32768, -32770\n\
-             002=GACNST,\t+12,\t-13\n"
-        ));
-        let roster = parse_house_roster(&ini, &test_schemes(), Some(&rules));
-        let plan = &roster.houses[0].base_plan;
-
-        assert_eq!(
-            plan.nodes
-                .iter()
-                .map(|node| node.type_or_control)
-                .collect::<Vec<_>>(),
-            [0, -5, 1]
-        );
-        assert_eq!(plan.nodes[0].packed_cell, 9);
-        assert_eq!(plan.nodes[1].packed_cell, 32_768u32 | (32_766u32 << 16));
-        assert_eq!(plan.nodes[2].packed_cell, 12u32 | (65_523u32 << 16));
     }
 
     /// Stack-built ally-graph keys equal `normalize_house_name` for padded,

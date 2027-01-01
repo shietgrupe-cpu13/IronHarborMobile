@@ -10,12 +10,14 @@
 //! and headless matches receive the same immutable inputs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 use crate::assets::asset_manager::AssetManager;
 use crate::assets::shp_file::ShpFile;
 use crate::rules::art_data;
-use crate::rules::overlay_types::OverlayTypeRegistry;
+use crate::rules::overlay_types::{OverlayId, OverlayTypeRegistry};
 use crate::rules::ruleset::RuleSet;
+use crate::rules::terrain_asset_catalog::TerrainAssetLoadPhase;
 
 /// Raw and consumer-visible frame counts for one authoritative effect asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,13 +30,59 @@ pub struct EffectAssetFrameCounts {
 ///
 /// Keys are trimmed, uppercase asset IDs. A `BTreeMap` is deliberate: binding
 /// and hashing must not inherit `HashMap`'s process-random iteration order.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffectAssetCatalog {
     entries: BTreeMap<String, EffectAssetFrameCounts>,
     /// Successfully loaded groups admitted by the shared resource resolver:
     /// all names with Ares, only the selected singleton otherwise. Rebuilt
     /// with this catalog so failed requests never borrow another group.
     extra_building_palette_names: BTreeSet<String>,
+    /// Header admission for each declared overlay picture, by overlay ID.
+    overlay_pictures: BTreeMap<OverlayId, OverlayPicture>,
+    /// VERA: the overlay types without a CellAnim that have an image at
+    /// bind, from a picture or an SHP ([`overlay_admitted`]). A CellAnim
+    /// admits the overlay on its own (ReadMapOverlayPacks 0x005FD36D), so
+    /// these are the admissions authored placement reads from files: what
+    /// `RuleSet::file_inputs_hash` folds ([`Self::fold_overlay_admission`]),
+    /// whatever file gave them. Not in [`Hash`].
+    overlay_admission: BTreeSet<OverlayId>,
+}
+
+/// VERA-only, experimental (docs/en/picture-model-art.md): a declared overlay
+/// picture's admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverlayPicture {
+    /// The picture was found and readable: the overlay has an image.
+    loaded: bool,
+    /// The overlay has no CellAnim, so this admission decides placement.
+    places: bool,
+    /// The game-folder file that supplied a picture whose admission is not
+    /// the shipped SHP's, or that stands in for an SHP a retail install
+    /// lacks (`FolderFiles::note_stand_in`), for a refused start to name.
+    /// Naming only: nothing hashes it.
+    file: Option<String>,
+}
+
+/// The config hash's overlay fold (`RuleSet::simulation_config_hash`, saves
+/// and replays) is the declared pictures' admission, as before the start's
+/// own fold existed: nothing for retail art.
+impl Hash for EffectAssetCatalog {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.entries.hash(state);
+        self.extra_building_palette_names.hash(state);
+        let mut facts = self
+            .overlay_pictures
+            .iter()
+            .filter(|(_, picture)| picture.places)
+            .peekable();
+        if facts.peek().is_some() {
+            b"overlay-picture-admission-v1".hash(state);
+            for (id, picture) in facts {
+                id.hash(state);
+                picture.loaded.hash(state);
+            }
+        }
+    }
 }
 
 impl EffectAssetCatalog {
@@ -66,33 +114,47 @@ impl EffectAssetCatalog {
         }
 
         for name in authoritative_effect_roots(rules) {
-            let image_id = rules.art().resolve_effective_image_id(&name, &name);
-            let candidates = art_data::effect_shp_candidates(
-                crate::rules::art_data::EffectImageKind::Particle,
-                Some(rules.art()),
-                &name,
-                &image_id,
-                theater_ext,
-                theater_name,
-            );
-            let Some((file_name, data)) = candidates.iter().find_map(|candidate| {
-                asset_manager
-                    .get_ref(candidate)
-                    .map(|data| (candidate, data))
-            }) else {
-                log::warn!(
-                    "Authoritative effect asset [{name}] is missing; consumers will use their fallback"
+            // VERA-only, experimental (docs/en/picture-model-art.md): an image
+            // whose art section declares `Picture=` counts the picture's
+            // frames; its SHP is never opened.
+            let raw = if let Some((section, decl)) = rules.art().resolve_declared_picture(&name, "")
+            {
+                let Some(raw) = rules
+                    .art()
+                    .picture_header(section, decl, asset_manager, theater_name)
+                    .and_then(|facts| u16::try_from(facts.frames).ok())
+                else {
+                    continue;
+                };
+                raw
+            } else {
+                let image_id = rules.art().resolve_effective_image_id(&name, &name);
+                let candidates = art_data::effect_shp_candidates(
+                    crate::rules::art_data::EffectImageKind::Particle,
+                    Some(rules.art()),
+                    &name,
+                    &image_id,
+                    theater_ext,
+                    theater_name,
                 );
-                continue;
-            };
-
-            let raw = match ShpFile::frame_count_from_bytes(data) {
-                Ok(count) => count,
-                Err(error) => {
+                let Some((file_name, data)) = candidates.iter().find_map(|candidate| {
+                    asset_manager
+                        .get_ref(candidate)
+                        .map(|data| (candidate, data))
+                }) else {
                     log::warn!(
-                        "Authoritative effect asset [{name}] ({file_name}) has an invalid SHP header: {error}; consumers will use their fallback"
+                        "Authoritative effect asset [{name}] is missing; consumers will use their fallback"
                     );
                     continue;
+                };
+                match ShpFile::frame_count_from_bytes(data) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        log::warn!(
+                            "Authoritative effect asset [{name}] ({file_name}) has an invalid SHP header: {error}; consumers will use their fallback"
+                        );
+                        continue;
+                    }
                 }
             };
             let scheduler_owned = rules.art().scheduler_anim_types().contains(&name);
@@ -104,7 +166,82 @@ impl EffectAssetCatalog {
             catalog.insert(name, raw, available);
         }
 
+        let overlays = rules.overlay_registry();
+        if rules.art().declares_any_picture() {
+            let folder = crate::rules::retail_sources::FolderFiles::new(asset_manager);
+            for id in 0..overlays.len().min(usize::from(u16::MAX)) {
+                let id = id as OverlayId;
+                let Some(name) = overlays.name(id) else {
+                    continue;
+                };
+                let Some((section, decl)) = overlays.declared_picture(name, rules.art()) else {
+                    continue;
+                };
+                let facts = rules
+                    .art()
+                    .picture_header(section, decl, asset_manager, theater_name);
+                let loaded = facts.is_some();
+                let places = overlays
+                    .flags(id)
+                    .is_some_and(|flags| flags.cell_anim.is_none());
+                let mut file = BTreeSet::new();
+                // Named when it admits otherwise than the shipped SHP
+                // (`load_overlay_shape`), or stands in for one a retail
+                // install lacks.
+                if places {
+                    folder.note_stand_in(
+                        facts.as_ref().map_or(&decl.file, |facts| &facts.file),
+                        loaded.then_some(()),
+                        overlays.shp_candidates(name, theater_ext, theater_name),
+                        |bytes| ShpFile::from_bytes(bytes).ok().map(drop),
+                        &mut file,
+                    );
+                }
+                catalog.overlay_pictures.insert(
+                    id,
+                    OverlayPicture {
+                        loaded,
+                        places,
+                        file: file.pop_first(),
+                    },
+                );
+            }
+        }
+        // VERA: every placing overlay's admission, from its picture or its
+        // SHP, as authored placement takes it (`resolved_overlay_shp_ids`).
+        let admission = (0..overlays.len().min(usize::from(u16::MAX)))
+            .map(|id| id as OverlayId)
+            .filter(|&id| {
+                overlays
+                    .flags(id)
+                    .is_some_and(|flags| flags.cell_anim.is_none())
+                    && overlay_admitted(
+                        overlays,
+                        &catalog,
+                        asset_manager,
+                        id,
+                        theater_ext,
+                        theater_name,
+                    )
+            })
+            .collect();
+        catalog.overlay_admission = admission;
         catalog
+    }
+
+    /// VERA: which overlay types without a CellAnim have an image, from a
+    /// picture or an SHP alike: what `RuleSet::file_inputs_hash` folds of
+    /// overlays. Equal admissions give equal folds whether the SHP is there
+    /// or a picture stands in for it.
+    pub(crate) fn fold_overlay_admission<H: Hasher>(&self, state: &mut H) {
+        b"overlay-admission-v1".hash(state);
+        self.overlay_admission.hash(state);
+    }
+
+    pub(crate) fn overlay_picture_files(&self) -> impl Iterator<Item = &str> {
+        self.overlay_pictures
+            .values()
+            .filter_map(|picture| picture.file.as_deref())
     }
 
     pub(crate) fn loaded_extra_building_palette_name(&self, name: &str) -> Option<&str> {
@@ -114,8 +251,8 @@ impl EffectAssetCatalog {
     }
 
     /// Consumer-visible frame count (particle image timing).
-    #[cfg(test)]
-    fn effect_frame_count(&self, name: &str) -> Option<u16> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn effect_frame_count(&self, name: &str) -> Option<u16> {
         self.entry(name).map(|counts| counts.available)
     }
 
@@ -132,7 +269,7 @@ impl EffectAssetCatalog {
 
     /// Entries in canonical asset-name order.
     #[cfg(any(test, feature = "test-support"))]
-    fn iter(&self) -> impl Iterator<Item = (&str, EffectAssetFrameCounts)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, EffectAssetFrameCounts)> {
         self.entries
             .iter()
             .map(|(name, counts)| (name.as_str(), *counts))
@@ -152,7 +289,7 @@ impl EffectAssetCatalog {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_for_test(&mut self, name: &str, raw: u16, available: u16) {
+    pub fn set_for_test(&mut self, name: &str, raw: u16, available: u16) {
         self.insert(name.to_string(), raw, available);
     }
 }
@@ -182,11 +319,11 @@ pub fn available_effect_anim_frame_count(
 }
 
 /// Animation types `Simulation`'s cliff-collapse producer names literally.
-pub(crate) const CLIFF_COLLAPSE_ANIMS: [&str; 3] = ["XGRYMED1", "XGRYMED2", "XGRYSML1"];
+pub const CLIFF_COLLAPSE_ANIMS: [&str; 3] = ["XGRYMED1", "XGRYMED2", "XGRYSML1"];
 
 /// The smoke a burning or crashing aircraft trails: `AircraftClass::AI` finds
 /// it by this literal (`0x004150EF..0x00415102`), no rules key names it.
-pub(crate) const AIRCRAFT_SMOKE_ANIM: &str = "SGRYSMK1";
+pub const AIRCRAFT_SMOKE_ANIM: &str = "SGRYSMK1";
 
 /// The launch puffs and trail a missile's Rocket locomotor constructs:
 /// `RocketLocomotionClass::Process @ 0x006622C0` finds them by
@@ -198,15 +335,15 @@ pub(crate) const ROCKET_TRAIL_ANIM: &str = "V3TRAIL";
 /// The fireball a `NUKE` warhead's bullet waits on: `BulletClass::AI` finds
 /// it by `AnimTypeClass::FindIndex @ 0x00427CB0` on the literal
 /// `0x0081AF8C` (`0x00467EB1`); no rules key names it.
-pub(crate) const NUKE_BALL_ANIM: &str = "NUKEBALL";
+pub const NUKE_BALL_ANIM: &str = "NUKEBALL";
 
 /// Nuclear warning literal81907C: one-time Launch6CDB86 ->43B5E0 and
 /// Building Mission_Missile44C9DC. Both construct an ordinary AnimClass.
-pub(crate) const PSI_WARNING_ANIM: &str = "PSIWARN";
+pub const PSI_WARNING_ANIM: &str = "PSIWARN";
 
 /// ParasiteClass::UpdateSquidGrapple6298CC looks up this executable literal
 /// (83665C), independently of weapon AnimList and other authored roots.
-pub(crate) const SQUID_GRAPPLE_ANIM: &str = "SQDG";
+pub const SQUID_GRAPPLE_ANIM: &str = "SQDG";
 
 /// Every animation name the simulation can turn into an `AnimClass` instance,
 /// which the loader must bind before the match starts.
@@ -227,6 +364,10 @@ pub(crate) const SQUID_GRAPPLE_ANIM: &str = "SQDG";
 /// authors several names with no art section or sprite, which is why the
 /// binder that consumes it is the tolerant one.
 pub fn anim_class_roots(rules: &RuleSet) -> Vec<String> {
+    anim_class_roots_for_load(rules, TerrainAssetLoadPhase::Fresh)
+}
+
+fn anim_class_roots_for_load(rules: &RuleSet, phase: TerrainAssetLoadPhase) -> Vec<String> {
     let mut roots = BTreeSet::new();
     let mut insert = |name: &str| {
         // Type factory references are literal IDs: comma tokens may contain
@@ -243,6 +384,21 @@ pub fn anim_class_roots(rules: &RuleSet) -> Vec<String> {
         for sw in rules.super_weapons.values() {
             if let Some(Some(animation)) = &sw.presentation.animation {
                 insert(animation);
+            }
+            // The Ares Dominator follows its own AnimClass instances for
+            // strike timing. Their damage and Next chains need physical
+            // frames even when the global defaults use different types.
+            if sw.kind == crate::rules::superweapon_type::SuperWeaponKind::PsychicDominator
+                && let Some(metadata) = rules.super_weapon_metadata(&sw.id)
+            {
+                let dom = metadata.launch().dominator();
+                for name in [&dom.first_anim, &dom.second_anim, &dom.control_anim]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    insert(name);
+                }
             }
         }
     }
@@ -345,6 +501,7 @@ pub fn anim_class_roots(rules: &RuleSet) -> Vec<String> {
             .chain(&object.destroy_anims)
             .chain(&object.debris_anims)
             .chain(&object.deploying_anim)
+            .chain(&object.deploying_anims)
             .chain(&object.dead_bodies)
         {
             insert(name);
@@ -391,8 +548,99 @@ pub fn anim_class_roots(rules: &RuleSet) -> Vec<String> {
     // A chunk landing in water below the deck: `Wake=` and the first
     // `SplashList=` entry (`AnimClass::AI 0x00423D46..0x00423DDD`).
     insert(&rules.general.wake.name);
+    // Phobos wake chains: a type's own `Wake`, `Wake.Grapple` and
+    // `Wake.Sinking`, and the two `[General]` fallbacks, are ordinary
+    // AnimType constructors even when no other producer names them. The
+    // keys are ignored while Phobos is off, so their art stays unbound then.
+    if rules.phobos() {
+        // Phobos `[AudioVisual] SmallFire=`/`LargeFire=` and AnimTypeExt fire
+        // and water-impact lists are constructor roots even when no other list
+        // names them.
+        insert(&rules.general.small_fire.name);
+        insert(&rules.general.large_fire.name);
+        for anim_type in &rules.anim_type_names {
+            let Some(config) = rules.art().anim_runtime_config(anim_type) else {
+                continue;
+            };
+            for name in config
+                .phobos_wake_anim
+                .iter()
+                .chain(config.phobos_splash_anims.iter().flatten())
+                .chain(&config.phobos_small_fire_anims)
+                .chain(&config.phobos_large_fire_anims)
+            {
+                insert(name);
+            }
+        }
+        for name in [
+            rules.general.wake_grapple.as_deref(),
+            rules.general.wake_sinking.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            insert(name);
+        }
+        for object in rules.all_objects() {
+            for name in [
+                object.wake_name(rules),
+                object.grapple_wake_name(rules),
+                object.sinking_wake_name(rules),
+            ] {
+                insert(name);
+            }
+        }
+        // An effect can be the only producer of an animation. Bind its
+        // own type even when its frames come from another image.
+        for effect in rules.attach_effect_types().types() {
+            for name in effect
+                .animation
+                .iter()
+                .chain(&effect.cumulative_animations)
+                .chain(&effect.armor_multiplier_hit_anim)
+            {
+                insert(name);
+            }
+        }
+        // Phobos `TerrainTypeExt::DestroyAnim=` constructs one of these on
+        // the lethal path, even when no other producer names the anim.
+        for terrain in rules.terrain_object_types.values() {
+            for name in &terrain.phobos_terrain_ext.destroy_anim {
+                insert(name);
+            }
+        }
+    }
+    // Kratos `AnimType [WakeAnimOnWater=]`/`ExpireAnimOnWater=` replace the
+    // stock landing anims with a Kratos-only constructor when Kratos is on;
+    // keep their registered types bound even when no rules list names them.
+    if rules.kratos() {
+        for anim_type in &rules.anim_type_names {
+            let Some(config) = rules.art().anim_runtime_config(anim_type) else {
+                continue;
+            };
+            for name in [
+                config.kratos_wake_anim_on_water.as_deref(),
+                config.kratos_expire_anim_on_water.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if rules.has_anim_type(name) {
+                    insert(name);
+                }
+            }
+        }
+    }
     for name in &rules.combat_damage.splash_list {
         insert(name);
+    }
+    // Phobos `VoxelAnimTypeExt::WakeAnim`/`SplashAnims`: a water landing may
+    // construct one of these instead of the two stock lists.
+    for kind in rules.voxel_anim_types_iter() {
+        let authored = kind.splash_anims.iter().flatten();
+        for name in kind.wake_anims.iter().chain(authored) {
+            insert(name);
+        }
     }
     // SelectAnim48A594 returns this retained AnimType for LightningWarhead.
     insert(&rules.general.weather_con_bolt_explosion);
@@ -519,8 +767,32 @@ pub fn anim_class_roots(rules: &RuleSet) -> Vec<String> {
     // The nuke's buildup (`sim::superweapon::nuke`): without this root the
     // falling missile waited on no anim and struck one frame after landing.
     insert(NUKE_BALL_ANIM);
+    // Check the incoming save against the animations it recorded. Then
+    // load the silo blast and sound for play, so a recording made after
+    // loading an old save starts with the same effects as its playback.
+    if phase != TerrainAssetLoadPhase::VerifySaved {
+        insert(&rules.general.nuke_take_off);
+    }
     insert(PSI_WARNING_ANIM);
     insert(SQUID_GRAPPLE_ANIM);
+    // Phobos `Parasite.GrappleAnim` (global and per warhead) replaces the
+    // stock squid grapple animation; with Phobos off the keys are ignored, so
+    // their ART stays unbound then.
+    if rules.phobos() {
+        if let Some(Some(name)) = rules
+            .general
+            .parasite_grapple_anim
+            .as_ref()
+            .map(|name| name.as_deref())
+        {
+            insert(name);
+        }
+        for warhead in rules.warheads_iter() {
+            if let Some(Some(name)) = warhead.parasite_grapple_anim() {
+                insert(name);
+            }
+        }
+    }
     roots.into_iter().collect()
 }
 
@@ -535,7 +807,14 @@ pub fn anim_class_roots(rules: &RuleSet) -> Vec<String> {
 /// names that first failed were a separate resolver fault, since fixed in
 /// `art_data::effect_shp_candidates`.)
 pub fn tolerant_anim_class_roots(rules: &RuleSet) -> Vec<String> {
-    let mut roots = anim_class_roots(rules);
+    tolerant_anim_class_roots_for_load(rules, TerrainAssetLoadPhase::Fresh)
+}
+
+pub(super) fn tolerant_anim_class_roots_for_load(
+    rules: &RuleSet,
+    phase: TerrainAssetLoadPhase,
+) -> Vec<String> {
+    let mut roots = anim_class_roots_for_load(rules, phase);
     roots.extend(
         rules
             .art()
@@ -576,23 +855,53 @@ pub fn log_unbound_combat_explosion_roots(unbound: usize) {
 /// Overlay type IDs whose native SHP candidates load as an SHP from the active
 /// theater's archives. Authored-overlay finalization (`map::authored_overlay`)
 /// reads it on graphical and headless loads alike.
-pub fn resolved_overlay_shp_ids(
+///
+/// VERA-only, experimental (`docs/en/picture-model-art.md`): a type whose art
+/// declares `Picture=` has an image when its picture is found and readable;
+/// its SHP is never opened.
+pub(super) fn resolved_overlay_shp_ids(
     registry: &OverlayTypeRegistry,
+    catalog: &EffectAssetCatalog,
     asset_manager: &AssetManager,
     theater_ext: &str,
     theater_name: &str,
-) -> BTreeSet<u8> {
-    let mut available = BTreeSet::new();
-    for raw_id in 0..registry.len().min(usize::from(u8::MAX) + 1) {
-        let overlay_id = raw_id as u8;
-        let Some(name) = registry.name(overlay_id) else {
-            continue;
-        };
-        if load_overlay_shape(asset_manager, registry, name, theater_ext, theater_name).is_some() {
-            available.insert(overlay_id);
+) -> BTreeSet<OverlayId> {
+    (0..registry.len().min(usize::from(u16::MAX)))
+        .map(|raw_id| raw_id as OverlayId)
+        .filter(|&overlay_id| {
+            overlay_admitted(
+                registry,
+                catalog,
+                asset_manager,
+                overlay_id,
+                theater_ext,
+                theater_name,
+            )
+        })
+        .collect()
+}
+
+/// Whether overlay type `overlay_id` has an image: its declared picture
+/// loaded ([`EffectAssetCatalog::bind`]), else its SHP loads
+/// ([`load_overlay_shape`]). The one admission authored placement and the
+/// start's file inputs read.
+fn overlay_admitted(
+    registry: &OverlayTypeRegistry,
+    catalog: &EffectAssetCatalog,
+    asset_manager: &AssetManager,
+    overlay_id: OverlayId,
+    theater_ext: &str,
+    theater_name: &str,
+) -> bool {
+    let Some(name) = registry.name(overlay_id) else {
+        return false;
+    };
+    match catalog.overlay_pictures.get(&overlay_id) {
+        Some(picture) => picture.loaded,
+        None => {
+            load_overlay_shape(asset_manager, registry, name, theater_ext, theater_name).is_some()
         }
     }
-    available
 }
 
 /// Resolve the reached OverlayRead5FE928 / InitTheater5FE620 / saved
@@ -1214,6 +1523,21 @@ mod anim_class_root_tests {
     use crate::rules::ruleset::RuleSet;
 
     #[test]
+    fn roots_cover_per_weapon_ares_dominator_animations() {
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[Animations]\n0=VORTEX\n1=BURST\n2=CONTROLFX\n\
+             [SuperWeaponTypes]\n0=Storm\n[Storm]\nType=PsychicDominator\n\
+             Dominator.FirstAnim=VORTEX\nDominator.SecondAnim=BURST\nDominator.ControlAnim=CONTROLFX\n",
+        ))
+        .unwrap();
+        let roots = anim_class_roots(&rules);
+        for name in ["VORTEX", "BURST", "CONTROLFX"] {
+            assert!(roots.iter().any(|root| root == name), "{name} missing");
+        }
+    }
+
+    #[test]
     fn bridge_roots_preserve_literal_factory_tokens_and_unread_types() {
         let rules = RuleSet::from_ini(&IniFile::from_str(
             // FX is registered: Ares reads BridgeExplosions Find-only
@@ -1238,7 +1562,7 @@ mod anim_class_root_tests {
             // The weather anims are registered for Ares's Find-only lists.
             "[Animations]\n0=MYCLOUD1\n1=MYCLOUD2\n2=MYBOLT\n\
              [General]\nBehind=MYBEHIND\nWarpOut=MYWARP\nIronCurtainInvokeAnim=MYIRON\n\
-             ForceShieldInvokeAnim=MYSHIELD\nIonBlast=MYRING\n\
+             ForceShieldInvokeAnim=MYSHIELD\nIonBlast=MYRING\nNukeTakeOff=MYLIFT\n\
              DominatorFirstAnim=MYHEAD\nDominatorSecondAnim=MYLOC\n\
              WeatherConClouds=MYCLOUD1,MYCLOUD2\nWeatherConBolts=MYBOLT\n\
              [CombatDamage]\nControlledAnimationType=MYMIND\n\
@@ -1248,7 +1572,7 @@ mod anim_class_root_tests {
         let roots = anim_class_roots(&rules);
         for name in [
             "MYBEHIND", "MYWARP", "MYIRON", "MYSHIELD", "MYRING", "MYCLOUD1", "MYCLOUD2", "MYBOLT",
-            "MYHEAD", "MYLOC", "MYMIND", "MYPERMA",
+            "MYHEAD", "MYLOC", "MYMIND", "MYPERMA", "MYLIFT",
         ] {
             assert!(
                 roots.iter().any(|root| root == name),
@@ -1313,6 +1637,36 @@ mod anim_class_root_tests {
             roots
                 .iter()
                 .all(|root| root != "NONE" && root != "<NONE>" && root != "UNREGISTERED")
+        );
+    }
+
+    /// Phobos `Parasite.GrappleAnim` names add their animation types to the
+    /// loader roots only while the Phobos switch is on.
+    #[test]
+    fn roots_include_phobos_parasite_grapple_animations_only_while_on() {
+        // The Ares electrocuted-death projection may name AnimTypes[1] when
+        // no ELECTRO is registered, so keep a filler there instead of either
+        // grapple animation this test checks.
+        let fixture = |phobos: &str| {
+            format!(
+                "[General]\n{phobos}\n[AudioVisual]\nParasite.GrappleAnim=GLOBAL_G\n\
+                 [Warheads]\n0=W\n[W]\nParasite.GrappleAnim=WH_G\n\
+                 [Animations]\n100=GLOBAL_G\n101=FILLER\n102=WH_G\n"
+            )
+        };
+        let rules = RuleSet::from_ini(&IniFile::from_str(&fixture("Phobos=yes"))).unwrap();
+        let roots = anim_class_roots(&rules);
+        for name in ["GLOBAL_G", "WH_G"] {
+            assert!(roots.iter().any(|root| root == name), "{name}: {roots:?}");
+        }
+        let off = RuleSet::from_ini(&IniFile::from_str(&fixture("Phobos=no"))).unwrap();
+        assert!(!off.phobos(), "master switch stays off");
+        let roots = anim_class_roots(&off);
+        assert!(
+            roots
+                .iter()
+                .all(|root| root != "GLOBAL_G" && root != "WH_G"),
+            "{roots:?}"
         );
     }
 }

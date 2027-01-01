@@ -14,23 +14,40 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+mod early_columns;
 pub mod migration;
-mod object_references;
-mod saved_ids;
-#[path = "snapshot/saved_local_view.rs"]
-pub mod saved_local_view;
+pub mod player_restore;
+pub mod repository;
+pub mod saved_laser_trails;
+pub use saved_ids::SavedIdError;
+pub use saved_laser_trails::SavedLaserTrails;
+pub use vera20k_sim_world::sim::snapshot::retired_driver;
+use vera20k_sim_world::sim::snapshot::saved_ids;
+pub use vera20k_sim_world::sim::snapshot::static_sound;
+// The local view's saved records and the sidebar's cameo identity, compiled in
+// `vera20k-sim-base` so the client's interface reads them without depending on
+// this crate.
+pub use vera20k_sim_base::sim::saved_local_view;
+pub use vera20k_sim_base::sim::saved_local_view::SavedCameoId;
 #[path = "snapshot/scenario_resources.rs"]
 pub mod scenario_resources;
-mod simulation_restore;
+pub mod storage;
 
 use saved_local_view::SavedLocalView;
 use scenario_resources::{SavedScenarioResources, SavedScenarioResourcesRef};
 
-use crate::map::resolved_terrain::SavedSharedCellDummy;
 use crate::rules::compatibility::RulesCompatibility;
 use crate::sim::intern::InternedId;
-use crate::sim::occupancy::RawCellOccupation;
 use crate::sim::pathfinding::zone_hierarchy::{ZONE_PRECHECK_LEVELS, ZoneLevelGraph};
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::sim::snapshot_restore::adopt_manager_caches_for_test;
+use crate::sim::snapshot_restore::{
+    AdmittedSnapshotCheckError, ManagerStores, ManagerStoresRef, SnapshotContinuation,
+};
+pub use crate::sim::snapshot_restore::{
+    PlayerSaveCells, SnapshotMapRestoreOutput, SnapshotRestoreError,
+    SnapshotTerrainAssetPreparation, retains_snapshot_continuation, validate_ares_state_for_load,
+};
 use crate::sim::world::Simulation;
 use crate::util::save_codec;
 
@@ -46,7 +63,7 @@ use crate::util::save_codec;
 /// (`VERA20K_SNAPSHOT_LAYOUT`, which tools/wasm/build.py sets from
 /// `src/bin/snapshot-layout.rs`), so the tracing code stays out of the
 /// package every player downloads.
-fn snapshot_layout() -> u32 {
+pub(crate) fn snapshot_layout() -> u32 {
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
     {
         env!("VERA20K_SNAPSHOT_LAYOUT")
@@ -56,28 +73,42 @@ fn snapshot_layout() -> u32 {
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     {
         static LAYOUT: OnceLock<u32> = OnceLock::new();
-        *LAYOUT.get_or_init(traced_snapshot_layout)
+        *LAYOUT.get_or_init(traced_on_a_game_stack)
     }
+}
+
+/// [`traced_snapshot_layout`] on a thread of its own with the 8 MiB stack of
+/// the game's own threads. The trace runs under whichever caller first saves
+/// or loads, and it decodes a made-up snapshot through every saved type:
+/// unoptimized, its frames hold about 1.9 MiB of whole snapshots and worlds,
+/// more than a 2 MiB thread has left. A caller whose thread did not start or
+/// did not finish traces itself.
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+fn traced_on_a_game_stack() -> u32 {
+    std::thread::Builder::new()
+        .name("snapshot layout".into())
+        .stack_size(crate::util::GAME_STACK_BYTES)
+        .spawn(traced_snapshot_layout)
+        .ok()
+        .and_then(|trace| trace.join().ok())
+        .unwrap_or_else(traced_snapshot_layout)
 }
 
 /// [`snapshot_layout`], traced from the saved types.
 pub fn traced_snapshot_layout() -> u32 {
     let description = save_codec::layout::describe::<GameSnapshot>()
         .unwrap_or_else(|error| panic!("cannot describe the snapshot layout: {error}"));
+    layout_id(&description)
+}
+
+/// The id of the layout that `description` describes.
+fn layout_id(description: &str) -> u32 {
     let digest = crate::util::sha256::sha256_bytes(description.as_bytes());
     u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) | 0x8000_0000
 }
 
 const SNAPSHOT_PRODUCT_MAGIC: [u8; 8] = *b"VERA20K\0";
 const SNAPSHOT_ENVELOPE_VERSION: u32 = 2;
-
-/// Neutral type identity shared by the retained sidebar and its save envelope.
-/// The kind matters: a SuperWeapon and an object never share a cameo entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SavedCameoId {
-    Object(InternedId),
-    SuperWeapon(InternedId),
-}
 
 /// Identity/order survive save/load; comparison keys are projections of
 /// the restored simulation, canonical rules and current process string table.
@@ -112,7 +143,6 @@ pub struct SavedSidebarOrder {
     active_tab: u8,
     /// Phobos `ScenarioExt::SWSidebar_Enable`, false while the left sidebar is
     /// collapsed. Companion state to this local presentation envelope.
-    #[cfg(feature = "phobos")]
     sw_sidebar_expanded: bool,
 }
 
@@ -131,21 +161,19 @@ impl SavedSidebarOrder {
             prediction_categories: Vec::new(),
             active_tab: 0,
             // `ScenarioExt::SWSidebar_Enable { true }` in Phobos's constructor.
-            #[cfg(feature = "phobos")]
             sw_sidebar_expanded: true,
         }
     }
 
     /// Phobos stores `SWSidebar_Enable` in the scenario extension, outside the
     /// strips; this envelope carries it beside them for the same save.
-    #[cfg(feature = "phobos")]
     pub fn sw_sidebar_expanded(&self) -> bool {
         self.sw_sidebar_expanded
     }
 
-    #[cfg(feature = "phobos")]
-    pub fn set_sw_sidebar_expanded(&mut self, expanded: bool) {
+    pub fn with_sw_sidebar_expanded(mut self, expanded: bool) -> Self {
         self.sw_sidebar_expanded = expanded;
+        self
     }
 
     pub fn with_flash(mut self, deadlines: [Vec<i32>; 4], redraw_until: i32) -> Self {
@@ -227,7 +255,6 @@ impl SavedSidebarOrder {
             factory_links: self.factory_links,
             prediction_categories: self.prediction_categories,
             active_tab: self.active_tab,
-            #[cfg(feature = "phobos")]
             sw_sidebar_expanded: self.sw_sidebar_expanded,
         }
     }
@@ -243,7 +270,6 @@ pub struct SavedSidebarOrderParts {
     pub factory_links: [Vec<Option<crate::sim::production::ProductionFactoryVisit>>; 4],
     pub prediction_categories: Vec<crate::sim::production::ProductionCategory>,
     pub active_tab: u8,
-    #[cfg(feature = "phobos")]
     pub sw_sidebar_expanded: bool,
 }
 
@@ -265,64 +291,177 @@ pub struct SavedTacticalView {
     pub last_ai_frame: u32,
 }
 
-/// Binary snapshot envelope — wraps the full `Simulation` state plus
-/// compatibility hashes for the map and rules that were active at save time.
-#[derive(Serialize, Deserialize)]
-pub struct GameSnapshot {
-    /// Stable VERA snapshot identity, independent of the file name.
-    pub product_magic: [u8; 8],
-    /// Public snapshot format version, checked before the layout or body.
-    pub envelope_version: u32,
-    /// [`snapshot_layout`] of the writing build; load rejects any other.
-    pub layout: u32,
-    /// Player-authored save description used by the load-game list.
-    pub description: String,
-    /// Hash of the map file — caller verifies on load to ensure same map.
-    pub map_hash: u64,
-    /// Hash of the merged rules — caller verifies on load to ensure same rules.
-    pub rules_hash: u64,
-    /// Simulation tick at save time — stored in header for quick preview.
-    pub tick: u64,
-    /// Unix timestamp (seconds) when the save was created.
-    pub save_timestamp: u64,
-    /// Map name at save time — stored in header for quick preview.
-    pub map_name: String,
-    /// Capability of the retained Rules owner, or this build for synthetic saves.
-    compatibility: RulesCompatibility,
-    /// Decoded world. Its skipped caches and live process state need restoration.
-    #[cfg(not(any(test, feature = "test-support")))]
-    #[serde(deserialize_with = "deserialize_simulation")]
-    sim: Simulation,
-    // Core fixtures inspect individual stages of this same wire field.
-    #[cfg(any(test, feature = "test-support"))]
-    #[serde(deserialize_with = "deserialize_simulation")]
-    pub(crate) sim: Simulation,
-    /// Presentation-owned Techno+3CA waterline shorts by stable entity ID.
-    /// Original AbstractLoad410380 reads the raw object, then FootLoad4DB60D
-    /// and no-init Foot4D3540 preserve this short (naval_lifetime_controls).
-    /// Kept in the neutral envelope so sim never depends on a render owner.
-    pub sinking_waterlines: Vec<(u64, i16)>,
-    /// Presentation-owned Anim+FC copies. AnimSave4253B0/AbstractSave410320
-    /// retain the signed dword independently of depth+100; no lockstep input.
-    pub anim_intensities: Vec<(u64, i32)>,
-    /// Retained local sidebar order is presentation state, outside the lockstep
-    /// simulation hash. The app validates/hydrates it before committing a load.
-    sidebar_order: Option<SavedSidebarOrder>,
-    tactical_view: Option<SavedTacticalView>,
-    local_view: Option<SavedLocalView>,
-    scenario_resources: Option<SavedScenarioResources>,
-    continuation: Option<SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>>,
+/// Declares the snapshot envelope structs from a single ordered field list so
+/// [`GameSnapshotPreamble`], [`GameSnapshotHeader`], [`GameSnapshot`], and
+/// [`GameSnapshotRef`] cannot drift in wire field order or type.
+macro_rules! define_snapshot_envelopes {
+    (
+        preamble: [
+            $(
+                $(#[doc = $p_doc:expr])*
+                $p_vis:vis $p_name:ident : $p_ty:ty
+            ),* $(,)?
+        ],
+        header_tail: [
+            $(
+                $(#[doc = $h_doc:expr])*
+                $h_vis:vis $h_name:ident : $h_ty:ty
+            ),* $(,)?
+        ],
+        body: [
+            $(
+                $(#[doc = $b_doc:expr])*
+                $b_vis:vis $b_name:ident : $b_owned:ty => $b_ref:ty
+            ),* $(,)?
+        ],
+        tail: [
+            $(
+                $(#[doc = $t_doc:expr])*
+                $t_vis:vis $t_name:ident : $t_owned:ty => $t_ref:ty
+            ),* $(,)?
+        ],
+    ) => {
+        /// Binary snapshot envelope — wraps the full `Simulation` state plus
+        /// compatibility hashes for the map and rules that were active at save time.
+        #[derive(Serialize, Deserialize)]
+        pub struct GameSnapshot {
+            $(
+                $(#[doc = $p_doc])*
+                $p_vis $p_name: $p_ty,
+            )*
+            $(
+                $(#[doc = $h_doc])*
+                $h_vis $h_name: $h_ty,
+            )*
+            /// Decoded world. Its skipped caches and live process state need restoration.
+            #[cfg(not(any(test, feature = "test-support")))]
+            #[serde(deserialize_with = "deserialize_simulation")]
+            sim: Simulation,
+            // Core fixtures inspect individual stages of this same wire field.
+            #[cfg(any(test, feature = "test-support"))]
+            #[serde(deserialize_with = "deserialize_simulation")]
+            pub sim: Simulation,
+            $(
+                $(#[doc = $b_doc])*
+                $b_vis $b_name: $b_owned,
+            )*
+            /// World-owned Miner, Bomb, Capture, Spawn, Slave and Cloak records. A
+            /// current save writes these from the stores; an old save has none here,
+            /// so the converter builds them from the entity caches it decoded.
+            #[serde(
+                default,
+                skip_serializing_if = "manager_stores_absent",
+                deserialize_with = "deserialize_manager_stores"
+            )]
+            manager_stores: ManagerStores,
+            $(
+                $(#[doc = $t_doc])*
+                $t_vis $t_name: $t_owned,
+            )*
+        }
+
+        /// Lightweight header extracted from a save file without deserializing the
+        /// full `Simulation`. Generated from the same prefix fields as
+        /// [`GameSnapshot`] so the save codec always decodes it as an exact prefix.
+        #[derive(Serialize, Deserialize, Clone, Debug)]
+        pub struct GameSnapshotHeader {
+            $(
+                $(#[doc = $p_doc])*
+                $p_vis $p_name: $p_ty,
+            )*
+            $(
+                $(#[doc = $h_doc])*
+                $h_vis $h_name: $h_ty,
+            )*
+        }
+
+        #[derive(Serialize, Deserialize)]
+        struct GameSnapshotPreamble {
+            $(
+                $p_name: $p_ty,
+            )*
+        }
+
+        /// Internal borrow-based envelope for serialization (avoids cloning Simulation).
+        /// Generated from the same ordered field list as [`GameSnapshot`].
+        #[derive(Serialize)]
+        struct GameSnapshotRef<'a> {
+            $(
+                $p_name: $p_ty,
+            )*
+            $(
+                $h_name: $h_ty,
+            )*
+            sim: &'a Simulation,
+            $(
+                $b_name: $b_ref,
+            )*
+            manager_stores: ManagerStoresRef<'a>,
+            $(
+                $t_name: $t_ref,
+            )*
+        }
+
+        /// Fields written after `manager_stores`; legacy-layout conversion
+        /// appends the manager block before their missing-byte fills.
+        const SNAPSHOT_TAIL_FIELDS: &[&str] = &[
+            $(stringify!($t_name)),*
+        ];
+    };
 }
 
-/// Custom matches resume state outside the native save body. Stock player
-/// loads still run LoadContent67E8CD's hierarchy rebuild and native resets.
-#[derive(Serialize, Deserialize)]
-struct SnapshotContinuation<Hierarchy> {
-    zone_levels: Option<Hierarchy>,
-    fallback_cell: SavedSharedCellDummy,
-    raw_occupation: RawCellOccupation,
-    reservation_mask: u128,
-    kamikaze_timer: crate::sim::timer::CdTimer,
+define_snapshot_envelopes! {
+    preamble: [
+        /// Stable VERA snapshot identity, independent of the file name.
+        pub product_magic: [u8; 8],
+        /// Public snapshot format version, checked before the layout or body.
+        pub envelope_version: u32,
+        /// [`snapshot_layout`] of the writing build; load rejects any other.
+        pub layout: u32,
+    ],
+    header_tail: [
+        /// Player-authored save description used by the load-game list.
+        pub description: String,
+        /// Hash of the map file — caller verifies on load to ensure same map.
+        pub map_hash: u64,
+        /// Hash of the merged rules — caller verifies on load to ensure same rules.
+        pub rules_hash: u64,
+        /// Simulation tick at save time — stored in header for quick preview.
+        pub tick: u64,
+        /// Unix timestamp (seconds) when the save was created.
+        pub save_timestamp: u64,
+        /// Map name at save time — stored in header for quick preview.
+        pub map_name: String,
+        /// Capability of the retained Rules owner, or this build for synthetic saves.
+        compatibility: RulesCompatibility,
+        /// VERA20K release version of the build that wrote this save. Empty in
+        /// older saves that predate the field; lists fall back to the layout map.
+        pub build_version: String,
+    ],
+    body: [
+        /// Presentation-owned Techno+3CA waterline shorts by stable entity ID.
+        /// Original AbstractLoad410380 reads the raw object, then FootLoad4DB60D
+        /// and no-init Foot4D3540 preserve this short (naval_lifetime_controls).
+        /// Kept in the neutral envelope so sim never depends on a render owner.
+        pub sinking_waterlines: Vec<(u64, i16)> => &'a [(u64, i16)],
+        /// Presentation-owned Anim+FC copies. AnimSave4253B0/AbstractSave410320
+        /// retain the signed dword independently of depth+100; no lockstep input.
+        pub anim_intensities: Vec<(u64, i32)> => &'a [(u64, i32)],
+        /// Retained local sidebar order is presentation state, outside the lockstep
+        /// simulation hash. The app validates/hydrates it before committing a load.
+        sidebar_order: Option<SavedSidebarOrder> => Option<&'a SavedSidebarOrder>,
+        tactical_view: Option<SavedTacticalView> => Option<&'a SavedTacticalView>,
+        local_view: Option<SavedLocalView> => Option<&'a SavedLocalView>,
+        scenario_resources: Option<SavedScenarioResources> => Option<&'a SavedScenarioResourcesRef<'a>>,
+        continuation: Option<SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>> => Option<SnapshotContinuation<&'a [ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>>,
+    ],
+    tail: [
+        /// Phobos `LaserTrailClass` state saved beside each Techno/Bullet/
+        /// VoxelAnim owner. Restores the saved `LastLocation` and trail list after
+        /// a load; older saves hold `None` and start fresh.
+        /// Kept boxed to leave the large snapshot struct at its previous stack size.
+        saved_laser_trails: Option<Box<SavedLaserTrails>> => Option<&'a SavedLaserTrails>,
+    ],
 }
 
 fn deserialize_simulation<'de, D>(deserializer: D) -> Result<Simulation, D::Error>
@@ -330,31 +469,23 @@ where
     D: serde::Deserializer<'de>,
 {
     let mut simulation = Simulation::deserialize(deserializer)?;
-    if !simulation.retains_snapshot_continuation() {
-        // gamemd reads the saved ScenarioClass Random at +0x218, then
-        // immediately reseeds it. MapGen starts at Seed(0) until the live
-        // process cursor, if present, is bound during player-load admission.
-        simulation.scenario_rng = crate::sim::rng::SimRng::new(0);
-        simulation.mapgen_rng = crate::sim::rng::SimRng::new(0);
-    }
+    simulation.reseed_rngs_for_stock_load();
     Ok(simulation)
 }
 
-/// Lightweight header extracted from a save file without deserializing the
-/// full `Simulation`. Fields are laid out in the same order as `GameSnapshot`
-/// so the save codec can decode them as a prefix.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct GameSnapshotHeader {
-    pub product_magic: [u8; 8],
-    pub envelope_version: u32,
-    pub layout: u32,
-    pub description: String,
-    pub map_hash: u64,
-    pub rules_hash: u64,
-    pub tick: u64,
-    pub save_timestamp: u64,
-    pub map_name: String,
-    compatibility: RulesCompatibility,
+fn manager_stores_absent(_stores: &ManagerStores) -> bool {
+    save_codec::historical_layout()
+}
+
+fn deserialize_manager_stores<'de, D>(deserializer: D) -> Result<ManagerStores, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if save_codec::historical_layout() {
+        Ok(ManagerStores::default())
+    } else {
+        ManagerStores::deserialize(deserializer)
+    }
 }
 
 /// The metadata prefix used before the capability marker. An incompatible
@@ -372,11 +503,21 @@ struct LegacyGameSnapshotHeader {
     map_name: String,
 }
 
+/// The metadata prefix of version 1 saves written after the capability marker,
+/// before the build version field existed. Freezing this shape keeps those
+/// incompatible saves listable without reading body bytes as a newer header.
 #[derive(Serialize, Deserialize)]
-struct GameSnapshotPreamble {
+struct LegacyCompatibleGameSnapshotHeader {
     product_magic: [u8; 8],
     envelope_version: u32,
     layout: u32,
+    description: String,
+    map_hash: u64,
+    rules_hash: u64,
+    tick: u64,
+    save_timestamp: u64,
+    map_name: String,
+    compatibility: RulesCompatibility,
 }
 
 /// Errors that can occur during snapshot deserialization.
@@ -386,10 +527,14 @@ pub enum SnapshotError {
     MissingScenarioResources,
     #[error("save has no retained local view")]
     MissingLocalView,
+    #[error("invalid saved module projectile path")]
+    InvalidModuleProjectilePath,
     #[error("snapshot contains an invalid simulation random number cursor")]
     InvalidRandomCursor,
     #[error("snapshot map continuation does not match the saved scenario rules and authority")]
     InvalidContinuation,
+    #[error("snapshot names an unknown saved id: {0}")]
+    UnknownSavedId(#[from] saved_ids::SavedIdError),
     #[error("snapshot product identity {found:?} is not a VERA20k save")]
     ProductMismatch { found: [u8; 8] },
     #[error("snapshot format version {found} is incompatible with this build's version {expected}")]
@@ -405,6 +550,8 @@ pub enum SnapshotError {
     MapMismatch { expected: u64, found: u64 },
     #[error("rules hash {found:#018x} does not match active rules {expected:#018x}")]
     RulesMismatch { expected: u64, found: u64 },
+    #[error("fixed ARTMD differs from the saved game")]
+    ArtMismatch,
     #[cfg(any(test, feature = "test-support"))]
     #[error("snapshot map name {found:?} does not match active map {expected:?}")]
     MapNameMismatch { expected: String, found: String },
@@ -426,269 +573,6 @@ pub enum SnapshotError {
     DeserializeFailed(#[from] save_codec::Error),
 }
 
-/// Structural failures found before a deserialized simulation is admitted.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SnapshotRestoreError {
-    #[error(transparent)]
-    Factory(#[from] crate::sim::production::FactoryRestoreError),
-    #[error(transparent)]
-    Tiberium(#[from] crate::rules::overlay_types::TiberiumImageError),
-    #[error("object {object_id} has invalid attached stats: {reason}")]
-    InvalidAttachedStatsState {
-        object_id: u64,
-        reason: &'static str,
-    },
-    #[error("invalid retained foundation for object {object_id}")]
-    InvalidFoundation { object_id: u64 },
-    #[error("invalid saved live Cell Land: {0}")]
-    InvalidSavedCellLand(String),
-    #[error("invalid UnitDelivery snapshot state: {0}")]
-    InvalidUnitDelivery(&'static str),
-    #[error("invalid paid two-stage selection: {0}")]
-    InvalidPaidSuperWeaponSelection(&'static str),
-    #[error("invalid superweapon launch history: {0}")]
-    InvalidSuperWeaponLaunchHistory(&'static str),
-    #[error("invalid detached Particle {object_id}: {reason}")]
-    InvalidDetachedParticleState {
-        object_id: u64,
-        reason: &'static str,
-    },
-    #[error("invalid saved VoxelAnimType damage identity")]
-    InvalidVoxelTypeDamage,
-    #[error("invalid saved VoxelAnim {object_id} type identity")]
-    InvalidVoxelAnimType { object_id: u64 },
-    #[error("invalid saved TechnoType TechLevel state: {reason}")]
-    InvalidTypeTechLevels { reason: String },
-    #[error("invalid scalable Bullet runtime: {0}")]
-    InvalidScalableProjectileRuntime(&'static str),
-    #[error("invalid radiation site order: {0}")]
-    InvalidRadiationSiteOrder(&'static str),
-    #[error("invalid saved Spotlight {object_id}: {reason}")]
-    InvalidSpotlightState {
-        object_id: u64,
-        reason: &'static str,
-    },
-    #[error("invalid saved DiskLaser {object_id}: {reason}")]
-    InvalidDiskLaserState {
-        object_id: u64,
-        reason: &'static str,
-    },
-    #[error("entity {object_id} has invalid Tesla charging state: {reason}")]
-    InvalidTeslaChargingState {
-        object_id: u64,
-        reason: &'static str,
-    },
-    #[error("entity {object_id} has invalid Unit follower state: {reason}")]
-    InvalidUnitFollowerState {
-        object_id: u64,
-        reason: &'static str,
-    },
-    #[error("invalid saved planning graph: {reason}")]
-    InvalidPlanningReferences { reason: &'static str },
-    #[error("non-Building entity {owner_id} retains animation slot {slot}")]
-    InvalidBuildingAnimSlotOwner { owner_id: u64, slot: u8 },
-    #[error("Building {owner_id} slot {slot} references missing AnimStore object {anim_id}")]
-    MissingBuildingSlotAnim {
-        owner_id: u64,
-        slot: u8,
-        anim_id: u64,
-    },
-    #[error(
-        "animation {anim_id} belongs to both Building {first_owner} slot {first_slot} and Building {second_owner} slot {second_slot}"
-    )]
-    DuplicateBuildingSlotAnim {
-        anim_id: u64,
-        first_owner: u64,
-        first_slot: u8,
-        second_owner: u64,
-        second_slot: u8,
-    },
-    #[error("invalid saved Cell list: {reason}")]
-    InvalidCellMembership { reason: String },
-    #[error("saved current house {owner} is absent from the HouseClass registry")]
-    InvalidCurrentHouse {
-        owner: crate::sim::intern::InternedId,
-    },
-    #[error("invalid saved frame continuation: {reason}")]
-    InvalidFrameContinuation { reason: &'static str },
-    #[error("invalid saved multiplayer session: {reason}")]
-    InvalidMultiplayerSession { reason: &'static str },
-    #[error("invalid saved control authority: {0}")]
-    InvalidControlAuthority(#[from] crate::sim::control_authority::ControlGrantError),
-    #[error("invalid saved factory-source Country reference: {reason}")]
-    InvalidFactoryCountry { reason: &'static str },
-    #[error("entity {object_id} is a live infantryman with the dying mark")]
-    InvalidInfantryDyingMark { object_id: u64 },
-    #[error("house {owner} has invalid serialized outcome state: {reason}")]
-    InvalidHouseOutcomeState {
-        owner: crate::sim::intern::InternedId,
-        reason: &'static str,
-    },
-    #[error("house {owner} has invalid produced history: {reason}")]
-    InvalidHouseProductionHistory {
-        owner: crate::sim::intern::InternedId,
-        reason: &'static str,
-    },
-    #[error("house {owner} has invalid native scenario name state: {reason}")]
-    InvalidHouseScenarioName {
-        owner: crate::sim::intern::InternedId,
-        reason: &'static str,
-    },
-    #[error("{registry} contains reserved object id 0")]
-    ReservedObjectId { registry: &'static str },
-    #[error(
-        "{registry} registry key {registry_id} does not match the object's serialized id {object_id}"
-    )]
-    ObjectIdentityMismatch {
-        registry: &'static str,
-        registry_id: u64,
-        object_id: u64,
-    },
-    #[error("object id {object_id} is registered by both {first_registry} and {second_registry}")]
-    DuplicateObjectIdentity {
-        object_id: u64,
-        first_registry: &'static str,
-        second_registry: &'static str,
-    },
-    #[error("next object id {next_id} is not after the highest restored object id {highest_id}")]
-    ObjectIdCounterBehind { next_id: u64, highest_id: u64 },
-    #[error("LogicVector contains duplicate object id {object_id}")]
-    DuplicateLogicIdentity { object_id: u64 },
-    #[error("LogicVector object id {object_id} has no restored registry identity")]
-    MissingLogicIdentity { object_id: u64 },
-    #[error("DisplayClass object id {object_id} has no restored registry identity")]
-    MissingDisplayIdentity { object_id: u64 },
-    #[error("saved Terrain {object_id} references unresolved type {type_name}")]
-    MissingTerrainType { object_id: u64, type_name: String },
-    #[error(
-        "this save is damaged and cannot be loaded: its saved {registry} {object_id} field {field} \
-         names interned id {id}, which the save's own name table does not hold"
-    )]
-    UnknownInternedId {
-        registry: &'static str,
-        object_id: u64,
-        field: &'static str,
-        id: u32,
-    },
-    #[error(transparent)]
-    UnknownSavedId(#[from] saved_ids::SavedIdError),
-    #[error("live {registry} object id {object_id} is absent from LogicVector")]
-    MissingRequiredLogicIdentity {
-        registry: &'static str,
-        object_id: u64,
-    },
-    #[error("inactive {registry} object id {object_id} remains in LogicVector")]
-    InactiveLogicIdentity {
-        registry: &'static str,
-        object_id: u64,
-    },
-    #[error("runtime Smudge {object_id} has not completed constructor UnInit")]
-    InvalidSmudgeLifetime { object_id: u64 },
-    #[error("terminal {registry} object id {object_id} is absent from PendingDeleteList")]
-    MissingDeferredDeleteIdentity {
-        registry: &'static str,
-        object_id: u64,
-    },
-    #[error("PendingDeleteList {registry} object id {object_id} remains in LogicVector")]
-    DeferredDeleteLogicIdentity {
-        registry: &'static str,
-        object_id: u64,
-    },
-    #[error("PendingDeleteList {registry} identity {identity} has no restored owner")]
-    UnresolvedDeferredDeleteTicket {
-        registry: &'static str,
-        identity: u64,
-    },
-    #[error("this save is damaged and cannot be loaded: {reason}")]
-    InvalidTeamState { reason: &'static str },
-    #[error("restored trigger runtime is inconsistent: {reason}")]
-    InvalidTriggerRuntime { reason: String },
-    #[error(
-        "{source_registry} object {source_id} field {field} references missing {target_registry} object {target_id}"
-    )]
-    UnresolvedObjectReference {
-        source_registry: &'static str,
-        source_id: u64,
-        field: &'static str,
-        target_registry: &'static str,
-        target_id: u64,
-    },
-    #[error(
-        "carrier {carrier_id} has {passenger_count} passengers but {size_count} saved Size entries"
-    )]
-    PassengerSizeCountMismatch {
-        carrier_id: u64,
-        passenger_count: usize,
-        size_count: usize,
-    },
-    #[error(
-        "carrier {carrier_id} saved CargoTotalSize {saved_total}, but its ordered passenger Sizes produce {computed_total}"
-    )]
-    PassengerSizeTotalMismatch {
-        carrier_id: u64,
-        saved_total: i32,
-        computed_total: i32,
-    },
-    #[error("snapshot restore requires the {component}")]
-    MissingMapAuthorityComponent { component: &'static str },
-    #[error(
-        "snapshot overlay grid is {overlay_width}x{overlay_height}, but restored terrain is {terrain_width}x{terrain_height}"
-    )]
-    MapAuthorityDimensionMismatch {
-        overlay_width: u16,
-        overlay_height: u16,
-        terrain_width: u16,
-        terrain_height: u16,
-    },
-    #[error(
-        "snapshot overlay grid storage has {found} cells, but its dimensions require {expected}"
-    )]
-    MapAuthorityCellStorageMismatch { expected: usize, found: usize },
-    #[error(
-        "snapshot retained wall-neighbor storage has {found} cells, but its dimensions require {expected}"
-    )]
-    RetainedWallNeighborStorageMismatch { expected: usize, found: usize },
-    #[error("snapshot navigation could not be published from retained map authority")]
-    NavigationAuthorityPublicationFailed,
-    #[error("snapshot custom map continuation is invalid: {0}")]
-    InvalidCustomMapContinuation(&'static str),
-    #[error("snapshot terrain assets could not be prepared: {reason}")]
-    TerrainAssetPreparationFailed { reason: String },
-    #[error("snapshot real-cell bridge flags do not match restored CellClass allocation")]
-    RealCellBridgeFlagAuthorityMismatch,
-    #[error(
-        "snapshot dynamic terrain cell ({rx},{ry}) is absent from restored CellClass allocation"
-    )]
-    DynamicTerrainCellMissing { rx: u16, ry: u16 },
-}
-
-/// Derived facts produced by the transactional map-authority restore seam.
-#[derive(Debug)]
-pub struct SnapshotMapRestoreOutput {
-    pub occupied_overlays: Vec<crate::map::overlay::OverlayEntry>,
-    pub native_tiberium_stats: crate::sim::ore_growth::NativeTiberiumRebuildStats,
-}
-
-/// Retail asset admission on restored live cells, before derived map publication.
-/// The callback draws the candidate's Main and nothing else of it.
-pub type SnapshotTerrainAssetPreparation<'a> = dyn FnMut(
-        &mut crate::map::resolved_terrain::ResolvedTerrainGrid,
-        &mut crate::sim::rng::SimRng,
-        i32,
-    ) -> Result<(), String>
-    + 'a;
-
-/// Incoming Cell values and their theater assets at the player-file boundary.
-pub enum PlayerSaveCells<'borrow, 'assets> {
-    Saved {
-        land: crate::map::resolved_terrain::SavedCellLandValues,
-        prepare_assets: &'borrow mut SnapshotTerrainAssetPreparation<'assets>,
-    },
-    /// A synthetic fixture with no saved resource record or live Cell values.
-    #[cfg(any(test, feature = "test-support"))]
-    FixtureBaseline,
-}
-
 /// The app presentation saved beside the simulation, in `GameSnapshotRef` order.
 type SavedPresentationRef<'a> = (
     &'a [(u64, i16)],
@@ -697,30 +581,8 @@ type SavedPresentationRef<'a> = (
     Option<&'a SavedTacticalView>,
     Option<&'a SavedLocalView>,
     Option<&'a SavedScenarioResourcesRef<'a>>,
+    Option<&'a SavedLaserTrails>,
 );
-
-/// Internal borrow-based envelope for serialization (avoids cloning Simulation).
-#[derive(Serialize)]
-struct GameSnapshotRef<'a> {
-    product_magic: [u8; 8],
-    envelope_version: u32,
-    layout: u32,
-    description: String,
-    map_hash: u64,
-    rules_hash: u64,
-    tick: u64,
-    save_timestamp: u64,
-    map_name: String,
-    compatibility: RulesCompatibility,
-    sim: &'a Simulation,
-    sinking_waterlines: &'a [(u64, i16)],
-    anim_intensities: &'a [(u64, i32)],
-    sidebar_order: Option<&'a SavedSidebarOrder>,
-    tactical_view: Option<&'a SavedTacticalView>,
-    local_view: Option<&'a SavedLocalView>,
-    scenario_resources: Option<&'a SavedScenarioResourcesRef<'a>>,
-    continuation: Option<SnapshotContinuation<&'a [ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>>,
-}
 
 impl GameSnapshot {
     fn serialize(
@@ -745,7 +607,13 @@ impl GameSnapshot {
             tactical_view,
             local_view,
             scenario_resources,
+            saved_laser_trails,
         ) = presentation;
+        if sim.ext_modules().has_pending_slots() {
+            return Err(save_codec::Error::Custom(
+                "extension slots must be restored before saving again".into(),
+            ));
+        }
         let snapshot = GameSnapshotRef {
             product_magic: SNAPSHOT_PRODUCT_MAGIC,
             envelope_version: SNAPSHOT_ENVELOPE_VERSION,
@@ -753,13 +621,14 @@ impl GameSnapshot {
             description: description.to_string(),
             map_hash,
             rules_hash,
-            tick: sim.session.tick(),
+            tick: sim.session().tick(),
             save_timestamp,
             map_name: map_name.to_string(),
             compatibility: scenario_resources
                 .map_or_else(RulesCompatibility::default, |resources| {
                     resources.compatibility()
                 }),
+            build_version: crate::util::version::GAME_VERSION.to_owned(),
             sim,
             sinking_waterlines,
             anim_intensities,
@@ -767,15 +636,9 @@ impl GameSnapshot {
             tactical_view,
             local_view,
             scenario_resources,
-            continuation: sim
-                .retains_snapshot_continuation()
-                .then(|| SnapshotContinuation {
-                    zone_levels: sim.zone_grid.as_ref().map(|zones| zones.saved_hierarchy()),
-                    fallback_cell: sim.effective_shared_cell_dummy().saved_continuation(),
-                    raw_occupation: sim.substrate.raw_cell_occupation.saved_fallback_cell(),
-                    reservation_mask: sim.substrate.base_reservations.dummy_mask(),
-                    kamikaze_timer: sim.kamikaze.saved_continuation_timer(),
-                }),
+            continuation: sim.capture_snapshot_continuation(),
+            manager_stores: ManagerStoresRef::capture(sim),
+            saved_laser_trails,
         };
         save_codec::serialize(&snapshot)
     }
@@ -825,11 +688,45 @@ impl GameSnapshot {
         local_view: Option<&SavedLocalView>,
         scenario_resources: Option<&SavedScenarioResourcesRef<'_>>,
     ) -> Result<Vec<u8>, save_codec::Error> {
+        Self::save_validated_with_presentation_and_laser_trails(
+            sim,
+            map_hash,
+            rules_hash,
+            description,
+            save_timestamp,
+            sinking_waterlines,
+            anim_intensities,
+            sidebar_order,
+            tactical_view,
+            local_view,
+            scenario_resources,
+            None,
+        )
+    }
+
+    /// Save the retained presentation plus the Phobos LaserTrail owner state
+    /// (`LaserTrailClass::Serialize` fields) captured from the presentation
+    /// owner. Headless callers and tests without trails pass `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_validated_with_presentation_and_laser_trails(
+        sim: &Simulation,
+        map_hash: u64,
+        rules_hash: u64,
+        description: &str,
+        save_timestamp: u64,
+        sinking_waterlines: &[(u64, i16)],
+        anim_intensities: &[(u64, i32)],
+        sidebar_order: Option<&SavedSidebarOrder>,
+        tactical_view: Option<&SavedTacticalView>,
+        local_view: Option<&SavedLocalView>,
+        scenario_resources: Option<&SavedScenarioResourcesRef<'_>>,
+        saved_laser_trails: Option<&SavedLaserTrails>,
+    ) -> Result<Vec<u8>, save_codec::Error> {
         Self::serialize(
             sim,
             map_hash,
             rules_hash,
-            sim.session.map_name(),
+            sim.session().map_name(),
             description,
             save_timestamp,
             (
@@ -839,6 +736,7 @@ impl GameSnapshot {
                 tactical_view,
                 local_view,
                 scenario_resources,
+                saved_laser_trails,
             ),
         )
     }
@@ -846,6 +744,14 @@ impl GameSnapshot {
     /// Scenario metadata needed to bind the incoming theater and terrain.
     pub fn session(&self) -> &crate::sim::scenario_session::ScenarioSession {
         self.sim.session()
+    }
+
+    /// Plug in the drivers of the crates above (`vera20k_core::sim_drivers()`)
+    /// before restoring the saved simulation: the restore re-creates the
+    /// save's modules through the module driver, and the team scripts take
+    /// over its teams.
+    pub fn attach_drivers(&mut self, drivers: crate::sim::drivers::SimDrivers) {
+        self.sim.attach_drivers(drivers);
     }
 
     /// Whether an Options speed input was still queued when the player file was written.
@@ -861,13 +767,16 @@ impl GameSnapshot {
     /// Inspect an internal checkpoint or an intermediate player-load stage in a fixture.
     #[cfg(any(test, feature = "test-support"))]
     pub fn into_simulation_for_test(self) -> Simulation {
-        self.sim
+        let mut simulation = self.sim;
+        self.manager_stores.install(&mut simulation);
+        simulation
     }
 
     /// Restore the reference graph of a fixture without applying the player-file resets.
     #[cfg(any(test, feature = "test-support"))]
     pub fn restore_references_for_test(self) -> Result<Simulation, SnapshotRestoreError> {
         let mut simulation = self.sim;
+        self.manager_stores.install(&mut simulation);
         simulation.restore_after_snapshot_load()?;
         Ok(simulation)
     }
@@ -881,10 +790,58 @@ impl GameSnapshot {
         terrain: crate::map::resolved_terrain::ResolvedTerrainGrid,
         speed: crate::sim::pathfinding::terrain_speed::TerrainSpeedConfig,
     ) -> Result<Simulation, SnapshotRestoreError> {
+        self.validate_match_cheat_digest(rules)?;
+        self.validate_match_cheat_seat(rules)?;
         let mut simulation = self.restore_references_for_test()?;
         simulation.rebuild_caches_after_load(terrain, speed, rules);
         simulation.restore_map_authority_after_snapshot_load(rules, overlay_registry, None)?;
         Ok(simulation)
+    }
+
+    fn validate_match_cheat_digest(
+        &self,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) -> Result<(), SnapshotRestoreError> {
+        if rules.match_cheat().is_some() && self.rules_hash != rules.simulation_config_hash() {
+            return Err(SnapshotRestoreError::InvalidMatchCheat(
+                "offline profile requires the saved rules digest".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_match_cheat_seat(
+        &self,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) -> Result<(), SnapshotRestoreError> {
+        let Some(profile) = rules.match_cheat() else {
+            return Ok(());
+        };
+        let invalid = || {
+            SnapshotRestoreError::InvalidMatchCheat(
+                "offline profile requires the saved skirmish seat".into(),
+            )
+        };
+        if !self.sim.session().is_offline_skirmish() {
+            return Err(invalid());
+        }
+        let owner = self
+            .sim
+            .houses()
+            .order()
+            .get(profile.seat())
+            .ok_or_else(invalid)?;
+        if self.sim.interner().try_resolve(*owner) != Some(profile.owner())
+            || self.sim.houses().get(owner).is_none_or(|house| {
+                house.multiplay_passive()
+                    || profile.any_mobile_clones()
+                        && (house.is_human() == profile.computer_mobile_clones()
+                            || house.bot_seat())
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     /// Prepare a detached player world for the caller's transaction. All fallible
@@ -898,66 +855,38 @@ impl GameSnapshot {
         terrain_speed_config: crate::sim::pathfinding::terrain_speed::TerrainSpeedConfig,
         cells: PlayerSaveCells<'_, '_>,
     ) -> Result<(Simulation, SnapshotMapRestoreOutput), SnapshotRestoreError> {
-        let overlay_registry = rules.overlay_registry();
-        let mut simulation = self.sim;
-        simulation.validate_saved_interned_ids()?;
-        // The save's other parts name ids of the same interner.
-        let interned = simulation.interner.len();
-        saved_ids::check_saved_interned_ids(&self.sidebar_order, interned)?;
-        saved_ids::check_saved_interned_ids(&self.continuation, interned)?;
-        simulation.retain_process_state_for_load(process);
-        let retain_continuation = simulation.retains_snapshot_continuation();
-        if retain_continuation != self.continuation.is_some() {
-            return Err(SnapshotRestoreError::InvalidCustomMapContinuation(
-                "presence differs from the saved scenario rules and authority",
-            ));
-        }
-        // Native MouseLoad->Resize reconstructs the dummy before subsequent
-        // LoadContent67E8CD hierarchy reads. The fallible candidate must see
-        // that state without touching the running match's retained identity.
-        simulation.bind_shared_cell_dummy(crate::map::resolved_terrain::SharedCellDummy::fresh());
-        if !retain_continuation {
-            simulation.reconstruct_cellclass_dummy_for_map_resize();
-            // InfantryLoad521A0C -> TechnoNoInit6F4335 resets the transition clock.
-            simulation.restart_cloak_progress_after_player_load();
-            simulation.reconstruct_building_repair_progress_after_player_load();
-        }
-        simulation.validate_ares_state_for_load(rules.ares())?;
-        simulation.restore_after_snapshot_load()?;
-        crate::sim::production::validate_restored_factory_state(&simulation, rules)?;
-        simulation.rebuild_caches_after_load(terrain_template, terrain_speed_config, rules);
+        self.validate_match_cheat_digest(rules)?;
+        self.restore_player_world_after_digest_check(
+            process,
+            rules,
+            terrain_template,
+            terrain_speed_config,
+            cells,
+        )
+    }
 
-        let map_restore = match cells {
-            PlayerSaveCells::Saved {
-                land,
-                prepare_assets,
-            } => simulation.restore_map_authority_after_user_load(
-                rules,
-                overlay_registry,
-                Some(prepare_assets),
-                land,
-            )?,
-            #[cfg(any(test, feature = "test-support"))]
-            PlayerSaveCells::FixtureBaseline => simulation
-                .restore_map_authority_after_snapshot_load(rules, overlay_registry, None)?,
-        };
-        // Older headless saves may omit types that had never spawned. Add
-        // those canonical names without changing any saved ID, then build
-        // the handle table; a missing name must never become sidebar ID zero.
-        simulation.intern_rule_type_ids(rules);
-        simulation.resolve_type_handles(rules);
-        simulation.rebuild_lighting_sources_after_load(rules);
-        // Post_Load_Game6851AC/6851B1 reselects lighting, then refreshes the
-        // flagged Anim conversions from the incoming stored Locations.
-        if !retain_continuation {
-            simulation.reinitialize_lighting_after_user_load();
-            simulation.refresh_animated_tiberium_after_load(rules, overlay_registry)?;
-        }
-        if let Some(continuation) = self.continuation {
-            continuation.restore(&mut simulation)?;
-        }
-
-        Ok((simulation, map_restore))
+    // Staged loads have already checked the incoming digest before the
+    // terrain and image reset. Both paths must still check the active seat.
+    fn restore_player_world_after_digest_check(
+        self,
+        process: crate::sim::world::SnapshotProcessState<'_>,
+        rules: &crate::rules::ruleset::RuleSet,
+        terrain_template: crate::map::resolved_terrain::ResolvedTerrainGrid,
+        terrain_speed_config: crate::sim::pathfinding::terrain_speed::TerrainSpeedConfig,
+        cells: PlayerSaveCells<'_, '_>,
+    ) -> Result<(Simulation, SnapshotMapRestoreOutput), SnapshotRestoreError> {
+        self.validate_match_cheat_seat(rules)?;
+        // The save's envelope parts name ids of the simulation's interner.
+        saved_ids::check_saved_interned_ids(&self.sidebar_order, self.sim.interner().len())?;
+        self.sim.restore_player_world_state(
+            self.manager_stores,
+            self.continuation,
+            process,
+            rules,
+            terrain_template,
+            terrain_speed_config,
+            cells,
+        )
     }
 
     pub fn sidebar_order(&self) -> Option<&SavedSidebarOrder> {
@@ -976,6 +905,10 @@ impl GameSnapshot {
         self.scenario_resources.take()
     }
 
+    pub fn take_saved_laser_trails(&mut self) -> Option<SavedLaserTrails> {
+        self.saved_laser_trails.take().map(|saved| *saved)
+    }
+
     /// Test-only constructor for deliberately synthetic envelope metadata.
     #[cfg(any(test, feature = "test-support"))]
     pub fn save(
@@ -992,7 +925,7 @@ impl GameSnapshot {
             map_name,
             map_name,
             save_timestamp,
-            (&[], &[], None, None, None, None),
+            (&[], &[], None, None, None, None, None),
         )
         .expect("serialize snapshot fixture")
     }
@@ -1006,7 +939,103 @@ impl GameSnapshot {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn load_unchecked(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
         let _ = Self::read_header(bytes)?;
-        Ok(save_codec::deserialize(bytes)?)
+        crate::sim::game_entity::clear_legacy_bomb_decode();
+        crate::sim::game_entity::clear_legacy_miner_decode();
+        crate::sim::game_entity::clear_legacy_slave_manager_decode();
+        crate::sim::game_entity::clear_legacy_spawn_manager_decode();
+        let mut snapshot = Self::decode_world(bytes)?;
+        snapshot.install_manager_stores();
+        Ok(snapshot)
+    }
+
+    /// The byte length a current save appends for its manager tables. The
+    /// release-save tests peel that block off before comparing the historical
+    /// body byte for byte.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn manager_store_block_len(bytes: &[u8]) -> Result<usize, SnapshotError> {
+        let snapshot: GameSnapshot = save_codec::deserialize(bytes)?;
+        Ok(save_codec::serialize(&snapshot.manager_stores)?.len())
+    }
+
+    /// The absolute spans a historical writer used for the six entity manager
+    /// caches, which the current layout no longer stores.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn removed_manager_cache_spans(
+        bytes: &[u8],
+        layout: u32,
+    ) -> Result<Vec<(usize, usize)>, SnapshotError> {
+        let Some(previous) = migration::previous_layout(layout) else {
+            return Ok(Vec::new());
+        };
+        let mut removed = Vec::new();
+        let _: (GameSnapshot, &[u8]) = save_codec::deserialize_previous_with_removals(
+            bytes,
+            previous,
+            &mut Vec::new(),
+            &mut removed,
+            &mut Vec::new(),
+        )?;
+        Ok(removed)
+    }
+
+    /// The fields a historical writer did not store: the absolute offset
+    /// conversion inserts each at, with the bytes it reads as.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inserted_field_fills(
+        bytes: &[u8],
+        layout: u32,
+    ) -> Result<Vec<(usize, &'static [u8])>, SnapshotError> {
+        let Some(previous) = migration::previous_layout(layout) else {
+            return Ok(Vec::new());
+        };
+        let mut inserted = Vec::new();
+        let _: (GameSnapshot, &[u8]) = save_codec::deserialize_previous_with_removals(
+            bytes,
+            previous,
+            &mut inserted,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )?;
+        Ok(inserted)
+    }
+
+    /// Write this snapshot as a historical layout wrote it, additionally
+    /// dropping `extra_absent_fields` so a test can prove a missing history
+    /// entry fails instead of relying on the table under test.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn serialize_previous_for_test(
+        &self,
+        layout: u32,
+        extra_absent_fields: &'static [(&'static str, &'static [&'static str])],
+    ) -> Result<Option<Vec<u8>>, SnapshotError> {
+        let Some(base) = migration::previous_layout(layout) else {
+            return Ok(None);
+        };
+        let mut absent_fields = base.absent_fields.to_vec();
+        for &entry in extra_absent_fields {
+            if !absent_fields.contains(&entry) {
+                absent_fields.push(entry);
+            }
+        }
+        let absent_fields: &'static _ = Box::leak(absent_fields.into_boxed_slice());
+        let previous = save_codec::PreviousLayout {
+            absent_fields,
+            ..base
+        };
+        let mut bytes = save_codec::serialize_previous(self, &previous)?;
+        let preamble = save_codec::serialize(&GameSnapshotPreamble {
+            product_magic: SNAPSHOT_PRODUCT_MAGIC,
+            envelope_version: SNAPSHOT_ENVELOPE_VERSION,
+            layout,
+        })?;
+        bytes[..preamble.len()].copy_from_slice(&preamble);
+        Ok(Some(bytes))
+    }
+
+    /// Put the saved manager tables into the stores and rebuild every entity
+    /// cache from them. Repeated calls are idempotent.
+    fn install_manager_stores(&mut self) {
+        self.manager_stores.install_decoded(&mut self.sim);
     }
 
     /// Compatibility alias for existing unit fixtures that intentionally use
@@ -1064,7 +1093,7 @@ impl GameSnapshot {
         Ok(snapshot)
     }
 
-    fn require_player_resources(&self) -> Result<(), SnapshotError> {
+    fn require_player_resources(&self) -> Result<&SavedScenarioResources, SnapshotError> {
         let resources = self
             .scenario_resources
             .as_ref()
@@ -1078,46 +1107,107 @@ impl GameSnapshot {
         if self.local_view.is_none() {
             return Err(SnapshotError::MissingLocalView);
         }
-        Ok(())
+        Ok(resources)
+    }
+}
+
+/// Single authoritative classification of a save preamble's
+/// `(envelope_version, layout)` pair across header admission, browser metadata,
+/// compatibility checks, and world decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveLayoutRoute {
+    /// Current envelope version and current layout hash: direct deserialization.
+    Current,
+    /// Local epoch-3 column-store writers decoded in place by [`early_columns`].
+    EarlyColumns(u32),
+    /// Version 1 metadata-only saves (listable/deletable in browser, never admitted as world).
+    LegacyMetadataOnly { pre_capability: bool },
+    /// Current envelope version with an older or unknown layout hash (may be
+    /// eligible for [`migration::migrate`]).
+    LayoutMismatch { found: u32 },
+    /// Unsupported envelope version.
+    UnsupportedVersion { found: u32 },
+}
+
+fn classify_save_layout(envelope_version: u32, layout: u32) -> SaveLayoutRoute {
+    if early_columns::accepts(envelope_version, layout) {
+        return SaveLayoutRoute::EarlyColumns(layout);
+    }
+    if envelope_version == 1 {
+        // Counter saves before 459 carry no capability marker. A layout id
+        // always has its top bit set, so it is never below 459.
+        return SaveLayoutRoute::LegacyMetadataOnly {
+            pre_capability: layout < 459,
+        };
+    }
+    if envelope_version != SNAPSHOT_ENVELOPE_VERSION {
+        return SaveLayoutRoute::UnsupportedVersion {
+            found: envelope_version,
+        };
+    }
+    if layout == snapshot_layout() {
+        SaveLayoutRoute::Current
+    } else {
+        SaveLayoutRoute::LayoutMismatch { found: layout }
+    }
+}
+
+impl GameSnapshot {
+    fn decode_world(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
+        let header = Self::read_preamble(bytes)?;
+        match classify_save_layout(header.envelope_version, header.layout) {
+            SaveLayoutRoute::EarlyColumns(layout) => early_columns::decode(bytes, layout),
+            _ => Ok(save_codec::deserialize(bytes)?),
+        }
     }
 
     fn deserialize_admitted(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
-        let mut snapshot: GameSnapshot = save_codec::deserialize(bytes)?;
+        crate::sim::game_entity::clear_legacy_bomb_decode();
+        crate::sim::game_entity::clear_legacy_miner_decode();
+        crate::sim::game_entity::clear_legacy_slave_manager_decode();
+        crate::sim::game_entity::clear_legacy_spawn_manager_decode();
+        let mut snapshot = Self::decode_world(bytes)?;
         Self::validate_admitted(&mut snapshot)?;
+        snapshot.install_manager_stores();
         Ok(snapshot)
     }
 
     /// The checks a decoded snapshot passes before anything reads it, in
     /// place: a snapshot is large, and a load passes it on by value once.
     fn validate_admitted(snapshot: &mut GameSnapshot) -> Result<(), SnapshotError> {
-        if snapshot.tick != snapshot.sim.session.tick() {
+        if snapshot.tick != snapshot.sim.session().tick() {
             return Err(SnapshotError::TickMetadataMismatch {
                 header_tick: snapshot.tick,
-                simulation_tick: snapshot.sim.session.tick(),
+                simulation_tick: snapshot.sim.session().tick(),
             });
         }
-        if snapshot.map_name != snapshot.sim.session.map_name() {
+        if snapshot.map_name != snapshot.sim.session().map_name() {
             return Err(SnapshotError::MapNameMetadataMismatch {
                 header_map_name: snapshot.map_name.clone(),
-                simulation_map_name: snapshot.sim.session.map_name().to_owned(),
+                simulation_map_name: snapshot.sim.session().map_name().to_owned(),
             });
         }
-        // Native content Load clears PlanMgr, then TechnoLoad zeros +514.
-        // Stock player loads clear future paths. Internal checkpoints and
-        // custom-authority player snapshots retain them.
-        let retain_continuation = snapshot.sim.retains_snapshot_continuation();
-        if retain_continuation != snapshot.continuation.is_some() {
-            return Err(SnapshotError::InvalidContinuation);
+        saved_ids::check_saved_interned_ids(
+            &snapshot.manager_stores,
+            snapshot.sim.interner().len(),
+        )?;
+        if let Some(trails) = snapshot.saved_laser_trails.as_deref() {
+            saved_ids::check_saved_interned_ids(trails, snapshot.sim.interner().len())?;
         }
-        if retain_continuation {
-            if !snapshot.sim.scenario_rng.valid_checkpoint()
-                || !snapshot.sim.mapgen_rng.valid_checkpoint()
-            {
-                return Err(SnapshotError::InvalidRandomCursor);
-            }
-        } else {
-            snapshot.sim.reset_planning_after_player_load();
-        }
+        snapshot
+            .sim
+            .check_admitted_snapshot(snapshot.continuation.is_some())
+            .map_err(|error| match error {
+                AdmittedSnapshotCheckError::InvalidModuleProjectilePath => {
+                    SnapshotError::InvalidModuleProjectilePath
+                }
+                AdmittedSnapshotCheckError::InvalidContinuation => {
+                    SnapshotError::InvalidContinuation
+                }
+                AdmittedSnapshotCheckError::InvalidRandomCursor => {
+                    SnapshotError::InvalidRandomCursor
+                }
+            })?;
         Ok(())
     }
 
@@ -1126,18 +1216,32 @@ impl GameSnapshot {
     /// fields; browser metadata has a separate compatibility policy.
     pub fn read_header(bytes: &[u8]) -> Result<GameSnapshotHeader, SnapshotError> {
         let preamble = Self::read_preamble(bytes)?;
-        Self::validate_version(preamble.envelope_version)?;
-        if preamble.layout != snapshot_layout() {
-            return Err(SnapshotError::LayoutMismatch {
+        match classify_save_layout(preamble.envelope_version, preamble.layout) {
+            SaveLayoutRoute::Current | SaveLayoutRoute::EarlyColumns(_) => {
+                Self::read_compatible_header(bytes)
+            }
+            SaveLayoutRoute::LayoutMismatch { found } => Err(SnapshotError::LayoutMismatch {
                 expected: snapshot_layout(),
-                found: preamble.layout,
-            });
+                found,
+            }),
+            SaveLayoutRoute::LegacyMetadataOnly { .. } => {
+                Err(SnapshotError::EnvelopeVersionMismatch {
+                    expected: SNAPSHOT_ENVELOPE_VERSION,
+                    found: preamble.envelope_version,
+                })
+            }
+            SaveLayoutRoute::UnsupportedVersion { found } => {
+                Err(SnapshotError::EnvelopeVersionMismatch {
+                    expected: SNAPSHOT_ENVELOPE_VERSION,
+                    found,
+                })
+            }
         }
-        Self::read_compatible_header(bytes)
     }
 
     fn read_compatible_header(bytes: &[u8]) -> Result<GameSnapshotHeader, SnapshotError> {
-        let header: GameSnapshotHeader = save_codec::deserialize(bytes)?;
+        let preamble = Self::read_preamble(bytes)?;
+        let header = Self::deserialize_header_for_layout(bytes, preamble.layout)?;
         if !header.compatibility.matches_build() {
             return Err(SnapshotError::CapabilityMismatch {
                 expected: RulesCompatibility::default(),
@@ -1147,6 +1251,41 @@ impl GameSnapshot {
         Ok(header)
     }
 
+    /// Read the header as its saved layout wrote it. A layout from the
+    /// migration history predates fields this build added to the header.
+    fn deserialize_header_for_layout(
+        bytes: &[u8],
+        layout: u32,
+    ) -> Result<GameSnapshotHeader, save_codec::Error> {
+        match migration::lacking(layout) {
+            Some(previous) => save_codec::deserialize_previous_with_removals(
+                bytes,
+                previous,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .map(|(header, _)| header),
+            None => save_codec::deserialize(bytes),
+        }
+    }
+
+    /// Read the plaintext header and return the bytes after it, using the saved
+    /// layout when that layout predates fields added to the current header.
+    pub fn read_stored_header(bytes: &[u8]) -> Result<(GameSnapshotHeader, &[u8]), SnapshotError> {
+        let preamble = Self::read_preamble(bytes)?;
+        match migration::lacking(preamble.layout) {
+            Some(previous) => Ok(save_codec::deserialize_previous_with_removals(
+                bytes,
+                previous,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )?),
+            None => Ok(save_codec::deserialize_with_remainder(bytes)?),
+        }
+    }
+
     /// SaveInfo681840/559ED0 reads metadata even when its internal version is
     /// incompatible. Browser5596A0 sorts those rows before5599DF hides them;
     /// full load still requires the strict current-layout header above.
@@ -1154,29 +1293,56 @@ impl GameSnapshot {
         let preamble = Self::read_preamble(bytes)?;
         // Version 1's metadata prefix stays readable for listing and deleting
         // incompatible saves. Its world body is never admitted.
-        if preamble.envelope_version != 1 {
-            Self::validate_version(preamble.envelope_version)?;
+        match classify_save_layout(preamble.envelope_version, preamble.layout) {
+            SaveLayoutRoute::UnsupportedVersion { found } => {
+                return Err(SnapshotError::EnvelopeVersionMismatch {
+                    expected: SNAPSHOT_ENVELOPE_VERSION,
+                    found,
+                });
+            }
+            SaveLayoutRoute::LegacyMetadataOnly {
+                pre_capability: true,
+            } => {
+                let header: LegacyGameSnapshotHeader = save_codec::deserialize(bytes)?;
+                return Ok(GameSnapshotHeader {
+                    product_magic: header.product_magic,
+                    envelope_version: header.envelope_version,
+                    layout: header.version,
+                    description: header.description,
+                    map_hash: header.map_hash,
+                    rules_hash: header.rules_hash,
+                    tick: header.tick,
+                    save_timestamp: header.save_timestamp,
+                    map_name: header.map_name,
+                    // The schema mismatch always rejects this row. The old format
+                    // did not record a capability and cannot certify either mode.
+                    compatibility: RulesCompatibility::Retail,
+                    build_version: String::new(),
+                });
+            }
+            SaveLayoutRoute::LegacyMetadataOnly {
+                pre_capability: false,
+            } => {
+                let header: LegacyCompatibleGameSnapshotHeader = save_codec::deserialize(bytes)?;
+                return Ok(GameSnapshotHeader {
+                    product_magic: header.product_magic,
+                    envelope_version: header.envelope_version,
+                    layout: header.layout,
+                    description: header.description,
+                    map_hash: header.map_hash,
+                    rules_hash: header.rules_hash,
+                    tick: header.tick,
+                    save_timestamp: header.save_timestamp,
+                    map_name: header.map_name,
+                    compatibility: header.compatibility,
+                    build_version: String::new(),
+                });
+            }
+            SaveLayoutRoute::Current
+            | SaveLayoutRoute::EarlyColumns(_)
+            | SaveLayoutRoute::LayoutMismatch { .. } => {}
         }
-        // Counter saves before 459 carry no capability marker. A layout id
-        // always has its top bit set, so it is never below 459.
-        if preamble.envelope_version == 1 && preamble.layout < 459 {
-            let header: LegacyGameSnapshotHeader = save_codec::deserialize(bytes)?;
-            return Ok(GameSnapshotHeader {
-                product_magic: header.product_magic,
-                envelope_version: header.envelope_version,
-                layout: header.version,
-                description: header.description,
-                map_hash: header.map_hash,
-                rules_hash: header.rules_hash,
-                tick: header.tick,
-                save_timestamp: header.save_timestamp,
-                map_name: header.map_name,
-                // The schema mismatch always rejects this row. The old format
-                // did not record a capability and cannot certify either mode.
-                compatibility: RulesCompatibility::Retail,
-            });
-        }
-        Ok(save_codec::deserialize(bytes)?)
+        Ok(Self::deserialize_header_for_layout(bytes, preamble.layout)?)
     }
 
     /// Read the product and fixed version/layout words before variable data.
@@ -1201,53 +1367,26 @@ impl GameSnapshot {
     }
 }
 
-impl SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]> {
-    fn restore(self, sim: &mut Simulation) -> Result<(), SnapshotRestoreError> {
-        use SnapshotRestoreError::InvalidCustomMapContinuation;
-
-        match (sim.zone_grid.as_mut(), self.zone_levels) {
-            (Some(zones), Some(levels)) => zones
-                .restore_saved_hierarchy(levels)
-                .map_err(InvalidCustomMapContinuation)?,
-            (None, None) => {}
-            _ => {
-                return Err(InvalidCustomMapContinuation(
-                    "zone history is missing or unexpected",
-                ));
-            }
-        }
-        let terrain = sim
-            .resolved_terrain
-            .as_ref()
-            .ok_or(InvalidCustomMapContinuation("bound map terrain is missing"))?;
-        // Map rebinding runs native lookups. Publish the saved fallback
-        // values last so a read cannot overwrite its retained coordinate.
-        sim.effective_shared_cell_dummy()
-            .restore_saved_continuation(self.fallback_cell, terrain)
-            .map_err(InvalidCustomMapContinuation)?;
-        sim.substrate
-            .raw_cell_occupation
-            .restore_saved_fallback_cell(self.raw_occupation, &sim.houses)
-            .map_err(InvalidCustomMapContinuation)?;
-        sim.substrate
-            .base_reservations
-            .restore_saved_dummy_mask(self.reservation_mask);
-        sim.kamikaze.restore_continuation_timer(self.kamikaze_timer);
-        Ok(())
-    }
-}
-
 impl GameSnapshotHeader {
     pub fn compatibility(&self) -> RulesCompatibility {
         self.compatibility
     }
 
     pub fn is_compatible(&self) -> bool {
-        self.envelope_version == SNAPSHOT_ENVELOPE_VERSION
-            && self.layout == snapshot_layout()
-            && self.compatibility.matches_build()
+        matches!(
+            classify_save_layout(self.envelope_version, self.layout),
+            SaveLayoutRoute::Current | SaveLayoutRoute::EarlyColumns(_)
+        ) && self.compatibility.matches_build()
     }
 }
 
-#[cfg(all(test, tests_sim_p_s))]
+#[cfg(all(test, tests_sim_snapshot))]
 mod tests;
+
+#[cfg(test)] // shared by test groups
+mod frozen_saves;
+
+// These files were written by the stock desktop release configurations.
+#[cfg(all(test, tests_release_save_tests, not(feature = "phobos")))]
+#[path = "snapshot/release_save_tests.rs"]
+mod release_save_tests;

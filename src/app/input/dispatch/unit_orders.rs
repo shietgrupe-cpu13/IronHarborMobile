@@ -2,10 +2,14 @@
 //! Stop, Guard, area Guard, Scatter and Deploy/Undeploy.
 
 use super::selected_stable_ids_in_order;
-use crate::app::AppState;
-use crate::app::input::commands::{preferred_command_owner, schedule_command};
+use crate::app::input::commands::CommandBus;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_audio::MatchAudioState;
 use crate::app::match_runtime::sim_host::SimWrite;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::UiSounds;
 use crate::map::entities::EntityCategory;
+use crate::sim::combat::TargetKind;
 use crate::sim::command::Command;
 use crate::sim::world::ControlProjection;
 
@@ -13,41 +17,55 @@ use crate::sim::world::ControlProjection;
 /// (`0x00536B80`) and the command bar. Planning refusal at730EF5 ->6FFE00
 /// ->639FD0 ends the walk with ScoldSound and no StopSound; it is only
 /// reached for a qualifying object.
-pub(super) fn queue_stop_for_selected(state: &mut AppState) {
-    let sim = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map(|rt| &rt.simulation);
-    let selected_ids = selected_stable_ids_in_order(
-        sim,
-        state.rules(),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
-    );
-    let qualifies = match (sim, state.rules()) {
-        (Some(sim), Some(rules)) => {
-            let control = sim.control_projection();
-            selected_ids
-                .iter()
-                .any(|&id| stop_qualifies(sim, &control, rules, id))
-        }
-        _ => false,
+pub fn queue_stop_for_selected(
+    input: &mut MatchInputState,
+    bus: &mut CommandBus<'_>,
+    match_audio: &mut MatchAudioState,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+) {
+    input.cancel_unit_target();
+    let (selected_ids, qualifies) = {
+        let sim = bus.sim_runtime.runtime().map(|rt| &rt.simulation);
+        let rules = bus.rules();
+        let selected_ids = selected_stable_ids_in_order(
+            sim,
+            rules,
+            input.selection_order(),
+            input.selection_order_pending(),
+        );
+        let qualifies = match (sim, rules) {
+            (Some(sim), Some(rules)) => {
+                let control = sim.control_projection();
+                selected_ids
+                    .iter()
+                    .any(|&id| stop_qualifies(sim, &control, rules, id))
+            }
+            _ => false,
+        };
+        (selected_ids, qualifies)
     };
-    if qualifies && state.match_state.input.planning.active() {
-        crate::app::input::planning_mode::refuse_clicked_event(
-            state,
+    if qualifies && input.planning().active() {
+        let mut msg_ctx = bus.message_ctx();
+        let rules = msg_ctx.rules;
+        crate::app::input::planning_mode::refuse_clicked_event_with(
+            input.planning_mut(),
+            &mut msg_ctx,
+            rules,
+            match_audio,
+            strings,
             crate::app::input::planning_mode::PlanningRefusal::Stop,
             1,
         );
         return;
     }
-    if !super::commands::selection_input_has_capacity(state, selected_ids.len()) {
+    if !has_key_order_capacity(bus, sounds, &selected_ids) {
         return;
     }
-    // VERA ferry: Stop also ends the selected transports' routes.
-    crate::app::input::ferry::stop_selected(state, &selected_ids);
-    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+    // VERA ferry & guard zone: Stop also ends active local routes/assignments.
+    crate::app::input::ferry::stop_selected(input, &selected_ids);
+    crate::app::input::guard_zone::stop_selected(input, &selected_ids);
+    let Some(runtime) = bus.sim_runtime.write_sim(SimWrite::Command) else {
         return;
     };
     for sound in queue_stop_orders(
@@ -55,16 +73,45 @@ pub(super) fn queue_stop_for_selected(state: &mut AppState) {
         &runtime.resources.rules,
         selected_ids,
     ) {
-        state.match_state.match_audio.sound_events.push(sound);
+        match_audio.sound_events_mut().push(sound);
     }
+}
+
+/// Whether everything Stop or Guard sends for `selected` still fits the order
+/// queue. If not, the player is told and nothing is sent.
+fn has_key_order_capacity(
+    bus: &mut CommandBus<'_>,
+    sounds: &mut UiSounds,
+    selected: &[u64],
+) -> bool {
+    let runtime = bus.sim_runtime.runtime();
+    let orders = runtime
+        .zip(bus.rules())
+        .map_or(selected.len(), |(runtime, rules)| {
+            key_order_count(&runtime.simulation, rules, selected)
+        });
+    bus.has_selection_capacity(sounds, orders)
+}
+
+/// How many orders Stop or Guard sends for `selected`: one each, and one for
+/// every companion ordered with it (`Simulation::stands_ordered_with`).
+pub(super) fn key_order_count(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    selected: &[u64],
+) -> usize {
+    selected
+        .iter()
+        .map(|&id| 1 + sim.stands_ordered_with(id, selected, rules).len())
+        .sum()
 }
 
 /// Whether the Stop walk issues to this object: one it may control (vt+0xA0)
 /// or that is active (vt+0x9C, `0x00730ECD..0x00730EE3`), so an offline
 /// Robot Tank a click selected stays put. Ares 3.0
 /// StopCommandClass_Execute_Berzerk (1005D110, hook 0x730EE5) passes over a
-/// berserk one.
-fn stop_qualifies(
+/// berserk one, as Fix Original Gameplay Bugs does.
+pub fn stop_qualifies(
     sim: &crate::sim::world::Simulation,
     control: &ControlProjection<'_>,
     rules: &crate::rules::ruleset::RuleSet,
@@ -72,11 +119,7 @@ fn stop_qualifies(
 ) -> bool {
     (sim.local_techno_controllable_with(control, id, rules)
         || sim.local_techno_is_active_with(control, id, rules))
-        && !(rules.ares()
-            && sim
-                .entities()
-                .get(id)
-                .is_some_and(|entity| entity.berserk.is_active()))
+        && !(rules.stop_skips_berserk() && sim.entities().berserk_is_active(id))
 }
 
 /// The Stop walk, then its cue `PlayGlobal(Rules+720, 0x2000, 1.0)`
@@ -84,10 +127,12 @@ fn stop_qualifies(
 /// (`0x00730EAB`); the walk's result starts true, so a selection where
 /// nothing qualified still plays it. Events are sent as the player's house
 /// (`ClickedEvent 0x006FFE00`), as Guard and Scatter do.
+/// Each stopped unit's unselected companions get a Stop of their own right
+/// after it.
 pub(super) fn queue_stop_orders(
     sim: &mut crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
-    mut selected: Vec<u64>,
+    selected: Vec<u64>,
 ) -> Vec<crate::audio::events::GameSoundEvent> {
     if selected.is_empty() {
         return Vec::new();
@@ -99,8 +144,12 @@ pub(super) fn queue_stop_orders(
     let owner = sim.interner().resolve(owner).to_owned();
     // A qualifying Stop actor already passed the same tactical check as
     // the ordinary issue gate. Release the read before writing the OutList.
-    selected.retain(|&id| stop_qualifies(sim, &control, rules, id));
-    for entity_id in selected {
+    let stopped: Vec<u64> = selected
+        .iter()
+        .filter(|&&id| stop_qualifies(sim, &control, rules, id))
+        .flat_map(|&id| std::iter::once(id).chain(sim.stands_ordered_with(id, &selected, rules)))
+        .collect();
+    for entity_id in stopped {
         let payload = Command::Stop { entity_id };
         if super::commands::schedule_command_in_sim(sim, &owner, payload).is_none() {
             // A refused Rust schedule fails closed, as Guard's does.
@@ -121,87 +170,111 @@ pub(super) fn queue_stop_orders(
 /// GuardObject536D00 and command-bar slot6 both execute730D60 immediately.
 /// The input ledger already contains pending selection order; never sort it
 /// or require that the selected bits have reached the simulation yet.
-pub(super) fn queue_guard_for_selected(state: &mut AppState) {
-    if state.match_state.input.planning.active() {
-        crate::app::input::planning_mode::refuse(
-            state,
+pub fn queue_guard_for_selected(
+    input: &mut MatchInputState,
+    bus: &mut CommandBus<'_>,
+    match_audio: &mut MatchAudioState,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+) {
+    input.cancel_unit_target();
+    if input.planning().active() {
+        let mut msg_ctx = bus.message_ctx();
+        let rules = msg_ctx.rules;
+        crate::app::input::planning_mode::refuse_with(
+            input.planning_mut(),
+            &mut msg_ctx,
+            rules,
+            match_audio,
+            strings,
             crate::app::input::planning_mode::PlanningRefusal::Guard,
         );
         return;
     }
-    let selected = selected_stable_ids_in_order(
-        state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .map(|rt| &rt.simulation),
-        state.rules(),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
-    );
-    if !super::commands::selection_input_has_capacity(state, selected.len()) {
+    // VERA support deploy zone: pressing G with only support/superweapon
+    // building(s) selected (no retail-guardable units) arms support-deploy zone
+    // selection without interfering with Ctrl+G factory guard bindings.
+    if crate::app::input::guard_zone::try_support_hotkey_pressed(input, bus.sim_runtime) {
         return;
     }
-    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+    let selected = selected_stable_ids_in_order(
+        bus.sim_runtime.runtime().map(|rt| &rt.simulation),
+        bus.rules(),
+        input.selection_order(),
+        input.selection_order_pending(),
+    );
+    if !has_key_order_capacity(bus, sounds, &selected) {
+        return;
+    }
+    // VERA guard zone: pressing Guard cancels any active zone assignment on
+    // the selected units so the in-place guard order takes over.
+    crate::app::input::guard_zone::stop_selected(input, &selected);
+    let Some(runtime) = bus.sim_runtime.write_sim(SimWrite::Command) else {
         return;
     };
     for event in queue_area_guard_orders(
         &mut runtime.simulation,
         &runtime.resources.rules,
         &selected,
-        state.match_state.input.selection_voice_enabled,
+        input.selection_voice_enabled(),
     ) {
-        state.match_state.match_audio.sound_events.push(event);
+        match_audio.sound_events_mut().push(event);
     }
 }
 
 /// ScatterCommand536D80 ->730FE0 uses the same pending selection-order
 /// owner as Guard. No per-object voice or selection-voice latch is involved.
-pub(super) fn queue_scatter_for_selected(state: &mut AppState) {
+pub fn queue_scatter_for_selected(
+    input: &mut MatchInputState,
+    bus: &mut CommandBus<'_>,
+    match_audio: &mut MatchAudioState,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+) {
+    input.cancel_unit_target();
     let selected = selected_stable_ids_in_order(
-        state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .map(|rt| &rt.simulation),
-        state.rules(),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
+        bus.sim_runtime.runtime().map(|rt| &rt.simulation),
+        bus.rules(),
+        input.selection_order(),
+        input.selection_order_pending(),
     );
     //730FE0 only reaches6FFE00 for a controllable Techno. Use the
     // existing Scatter producer admission; an empty/refused selection
     // produces neither a HUD row nor an ordinary event.
-    if state.match_state.input.planning.active() {
-        let eligible = state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .is_some_and(|runtime| {
-                selected.iter().any(|&id| {
-                    runtime
-                        .simulation
-                        .scatter_key_command(id, &runtime.resources.rules)
-                        .is_some()
-                })
-            });
+    if input.planning().active() {
+        let eligible = bus.sim_runtime.runtime().is_some_and(|runtime| {
+            selected.iter().any(|&id| {
+                runtime
+                    .simulation
+                    .scatter_key_command(id, &runtime.resources.rules)
+                    .is_some()
+            })
+        });
         if eligible {
-            crate::app::input::planning_mode::refuse_clicked_event(
-                state,
+            let mut msg_ctx = bus.message_ctx();
+            let rules = msg_ctx.rules;
+            crate::app::input::planning_mode::refuse_clicked_event_with(
+                input.planning_mut(),
+                &mut msg_ctx,
+                rules,
+                match_audio,
+                strings,
                 crate::app::input::planning_mode::PlanningRefusal::Scatter,
                 1,
             );
         }
         return;
     }
-    if !super::commands::selection_input_has_capacity(state, selected.len()) {
+    if !bus.has_selection_capacity(sounds, selected.len()) {
         return;
     }
-    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+    crate::app::input::guard_zone::stop_selected(input, &selected);
+    let Some(runtime) = bus.sim_runtime.write_sim(SimWrite::Command) else {
         return;
     };
     for sound in queue_scatter_orders(&mut runtime.simulation, &runtime.resources.rules, &selected)
     {
-        state.match_state.match_audio.sound_events.push(sound);
+        match_audio.sound_events_mut().push(sound);
     }
 }
 
@@ -248,6 +321,8 @@ pub(super) fn queue_scatter_orders(
 /// caller preserves list order, leaves the voice latch enabled for every
 /// actor, and emits GuardSound even if a nonempty selection was all skipped.
 /// Planning-mode637AA0/63A0D0 is handled before this ordinary producer.
+/// Each guarding unit's unselected companions then guard their own cells,
+/// silently.
 pub(super) fn queue_area_guard_orders(
     sim: &mut crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
@@ -274,6 +349,7 @@ pub(super) fn queue_area_guard_orders(
             sim,
             rules,
             entity_id,
+            None,
             voices_enabled,
         ) {
             sounds.push(event);
@@ -283,6 +359,22 @@ pub(super) fn queue_area_guard_orders(
             // closed. This invariant boundary is not native issuer false;
             // Planning Mode is the separate native false-return route.
             return sounds;
+        }
+        for stand in sim.stands_ordered_with(entity_id, selected, rules) {
+            let Some(target) = sim
+                .entities()
+                .get(stand)
+                .map(|stand| TargetKind::Cell(stand.position.rx(), stand.position.ry()))
+            else {
+                continue;
+            };
+            let payload = Command::Guard {
+                entity_id: stand,
+                target: Some(target),
+            };
+            if super::commands::schedule_command_in_sim(sim, &owner, payload).is_none() {
+                return sounds;
+            }
         }
     }
     if let Some(sound_id) = rules.general.guard_sound.as_deref() {
@@ -295,47 +387,56 @@ pub(super) fn queue_area_guard_orders(
 }
 
 /// The deploy key over the selection ([`deploy_key_commands`]).
-pub(super) fn queue_deploy_undeploy_for_selected(state: &mut AppState) {
+pub fn queue_deploy_undeploy_for_selected(
+    input: &mut MatchInputState,
+    bus: &mut CommandBus<'_>,
+    match_audio: &mut MatchAudioState,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+) {
+    input.cancel_unit_target();
     let selected_ids = selected_stable_ids_in_order(
-        state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .map(|rt| &rt.simulation),
-        state.rules(),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
+        bus.sim_runtime.runtime().map(|rt| &rt.simulation),
+        bus.rules(),
+        input.selection_order(),
+        input.selection_order_pending(),
     );
-    if !super::commands::selection_input_has_capacity(state, selected_ids.len()) {
+    if !bus.has_selection_capacity(sounds, selected_ids.len()) {
         return;
     }
-    let Some(sim) = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map(|rt| &rt.simulation)
-    else {
-        return;
-    };
     if selected_ids.is_empty() {
         return;
     }
-    // Collect commands first to avoid borrow conflict with schedule_command.
-    let Some(owner) = preferred_command_owner(state) else {
+    // Collect commands first to avoid borrow conflict with bus.schedule.
+    let Some(owner) = bus.command_owner() else {
         return;
     };
-    let local_owner = sim.interner().get(&owner);
-    let commands = deploy_key_commands(sim, state.rules(), &selected_ids, local_owner);
+    let commands = {
+        let Some(sim) = bus.sim_runtime.runtime().map(|rt| &rt.simulation) else {
+            return;
+        };
+        let local_owner = sim.interner().get(&owner);
+        deploy_key_commands(sim, bus.rules(), &selected_ids, local_owner)
+    };
     // Selection730AF0 sends DEPLOY9 through Techno6FFE00. During
     // Planning Mode that reaches639FD0 and the NoDeploy refusal at638238,
     // rather than executing an immediate deployment or adding a mission.
-    if !commands.is_empty() && state.match_state.input.planning.active() {
-        crate::app::input::planning_mode::refuse_clicked_event(
-            state,
+    if !commands.is_empty() && input.planning().active() {
+        let mut msg_ctx = bus.message_ctx();
+        let rules = msg_ctx.rules;
+        crate::app::input::planning_mode::refuse_clicked_event_with(
+            input.planning_mut(),
+            &mut msg_ctx,
+            rules,
+            match_audio,
+            strings,
             crate::app::input::planning_mode::PlanningRefusal::Deploy,
             commands.len(),
         );
         return;
+    }
+    if !commands.is_empty() {
+        crate::app::input::guard_zone::stop_selected(input, &selected_ids);
     }
     for cmd in commands {
         //730D15 calls ClickedEvent6FFE00 with Event9. Self-click uses the
@@ -343,7 +444,7 @@ pub(super) fn queue_deploy_undeploy_for_selected(state: &mut AppState) {
         let cmd = if let Command::DeployMcv { entity_id }
         | Command::ToggleInfantryDeploy { entity_id } = cmd
         {
-            let Some(record) = state.match_state.sim_runtime.runtime().and_then(|runtime| {
+            let Some(record) = bus.sim_runtime.runtime().and_then(|runtime| {
                 let sim = &runtime.simulation;
                 sim.encode_deploy_record(sim.interner().get(&owner)?, entity_id)
             }) else {
@@ -353,7 +454,7 @@ pub(super) fn queue_deploy_undeploy_for_selected(state: &mut AppState) {
         } else {
             cmd
         };
-        schedule_command(state, &owner, cmd);
+        bus.schedule(sounds, &owner, cmd);
     }
 }
 
@@ -393,7 +494,7 @@ pub(super) fn deploy_key_commands(
         .next()
         .and_then(|id| sim.entities().get(id));
     if let Some(building) = first.filter(|entity| {
-        entity.category() == EntityCategory::Structure
+        entity.category().is_structure()
             && entity.passenger_role().occupants().count() > 0
     }) {
         return deploy_key_command_with(sim, &control, rules, building.stable_id(), local_owner)
@@ -420,10 +521,8 @@ pub(super) fn deploy_key_commands(
                 (sim.local_techno_controllable_with(&control, id, rules)
                     || sim.local_techno_is_active_with(&control, id, rules))
                     && sim.can_deploy_slash_unload(id, rules)
-            }) && sim
-                .entities()
-                .get(id)
-                .is_some_and(|entity| !entity.berserk.is_active())
+            }) && sim.entities().get(id).is_some()
+                && !sim.entities().berserk_is_active(id)
                 && !(mixed && deployed(id) == Some(true))
         })
         .filter_map(|id| deploy_key_command_with(sim, &control, rules, id, local_owner))
@@ -476,6 +575,59 @@ pub(super) fn deploy_key_command(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deployment {
+    Deploy,
+    Pack,
+    Unload,
+    Fire,
+}
+
+/// The effect of pressing Deploy on this actor right now. Use the same
+/// admission and issuer as the key, with no empty passenger button.
+pub fn panel_deployment(
+    sim: &crate::sim::world::Simulation,
+    control: &ControlProjection<'_>,
+    rules: &crate::rules::ruleset::RuleSet,
+    id: u64,
+    owner: crate::sim::intern::InternedId,
+) -> Option<Deployment> {
+    let entity = sim.entities().get(id)?;
+    let object = sim.interner().object_type(entity.type_ref(), rules)?;
+    if entity.category().is_structure() {
+        return deploy_key_command_with(sim, control, Some(rules), id, Some(owner))
+            .map(|_| Deployment::Unload);
+    }
+    let passengers = entity.passenger_role().passenger_count();
+    let bunker = entity.bunker.link().installed_in().is_some();
+    if !(object.deployer
+        || object.is_simple_deployer
+        || object.deploys_into.is_some()
+        || object.deploy_fire
+        || bunker
+        || passengers > 0)
+    {
+        return None;
+    }
+    if sim.entities().berserk_is_active(id)
+        || !(sim.local_techno_controllable_with(control, id, rules)
+            || sim.local_techno_is_active_with(control, id, rules))
+        || !sim.can_deploy_slash_unload(id, rules)
+    {
+        return None;
+    }
+    deploy_key_command_with(sim, control, Some(rules), id, Some(owner))?;
+    Some(if bunker || passengers > 0 {
+        Deployment::Unload
+    } else if deployer_is_deployed(sim, Some(rules), id) == Some(true) {
+        Deployment::Pack
+    } else if crate::sim::deploy::unit_fires_on_deploy(sim.interner(), entity, rules) {
+        Deployment::Fire
+    } else {
+        Deployment::Deploy
+    })
+}
+
 fn deploy_key_command_with(
     sim: &crate::sim::world::Simulation,
     control: &ControlProjection<'_>,
@@ -498,7 +650,9 @@ fn deploy_key_command_with(
         // Its native receiver owns NULL setters and Unload; self-click keeps
         // the separate MEGAMISSION/absorber admission in transport_orders.
         EntityCategory::Structure => (!entity.passenger_role().occupants().is_empty()
-            && local_owner.is_none_or(|owner| control.can_order_from(entity.owner(), owner)))
+            && local_owner.is_none_or(|owner| {
+                super::transport_orders::can_order_self(control, entity, owner)
+            }))
         .then_some(Command::DeployMcv { entity_id }),
         EntityCategory::Infantry => Some(Command::ToggleInfantryDeploy { entity_id }),
         // A unit in a tank bunker deploys out of it: its Unload's bunker arm
@@ -520,7 +674,7 @@ fn deploy_key_command_with(
                     (super::context_order::is_simple_deploy_unit(entity, object)
                         || object.deploys_into.is_some()
                         || rules.is_some_and(|rules| {
-                            crate::sim::deploy::unit_fires_on_deploy(sim, entity, rules)
+                            crate::sim::deploy::unit_fires_on_deploy(sim.interner(), entity, rules)
                         }))
                     .then_some(Command::DeployMcv { entity_id })
                 })

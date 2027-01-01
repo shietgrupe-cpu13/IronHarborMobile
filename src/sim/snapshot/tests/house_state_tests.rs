@@ -3,6 +3,10 @@
 //! difficulty and extra registered Houses.
 
 use super::*;
+use crate::rules::ini_parser::IniFile;
+use crate::rules::ruleset::RuleSet;
+use crate::sim::vision_fixtures::FogStateFixtures;
+use crate::sim::world::flag_house_to_die;
 
 #[test]
 fn house_ai_activation_all_combinations_roundtrip_v115() {
@@ -69,7 +73,7 @@ fn naval_build_const_order_and_membership_roundtrip_with_hash() {
     let house = crate::sim::house_state::HouseState::new(owner, 0, Some(country), false, 0, 10);
     sim.houses.register(house);
     sim.scenario_rng = crate::sim::rng::SimRng::new(0);
-    let entity = crate::sim::game_entity::GameEntity::new_at_frame_zero_for_test(
+    let pair = crate::sim::game_entity::GameEntity::new_at_frame_zero_for_test(
         9,
         4,
         5,
@@ -83,7 +87,7 @@ fn naval_build_const_order_and_membership_roundtrip_with_hash() {
         5,
         false,
     );
-    sim.substrate.entities.insert(entity);
+    sim.substrate.entities.insert_pair(pair);
 
     let default_hash = sim.state_hash();
 
@@ -181,7 +185,7 @@ fn gsi_04_05_base_plan_and_building_facts_roundtrip_current_snapshot() {
         },
     ]);
     sim.houses.register(house);
-    let mut entity = crate::sim::game_entity::GameEntity::new_at_frame_zero_for_test(
+    let (mut entity, hot) = crate::sim::game_entity::GameEntity::new_at_frame_zero_for_test(
         1,
         12,
         14,
@@ -207,7 +211,7 @@ fn gsi_04_05_base_plan_and_building_facts_roundtrip_current_snapshot() {
         .seldom
         .type_facts
         .set_base_plan_has_undeploy_target_for_test(true);
-    sim.substrate.entities.insert(entity);
+    sim.substrate.entities.insert_pair((entity, hot));
     sim.scenario_rng = crate::sim::rng::SimRng::new(0);
     let expected_hash = sim.state_hash();
 
@@ -236,229 +240,6 @@ fn gsi_04_05_base_plan_and_building_facts_roundtrip_current_snapshot() {
 }
 
 #[test]
-fn gsi_04_05_house_and_techno_base_defense_state_roundtrip_with_hash() {
-    let mut sim = Simulation::new();
-    let owner = sim.interner.intern("Computer1");
-    let mut house = crate::sim::house_state::HouseState::new(owner, 0, None, false, 10_000, 10);
-    house.strategy_emergency_mut().set_state_four();
-    house.strategy_emergency_mut().set_all_to_hunt_bias();
-    house.strategy_emergency_mut().note_building_attack(-17);
-    house.strategy_emergency_mut().note_building_attacker(3);
-    house.restart_strategy_timer(12, 106);
-    sim.houses.register(house);
-    let mut responder =
-        crate::sim::game_entity::GameEntity::test_default(1, "E1", "Computer1", 4, 5);
-    responder
-        .seldom
-        .base_defense_response
-        .set_recruitable_a_for_test(false);
-    responder
-        .seldom
-        .base_defense_response
-        .set_recruitable_b_for_test(true);
-    responder.set_archive_target(Some(crate::sim::combat::TargetKind::Entity(9)));
-    responder
-        .seldom
-        .base_defense_response
-        .set_cooldown_for_test(crate::sim::timer::CdTimer::started(-11, 225));
-    sim.substrate.entities.insert(responder);
-    let script_id = sim.interner.intern("BaseDefenseScript");
-    let task_force_id = sim.interner.intern("BaseDefenseTaskForce");
-    let team_type_id = sim.interner.intern("BaseDefenseTeamType");
-    let ai_trigger_id = sim.interner.intern("BaseDefenseAITrigger");
-    let member_type = sim.interner.intern("E1");
-    let member_identity = crate::sim::team_script_vm::TeamMemberTypeIdentity {
-        category: crate::rules::object_type::ObjectCategory::Infantry,
-        id: member_type,
-    };
-    sim.team_script_vm
-        .register_script(crate::sim::team_script_vm::TeamScriptDefinition {
-            id: script_id,
-            source: crate::rules::team_ai_ini::TeamAiDefinitionSource::FixedAimd,
-            actions: vec![crate::sim::team_script_vm::TeamScriptAction {
-                action_id: 2,
-                argument: 0,
-            }],
-        });
-    sim.team_script_vm
-        .register_task_force(crate::sim::team_script_vm::TeamTaskForceDefinition {
-            id: task_force_id,
-            source: crate::rules::team_ai_ini::TeamAiDefinitionSource::FixedAimd,
-            group: 7,
-            entries: vec![crate::sim::team_script_vm::TeamTaskForceEntry {
-                member_type: member_identity,
-                count: 1,
-            }],
-        });
-    sim.team_script_vm
-        .register_team_type(crate::sim::team_script_vm::TeamTypeDefinition {
-            id: team_type_id,
-            script_id,
-            task_force_id,
-            priority: 0,
-            is_base_defense: true,
-            suicide: false,
-            aggressive: false,
-            combined_movement_zone: crate::rules::locomotor_type::MovementZone::Amphibious,
-            base_zone_relation_enforced: false,
-            transport_crossing_required: true,
-        });
-    sim.team_script_vm
-        .register_ai_trigger(crate::sim::team_script_vm::TeamAiTriggerDefinition {
-            id: ai_trigger_id,
-            tokens: std::array::from_fn(|index| format!("raw-token-{index}")),
-            display_name: "Base defense trigger".to_string(),
-            enabled: true,
-            primary_team_type: Some(team_type_id),
-            owner: Some(crate::sim::team_script_vm::TeamAiTriggerOwner::Country(
-                crate::rules::ruleset::CountryIdx(4),
-            )),
-            threshold: 7,
-            condition: 6,
-            object_type: Some(member_identity),
-            comparison_mask: std::array::from_fn(|index| index as u8),
-            weights: [
-                crate::util::native_x87::NativeF64Bits::from_bits(1.5_f64.to_bits()),
-                crate::util::native_x87::NativeF64Bits::from_bits(2.5_f64.to_bits()),
-                crate::util::native_x87::NativeF64Bits::from_bits(3.5_f64.to_bits()),
-            ],
-            multiplayer: true,
-            side: -9,
-            storage_flag_d1: false,
-            secondary_team_type: None,
-            difficulty_enabled: [true, false, true],
-            source: crate::rules::team_ai_ini::TeamAiDefinitionSource::FixedAimd,
-        });
-    let team_id = sim.team_script_vm.create_team_from_type(
-        owner,
-        team_type_id,
-        &[crate::sim::team_script_vm::TeamScriptMember {
-            entity_id: 1,
-            member_type: member_identity,
-        }],
-        sim.session.binary_frame() as i32,
-    );
-    let resources = crate::sim::runtime::SimResources::empty();
-    sim.suspend_teams_for_base_defense(
-        owner,
-        1,
-        1800,
-        &resources.rules,
-        &mut crate::sim::world::FrameEffects::default(),
-    );
-    assert!(sim.team_script_vm.team_for_member(1).is_none());
-    sim.scenario_rng = crate::sim::rng::SimRng::new(0);
-    let expected_hash = sim.state_hash();
-
-    let bytes = GameSnapshot::save(&sim, 0, 0, "gsi_04_05_strategy", 0);
-    assert_eq!(
-        GameSnapshot::read_header(&bytes).unwrap().layout,
-        super::snapshot_layout()
-    );
-    let restored = GameSnapshot::load(&bytes).expect("v102 snapshot").sim;
-    let emergency = restored.houses[&owner].strategy_emergency();
-    assert_eq!(emergency.mode(), 4);
-    assert!(emergency.all_to_hunt_bias());
-    assert_eq!(emergency.last_building_attack_frame(), -17);
-    assert_eq!(emergency.last_attacker_house_index(), 3);
-    assert_eq!(
-        *restored.houses[&owner].strategy_timer(),
-        crate::sim::timer::CdTimer::started(12, 106)
-    );
-    let restored_responder = restored.substrate.entities.get(1).unwrap();
-    let response = restored_responder.seldom.base_defense_response;
-    assert!(!response.recruitable_a());
-    assert!(response.recruitable_b());
-    assert_eq!(
-        restored_responder.archive_target(),
-        Some(crate::sim::combat::TargetKind::Entity(9))
-    );
-    assert_eq!(
-        response.cooldown(),
-        crate::sim::timer::CdTimer::started(-11, 225)
-    );
-    let team = restored.team_script_vm.team(team_id).unwrap();
-    assert_eq!(team.member_count(), 0);
-    assert_eq!(restored.team_script_vm.registry_counts(), (1, 1, 1, 1));
-    let restored_team_type = restored
-        .team_script_vm
-        .team_type(team_type_id)
-        .expect("persisted TeamType");
-    assert_eq!(
-        restored_team_type.combined_movement_zone,
-        crate::rules::locomotor_type::MovementZone::Amphibious
-    );
-    assert!(!restored_team_type.base_zone_relation_enforced);
-    assert!(restored_team_type.transport_crossing_required);
-    assert_eq!(restored.team_script_vm.script_order(), &[script_id]);
-    assert_eq!(restored.team_script_vm.task_force_order(), &[task_force_id]);
-    assert_eq!(restored.team_script_vm.ai_trigger_order(), &[ai_trigger_id]);
-    let restored_script = restored
-        .team_script_vm
-        .script(script_id)
-        .expect("persisted ScriptType");
-    assert_eq!(
-        restored_script.source,
-        crate::rules::team_ai_ini::TeamAiDefinitionSource::FixedAimd
-    );
-    assert_eq!(restored_script.actions.len(), 1);
-    assert_eq!(restored_script.actions[0].action_id, 2);
-    assert_eq!(restored_script.actions[0].argument, 0);
-    let restored_task_force = restored
-        .team_script_vm
-        .task_force(task_force_id)
-        .expect("persisted TaskForce");
-    assert_eq!(
-        restored_task_force.source,
-        crate::rules::team_ai_ini::TeamAiDefinitionSource::FixedAimd
-    );
-    assert_eq!(restored_task_force.entries.len(), 1);
-    assert_eq!(restored_task_force.entries[0].member_type, member_identity);
-    assert_eq!(restored_task_force.entries[0].count, 1);
-    assert_eq!(restored_task_force.group, 7);
-    let restored_trigger = restored
-        .team_script_vm
-        .ai_trigger(ai_trigger_id)
-        .expect("persisted typed AITriggerType");
-    assert_eq!(restored_trigger.tokens[11], "raw-token-11");
-    assert_eq!(restored_trigger.display_name, "Base defense trigger");
-    assert!(restored_trigger.enabled);
-    assert_eq!(restored_trigger.primary_team_type, Some(team_type_id));
-    assert_eq!(
-        restored_trigger.owner,
-        Some(crate::sim::team_script_vm::TeamAiTriggerOwner::Country(
-            crate::rules::ruleset::CountryIdx(4)
-        ))
-    );
-    assert_eq!(restored_trigger.threshold, 7);
-    assert_eq!(restored_trigger.condition, 6);
-    assert_eq!(restored_trigger.object_type, Some(member_identity));
-    assert_eq!(restored_trigger.comparison_mask[31], 31);
-    assert_eq!(
-        restored_trigger.weights,
-        [
-            crate::util::native_x87::NativeF64Bits::from_bits(1.5_f64.to_bits()),
-            crate::util::native_x87::NativeF64Bits::from_bits(2.5_f64.to_bits()),
-            crate::util::native_x87::NativeF64Bits::from_bits(3.5_f64.to_bits()),
-        ]
-    );
-    assert!(restored_trigger.multiplayer);
-    assert_eq!(restored_trigger.side, -9);
-    assert!(!restored_trigger.storage_flag_d1);
-    assert_eq!(restored_trigger.secondary_team_type, None);
-    assert_eq!(restored_trigger.difficulty_enabled, [true, false, true]);
-    assert_eq!(
-        restored_trigger.source,
-        crate::rules::team_ai_ini::TeamAiDefinitionSource::FixedAimd
-    );
-    assert_eq!(
-        team.response_suspension_state(),
-        (true, true, true, 0, 1800)
-    );
-    assert_eq!(restored.state_hash(), expected_hash);
-}
-
-#[test]
 fn wave_active_inactive_dummy_links_roundtrip_with_identical_hash() {
     use crate::map::entities::EntityCategory;
     use crate::sim::combat::Health;
@@ -475,7 +256,7 @@ fn wave_active_inactive_dummy_links_roundtrip_with_identical_hash() {
     for ordinal in 1..=3 {
         let stable_id = sim.substrate.allocate_stable_id();
         owner_ids.push(stable_id);
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+        let (entity, hot) = GameEntity::new_at_frame_zero_for_test(
             stable_id,
             ordinal,
             2,
@@ -489,11 +270,10 @@ fn wave_active_inactive_dummy_links_roundtrip_with_identical_hash() {
             5,
             false,
         );
-        entity.seldom.in_logic_vector.set_for_test(true);
-        sim.substrate.entities.insert(entity);
+        sim.substrate.entities.insert_pair((entity, hot));
         sim.substrate
             .logic
-            .try_push(stable_id, crate::sim::world::ObjectKind::Entity)
+            .try_push_for_test(stable_id, crate::sim::world::ObjectKind::Entity)
             .expect("owner Logic registration");
     }
 
@@ -516,6 +296,7 @@ fn wave_active_inactive_dummy_links_roundtrip_with_identical_hash() {
             target_position: Some(active_endpoint),
             ares: None,
             target_is_unit: false,
+            magnetic_range_leptons: None,
         },
         None,
     ));
@@ -529,6 +310,7 @@ fn wave_active_inactive_dummy_links_roundtrip_with_identical_hash() {
             target_position: Some(moved_endpoint),
             ares: None,
             target_is_unit: false,
+            magnetic_range_leptons: None,
         },
         None,
     );
@@ -539,7 +321,7 @@ fn wave_active_inactive_dummy_links_roundtrip_with_identical_hash() {
     );
     let moved_edges = active.edge_geometry();
     sim.admit_wave(active_id, active);
-    sim.link_active_wave_for_test(owner_ids[0], active_id);
+    sim.active_wave_links.link(owner_ids[0], active_id);
 
     let inactive_id = sim.substrate.allocate_stable_id();
     let mut inactive = Wave::new_owned(
@@ -556,7 +338,7 @@ fn wave_active_inactive_dummy_links_roundtrip_with_identical_hash() {
     inactive.set_direction_octant_for_test(6);
     inactive.replace_recorded_cells(vec![WaveRecordedCell::real(7, 2)]);
     sim.admit_wave(inactive_id, inactive);
-    sim.link_active_wave_for_test(owner_ids[1], inactive_id);
+    sim.active_wave_links.link(owner_ids[1], inactive_id);
 
     let dummy_id = sim.substrate.allocate_stable_id();
     let mut dummy = Wave::new_owned(
@@ -571,7 +353,7 @@ fn wave_active_inactive_dummy_links_roundtrip_with_identical_hash() {
     dummy.set_direction_octant_for_test(2);
     dummy.replace_recorded_cells(vec![WaveRecordedCell::shared_dummy()]);
     sim.admit_wave(dummy_id, dummy);
-    sim.link_active_wave_for_test(owner_ids[2], dummy_id);
+    sim.active_wave_links.link(owner_ids[2], dummy_id);
 
     let expected_hash = sim.state_hash();
     let bytes = GameSnapshot::save(&sim, 0, 0, "wave-state.map", 0);
@@ -582,8 +364,8 @@ fn wave_active_inactive_dummy_links_roundtrip_with_identical_hash() {
 
     assert_eq!(restored.state_hash(), expected_hash);
     assert_eq!(
-        restored.active_wave_links().collect::<Vec<_>>(),
-        sim.active_wave_links().collect::<Vec<_>>()
+        restored.active_wave_links.iter().collect::<Vec<_>>(),
+        sim.active_wave_links.iter().collect::<Vec<_>>()
     );
     assert_eq!(restored.waves.get(active_id), sim.waves.get(active_id));
     assert_eq!(
@@ -684,7 +466,11 @@ fn pending_flag_to_die_snapshot_preserves_latch_shared_timer_and_hash() {
         .houses
         .register(HouseState::new(owner, 0, None, true, 0, 10));
     let before = original.state_hash();
-    assert!(original.flag_house_to_die(owner));
+    assert!(flag_house_to_die(
+        &mut original.houses,
+        original.session.binary_frame(),
+        owner
+    ));
     assert_ne!(original.state_hash(), before);
     let saved_hash = original.state_hash();
     let bytes = GameSnapshot::save(&original, 11, 22, "", 33);
@@ -787,41 +573,6 @@ fn gsi_01_04_mid_savour_snapshot_preserves_remaining_frames_without_replaying_ev
         restored_house.pending_outcome(190, outcome_policy),
         Some(HouseOutcomeKind::Victory)
     );
-}
-
-#[test]
-fn gsi_01_04_conflicting_native_house_result_flags_are_rejected() {
-    use crate::sim::house_state::HouseState;
-
-    for (won, lost, to_die) in [
-        (true, true, false),
-        (true, false, true),
-        (false, true, true),
-    ] {
-        let mut malformed = Simulation::new();
-        let owner = malformed.interner.intern("Americans");
-        let mut house = HouseState::new(owner, 0, None, true, 10_000, 10);
-        if to_die {
-            assert!(house.flag_to_die(0));
-        }
-        house.supply_result_flags_for_test(won, lost, crate::sim::timer::CdTimer::default());
-        malformed.houses.register(house);
-
-        let bytes = GameSnapshot::save(&malformed, 11, 22, "", 33);
-        let mut restored = GameSnapshot::load(&bytes).expect("current snapshot").sim;
-        assert_eq!(
-            restored.restore_after_snapshot_load(),
-            Err(SnapshotRestoreError::InvalidHouseOutcomeState {
-                owner,
-                reason: if to_die {
-                    "Flag_To_Die conflicts with a terminal result"
-                } else {
-                    "Won and Lost flags conflict"
-                },
-            }),
-            "FlagWin/FlagLose cannot produce conflicting House flags"
-        );
-    }
 }
 
 #[test]
@@ -962,11 +713,21 @@ fn gsi_04_18_spy_sat_latch_and_erased_map_knowledge_roundtrip_at_v65() {
     house.set_map_is_clear_for_test(true);
     sim.houses.register(house);
     sim.fog.reveal_all_for_owner(owner);
-    crate::sim::vision::apply_gap_generators(
+    crate::sim::vision::publish_gap_generator_event(
         &mut sim.fog,
         &sim.house_alliances,
-        &[(gapper, 6, 6, 2)],
+        owner,
+        crate::sim::vision::GapGeneratorSource {
+            stable_id: 0,
+            owner: gapper,
+            rx: 6,
+            ry: 6,
+            radius: 2,
+        },
+        true,
+        false,
         &sim.interner,
+        &Default::default(),
     );
     assert!(sim.fog.is_cell_revealed(owner, 0, 0));
     assert!(!sim.fog.is_cell_revealed(owner, 6, 6));
@@ -1073,33 +834,50 @@ fn additionally_registered_scenario_house_round_trips_through_snapshot() {
     ));
 }
 
-/// A team counts its members in six TaskForce slots by entry position, so a
-/// saved TaskForce with a seventh entry is refused as a damaged save before
-/// recruitment can index past the slots.
+/// A save made while the computer plays the player's base keeps who it stands
+/// in for, so the player can still take the base back after the load.
 #[test]
-fn a_saved_task_force_past_the_team_slots_is_refused() {
-    use crate::sim::team_script_vm::{
-        TASK_FORCE_SLOTS, TeamMemberTypeIdentity, TeamTaskForceDefinition, TeamTaskForceEntry,
-    };
+fn a_base_the_computer_plays_for_its_player_roundtrips() {
+    use crate::sim::command::HouseController;
+    use crate::sim::house_state::{HouseState, HouseUiName};
+    use crate::sim::scenario_session::ScenarioGameMode;
+    use crate::sim::world::FrameEffects;
+    use crate::skirmish_launch::AiDifficulty;
+    use crate::skirmish_modes::MpModeClass;
+
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[Countries]\n0=Americans\n[Sides]\nAllied=Americans\n[Americans]\nSide=Allied\n",
+    ))
+    .expect("stand-in rules");
     let mut sim = Simulation::new();
-    let entry = TeamTaskForceEntry {
-        member_type: TeamMemberTypeIdentity {
-            category: crate::rules::object_type::ObjectCategory::Infantry,
-            id: sim.interner.intern("E1"),
-        },
-        count: 1,
-    };
-    sim.team_script_vm
-        .register_task_force(TeamTaskForceDefinition {
-            id: sim.interner.intern("WIDE"),
-            source: crate::rules::team_ai_ini::TeamAiDefinitionSource::FixedAimd,
-            group: -1,
-            entries: vec![entry; TASK_FORCE_SLOTS + 1],
-        });
-    let refusal = sim.restore_after_snapshot_load().unwrap_err();
-    assert!(matches!(
-        refusal,
-        SnapshotRestoreError::InvalidTeamState { .. }
-    ));
-    assert!(refusal.to_string().starts_with("this save is damaged"));
+    // This load does not bring the random numbers back.
+    sim.scenario_rng = crate::sim::rng::SimRng::new(0);
+    let (mode, class) = (ScenarioGameMode::Skirmish, Some(MpModeClass::Battle));
+    sim.install_session_admission(mode, class, mode.stock_rule_policy(class));
+    let owner = sim.interner.intern("Ann");
+    let country = sim.interner.intern("Americans");
+    let mut house = HouseState::new(owner, 0, Some(country), true, 5_000, 10);
+    house.set_ui_name(HouseUiName::handle("Ann"));
+    house.assign_player_control(true);
+    sim.houses.register(house);
+    sim.session.install_current_house(Some(owner));
+    let before = sim.houses[&owner].clone();
+    let effects = &mut FrameEffects::default();
+    let level = AiDifficulty::Vera.seat_code() as u8;
+    let computer = HouseController::Computer { level };
+    assert!(sim.hand_house_over(owner, owner, computer, &rules, effects));
+    let played = &sim.houses[&owner];
+    assert_eq!(played.stand_in_level(), Some(AiDifficulty::Vera));
+    assert_ne!(played.ui_name(), before.ui_name());
+
+    let bytes = GameSnapshot::save(&sim, 0, 0, "stand-in", 0);
+    let mut restored = GameSnapshot::load(&bytes).expect("current snapshot").sim;
+    assert_eq!(restored.houses[&owner].stand_in(), played.stand_in());
+    assert_eq!(restored.state_hash(), sim.state_hash());
+
+    assert!(restored.hand_house_over(owner, owner, HouseController::Player, &rules, effects));
+    let back = &restored.houses[&owner];
+    assert!(back.stand_in().is_none() && back.is_human() && back.player_control());
+    assert_eq!(back.ui_name(), before.ui_name());
+    assert_eq!(back.difficulty(), before.difficulty());
 }

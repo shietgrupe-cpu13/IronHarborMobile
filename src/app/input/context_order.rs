@@ -18,27 +18,13 @@ use crate::app::types::HoverTargetKind;
 #[cfg(test)]
 use crate::app::types::OrderMode;
 #[cfg(test)]
-use crate::map::entities::EntityCategory;
-#[cfg(test)]
 use crate::sim::combat::TargetKind;
 #[cfg(test)]
 use crate::sim::command::Command;
 #[cfg(test)]
 use crate::sim::command::CommandEnvelope;
-use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
 use crate::sim::world::ControlProjection;
-
-/// Preserve the native owner test for stock self-clicks. A custom seat
-/// projects the same actor permission as its eventual command.
-fn context_owns_actor(
-    sim: &crate::sim::world::Simulation,
-    actor: &GameEntity,
-    local_owner: InternedId,
-) -> bool {
-    sim.control_projection()
-        .can_order_from(actor.owner(), local_owner)
-}
 
 fn context_order_receiver(
     sim: &crate::sim::world::Simulation,
@@ -111,16 +97,17 @@ mod orders;
 mod queue;
 mod self_click;
 
-pub(crate) use action::AttackAction;
+pub use action::AttackAction;
 use action::AttackDispatch;
 pub(super) use action::HealerAction;
-pub(crate) use action::OrderModifier;
-pub(crate) use action::armed_action;
+pub use action::OrderModifier;
+pub use action::armed_action;
 use action::armed_action_with;
-pub(crate) use action::attack_action;
-use action::attack_action_with;
+pub use action::attack_action;
+pub(in crate::app::input) use action::attack_action_with;
 pub(super) use action::ctrl_forces_attack_rung;
 pub(super) use action::healer_guards_itself;
+pub(super) use action::healer_supports_over_terrain;
 pub(super) use action::healer_object_action;
 use action::healer_object_action_with;
 pub(super) use action::infantry_arm_attacks;
@@ -128,8 +115,8 @@ use action::infantry_arm_attacks_with;
 pub(super) use action::object_action_answers_friendly;
 #[cfg(test)]
 use action::object_attack_is_admitted;
-pub(crate) use action::resolve_order_modifiers;
-pub(crate) use action::resolved_unit_in_range;
+pub use action::resolve_order_modifiers;
+pub use action::resolved_unit_in_range;
 use action::shrouded_object_action;
 use action::target_is_immune;
 use building::BuildingClick;
@@ -138,10 +125,9 @@ pub(super) use building::ares_trench_enter;
 pub(super) use building::building_cell_orders;
 use building::building_click_orders;
 use building::building_selection_click;
-#[cfg(test)]
-use building::selected_rally_producer_ids;
 pub(super) use click_command::ObjectKeyAction;
 use click_command::attack_support_command;
+use click_command::healer_terrain_key_order;
 pub(super) use click_command::cell_guard_area_action;
 use click_command::cell_guard_area_action_with;
 use click_command::cell_harvest_order;
@@ -167,11 +153,12 @@ use entry::garrison_entry_orders;
 pub(super) use entry::hovered_entry_action;
 pub(super) use entry::infantry_garrisons;
 use entry::infantry_garrisons_with;
+pub(super) use entry::stock_vehicle_thief_selects;
 pub(super) use entry::vehicle_capture_action;
-pub(crate) use formation::formation_unit_count;
+pub use formation::formation_unit_count;
 use formation::locked_move_cells;
-pub(crate) use formation::queue_formation_line;
-pub(crate) use formation::toggle_formation_lock;
+pub use formation::queue_formation_line;
+pub use formation::toggle_formation_lock;
 pub(super) use infantry::InfantryAttackAction;
 pub(super) use infantry::InfantryC4Action;
 pub(super) use infantry::ares_ivan_grinds;
@@ -182,8 +169,8 @@ use infantry::infantry_attack_action_with;
 pub(super) use infantry::infantry_c4_action;
 use infantry::infantry_c4_action_with;
 use infantry::infiltrator_capture_orders;
-pub(crate) use infantry::ivan_bomb_object_refused;
-pub(crate) use infantry::ivan_bomb_refused;
+pub use infantry::ivan_bomb_object_refused;
+pub use infantry::ivan_bomb_refused;
 use infantry::ivan_cannot_bomb;
 use infantry::object_click_release;
 use infantry::shot_is_illegal;
@@ -199,7 +186,7 @@ use orders::restore_selection_dispatch_order;
 #[cfg(test)]
 use orders::retain_context_orders;
 use orders::unit_repair_branch_orders;
-pub(crate) use queue::ContextOrderTarget;
+pub use queue::ContextOrderTarget;
 use queue::LeftRelease;
 use queue::ReleaseAction;
 #[cfg(test)]
@@ -222,6 +209,10 @@ pub(super) use self_click::self_detonates;
 #[cfg(all(test, tests_app_input_a_c))]
 #[path = "building_redeploy_tests.rs"]
 mod building_redeploy_tests;
+
+#[cfg(all(test, tests_app_input_a_c))]
+#[path = "building_air_target_tests.rs"]
+mod building_air_target_tests;
 
 #[cfg(all(test, tests_app_input_a_c))]
 mod tests;
@@ -270,16 +261,9 @@ mod retail_self_deploy_tests;
 #[path = "building_bunker_self_click_tests.rs"]
 mod building_bunker_self_click_tests;
 
-#[cfg(all(
-    test,
-    any(
-        tests_app_input_a_c,
-        tests_app_presentation_instances,
-        tests_app_presentation_render
-    )
-))]
+#[cfg(any(all(test, tests_app_input_a_c), feature = "test-support"))] // shared by test groups
 #[path = "context_order_retail_ifv_repair_tests.rs"]
-pub(in crate::app) mod retail_ifv_repair_tests;
+pub mod retail_ifv_repair_tests;
 
 #[cfg(all(test, tests_app_input_a_c))]
 mod stationary_attack_dispatch_tests {

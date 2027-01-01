@@ -1,9 +1,19 @@
-//! `TechnoClass::ReceiveDamage`'s shared death block (`0x00701900`): the
-//! death weapon, voxel debris and death sounds, the `Death_Announcement`
-//! input, and the fatal lifecycle stages the world runs around them.
+//! Death announcements, weapon and sound selection, and lifecycle stages.
+//! Destruction effects own debris selection and admission.
 
 use super::*;
+use crate::sim::entity_store::EntityStore;
+use crate::sim::houses::Houses;
+use crate::sim::movement::navcom::navigation_target_coordinate;
+use crate::sim::projectile::ProjectileDetonationReason;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::voxel_anim::VoxelAnimStore;
+use crate::sim::world::FrameChannel;
 use crate::sim::world::ObjectSubstrate;
+use crate::sim::world::SimSoundEvent;
+use crate::sim::world::dispatch_unit_lost_events;
+use crate::sim::world::house_is_human_player;
 
 /// The `Death_Announcement` (`+0x3B8`) input for one death site.
 ///
@@ -38,7 +48,7 @@ pub(crate) fn death_announcement_event(
     owner: InternedId,
     ares: bool,
 ) -> Option<UnitLostEvent> {
-    if category == EntityCategory::Structure || obj.spawned {
+    if category.is_structure() || obj.spawned {
         return None;
     }
     if ares {
@@ -96,54 +106,65 @@ pub(crate) fn ares_building_lost_event(
     })
 }
 
-impl crate::sim::world::Simulation {
-    /// `BuildingClass::Death_Announcement @ 0x0044D760` (vt+0x3B8) of
-    /// building `id`, from the Temporal erase (`0x0071AA3A`) and, under Ares,
-    /// from ReceiveDamage after DestructionEffects (10014520, hook
-    /// 0x44266B). When Ares plays (`RuleSet::ares_form`), its head (10013F10)
-    /// first speaks the type's `EVA.Lost` ([`ares_building_lost_event`])
-    /// unless SuppressUnitLost is set. Then, with a Killer, a current
-    /// player's building (`0x0050B6F0`) pushes the Cell of its +4C coordinate
-    /// (`0x00447E90`, no requester) onto the Spacebar ring (`0x00660B80`); no
-    /// EVA, no radar event.
-    pub(crate) fn building_death_announcement(
-        &mut self,
-        id: u64,
-        has_killer: bool,
-        unit_lost_suppressed: bool,
-        rules: &crate::rules::ruleset::RuleSet,
-    ) {
-        if rules.ares_form()
-            && !unit_lost_suppressed
-            && let Some(entity) = self.substrate.entities.get(id)
-            && let Some(object) = self.object_type(entity.type_ref(), rules)
-            && let Some(event) = ares_building_lost_event(
-                object,
-                entity.type_ref(),
-                entity.position.rx(),
-                entity.position.ry(),
-                entity.owner(),
-            )
-        {
-            self.dispatch_unit_lost_events(&[event]);
-        }
-        if !has_killer {
-            return;
-        }
-        if let Some(entity) = self.substrate.entities.get(id)
-            && self.house_is_human_player(entity.owner())
-            && let Ok(coord) = self.navigation_target_coordinate(
-                crate::sim::components::NavTargetRef::Object { id },
-                None,
-                rules,
-            )
-        {
-            self.publish_trigger_effects([
-                crate::sim::trigger_runtime::TriggerEffect::RecentEventCell {
-                    cell: ((coord.x / 256) as i16, (coord.y / 256) as i16),
-                },
-            ]);
-        }
+/// `BuildingClass::Death_Announcement @ 0x0044D760` (vt+0x3B8) of
+/// building `id`, from the Temporal erase (`0x0071AA3A`) and, under Ares,
+/// from ReceiveDamage after DestructionEffects (10014520, hook
+/// 0x44266B). When Ares plays (`RuleSet::ares_form`), its head (10013F10)
+/// first speaks the type's `EVA.Lost` ([`ares_building_lost_event`])
+/// unless SuppressUnitLost is set. Then, with a Killer, a current
+/// player's building (`0x0050B6F0`) pushes the Cell of its +4C coordinate
+/// (`0x00447E90`, no requester) onto the Spacebar ring (`0x00660B80`); no
+/// EVA, no radar event.
+pub(crate) fn building_death_announcement(
+    entities: &EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    interner: &mut crate::sim::intern::StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    trigger_effects: &mut FrameChannel<crate::sim::trigger_runtime::TriggerEffect>,
+    sounds: &mut FrameChannel<SimSoundEvent>,
+    houses: &Houses,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    id: u64,
+    has_killer: bool,
+    unit_lost_suppressed: bool,
+    rules: &crate::rules::ruleset::RuleSet,
+) {
+    if rules.ares_form()
+        && !unit_lost_suppressed
+        && let Some(entity) = entities.get(id)
+        && let Some(object) = interner.object_type(entity.type_ref(), rules)
+        && let Some(event) = ares_building_lost_event(
+            object,
+            entity.type_ref(),
+            entity.position.rx(),
+            entity.position.ry(),
+            entity.owner(),
+        )
+    {
+        dispatch_unit_lost_events(&mut *interner, session, &mut *sounds, houses, &[event]);
+    }
+    if !has_killer {
+        return;
+    }
+    if let Some(entity) = entities.get(id)
+        && house_is_human_player(session, houses, entity.owner())
+        && let Ok(coord) = navigation_target_coordinate(
+            entities,
+            voxel_anims,
+            &*interner,
+            terrain_objects,
+            terrain,
+            crate::sim::components::NavTargetRef::Object { id },
+            None,
+            rules,
+        )
+    {
+        trigger_effects.emit_all([
+            crate::sim::trigger_runtime::TriggerEffect::RecentEventCell {
+                cell: ((coord.x / 256) as i16, (coord.y / 256) as i16),
+            },
+        ]);
     }
 }
 
@@ -197,22 +218,16 @@ pub(super) fn fire_death_weapon_payload<'r>(
     current_weapon: Option<&'r WeaponType>,
     interner: &mut StringInterner,
 ) -> Option<DeathWeaponPayload<'r>> {
+    // By name: neither `DeathWeapon=` is among a type's resolved weapon
+    // records, and this runs once per death. The exact-name probe allocates
+    // nothing.
     let chosen = obj
         .death_weapon
         .as_deref()
         .and_then(|weapon_id| rules.weapon(weapon_id))
         .or(current_weapon);
     if let Some(weapon) = chosen {
-        let damage =
-            death_weapon_ftol_product_i32_f32(weapon.damage, obj.death_weapon_damage_modifier)?;
-        let warhead = interner.intern(weapon.warhead.as_ref()?);
-        let weapon_ref = interner.intern(&weapon.id);
-        return Some(DeathWeaponPayload {
-            damage,
-            warhead,
-            weapon_ref,
-            weapon,
-        });
+        return death_weapon_payload_of(weapon, obj, interner);
     }
     let fallback = rules
         .combat_damage
@@ -226,6 +241,26 @@ pub(super) fn fire_death_weapon_payload<'r>(
         warhead,
         weapon_ref,
         weapon: fallback,
+    })
+}
+
+/// `weapon` fired as `obj`'s death weapon: `ftol(Damage *
+/// DeathWeaponDamageModifier)` (`0x0070D6EB..0x0070D6F7`); `None` for a
+/// weapon without a warhead.
+fn death_weapon_payload_of<'r>(
+    weapon: &'r WeaponType,
+    obj: &ObjectType,
+    interner: &mut StringInterner,
+) -> Option<DeathWeaponPayload<'r>> {
+    let damage =
+        death_weapon_ftol_product_i32_f32(weapon.damage, obj.death_weapon_damage_modifier)?;
+    let warhead = interner.intern(weapon.warhead.as_ref()?);
+    let weapon_ref = interner.intern(&weapon.id);
+    Some(DeathWeaponPayload {
+        damage,
+        warhead,
+        weapon_ref,
+        weapon,
     })
 }
 
@@ -243,30 +278,66 @@ pub(super) struct DeathWeaponPayload<'r> {
 /// 0x0046B050`, owner and target the object itself) detonated at the object's
 /// GetCoords (vt+0x48, `0x0070D77C`; a building's foundation centre) through
 /// `DetonateAtCoord @ 0x004690B0`. `None` when no weapon fires.
+/// `weapon_override` (a Wasm module's death plan, `combat::death_plan`)
+/// fires in place of the type's choice, at the same damage modifier.
 pub(crate) fn death_weapon_detonation(
     interner: &mut StringInterner,
     substrate: &ObjectSubstrate,
     resolved_terrain: &Option<ResolvedTerrainGrid>,
     id: u64,
     rules: &RuleSet,
+    weapon_override: Option<&WeaponType>,
 ) -> Option<ProjectileDetonation> {
-    let entity = substrate.entities.get(id)?;
+    let (entity, status) = substrate.entities.get_with_status(id)?;
     let object = interner.object_type(entity.type_ref(), rules)?;
+    // Kratos `TechnoClass_Fire_DeathWeapon_OverrideWeapon_Stand` (`0x70D773`):
+    // a Stand's death weapon is owned by its trainable master (or
+    // `ExperienceToSpawnOwner` recipient), so the kill credits that object.
+    let source_id = if rules.kratos() {
+        crate::sim::kratos_attach_effect::kratos_stand_master_or_spawn_owner(
+            &substrate.entities,
+            interner,
+            rules,
+            id,
+        )
+        .filter(|&recipient| {
+            substrate
+                .entities
+                .get(recipient)
+                .and_then(|entity| interner.object_type(entity.type_ref(), rules))
+                .is_some_and(|object| object.trainable)
+        })
+        .unwrap_or(id)
+    } else {
+        id
+    };
     let current_weapon =
         combat_weapon::current_weapon(entity, object, &substrate.entities, rules, interner);
-    let impact =
-        crate::sim::movement::ground_pose::object_get_coords(entity, resolved_terrain.as_ref());
+    let impact = crate::sim::movement::ground_pose::object_get_coords(
+        entity,
+        status.on_bridge(),
+        resolved_terrain.as_ref(),
+    );
     let DeathWeaponPayload {
         damage,
         warhead,
         weapon_ref,
         weapon,
-    } = fire_death_weapon_payload(rules, object, current_weapon, interner)?;
+    } = match weapon_override {
+        Some(weapon) => death_weapon_payload_of(weapon, object, interner)?,
+        None => fire_death_weapon_payload(rules, object, current_weapon, interner)?,
+    };
+    let impact = ProjectileCoord::new(impact.x, impact.y, impact.z);
+    let impact = if rules.phobos() {
+        explode_at_owner(object, impact, warhead, weapon, rules, interner)
+    } else {
+        impact
+    };
     Some(ProjectileDetonation {
         projectile_id: id,
-        source_id: id,
+        source_id,
         target: ProjectileTarget::Entity(id),
-        impact: ProjectileCoord::new(impact.x, impact.y, impact.z),
+        impact,
         payload: ProjectilePayload::new(
             damage,
             warhead,
@@ -274,8 +345,72 @@ pub(crate) fn death_weapon_detonation(
             weapon.bright,
         )
         .with_installed_weapon(Some(weapon_ref)),
-        reason: crate::sim::projectile::ProjectileDetonationReason::DeathWeapon,
+        // The original's bullet is never placed on the map.
+        reason: if rules.phobos() {
+            ProjectileDetonationReason::AttachEffectShot
+        } else {
+            ProjectileDetonationReason::DeathWeapon
+        },
     })
+}
+
+/// Where Phobos has a death weapon go off: `TechnoClass_FireDeathWeapon_ProjectileFix`
+/// (`0x0070D77F`) moves the bullet to `at`, its owner's GetCoords, and calls
+/// `Explode(true)` instead of `DetonateAtCoord`. The bullet's Target is the
+/// owner too (`0x0070D753`), so [`resolve_impact_coord`] takes a building's
+/// `TargetCoordOffset=` point, as for any shot that reaches it. For an
+/// `Inviso=` one Phobos drops the `Airburst=` and `EMEffect=` tests (`0x00468E61`,
+/// `0x00468E9F`).
+fn explode_at_owner(
+    object: &ObjectType,
+    at: ProjectileCoord,
+    warhead: InternedId,
+    weapon: &WeaponType,
+    rules: &RuleSet,
+    interner: &StringInterner,
+) -> ProjectileCoord {
+    use crate::sim::projectile::{
+        ImpactLadderBullet, ImpactLadderTarget, ImpactLadderWorld, resolve_impact_coord,
+    };
+    let projectile = weapon
+        .projectile
+        .as_deref()
+        .and_then(|id| rules.projectile(id));
+    let inviso = projectile.is_some_and(|projectile| projectile.inviso);
+    // Zero for anything but a building.
+    let offset = object.target_coord_offset();
+    let target = ImpactLadderTarget {
+        coords: at,
+        aim: at,
+        offset_coords: ProjectileCoord::new(
+            at.x.wrapping_add(offset[0]),
+            at.y.wrapping_add(offset[1]),
+            at.z.wrapping_add(offset[2]),
+        ),
+        // Every arm but a building's offset answers `at`.
+        in_air: false,
+        ground_layer: true,
+        distance: 0,
+        building_offset: offset != [0; 3],
+    };
+    resolve_impact_coord(
+        &ImpactLadderBullet {
+            location: at,
+            reference: ProjectileCoord::new(0, 0, 0),
+            impact_flag: true,
+            inaccurate: projectile.is_some_and(|projectile| projectile.inaccurate),
+            airburst: !inviso && projectile.is_some_and(|projectile| projectile.airburst_arm(true)),
+            arcing: false,
+            homing: false,
+        },
+        &ImpactLadderWorld {
+            target: Some(target),
+            em_effect: !inviso
+                && interner
+                    .warhead_type(warhead, rules)
+                    .is_some_and(|warhead| warhead.em_effect),
+        },
+    )
 }
 
 /// World-owned lifecycle work at the concrete receiver's native boundaries.
@@ -283,157 +418,11 @@ pub(crate) fn death_weapon_detonation(
 /// UnInit follows the concrete death effects before the next outer receiver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FatalLifecycleStage {
-    /// Surviving Techno ReceiveDamage postlude, before Infantry scatter and
-    /// synchronous retaliation. The world owns ParticleSystem storage and the
-    /// shared LogicVector, so maintenance crosses the existing inline hook.
-    MaintainDamageSmoke {
-        state: damage::DamageState,
-    },
     /// Building442625..44264C: eject its garrison and switch off its light
     /// after Techno death effects and saved-contact callbacks, immediately
     /// before DestructionEffects442665. Cargo cleanup follows SpawnSurvivors.
     BeforeBuildingDestruction,
     AfterDeathEffects,
-}
-
-/// The debris block of `TechnoClass::ReceiveDamage @ 0x00701900`, wired to the
-/// dying object. Every draw is on the Scenario stream (`[0x00A8B230]+0x218`:
-/// the count at `0x007022BA..0x007022C8`, the per-piece pick at `0x0070232B`,
-/// and the VoxelAnim constructor's seven), not the death sounds' stream.
-///
-/// The entry gate `0x00702232..0x0070227B` skips debris only when GetHeight
-/// is <=10, DropAsBomb's persistent `ObjectClass+0x8F` is set and the raw
-/// Location cell is water. `ObjectClass::DropAsBomb @ 0x005F4160` sets the
-/// byte; it remains set after landing. An ordinary water death, or a bomb
-/// killed above ten leptons, reaches MaxDebris and consumes the block's draws.
-/// Original instructions: `tools.native_inspect` on retail gamemd.exe.
-///
-/// The SHP half constructs a bouncing `AnimClass` per piece (`0x00421EA0`):
-/// every stock debris AnimType is `Bouncer=yes` — all 26 named by `[General]
-/// MetallicDebris=` or by any `DebrisAnims=` line, authored in `artmd.ini`
-/// (`AnimTypeClass+0x35A`, read at `0x004286A7`). Each piece's constructor
-/// draws run right after its pick and the piece enters Logic before the next
-/// pick. Stock DBRIS actively reads RandomRate=220,600; native428784/42879F
-/// divides by900 and4287D6 clamps to[1,1], so that coincident ranged request
-/// advances no raw word. Bouncer's velocity/BounceInit draws are independent.
-/// Original execution:
-/// `tools/spatial_oracle/anim_bouncer_launch.py` (`debris_loop` rows).
-/// Counts on gamemd's case-exact key read, which `ObjectType::from_ini_section`
-/// matches (`CCINIClass::ReadInt @ 0x005276D0` CRCs the raw key bytes): 324 of
-/// the 356 stock sections that throw reach an SHP arm (of 439 authoring
-/// `MaxDebris=`, 83 author 0); the 17 `[VehicleTypes]` spelling `Maxdebris=`
-/// (the Rhino among them) take the constructor default 0 and throw nothing.
-pub(super) fn throw_debris_for_death(
-    world: &mut Simulation,
-    object_type: &ObjectType,
-    rules: &RuleSet,
-    owner: InternedId,
-    origin: glam::IVec3,
-    voxel_debris: &mut Vec<crate::sim::voxel_anim::VoxelDebrisSpawn>,
-    explosion_effects: &mut Vec<ExplosionEffect>,
-) {
-    use crate::sim::voxel_anim::{DebrisTypeData, throw_death_debris};
-
-    if object_type.max_debris <= 0 {
-        return;
-    }
-    let debris_types = rules.object_debris_types(object_type);
-    let data = DebrisTypeData {
-        max_debris: object_type.max_debris,
-        min_debris: object_type.min_debris,
-        debris_types: &debris_types,
-        debris_maximums: &object_type.debris_maximums,
-        debris_anim_count: object_type.debris_anims.len(),
-        metallic_debris_count: rules.general.metallic_debris.len(),
-    };
-    // Native702443/70254B lifts SHP debris by20 leptons. Voxel74950C
-    // applies its own10-lepton lift through the existing numeric owner.
-    let anim_coord = crate::sim::anim_class::AnimWorldCoord {
-        x: origin.x,
-        y: origin.y,
-        z: origin.z.wrapping_add(0x14),
-    };
-    let mut host = DeathDebrisWorldHost {
-        world,
-        object_type,
-        rules,
-        anim_coord,
-        voxel_origin: origin,
-        voxel_debris,
-        explosion_effects,
-    };
-    if let Err(error) = throw_death_debris(&data, Some(owner), &mut host) {
-        // Out-of-domain modded velocities retain the pieces already emitted;
-        // the original ordered block has no rollback of earlier constructors.
-        log::debug!("death debris stopped outside verified numeric domain: {error}");
-    }
-}
-
-/// Live constructor adapter for the single debris-loop port. Numeric fixtures
-/// collect the same port's results; production admits each piece at its call.
-struct DeathDebrisWorldHost<'w, 'r> {
-    world: &'w mut Simulation,
-    object_type: &'r ObjectType,
-    rules: &'r RuleSet,
-    anim_coord: crate::sim::anim_class::AnimWorldCoord,
-    voxel_origin: glam::IVec3,
-    voxel_debris: &'w mut Vec<crate::sim::voxel_anim::VoxelDebrisSpawn>,
-    explosion_effects: &'w mut Vec<ExplosionEffect>,
-}
-
-impl<'r> DeathDebrisWorldHost<'_, 'r> {
-    fn debris_name(
-        &self,
-        source: crate::sim::voxel_anim::ShpDebrisSource,
-        index: usize,
-    ) -> Option<&'r str> {
-        use crate::sim::voxel_anim::ShpDebrisSource;
-        match source {
-            ShpDebrisSource::TypeDebrisAnims => self.object_type.debris_anims.get(index),
-            ShpDebrisSource::RulesMetallicDebris => self.rules.general.metallic_debris.get(index),
-        }
-        .map(String::as_str)
-    }
-}
-
-impl crate::sim::voxel_anim::ShpDebrisHost for DeathDebrisWorldHost<'_, '_> {
-    fn rng(&mut self) -> &mut SimRng {
-        &mut self.world.scenario_rng
-    }
-
-    fn construct_anim(
-        &mut self,
-        source: crate::sim::voxel_anim::ShpDebrisSource,
-        index: usize,
-    ) -> Result<(), crate::util::native_x87::NativeX87Error> {
-        let name = self.debris_name(source, index);
-        self.world
-            .emit_debris_anim(self.rules, name, self.anim_coord, self.explosion_effects)
-    }
-}
-
-impl crate::sim::voxel_anim::VoxelDebrisHost for DeathDebrisWorldHost<'_, '_> {
-    fn voxel_origin(&self) -> glam::IVec3 {
-        self.voxel_origin
-    }
-
-    fn construct_voxel(
-        &mut self,
-        type_id: crate::rules::voxel_anim_type::VoxelAnimTypeId,
-        owner_house: Option<InternedId>,
-        origin: glam::IVec3,
-    ) -> Result<(), crate::util::native_x87::NativeX87Error> {
-        let admit_inline = world_receiver::callbacks_enabled(self.world);
-        self.world.emit_debris_voxel(
-            type_id,
-            self.rules.voxel_anim_type(type_id),
-            owner_house,
-            origin,
-            admit_inline,
-            self.voxel_debris,
-            self.rules,
-        )
-    }
 }
 
 /// Shared list selection in Techno's death block and Infantry's Eaten arm
@@ -463,6 +452,7 @@ pub(super) enum ConcreteDeathSmudgePlan {
 /// or none) with a radar event, and a building only an `EVA.Lost` it sets,
 /// without one.
 #[cfg(test)]
+#[cfg(tests_sim_combat_d_z)]
 #[test]
 fn ares_unit_lost_lines_follow_eva_lost_and_the_score_gate() {
     use crate::rules::ini_parser::IniFile;

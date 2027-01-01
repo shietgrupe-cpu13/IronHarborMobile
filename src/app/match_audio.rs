@@ -9,30 +9,143 @@
 //! this owner, in `AppAudioRuntime`. `match_runtime::sound_dispatch` interprets
 //! ordered simulation events into this queue for the local listener.
 
+use std::collections::VecDeque;
+
 use crate::audio::events::SoundEventQueue;
 use crate::sim::intern::InternedId;
 use crate::sim::world::SimSoundEvent;
 use crate::util::fixed_math::SimFixed;
 
+/// Rolling window for EVA Notification Compensation audio throttling.
+pub const EVA_NOTIFICATION_WINDOW_MS: u64 = 10_000;
+/// Short burst window within [`EVA_NOTIFICATION_WINDOW_MS`].
+pub const EVA_NOTIFICATION_BURST_WINDOW_MS: u64 = 1_000;
+
+/// Per-match audio-only throttle for EVA Notification Compensation.
+///
+/// Presentation-only: drops excess EVA audio events without queuing or
+/// delaying them, while radar pings and text rows stay untouched.
+#[derive(Debug, Default)]
+pub struct EvaNotificationThrottle {
+    setting: u8,
+    admitted: VecDeque<u64>,
+}
+
+impl EvaNotificationThrottle {
+    pub fn reset(&mut self) {
+        self.admitted.clear();
+    }
+
+    pub fn set_setting(&mut self, setting: u8) {
+        let clamped = setting.min(3);
+        if self.setting != clamped {
+            self.setting = clamped;
+            self.admitted.clear();
+        }
+    }
+
+    /// Admit one EVA audio notification group at `now_ms`, or drop it when
+    /// the rolling 10 s budget or 1 s burst cap is exhausted.
+    pub fn admit(&mut self, now_ms: u64) -> bool {
+        let (budget, burst) = match self.setting {
+            0 => return true,
+            1 => (4, 2),
+            2 => (2, 2),
+            _ => (1, 1),
+        };
+        self.admitted
+            .retain(|&t| now_ms.saturating_sub(t) < EVA_NOTIFICATION_WINDOW_MS);
+        if self.admitted.len() >= budget {
+            return false;
+        }
+        let recent = self
+            .admitted
+            .iter()
+            .filter(|&&t| now_ms.saturating_sub(t) < EVA_NOTIFICATION_BURST_WINDOW_MS)
+            .count();
+        if recent >= burst {
+            return false;
+        }
+        self.admitted.push_back(now_ms);
+        true
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct MatchAudioState {
+pub struct MatchAudioState {
     /// Sim/app sound events queued for playback this frame.
-    pub(crate) sound_events: SoundEventQueue,
+    sound_events: SoundEventQueue,
     /// Sounds the player's own automatic orders cause and this game skips.
-    pub(crate) quiet: QuietSounds,
+    quiet: QuietSounds,
+    /// Per-match EVA audio notification throttle.
+    eva_throttle: EvaNotificationThrottle,
+    /// Presentation wall clock for the current frame.
+    eva_now_ms: u64,
 }
 
 impl MatchAudioState {
     /// Reset every per-match latch and drop queued events. Called when a new
     /// match installs and when the player leaves a match for the shell.
-    pub(crate) fn reset_for_new_match(&mut self) {
+    pub fn reset_for_new_match(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn sound_events(&self) -> &SoundEventQueue {
+        &self.sound_events
+    }
+
+    pub fn sound_events_mut(&mut self) -> &mut SoundEventQueue {
+        &mut self.sound_events
+    }
+
+    pub fn quiet(&self) -> &QuietSounds {
+        &self.quiet
+    }
+
+    pub fn quiet_mut(&mut self) -> &mut QuietSounds {
+        &mut self.quiet
+    }
+
+    pub fn parts_mut(&mut self) -> (&mut SoundEventQueue, &mut QuietSounds) {
+        (&mut self.sound_events, &mut self.quiet)
+    }
+
+    /// Refresh the per-match EVA audio compensation level and frame clock.
+    pub fn begin_frame_eva_audio(&mut self, setting: u8, now_ms: u64) {
+        self.eva_now_ms = now_ms;
+        self.eva_throttle.set_setting(setting);
+    }
+
+    pub fn dispatch_parts_mut(
+        &mut self,
+    ) -> (
+        &mut SoundEventQueue,
+        &mut QuietSounds,
+        Option<(&mut EvaNotificationThrottle, u64)>,
+    ) {
+        (
+            &mut self.sound_events,
+            &mut self.quiet,
+            Some((&mut self.eva_throttle, self.eva_now_ms)),
+        )
+    }
+
+    /// Queue a local client EVA announcement for this match.
+    pub fn push_local_eva(&mut self, event: &str) {
+        if !self.eva_throttle.admit(self.eva_now_ms) {
+            return;
+        }
+        self.sound_events
+            .push(crate::audio::events::GameSoundEvent::Eva {
+                event: event.to_string(),
+                type_override: None,
+            });
     }
 }
 
 /// One simulation sound fact this game expects and skips.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum QuietSound {
+pub enum QuietSound {
     /// [`SimSoundEvent::Repairing`] of this House and building type.
     Repairing {
         owner: InternedId,
@@ -104,7 +217,7 @@ impl QuietSound {
 /// came. Presentation only: the simulation, replays and other players' games
 /// still have every fact.
 #[derive(Debug, Default)]
-pub(crate) struct QuietSounds {
+pub struct QuietSounds {
     /// Each expected fact and the last frame it may come in.
     expected: Vec<(QuietSound, u64)>,
 }
@@ -112,14 +225,14 @@ pub(crate) struct QuietSounds {
 impl QuietSounds {
     /// Skip the next `sound` that comes by frame `until`; `now` is the
     /// current frame, before which lapsed entries are dropped.
-    pub(crate) fn expect(&mut self, sound: QuietSound, now: u64, until: u64) {
+    pub fn expect(&mut self, sound: QuietSound, now: u64, until: u64) {
         self.expected.retain(|&(_, last)| last >= now);
         self.expected.push((sound, until));
     }
 
     /// Whether this game plays `event` at frame `now`: not when an entry
     /// expects it, and that entry is then spent.
-    pub(crate) fn admit(&mut self, event: &SimSoundEvent, now: u64) -> bool {
+    pub fn admit(&mut self, event: &SimSoundEvent, now: u64) -> bool {
         if self.expected.is_empty() {
             return true;
         }
@@ -135,9 +248,10 @@ impl QuietSounds {
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_match))]
 mod tests {
-    use super::{MatchAudioState, QuietSound, QuietSounds};
+    use super::{EvaNotificationThrottle, MatchAudioState, QuietSound, QuietSounds};
+    use crate::audio::events::GameSoundEvent;
     use crate::sim::intern::InternedId;
     use crate::sim::world::SimSoundEvent;
 
@@ -192,5 +306,64 @@ mod tests {
             100,
         );
         assert!(quiet.admit(&repairing(power), 101));
+    }
+
+    #[test]
+    fn eva_throttle_levels_match_rolling_window_and_burst() {
+        let mut off = EvaNotificationThrottle::default();
+        for _ in 0..10 {
+            assert!(off.admit(0), "Off always admits");
+        }
+
+        let mut low = EvaNotificationThrottle::default();
+        low.set_setting(1);
+        assert!(low.admit(0));
+        assert!(low.admit(0));
+        assert!(!low.admit(0), "Low burst cap is 2 per 1000 ms");
+        assert!(low.admit(1_000));
+        assert!(low.admit(1_000));
+        assert!(!low.admit(1_000), "Low rolling budget is 4 per 10000 ms");
+        assert!(!low.admit(9_999));
+        assert!(low.admit(10_000), "window rolls forward at 10000 ms");
+
+        let mut med = EvaNotificationThrottle::default();
+        med.set_setting(2);
+        assert!(med.admit(0));
+        assert!(med.admit(0));
+        assert!(!med.admit(0), "Medium budget is 2 per 10000 ms");
+        assert!(!med.admit(5_000));
+        assert!(med.admit(10_000));
+
+        let mut high = EvaNotificationThrottle::default();
+        high.set_setting(3);
+        assert!(high.admit(0));
+        assert!(!high.admit(0), "High budget is 1 per 10000 ms");
+        assert!(!high.admit(9_999));
+        assert!(high.admit(10_000));
+
+        // Changing setting clears prior throttle history.
+        high.set_setting(2);
+        assert!(high.admit(10_000));
+        assert!(high.admit(10_000));
+        assert!(!high.admit(10_000));
+    }
+
+    #[test]
+    fn local_eva_push_respects_compensation_and_new_match_reset() {
+        let mut audio = MatchAudioState::default();
+        audio.begin_frame_eva_audio(3, 0);
+        audio.push_local_eva("EVA_Building");
+        audio.push_local_eva("EVA_OnHold");
+        let events = audio.sound_events_mut().drain();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            GameSoundEvent::Eva { event, .. } if event == "EVA_Building"
+        ));
+
+        audio.reset_for_new_match();
+        audio.push_local_eva("EVA_Building");
+        audio.push_local_eva("EVA_OnHold");
+        assert_eq!(audio.sound_events_mut().drain().len(), 2);
     }
 }

@@ -24,13 +24,16 @@
 //! holds it. A network visit's mode follows from the service it visits
 //! (`NetworkReturnContext`), so the visit stores no copy either.
 
+use crate::app::match_protocol::campaign_room::CampaignRoom;
 use crate::skirmish_launch::{
     LaunchTeam, NETWORK_PLAYER_SLOT_COUNT, SkirmishLaunchSession, SkirmishLocalSlot,
 };
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-pub(crate) use crate::sim::scenario_session::ScenarioGameMode as SessionMode;
+pub use crate::app::session_types::{
+    NetworkMapAdmission, NetworkMapMetadata, NetworkRoom, NetworkVacancy, SessionMode,
+};
 
 mod connections;
 mod cooperative_round;
@@ -39,13 +42,15 @@ mod room;
 mod setup_rows;
 mod stage_result;
 mod start;
-pub(crate) use cooperative_round::{
+pub use connections::CampaignQuorum;
+pub use cooperative_round::{
     CooperativeRoundEvent, CooperativeRoundOptions, CooperativeRoundState, CooperativeRoundStep,
 };
-pub(crate) use stage_result::{CampaignResult, StageHandoff, StageProgress};
+pub use network_map::NetworkMapChange;
+pub use stage_result::{CampaignResult, StageHandoff, StageProgress};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NetworkReturnContext {
+pub enum NetworkReturnContext {
     LanLobby,
     /// The WOL custom lobby `0x113` (Custom Match, mode 4).
     Wol,
@@ -54,29 +59,74 @@ pub(crate) enum NetworkReturnContext {
 /// The post-match disposition admitted with the match. The shell and lobby
 /// protocol consume or project it as the finished match returns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum NetworkRoomReturn {
+pub enum NetworkRoomReturn {
     #[default]
     Lobby,
-    LanHost,
+    LanHost {
+        /// The host ticked Dropships for the match, so its room comes back
+        /// with it ([`MatchSession::keep_network_dropships`]).
+        dropships: bool,
+        /// As [`Self::Wol`]'s, but never a voted one: a LAN vote starts the
+        /// next mission without a room.
+        campaign: Option<Box<CampaignResume>>,
+    },
     LanGuest {
         host: String,
         game_id: u64,
         until: Option<crate::util::time::Instant>,
     },
     Wol {
+        /// As [`Self::LanHost`]'s; never set for a guest, who opens the room
+        /// from their own settings if they become its host.
+        dropships: bool,
         cooperative: Option<CooperativeResume>,
-        campaign: Option<Box<crate::app::shell_network_setup::campaign_room::CampaignRoom>>,
+        campaign: Option<Box<CampaignResume>>,
     },
+}
+
+impl NetworkRoomReturn {
+    /// Whether this player's room comes back with Dropships on.
+    pub fn dropships(&self) -> bool {
+        matches!(
+            self,
+            Self::LanHost {
+                dropships: true,
+                ..
+            } | Self::Wol {
+                dropships: true,
+                ..
+            }
+        )
+    }
+
+    /// The start of `room`'s mission was called off, so the room this player
+    /// may host opens on it again. A LAN guest goes back to the host's.
+    fn retry_campaign(&mut self, room: CampaignRoom) {
+        if let Self::LanHost { campaign, .. } | Self::Wol { campaign, .. } = self {
+            *campaign = Some(Box::new(CampaignResume { room, voted: false }));
+        }
+    }
+}
+
+/// The campaign mission a room opens on after a match, with its difficulty
+/// and what the missions before it carried over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CampaignResume {
+    pub room: CampaignRoom,
+    /// The players voted for this mission, so their room starts it by itself.
+    /// One whose start was called off waits for the host: otherwise a game
+    /// that cannot load it would have the room start it again and again.
+    pub voted: bool,
 }
 
 /// The Cooperative stage selected by BC6's Continue for a kept WOL room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CooperativeResume {
-    pub(crate) mode_id: i32,
-    pub(crate) scenario: usize,
+pub struct CooperativeResume {
+    pub mode_id: i32,
+    pub scenario: usize,
 }
 
-pub(crate) enum LanRoomRejoin {
+pub enum LanRoomRejoin {
     Join(u64),
     Expired(String),
 }
@@ -84,7 +134,7 @@ pub(crate) enum LanRoomRejoin {
 impl NetworkReturnContext {
     /// The `GameMode` the main menu writes on entering this service:
     /// `0x0052DD7F` Network -> 3 (LAN), `0x0052DD61` Internet -> 4 (WOL).
-    pub(crate) const fn session_mode(self) -> SessionMode {
+    pub const fn session_mode(self) -> SessionMode {
         match self {
             Self::LanLobby => SessionMode::Lan,
             Self::Wol => SessionMode::Wol,
@@ -100,24 +150,13 @@ enum ModeHolder {
     World,
 }
 
-/// Also each row of the online options' `vacancies` (docs/lobby-protocol.md),
-/// whose lobby refuses any other value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum NetworkVacancy {
-    Open,
-    Closed,
-    #[serde(rename = "observer")]
-    OpenObserver,
-    ///5E8EA0's AC11B0: a roster name whose type3 node has not arrived.
-    Waiting,
-}
+
 
 /// What the host's Teams box gives a seated row in a VERA room
 /// ([`MatchSession::set_network_seat_picks`]): Team Starts' start or Team
 /// Colors' colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SeatPick {
+pub enum SeatPick {
     Start(crate::skirmish_launch::LaunchStartPosition),
     Color(u8),
 }
@@ -125,7 +164,7 @@ pub(crate) enum SeatPick {
 /// A received5E8EA0 row binding. Human indices refer to the already-admitted
 /// source vector; a display packet never creates a participant or endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NetworkRosterEntry {
+pub enum NetworkRosterEntry {
     Human(usize),
     Vacancy(NetworkVacancy),
     Ai(crate::skirmish_launch::AiDifficulty),
@@ -136,7 +175,7 @@ pub(crate) enum NetworkRosterEntry {
 /// these words, independently of the visible human or vacant-row controls.
 /// A LAN host's full options carry every row's words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct NetworkAiOptions {
+pub struct NetworkAiOptions {
     pub difficulty: i32,
     pub country: i32,
     pub color: i32,
@@ -147,9 +186,9 @@ pub(crate) struct NetworkAiOptions {
 impl NetworkAiOptions {
     /// An active row's words, as gamemd's options string (`0x005DBB60`)
     /// writes them.
-    pub(crate) fn of(ai: &crate::skirmish_launch::SkirmishAiSlot) -> Self {
+    pub fn of(ai: &crate::skirmish_launch::SkirmishAiSlot) -> Self {
         Self {
-            difficulty: ai.difficulty.as_i32(),
+            difficulty: ai.difficulty.seat_code(),
             country: ai.country_shell_value(),
             color: ai.color_shell_value(),
             start: ai.start_position.shell_value(),
@@ -160,7 +199,7 @@ impl NetworkAiOptions {
     /// Fresh BC: BSS difficulty0, cleared country/color, and5DEC98..BD's
     /// explicit -2 start/team fills. Later row transitions retain their own
     /// -1 clears and5EE510's final team write instead of recreating this state.
-    pub(crate) const INITIAL_INACTIVE: Self = Self {
+    pub const INITIAL_INACTIVE: Self = Self {
         difficulty: 0,
         country: -1,
         color: -1,
@@ -178,7 +217,7 @@ impl NetworkAiOptions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NetworkRowKind {
+pub enum NetworkRowKind {
     Open,
     Closed,
     OpenObserver,
@@ -189,59 +228,12 @@ pub(crate) enum NetworkRowKind {
 /// republishes the slot names (`0x0077DB90`) and the advertisement
 /// (`0x0078F000`), and the options (`0x005E32D0`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PeerChoicesChange {
+pub struct PeerChoicesChange {
     pub roster: bool,
     pub options: bool,
 }
 
-/// Decoded full-options fields5E4F97..5E513F. Filename remains solely in
-/// the launch; player_capacity is rawA8BB0C, not effective831700 row capacity.
-/// Online it is the options' `map_metadata` (docs/lobby-protocol.md), whose
-/// lobby refuses any other key.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct NetworkMapMetadata {
-    pub display_name: String,
-    pub player_capacity: i32,
-    pub official: bool,
-    pub byte_length: i32,
-    pub digest: String,
-    /// Exact physical bytes for VERA online agreement and map transfer. Native
-    /// [Digest] text above remains a separate compatibility field.
-    pub source_sha256: String,
-    pub effective_digest: String,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NetworkMapAdmission {
-    Unavailable,
-    Present,
-    NeedsTransfer,
-}
-impl NetworkMapAdmission {
-    pub const fn status(self) -> u8 {
-        match self {
-            Self::Unavailable => 0,
-            Self::Present => 1,
-            Self::NeedsTransfer => 2,
-        }
-    }
-    pub const fn accept_eligible(self) -> bool {
-        !matches!(self, Self::Unavailable)
-    }
-}
-impl NetworkMapMetadata {
-    ///5E5500..5844: custom missing maps permit Accept and request transfer;
-    /// RandMap.Sed bypasses physical availability.
-    pub fn admission(&self, file: &str, local_present: bool) -> NetworkMapAdmission {
-        if local_present || file.eq_ignore_ascii_case(crate::map::skirmish_scenarios::RANDMAP_SED) {
-            NetworkMapAdmission::Present
-        } else if self.official {
-            NetworkMapAdmission::Unavailable
-        } else {
-            NetworkMapAdmission::NeedsTransfer
-        }
-    }
-}
 
 /// Independent native node+77 readiness and node+7F map admission. These
 /// flags belong to the accepted roster's indices, never to display names.
@@ -258,7 +250,7 @@ struct ParticipantAdmission {
 /// sender, setup seat, or House index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ConnectionWatcher {
-    endpoint: SocketAddrV4,
+    endpoint: SocketAddr,
     local: bool,
 }
 
@@ -309,12 +301,18 @@ enum NetworkPhase {
         join_queue: bool,
         /// A kept WOL co-op room is seating the same partner again.
         cooperative_rematch_seat: bool,
+        /// VERA's online host: what its last start drew for the Random picks
+        /// ([`MatchSession::undo_wol_start`]).
+        start_draw: Option<Box<start::StartDraw>>,
     },
     Frozen {
         startup: Arc<crate::app::match_bootstrap::PreparedNetworkStartup>,
         connections: ConnectionRoster,
         room_return: NetworkRoomReturn,
         campaign_abort_pending: bool,
+        /// The match has run ([`MatchSession::note_match_begun`]). Until then
+        /// a return to the lobby means that its start was called off.
+        begun: bool,
     },
     CampaignResult {
         startup: Arc<crate::app::match_bootstrap::PreparedNetworkStartup>,
@@ -353,7 +351,7 @@ impl NetworkPhase {
 }
 /// A packet the battle or the co-op round asks the LAN service to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NetworkSendRequest {
+pub enum NetworkSendRequest {
     /// The kick proposal packet `0x1C` (0x0064AAE0) to every other node.
     ProposeKick { target_source: usize },
     /// The in-battle chat packet `0x0C` (`0x0055EDBF..0x0055F04E`) to these
@@ -361,6 +359,8 @@ pub(crate) enum NetworkSendRequest {
     Chat {
         recipients: Vec<usize>,
         text: String,
+        /// VERA's scope tag (`ChatScope`), which the chat box sorts by.
+        scope: crate::net::lan_messages::ingame::ChatScope,
     },
     /// The taunt packet `0x1D` (`0x00536350`) to these participants; `byte`
     /// is `(country << 4) | n` at packet `+0x30`.
@@ -387,9 +387,29 @@ pub(crate) enum NetworkSendRequest {
     CooperativeGo,
 }
 
+/// VERA: whether the player at this machine can come back to the online
+/// match it plays once they have left it. The computer plays their base until
+/// they do ([`crate::sim::stand_in`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WayBack {
+    /// They can't: leaving is for good.
+    #[default]
+    None,
+    /// The launcher that started this game offers it to them.
+    Offered,
+    /// Their game has told the match that they leave for now, and closes once
+    /// the match knows.
+    Leaving,
+    /// They left for now, and nothing gives up their place.
+    Kept,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NetworkSession {
-    campaign_room: Option<crate::app::shell_network_setup::campaign_room::CampaignRoom>,
+    official_ruleset: Option<crate::rules::room_inis::OfficialRuleset>,
+    room_inis: Option<crate::rules::room_inis::RoomIniManifest>,
+    verified_inis: Option<std::sync::Arc<crate::rules::room_inis::RoomIniPack>>,
+    campaign_room: Option<CampaignRoom>,
     /// The WOL game channel's kind (`0x0077D940`/`0x0077D970`), fixed for
     /// the setup it hosts.
     room: NetworkRoom,
@@ -403,7 +423,7 @@ struct NetworkSession {
     /// Node addresses belong to the accepted participants, not discovery UI
     /// rows. Native node+28 is carried into697B70's House/connection binding.
     /// The IPv4 LAN adaptation uses the actual global-envelope source endpoint.
-    endpoints: std::collections::BTreeMap<String, std::net::SocketAddrV4>,
+    endpoints: std::collections::BTreeMap<String, std::net::SocketAddr>,
     map_metadata: Option<NetworkMapMetadata>,
     /// Verified local content for the current advertised map. The lobby keeps
     /// the host's filename; only the frozen local load consumes this source.
@@ -413,6 +433,7 @@ struct NetworkSession {
     proposed_seed: Option<u32>,
     max_ahead_frames: Option<i32>,
     return_context: NetworkReturnContext,
+    way_back: WayBack,
     phase: NetworkPhase,
 }
 
@@ -426,7 +447,7 @@ struct NetworkSession {
 /// a match exactly as the native global does: the finished world keeps
 /// holding it until the shell writes it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MatchSession {
+pub struct MatchSession {
     mode: ModeHolder,
     offline_player_name: Option<String>,
     network: Option<NetworkSession>,
@@ -444,21 +465,29 @@ pub(crate) struct MatchSession {
     /// (`0x004C7F4F`) the event value. FF reads it at init and Resume;
     /// MaxAhead pacing is transport.
     latency_fudge: i32,
+    /// PregameSetup 0x005E74D4 writes process staging A8E960. Campaign map
+    /// reads and player saves change the live Scenario field independently.
+    staged_tiberium: crate::sim::scenario_session::TiberiumFlags,
     /// FF Resume's two event limiters (`0xA8EE40` latency, `0xA8EE30`
     /// speed): function statics that outlive every menu and match.
     pause_event_limiters: PauseEventLimiters,
+    /// Number of matches finished this session — the score screen's `Game: n`.
+    /// gamemd increments the same counter as it tears the scenario down.
+    finished_games: u32,
+    /// Process-lifetime monotonic identity source; zero is permanently reserved.
+    next_match_correlation: u64,
 }
 
 /// One native wall-clock countdown `{start, clock, duration}` in 16 ms
 /// buckets: `0x004F1B00` starts it, `0x004F1B20` reports the remainder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct WallBucketTimer {
+pub struct WallBucketTimer {
     start: Option<u32>,
     duration: u32,
 }
 
 impl WallBucketTimer {
-    pub(crate) fn start(now_bucket: u32, duration: u32) -> Self {
+    pub fn start(now_bucket: u32, duration: u32) -> Self {
         Self {
             start: Some(now_bucket),
             duration,
@@ -467,13 +496,13 @@ impl WallBucketTimer {
 
     /// Diagnostic projection of the actual countdown, including recovery
     /// restarts. The native expiry comparison remains in remaining().
-    pub(crate) fn deadline_bucket(self) -> Option<u32> {
+    pub fn deadline_bucket(self) -> Option<u32> {
         self.start.map(|start| start.wrapping_add(self.duration))
     }
 
     /// `0x004F1B20`: a never-started timer returns its duration; otherwise
     /// `duration - elapsed` while elapsed (wrapping) is below it, else 0.
-    pub(crate) fn remaining(self, now_bucket: u32) -> u32 {
+    pub fn remaining(self, now_bucket: u32) -> u32 {
         match self.start {
             None => self.duration,
             Some(start) => {
@@ -492,13 +521,13 @@ impl WallBucketTimer {
 /// callback's first WM_COMMAND (`0x004F1290..0x004F12D8`) as expired
 /// zero-duration timers; each accepted event restarts its own for 900.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct PauseEventLimiters {
-    pub(crate) latency: WallBucketTimer,
-    pub(crate) speed: WallBucketTimer,
+pub struct PauseEventLimiters {
+    pub latency: WallBucketTimer,
+    pub speed: WallBucketTimer,
 }
 
 impl PauseEventLimiters {
-    pub(crate) const COOLDOWN_BUCKETS: u32 = 900;
+    pub const COOLDOWN_BUCKETS: u32 = 900;
 }
 
 impl Default for MatchSession {
@@ -511,25 +540,53 @@ impl Default for MatchSession {
             multiplayer_settings_initialized: false,
             lobby_color_count: crate::skirmish_launch::HOUSE_COLOR_COUNT,
             latency_fudge: 0,
+            staged_tiberium: crate::sim::scenario_session::TiberiumFlags::COLD,
             pause_event_limiters: PauseEventLimiters::default(),
+            finished_games: 0,
+            next_match_correlation: 1,
         }
     }
 }
 
 impl MatchSession {
+    /// A match finished: count it for the score screen's `Game: n`.
+    pub fn finish_game(&mut self) {
+        self.finished_games = self.finished_games.saturating_add(1);
+    }
+
+    /// The score screen's `Game: n`: the matches finished this session.
+    pub fn finished_games(&self) -> u32 {
+        self.finished_games
+    }
+
+    /// The next match's process-lifetime identity
+    /// ([`crate::app::match_bootstrap::allocate_match_correlation`]).
+    pub fn next_match_correlation(
+        &mut self,
+    ) -> Result<
+        crate::app::match_bootstrap::MatchCorrelationId,
+        crate::app::match_bootstrap::MatchCorrelationError,
+    > {
+        crate::app::match_bootstrap::allocate_match_correlation(&mut self.next_match_correlation)
+    }
+
+    pub fn staged_tiberium(&self) -> crate::sim::scenario_session::TiberiumFlags {
+        self.staged_tiberium
+    }
+
     /// SessionClass__ReadMultiPlayerSettings 698161..6981DA consumes a Main
     /// RandomRanged(0,32768) before reading PortPool, even with an explicit
     /// PortPool key. Keep this shared stream effect at its process lifetime.
     /// Port allocation and firewall detection consume the resulting default
     /// only in transport services, outside the shell implementation.
-    pub(crate) fn set_lobby_colors(
+    pub fn set_lobby_colors(
         &mut self,
         colors: crate::rules::skirmish_colors::SkirmishColorMode,
     ) {
         self.lobby_color_count = colors.lobby_color_count();
     }
 
-    pub(crate) fn prepare_multiplayer_settings(&mut self, main: &crate::sim::rng::MainRngDraws) {
+    pub fn prepare_multiplayer_settings(&mut self, main: &crate::sim::rng::MainRngDraws) {
         if !self.multiplayer_settings_initialized {
             let _port_pool_default = 4096 + main.ranged(0, 32768);
             self.multiplayer_settings_initialized = true;
@@ -539,7 +596,7 @@ impl MatchSession {
     /// The shell's launch write: campaign (`0x0052E175`) or skirmish
     /// (`0x0052E10F`). An offline session has at most the local human and is
     /// its own host. A campaign has no participant table.
-    pub(crate) fn begin_offline(&mut self, mode: SessionMode, local_player_name: Option<String>) {
+    pub fn begin_offline(&mut self, mode: SessionMode, local_player_name: Option<String>) {
         debug_assert!(
             !mode.is_network(),
             "offline launch cannot start a network session"
@@ -550,7 +607,7 @@ impl MatchSession {
     /// A replay retains its recorded mode while the shell constructs a world.
     /// A recorded network mode admits no live participant table or connection;
     /// the installed world takes ownership through `hand_mode_to_world`.
-    pub(crate) fn begin_replay(&mut self, mode: SessionMode, local_player_name: String) {
+    pub fn begin_replay(&mut self, mode: SessionMode, local_player_name: String) {
         self.begin_local_loading(mode, Some(local_player_name));
     }
 
@@ -565,7 +622,7 @@ impl MatchSession {
     /// whose restored world now holds it. An existing service visit of that
     /// mode may retain its return context; loading never fabricates a new
     /// network connection or participant admission.
-    pub(crate) fn restore_from_save(&mut self, mode: SessionMode, local_player_name: Option<&str>) {
+    pub fn restore_from_save(&mut self, mode: SessionMode, local_player_name: Option<&str>) {
         if !mode.is_network() {
             self.begin_offline(mode, local_player_name.map(str::to_owned));
         } else {
@@ -580,17 +637,30 @@ impl MatchSession {
     }
 
     /// `GameMode` while the shell holds it; `None` while the installed world
-    /// does ([`super::state::MatchState::session_mode`] reads either).
-    pub(crate) fn shell_mode(&self) -> Option<SessionMode> {
+    /// does ([`Self::active_mode`] reads either).
+    pub fn shell_mode(&self) -> Option<SessionMode> {
         match self.mode {
             ModeHolder::Shell(mode) => Some(mode),
             ModeHolder::World => None,
         }
     }
 
+    /// The active `GameMode`, whether currently held by the shell or by the
+    /// installed simulation world.
+    pub fn active_mode(
+        &self,
+        world: Option<&crate::sim::scenario_session::ScenarioSession>,
+    ) -> SessionMode {
+        self.shell_mode().unwrap_or_else(|| {
+            world
+                .expect("only an installed world holds GameMode")
+                .game_mode()
+        })
+    }
+
     /// A fresh world built with the shell's `GameMode` takes it over at
     /// install.
-    pub(crate) fn hand_mode_to_world(&mut self, world_mode: SessionMode) {
+    pub fn hand_mode_to_world(&mut self, world_mode: SessionMode) {
         if let ModeHolder::Shell(mode) = self.mode {
             debug_assert_eq!(
                 mode, world_mode,
@@ -601,7 +671,7 @@ impl MatchSession {
     }
 
     /// A world dropped without a successor hands `GameMode` back.
-    pub(crate) fn retake_mode_from_world(&mut self, world_mode: SessionMode) {
+    pub fn retake_mode_from_world(&mut self, world_mode: SessionMode) {
         if self.mode == ModeHolder::World {
             self.mode = ModeHolder::Shell(world_mode);
         }
@@ -614,7 +684,7 @@ impl MatchSession {
     }
 
     /// The local participant's handle; `None` for launches without one.
-    pub(crate) fn local_player_name(&self) -> Option<&str> {
+    pub fn local_player_name(&self) -> Option<&str> {
         if let Some(launch) = self.network_setup() {
             Some(launch.local_player().name.as_str())
         } else {
@@ -622,8 +692,8 @@ impl MatchSession {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn participant_count(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn participant_count(&self) -> usize {
         self.network_setup()
             .map_or(usize::from(self.offline_player_name.is_some()), |launch| {
                 launch.humans.len()
@@ -631,11 +701,14 @@ impl MatchSession {
     }
 
     /// Main menu writes GameMode3/4 before entering the service-dependent shell.
-    pub(crate) fn enter_network(&mut self, return_context: NetworkReturnContext) {
+    pub fn enter_network(&mut self, return_context: NetworkReturnContext) {
         self.mode = ModeHolder::Shell(return_context.session_mode());
         self.host = false;
         self.offline_player_name = None;
         self.network = Some(NetworkSession {
+            official_ruleset: None,
+            room_inis: None,
+            verified_inis: None,
             campaign_room: None,
             room: NetworkRoom::default(),
             wol_start: WolStartTerms::default(),
@@ -649,6 +722,7 @@ impl MatchSession {
             proposed_seed: None,
             max_ahead_frames: None,
             return_context,
+            way_back: WayBack::None,
             phase: NetworkPhase::lobby(),
         });
     }
@@ -656,7 +730,7 @@ impl MatchSession {
     /// Adopt a service-admitted setup. Native LAN own-node creation precedes
     /// remote-node events (5E00B0); UI requests alone do not create participants.
     /// With `several_observers` the rows past the native eight start Closed.
-    pub(crate) fn accept_network_setup(
+    pub fn accept_network_setup(
         &mut self,
         mut launch: SkirmishLaunchSession,
         host: bool,
@@ -681,6 +755,12 @@ impl MatchSession {
             .opponents
             .sort_by_key(|opponent| opponent.raw_slot_index);
         launch.use_live_house_rows();
+        // A Teams count this build does not offer leaves Teams Off, so the
+        // session never holds a count the room cannot seat.
+        launch.options.teams = launch
+            .options
+            .teams
+            .filter(|teams| crate::skirmish_launch::ROOM_TEAMS.contains(teams));
         let network = self.network.as_mut().expect("network mode owns a visit");
         anyhow::ensure!(
             !matches!(network.phase, NetworkPhase::Frozen { .. }),
@@ -706,6 +786,7 @@ impl MatchSession {
             people_limit: NETWORK_PLAYER_SLOT_COUNT as u8,
             join_queue: several_observers,
             cooperative_rematch_seat: false,
+            start_draw: None,
             launch,
             admission,
             vacancies: [NetworkVacancy::Open; NETWORK_PLAYER_SLOT_COUNT],
@@ -729,10 +810,10 @@ impl MatchSession {
     /// Bind the source of an admitted type3/type6 node. Discovery alone
     /// cannot create an endpoint for an unaccepted participant. Frozen starts
     /// retain the same identity/address binding until their cleanup.
-    pub(crate) fn bind_network_endpoint(
+    pub fn bind_network_endpoint(
         &mut self,
         name: &str,
-        endpoint: std::net::SocketAddrV4,
+        endpoint: std::net::SocketAddr,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.network_setup()
@@ -742,9 +823,9 @@ impl MatchSession {
         anyhow::ensure!(
             endpoint.port() != 0
                 && !endpoint.ip().is_unspecified()
-                && !endpoint.ip().is_broadcast()
+                && !matches!(endpoint.ip(), std::net::IpAddr::V4(ip) if ip.is_broadcast())
                 && !endpoint.ip().is_multicast(),
-            "participant endpoint is not a direct IPv4 address"
+            "participant endpoint is not a direct unicast address"
         );
         let network = self.network.as_mut().expect("admitted network participant");
         anyhow::ensure!(
@@ -762,14 +843,14 @@ impl MatchSession {
         Ok(())
     }
 
-    pub(crate) fn network_endpoint(&self, source_index: usize) -> Option<std::net::SocketAddrV4> {
+    pub fn network_endpoint(&self, source_index: usize) -> Option<std::net::SocketAddr> {
         let name = &self.network_setup()?.humans.get(source_index)?.name;
         self.network.as_ref()?.endpoints.get(name).copied()
     }
 
-    pub(crate) fn network_endpoint_source(
+    pub fn network_endpoint_source(
         &self,
-        endpoint: std::net::SocketAddrV4,
+        endpoint: std::net::SocketAddr,
     ) -> Option<usize> {
         self.network_setup()?
             .humans
@@ -785,14 +866,14 @@ impl MatchSession {
     /// (`shell_network_setup::agreement::local`): a campaign room always,
     /// else its launch says (`SkirmishLaunchSession::seats_computers`). Its
     /// load answers alike (`LoadingStartup::ai_file`).
-    pub(crate) fn network_seats_computers(&self) -> bool {
+    pub fn network_seats_computers(&self) -> bool {
         self.campaign_room().is_some()
             || self
                 .network_setup()
                 .is_none_or(SkirmishLaunchSession::seats_computers)
     }
 
-    pub(crate) fn network_setup(&self) -> Option<&SkirmishLaunchSession> {
+    pub fn network_setup(&self) -> Option<&SkirmishLaunchSession> {
         match &self.network.as_ref()?.phase {
             NetworkPhase::Lobby { .. } => None,
             NetworkPhase::Setup { launch, .. } => Some(launch),
@@ -807,8 +888,9 @@ impl MatchSession {
     /// agreement digests. A co-op campaign plays the original game's; a room
     /// plays its setup's `HostRules`: its host's, none in Quick Match
     /// (`live_service` drops what its host sends), each player's own in a
-    /// launcher's room. None before a setup; Err for a host's retired rules.
-    pub(crate) fn network_personal_rules(
+    /// launcher's room unless its `[Relay] Room` file gives its host's. None
+    /// before a setup; Err for a host's retired rules.
+    pub fn network_personal_rules(
         &self,
     ) -> Option<Result<crate::rules::personal_rules::PersonalRules, String>> {
         if self.campaign_room().is_some() {
@@ -817,7 +899,124 @@ impl MatchSession {
         Some(self.network_setup()?.options.host_rules.personal_rules())
     }
 
-    pub(crate) fn network_authored_start(
+    pub fn record_room_inis(
+        &self,
+    ) -> anyhow::Result<Option<crate::rules::room_inis::RecordedRoomRules>> {
+        let Some(pack) = self.verified_room_inis() else {
+            return Ok(None);
+        };
+        let mode = &self
+            .network_setup()
+            .ok_or_else(|| anyhow::anyhow!("no recorded room setup"))?
+            .mode
+            .override_file;
+        crate::rules::room_inis::RecordedRoomRules::capture(pack, mode, self.official_ruleset())
+            .map(Some)
+    }
+
+    pub fn apply_published_mode(
+        &mut self,
+        published: &crate::skirmish_launch::SkirmishLaunchMode,
+    ) -> anyhow::Result<()> {
+        let campaign = self.campaign_room().is_some();
+        let local = &mut self.editable_network_setup()?.mode;
+        if campaign {
+            // Authored online starts publish and freeze the stock Battle mode.
+            *local = published.clone();
+        } else if local.id == published.id {
+            local.apply_official_settings(published);
+        }
+        Ok(())
+    }
+
+    pub fn room_ini_inputs(&self) -> crate::app::process_assets::RoomIniInputs<'_> {
+        crate::app::process_assets::RoomIniInputs {
+            mode: self
+                .network_setup()
+                .map(|setup| setup.mode.override_file.as_str()),
+            manifest: self.room_inis(),
+            official: self.official_ruleset(),
+            verified: self.verified_room_inis().map(|pack| pack.as_ref()),
+            computers: self.network_seats_computers(),
+        }
+    }
+
+    pub fn official_ruleset(&self) -> Option<&crate::rules::room_inis::OfficialRuleset> {
+        self.network.as_ref()?.official_ruleset.as_ref()
+    }
+
+    pub fn select_official_ruleset(
+        &mut self,
+        pin: crate::rules::room_inis::OfficialRuleset,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.network_return_context() == Some(NetworkReturnContext::Wol),
+            "the lobby selects official online rules"
+        );
+        let setup = self
+            .network_setup()
+            .ok_or_else(|| anyhow::anyhow!("no online room"))?;
+        pin.validate(&setup.mode.override_file)?;
+        self.replace_room_manifest(Some(pin.manifest()))?;
+        self.network.as_mut().unwrap().official_ruleset = Some(pin);
+        Ok(())
+    }
+
+    pub fn select_lan_inis(
+        &mut self,
+        manifest: Option<crate::rules::room_inis::RoomIniManifest>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.network_return_context() == Some(NetworkReturnContext::LanLobby),
+            "only LAN rooms accept host gameplay INIs"
+        );
+        self.replace_room_manifest(manifest)
+    }
+
+    fn replace_room_manifest(
+        &mut self,
+        manifest: Option<crate::rules::room_inis::RoomIniManifest>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            manifest.as_ref().is_none_or(|m| m.valid()),
+            "invalid room rules manifest"
+        );
+        let network = self
+            .network
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("no room"))?;
+        network.official_ruleset = None;
+        if network.room_inis != manifest {
+            network.room_inis = manifest;
+            network.verified_inis = None;
+        }
+        Ok(())
+    }
+
+    pub fn room_inis(&self) -> Option<&crate::rules::room_inis::RoomIniManifest> {
+        self.network.as_ref()?.room_inis.as_ref()
+    }
+
+    pub fn verified_room_inis(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::rules::room_inis::RoomIniPack>> {
+        self.network.as_ref()?.verified_inis.as_ref()
+    }
+
+    pub fn accept_room_inis(
+        &mut self,
+        pack: std::sync::Arc<crate::rules::room_inis::RoomIniPack>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.room_inis() == Some(&pack.manifest),
+            "room rules changed before transfer completed"
+        );
+        pack.manifest.verify(&pack.bytes)?;
+        self.network.as_mut().unwrap().verified_inis = Some(pack);
+        Ok(())
+    }
+
+    pub fn network_authored_start(
         &self,
     ) -> Option<&crate::app::match_bootstrap::PreparedCampaignStart> {
         match &self.network.as_ref()?.phase {
@@ -842,7 +1041,7 @@ impl MatchSession {
     /// Native WOL creates the local node first (7A7627), which is a different
     /// order on each machine. Identity and admission stay owned here; neither
     /// an options packet nor a relay grant may add an unadmitted participant.
-    pub(crate) fn canonicalize_online_roster(&mut self, names: &[String]) -> anyhow::Result<()> {
+    pub fn canonicalize_online_roster(&mut self, names: &[String]) -> anyhow::Result<()> {
         let Some(NetworkSession {
             return_context: NetworkReturnContext::Wol,
             phase: NetworkPhase::Setup {
@@ -887,7 +1086,7 @@ impl MatchSession {
 
     /// Type3 roster admission appends a remote node. It does not reorder the
     /// accepted source vector or clear unrelated participant acknowledgements.
-    pub(crate) fn add_network_participant(
+    pub fn add_network_participant(
         &mut self,
         human: crate::skirmish_launch::SkirmishHumanSlot,
     ) -> anyhow::Result<usize> {
@@ -941,7 +1140,7 @@ impl MatchSession {
         Ok(index)
     }
 
-    pub(crate) fn remove_network_participant(&mut self, index: usize) -> anyhow::Result<()> {
+    pub fn remove_network_participant(&mut self, index: usize) -> anyhow::Result<()> {
         let Some(NetworkSession {
             phase: NetworkPhase::Setup {
                 launch, admission, ..
@@ -963,14 +1162,26 @@ impl MatchSession {
         if index < launch.local_player_index {
             launch.local_player_index -= 1;
         }
+        // A controller can occupy a Closed extra row, then keep it
+        // when a larger map makes it a player seat. A normal departure
+        // frees that seat. Kicks already detached their row and must
+        // leave the host's new choice alone.
+        if self.host
+            && self.network_several_observers()
+            && let Some(row) = removed.raw_slot_index
+            && row < self.network_player_row_limit()
+            && self.network_vacancy(row) == Some(NetworkVacancy::Closed)
+        {
+            self.set_network_row_kind(row, NetworkRowKind::Open)?;
+        }
         self.keep_spectator_row()
     }
 
-    pub(crate) fn network_return_context(&self) -> Option<NetworkReturnContext> {
+    pub fn network_return_context(&self) -> Option<NetworkReturnContext> {
         self.network.as_ref().map(|network| network.return_context)
     }
 
-    pub(crate) fn leave_network(&mut self) {
+    pub fn leave_network(&mut self) {
         self.network = None;
         self.mode = ModeHolder::Shell(SessionMode::Campaign);
         self.host = false;
@@ -979,7 +1190,7 @@ impl MatchSession {
 
     /// Whether this client owns the match setup: it reads the seed and fixes
     /// the participant list. Every offline session is its own host.
-    pub(crate) fn host(&self) -> bool {
+    pub fn host(&self) -> bool {
         self.host
     }
 }
@@ -989,26 +1200,13 @@ impl MatchSession {
 /// clan name lists `[0xB77A04]`/`[0xB76568]`; `quick_coop` is the WOL mode
 /// `[0xA8B244] == 2`, which scenario load reads at `0x0068755E`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct WolStartTerms {
-    pub(crate) tournament: i32,
-    pub(crate) squad_lists: [Vec<String>; 2],
-    pub(crate) quick_coop: bool,
+pub struct WolStartTerms {
+    pub tournament: i32,
+    pub squad_lists: [Vec<String>; 2],
+    pub quick_coop: bool,
 }
 
-/// A WOL game channel's kind from its record: tournament `+0x14` and the
-/// clan bit `+0x20 & 0x100` of the current channel `[0xB76B10]`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct NetworkRoom {
-    pub(crate) tournament: bool,
-    pub(crate) clan: bool,
-}
 
-impl NetworkRoom {
-    /// `0x0077D940`: a tournament or clan room (GameMode 4 only).
-    pub(crate) const fn tournament_or_clan(self) -> bool {
-        self.tournament || self.clan
-    }
-}
 
 /// `0x005E6440` (and its inline copies): LAN 8; WOL 6, or 2 in a
 /// tournament room that is not a clan room.
@@ -1092,7 +1290,7 @@ fn mode_default_team(mode: &crate::skirmish_launch::SkirmishLaunchMode) -> Launc
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum PeerChoicePolicy<'a> {
+pub enum PeerChoicePolicy<'a> {
     Lan,
     /// `teams`: a VERA room's Teams count while it is set
     /// ([`MatchSession::network_teams`]); without it, gamemd's A to D.
@@ -1105,7 +1303,7 @@ pub(crate) enum PeerChoicePolicy<'a> {
 /// Shared69B600/5E9720 collision checks; caller selects the native country/team policy.
 /// A Quick Match host seats the matchbot's guest through it too.
 /// `listed_colors` is how many colours the lobby lists.
-pub(crate) fn apply_peer_choices(
+pub fn apply_peer_choices(
     launch: &mut SkirmishLaunchSession,
     inactive_ai_options: &[NetworkAiOptions; NETWORK_PLAYER_SLOT_COUNT],
     index: usize,
@@ -1253,7 +1451,9 @@ fn native_network_row_defaults(
         color_index: 0,
         color_random: true,
         start_position: crate::skirmish_launch::LaunchStartPosition::Auto,
-        team: if ai && mode.allies_allowed {
+        // RA2 Mode's computers start on no team, as in its skirmish shell
+        // (`inactive_ai_team_default`): game.exe's lobbies have no teams.
+        team: if ai && mode.allies_allowed && !crate::util::ra2_launch::enabled() {
             crate::skirmish_launch::LaunchTeam::Team(3)
         } else if !ai && mode.must_ally {
             crate::skirmish_launch::LaunchTeam::Team(0)
@@ -1369,6 +1569,25 @@ fn admit_network_start_roster(launch: &SkirmishLaunchSession) -> anyhow::Result<
         "network start requires an exact map selection"
     );
     Ok(())
+}
+
+/// Resolve the display name for the network setup's selected scenario,
+/// preferring accepted host metadata before falling back to the local catalog.
+pub fn map_display_name<'a>(
+    scenario_catalog: &'a crate::app::scenario_catalog::ScenarioCatalog,
+    session: &'a MatchSession,
+) -> Option<&'a str> {
+    let file = session.network_setup()?.selected_map_file.as_deref()?;
+    session
+        .network_map_metadata()
+        .map(|metadata| metadata.display_name.as_str())
+        .or_else(|| {
+            scenario_catalog
+                .shell_maps()
+                .iter()
+                .find(|map| map.file_name.eq_ignore_ascii_case(file))
+                .map(|map| map.display_name.as_str())
+        })
 }
 
 #[cfg(all(test, tests_app_match))]

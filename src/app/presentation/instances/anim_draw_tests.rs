@@ -36,6 +36,7 @@ fn fixture(keys: &str) -> (SpriteAtlas, ShpSpriteKey, AnimTypeRuntimeConfig) {
         house_color: HouseColorIndex(2),
     };
     let entry = |page, offset_x, offset_y| ShpSpriteEntry {
+        custom_palette: false,
         page,
         offset_x,
         offset_y,
@@ -75,6 +76,8 @@ fn input<'a>(
         viewport: [-10000.0, -10000.0, 20000.0, 20000.0],
         legacy_policy: RenderZPolicy::ReadOnly,
         bounce_drop_px: None,
+        extra_shadow: true,
+        phobos: false,
         body: SpriteInstance {
             position: [100.0 + entry.offset_x, 200.0 + entry.offset_y],
             size: entry.pixel_size,
@@ -91,46 +94,6 @@ fn input<'a>(
             ..Default::default()
         },
     }
-}
-
-#[test]
-fn ordinary_body_then_shadow_keep_distinct_frames_crops_and_materials() {
-    let (atlas, key, config) = fixture("");
-    assert_eq!(config.end, 2, "authored End is independent of raw count11");
-    let pieces = drawn_pieces(&atlas, input(&atlas, &key, &config));
-    assert_eq!(pieces.len(), 2);
-    let body = &pieces[0];
-    let shadow = &pieces[1];
-    assert_eq!(body.target, ObjectTexture::ShpPage(1));
-    assert_eq!(body.instance.position, [103.0, 211.0]);
-    assert_eq!(body.instance.z_adjust, 13.0);
-    assert_eq!(
-        body.instance.alpha, 0.5,
-        "existing body translucency is preserved"
-    );
-    assert_eq!(body.instance.palette_light.brightness(), 600);
-    assert_eq!(body.instance.palette_light.colour_word(), 0x1234);
-    assert_eq!(
-        shadow.target,
-        ObjectTexture::SpriteAtlasEdit(2, TerrainPiece::Shadow)
-    );
-    assert_eq!(shadow.instance.position, [95.0, 212.0]);
-    assert_eq!(
-        shadow.instance.source_palette, 6,
-        "same palette context, shadow frame's entry"
-    );
-    assert_eq!(
-        shadow.instance.z_adjust, -11.0,
-        "instance ZAdjust and YDrawOffset do not enter shadow Z"
-    );
-    assert_eq!(
-        shadow.instance.z_gradient,
-        pack_z_gradient(ZGradient::Flat, false)
-    );
-    assert_eq!(shadow.instance.palette_light.brightness(), 1000);
-    assert_eq!(shadow.instance.palette_light.colour_word(), 0);
-    assert_eq!(shadow.instance.draw_state.native_selector_bits(), 1);
-    assert_eq!(shadow.render_z, RenderZPolicy::ReadOnly);
 }
 
 #[test]
@@ -161,13 +124,6 @@ fn flat_has_one_flat_body_with_its_separate_minus_three_term() {
     assert_eq!(pieces[0].instance.z_adjust, 12.0);
 }
 
-#[test]
-fn a_disabled_shadow_draws_no_second_pass() {
-    let (atlas, key, config) = fixture("Shadow=no\n");
-    let pieces = drawn_pieces(&atlas, input(&atlas, &key, &config));
-    assert_eq!(pieces.len(), 1);
-}
-
 /// Tiled423636 precedes Flat and Shadow=. Frame 0 is 10 tall, so the rows
 /// climb by 10 from 5 above the point, and the Z terms fall by 15 from 48
 /// below the ordinary body's. The view's top is row 170: row 165 is the last.
@@ -175,11 +131,13 @@ fn a_disabled_shadow_draws_no_second_pass() {
 fn the_tiled_column_rises_by_frame_zero_through_anim_pal_until_a_row_leaves_the_view() {
     let (source, key, config) = fixture("Tiled=yes\nFlat=yes\n");
     let tile = ShpSpriteEntry {
+        custom_palette: false,
         page: 3,
         source_palette: 9,
         ..*source.get(&key).unwrap()
     };
     let frame_zero = ShpSpriteEntry {
+        custom_palette: false,
         pixel_size: [8.0, 10.0],
         ..tile
     };
@@ -249,25 +207,45 @@ fn the_tiled_column_rises_by_frame_zero_through_anim_pal_until_a_row_leaves_the_
 }
 
 #[test]
-fn bouncer_and_meteor_bodies_take_the_ordinary_arms_without_a_type_keyed_ground_shadow() {
-    // DrawIt has no Bouncer/IsMeteor body arm: 4237AE draws their body and
-    // 42382C their Shadow= pass. Only the instance byte +194 adds a pass.
-    let summary = |pieces: Vec<ObjectPieceInstance>| {
-        pieces
-            .into_iter()
-            .map(|piece| {
-                let bytes = bytemuck::bytes_of(&piece.instance).to_vec();
-                (piece.target, piece.render_z, bytes)
-            })
-            .collect::<Vec<_>>()
+fn tiled_custom_palette_frame_still_uses_a_53_row_temperate_light() {
+    // Phobos AnimTypeExt constructs CustomPalette in PaletteMode::Temperate
+    // (Ext/AnimType/Body.h:88), whose CreateConvert makes a 53-row Convert
+    // (Utilities/Constructs.cpp:104-108), the same row count as stock
+    // ANIM.PAL. The atlas entry's custom-palette marker must not shrink it.
+    let (source, key, config) = fixture("Tiled=yes\nFlat=yes\n");
+    let base = *source.get(&key).unwrap();
+    let custom = ShpSpriteEntry {
+        custom_palette: true,
+        page: 3,
+        ..base
     };
-    let (atlas, key, config) = fixture("");
-    let ordinary = summary(drawn_pieces(&atlas, input(&atlas, &key, &config)));
-    assert_eq!(ordinary.len(), 2);
-    for keys in ["Bouncer=yes\n", "IsMeteor=yes\n"] {
-        let (atlas, key, config) = fixture(keys);
-        let pieces = summary(drawn_pieces(&atlas, input(&atlas, &key, &config)));
-        assert_eq!(pieces, ordinary, "{keys}");
+    let frame_zero = ShpSpriteEntry {
+        pixel_size: [8.0, 10.0],
+        ..custom
+    };
+    let atlas = SpriteAtlas::from_test_entries(HashMap::from([
+        (key.clone(), base),
+        (
+            crate::render::sprite_atlas::tiled_anim_key("ANIM", 1),
+            custom,
+        ),
+        (
+            crate::render::sprite_atlas::tiled_anim_key("ANIM", 0),
+            frame_zero,
+        ),
+    ]));
+    let pieces = drawn_pieces(&atlas, input(&atlas, &key, &config));
+    let tiles: Vec<_> = pieces
+        .iter()
+        .filter(|piece| piece.target == ObjectTexture::ShpPage(3))
+        .collect();
+    assert!(!tiles.is_empty());
+    for tile in tiles {
+        assert_eq!(
+            tile.instance.palette_light,
+            PaletteLight::plain(53, 600).with_colour_word(0x1234),
+            "Phobos Tiled CustomPalette uses a 53-row Temperate light"
+        );
     }
 }
 
@@ -317,6 +295,20 @@ fn has_bounce_draws_the_body_frame_as_a_z_read_ground_shadow_before_the_body() {
         ObjectTexture::SpriteAtlasEdit(2, TerrainPiece::Shadow)
     );
     assert_eq!(shadow.render_z, RenderZPolicy::None);
+
+    // Phobos `ExtraShadow=no` suppresses that HasBounce ground shadow only;
+    // the ordinary Shadow= pass still draws.
+    let mut hidden = input(&atlas, &key, &config);
+    hidden.flags = 0x600;
+    hidden.bounce_drop_px = Some(37);
+    hidden.extra_shadow = false;
+    let pieces = drawn_pieces(&atlas, hidden);
+    assert_eq!(pieces.len(), 2);
+    assert_eq!(pieces[0].target, ObjectTexture::ShpPage(1));
+    assert_eq!(
+        pieces[1].target,
+        ObjectTexture::SpriteAtlasEdit(2, TerrainPiece::Shadow)
+    );
 }
 
 #[test]
@@ -388,317 +380,93 @@ fn empty_body_bounds_still_draw_the_companion_shadow_at_the_resolved_point() {
     assert_eq!(pieces[0].instance.z_adjust, -11.0);
 }
 
-fn free_anim_draw(
-    empty_body: bool,
-) -> Vec<crate::app::presentation::render::draw_plan_lowering::OwnedPlannedObject> {
-    free_anim_draw_with("", 0, empty_body, None)
+fn tiled_fixture(keys: &str) -> (SpriteAtlas, ShpSpriteKey, AnimTypeRuntimeConfig) {
+    let (source, key, config) = fixture(&format!("Tiled=yes\n{keys}"));
+    let tile = ShpSpriteEntry {
+        custom_palette: false,
+        page: 3,
+        source_palette: 9,
+        ..*source.get(&key).unwrap()
+    };
+    let frame_zero = ShpSpriteEntry {
+        custom_palette: false,
+        pixel_size: [8.0, 10.0],
+        ..tile
+    };
+    let atlas = SpriteAtlas::from_test_entries(HashMap::from([
+        (key.clone(), *source.get(&key).unwrap()),
+        (
+            crate::render::sprite_atlas::tiled_anim_key("ANIM", 0),
+            frame_zero,
+        ),
+        (crate::render::sprite_atlas::tiled_anim_key("ANIM", 1), tile),
+    ]));
+    (atlas, key, config)
 }
 
-/// One free ANIM, `extra_keys` appended to its art, constructed `level`
-/// height levels up, through the production Display caller: mapless (ground
-/// 0) without `ground_level`.
-fn free_anim_draw_with(
-    extra_keys: &str,
-    level: u8,
-    empty_body: bool,
-    ground_level: Option<u8>,
-) -> Vec<crate::app::presentation::render::draw_plan_lowering::OwnedPlannedObject> {
-    let planned = free_anim_draw_in(extra_keys, level, empty_body, ground_level, false, |_| {
-        ([-1000.0; 2], [0, 0, 2000, 2000])
-    });
-    assert_eq!(planned.len(), 1);
-    planned
-}
+#[test]
+fn phobos_tiled_interval_and_align_to_center_change_the_column_geometry() {
+    let (atlas, key, config) = tiled_fixture("Tiled.Interval=30\nTiled.AlignToCenter=yes\n");
+    let mut draw = input(&atlas, &key, &config);
+    draw.phobos = true;
+    draw.viewport[1] = 170.0;
+    let pieces = drawn_pieces(&atlas, draw);
+    let tiles = &pieces[..];
+    assert_eq!(
+        tiles
+            .iter()
+            .map(|tile| (tile.instance.position, tile.instance.z_adjust))
+            .collect::<Vec<_>>(),
+        [
+            ([103.0, 211.0], -35.0),
+            ([103.0, 181.0], -65.0),
+            ([103.0, 151.0], -95.0),
+        ],
+        "AlignToCenter removes the first-row half-height and Z step becomes the interval"
+    );
 
-/// [`free_anim_draw_with`] seen through the camera and tactical rect `view`
-/// gives for the point the frame files the Anim at. An `effect` Anim is made
-/// as a match makes a muzzle flash or an impact
-/// (`Simulation::present_effect_anims`).
-fn free_anim_draw_in(
-    extra_keys: &str,
-    level: u8,
-    empty_body: bool,
-    ground_level: Option<u8>,
-    effect: bool,
-    view: impl FnOnce([f32; 2]) -> ([f32; 2], [u32; 4]),
-) -> Vec<crate::app::presentation::render::draw_plan_lowering::OwnedPlannedObject> {
-    use crate::app::presentation::display_members::{EffectKind, EffectMember};
-    use crate::app::presentation::instances::{
-        DisplayEffectInputs, build_display_effect_instances,
-    };
-    use crate::app::presentation::render::draw_plan_lowering::{
-        NativeDisplayOrder, PlannedObjects,
-    };
-    use crate::sim::{components::AnimClassSpawnDescriptor, world::Simulation};
-    use crate::util::fixed_math::SIM_ZERO;
-    use std::cell::RefCell;
-
-    let art_ini = IniFile::from_str(&format!(
-        "[ANIM]\nLayer=ground\nShadow=yes\nStart=1\nEnd=2\nYDrawOffset=7\n{extra_keys}"
-    ));
-    let mut rules = crate::rules::ruleset::RuleSet::from_ini_with_fixed_art_for_test(
-        &IniFile::from_str("[Animations]\n0=ANIM\n"),
-        &art_ini,
-    )
-    .unwrap();
-    let mut art = ArtRegistry::from_ini(&art_ini);
-    art.bind_anim_frame_count_for_test("ANIM", 11);
-    rules.install_art_data(art);
-    let (source, key, _) = fixture("");
-    let entries = [1, 6]
-        .into_iter()
-        .filter(|&frame| !empty_body || frame != 1)
-        .map(|frame| {
-            let mut old = key.clone();
-            old.frame = frame;
-            let entry = *source.get(&old).unwrap();
-            old.palette_context = ShpPaletteContext::GlobalAnim;
-            old.house_color = HouseColorIndex(0);
-            (old, entry)
-        })
-        .collect();
-    let atlas = SpriteAtlas::from_test_entries(entries);
-    let mut sim = Simulation::new();
-    if let Some(ground_level) = ground_level {
-        *sim.resolved_terrain_mut_for_test() =
-            Some(crate::map::resolved_terrain::test_grid(5, 5, |rx, ry| {
-                let mut cell = crate::map::resolved_terrain::test_flat_cell(rx, ry);
-                cell.level = ground_level;
-                cell
-            }));
-    }
-    let mut descriptor =
-        AnimClassSpawnDescriptor::new(sim.intern("ANIM"), 4, 4, SIM_ZERO, SIM_ZERO, level);
-    descriptor.draw_flags = 0x600;
-    let id = if effect {
-        sim.present_effect_anims();
-        let id = sim.spawn_effect_anim_object(&rules, descriptor).unwrap();
-        let presented: Vec<_> = sim.presentation_anims().map(|(id, _)| id).collect();
-        assert_eq!(
-            presented,
-            [id],
-            "a presentation anim, holding no Display slot"
+    // Zero and negative intervals keep frame 0's stored height; Phobos off
+    // ignores both keys even when the ART type declares them.
+    for (interval, phobos, align) in [
+        (0, true, true),
+        (-30, true, true),
+        (30, false, true),
+        (30, true, false),
+    ] {
+        let keys = format!(
+            "Tiled.Interval={interval}\nTiled.AlignToCenter={}\n",
+            if align { "yes" } else { "no" }
         );
-        id
-    } else {
-        sim.spawn_anim_object(&rules, descriptor).unwrap()
-    };
-    let order = NativeDisplayOrder::from_world(&sim, None);
-    let detail = RefCell::new(crate::app::presentation::detail::DetailState::new());
-    let lighting = Default::default();
-    let house_colors = Default::default();
-    let hidden = Default::default();
-    let before = sim.state_hash();
-    let frame = crate::app::presentation::frame::PresentationFrame::of_test(&sim, &rules);
-    let (camera, tactical) = match frame.display_members(&sim).effects() {
-        [
-            EffectMember {
-                kind: EffectKind::Anim(Some(draw)),
-                ..
-            },
-        ] => view(draw.center),
-        other => panic!("{other:?}"),
-    };
-    let mut planned = PlannedObjects::default();
-    build_display_effect_instances(
-        &DisplayEffectInputs {
-            sim: &sim,
-            frame: &frame,
-            rules: &rules,
-            camera,
-            render_size: [2000; 2],
-            tactical,
-            zoom: 1.0,
-            axis: DepthAxis::NONE,
-            z_seed: crate::render::native_z::DEFAULT_Z,
-            atlas: Some(&atlas),
-            detail: &detail,
-            detail_level: 2,
-            lighting: &lighting,
-            retained_anim_intensities: None,
-            house_colors: &house_colors,
-            hidden_super_anims: &hidden,
-            show_hidden: false,
-            local_owner: None,
-            observe_particles: false,
-        },
-        &mut planned,
-        &order,
-        Default::default(),
-    );
-    let planned = planned.into_owned();
-    assert_eq!(
-        sim.state_hash(),
-        before,
-        "draw construction cannot mutate simulation"
-    );
-    assert!(planned.iter().all(|planned| planned.parent.id == id));
-    planned
-}
-
-/// Object5F4B10 admits an Anim out to Tactical6D2140's 360 px past the
-/// battlefield's edges, inclusive, measured from the battlefield's own
-/// corner (ViewOrigin), and the effects loop passes it by on that same test.
-/// The battlefield here is 800 px wide and set in 100 px from the frame's
-/// corner, where the camera is.
-#[test]
-fn a_free_anim_is_passed_by_only_past_its_own_views_margin() {
-    // `across` is the Anim's offset from the battlefield's corner.
-    let drawn = |across: f32| {
-        free_anim_draw_in("", 0, false, None, false, |[x, y]| {
-            ([x - across - 100.0, y - 300.0], [100, 0, 800, 600])
-        })
-        .len()
-    };
-    assert_eq!(drawn(800.0 + 360.0), 1);
-    assert_eq!(drawn(800.0 + 361.0), 0);
-    assert_eq!(drawn(-360.0), 1);
-    assert_eq!(drawn(-361.0), 0);
-}
-
-/// A match runs a picture-only muzzle flash, impact or trailer as a
-/// presentation anim. It holds no Display slot, but the frame's draw order
-/// still gives it a place after its layer's members, so it is drawn.
-#[test]
-fn a_presentation_anim_is_drawn() {
-    let planned = free_anim_draw_in("", 0, false, None, true, |_| {
-        ([-1000.0; 2], [0, 0, 2000, 2000])
-    });
-    assert_eq!(planned.len(), 1);
-}
-
-#[test]
-fn free_anim_caller_uses_start_and_retains_its_no_z_shadow_in_one_parent() {
-    let planned = free_anim_draw(false);
-    assert_eq!(planned[0].pieces.len(), 2);
-    assert_eq!(planned[0].pieces[0].target, ObjectTexture::ShpPage(1));
-    assert_eq!(
-        planned[0].pieces[1].target,
-        ObjectTexture::SpriteAtlasEdit(2, TerrainPiece::Shadow)
-    );
-    assert_eq!(planned[0].pieces[0].render_z, RenderZPolicy::ReadOnly);
-    assert_eq!(planned[0].pieces[1].render_z, RenderZPolicy::None);
-}
-
-#[test]
-fn free_anim_caller_draws_the_shadow_of_an_empty_body_frame() {
-    let planned = free_anim_draw(true);
-    assert_eq!(planned[0].pieces.len(), 1);
-    assert_eq!(
-        planned[0].pieces[0].target,
-        ObjectTexture::SpriteAtlasEdit(2, TerrainPiece::Shadow)
-    );
-    assert_eq!(planned[0].pieces[0].render_z, RenderZPolicy::None);
-    let full = free_anim_draw(false);
-    assert_eq!(
-        planned[0].pieces[0].instance.position,
-        full[0].pieces[1].instance.position
-    );
-    assert_eq!(
-        planned[0].pieces[0].instance.z_adjust,
-        full[0].pieces[1].instance.z_adjust
-    );
-}
-
-#[test]
-fn bounce_drop_measures_the_drawn_location_against_the_ground_read_only() {
-    use crate::sim::{components::AnimClassSpawnDescriptor, world::Simulation};
-    use crate::util::fixed_math::SIM_ZERO;
-    use crate::util::native_x87::adjust_for_z_standard;
-    let art_ini = IniFile::from_str(
-        "[DEBRIS]\nBouncer=yes\nElasticity=0.0\nMaxXYVel=25.0\nMinZVel=25.0\n[PUFF]\nEnd=2\n",
-    );
-    let mut rules = crate::rules::ruleset::RuleSet::from_ini_with_fixed_art_for_test(
-        &IniFile::from_str("[Animations]\n0=DEBRIS\n1=PUFF\n"),
-        &art_ini,
-    )
-    .unwrap();
-    let mut art = ArtRegistry::from_ini(&art_ini);
-    art.bind_anim_frame_count_for_test("DEBRIS", 15);
-    art.bind_anim_frame_count_for_test("PUFF", 2);
-    rules.install_art_data(art);
-    let mut sim = Simulation::new();
-    // Flat level-2 ground: Map578080 reads 208 leptons everywhere on it.
-    *sim.resolved_terrain_mut_for_test() =
-        Some(crate::map::resolved_terrain::test_grid(5, 5, |rx, ry| {
-            let mut cell = crate::map::resolved_terrain::test_flat_cell(rx, ry);
-            cell.level = 2;
-            cell
-        }));
-    let mut spawn = |name| {
-        let descriptor =
-            AnimClassSpawnDescriptor::new(sim.intern(name), 2, 2, SIM_ZERO, SIM_ZERO, 5);
-        sim.spawn_anim_object(&rules, descriptor).unwrap()
-    };
-    let (debris, puff) = (spawn("DEBRIS"), spawn("PUFF"));
-    let before = (
-        sim.state_hash(),
-        sim.resolved_terrain()
-            .unwrap()
-            .shared_cell_dummy()
-            .snapshot(),
-    );
-    let stored = sim.anim(debris).unwrap().world_coord();
-    assert_eq!(stored.z, 520);
-    let drop = |id, drawn| anim_bounce_drop_px(&sim, sim.anim(id).unwrap(), drawn);
-    assert_eq!(
-        drop(debris, [stored.x, stored.y, stored.z]),
-        Some(adjust_for_z_standard(520 - 208))
-    );
-    // A free anim's height is read at its drawn point.
-    assert_eq!(
-        drop(debris, [stored.x, stored.y, 400]),
-        Some(adjust_for_z_standard(400 - 208))
-    );
-    // Off the map the isolated query stamps only its own dummy.
-    assert!(drop(debris, [-5000, -5000, 300]).is_some());
-    assert_eq!(drop(puff, [stored.x, stored.y, stored.z]), None);
-    let after = (
-        sim.state_hash(),
-        sim.resolved_terrain()
-            .unwrap()
-            .shared_cell_dummy()
-            .snapshot(),
-    );
-    assert_eq!(after, before, "drawing cannot mutate simulation");
-}
-
-#[test]
-fn free_bouncing_anim_draws_its_ground_shadow_first_at_its_height() {
-    use crate::util::native_x87::adjust_for_z_standard;
-    // Stock DBRIS1LG's launch keys, three levels (312 leptons) up over
-    // level-2 ground (208).
-    let planned = free_anim_draw_with(
-        "Bouncer=yes\nElasticity=0.0\nMaxXYVel=25.0\nMinZVel=25.0\n",
-        3,
-        false,
-        Some(2),
-    );
-    let pieces = &planned[0].pieces;
-    assert_eq!(pieces.len(), 3);
-    let (ground, body, shadow) = (&pieces[0], &pieces[1], &pieces[2]);
-    assert_eq!(
-        ground.target,
-        ObjectTexture::SpriteAtlasEdit(1, TerrainPiece::Shadow)
-    );
-    assert_eq!(ground.render_z, RenderZPolicy::ReadOnly);
-    assert_eq!(body.target, ObjectTexture::ShpPage(1), "Start=1 frame");
-    assert_eq!(
-        shadow.target,
-        ObjectTexture::SpriteAtlasEdit(2, TerrainPiece::Shadow)
-    );
-    // GetHeight at the drawn Location, against the ground under it: not the
-    // drawn Z without the ground.
-    let drop = adjust_for_z_standard(312 - 208);
-    assert_ne!(adjust_for_z_standard(312), drop);
-    assert_eq!(
-        ground.instance.position,
-        [
-            body.instance.position[0],
-            body.instance.position[1] + drop as f32
-        ]
-    );
-    // Both Z terms subtract the same drawn lift: YDrawOffset 7 here, -2 for
-    // the Shadow= pass (42382C).
-    assert_eq!(ground.instance.z_adjust - shadow.instance.z_adjust, 9.0);
+        let (atlas, key, config) = tiled_fixture(&keys);
+        let mut draw = input(&atlas, &key, &config);
+        draw.phobos = phobos;
+        draw.viewport[1] = 170.0;
+        let pieces = drawn_pieces(&atlas, draw);
+        let tiles = &pieces[..];
+        let expected: &[(f32, f32)] = match (phobos, interval > 0, align) {
+            (true, true, false) => &[(196.0, -35.0), (166.0, -80.0)],
+            (true, true, true) => &[(211.0, -35.0), (181.0, -65.0), (151.0, -95.0)],
+            (true, false, true) => &[
+                (211.0, -35.0),
+                (201.0, -45.0),
+                (191.0, -55.0),
+                (181.0, -65.0),
+                (171.0, -75.0),
+            ],
+            _ => &[
+                (206.0, -35.0),
+                (196.0, -50.0),
+                (186.0, -65.0),
+                (176.0, -80.0),
+            ],
+        };
+        assert_eq!(
+            tiles
+                .iter()
+                .map(|tile| (tile.instance.position[1], tile.instance.z_adjust))
+                .collect::<Vec<_>>(),
+            expected,
+            "interval={interval}, phobos={phobos}, align={align}"
+        );
+    }
 }

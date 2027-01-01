@@ -1,35 +1,46 @@
-//! The LAN visit's physical service. Discovery records are projections; accepted
-//! participant addresses belong to MatchSession. One socket pair moves from
-//! this service to LiveCommandSession at the native697B70 connection boundary.
+//! The LAN visit's physical service (`Layer::Services`). Discovery records are
+//! projections; accepted participant addresses belong to `MatchSession`. One
+//! socket pair moves from this service to `LiveCommandSession` at the native
+//! 697B70 connection boundary.
 //!
-//! Retail LAN opens IPX at52E3D2..52E41F. This owner's IPv4 broadcast is an
+//! Retail LAN opens IPX at 52E3D2..52E41F. This owner's IPv4 broadcast is an
 //! explicit VERA transport adaptation; application messages remain the native
-//! 455-byte protocol from5DF9E0/5DFE00/5E00B0.
+//! 455-byte protocol from 5DF9E0/5DFE00/5E00B0.
+//!
+//! Frame-loop polling, shell-page dispatch, and UI-coupled orchestration live
+//! in `crate::app::lan_service_driver` (`Layer::Entry`).
 
-use crate::app::match_runtime::sim_host::SimWrite;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use super::AppState;
-use super::match_runtime::session::SessionMode;
+use crate::app::match_protocol::network_setup::NetworkSetupRequest;
+use crate::app::match_runtime::network_quality::{NetworkQualityReport, NetworkQualityStats};
+use crate::app::match_runtime::session::{
+    CampaignQuorum, MatchSession, SessionMode, WallBucketTimer,
+};
+use crate::app::match_runtime::sim_host::{SimHost, SimWrite};
+use crate::app::process_assets::ProcessAssets;
+use crate::app::shell_network_setup::agreement::MultiplayerAgreement;
 use crate::net::global::{GlobalDestination, GlobalMessage};
 use crate::net::lan_messages::{
     LanCompatibility, LanJoinRequest, LanMessage, LanMessageKind, LanNamedMessage, LanPayload,
     LanSessionProof, SessionScope,
 };
+use crate::net::live_commands::LiveCommandSession;
 use crate::net::reliable::{
     Delivery, LAN_PRODUCT_ID, LanConnectionConfig, LanConnections, RetryTiming,
 };
 use crate::net::udp::{DEFAULT_LAN_PORT, LanUdpTransport, UdpBindConfig};
-use crate::ui::lan_shell::LanSelectionChange;
+use crate::ui::lan_shell::{LanGameRow, LanPlayerRow, LanSelectionChange};
 
-// VERA IPv4 setup lease: 1800 native16-ms wall buckets (28.8s), allowing
-// more than21 missed83-bucket announcements. Native5DF9E0 owns the same
-// presence cadence;5E1410's nativeType5 probe is not an admitted-peer lease.
+// VERA IPv4 setup lease: 1800 native 16-ms wall buckets (28.8s), allowing
+// more than 21 missed 83-bucket announcements. Native 5DF9E0 owns the same
+// presence cadence; 5E1410's native Type5 probe is not an admitted-peer lease.
 const SETUP_PEER_LEASE: u32 = 1800;
 
 /// What one setup keepalive did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SetupKeepalive {
+pub enum SetupKeepalive {
     /// Not a renewal: another scope or sender, or a replayed sequence.
     Ignored,
     /// Renewed its sender's setup lease.
@@ -47,7 +58,7 @@ const LOBBY_RETRY_TIMING: RetryTiming = RetryTiming {
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DepartureReason {
+pub enum DepartureReason {
     Kicked,
     Back,
     CancelJoin { game_id: u64 },
@@ -55,15 +66,15 @@ enum DepartureReason {
 
 struct DepartureWait {
     reason: DepartureReason,
-    deadline: super::match_runtime::session::WallBucketTimer,
+    deadline: WallBucketTimer,
     receipt: bool,
     completed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct PeerAdmission {
-    join_nonce: [u8; 16],
-    admission_nonce: [u8; 16],
+pub struct PeerAdmission {
+    pub join_nonce: [u8; 16],
+    pub admission_nonce: [u8; 16],
 }
 
 /// Derived from the host's admitted Session snapshot. This names which
@@ -72,7 +83,7 @@ struct PeerAdmission {
 struct PeerAdmissionRecord {
     name: String,
     identity: PeerAdmission,
-    lease: Option<super::match_runtime::session::WallBucketTimer>,
+    lease: Option<WallBucketTimer>,
     heartbeat_sequence: Option<u32>,
 }
 
@@ -95,17 +106,17 @@ impl PeerAdmissionRecord {
 
 #[derive(Clone)]
 struct PendingAdmission {
-    endpoint: SocketAddrV4,
+    endpoint: SocketAddr,
     request: LanMessage,
     /// `request`'s join fields, read when it arrived.
     fields: LanJoinRequest,
     identity: PeerAdmission,
-    deadline: super::match_runtime::session::WallBucketTimer,
+    deadline: WallBucketTimer,
 }
 
 #[derive(Debug, Clone)]
 struct DiscoveryRecord {
-    endpoint: SocketAddrV4,
+    endpoint: SocketAddr,
     name: String,
     open: bool,
     last_seen: u32,
@@ -113,7 +124,7 @@ struct DiscoveryRecord {
 
 #[derive(Debug, Clone)]
 struct ObservedParticipant {
-    endpoint: SocketAddrV4,
+    endpoint: SocketAddr,
     message: LanMessage,
     last_seen: u32,
 }
@@ -137,29 +148,49 @@ const MAX_LAN_GAMES_PER_ADDRESS: usize = 4;
 const MAX_LAN_PARTICIPANTS_PER_ADDRESS: usize = 8;
 
 /// How long a player the host kicks from VERA's room is kept out of it.
-const KICK_KEEP_OUT_BUCKETS: u32 = super::match_runtime::frame_pacer::frame_bucket(5 * 60 * 1000);
+const KICK_KEEP_OUT_BUCKETS: u32 =
+    crate::app::match_runtime::frame_pacer::frame_bucket(5 * 60 * 1000);
 
 /// A player the host kicked from VERA's room: joins from that address or
 /// name are refused until the wall bucket `until`.
 struct KeptOut {
-    address: Ipv4Addr,
+    address: SocketAddr,
     name: String,
     until: u32,
 }
 
-pub(crate) struct LanService {
+/// Why [`open_service`] could not open the LAN sockets.
+#[derive(Debug)]
+pub enum LanOpenError {
+    /// A previous online match's relay departure is still draining.
+    WaitingForOnlineDeparture,
+    /// Binding or starting the UDP transport failed.
+    Io(std::io::Error),
+}
+
+/// One derived observation for the existing GO admission owner. No retained state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetupTransportObservation {
+    pub queued: usize,
+    pub response_time: u32,
+    pub service_ok: bool,
+}
+
+pub struct LanService {
+    build_version: String,
     setup_generation: u64,
     setup_scope: Option<SessionScope>,
-    setup_agreement: Option<super::shell_network_setup::agreement::MultiplayerAgreement>,
+    automation_consent: automation::Consent,
+    setup_agreement: Option<MultiplayerAgreement>,
     received_options: Option<options::ReceivedOptions>,
     join_nonce: Option<[u8; 16]>,
     admission_nonce: Option<[u8; 16]>,
     // Correlation only. MatchSession remains the sole admitted roster/address owner.
     pending_admissions: Vec<PendingAdmission>,
-    peer_admissions: std::collections::BTreeMap<SocketAddrV4, PeerAdmissionRecord>,
+    peer_admissions: BTreeMap<SocketAddr, PeerAdmissionRecord>,
     setup_reassembly: crate::net::lan_messages::extended_setup::Reassembly,
     maps: maps::Transfers,
-    pending_setup: std::collections::VecDeque<(Vec<u8>, GlobalDestination)>,
+    pending_setup: VecDeque<(Vec<u8>, GlobalDestination)>,
     // The loading ACK drain's deadline (loading.rs). The browser keeps it
     // across event-loop turns; the desktop loader waits it out in one milestone.
     loading_drain: Option<crate::sim::timer::CdTimer>,
@@ -171,56 +202,102 @@ pub(crate) struct LanService {
     // This process replaces one that left the match: the others are already
     // playing, and its loading is nobody's business but its own.
     online_restore: bool,
+    // A player gave the online start up before this game's loading screen was
+    // there to end. The load takes it first.
+    early_departure: Option<GlobalMessage>,
     games: Vec<DiscoveryRecord>,
     /// Radio observations for BB only; never admitted as gameplay endpoints.
     observed_participants: Vec<ObservedParticipant>,
     selected_game: Option<u64>,
-    pending_host: Option<SocketAddrV4>,
-    admitted_host: Option<(String, SocketAddrV4)>,
+    // Route changes can remove rows between two discovery polls.
+    refresh_discovery_rows: bool,
+    pending_host: Option<SocketAddr>,
+    admitted_host: Option<(String, SocketAddr)>,
     departure: Option<DepartureWait>,
     /// Native5DF9E0's independent discovery/query/presence timers.
-    discovery_timer: super::match_runtime::session::WallBucketTimer,
-    query_timer: super::match_runtime::session::WallBucketTimer,
-    presence_timer: super::match_runtime::session::WallBucketTimer,
+    discovery_timer: WallBucketTimer,
+    query_timer: WallBucketTimer,
+    presence_timer: WallBucketTimer,
     force_presence: bool,
     force_query: bool,
-    deferred_setup: std::collections::VecDeque<super::shell_network_setup::NetworkSetupRequest>,
+    deferred_setup: VecDeque<NetworkSetupRequest>,
+    /// Ordered Multi-Mod folder list active on this process (published in host
+    /// `ExtendedOptions` so guests can detect mod-order mismatches directly).
+    local_mod_order: Vec<String>,
+    /// Last mod-order mismatch notice surfaced in room chat (deduplicates revisions).
+    last_mod_mismatch_announced: Option<String>,
+    /// Registration survives a return to the lobby. Its worker belongs to one room.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    network_mod: Option<network_mod::NetworkMod>,
     /// VERA-only: who the host kicked and may not rejoin yet.
     kept_out: Vec<KeptOut>,
-    /// A direct spawn launch (docs/spawn.md): the launcher admitted the
+    /// A direct spawn launch (docs/en/spawn.md): the launcher admitted the
     /// roster and the map, so discovery, join/confirm and map transfer never
     /// run; scope, nonces and endpoints come from [`DirectAdmission`].
     preadmitted: bool,
 }
 
 impl LanService {
-    pub(crate) fn open() -> std::io::Result<Self> {
-        // IPv4 adaptation: limited broadcast on the OS-selected interface.
-        // Explicit interface/target selection remains a separate transport
-        // option; never reinterpret retail IPX DestNet/NetCard as IPv4 values.
+    pub fn open(build_version: String) -> std::io::Result<Self> {
+        // Discovery shares its transport with lobby chat. Use exactly one
+        // destination so a peer accepting both broadcast forms sees one copy.
+        #[cfg(target_os = "horizon")]
+        let broadcast = Self::horizon_subnet_broadcast().unwrap_or(Ipv4Addr::BROADCAST);
+        #[cfg(not(target_os = "horizon"))]
+        let broadcast = Ipv4Addr::BROADCAST;
         Self::open_on(
             UdpBindConfig::default(),
-            &[SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_LAN_PORT)],
+            &[SocketAddr::from((broadcast, DEFAULT_LAN_PORT))],
+            build_version,
         )
+    }
+
+    #[cfg(target_os = "horizon")]
+    fn horizon_subnet_broadcast() -> Option<Ipv4Addr> {
+        unsafe extern "C" {
+            fn platform_network_profile(
+                ip: *mut u8,
+                mask: *mut u8,
+                gateway: *mut u8,
+                size: usize,
+            ) -> bool;
+        }
+        let mut ip = [0u8; 16];
+        let mut mask = [0u8; 16];
+        let mut gateway = [0u8; 16];
+        // SAFETY: All three buffers are 16 bytes long and writable for `size`.
+        let ok = unsafe {
+            platform_network_profile(
+                ip.as_mut_ptr(),
+                mask.as_mut_ptr(),
+                gateway.as_mut_ptr(),
+                ip.len(),
+            )
+        };
+        if !ok {
+            return None;
+        }
+        subnet_broadcast_from_c_quads(&ip, &mask)
     }
 
     /// The same physical service with explicit interfaces for two independent
     /// diagnostic clients. This changes socket routing only, never admission,
     /// protocol timing, queues or gameplay state.
-    pub(crate) fn open_on(
+    pub fn open_on(
         bind: UdpBindConfig,
-        discovery_targets: &[SocketAddrV4],
+        discovery_targets: &[SocketAddr],
+        build_version: String,
     ) -> std::io::Result<Self> {
         let mut transport = LanUdpTransport::bind(
             bind,
             LanConnections::new(LanConnectionConfig::default(), LOBBY_RETRY_TIMING),
         )?;
         transport.set_broadcast_targets(discovery_targets)?;
-        Ok(Self::with_transport(transport))
+        Ok(Self::with_transport(transport, build_version))
     }
 
     /// Normal App activation; explicit/manual-clock fixture constructors stay synchronous.
-    pub(crate) fn start_io_pump(&mut self) -> std::io::Result<()> {
+    pub fn start_io_pump(&mut self) -> std::io::Result<()> {
         self.transport
             .as_mut()
             .ok_or_else(|| {
@@ -229,18 +306,21 @@ impl LanService {
                     "LAN transport is not installed",
                 )
             })?
-            .start_io_pump(super::match_runtime::frame_pacer::wall_clock_bucket)
+            .start_io_pump(crate::app::match_runtime::frame_pacer::wall_clock_bucket)
     }
 
-    fn with_transport(transport: LanUdpTransport) -> Self {
+    fn with_transport(transport: LanUdpTransport, build_version: String) -> Self {
         Self {
+            build_version,
             transport: Some(transport),
             online_closing: false,
             online_timing: None,
             online_restore: false,
+            early_departure: None,
             games: Vec::new(),
             observed_participants: Vec::new(),
             selected_game: None,
+            refresh_discovery_rows: false,
             pending_host: None,
             admitted_host: None,
             departure: None,
@@ -250,10 +330,15 @@ impl LanService {
             force_presence: true,
             force_query: false,
             deferred_setup: Default::default(),
+            local_mod_order: Vec::new(),
+            last_mod_mismatch_announced: None,
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            network_mod: None,
             kept_out: Vec::new(),
             preadmitted: false,
             setup_generation: 0,
             setup_scope: None,
+            automation_consent: Default::default(),
             setup_agreement: None,
             received_options: None,
             join_nonce: None,
@@ -265,6 +350,61 @@ impl LanService {
             pending_setup: Default::default(),
             loading_drain: None,
         }
+    }
+
+    pub fn build_version(&self) -> &str {
+        &self.build_version
+    }
+
+    pub fn has_transport(&self) -> bool {
+        self.transport.is_some()
+    }
+
+    /// Address shared by the LAN host's **Copy Address** button. Never shown
+    /// onscreen. When a `[NetTransport]` mod is active, returns only its share
+    /// address (never falling back to the local LAN IP).
+    pub fn lan_share_address(&self) -> Option<String> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if let Some(module) = self.network_mod.as_ref() {
+            return module.share_address(self);
+        }
+        let port = self.transport.as_ref()?.primary_port()?;
+        let ip = probe_local_ip();
+        Some(format_share_address(ip, port))
+    }
+
+    pub fn set_local_mod_order(&mut self, order: Vec<String>) {
+        self.local_mod_order = order;
+    }
+
+    pub fn local_mod_order(&self) -> &[String] {
+        &self.local_mod_order
+    }
+
+    pub fn remember_mod_mismatch_notice(&mut self, notice: &str) -> bool {
+        if self.last_mod_mismatch_announced.as_deref() == Some(notice) {
+            return false;
+        }
+        self.last_mod_mismatch_announced = Some(notice.to_owned());
+        true
+    }
+
+    pub fn pop_global_received(&mut self) -> Option<GlobalMessage> {
+        self.transport.as_mut()?.pop_global_received()
+    }
+
+    /// The next message of an online match for a game that is `loading` it or
+    /// not there yet. A start can be given up while this game's room page
+    /// still slides out: that departure waits here for the load it ends.
+    pub fn pop_online_received(&mut self, loading: bool) -> Option<GlobalMessage> {
+        if loading && let Some(departure) = self.early_departure.take() {
+            return Some(departure);
+        }
+        let incoming = self.pop_global_received()?;
+        if !loading && is_departure(&incoming.payload) {
+            self.early_departure.get_or_insert_with(|| incoming.clone());
+        }
+        Some(incoming)
     }
 
     fn send(&mut self, payload: &[u8], destination: GlobalDestination, reliable: bool) -> bool {
@@ -284,7 +424,7 @@ impl LanService {
 
     /// All setup control packets share the fragment FIFO. A full native
     /// global channel is backpressure, never successful application admission.
-    fn queue_setup(
+    pub fn queue_setup(
         &mut self,
         packets: impl ExactSizeIterator<Item = (Vec<u8>, GlobalDestination)>,
     ) -> anyhow::Result<bool> {
@@ -297,13 +437,31 @@ impl LanService {
         Ok(true)
     }
 
-    pub(super) fn setup_scope(&self) -> Option<SessionScope> {
+    pub fn setup_scope(&self) -> Option<SessionScope> {
         self.setup_scope
+    }
+
+    pub fn setup_agreement(&self) -> Option<&MultiplayerAgreement> {
+        self.setup_agreement.as_ref()
+    }
+
+    pub fn set_setup_agreement(&mut self, agreement: Option<MultiplayerAgreement>) {
+        self.setup_agreement = agreement;
+    }
+
+    pub fn received_options_for_current_scope(&self) -> Option<&options::ExtendedOptions> {
+        self.received_options
+            .as_ref()?
+            .for_scope(self.setup_scope?)
+    }
+
+    pub fn set_received_options(&mut self, received: options::ReceivedOptions) {
+        self.received_options = Some(received);
     }
 
     /// Physical source, effective map and generated preview/staging are one
     /// admission through the retained transfer owner, for this exact options.
-    fn setup_maps_verified(&self, campaign_verified: Option<bool>) -> bool {
+    pub fn setup_maps_verified(&self, campaign_verified: Option<bool>) -> bool {
         // A direct spawn's map is the launcher's file beside spawn.ini; the
         // selected-mode agreement still compares the rules digest at GO.
         self.setup_scope.is_some_and(|scope| {
@@ -312,10 +470,7 @@ impl LanService {
         })
     }
 
-    pub(super) fn setup_roster_complete(
-        &self,
-        session: &super::match_runtime::session::MatchSession,
-    ) -> bool {
+    pub fn setup_roster_complete(&self, session: &MatchSession) -> bool {
         let Some(launch) = session.network_setup() else {
             return false;
         };
@@ -347,7 +502,7 @@ impl LanService {
         })
     }
 
-    fn ensure_host_scope(&mut self) -> anyhow::Result<SessionScope> {
+    pub fn ensure_host_scope(&mut self) -> anyhow::Result<SessionScope> {
         if let Some(scope) = self.setup_scope {
             return Ok(scope);
         }
@@ -359,21 +514,21 @@ impl LanService {
         Ok(scope)
     }
 
-    fn control_proof(&self) -> anyhow::Result<LanSessionProof> {
+    pub fn control_proof(&self) -> anyhow::Result<LanSessionProof> {
         Ok(LanSessionProof {
             scope: self
                 .setup_scope
                 .ok_or_else(|| anyhow::anyhow!("LAN setup has no admitted scope"))?,
             join_nonce: self.join_nonce.unwrap_or([0; 16]),
             admission_nonce: self.admission_nonce.unwrap_or([0; 16]),
-            version: super::shell_network_setup::agreement::version(),
+            version: self.build_version.clone(),
             rules_digest: String::new(),
         })
     }
 
     /// A control proof with this game's rules digest, for the messages whose
     /// receiver compares it: GO, its acknowledgements and setup keepalives.
-    fn agreed_proof(&self) -> anyhow::Result<LanSessionProof> {
+    pub fn agreed_proof(&self) -> anyhow::Result<LanSessionProof> {
         let mut proof = self.control_proof()?;
         if let Some(agreement) = self.setup_agreement.as_ref() {
             proof.rules_digest.clone_from(&agreement.rules_digest);
@@ -381,21 +536,25 @@ impl LanService {
         Ok(proof)
     }
 
-    fn validate_scope(&self, proof: &LanSessionProof) -> bool {
+    pub fn validate_scope(&self, proof: &LanSessionProof) -> bool {
         self.setup_scope == Some(proof.scope) && self.in_room(proof)
     }
 
-    fn accepts_join_reply(&self, source: SocketAddrV4, proof: &LanSessionProof) -> bool {
+    pub fn accepts_join_reply(
+        &self,
+        source: SocketAddr,
+        proof: &LanSessionProof,
+    ) -> bool {
         self.departure.is_none() && self.correlates_join_reply(source, proof)
     }
 
-    fn correlates_join_reply(&self, source: SocketAddrV4, proof: &LanSessionProof) -> bool {
+    fn correlates_join_reply(&self, source: SocketAddr, proof: &LanSessionProof) -> bool {
         self.pending_host == Some(source)
             && self.join_nonce == Some(proof.join_nonce)
             && proof.scope.epoch != [0; 16]
     }
 
-    fn validate_peer_agreement(&self, proof: &LanSessionProof) -> bool {
+    pub fn validate_peer_agreement(&self, proof: &LanSessionProof) -> bool {
         self.validate_scope(proof)
             && self
                 .setup_agreement
@@ -404,13 +563,13 @@ impl LanService {
     }
 
     /// The proof names this room at any options revision and uses its build.
-    fn in_room(&self, proof: &LanSessionProof) -> bool {
+    pub fn in_room(&self, proof: &LanSessionProof) -> bool {
         self.setup_scope
             .is_some_and(|scope| scope.epoch == proof.scope.epoch)
-            && proof.version == super::shell_network_setup::agreement::version()
+            && proof.version == self.build_version
     }
 
-    pub(super) fn queued_setup_count(&self) -> usize {
+    pub fn queued_setup_count(&self) -> usize {
         self.pending_setup.len()
             + self
                 .transport
@@ -418,7 +577,14 @@ impl LanService {
                 .map_or(0, |transport| transport.global().queued_send_count())
     }
 
-    fn go_transport_observation(&self, service_ok: bool) -> Option<SetupTransportObservation> {
+    pub fn pending_setup_len(&self) -> usize {
+        self.pending_setup.len()
+    }
+
+    pub fn go_transport_observation(
+        &self,
+        service_ok: bool,
+    ) -> Option<SetupTransportObservation> {
         // Guest GO5DD950..97D observes service success and its queue together.
         // A worker may have timed out the last Type13 since the earlier poll;
         // read that pending failure with the frontier before any App callback.
@@ -430,7 +596,7 @@ impl LanService {
         })
     }
 
-    fn can_queue_go(&self, recipients: usize) -> bool {
+    pub fn can_queue_go(&self, recipients: usize) -> bool {
         self.queued_setup_count() == 0
             && self
                 .transport
@@ -443,7 +609,7 @@ impl LanService {
     /// receive entry then precedes GO even when datagrams reorder in transit.
     /// Keep an unadmitted request in deferred_setup, using this same FIFO only
     /// after capacity for its whole recipient set is available.
-    fn queue_go(
+    pub fn queue_go(
         &mut self,
         message: &LanMessage,
         destinations: &[GlobalDestination],
@@ -476,7 +642,7 @@ impl LanService {
         Ok(true)
     }
 
-    fn flush_setup(&mut self) {
+    pub fn flush_setup(&mut self) {
         if let Some(transport) = self.transport.as_mut() {
             Self::flush_setup_queue(&mut self.pending_setup, &mut *transport.global_mut());
         }
@@ -486,7 +652,7 @@ impl LanService {
     /// A bounded LoadingCallback drain may still leave terminal100 outside
     /// global160; both service phases admit it through this one loop.
     fn flush_setup_queue(
-        pending: &mut std::collections::VecDeque<(Vec<u8>, GlobalDestination)>,
+        pending: &mut VecDeque<(Vec<u8>, GlobalDestination)>,
         global: &mut crate::net::global::GlobalChannel,
     ) {
         while let Some((bytes, destination)) = pending.front() {
@@ -503,6 +669,80 @@ impl LanService {
             .find(|record| endpoint_id(record.endpoint) == id)
     }
 
+    pub fn game_endpoint(&self, id: u64) -> Option<SocketAddr> {
+        self.game(id).map(|record| record.endpoint)
+    }
+
+    pub fn game_rows(&self) -> Vec<LanGameRow> {
+        self.games
+            .iter()
+            .map(|record| LanGameRow {
+                id: endpoint_id(record.endpoint),
+                name: record.name.clone(),
+                open: record.open,
+            })
+            .collect()
+    }
+
+    /// Project the observed lobby participants for the selected game (or all
+    /// lobby presence rows when no game is selected).
+    pub fn project_player_rows(
+        &self,
+        local_player_row: LanPlayerRow,
+    ) -> (Option<u64>, Vec<LanPlayerRow>) {
+        let game = self.selected_game.and_then(|id| self.game(id));
+        let game_name_hash =
+            game.map(|game| crate::net::lan_messages::game_name_hash(&game.name));
+        let selected = self.selected_game;
+        let mut players = Vec::new();
+        if game.is_none() {
+            players.push(local_player_row);
+        }
+        for peer in &self.observed_participants {
+            let color = match (game_name_hash, peer.message.payload()) {
+                (Some(hash), LanPayload::ParticipantDetails(fields)) => {
+                    if fields.game_name_hash != hash {
+                        continue;
+                    }
+                    fields.color
+                }
+                (None, LanPayload::Presence { color, .. }) => color,
+                _ => continue,
+            };
+            players.push(LanPlayerRow {
+                name: peer.message.name(),
+                color: u32::try_from(color).ok(),
+                side_icon: None,
+                host: game.is_some_and(|game| game.endpoint == peer.endpoint),
+                accepted: false,
+            });
+        }
+        (selected, players)
+    }
+
+    /// Native 5DB720 expires discovery advertisements after 300 wall buckets
+    /// and participant observations after 360. Returns `(games_changed,
+    /// players_changed)`.
+    pub fn expire_discovery(&mut self, now: u32) -> (bool, bool) {
+        // An unanswered offer must stop blocking an invitation even if
+        // nobody else attempts a join.
+        self.expire_join_offers(now);
+        let refresh = std::mem::take(&mut self.refresh_discovery_rows);
+        let old_len = self.games.len();
+        self.games
+            .retain(|record| (now.wrapping_sub(record.last_seen) as i32) <= 300);
+        let games_changed = old_len != self.games.len();
+        let old_participants = self.observed_participants.len();
+        self.observed_participants
+            .retain(|peer| (now.wrapping_sub(peer.last_seen) as i32) <= 360);
+        let players_changed = old_participants != self.observed_participants.len();
+        (refresh || games_changed, refresh || players_changed)
+    }
+
+    pub fn reset_discovery_timer(&mut self) {
+        self.discovery_timer = Default::default();
+    }
+
     /// The lobby's game ID is the sender endpoint. VERA: gamemd's receive
     /// (`0x005E018D..0x005E0233`) finds the row by name and moves its address
     /// only when the game turns open, so same-named hosts share one row; here
@@ -510,9 +750,9 @@ impl LanService {
     /// host. The usual `0x005DB720` expiry retires stale entries, and a new
     /// sender is ignored while [`MAX_LAN_GAMES`] are listed, or
     /// [`MAX_LAN_GAMES_PER_ADDRESS`] from its address.
-    fn record_advertised_game(
+    pub fn record_advertised_game(
         &mut self,
-        endpoint: SocketAddrV4,
+        endpoint: SocketAddr,
         name: String,
         open: bool,
         now: u32,
@@ -529,7 +769,9 @@ impl LanService {
             && self
                 .games
                 .iter()
-                .filter(|record| record.endpoint.ip() == endpoint.ip())
+                .filter(|record| {
+                    crate::net::udp::same_host_address(record.endpoint, endpoint)
+                })
                 .count()
                 < MAX_LAN_GAMES_PER_ADDRESS
         {
@@ -545,9 +787,9 @@ impl LanService {
     /// Keeps the latest message of its kind from each sender for BB's player
     /// list; a new row is ignored while [`MAX_LAN_PARTICIPANTS`] are held, or
     /// [`MAX_LAN_PARTICIPANTS_PER_ADDRESS`] from its address.
-    fn record_observed_participant(
+    pub fn record_observed_participant(
         &mut self,
-        endpoint: SocketAddrV4,
+        endpoint: SocketAddr,
         message: LanMessage,
         now: u32,
     ) {
@@ -562,7 +804,7 @@ impl LanService {
             && self
                 .observed_participants
                 .iter()
-                .filter(|peer| peer.endpoint.ip() == endpoint.ip())
+                .filter(|peer| crate::net::udp::same_host_address(peer.endpoint, endpoint))
                 .count()
                 < MAX_LAN_PARTICIPANTS_PER_ADDRESS
         {
@@ -574,10 +816,7 @@ impl LanService {
         }
     }
 
-    fn pop_lobby_received(
-        &mut self,
-        session: &super::match_runtime::session::MatchSession,
-    ) -> Option<GlobalMessage> {
+    pub fn pop_lobby_received(&mut self, session: &MatchSession) -> Option<GlobalMessage> {
         // Native5E00B0 changes BB to BD synchronously on Type7. Our slide is
         // asynchronous: retain every subsequent packet in the existing global
         // queue until MatchSession has accepted BD, including options/GO.
@@ -593,9 +832,9 @@ impl LanService {
         self.transport.as_mut()?.pop_global_received()
     }
 
-    fn kick_peer(
+    pub fn kick_peer(
         &mut self,
-        session: &super::match_runtime::session::MatchSession,
+        session: &MatchSession,
         name: &str,
         keep_out: bool,
         now: u32,
@@ -617,10 +856,11 @@ impl LanService {
             // Several players can share an address, so each keeps its entry.
             self.kept_out.retain(|entry| {
                 (entry.until.wrapping_sub(now) as i32) > 0
-                    && !(entry.address == *endpoint.ip() && entry.name.eq_ignore_ascii_case(name))
+                    && !(crate::net::udp::same_host_address(entry.address, endpoint)
+                        && entry.name.eq_ignore_ascii_case(name))
             });
             self.kept_out.push(KeptOut {
-                address: *endpoint.ip(),
+                address: endpoint,
                 name: name.to_owned(),
                 until: now.wrapping_add(KICK_KEEP_OUT_BUCKETS),
             });
@@ -645,18 +885,15 @@ impl LanService {
 
     /// Whether a join from `endpoint` as `name` comes from a player the host
     /// kicked less than five minutes ago.
-    fn keeps_out(&self, endpoint: SocketAddrV4, name: &str, now: u32) -> bool {
+    fn keeps_out(&self, endpoint: SocketAddr, name: &str, now: u32) -> bool {
         self.kept_out.iter().any(|entry| {
             (entry.until.wrapping_sub(now) as i32) > 0
-                && (entry.address == *endpoint.ip() || entry.name.eq_ignore_ascii_case(name))
+                && (crate::net::udp::same_host_address(entry.address, endpoint)
+                    || entry.name.eq_ignore_ascii_case(name))
         })
     }
 
-    fn queue_departure(
-        &mut self,
-        session: &super::match_runtime::session::MatchSession,
-        _now: u32,
-    ) -> anyhow::Result<bool> {
+    fn queue_departure(&mut self, session: &MatchSession, _now: u32) -> anyhow::Result<bool> {
         // Native5E09CD..5E0AC6 services/drains reliable direct Type10 before
         // returning. VERA retains the entire bounded batch through the same
         // setup FIFO when the larger roster/map stream fills global160.
@@ -664,9 +901,9 @@ impl LanService {
         self.queue_setup(packets.into_iter())
     }
 
-    fn begin_departure(
+    pub fn begin_departure(
         &mut self,
-        session: &super::match_runtime::session::MatchSession,
+        session: &MatchSession,
         reason: DepartureReason,
         now: u32,
     ) -> anyhow::Result<()> {
@@ -690,7 +927,7 @@ impl LanService {
                     .join_nonce
                     .ok_or_else(|| anyhow::anyhow!("canceled join has no attempt"))?,
                 admission_nonce: self.admission_nonce.unwrap_or([0; 16]),
-                version: super::shell_network_setup::agreement::version(),
+                version: self.build_version.clone(),
                 rules_digest: String::new(),
             };
             let message =
@@ -710,17 +947,17 @@ impl LanService {
         }
         self.departure = Some(DepartureWait {
             reason,
-            deadline: super::match_runtime::session::WallBucketTimer::start(now, 600),
+            deadline: WallBucketTimer::start(now, 600),
             receipt,
             completed: false,
         });
         Ok(())
     }
 
-    fn begin_kicked_exit(
+    pub fn begin_kicked_exit(
         &mut self,
-        session: &super::match_runtime::session::MatchSession,
-        source: SocketAddrV4,
+        session: &MatchSession,
+        source: SocketAddr,
         now: u32,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -734,7 +971,15 @@ impl LanService {
         self.begin_departure(session, DepartureReason::Kicked, now)
     }
 
-    fn departure_ready(&mut self, now: u32, service_ok: bool) -> Option<DepartureReason> {
+    pub fn departure_reason(&self) -> Option<DepartureReason> {
+        self.departure.as_ref().map(|wait| wait.reason)
+    }
+
+    pub fn is_departing(&self) -> bool {
+        self.departure.is_some()
+    }
+
+    pub fn departure_ready(&mut self, now: u32, service_ok: bool) -> Option<DepartureReason> {
         let wait = self.departure.as_ref()?;
         if wait.completed {
             return None;
@@ -756,9 +1001,14 @@ impl LanService {
         Some(wait.reason)
     }
 
+    fn expire_join_offers(&mut self, now: u32) {
+        self.pending_admissions
+            .retain(|entry| entry.deadline.remaining(now) != 0);
+    }
+
     fn join_offer(
         &mut self,
-        endpoint: SocketAddrV4,
+        endpoint: SocketAddr,
         request: &LanMessage,
         now: u32,
     ) -> anyhow::Result<PeerAdmission> {
@@ -768,8 +1018,7 @@ impl LanService {
         let proof = request
             .session_proof()?
             .ok_or_else(|| anyhow::anyhow!("join proof missing"))?;
-        self.pending_admissions
-            .retain(|entry| entry.deadline.remaining(now) != 0);
+        self.expire_join_offers(now);
         if let Some(entry) = self.pending_admissions.iter().find(|entry| {
             entry.endpoint == endpoint && entry.identity.join_nonce == proof.join_nonce
         }) {
@@ -792,7 +1041,7 @@ impl LanService {
             request: request.clone(),
             fields,
             identity,
-            deadline: super::match_runtime::session::WallBucketTimer::start(now, 600),
+            deadline: WallBucketTimer::start(now, 600),
         });
         Ok(identity)
     }
@@ -800,14 +1049,13 @@ impl LanService {
     /// The offer this Confirm answers: its sender's name and join fields. Its
     /// caller, `confirm_join`, has already checked the proof is
     /// [`Self::in_room`].
-    fn confirmed_request(
+    pub fn confirmed_request(
         &mut self,
-        endpoint: SocketAddrV4,
+        endpoint: SocketAddr,
         proof: &LanSessionProof,
         now: u32,
     ) -> Option<(String, LanJoinRequest)> {
-        self.pending_admissions
-            .retain(|entry| entry.deadline.remaining(now) != 0);
+        self.expire_join_offers(now);
         self.pending_admissions
             .iter()
             .find(|entry| {
@@ -818,7 +1066,11 @@ impl LanService {
             .map(|entry| (entry.request.name(), entry.fields))
     }
 
-    fn peer_admission_matches(&self, endpoint: SocketAddrV4, proof: &LanSessionProof) -> bool {
+    pub fn peer_admission_matches(
+        &self,
+        endpoint: SocketAddr,
+        proof: &LanSessionProof,
+    ) -> bool {
         self.peer_admissions.get(&endpoint).is_some_and(|record| {
             let identity = record.identity;
             identity.join_nonce == proof.join_nonce
@@ -826,9 +1078,9 @@ impl LanService {
         })
     }
 
-    fn commit_peer_admission(
+    pub fn commit_peer_admission(
         &mut self,
-        endpoint: SocketAddrV4,
+        endpoint: SocketAddr,
         name: &str,
         proof: &LanSessionProof,
     ) {
@@ -845,9 +1097,13 @@ impl LanService {
             .retain(|entry| entry.endpoint != endpoint);
     }
 
+    pub fn remove_peer_admission(&mut self, endpoint: SocketAddr) {
+        self.peer_admissions.remove(&endpoint);
+    }
+
     fn replace_peer_admissions(
         &mut self,
-        entries: impl IntoIterator<Item = (SocketAddrV4, String, PeerAdmission)>,
+        entries: impl IntoIterator<Item = (SocketAddr, String, PeerAdmission)>,
     ) {
         let mut previous = std::mem::take(&mut self.peer_admissions);
         self.peer_admissions = entries
@@ -861,10 +1117,7 @@ impl LanService {
             .collect();
     }
 
-    fn send_setup_keepalives(
-        &mut self,
-        session: &super::match_runtime::session::MatchSession,
-    ) -> anyhow::Result<()> {
+    fn send_setup_keepalives(&mut self, session: &MatchSession) -> anyhow::Result<()> {
         let Some(launch) = session.network_setup() else {
             return Ok(());
         };
@@ -903,9 +1156,9 @@ impl LanService {
 
     /// Direct launcher participants use this lease without a room join.
     /// Keep their epoch and build checks distinct at the lease boundary.
-    fn accept_setup_keepalive(
+    pub fn accept_setup_keepalive(
         &mut self,
-        session: &super::match_runtime::session::MatchSession,
+        session: &MatchSession,
         incoming: &GlobalMessage,
         message: &LanMessage,
         now: u32,
@@ -952,7 +1205,7 @@ impl LanService {
         // the launch alone, so one of another build or other rules files
         // gets here. It could never start; name it rather than let its
         // lease run out. A LAN room refused another build at its join.
-        if proof.version != super::shell_network_setup::agreement::version() {
+        if proof.version != self.build_version {
             return Ok(if self.preadmitted {
                 SetupKeepalive::OtherBuild(record.name.clone())
             } else {
@@ -976,18 +1229,15 @@ impl LanService {
         // Global already owns each sender's sequence. Reordered/duplicated
         // probes cannot renew a lease; a new confirmed nonce resets this view.
         record.heartbeat_sequence = Some(incoming.sequence);
-        record.lease = Some(super::match_runtime::session::WallBucketTimer::start(
-            now,
-            SETUP_PEER_LEASE,
-        ));
+        record.lease = Some(WallBucketTimer::start(now, SETUP_PEER_LEASE));
         Ok(SetupKeepalive::Renewed)
     }
 
-    fn expired_setup_peer(
+    pub fn expired_setup_peer(
         &mut self,
-        session: &super::match_runtime::session::MatchSession,
+        session: &MatchSession,
         now: u32,
-    ) -> Option<(usize, SocketAddrV4)> {
+    ) -> Option<(usize, SocketAddr)> {
         let launch = session.network_setup()?;
         for source in 0..launch.humans.len() {
             if source == launch.local_player_index {
@@ -1007,9 +1257,9 @@ impl LanService {
             let Some(record) = self.peer_admissions.get_mut(&endpoint) else {
                 continue;
             };
-            let lease = record.lease.get_or_insert_with(|| {
-                super::match_runtime::session::WallBucketTimer::start(now, SETUP_PEER_LEASE)
-            });
+            let lease = record
+                .lease
+                .get_or_insert_with(|| WallBucketTimer::start(now, SETUP_PEER_LEASE));
             if lease.remaining(now) == 0 {
                 return Some((source, endpoint));
             }
@@ -1017,7 +1267,7 @@ impl LanService {
         None
     }
 
-    fn retire_setup_peer(&mut self, endpoint: SocketAddrV4) -> bool {
+    pub fn retire_setup_peer(&mut self, endpoint: SocketAddr) -> bool {
         let host_left = self
             .admitted_host
             .as_ref()
@@ -1043,10 +1293,10 @@ impl LanService {
         host_left
     }
 
-    fn accepts_participant(
+    pub fn accepts_participant(
         &self,
         host: bool,
-        endpoint: SocketAddrV4,
+        endpoint: SocketAddr,
         name: &str,
         proof: &LanSessionProof,
     ) -> bool {
@@ -1063,7 +1313,11 @@ impl LanService {
 
     /// Cancel only this request/challenge. In particular an old zero-challenge
     /// request can retire its proposal, but can never revoke an admitted peer.
-    fn cancel_peer_admission(&mut self, endpoint: SocketAddrV4, proof: &LanSessionProof) -> bool {
+    pub fn cancel_peer_admission(
+        &mut self,
+        endpoint: SocketAddr,
+        proof: &LanSessionProof,
+    ) -> bool {
         self.pending_admissions.retain(|entry| {
             !(entry.endpoint == endpoint
                 && entry.identity.join_nonce == proof.join_nonce
@@ -1077,9 +1331,13 @@ impl LanService {
         admitted
     }
 
-    fn accept_cancel_receipt(&mut self, endpoint: SocketAddrV4, proof: &LanSessionProof) -> bool {
+    pub fn accept_cancel_receipt(
+        &mut self,
+        endpoint: SocketAddr,
+        proof: &LanSessionProof,
+    ) -> bool {
         if !self.correlates_join_reply(endpoint, proof)
-            || proof.version != super::shell_network_setup::agreement::version()
+            || proof.version != self.build_version
             || proof.admission_nonce != self.admission_nonce.unwrap_or([0; 16])
         {
             return false;
@@ -1093,7 +1351,7 @@ impl LanService {
         false
     }
 
-    fn apply_start_timing(&mut self, host: bool, completed: bool) {
+    pub fn apply_start_timing(&mut self, host: bool, completed: bool) {
         if let Some(transport) = self.transport.as_mut() {
             let timing =
                 RetryTiming::lan_start(host, completed, || transport.global().mean_response_time());
@@ -1109,14 +1367,19 @@ impl LanService {
 
     /// BC/BD Back stays inside5DC350's lobby visit (5DC93E..5DC985).
     /// Admission and pending app work end; global transport history survives.
-    fn clear_setup(&mut self) {
+    pub fn clear_setup(&mut self) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        self.stop_network_mod();
         self.loading_drain = None;
         self.maps.cancel();
         self.online_timing = None;
         self.online_restore = false;
+        self.early_departure = None;
         self.setup_scope = None;
+        self.automation_consent = Default::default();
         self.setup_agreement = None;
         self.received_options = None;
+        self.last_mod_mismatch_announced = None;
         self.join_nonce = None;
         self.admission_nonce = None;
         self.pending_admissions.clear();
@@ -1152,7 +1415,7 @@ impl LanService {
     /// `0x005DDD12`); its change test at `0x005DDCFF` skips the call for the
     /// selected row. `0x005DB9B0` clamping a selection past the shortened list
     /// forces only the query (`0x005DB9FF`).
-    fn select_game(&mut self, game_id: Option<u64>, change: LanSelectionChange) {
+    pub fn select_game(&mut self, game_id: Option<u64>, change: LanSelectionChange) {
         self.selected_game = game_id;
         match change {
             LanSelectionChange::Unchanged => {}
@@ -1167,7 +1430,6 @@ impl LanService {
 
     /// `0x005DF9E0`'s timers: the broadcasts due at `now`, each restarted.
     fn due_broadcasts(&mut self, now: u32, host_setup: bool) -> DueBroadcasts {
-        use super::match_runtime::session::WallBucketTimer;
         // A direct spawn has no lobby to discover or query; it only renews the
         // admitted peers' setup leases.
         let lobby = !self.preadmitted;
@@ -1189,6 +1451,107 @@ impl LanService {
         }
         due
     }
+
+    pub fn admitted_host(&self) -> Option<(&str, SocketAddr)> {
+        self.admitted_host
+            .as_ref()
+            .map(|(name, endpoint)| (name.as_str(), *endpoint))
+    }
+
+    pub fn pending_host(&self) -> Option<SocketAddr> {
+        self.pending_host
+    }
+
+    pub fn clear_pending_host(&mut self) {
+        self.pending_host = None;
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        self.stop_network_mod();
+    }
+
+    pub fn join_nonce(&self) -> Option<[u8; 16]> {
+        self.join_nonce
+    }
+
+    pub fn admission_nonce(&self) -> Option<[u8; 16]> {
+        self.admission_nonce
+    }
+
+    pub fn begin_join_attempt(&mut self, peer: SocketAddr, nonce: [u8; 16]) {
+        self.automation_consent=Default::default();
+        self.pending_host = Some(peer);
+        self.join_nonce = Some(nonce);
+        self.admission_nonce = None;
+    }
+
+    pub fn record_join_challenge(&mut self, scope: SessionScope, admission_nonce: [u8; 16]) {
+        self.setup_scope = Some(scope);
+        self.admission_nonce = Some(admission_nonce);
+    }
+
+    pub fn accept_join_confirmed(
+        &mut self,
+        scope: SessionScope,
+        host_endpoint: SocketAddr,
+        host_name: String,
+    ) {
+        self.setup_scope = Some(scope);
+        let record = PeerAdmissionRecord::project(
+            self.peer_admissions.remove(&host_endpoint),
+            host_name.clone(),
+            PeerAdmission {
+                join_nonce: [0; 16],
+                admission_nonce: [0; 16],
+            },
+        );
+        self.peer_admissions.insert(host_endpoint, record);
+        self.admitted_host = Some((host_name, host_endpoint));
+        self.pending_host = None;
+        self.force_query = true;
+        self.force_presence = true;
+    }
+
+    pub fn set_force_presence(&mut self) {
+        self.force_presence = true;
+    }
+
+    pub fn is_preadmitted(&self) -> bool {
+        self.preadmitted
+    }
+
+    pub fn receive_extended_fragment(
+        &mut self,
+        bytes: &[u8],
+        now: u32,
+    ) -> anyhow::Result<Option<(crate::net::lan_messages::extended_setup::SetupKind, Vec<u8>)>> {
+        Ok(self.setup_reassembly.receive(bytes, now)?)
+    }
+
+    pub fn extend_deferred_setup(
+        &mut self,
+        incoming: impl IntoIterator<Item = NetworkSetupRequest>,
+    ) {
+        self.deferred_setup.extend(incoming);
+    }
+
+    pub fn take_deferred_setup(&mut self) -> VecDeque<NetworkSetupRequest> {
+        std::mem::take(&mut self.deferred_setup)
+    }
+
+    pub fn retain_deferred_setup(&mut self, f: impl FnMut(&NetworkSetupRequest) -> bool) {
+        self.deferred_setup.retain(f);
+    }
+
+    pub fn take_maps(&mut self) -> maps::Transfers {
+        std::mem::take(&mut self.maps)
+    }
+
+    pub fn put_maps(&mut self, maps: maps::Transfers) {
+        self.maps = maps;
+    }
+
+    pub fn cancel_maps(&mut self) {
+        self.maps.cancel();
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1198,77 +1561,92 @@ struct DueBroadcasts {
     presence: bool,
 }
 
-pub(crate) fn leave_setup(state: &mut AppState) {
-    if let Some(service) = state.match_state.lan_service.as_mut() {
+/// Open the LAN service sockets unless a capture owns its own service or an
+/// online relay retirement is still draining.
+pub fn open_service(
+    lan_service: &mut Option<LanService>,
+    build_version: String,
+    capture_running: bool,
+) -> Result<(), LanOpenError> {
+    // Every capture owns its service: scripted ones run without sockets, and
+    // live ones install theirs before clicking Network (movies/lan/live.rs).
+    if capture_running {
+        return Ok(());
+    }
+    if online_retirement_pending(lan_service.as_ref()) {
+        return Err(LanOpenError::WaitingForOnlineDeparture);
+    }
+    if lan_service.is_some() {
+        return Ok(());
+    }
+    let service = LanService::open(build_version)
+        .and_then(|mut service| {
+            service.start_io_pump()?;
+            Ok(service)
+        })
+        .map_err(LanOpenError::Io)?;
+    *lan_service = Some(service);
+    Ok(())
+}
+
+/// The LAN visit could not open its sockets, so nothing it shows works.
+/// Scripted captures run without sockets on purpose.
+pub fn unavailable(capture_running: bool, lan_service: Option<&LanService>) -> bool {
+    lan_service.is_none() && !capture_running
+}
+
+pub fn leave_setup(lan_service: Option<&mut LanService>) {
+    if let Some(service) = lan_service {
         service.clear_setup();
     }
 }
 
-/// A new PrepareSession visit reaches5DB680 ->540A80 before5DC350.
+/// A new PrepareSession visit reaches 5DB680 -> 540A80 before 5DC350.
 /// Reuse the portable socket pair, with freshly initialized channel state.
-pub(crate) fn restart_lobby_visit(state: &mut AppState) {
-    return_transport(state);
-    if let Some(service) = state.match_state.lan_service.as_mut() {
+#[must_use]
+pub fn restart_lobby_visit(
+    sim_runtime: &SimHost,
+    live_network: &mut Option<LiveCommandSession>,
+    network_quality: &mut NetworkQualityStats,
+    session: &mut MatchSession,
+    lan_service: &mut Option<LanService>,
+) -> Option<NetworkQualityReport> {
+    let report = return_transport(
+        sim_runtime,
+        live_network,
+        network_quality,
+        session,
+        lan_service,
+    );
+    if let Some(service) = lan_service.as_mut() {
         service.restart_visit();
     }
+    report
 }
 
-fn reject_setup_compatibility(state: &mut AppState, message: &str) {
-    super::shell_lan::append_chat(
-        state,
-        crate::ui::lan_shell::LanChatLine {
-            text: message.encode_utf16().collect(),
-            color: u32::MAX,
-        },
+/// Begin the asynchronous Type10 Back departure on the LAN service. The caller
+/// preserves the setup profile and locks the setup dialog for departure.
+pub fn begin_setup_back(
+    lan_service: Option<&mut LanService>,
+    session: &MatchSession,
+) -> anyhow::Result<()> {
+    let now = crate::app::match_runtime::frame_pacer::frame_bucket(
+        crate::app::match_runtime::frame_pacer::wall_clock_ms(),
     );
-    super::shell_network_setup::fail_go_handoff(state);
-}
-
-/// Recheck after a received map/seed closure is installed, before status1,
-/// Ready or GO. The selected host mode is already admitted by HostSetup.
-pub(super) fn verify_setup_agreement(state: &mut AppState) -> anyhow::Result<()> {
-    let expected = state
-        .match_state
-        .lan_service
-        .as_ref()
-        .and_then(|service| service.setup_agreement.clone())
-        .ok_or_else(|| anyhow::anyhow!("LAN host agreement is not admitted"))?;
-    let actual = match super::shell_network_setup::agreement::local(state) {
-        Ok(actual) => actual,
-        Err(error) => {
-            reject_setup_compatibility(state, &crate::i18n::tr("VERA:LanRulesUnavailable"));
-            return Err(error);
-        }
-    };
-    if expected != actual {
-        // VERA: say what this game changes. The build is the same: the join
-        // refuses another, and so does `options::admit_host_room`.
-        let message = super::shell_network_setup::agreement::rules_differ_text(state);
-        reject_setup_compatibility(state, &message);
-        anyhow::bail!("LAN selected-mode agreement mismatch");
-    }
-    Ok(())
-}
-
-fn local_control_proof(state: &mut AppState) -> anyhow::Result<LanSessionProof> {
-    verify_setup_agreement(state)?;
-    state
-        .match_state
-        .lan_service
-        .as_ref()
-        .ok_or_else(closed_visit)?
-        .agreed_proof()
+    lan_service
+        .ok_or_else(|| anyhow::anyhow!("no LAN service"))?
+        .begin_departure(session, DepartureReason::Back, now)
 }
 
 /// The error for a step that finds no LAN service. Each packet, request and
 /// poll step runs while the visit holds one, but a step can close the visit
 /// part way (a failed launch, a departure or a kick reaches `close`), so a
 /// later step of the same pass ends with this error instead of a panic.
-pub(super) fn closed_visit() -> anyhow::Error {
+pub fn closed_visit() -> anyhow::Error {
     anyhow::anyhow!("the LAN visit has closed")
 }
 
-fn fresh_nonce() -> anyhow::Result<[u8; 16]> {
+pub fn fresh_nonce() -> anyhow::Result<[u8; 16]> {
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce)
         .map_err(|_| anyhow::anyhow!("OS multiplayer nonce generation failed"))?;
@@ -1276,12 +1654,31 @@ fn fresh_nonce() -> anyhow::Result<[u8; 16]> {
     Ok(nonce)
 }
 
-fn endpoint_id(endpoint: SocketAddrV4) -> u64 {
-    (u64::from(u32::from(*endpoint.ip())) << 16) | u64::from(endpoint.port())
+pub fn endpoint_id(endpoint: SocketAddr) -> u64 {
+    match endpoint {
+        // Keep the established IPv4 discovery ids stable.
+        SocketAddr::V4(endpoint) => {
+            (u64::from(u32::from(*endpoint.ip())) << 16) | u64::from(endpoint.port())
+        }
+        SocketAddr::V6(endpoint) => {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for byte in endpoint
+                .ip()
+                .octets()
+                .into_iter()
+                .chain(endpoint.port().to_be_bytes())
+                .chain(endpoint.scope_id().to_be_bytes())
+            {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash
+        }
+    }
 }
 
-fn compatibility(state: &AppState) -> Option<LanCompatibility> {
-    let hashes = state.process_assets.native_ini_hashes()?;
+pub fn compatibility(process_assets: &ProcessAssets) -> Option<LanCompatibility> {
+    let hashes = process_assets.native_ini_hashes()?;
     Some(LanCompatibility {
         field_0x43: hashes.rules,
         field_0x47: hashes.ai,
@@ -1290,242 +1687,55 @@ fn compatibility(state: &AppState) -> Option<LanCompatibility> {
     })
 }
 
-fn local_name(state: &AppState) -> String {
-    state
-        .match_state
-        .session
+pub fn local_name_or(session: &MatchSession, fallback: &str) -> String {
+    session
         .network_setup()
         .map(|launch| launch.local_player().name.clone())
-        .unwrap_or_else(|| {
-            state
-                .frontend
-                .multiplayer_shell_runtime
-                .local_participant()
-                .name
-        })
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
-fn send(
-    state: &mut AppState,
+pub fn send(
+    lan_service: Option<&mut LanService>,
+    live_network: Option<&mut LiveCommandSession>,
     message: &LanMessage,
     destination: GlobalDestination,
     reliable: bool,
 ) -> bool {
-    send_bytes(state, message.as_bytes(), destination, reliable)
+    send_bytes(
+        lan_service,
+        live_network,
+        message.as_bytes(),
+        destination,
+        reliable,
+    )
 }
 
-fn direct(endpoint: SocketAddrV4) -> GlobalDestination {
+pub fn direct(endpoint: SocketAddr) -> GlobalDestination {
     GlobalDestination::Direct {
         endpoint,
         port_override: 0,
     }
 }
 
-/// Android: close the lobby's sockets and open new ones on the network the
-/// process is bound to now, then show the emptied game and player lists. A
-/// failed open reports the ports as unavailable, as entering the lobby does.
-#[cfg(target_os = "android")]
-fn reopen_lobby_on_new_network(state: &mut AppState) {
-    close(state);
-    open(state);
-    if state.match_state.lan_service.is_some() {
-        project_games(state);
-        project_players(state);
-    }
-    log::info!("LAN network changed; announcing on the new Wi-Fi network");
-}
-
-pub(crate) fn open(state: &mut AppState) {
-    // Every capture owns its service: scripted ones run without sockets, and
-    // live ones install theirs before clicking Network (movies/lan/live.rs).
-    if state.platform.capture_client_size.is_some() {
-        return;
-    }
-    if online_retirement_pending(state) {
-        super::shell_lan::report_error(state, "VERA:WaitingForOnlineDeparture");
-        return;
-    }
-    if state.match_state.lan_service.is_some() {
-        return;
-    }
-    match LanService::open().and_then(|mut service| {
-        service.start_io_pump()?;
-        Ok(service)
-    }) {
-        Ok(service) => state.match_state.lan_service = Some(service),
-        Err(error) => {
-            log::error!("LAN socket initialization failed: {error}");
-            report_ports_unavailable(state);
-        }
-    }
-}
-
-/// The LAN visit could not open its sockets, so nothing it shows works.
-/// Scripted captures run without sockets on purpose.
-pub(crate) fn unavailable(state: &AppState) -> bool {
-    state.match_state.lan_service.is_none() && state.platform.capture_client_size.is_none()
-}
-
-/// Why the LAN lobby cannot host or join: its ports are taken.
-pub(crate) fn report_ports_unavailable(state: &mut AppState) {
-    super::shell_lan::report_error(
-        state,
-        if state.frontend.native_shell_ui {
-            "TXT_UNABLE_TO_CONNECT"
-        } else {
-            "VERA:LanPortsUnavailable"
-        },
-    );
-}
-
-/// Network_ServiceLoop48D080 runs across shell, loading, modal and gameplay
-/// waits. Its private receive queue is consumed only by the frame boundary.
-pub(crate) fn poll(state: &mut AppState, now_ms: u64) {
-    let mode = state
-        .match_state
-        .session
-        .network_return_context()
-        .map(|context| context.session_mode());
-    if !matches!(mode, Some(SessionMode::Lan | SessionMode::Wol)) {
-        return;
-    }
-    // Android: a Wi-Fi network that appeared, left or changed leaves the
-    // visit's sockets on a network that may be gone. Only the lobby list acts
-    // on it: a room, loading or a match keeps its transport, and the change
-    // waits until the player is back in the lobby.
-    #[cfg(target_os = "android")]
-    if mode == Some(SessionMode::Lan)
-        && state.match_state.live_network.is_none()
-        && state.frontend.shell_route == crate::app::shell_route::ShellRoute::LanLobby
-        && crate::util::lan_network::take_changed()
-    {
-        reopen_lobby_on_new_network(state);
-        return;
-    }
-    let now = super::match_runtime::frame_pacer::frame_bucket(now_ms);
-    if state.match_state.live_network.is_none()
-        && state
-            .match_state
-            .lan_service
-            .as_ref()
-            .and_then(|service| service.transport.as_ref())
-            .is_none()
-    {
-        return;
-    }
-    let service_ok = service_transport(state, now);
-    if mode == Some(SessionMode::Lan) && cooperative::poll(state, now) {
-        return;
-    }
-    if mode == Some(SessionMode::Wol) {
-        // WOL room/configuration events stay with its HTTPS control plane.
-        // Loading progress and in-match side channels share the same native
-        // service/command owners as LAN, over authenticated relay datagrams.
-        loop {
-            let incoming = if let Some(live) = state.match_state.live_network.as_mut() {
-                live.pop_global_received()
-            } else {
-                state
-                    .match_state
-                    .lan_service
-                    .as_mut()
-                    .and_then(|service| service.transport.as_mut()?.pop_global_received())
-            };
-            let Some(incoming) = incoming else {
-                break;
-            };
-            if accepts_online_application_packet(
-                &incoming.payload,
-                state.match_state.live_network.is_some(),
-                super::loading::pump::network_loading_active(state),
-            ) {
-                if let Err(error) = receive(state, incoming, now) {
-                    log::debug!("Ignored online match packet: {error:#}");
-                }
-            }
-            service_transport(state, now);
-        }
-        if state.match_state.lan_service.is_some() {
-            drain_match_requests(state);
-        }
-        return;
-    }
-    // BB timeout may have queued CancelJoin before this service pass. Apply
-    // that existing request FIFO before ingress can complete the same attempt;
-    // the endpoint/challenge must survive until its cleanup receipt/drain.
-    drain_requests(state, now);
-    if advance_departure(state, now, service_ok) {
-        return;
-    }
-    advance_go(state, now, service_ok);
-    loop {
-        if super::shell_network_setup::lan_go_receive_mode(state)
-            == super::shell_network_setup::LanGoReceiveMode::Defer
-        {
-            break;
-        }
-        let incoming = if let Some(live) = state.match_state.live_network.as_mut() {
-            live.pop_global_received()
-        } else {
-            state
-                .match_state
-                .lan_service
-                .as_mut()
-                .and_then(|service| service.pop_lobby_received(&state.match_state.session))
-        };
-        let Some(incoming) = incoming else {
-            break;
-        };
-        let mode = super::shell_network_setup::lan_go_receive_mode(state);
-        // gamemd's host reply wait (0x005DD6F8) also records a 0x10 map-file
-        // request. VERA guests transfer the map before GO and reply only 0x13.
-        let accepted_kind = mode != super::shell_network_setup::LanGoReceiveMode::RepliesOnly
-            || incoming
-                .payload
-                .get(..4)
-                .is_some_and(|kind| kind == LanMessageKind::ReadyToGo.raw().to_le_bytes());
-        if accepted_kind && let Err(error) = receive(state, incoming, now) {
-            log::debug!("Ignored LAN application packet: {error:#}");
-        }
-        //53FF10 marks only the head consumed;541820/5400D0 retires it.
-        let service_ok = service_transport(state, now);
-        if advance_departure(state, now, service_ok) {
-            return;
-        }
-        advance_go(state, now, service_ok);
-    }
-    poll_setup_leases(state, now);
-    // Lossy presence probes use the first available global slots before the
-    // bulk map window refills them; they add no reliable admission/retry queue.
-    announce(state, now);
-    maps::poll(state);
-    if let Some(service) = state.match_state.lan_service.as_mut() {
-        service.flush_setup();
-    }
-    poll_direct_start(state);
-    drain_setup_requests(state, now);
-    drain_match_requests(state);
-    advance_go(state, now, true);
-}
-
-fn service_transport(state: &mut AppState, now: u32) -> bool {
-    if let Some(live) = state.match_state.live_network.as_mut() {
-        live.set_presentation_hidden(state.platform.window_hidden);
-        if let Some(service) = state.match_state.lan_service.as_mut() {
+pub fn service_transport(
+    window_hidden: bool,
+    lan_service: Option<&mut LanService>,
+    live_network: Option<&mut LiveCommandSession>,
+    sim_runtime: &mut SimHost,
+    now: u32,
+) -> bool {
+    if let Some(live) = live_network {
+        live.set_presentation_hidden(window_hidden);
+        if let Some(service) = lan_service {
             LanService::flush_setup_queue(&mut service.pending_setup, &mut *live.global_mut());
         }
-        if let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Network) {
+        if let Some(runtime) = sim_runtime.write_sim(SimWrite::Network) {
             live.service_pending_commands(&mut runtime.simulation.network_command_queues(), now);
         } else {
             live.service_transport(now);
         }
         true
-    } else if let Some(transport) = state
-        .match_state
-        .lan_service
-        .as_mut()
-        .and_then(|s| s.transport.as_mut())
-    {
+    } else if let Some(transport) = lan_service.and_then(|s| s.transport.as_mut()) {
         let report = transport.service(now);
         !report.delivery_failed()
     } else {
@@ -1533,909 +1743,42 @@ fn service_transport(state: &mut AppState, now: u32) -> bool {
     }
 }
 
-fn advance_go(state: &mut AppState, now: u32, service_ok: bool) {
-    let Some(observation) = state
-        .match_state
-        .lan_service
-        .as_ref()
-        .and_then(|service| service.go_transport_observation(service_ok))
-    else {
-        return;
-    };
-    if !observation.service_ok
-        && super::shell_network_setup::lan_go_receive_mode(state)
-            != super::shell_network_setup::LanGoReceiveMode::Normal
-    {
-        // A retired failed send is not proof that its final fragment or GO
-        // arrived. Fail through the existing setup owner instead of loading.
-        super::shell_network_setup::fail_go_delivery(state);
-        return;
-    }
-    let queued = observation.queued;
-    if queued != 0 {
-        // VERA's larger setup can remain outside the native160-slot owner.
-        // Do not enter or complete the native GO drain until both are empty.
-        return;
-    }
-    let response = observation.response_time;
-    if !super::shell_network_setup::observe_lan_go_transport(
-        state,
-        now,
-        queued,
-        observation.service_ok,
-    ) {
-        return;
-    }
-    let host = state.match_state.session.host();
-    // `observe_lan_go_transport` can fail the setup, which closes the visit.
-    let Some(service) = state.match_state.lan_service.as_mut() else {
-        return;
-    };
-    service.apply_start_timing(host, true);
-    let result = (|| -> anyhow::Result<()> {
-        if !state.match_state.session.host() {
-            super::shell_network_setup::service_event(
-                state,
-                super::shell_network_setup::NetworkSetupEvent::Timing {
-                    protocol: 2,
-                    response_times: [response, response],
-                },
-            )?;
-        }
-        super::shell_network_setup::service_event(
-            state,
-            super::shell_network_setup::NetworkSetupEvent::GoCompleted,
-        )
-    })();
-    if let Err(error) = result {
-        log::error!("LAN start handoff failed: {error:#}");
-    }
+pub fn accepts_online_application_packet(payload: &[u8], live: bool, loading: bool) -> bool {
+    live || loading::is_progress(payload) || (loading && is_departure(payload))
 }
 
-/// One derived observation for the existing GO admission owner. No retained state.
-struct SetupTransportObservation {
-    queued: usize,
-    response_time: u32,
-    service_ok: bool,
-}
-
-fn advance_departure(state: &mut AppState, now: u32, service_ok: bool) -> bool {
-    let Some(service) = state.match_state.lan_service.as_mut() else {
-        return false;
-    };
-    let Some(wait) = service.departure.as_ref() else {
-        return false;
-    };
-    let canceling = matches!(wait.reason, DepartureReason::CancelJoin { .. });
-    service.flush_setup();
-    let Some(reason) = service.departure_ready(now, service_ok) else {
-        return !canceling;
-    };
-    match reason {
-        DepartureReason::CancelJoin { game_id } => {
-            service.clear_setup();
-            super::shell_lan::service_event(
-                state,
-                super::shell_lan::LanServiceEvent::JoinCanceled { game_id },
-            );
-        }
-        DepartureReason::Back => {
-            let dialog = super::shell_network_setup::dialog(state);
-            super::App::leave_shell_dialog(
-                state,
-                crate::app::frontend::shell_transition::ShellSlideKind::NetworkSetup(dialog),
-                crate::app::shell_network_setup::commit_back,
-            );
-        }
-        DepartureReason::Kicked => {
-            if let Err(error) = super::shell_network_setup::service_event(
-                state,
-                super::shell_network_setup::NetworkSetupEvent::Kicked,
-            ) {
-                log::error!("LAN kick cleanup failed: {error:#}");
-            }
-        }
-    }
-    true
-}
-
-pub(crate) fn request_setup_back(state: &mut AppState) -> anyhow::Result<()> {
-    let now = super::match_runtime::frame_pacer::frame_bucket(
-        super::match_runtime::frame_pacer::wall_clock_ms(),
-    );
-    state
-        .match_state
-        .lan_service
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("no LAN service"))?
-        .begin_departure(&state.match_state.session, DepartureReason::Back, now)?;
-    // LAN host Back (BC WndProc005DE520, original5DE733..5DE742) calls
-    // Snapshot5ED400 before publishing result2. Preserve that same profile
-    // before VERA's asynchronous departure lock makes teardown read-only.
-    if state
-        .frontend
-        .network_setup_protocol
-        .as_ref()
-        .is_some_and(|protocol| protocol.editable())
-    {
-        super::shell_network_setup::remember_setup(state);
-    }
-    super::shell_network_setup::lock_lan_departure(state);
-    Ok(())
-}
-
-fn accepts_online_application_packet(payload: &[u8], live: bool, loading: bool) -> bool {
-    live || loading::is_progress(payload)
-        || (loading
-            && payload
-                .get(..4)
-                .is_some_and(|kind| kind == LanMessageKind::Departure.raw().to_le_bytes()))
-}
-
-fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        incoming.product_id == LAN_PRODUCT_ID,
-        "different LAN product"
-    );
-    if crate::net::lan_messages::extended_setup::campaign::is_control(&incoming.payload) {
-        return receive_campaign_control(state, incoming);
-    }
-    if state
-        .match_state
-        .lan_service
-        .as_ref()
-        .and_then(|service| service.departure.as_ref())
-        .is_some_and(|wait| matches!(wait.reason, DepartureReason::CancelJoin { .. }))
-        && incoming
-            .payload
-            .get(..4)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(u32::from_le_bytes)
-            != Some(LanMessageKind::JoinCanceled.raw())
-    {
-        return Ok(());
-    }
-    if incoming.payload.starts_with(maps::MAGIC) {
-        anyhow::ensure!(
-            state.match_state.session_mode() == SessionMode::Lan,
-            "LAN map packet outside a LAN visit"
-        );
-        return maps::receive(state, incoming.source, &incoming.payload);
-    }
-    if incoming
-        .payload
-        .starts_with(crate::net::lan_messages::extended_setup::MAGIC)
-    {
-        return options::receive_extended(state, incoming.source, &incoming.payload, now);
-    }
-    if loading::is_progress(&incoming.payload) {
-        let scope = state
-            .match_state
-            .lan_service
-            .as_ref()
-            .and_then(LanService::setup_scope);
-        if let Some((source, percent)) = loading::decode_progress(
-            &state.match_state.session,
-            scope,
-            crate::net::global::GlobalMessageRef {
-                source: incoming.source,
-                product_id: incoming.product_id,
-                sequence: incoming.sequence,
-                payload: &incoming.payload,
-            },
-        )? {
-            super::loading::pump::accept_network_loading_progress(state, source, percent);
-        }
-        return Ok(());
-    }
-    if incoming.payload.len() == crate::net::lan_messages::ingame::BEACON_LEN
-        && matches!(incoming.payload.first(), Some(0x20 | 0x21))
-    {
-        //48D7AA..48D7EF: no source or session check precedes the manager.
-        let message = crate::net::lan_messages::ingame::BeaconMessage::decode(&incoming.payload)?;
-        if state.match_state.live_network.is_some() && state.match_state.sim_runtime.is_installed()
-        {
-            super::match_runtime::beacons::receive(state, message.record());
-        }
-        return Ok(());
-    }
-    let message = LanMessage::decode(&incoming.payload)?;
-    if super::loading::pump::network_loading_active(state)
-        && let Some(departed) = state.match_state.lan_service.as_ref().and_then(|service| {
-            service
-                .loading_departure_source(&state.match_state.session, incoming.source, &message)
-                .ok()
-                .flatten()
-        })
-        && state
-            .match_state
-            .session
-            .retire_network_start_on_departure(departed)
-    {
-        //Native48D81A->5DA750 has already-bound private Houses. VERA builds
-        //those after synchronous loading: cancel this attempt at its safe
-        //boundary through the existing loading-failure owner, never install
-        //a stale result or invent a partial House/roster mutation.
-        super::loading::pump::cancel_network_loading(
-            state,
-            &crate::i18n::tr("VERA:PlayerLeftWhileLoading"),
-        );
-        return Ok(());
-    }
-    if state.match_state.live_network.is_some() {
-        if message.kind() == LanMessageKind::Departure {
-            let session = &mut state.match_state.session;
-            if session.campaign_result().is_some() {
-                if let Some(source) = session.network_endpoint_source(incoming.source) {
-                    session.disconnect_network_participant(source);
-                } else {
-                    session.disconnect_network_watcher(incoming.source);
-                }
-                return Ok(());
-            }
-            //ProcessGlobalPackets48D81A uses the active private endpoint;
-            //the packet name is irrelevant. This is not a synchronized EXIT.
-            let matched = &mut state.match_state;
-            let destroyed = if let (Some(live), Some(runtime)) = (
-                matched.live_network.as_mut(),
-                matched.sim_runtime.write_sim(SimWrite::Network),
-            ) {
-                super::match_runtime::network_match::receive_departure(
-                    &mut matched.session,
-                    &mut runtime.simulation,
-                    live,
-                    incoming.source,
-                )
-            } else {
-                None
-            };
-            if let Some(destroyed) = destroyed {
-                super::match_runtime::network_match::post_connection_line(state, destroyed);
-            }
-            return Ok(());
-        }
-        if let Some(chat) = message.in_game_chat_fields() {
-            let (name, color) = super::match_runtime::network_match::chat_sender(
-                &state.match_state.session,
-                incoming.source,
-                message.name(),
-                chat.color as i32,
-            );
-            super::input::chat::receive_packet(state, &name, color, &chat.text());
-            return Ok(());
-        }
-        if let Some(taunt) = message.in_game_taunt_fields() {
-            super::input::taunt::receive(state, taunt.byte);
-            return Ok(());
-        }
-        if let Some(text) = message.beacon_text_fields() {
-            //48D7F4..48D810: like 0x20/0x21, no source or session check.
-            if state.match_state.sim_runtime.is_installed() {
-                super::match_runtime::beacons::receive_text(
-                    state,
-                    text.house,
-                    text.slot,
-                    &text.text_units(),
-                );
-            }
-            return Ok(());
-        }
-        if let Some(runtime) = state.match_state.sim_runtime.runtime()
-            && let Some((voter, target)) = super::match_runtime::network_match::decode_kick_proposal(
-                &state.match_state.session,
-                &runtime.simulation,
-                incoming.source,
-                &incoming.payload,
-            )
-        {
-            state.match_state.network_wait.queue_vote(voter, target);
-        }
-        return Ok(());
-    }
-    if matches!(
-        message.kind(),
-        LanMessageKind::Options
-            | LanMessageKind::PlayerChoices
-            | LanMessageKind::ReadyToGo
-            | LanMessageKind::StartPrompt
-            | LanMessageKind::Go
-            | LanMessageKind::Departure
-    ) {
-        let proof = message
-            .session_proof()?
-            .ok_or_else(|| anyhow::anyhow!("LAN control has no confirmed peer proof"))?;
-        if !state
-            .match_state
-            .lan_service
-            .as_ref()
-            .is_some_and(|service| service.peer_admission_matches(incoming.source, &proof))
-        {
-            return Ok(());
-        }
-    }
-    if let Some(chat) = message.in_game_chat_fields() {
-        if let Some(game) = active_game_name(state) {
-            anyhow::ensure!(
-                chat.game_name_hash == crate::net::lan_messages::game_name_hash(&game),
-                "chat belongs to a different game"
-            );
-        }
-        if let Some(line) = chat_line(&local_name(state), &message, &chat) {
-            super::shell_lan::append_chat(state, line);
-            let sound = state
-                .rules()
-                .and_then(|rules| rules.general.incoming_message_sound())
-                .map(str::to_owned);
-            super::App::play_shell_ui_sound_by_id(state, sound.as_deref());
-        }
-        return Ok(());
-    }
-    match message.payload() {
-        LanPayload::Keepalive => {
-            if setup_liveness_active(state) {
-                let keepalive = state
-                    .match_state
-                    .lan_service
-                    .as_mut()
-                    .ok_or_else(closed_visit)?
-                    .accept_setup_keepalive(&state.match_state.session, &incoming, &message, now)?;
-                let differs = match keepalive {
-                    SetupKeepalive::OtherBuild(name) => Some(format!(
-                        "direct participant {name} runs another VERA20k build"
-                    )),
-                    SetupKeepalive::OtherRules(name) => Some(format!(
-                        "direct participant {name}: {}",
-                        super::shell_network_setup::agreement::rules_differ_text(state)
-                    )),
-                    SetupKeepalive::Ignored | SetupKeepalive::Renewed => None,
-                };
-                if let Some(reason) = differs {
-                    // As when its lease runs out, with the reason.
-                    state
-                        .match_state
-                        .lan_service
-                        .as_mut()
-                        .ok_or_else(closed_visit)?
-                        .retire_setup_peer(incoming.source);
-                    super::App::fail_external_launch(state, &reason);
-                }
-            }
-        }
-        LanPayload::Options(options) => {
-            if state.frontend.network_setup_protocol.is_some() {
-                let text = options.text;
-                if matches!(text.first(), Some(b'A' | b'K')) {
-                    let source = state
-                        .match_state
-                        .session
-                        .network_endpoint_source(incoming.source)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("options sender has no admitted endpoint")
-                        })?;
-                    let value = crate::rules::ini_value::crt_atoi(
-                        &crate::util::native_string::widen_bytes(&text[1..]),
-                    );
-                    let proof = message
-                        .session_proof()?
-                        .ok_or_else(|| anyhow::anyhow!("LAN acknowledgement has no scope"))?;
-                    if value != 0
-                        && !state
-                            .match_state
-                            .lan_service
-                            .as_ref()
-                            .is_some_and(|service| service.validate_peer_agreement(&proof))
-                    {
-                        return Ok(());
-                    }
-                    if value == 0
-                        && !state
-                            .match_state
-                            .lan_service
-                            .as_ref()
-                            .is_some_and(|service| service.validate_scope(&proof))
-                    {
-                        return Ok(());
-                    }
-                    let event = if text[0] == b'A' {
-                        super::shell_network_setup::NetworkSetupEvent::PlayerReady {
-                            index: source,
-                            accepted: value != 0,
-                        }
-                    } else {
-                        super::shell_network_setup::NetworkSetupEvent::MapStatus {
-                            index: source,
-                            status: u8::try_from(value)?,
-                        }
-                    };
-                    super::shell_network_setup::service_event(state, event)?;
-                } else if text.starts_with(b"C0") {
-                    // 0x005E43CE: the host's campaign text. Like player
-                    // choices it names the session, not one options revision.
-                    ensure_host_source(state, incoming.source)?;
-                    let proof = message
-                        .session_proof()?
-                        .ok_or_else(|| anyhow::anyhow!("co-op campaign has no LAN scope"))?;
-                    if !state
-                        .match_state
-                        .lan_service
-                        .as_ref()
-                        .is_some_and(|service| service.in_room(&proof))
-                    {
-                        return Ok(());
-                    }
-                    let text = crate::util::native_string::widen_bytes(text);
-                    super::shell_network_setup::service_event(
-                        state,
-                        super::shell_network_setup::NetworkSetupEvent::CooperativeCampaign(text),
-                    )?;
-                } else {
-                    // VERA sends the full options and roster as VS31 setup.
-                    anyhow::bail!("unknown LAN options text");
-                }
-            }
-        }
-        LanPayload::PlayerChoices { text } => {
-            if state.frontend.network_setup_protocol.is_some() {
-                let proof = message
-                    .session_proof()?
-                    .ok_or_else(|| anyhow::anyhow!("player choices have no LAN scope"))?;
-                if !state
-                    .match_state
-                    .lan_service
-                    .as_ref()
-                    .is_some_and(|service| service.in_room(&proof))
-                {
-                    return Ok(());
-                }
-                anyhow::ensure!(text.first() == Some(&b'R'), "unknown player choices text");
-                let text = crate::util::native_string::widen_bytes(&text[1..]);
-                let values: Vec<_> = crate::rules::ini_value::strtok(&text, &[','])
-                    .map(crate::rules::ini_value::crt_atoi)
-                    .collect();
-                anyhow::ensure!(values.len() >= 4, "incomplete player choices");
-                let name = message.name();
-                let launch = state
-                    .match_state
-                    .session
-                    .network_setup()
-                    .ok_or_else(|| anyhow::anyhow!("no setup"))?;
-                // VERA binds the actor to the confirmed physical sender. The
-                // packet's display name cannot select another guest's row.
-                let source = state
-                    .match_state
-                    .session
-                    .network_endpoint_source(incoming.source)
-                    .filter(|&source| launch.humans[source].name.eq_ignore_ascii_case(&name))
-                    .ok_or_else(|| anyhow::anyhow!("player choices sender is not admitted"))?;
-                let mut choices =
-                    received_choices(values[0], values[1], &launch.humans[source].slot)?;
-                choices.start_position = if values[2] < 0 {
-                    crate::skirmish_launch::LaunchStartPosition::Auto
-                } else {
-                    crate::skirmish_launch::LaunchStartPosition::Position(u8::try_from(values[2])?)
-                };
-                choices.team = crate::skirmish_launch::LaunchTeam::from_shell_value(values[3]);
-                super::shell_network_setup::service_event(
-                    state,
-                    super::shell_network_setup::NetworkSetupEvent::PlayerChoices {
-                        index: source,
-                        choices,
-                        observer: values[0] == -3,
-                    },
-                )?;
-            }
-        }
-        LanPayload::ReadyToGo => {
-            let proof = message
-                .session_proof()?
-                .ok_or_else(|| anyhow::anyhow!("GO reply has no LAN scope"))?;
-            if !state
-                .match_state
-                .lan_service
-                .as_ref()
-                .is_some_and(|service| {
-                    service.validate_peer_agreement(&proof)
-                        && service.setup_maps_verified(
-                            super::shell_network_setup::campaign_room::local_map_verified(
-                                &state.match_state.session,
-                            ),
-                        )
-                        && service.setup_roster_complete(&state.match_state.session)
-                })
-            {
-                return Ok(());
-            }
-            if let Some(source_index) = state
-                .match_state
-                .session
-                .network_endpoint_source(incoming.source)
-                && state.frontend.network_setup_protocol.is_some()
-            {
-                super::shell_network_setup::service_event(
-                    state,
-                    super::shell_network_setup::NetworkSetupEvent::GoAcknowledged { source_index },
-                )?;
-            }
-        }
-        LanPayload::StartPrompt => {
-            if state.frontend.network_setup_protocol.is_some() {
-                ensure_host_source(state, incoming.source)?;
-                let proof = message
-                    .session_proof()?
-                    .ok_or_else(|| anyhow::anyhow!("start prompt has no LAN scope"))?;
-                if !state
-                    .match_state
-                    .lan_service
-                    .as_ref()
-                    .is_some_and(|service| service.in_room(&proof))
-                {
-                    return Ok(());
-                }
-                super::shell_network_setup::service_event(
-                    state,
-                    super::shell_network_setup::NetworkSetupEvent::StartPrompt,
-                )?;
-            }
-        }
-        LanPayload::Go { max_ahead } => {
-            if state.frontend.network_setup_protocol.is_some() {
-                ensure_host_source(state, incoming.source)?;
-                let proof = message
-                    .session_proof()?
-                    .ok_or_else(|| anyhow::anyhow!("GO has no LAN scope"))?;
-                if !state
-                    .match_state
-                    .lan_service
-                    .as_ref()
-                    .is_some_and(|service| {
-                        service.validate_peer_agreement(&proof)
-                            && service.setup_maps_verified(
-                                super::shell_network_setup::campaign_room::local_map_verified(
-                                    &state.match_state.session,
-                                ),
-                            )
-                            && service.setup_roster_complete(&state.match_state.session)
-                    })
-                {
-                    return Ok(());
-                }
-                verify_setup_agreement(state)?;
-                let seed = state
-                    .match_state
-                    .session
-                    .network_start_seed()
-                    .ok_or_else(|| anyhow::anyhow!("GO before host options"))?;
-                super::shell_network_setup::service_event(
-                    state,
-                    super::shell_network_setup::NetworkSetupEvent::HostGo {
-                        agreed_seed: seed,
-                        max_ahead_frames: max_ahead,
-                    },
-                )?;
-            }
-        }
-        LanPayload::Advertisement { flags } => {
-            let local = local_name(state);
-            let name = message.name();
-            if name.eq_ignore_ascii_case(&local) {
-                return Ok(());
-            }
-            let service = state
-                .match_state
-                .lan_service
-                .as_mut()
-                .ok_or_else(closed_visit)?;
-            let open = flags & 1 != 0;
-            service.record_advertised_game(incoming.source, name, open, now);
-            project_games(state);
-        }
-        LanPayload::Discovery => {
-            if state.match_state.session.host()
-                && let Some(launch) = state.match_state.session.network_setup()
-            {
-                let name = launch
-                    .humans
-                    .first()
-                    .map(|human| human.name.clone())
-                    .unwrap_or_default();
-                let advertisement = LanMessage::advertisement(&name, true)?;
-                send(state, &advertisement, direct(incoming.source), true);
-            }
-        }
-        LanPayload::JoinRequest(request) => {
-            offer_join(state, incoming.source, &message, request, now)?
-        }
-        LanPayload::JoinConfirm => confirm_join(state, incoming.source, &message, now)?,
-        LanPayload::CancelJoin => cancel_join(state, incoming.source, &message)?,
-        LanPayload::JoinCanceled => {
-            let proof = message
-                .session_proof()?
-                .ok_or_else(|| anyhow::anyhow!("cancel receipt has no proof"))?;
-            let service = state
-                .match_state
-                .lan_service
-                .as_mut()
-                .ok_or_else(closed_visit)?;
-            service.accept_cancel_receipt(incoming.source, &proof);
-        }
-        LanPayload::JoinAccepted(_) => {
-            let proof = message
-                .session_proof()?
-                .ok_or_else(|| anyhow::anyhow!("challenge has no proof"))?;
-            let name = local_name(state);
-            let service = state
-                .match_state
-                .lan_service
-                .as_mut()
-                .ok_or_else(closed_visit)?;
-            if !service.accepts_join_reply(incoming.source, &proof) {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                proof.version == super::shell_network_setup::agreement::version()
-                    && proof.admission_nonce != [0; 16],
-                "invalid LAN admission challenge"
-            );
-            let confirmation = LanMessage::named(LanNamedMessage::JoinConfirm, &name)?
-                .with_session_proof(&proof)?;
-            anyhow::ensure!(
-                service.queue_setup(std::iter::once((
-                    confirmation.as_bytes().to_vec(),
-                    direct(incoming.source)
-                )))?,
-                "LAN confirmation queue is full"
-            );
-            service.setup_scope = Some(proof.scope);
-            service.admission_nonce = Some(proof.admission_nonce);
-        }
-        LanPayload::JoinConfirmed(fields) => {
-            // A VERA room's observer may sit on any row.
-            let several_observers = super::shell_network_setup::setup_dialog(
-                state,
-                false,
-                crate::ui::multiplayer_setup::SetupFlavor::Lan,
-            )
-            .modern;
-            let service = state
-                .match_state
-                .lan_service
-                .as_mut()
-                .ok_or_else(closed_visit)?;
-            let proof = message
-                .session_proof()?
-                .ok_or_else(|| anyhow::anyhow!("LAN acceptance has no session proof"))?;
-            if !service.accepts_join_reply(incoming.source, &proof) {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                proof.version == super::shell_network_setup::agreement::version(),
-                "LAN host build mismatch"
-            );
-            anyhow::ensure!(
-                service.admission_nonce == Some(proof.admission_nonce),
-                "unconfirmed LAN admission"
-            );
-            service.setup_scope = Some(proof.scope);
-            let record = PeerAdmissionRecord::project(
-                service.peer_admissions.remove(&incoming.source),
-                message.name(),
-                PeerAdmission {
-                    join_nonce: [0; 16],
-                    admission_nonce: [0; 16],
-                },
-            );
-            service.peer_admissions.insert(incoming.source, record);
-            let mut local = state.frontend.multiplayer_shell_runtime.local_participant();
-            local.raw_slot_index = Some(u8::try_from(fields.assigned_row)?);
-            local.slot = received_choices(fields.country, fields.color, &local.slot)?;
-            local.role = crate::skirmish_launch::LaunchHumanRole::from_observer(
-                (several_observers || fields.assigned_row == fields.observer_row)
-                    && fields.country == -3,
-            );
-            let mut host = local.clone();
-            host.name = message.name();
-            // Host identity is held as envelope metadata until its own type3
-            // arrives; Packet7 contains the guest's choices, not the host's.
-            service.admitted_host = Some((host.name.clone(), incoming.source));
-            service.pending_host = None;
-            service.force_query = true;
-            service.force_presence = true;
-            super::shell_lan::service_event(
-                state,
-                super::shell_lan::LanServiceEvent::JoinAccepted(
-                    super::shell_lan::LanJoinAcceptance {
-                        game_id: endpoint_id(incoming.source),
-                        local,
-                        host,
-                        observer_row: u8::try_from(fields.observer_row).ok().filter(|row| {
-                            usize::from(*row) < crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT
-                        }),
-                    },
-                ),
-            );
-        }
-        LanPayload::ParticipantDetails(fields) => {
-            if state.frontend.network_setup_protocol.is_some() {
-                accept_participant(state, incoming.source, &message, fields)?;
-            } else {
-                observe_participant(state, incoming.source, message, now);
-            }
-        }
-        LanPayload::Presence { .. } => observe_participant(state, incoming.source, message, now),
-        LanPayload::GameQuery => {
-            if state.match_state.session.network_setup().is_some() {
-                let game_name = active_game_name(state);
-                if let Some(game_name) = game_name
-                    .as_deref()
-                    .filter(|&game_name| game_name == message.name())
-                {
-                    let local = state
-                        .match_state
-                        .session
-                        .network_setup()
-                        .expect("setup")
-                        .local_player();
-                    let fields = crate::net::lan_messages::LanParticipantDetails {
-                        country: local.slot.country_shell_value(local.is_observer()),
-                        color: local.slot.color_shell_value(),
-                        game_name_hash: crate::net::lan_messages::game_name_hash(game_name),
-                        field_0x53: u32::from(local.raw_slot_index.unwrap_or(0)),
-                        field_0x57: u32::from(local.is_observer()),
-                    };
-                    //5DC170 leaves an empty serial when its registry read fails.
-                    let name = local.name.clone();
-                    let proof = state
-                        .match_state
-                        .lan_service
-                        .as_ref()
-                        .ok_or_else(closed_visit)?
-                        .control_proof()?;
-                    let response =
-                        LanMessage::participant(&name, &[], fields)?.with_session_proof(&proof)?;
-                    send(state, &response, direct(incoming.source), true);
-                }
-            }
-        }
-        LanPayload::Departure => {
-            let proof = message
-                .session_proof()?
-                .ok_or_else(|| anyhow::anyhow!("departure has no LAN scope"))?;
-            if !state
-                .match_state
-                .lan_service
-                .as_ref()
-                .is_some_and(|service| service.in_room(&proof))
-            {
-                return Ok(());
-            }
-            if let Some(source) = state
-                .match_state
-                .session
-                .network_endpoint_source(incoming.source)
-                && state.frontend.network_setup_protocol.is_some()
-            {
-                state
-                    .match_state
-                    .lan_service
-                    .as_mut()
-                    .ok_or_else(closed_visit)?
-                    .peer_admissions
-                    .remove(&incoming.source);
-                if state
-                    .match_state
-                    .lan_service
-                    .as_ref()
-                    .and_then(|s| s.admitted_host.as_ref())
-                    .is_some_and(|(_, endpoint)| *endpoint == incoming.source)
-                {
-                    super::shell_network_setup::service_event(
-                        state,
-                        super::shell_network_setup::NetworkSetupEvent::HostLeft,
-                    )?;
-                } else {
-                    super::shell_network_setup::service_event(
-                        state,
-                        super::shell_network_setup::NetworkSetupEvent::ParticipantLeft {
-                            index: source,
-                        },
-                    )?;
-                    if state.match_state.session.host()
-                        && let Some(protocol) = state.frontend.network_setup_protocol.as_mut()
-                    {
-                        protocol.republish_setup();
-                    }
-                }
-            }
-        }
-        LanPayload::JoinDenied { reason } => {
-            if let Some(service) = state.match_state.lan_service.as_ref()
-                && service.pending_host == Some(incoming.source)
-            {
-                let proof = message
-                    .session_proof()?
-                    .ok_or_else(|| anyhow::anyhow!("LAN denial has no request proof"))?;
-                if service.join_nonce != Some(proof.join_nonce) {
-                    return Ok(());
-                }
-                let game_id = endpoint_id(incoming.source);
-                super::shell_lan::service_event(
-                    state,
-                    super::shell_lan::LanServiceEvent::JoinDenied { game_id, reason },
-                );
-                state
-                    .match_state
-                    .lan_service
-                    .as_mut()
-                    .ok_or_else(closed_visit)?
-                    .pending_host = None;
-            } else if state.frontend.network_setup_protocol.is_some() {
-                let proof = message
-                    .session_proof()?
-                    .ok_or_else(|| anyhow::anyhow!("kick has no LAN scope"))?;
-                if !state
-                    .match_state
-                    .lan_service
-                    .as_ref()
-                    .is_some_and(|service| service.in_room(&proof))
-                {
-                    return Ok(());
-                }
-                let service = state
-                    .match_state
-                    .lan_service
-                    .as_ref()
-                    .ok_or_else(closed_visit)?;
-                if proof.join_nonce != service.join_nonce.unwrap_or([0; 16])
-                    || proof.admission_nonce != service.admission_nonce.unwrap_or([0; 16])
-                {
-                    return Ok(());
-                }
-                state
-                    .match_state
-                    .lan_service
-                    .as_mut()
-                    .ok_or_else(closed_visit)?
-                    .begin_kicked_exit(&state.match_state.session, incoming.source, now)?;
-                super::shell_network_setup::lock_lan_departure(state);
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+fn is_departure(payload: &[u8]) -> bool {
+    payload
+        .get(..4)
+        .is_some_and(|kind| kind == LanMessageKind::Departure.raw().to_le_bytes())
 }
 
 /// A LAN stage continues on the same socket and admitted global scope.
 /// Clear private command traffic before loading its successor.
-pub(crate) fn hold_transport_for_continuation(state: &mut AppState) {
-    if state.match_state.session_mode() != SessionMode::Lan {
+pub fn hold_transport_for_continuation(
+    lan_service: Option<&mut LanService>,
+    live_network: &mut Option<LiveCommandSession>,
+    session_mode: SessionMode,
+) {
+    if session_mode != SessionMode::Lan {
         return;
     }
-    if let (Some(service), Some(live)) = (
-        state.match_state.lan_service.as_mut(),
-        state.match_state.live_network.take(),
-    ) {
+    if let (Some(service), Some(live)) = (lan_service, live_network.take()) {
         let mut transport = live.into_transport();
         transport.connections_mut().reset();
         service.transport = Some(transport);
     }
 }
 
-pub(crate) fn advance_campaign_transport(
-    state: &mut AppState,
+pub fn advance_campaign_transport(
+    lan_service: Option<&mut LanService>,
+    live_network: &mut Option<LiveCommandSession>,
     receipts: Vec<GlobalMessage>,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
-    let service = state
-        .match_state
-        .lan_service
-        .as_mut()
-        .context("no LAN campaign service")?;
+    let service = lan_service.context("no LAN campaign service")?;
     let scope = service.setup_scope.context("no LAN campaign scope")?;
-    let live = state
-        .match_state
-        .live_network
-        .take()
-        .context("no LAN campaign transport")?;
+    let live = live_network.take().context("no LAN campaign transport")?;
     let mut transport = live.into_transport();
     let next = transport.advance_lan_stage_scope(scope, receipts);
     service.transport = Some(transport);
@@ -2444,80 +1787,94 @@ pub(crate) fn advance_campaign_transport(
     Ok(())
 }
 
-pub(crate) mod cooperative;
-mod loading;
-mod maps;
-mod options;
-pub(crate) use loading::LoadingNetworkService;
-
-use super::{App, match_runtime, shell_lan, shell_network_setup};
-
+mod automation;
+pub use automation::is_control as is_automation_control;
+pub mod cooperative;
 mod gameplay;
-mod lobby;
+pub mod loading;
+pub mod lobby;
+pub mod maps;
 mod online;
-mod setup_room;
-pub(crate) use gameplay::{install_gameplay, return_transport};
-use gameplay::{send_bytes, send_sources};
-use lobby::{
-    accept_participant, active_game_name, cancel_join, chat_line, chat_packet, confirm_join,
-    drain_requests, offer_join, project_games, received_choices,
+pub mod options;
+pub mod picks;
+pub mod setup_room;
+
+pub use gameplay::{install_gameplay, relay_holds_place, return_transport, send_bytes, send_sources};
+pub use loading::LoadingNetworkService;
+pub use lobby::{
+    active_game_name, admits_participant, chat_line, chat_packet, confirmed_join_message,
+    join_denial, offer_join, send_join_denial,
 };
-#[cfg(test)]
-pub(crate) use online::DirectAdmission;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) use online::begin_direct_spawn;
-use online::poll_direct_start;
-pub(crate) use online::{
-    apply_online_timing, begin_online_latency_probe, has_online_relay_route,
-    install_online_transport, mark_online_restore, online_peer_round_trips, online_restore,
-    renew_online_relay,
+pub use online::{
+    DirectAdmission, apply_online_timing, begin_online_latency_probe, has_online_relay_route,
+    install_online_transport, leave_closed_start, leave_failed_start, mark_online_restore,
+    online_peer_round_trips, online_restore, online_start_pending, renew_online_relay,
 };
-pub(crate) use setup_room::{admitted_host_room, force_presence, prepare_host_timing};
-use setup_room::{
-    announce, drain_setup_requests, ensure_host_source, observe_participant, poll_setup_leases,
-    project_players, remote_sources, setup_liveness_active,
+pub use setup_room::{
+    admitted_host_room, announce, ensure_host_source, force_presence, prepare_host_timing,
+    remote_sources, setup_liveness_active, short_options,
 };
 
 fn campaign_control_scope(
-    state: &AppState,
-) -> Option<(Option<crate::net::lan_messages::SessionScope>, u32)> {
-    let session = &state.match_state.session;
+    lan_service: Option<&LanService>,
+    live_network: Option<&LiveCommandSession>,
+    session: &MatchSession,
+) -> Option<(Option<SessionScope>, u32)> {
     let attempt = session.campaign_room()?.attempt;
     let scope = match session.network_return_context()?.session_mode() {
-        SessionMode::Lan => Some(state.match_state.lan_service.as_ref()?.setup_scope()?),
-        SessionMode::Wol if state.match_state.live_network.is_some() => None,
+        SessionMode::Lan => Some(lan_service?.setup_scope()?),
+        SessionMode::Wol if live_network.is_some() => None,
         _ => return None,
     };
     Some((scope, attempt))
 }
 
 /// The admitted transport peer, not the role source sorted by the manifest.
-pub(crate) fn campaign_host_source(state: &AppState) -> Option<usize> {
-    let session = &state.match_state.session;
+pub fn campaign_host_source(
+    lan_service: Option<&LanService>,
+    session: &MatchSession,
+) -> Option<usize> {
     if session.host() {
-        return super::match_runtime::network_match::local_source(session);
+        return crate::app::match_runtime::network_match::local_source(session);
     }
-    let (_, endpoint) = state
-        .match_state
-        .lan_service
-        .as_ref()?
-        .admitted_host
-        .as_ref()?;
+    let (_, endpoint) = lan_service?.admitted_host.as_ref()?;
     session.network_endpoint_source(*endpoint)
 }
 
-pub(crate) enum CampaignControlSend {
+/// Who a campaign's games wait for now (`CampaignQuorum`). `None` for a game
+/// that only watches: nobody waits for it, nor it for them.
+pub fn campaign_quorum(
+    lan_service: Option<&LanService>,
+    live_network: Option<&LiveCommandSession>,
+    session: &MatchSession,
+) -> Option<CampaignQuorum> {
+    let (absent, lapsed) = live_network.map_or((0, 0), |live| {
+        (live.absent_sources(), live.ever_silent_sources())
+    });
+    Some(CampaignQuorum::new(
+        session.network_connected_source_indices(),
+        absent,
+        lapsed,
+        crate::app::match_runtime::network_match::local_source(session)?,
+        campaign_host_source(lan_service, session),
+    ))
+}
+
+pub enum CampaignControlSend {
     Immediate,
     Queued(crate::net::global::GlobalBatch),
 }
 
-pub(crate) fn send_campaign_control(
-    state: &mut AppState,
+pub fn send_campaign_control(
+    lan_service: Option<&mut LanService>,
+    live_network: Option<&mut LiveCommandSession>,
+    session: &MatchSession,
     recipients: &[usize],
     signal: crate::net::lan_messages::extended_setup::campaign::Signal,
 ) -> Option<CampaignControlSend> {
     use crate::net::lan_messages::extended_setup::campaign::{Record, Signal};
-    let (scope, attempt) = campaign_control_scope(state)?;
+    let (scope, attempt) =
+        campaign_control_scope(lan_service.as_deref(), live_network.as_deref(), session)?;
     let bytes = Record {
         scope,
         attempt,
@@ -2526,19 +1883,14 @@ pub(crate) fn send_campaign_control(
     .encode();
     let endpoints = recipients
         .iter()
-        .map(|&source| state.match_state.session.network_endpoint(source))
+        .map(|&source| session.network_endpoint(source))
         .collect::<Option<Vec<_>>>()?;
-    if matches!(signal, Signal::StageAbort | Signal::NarrativeAbort { .. }) {
-        // Both callers reset the match transport before the next I/O poll.
-        // Write these terminal records on the still-admitted route now.
-        let sent = if let Some(live) = state.match_state.live_network.as_mut() {
+    if signal == Signal::StageAbort {
+        // The caller resets the match transport before the next I/O poll.
+        // Write this terminal record on the still-admitted route now.
+        let sent = if let Some(live) = live_network {
             live.send_terminal_global(&bytes, &endpoints)
-        } else if let Some(transport) = state
-            .match_state
-            .lan_service
-            .as_mut()
-            .and_then(|service| service.transport.as_mut())
-        {
+        } else if let Some(transport) = lan_service.and_then(|service| service.transport.as_mut()) {
             transport.send_terminal_global(&bytes, &endpoints)
         } else {
             return None;
@@ -2549,13 +1901,10 @@ pub(crate) fn send_campaign_control(
         }
         return Some(CampaignControlSend::Immediate);
     }
-    let batch = if let Some(live) = state.match_state.live_network.as_mut() {
+    let batch = if let Some(live) = live_network {
         live.global_mut().send_reliable_batch(&bytes, &endpoints)
     } else {
-        state
-            .match_state
-            .lan_service
-            .as_mut()?
+        lan_service?
             .transport
             .as_mut()?
             .global_mut()
@@ -2564,137 +1913,195 @@ pub(crate) fn send_campaign_control(
     Some(CampaignControlSend::Queued(batch))
 }
 
-fn receive_campaign_control(state: &mut AppState, incoming: GlobalMessage) -> anyhow::Result<()> {
-    use crate::net::lan_messages::extended_setup::campaign::{Record, Signal};
+/// Decode and scope-check one incoming campaign control record. Returns
+/// `Ok(None)` when the packet belongs to another scope or a disconnected peer.
+pub fn decode_campaign_control(
+    lan_service: Option<&LanService>,
+    live_network: Option<&LiveCommandSession>,
+    session: &MatchSession,
+    incoming: &GlobalMessage,
+) -> anyhow::Result<Option<(usize, crate::net::lan_messages::extended_setup::campaign::Record)>> {
+    use crate::net::lan_messages::extended_setup::campaign::Record;
     let Some(record) = Record::decode(&incoming.payload) else {
         anyhow::bail!("invalid campaign control record");
     };
-    if campaign_control_scope(state) != Some((record.scope, record.attempt)) {
-        return Ok(());
+    if campaign_control_scope(lan_service, live_network, session)
+        != Some((record.scope, record.attempt))
+    {
+        return Ok(None);
     }
-    let session = &state.match_state.session;
     let Some(source) = session
         .network_endpoint_source(incoming.source)
         .filter(|source| session.network_connected_source_indices().contains(source))
     else {
-        return Ok(());
+        return Ok(None);
     };
-    match record.signal {
-        Signal::NarrativeReady { .. }
-        | Signal::NarrativeRelease { .. }
-        | Signal::NarrativeAbort { .. } => {
-            super::match_runtime::narrative_sync::receive(state, source, record.signal);
-        }
-        Signal::StageVote(_)
-        | Signal::StagePrepare { .. }
-        | Signal::StageAccepted(_)
-        | Signal::StageBegin(_)
-        | Signal::StageBegun(_)
-        | Signal::StageAbort => {
-            let receipt = (record.scope.is_some()
-                && matches!(record.signal, Signal::StageBegun(_)))
-            .then_some(incoming);
-            super::match_runtime::stage_result::receive(state, source, record.signal, receipt);
-        }
-    }
-    Ok(())
+    Ok(Some((source, record)))
 }
 
-fn drain_match_requests(state: &mut AppState) {
-    use super::match_runtime::session::NetworkSendRequest;
-    if let Some(service) = state.match_state.lan_service.as_mut()
-        && let Err(error) = service.drain_loading_reports(&mut state.match_state.session)
-    {
-        // The held loader fails its load on the same error.
-        log::warn!("Loading report failed: {error:#}");
-        super::loading::pump::cancel_network_loading(state, &crate::i18n::tr("VERA:LoadingFailed"));
+/// Drain queued in-match / cooperative-round send requests. Callers drain
+/// loading reports (`LanService::drain_loading_reports`) and cancel failed
+/// loading before calling this so a retiring attempt cannot send stale traffic.
+pub fn drain_match_requests(
+    mut lan_service: Option<&mut LanService>,
+    mut live_network: Option<&mut LiveCommandSession>,
+    session: &mut MatchSession,
+    sim_runtime: &SimHost,
+    fallback_local_name: impl FnOnce() -> String,
+) {
+    use crate::app::match_runtime::session::NetworkSendRequest;
+    let requests = session.take_network_send_requests();
+    if requests.is_empty() {
+        return;
     }
-    let requests = state.match_state.session.take_network_send_requests();
+    let fallback_local_name = fallback_local_name();
     for request in requests {
         match request {
             NetworkSendRequest::ProposeKick { target_source } => {
-                if let Some(runtime) = state.match_state.sim_runtime.runtime()
-                    && let Some(message) = super::match_runtime::network_match::encode_kick_proposal(
-                        &state.match_state.session,
-                        &runtime.simulation,
-                        target_source,
-                    )
+                if let Some(runtime) = sim_runtime.runtime()
+                    && let Some(message) =
+                        crate::app::match_runtime::network_match::encode_kick_proposal(
+                            session,
+                            &runtime.simulation,
+                            target_source,
+                        )
                 {
-                    let local = super::match_runtime::network_match::local_source(
-                        &state.match_state.session,
-                    );
-                    let sources: Vec<_> = state
-                        .match_state
-                        .session
+                    let local = crate::app::match_runtime::network_match::local_source(session);
+                    let sources: Vec<_> = session
                         .network_connected_source_indices()
                         .iter()
                         .copied()
                         .filter(|source| Some(*source) != local)
                         .collect();
-                    send_sources(state, &message, sources);
+                    send_sources(
+                        lan_service.as_deref_mut(),
+                        live_network.as_deref_mut(),
+                        session,
+                        &message,
+                        sources,
+                    );
                 }
             }
-            NetworkSendRequest::Chat { recipients, text } => {
+            NetworkSendRequest::Chat {
+                recipients,
+                text,
+                scope,
+            } => {
                 // BC6's chat writes [0x7EEF2C] (0x0046E126).
-                let session = &state.match_state.session;
                 let color = if session.cooperative_round().is_some() {
                     crate::ui::wol_chat::PUBLIC_COLOR as i32
                 } else {
-                    super::match_runtime::network_match::local_source(session).map_or(-2, |local| {
-                        super::match_runtime::network_match::participant_color(session, local)
-                    })
+                    crate::app::match_runtime::network_match::local_source(session).map_or(
+                        -2,
+                        |local| {
+                            crate::app::match_runtime::network_match::participant_color(
+                                session, local,
+                            )
+                        },
+                    )
                 };
-                let game_name = active_game_name(state).unwrap_or_default();
-                if let Ok(message) =
-                    LanMessage::in_game_chat(&local_name(state), color as u32, &game_name, &text)
-                {
-                    send_sources(state, message.as_bytes(), recipients);
+                let game_name = active_game_name(lan_service.as_deref(), session).unwrap_or_default();
+                if let Ok(mut message) = LanMessage::in_game_chat(
+                    &local_name_or(session, &fallback_local_name),
+                    color as u32,
+                    &game_name,
+                    &text,
+                ) {
+                    message.tag_chat_scope(scope);
+                    send_sources(
+                        lan_service.as_deref_mut(),
+                        live_network.as_deref_mut(),
+                        session,
+                        message.as_bytes(),
+                        recipients,
+                    );
                 }
             }
             NetworkSendRequest::Taunt { recipients, byte } => {
-                let session = &state.match_state.session;
-                let color = super::match_runtime::network_match::local_source(session)
-                    .map_or(-2, |local| {
-                        super::match_runtime::network_match::participant_color(session, local)
-                    });
-                let game_name = active_game_name(state).unwrap_or_default();
-                if let Ok(message) =
-                    LanMessage::in_game_taunt(&local_name(state), color as u32, &game_name, byte)
-                {
-                    send_sources(state, message.as_bytes(), recipients);
+                let color = crate::app::match_runtime::network_match::local_source(session).map_or(
+                    -2,
+                    |local| {
+                        crate::app::match_runtime::network_match::participant_color(session, local)
+                    },
+                );
+                let game_name = active_game_name(lan_service.as_deref(), session).unwrap_or_default();
+                if let Ok(message) = LanMessage::in_game_taunt(
+                    &local_name_or(session, &fallback_local_name),
+                    color as u32,
+                    &game_name,
+                    byte,
+                ) {
+                    send_sources(
+                        lan_service.as_deref_mut(),
+                        live_network.as_deref_mut(),
+                        session,
+                        message.as_bytes(),
+                        recipients,
+                    );
                 }
             }
             NetworkSendRequest::Beacon(record) => {
-                if let Ok(message) =
-                    crate::net::lan_messages::ingame::BeaconMessage::new(&local_name(state), record)
-                {
-                    let peers: Vec<_> =
-                        super::match_runtime::network_match::nodes(&state.match_state.session)
-                            .into_iter()
-                            .skip(1)
-                            .collect();
-                    send_sources(state, message.as_bytes(), peers);
+                if let Ok(message) = crate::net::lan_messages::ingame::BeaconMessage::new(
+                    &local_name_or(session, &fallback_local_name),
+                    record,
+                ) {
+                    let peers: Vec<_> = crate::app::match_runtime::network_match::nodes(session)
+                        .into_iter()
+                        .skip(1)
+                        .collect();
+                    send_sources(
+                        lan_service.as_deref_mut(),
+                        live_network.as_deref_mut(),
+                        session,
+                        message.as_bytes(),
+                        peers,
+                    );
                 }
             }
             NetworkSendRequest::BeaconText { house, slot, text } => {
-                if let Ok(message) = LanMessage::beacon_text(&local_name(state), house, slot, &text)
-                {
-                    let peers: Vec<_> =
-                        super::match_runtime::network_match::nodes(&state.match_state.session)
-                            .into_iter()
-                            .skip(1)
-                            .collect();
-                    send_sources(state, message.as_bytes(), peers);
+                if let Ok(message) = LanMessage::beacon_text(
+                    &local_name_or(session, &fallback_local_name),
+                    house,
+                    slot,
+                    &text,
+                ) {
+                    let peers: Vec<_> = crate::app::match_runtime::network_match::nodes(session)
+                        .into_iter()
+                        .skip(1)
+                        .collect();
+                    send_sources(
+                        lan_service.as_deref_mut(),
+                        live_network.as_deref_mut(),
+                        session,
+                        message.as_bytes(),
+                        peers,
+                    );
                 }
             }
             // BC6's records; an ordinary Battle match never emits them.
-            other => cooperative::send(state, other),
+            other => {
+                let mode = session
+                    .active_mode(sim_runtime.runtime().map(|rt| rt.simulation.session()));
+                cooperative::send(
+                    lan_service.as_deref_mut(),
+                    live_network.as_deref_mut(),
+                    session,
+                    mode,
+                    &fallback_local_name,
+                    other,
+                );
+            }
         }
     }
 }
 
-pub(crate) fn close(state: &mut AppState) {
-    if let Some(service) = state.match_state.lan_service.as_mut() {
+pub fn close(
+    lan_service: &mut Option<LanService>,
+    live_network: Option<&mut LiveCommandSession>,
+    session: &MatchSession,
+    fallback_local_name: &str,
+) {
+    if let Some(service) = lan_service.as_mut() {
         if let Some(transport) = service.transport.as_mut()
             && transport.relay_source().is_some()
         {
@@ -2711,19 +2118,21 @@ pub(crate) fn close(state: &mut AppState) {
             {
                 return;
             }
-            state.match_state.lan_service = None;
+            *lan_service = None;
             return;
         }
     }
     // A room, loading screen or match drops an unproven departure, so one
     // sent from there carries this visit's proof and goes to each player too.
-    let proof = state
-        .match_state
-        .lan_service
+    let proof = lan_service
         .as_ref()
         .and_then(|service| service.control_proof().ok());
-    let packets = departure_packets(&state.match_state.session, proof.as_ref()).or_else(|_| {
-        LanMessage::named(LanNamedMessage::Departure, &local_name(state)).map(|message| {
+    let packets = departure_packets(session, proof.as_ref()).or_else(|_| {
+        LanMessage::named(
+            LanNamedMessage::Departure,
+            &local_name_or(session, fallback_local_name),
+        )
+        .map(|message| {
             vec![(
                 message.as_bytes().to_vec(),
                 GlobalDestination::Broadcast { port_override: 0 },
@@ -2731,25 +2140,32 @@ pub(crate) fn close(state: &mut AppState) {
         })
     });
     if let Ok(packets) = packets {
+        let mut live = live_network;
         for (bytes, destination) in packets {
-            send_bytes(state, &bytes, destination, false);
+            send_bytes(
+                lan_service.as_mut(),
+                live.as_deref_mut(),
+                &bytes,
+                destination,
+                false,
+            );
         }
-        if let Some(transport) = state
-            .match_state
-            .lan_service
+        if let Some(transport) = lan_service
             .as_mut()
             .and_then(|service| service.transport.as_mut())
         {
-            transport.service_before_close(super::match_runtime::frame_pacer::wall_clock_bucket);
+            transport.service_before_close(
+                crate::app::match_runtime::frame_pacer::wall_clock_bucket,
+            );
         }
     }
-    state.match_state.lan_service = None;
+    *lan_service = None;
 }
 
 /// The local player's departure to each other admitted player and the
 /// broadcast address, carrying `proof` when the visit has one.
 fn departure_packets(
-    session: &super::match_runtime::session::MatchSession,
+    session: &MatchSession,
     proof: Option<&LanSessionProof>,
 ) -> anyhow::Result<Vec<(Vec<u8>, GlobalDestination)>> {
     let launch = session
@@ -2768,42 +2184,33 @@ fn departure_packets(
     Ok(packets)
 }
 
-pub(crate) fn online_retirement_pending(state: &AppState) -> bool {
-    state
-        .match_state
-        .lan_service
-        .as_ref()
-        .is_some_and(|service| {
-            service.online_closing
-                || service
-                    .transport
-                    .as_ref()
-                    .is_some_and(LanUdpTransport::relay_retirement_pending)
-        })
+pub fn online_retirement_pending(lan_service: Option<&LanService>) -> bool {
+    lan_service.is_some_and(|service| {
+        service.online_closing
+            || service
+                .transport
+                .as_ref()
+                .is_some_and(LanUdpTransport::relay_retirement_pending)
+    })
 }
 
 /// Resume only a previously requested online close. This remains reachable
 /// from Main Menu after the HTTP visit and MatchSession context are retired.
-pub(crate) fn poll_online_retirement(state: &mut AppState) {
-    let Some(service) = state
-        .match_state
-        .lan_service
-        .as_mut()
-        .filter(|service| service.online_closing)
-    else {
+pub fn poll_online_retirement(lan_service: &mut Option<LanService>) {
+    let Some(service) = lan_service.as_mut().filter(|service| service.online_closing) else {
         return;
     };
     if let Some(transport) = service.transport.as_mut() {
-        transport.service(super::match_runtime::frame_pacer::wall_clock_bucket());
+        transport.service(crate::app::match_runtime::frame_pacer::wall_clock_bucket());
         if transport.relay_retirement_pending() {
             return;
         }
     }
-    state.match_state.lan_service = None;
+    *lan_service = None;
 }
 
 fn gameplay_connections(
-    session: &super::match_runtime::session::MatchSession,
+    session: &MatchSession,
     sim: &crate::sim::world::Simulation,
     timing: RetryTiming,
 ) -> anyhow::Result<(i8, u32, LanConnections)> {
@@ -2811,7 +2218,7 @@ fn gameplay_connections(
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("LAN startup has no admitted roster"))?;
     let local = launch.local_player_index;
-    let local_house = super::match_runtime::network_match::source_house(session, sim, local)
+    let local_house = crate::app::match_runtime::network_match::source_house(session, sim, local)
         .ok_or_else(|| anyhow::anyhow!("local LAN participant has no constructed House"))?;
     let connected = session.network_connected_source_indices();
     anyhow::ensure!(
@@ -2826,8 +2233,9 @@ fn gameplay_connections(
         .copied()
         .filter(|source| *source != local)
         .map(|source| {
-            let house = super::match_runtime::network_match::source_house(session, sim, source)
-                .ok_or_else(|| anyhow::anyhow!("LAN source {source} has no constructed House"))?;
+            let house =
+                crate::app::match_runtime::network_match::source_house(session, sim, source)
+                    .ok_or_else(|| anyhow::anyhow!("LAN source {source} has no constructed House"))?;
             let endpoint = session
                 .network_endpoint(source)
                 .ok_or_else(|| anyhow::anyhow!("LAN source {source} has no accepted endpoint"))?;
@@ -2848,14 +2256,14 @@ fn gameplay_connections(
     Ok((i8::try_from(local_house)?, seed, connections))
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_app_services))]
 pub(crate) fn loading_test_pair() -> (
     LanService,
-    super::match_runtime::session::MatchSession,
-    super::match_bootstrap::LoadingStartup,
+    MatchSession,
+    crate::app::match_bootstrap::LoadingStartup,
     LanService,
-    super::match_runtime::session::MatchSession,
-    super::match_bootstrap::LoadingStartup,
+    MatchSession,
+    crate::app::match_bootstrap::LoadingStartup,
 ) {
     let mut host = tests::service();
     let mut guest = tests::service();
@@ -2891,5 +2299,113 @@ pub(crate) fn loading_test_pair() -> (
     )
 }
 
-#[cfg(test)] // shared by test groups
+/// Non-transmitting OS route probe for the host's primary local address.
+/// No packets are sent on the wire; falls back to loopback if unrouted.
+fn probe_local_ip() -> IpAddr {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        for (bind, target) in [
+            ("0.0.0.0:0", "1.1.1.1:80"),
+            ("[::]:0", "[2606:4700:4700::1111]:80"),
+        ] {
+            if let Ok(socket) = std::net::UdpSocket::bind(bind)
+                && socket.connect(target).is_ok()
+                && let Ok(local) = socket.local_addr()
+            {
+                let ip = local.ip();
+                if !ip.is_unspecified() {
+                    return ip;
+                }
+            }
+        }
+    }
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+/// Formats a host share address, omitting the port when it is the default LAN port.
+fn format_share_address(ip: IpAddr, port: u16) -> String {
+    if port == DEFAULT_LAN_PORT {
+        ip.to_string()
+    } else {
+        SocketAddr::new(ip, port).to_string()
+    }
+}
+
+#[cfg(any(target_os = "horizon", all(test, tests_app_services)))]
+fn subnet_broadcast_from_c_quads(ip: &[u8], mask: &[u8]) -> Option<Ipv4Addr> {
+    fn parse_quad(text: &[u8]) -> Option<Ipv4Addr> {
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        core::str::from_utf8(&text[..end]).ok()?.trim().parse().ok()
+    }
+    let ip = parse_quad(ip)?;
+    let netmask = u32::from(parse_quad(mask)?);
+    let hosts = !netmask;
+    // A subnet needs contiguous host bits, a host and a broadcast address.
+    if netmask == 0 || hosts < 3 || hosts & (hosts + 1) != 0 {
+        return None;
+    }
+    let address = u32::from(ip);
+    let host = address & hosts;
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() || host == 0 || host == hosts {
+        return None;
+    }
+    Some(Ipv4Addr::from(address | hosts))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod network_mod;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Debug)]
+struct WasmNetTransportBridge(std::sync::Arc<vera20k_wasm_net::NetTransportIo>);
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl crate::net::udp::VirtualTransportIo for WasmNetTransportBridge {
+    fn try_send(&self, packet: crate::net::udp::VirtualPacket) -> std::io::Result<()> {
+        self.0.try_send(vera20k_wasm_net::NetDatagram {
+            peer: packet.peer,
+            src_port: packet.src_port,
+            dst_port: packet.dst_port,
+            payload: packet.payload,
+        })
+    }
+
+    fn try_recv(&self) -> Option<crate::net::udp::VirtualPacket> {
+        let pkt = self.0.try_recv()?;
+        Some(crate::net::udp::VirtualPacket {
+            peer: pkt.peer,
+            src_port: pkt.src_port,
+            dst_port: pkt.dst_port,
+            payload: pkt.payload,
+        })
+    }
+}
+
+#[cfg(all(test, tests_app_services))]
 mod tests;
+
+#[cfg(all(test, tests_app_services))]
+mod share_address_tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn format_share_address_omits_default_port_only() {
+        assert_eq!(
+            format_share_address(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)), DEFAULT_LAN_PORT),
+            "192.168.1.42"
+        );
+        assert_eq!(
+            format_share_address(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)), 2345),
+            "192.168.1.42:2345"
+        );
+        assert_eq!(
+            format_share_address(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)), DEFAULT_LAN_PORT),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            format_share_address(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)), 2345),
+            "[2001:db8::1]:2345"
+        );
+    }
+}

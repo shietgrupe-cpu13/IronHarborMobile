@@ -5,10 +5,12 @@
 
 use super::*;
 use crate::sim::components::{DriveCoord, NavTargetRef};
+use crate::sim::mission::authority::mission_host_promote;
 use crate::sim::mission::state::MissionTestFixture;
 use crate::sim::mission::{MissionDispatchTimer, MissionId};
 use crate::sim::movement::track_process::TrackFamily;
 use crate::sim::rng::SimRng;
+use crate::sim::world::rng_state;
 use serde_json::{Value, json};
 
 fn nav(value: &Value) -> Option<NavTargetRef> {
@@ -39,8 +41,12 @@ fn supplied_fixture(rules: &RuleSet, fixture: &Value, row: &Value) -> (Simulatio
     assert!(rules.object("HTK").unwrap().passengers > 0);
     sim.session
         .set_binary_frame_for_test(fixture["frame"].as_u64().unwrap() as u32);
-    let entity = sim.substrate.entities.get_mut(id).unwrap();
-    entity.mission.apply_test_fixture(MissionTestFixture {
+    let (entity, mut hot) = sim
+        .substrate
+        .entities
+        .hot_slot_mut_for_test(id)
+        .unwrap();
+    hot.mission_mut().apply_test_fixture(MissionTestFixture {
         current: MissionId::from_raw(before["mission"].as_i64().unwrap() as i32),
         suspended: MissionId::from_raw(before["suspended_mission"].as_i64().unwrap() as i32),
         queued: MissionId::from_raw(before["queued"].as_i64().unwrap() as i32),
@@ -57,7 +63,7 @@ fn supplied_fixture(rules: &RuleSet, fixture: &Value, row: &Value) -> (Simulatio
     entity
         .navigation
         .set_suspended_nav_com_for_test(nav(&before["suspended_nav"]));
-    entity.attack_target.set_for_test(target(&before["target"]));
+    hot.attack_target_mut().set_for_test(target(&before["target"]));
     entity
         .seldom
         .suspended_attack_target
@@ -92,7 +98,7 @@ fn supplied_fixture(rules: &RuleSet, fixture: &Value, row: &Value) -> (Simulatio
 
 fn assert_mission_state(sim: &Simulation, id: u64, expected: &Value) {
     let entity = sim.substrate.entities.get(id).unwrap();
-    let state = entity.mission.clone();
+    let state = sim.substrate.entities.mission(id).unwrap();
     for (key, actual) in [
         ("mission", i64::from(state.current().raw())),
         ("suspended_mission", i64::from(state.suspended().raw())),
@@ -110,7 +116,10 @@ fn assert_mission_state(sim: &Simulation, id: u64, expected: &Value) {
         assert_eq!(actual, expected[key].as_i64().unwrap(), "{key}");
     }
     assert_eq!(entity.navigation.nav_com(), nav(&expected["nav"]));
-    assert_eq!(entity.attack_target.target(), target(&expected["target"]));
+    assert_eq!(
+        sim.substrate.entities.attack_target_of(id),
+        target(&expected["target"])
+    );
     assert_eq!(
         entity.navigation.suspended_nav_com(),
         nav(&expected["suspended_nav"])
@@ -147,7 +156,7 @@ fn ground_transport_deploy_event_and_empty_unload_match_native_state_and_rng() {
     let corpus = crate::test_fixture::json("tools/spatial_oracle/ground_transport_deploy.json");
     for row in corpus["receiver"].as_array().unwrap() {
         let (mut sim, id) = supplied_fixture(rules, &corpus["fixture"], row);
-        let rng = sim.rng_state();
+        let rng = rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng);
         let sound_count = sim.sound_events.len();
         assert!(
             sim.apply_command(
@@ -159,12 +168,31 @@ fn ground_transport_deploy_event_and_empty_unload_match_native_state_and_rng() {
             row["input"]
         );
         assert_mission_state(&sim, id, &row["after_event"]);
-        assert_eq!(sim.rng_state(), rng, "Event9 consumes no RNG");
+        assert_eq!(
+            rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng),
+            rng,
+            "Event9 consumes no RNG"
+        );
         assert_eq!(sim.sound_events.len(), sound_count);
         let now = sim.session.binary_frame();
-        sim.mission_host_promote(id, now, rules);
+        mission_host_promote(
+            &sim.substrate.occupancy,
+            &mut sim.substrate.entities,
+            &sim.substrate.miners,
+            &sim.interner,
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            sim.session.binary_frame(),
+            id,
+            now,
+            rules,
+        );
         assert_mission_state(&sim, id, &row["after_direct_commence"]);
-        assert_eq!(sim.rng_state(), rng, "promotion consumes no RNG");
+        assert_eq!(
+            rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng),
+            rng,
+            "promotion consumes no RNG"
+        );
         if row["after_first_empty_unload"].is_object() {
             let delay = crate::sim::transport_unload::unit_mission_unload(
                 &mut sim,

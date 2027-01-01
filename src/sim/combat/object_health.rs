@@ -1,120 +1,10 @@
 //! The object's health (`ObjectClass+0x6C`) and Object5F5390's signed HP
 //! commit. Damage preparation never predicts this result.
 //! Original-byte comparisons: tools/spatial_oracle/object_health (718 rows).
-use super::{GameEntity, damage::DamageState};
+use super::damage::DamageState;
 use crate::util::native_x87::{MaskedX87Chop53 as X87, MaskedX87Ordering, NativeF64Bits};
 
-/// Signed actual ObjectClass health (`ObjectClass+0x6C`, Strength), owned by
-/// this module: constructors start it with [`Health::new`], ReceiveDamage's
-/// commit below writes it, and every other writer goes through
-/// [`Health::set`] or [`Health::heal`]. The live ObjectType's `strength` is
-/// the cap and ratio denominator; EstimatedHealth (`+0x70`) is independent
-/// state these writes never update.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Health {
-    current: i32,
-}
-
-impl Health {
-    /// A health of `current`: a new object's, or a value a caller only reads
-    /// a ratio from.
-    pub const fn new(current: i32) -> Self {
-        Self { current }
-    }
-
-    /// The signed actual health.
-    pub const fn current(self) -> i32 {
-        self.current
-    }
-
-    /// Store `value`. The native writers outside ReceiveDamage: a crash's
-    /// kill (`0x004DEC72`) and a parasite that dies leaving its victim
-    /// (`ParasiteClass::PointerExpired`, `0x0062A46A`;
-    /// `ParasiteClass::ExitUnit`, `0x0062A854`, `0x0062A8A0`) store 0;
-    /// PostMortem, ship sinking and the infantry health reset store 1; a
-    /// completed repair (an engineer's, the repair step's or the depot's), a
-    /// spawn reload and a slave heal store the type's Strength; map
-    /// admission, conversion and crew survival store their computed value.
-    pub(crate) fn set(&mut self, value: i32) {
-        self.current = value;
-    }
-
-    /// Install a fixture's health.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_for_test(&mut self, value: i32) {
-        self.current = value;
-    }
-
-    /// `+0x6C += amount` with wrapping. The repair step and the depot's radio
-    /// heal cap at the type's Strength themselves; the self-heal pulses add
-    /// without a cap (an `INC`, `0x006FA751..0x006FA757`, behind the
-    /// `!= Strength` test at `0x0070BF30`).
-    pub(crate) fn heal(&mut self, amount: i32) {
-        self.current = self.current.wrapping_add(amount);
-    }
-
-    /// ObjectClass::GetHealthRatio (gamemd.exe 0x005F5C60..0x005F5C7F).
-    /// Signed loads and PC53/chop division; zero Strength keeps the native
-    /// masked infinity/NaN result for the caller's actual comparison/conversion.
-    pub fn ratio(self, strength: i32) -> crate::util::native_x87::MaskedX87Value {
-        X87::div(X87::load_i32(self.current), X87::load_i32(strength))
-    }
-
-    /// ObjectClass::SetHealthFraction5F5C80..5F5CC5, called by installed
-    /// Ares conversion10043745 through10046400. The stored double must be
-    /// positive and ordered; only a zero integer product is raised to one.
-    pub(crate) fn set_fraction(&mut self, fraction: NativeF64Bits, strength: i32) {
-        let fraction = X87::load_f64(fraction);
-        self.current = if X87::compare(fraction, X87::load_i32(0)) == MaskedX87Ordering::Greater {
-            let product = X87::ftol_i32_low_masked(X87::mul(fraction, X87::load_i32(strength)));
-            if product == 0 { 1 } else { product }
-        } else {
-            0
-        };
-    }
-
-    /// [`Self::ratio`] compared `>=` `Rules+0x16F8` with an ordered FCOMP
-    /// (the C0-clear test): 0/0 (NaN) is not full and x/0 for x > 0 (+inf)
-    /// is. AudioVisual `0x0066B323..0x0066B32D` writes that threshold as 1.0
-    /// unconditionally; there is no ConditionGreen key. Object radio
-    /// (`0x005F5339`), Techno repair (`0x006F4DE5`), the healer fire errors and
-    /// the hospital and depot tests ask it. The quotient of two dwords cannot
-    /// round across 1.0, so the integer form is exact. Public because the
-    /// client's `[VERA] HealthBars=` modes ask it; the simulation keeps calling
-    /// it as the same owner.
-    pub fn is_full(self, strength: i32) -> bool {
-        match strength.cmp(&0) {
-            std::cmp::Ordering::Greater => self.current >= strength,
-            std::cmp::Ordering::Less => self.current <= strength,
-            std::cmp::Ordering::Equal => self.current > 0,
-        }
-    }
-
-    /// Compare the native ratio without converting masked values to a host float.
-    pub fn compare_ratio(self, strength: i32, threshold: f64) -> MaskedX87Ordering {
-        X87::compare(
-            self.ratio(strength),
-            X87::load_f64(NativeF64Bits::from_bits(threshold.to_bits())),
-        )
-    }
-}
-
-/// 5F5DD0 uses inclusive red/yellow thresholds and live type Strength.
-pub fn health_category(current: i32, strength: i32, red: f64, yellow: f64) -> u8 {
-    use crate::util::native_x87::MaskedX87Ordering::Greater;
-    let health = crate::sim::combat::Health::new(current);
-    // Object5F5DD0: all three TEST AH,41 comparisons include unordered;
-    // only the first red branch also requires signed actual > 0.
-    // Original whole-function outputs: health_ratio_predicates.json.
-    let above_red = health.compare_ratio(strength, red) == Greater;
-    if current > 0 && !above_red {
-        0
-    } else if above_red && health.compare_ratio(strength, yellow) != Greater {
-        1
-    } else {
-        2
-    }
-}
+pub use vera20k_sim_world::sim::combat::health_state::{Health, health_category};
 
 /// WarheadTypeExt::CanCull (installed Ares 10052590), shared by the Object
 /// receiver (10053A10, hook 0x5F5456) and the squid grapple (10053AC0, hook
@@ -176,242 +66,327 @@ pub(super) enum HealthCallback {
     Destroy,
 }
 
-/// Short object borrows let the same Object5F5390 body invoke synchronous world
-/// callbacks. The host owns access, not a second health or event algorithm.
-pub(super) trait ObjectHealthHost {
-    fn object(&self) -> Option<&GameEntity>;
-    fn object_mut(&mut self) -> Option<&mut GameEntity>;
-    fn current_strength(&self) -> Option<i32>;
-    fn write_damage(&mut self, _damage: i32) {}
-    /// Ares ObjectClass_ReceiveDamage_Culling (10053A10): whether a positive
-    /// packet culls the object (CanCull 10052590, which may draw).
-    fn culls(&mut self) -> bool {
-        false
-    }
-    fn invoke(&mut self, callback: HealthCallback);
+/// The values Object5F5390 takes with the packet and holds for the whole hit.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HitFacts {
+    /// The type's Strength when the hit arrives. The first-damage test reads
+    /// the live one ([`LiveObject::strength`]).
+    pub(super) strength: i32,
+    pub(super) condition_red: f64,
+    /// The call carries an attacker object.
+    pub(super) source_present: bool,
+    pub(super) ares: bool,
+    /// [`RuleSet::npatch_fixes`](crate::rules::ruleset::RuleSet::npatch_fixes).
+    pub(super) npatch_fixes: bool,
+    /// Phobos `WarheadTypeExt::Nonprovocative` (hook `0x5F57CF`): skip the
+    /// attacked trigger events while keeping Kill, Destroy and every other
+    /// damage callback.
+    pub(super) suppress_attacked_tags: bool,
 }
 
-/// Object5F5390, Steam gamemd: the threshold/first-damage Tags precede Kill
-/// and Destroy; every synchronous return can change HP, Type, Alive or Tag.
-/// Executed bodies and callback mutations: tag_lifecycle --damage-events.
-/// No own RNG, timers or detach; the invoked owners retain those effects.
-pub(super) fn commit(
-    host: &mut impl ObjectHealthHost,
-    packet: &mut i32,
-    strength: i32,
-    admitted: bool,
-    building_no_c4: bool,
-    condition_red: f64,
-    source_present: bool,
-    ares: bool,
-) -> DamageState {
-    let Some(previous) = host.object().map(|target| target.health.current) else {
-        return DamageState::Unaffected;
+/// The struck object as it stands now. Every synchronous callback can change
+/// its HP, Type or Alive, so [`HitCalls::next`] takes a fresh one each time.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LiveObject {
+    pub(super) health: Option<i32>,
+    pub(super) alive: bool,
+    pub(super) strength: Option<i32>,
+}
+
+/// A packet the object admitted, before its Health write. Between
+/// [`Self::admit`] and [`commit`] the receiver asks what may replace it: the
+/// Ares cull, then a Wasm module's `TakeDamage` decision.
+#[derive(Debug)]
+pub(super) struct ObjectHit {
+    previous: i32,
+    packet: i32,
+}
+
+impl ObjectHit {
+    /// `None` returns 0 (Unaffected) with the packet as it came: an object
+    /// already at 0 Health or below, or a packet the receiver refused.
+    pub(super) fn admit(
+        health: Option<Health>,
+        packet: i32,
+        admitted: bool,
+        building_no_c4: bool,
+    ) -> Option<Self> {
+        let previous = health?.current();
+        if previous <= 0 || !admitted {
+            return None;
+        }
+        let packet = if building_no_c4 {
+            packet.max(1)
+        } else {
+            packet
+        };
+        Some(Self { previous, packet })
+    }
+
+    /// `*pDamage` as the hit stands.
+    pub(super) fn packet(&self) -> i32 {
+        self.packet
+    }
+
+    /// Ares hook 0x5F5456 (10053A10), after the building minimum and before
+    /// the dispatch on the packet: a culled object takes its full Health.
+    pub(super) fn cull(&mut self) {
+        self.packet = self.previous;
+    }
+
+    /// VERA: a Wasm module's `TakeDamage` decision, after the cull and before
+    /// the sign dispatch (5F546A); see `sim::ext_modules::decide`.
+    pub(super) fn decide(&mut self, packet: i32) {
+        self.packet = packet;
+    }
+}
+
+/// Object5F5390's Health write (Steam gamemd): the packet's zero and sign
+/// tests, its cap at the Health left and the Yellow and Red thresholds. The
+/// calls that follow the write are the answer's; a packet of 0 writes and
+/// calls nothing.
+pub(super) fn commit(hit: &mut ObjectHit, health: &mut Health, facts: &HitFacts) -> HitCalls {
+    let (previous, strength) = (hit.previous, facts.strength);
+    let mut calls = HitCalls {
+        previous,
+        post: previous,
+        facts: *facts,
+        result: DamageState::Unaffected,
+        stage: HitStage::Done,
     };
-    if previous <= 0 || !admitted {
-        return DamageState::Unaffected;
+    if hit.packet == 0 {
+        return calls;
     }
-    if building_no_c4 {
-        *packet = (*packet).max(1);
-        host.write_damage(*packet);
-    }
-    // Ares hook 0x5F5456 (10053A10), after the building minimum and before
-    // the dispatch on the packet: a culled object takes its full Health.
-    if *packet > 0 && host.culls() {
-        *packet = previous;
-        host.write_damage(*packet);
-    }
-    if *packet == 0 {
-        return DamageState::Unaffected;
-    }
-    if *packet < 0 {
+    if hit.packet < 0 {
         // 5F546A..5495: the intermediate write precedes the signed cap;
         // changed callback receives the capped value, and cannot change return0.
-        let changed = {
-            let target = host.object_mut().expect("represented receive target");
-            target.health.current = previous.wrapping_sub(*packet);
-            if target.health.current > strength {
-                target.health.current = strength;
-            }
-            target.health.current != previous
-        };
-        if changed {
-            host.invoke(HealthCallback::Changed);
+        calls.post = previous.wrapping_sub(hit.packet).min(strength);
+        health.set(calls.post);
+        if calls.post != previous {
+            calls.stage = HitStage::Healed;
         }
-        return DamageState::Unaffected;
+        return calls;
     }
-    *packet = (*packet).min(previous);
-    host.write_damage(*packet);
-    let post = previous.wrapping_sub(*packet);
-    let mut result = DamageState::Damaged;
+    hit.packet = hit.packet.min(previous);
+    let post = previous.wrapping_sub(hit.packet);
+    calls.result = DamageState::Damaged;
     let yellow = strength >> 1;
-    if yellow <= previous && post < yellow {
-        result = DamageState::Yellow;
+    // NPatch (NPExt bug-fix changelog item 65, issue #2968): native
+    // Object5F5390 answers Yellow only for `yellow <= previous && post <
+    // yellow`, so a hit landing exactly on `strength >> 1` classifies as
+    // merely Damaged and the BuildingClass receiver's result table
+    // (`0x00442476`, requested through `0x00442706`) never reaches its
+    // damaged-building arm. Under npatch the exact boundary is on the yellow
+    // side of both compares, so that hit crosses and the next one does not.
+    let yellow_crossed = if facts.npatch_fixes {
+        yellow < previous && post <= yellow
+    } else {
+        yellow <= previous && post < yellow
+    };
+    if yellow_crossed {
+        calls.result = DamageState::Yellow;
     }
     let red = X87::mul(
         X87::load_i32(strength),
-        X87::load_f64(NativeF64Bits::from_bits(condition_red.to_bits())),
+        X87::load_f64(NativeF64Bits::from_bits(facts.condition_red.to_bits())),
     );
     if X87::compare(red, X87::load_i32(previous)) == MaskedX87Ordering::Less
         && X87::compare(X87::load_i32(post), red) == MaskedX87Ordering::Less
     {
-        result = DamageState::Red;
+        calls.result = DamageState::Red;
     }
-    host.object_mut()
-        .expect("represented receive target")
-        .health
-        .current = post;
-    //5F55F5..5643: Yellow's combat visit comes before its first Alive gate.
-    if result == DamageState::Yellow {
-        if source_present {
-            host.invoke(HealthCallback::Tag {
-                kind: 39,
-                with_source: false,
-            });
-        }
-        if !host
-            .object()
-            .is_some_and(|target| target.lifecycle.object_alive())
-        {
-            return DamageState::AlreadyDead;
-        }
-        host.invoke(HealthCallback::Tag {
-            kind: 42,
-            with_source: false,
-        });
+    health.set(post);
+    calls.post = post;
+    calls.stage = HitStage::YellowCombat;
+    calls
+}
+
+/// Where a hit stands in Object5F5390's calls, in their order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HitStage {
+    /// A heal that changed Health; nothing follows its one call.
+    Healed,
+    YellowCombat,
+    Yellow,
+    RedCombat,
+    Red,
+    FirstCombat,
+    FirstAttacked,
+    FirstAttackedBySource,
+    Kill,
+    Destroy,
+    Attacked,
+    AttackedBySource,
+    AttackedByHouse,
+    AttackedByAnybody,
+    Done,
+}
+
+/// The calls that follow a hit's Health write: a heal's flash, or the
+/// threshold and first-damage Tags, Kill and Destroy, then the attacked Tags.
+/// Each runs synchronously in the receiver, which asks [`Self::next`] for the
+/// next one with the object as the last left it, then [`Self::result`].
+/// Executed bodies and callback mutations: tag_lifecycle --damage-events.
+/// No own RNG, timers or detach; the calls retain those effects.
+#[derive(Debug)]
+pub(super) struct HitCalls {
+    previous: i32,
+    post: i32,
+    facts: HitFacts,
+    result: DamageState,
+    stage: HitStage,
+}
+
+impl HitCalls {
+    /// Only Tags and modules hear of this hit: damage that left Health above
+    /// 0. Kill, Destroy and a heal's flash run for every object.
+    pub(super) fn only_for_listeners(&self) -> bool {
+        self.stage == HitStage::YellowCombat && self.post > 0
     }
-    if !host
-        .object()
-        .is_some_and(|target| target.lifecycle.object_alive())
-    {
-        return DamageState::AlreadyDead;
-    }
-    if result == DamageState::Red {
-        if source_present {
-            host.invoke(HealthCallback::Tag {
-                kind: 40,
-                with_source: false,
-            });
-        }
-        if !host
-            .object()
-            .is_some_and(|target| target.lifecycle.object_alive())
-        {
-            return DamageState::AlreadyDead;
-        }
-        host.invoke(HealthCallback::Tag {
-            kind: 43,
-            with_source: false,
-        });
-    }
-    if !host
-        .object()
-        .is_some_and(|target| target.lifecycle.object_alive())
-    {
-        return DamageState::AlreadyDead;
-    }
-    //5F56AD..573F reads live HP/Type once before the first-damage group.
-    //41(NULL) and41(attacker) are distinct original calls, not duplicates
-    //to collapse. A source pointer, rather than hostility, gates combat kinds.
-    if host
-        .object()
-        .is_some_and(|target| target.health.current != previous)
-        && host.current_strength() == Some(previous)
-    {
-        if source_present {
-            host.invoke(HealthCallback::Tag {
-                kind: 38,
-                with_source: false,
-            });
-        }
-        if !host
-            .object()
-            .is_some_and(|target| target.lifecycle.object_alive())
-        {
-            return DamageState::AlreadyDead;
-        }
-        host.invoke(HealthCallback::Tag {
-            kind: 41,
-            with_source: false,
-        });
-        if !host
-            .object()
-            .is_some_and(|target| target.lifecycle.object_alive())
-        {
-            return DamageState::AlreadyDead;
-        }
-        if source_present {
-            host.invoke(HealthCallback::Tag {
-                kind: 41,
-                with_source: true,
-            });
+
+    /// The result of a hit [only listeners hear of](Self::only_for_listeners)
+    /// when there is none: no call does anything, which leaves one Alive gate
+    /// of them all.
+    pub(super) fn unheard(self, alive: bool) -> DamageState {
+        if alive {
+            self.result
+        } else {
+            DamageState::AlreadyDead
         }
     }
-    if !host
-        .object()
-        .is_some_and(|target| target.lifecycle.object_alive())
-    {
-        return DamageState::AlreadyDead;
+
+    /// The hit's result, once [`Self::next`] has answered `None`.
+    pub(super) fn result(&self) -> DamageState {
+        debug_assert_eq!(self.stage, HitStage::Done);
+        self.result
     }
-    //5F5752 retains the pre-Tag HP snapshot, then575A re-reads live HP.
-    //A positive snapshot killed by a Tag returns5 without another Kill.
-    if post > 0
-        && host
-            .object()
-            .is_none_or(|target| target.health.current <= 0)
-    {
-        return DamageState::AlreadyDead;
-    }
-    if host
-        .object()
-        .is_some_and(|target| target.health.current == 0)
-    {
-        host.invoke(HealthCallback::Kill);
-        result = DamageState::Dead;
-        //5F579F..57AF always invokes Destroy after Kill, even if that
-        //callback changed HP or Alive. Later Alive gates return local result.
-        host.invoke(HealthCallback::Destroy);
-    }
-    if !host
-        .object()
-        .is_some_and(|target| target.lifecycle.object_alive())
-    {
-        return result;
-    }
-    fn alive(host: &impl ObjectHealthHost) -> bool {
-        host.object()
-            .is_some_and(|target| target.lifecycle.object_alive())
-    }
-    // Ares 3.0 ObjectClass_ReceiveDamage_Trigger (100505A0, hook 0x5F57B5)
-    // raises 6 and 44 also without an attacker, then 84 and 83 (attacked or
-    // destroyed by House / by anybody) on every hit the object survives so
-    // far, each only while it is still alive.
-    let source_gate = ares || source_present;
-    if result != DamageState::Dead && source_gate {
-        host.invoke(HealthCallback::Tag {
-            kind: 6,
-            with_source: true,
-        });
-        if !alive(host) {
-            return result;
-        }
-        host.invoke(HealthCallback::Tag {
-            kind: 44,
-            with_source: true,
-        });
-    }
-    if ares {
-        for kind in [84, 83] {
-            if !alive(host) {
-                break;
+
+    /// The next call of the hit on the object as it is `live`.
+    pub(super) fn next(&mut self, live: LiveObject) -> Option<HealthCallback> {
+        use HitStage as Stage;
+        let source = self.facts.source_present;
+        let tag = |kind, with_source| HealthCallback::Tag { kind, with_source };
+        loop {
+            // 5F55F5..5643: Yellow's combat visit comes before the first
+            // Alive gate, and 5F579F..57AF always invokes Destroy after Kill,
+            // even if that callback changed HP or Alive. A gate before Kill
+            // returns 5, a later one the local result.
+            let ungated = matches!(
+                self.stage,
+                Stage::Healed | Stage::YellowCombat | Stage::Destroy
+            );
+            if !live.alive && !ungated {
+                if self.stage <= Stage::Kill {
+                    self.result = DamageState::AlreadyDead;
+                }
+                self.stage = Stage::Done;
             }
-            host.invoke(HealthCallback::Tag {
-                kind,
-                with_source: true,
-            });
+            let (next, call) = match self.stage {
+                Stage::Healed => (Stage::Done, Some(HealthCallback::Changed)),
+                Stage::YellowCombat if self.result != DamageState::Yellow => {
+                    (Stage::RedCombat, None)
+                }
+                Stage::YellowCombat => (Stage::Yellow, source.then(|| tag(39, false))),
+                Stage::Yellow => (Stage::RedCombat, Some(tag(42, false))),
+                Stage::RedCombat if self.result != DamageState::Red => (Stage::FirstCombat, None),
+                Stage::RedCombat => (Stage::Red, source.then(|| tag(40, false))),
+                Stage::Red => (Stage::FirstCombat, Some(tag(43, false))),
+                // 5F56AD..573F reads live HP/Type once before the
+                // first-damage group. 41(NULL) and 41(attacker) are distinct
+                // original calls, not duplicates to collapse. A source
+                // pointer, rather than hostility, gates combat kinds.
+                Stage::FirstCombat
+                    if live.health.is_none_or(|health| health == self.previous)
+                        || live.strength != Some(self.previous) =>
+                {
+                    (Stage::Kill, None)
+                }
+                Stage::FirstCombat => (Stage::FirstAttacked, source.then(|| tag(38, false))),
+                Stage::FirstAttacked => (Stage::FirstAttackedBySource, Some(tag(41, false))),
+                Stage::FirstAttackedBySource => (Stage::Kill, source.then(|| tag(41, true))),
+                // 5F5752 retains the pre-Tag HP snapshot, then 575A re-reads
+                // live HP. A positive snapshot killed by a Tag returns 5
+                // without another Kill.
+                Stage::Kill if self.post > 0 && live.health.is_none_or(|health| health <= 0) => {
+                    self.result = DamageState::AlreadyDead;
+                    (Stage::Done, None)
+                }
+                Stage::Kill if live.health == Some(0) => {
+                    self.result = DamageState::Dead;
+                    (Stage::Destroy, Some(HealthCallback::Kill))
+                }
+                Stage::Kill => (Stage::Attacked, None),
+                Stage::Destroy => (Stage::Attacked, Some(HealthCallback::Destroy)),
+                // Ares 3.0 ObjectClass_ReceiveDamage_Trigger (100505A0, hook
+                // 0x5F57B5) raises 6 and 44 also without an attacker, then 84
+                // and 83 (attacked or destroyed by House / by anybody) on
+                // every hit the object survives so far, each only while it is
+                // still alive. Phobos Nonprovocative (hook 0x5F57CF)
+                // suppresses these attacked trigger events as one block while
+                // keeping Kill/Destroy and the unrelated damage tags above.
+                Stage::Attacked if self.facts.suppress_attacked_tags => (Stage::Done, None),
+                Stage::Attacked
+                    if self.result == DamageState::Dead || !(self.facts.ares || source) =>
+                {
+                    (Stage::AttackedByHouse, None)
+                }
+                Stage::Attacked => (Stage::AttackedBySource, Some(tag(6, true))),
+                Stage::AttackedBySource => (Stage::AttackedByHouse, Some(tag(44, true))),
+                Stage::AttackedByHouse if !self.facts.ares => (Stage::Done, None),
+                Stage::AttackedByHouse => (Stage::AttackedByAnybody, Some(tag(84, true))),
+                Stage::AttackedByAnybody => (Stage::Done, Some(tag(83, true))),
+                Stage::Done => return None,
+            };
+            self.stage = next;
+            if call.is_some() {
+                return call;
+            }
         }
     }
-    result
+}
+
+impl crate::sim::world::Simulation {
+    /// A Wasm module's `Health` write: object `id`'s health with no kill
+    /// credit or damage events, as the heal cheat sets it, clamped to its
+    /// type's Strength; a building's house refreshes its power. It neither
+    /// kills nor revives: a value of 0 or less, or a dying object, is
+    /// `Refused` (killing without credit needs the death owner's own path),
+    /// and a dead one is `Gone`.
+    pub fn set_object_health(
+        &mut self,
+        id: u64,
+        value: i64,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) -> vera20k_wasm_ext_abi::Status {
+        use vera20k_wasm_ext_abi::Status;
+        let Some((entity, core)) = self.substrate.entities.get_with_core(id) else {
+            return Status::Gone;
+        };
+        let status = core.status();
+        let Some(strength) = crate::sim::world::entity_object_type(&self.interner, entity, rules)
+            .map(|object| object.strength)
+        else {
+            return Status::Refused;
+        };
+        if !status.is_object_alive() {
+            return Status::Gone;
+        }
+        if value <= 0 || status.is_dying() || !core.is_alive() {
+            return Status::Refused;
+        }
+        let health = i32::try_from(value)
+            .unwrap_or(i32::MAX)
+            .min(strength.max(1));
+        let Some((entity, entity_health)) = self.substrate.entities.get_mut_with_health(id) else {
+            return Status::Gone;
+        };
+        entity_health.set(health);
+        if entity.category().is_structure() {
+            let owner = entity.owner();
+            Self::invalidate_house_power(&self.houses, &mut self.power_states, owner, true);
+        }
+        Status::Ok
+    }
 }
 
 #[cfg(all(test, tests_sim_combat_d_z))]

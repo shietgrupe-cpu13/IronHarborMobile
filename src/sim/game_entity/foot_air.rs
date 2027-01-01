@@ -5,102 +5,45 @@
 //! Original executable controls: tools/spatial_oracle/jumpjet_states.py
 //! (`stock_taken_state1_arrival`, `slot_claim_replacement_release`).
 
+#[cfg(test)]
 use super::GameEntity;
-use crate::map::entities::EntityCategory;
 use crate::sim::occupancy::air_spatial_bucket_index;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::Simulation;
-
-const NATIVE_NULL_CELL: (i16, i16) = (0, 0);
-
-/// Saved native Foot Cells and the ordered airborne-vector projection.
-/// Bucket and order retain their serialized names and constructor values;
-/// the entity store keeps the tracked entities in enter order beside them
-/// (`EntityStore::airborne`), so they change only through the store.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(super) struct FootAirState {
-    air_spatial_bucket: Option<u16>,
-    air_spatial_enter_order: u64,
-    air_tracker_cell: (i16, i16),
-    air_slot_cell: (i16, i16),
-}
-
-impl FootAirState {
-    pub(super) fn new(stable_id: u64) -> Self {
-        Self {
-            air_spatial_enter_order: stable_id,
-            ..Self::default()
-        }
-    }
-}
-
-impl GameEntity {
-    /// Native Foot+560, written by the tracker callback41C160.
-    pub fn air_tracker_cell(&self) -> (i16, i16) {
-        self.foot_air.air_tracker_cell
-    }
-
-    /// Native Foot+564, retained by the concrete Cell-slot notification4E00B0.
-    pub fn air_slot_cell(&self) -> (i16, i16) {
-        self.foot_air.air_slot_cell
-    }
-
-    pub fn air_spatial_bucket(&self) -> Option<u16> {
-        self.foot_air.air_spatial_bucket
-    }
-
-    pub fn air_spatial_enter_order(&self) -> u64 {
-        self.foot_air.air_spatial_enter_order
-    }
-
-    /// The bucket and enter order write, made only by
-    /// [`EntityStore::set_air_membership`](crate::sim::entity_store::EntityStore::set_air_membership).
-    pub(crate) fn set_air_membership_from_store(
-        &mut self,
-        bucket: Option<u16>,
-        enter_order: u64,
-        _: crate::sim::entity_store::AirMembershipAuthority,
-    ) {
-        self.foot_air.air_spatial_bucket = bucket;
-        self.foot_air.air_spatial_enter_order = enter_order;
-    }
-
-    /// Owner virtual+2F8 receiver41C160. Add, Remove and Update share this
-    /// one retained+560 write; slot notification4E00B0 owns a different Cell.
-    fn retain_air_tracker_cell(&mut self, cell: (i16, i16)) {
-        self.foot_air.air_tracker_cell = cell;
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn with_air_spatial_membership_for_test(
-        mut self,
-        bucket: Option<u16>,
-        enter_order: u64,
-    ) -> Self {
-        self.foot_air.air_spatial_bucket = bucket;
-        self.foot_air.air_spatial_enter_order = enter_order;
-        self
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn with_air_tracker_cell_for_test(mut self, cell: (i16, i16)) -> Self {
-        self.foot_air.air_tracker_cell = cell;
-        self
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn with_air_slot_cell_for_test(mut self, cell: (i16, i16)) -> Self {
-        self.foot_air.air_slot_cell = cell;
-        self
-    }
-}
+use vera20k_sim_world::sim::game_entity::foot_air_state::NATIVE_NULL_CELL;
+use vera20k_sim_world::sim::occupancy_buckets::migrated_air_bucket;
 
 impl Simulation {
+    /// Older saves used the entire allocation for air buckets. Re-index only
+    /// changed memberships from the retained flight cell, which can differ
+    /// from the current position. Keep the original entry order and counter.
+    pub(crate) fn restore_air_tracker_buckets(&mut self) {
+        let width = self.session.map_width();
+        let height = self.session.map_height();
+        let entities = &mut self.substrate.entities;
+        let changes: Vec<_> = entities
+            .airborne_ids()
+            .filter_map(|id| {
+                entities.get(id)?;
+                let bucket = migrated_air_bucket(
+                    entities.air_tracker_cell(id),
+                    entities.air_spatial_bucket(id)?,
+                    width,
+                    height,
+                )?;
+                Some((id, bucket, entities.air_spatial_enter_order(id)))
+            })
+            .collect();
+        for (id, bucket, order) in changes {
+            entities.set_air_membership(id, Some(bucket), order);
+        }
+    }
+
     /// AircraftTracker::Add4134A0 appends the current Cell's bucket and invokes
     /// Foot's virtual+2F8 callback41C160 at4134CA, retaining that Cell in+560.
     /// BeginTakeoff4CF9B9 and Jumpjet State0 call this for an untracked Foot.
-    pub(crate) fn aircraft_tracker_add(
+    pub fn aircraft_tracker_add(
         session: &ScenarioSession,
         substrate: &mut ObjectSubstrate,
         id: u64,
@@ -108,7 +51,7 @@ impl Simulation {
         let Some(entity) = substrate.entities.get(id) else {
             return;
         };
-        if entity.foot_air.air_spatial_bucket.is_some() {
+        if substrate.entities.air_spatial_bucket(id).is_some() {
             return;
         }
         let cell = (entity.position.rx() as i16, entity.position.ry() as i16);
@@ -120,7 +63,7 @@ impl Simulation {
         );
         let order = substrate.next_air_tracker_order.next();
         let entities = &mut substrate.entities;
-        entities.get_mut(id).unwrap().retain_air_tracker_cell(cell);
+        entities.retain_air_tracker_cell(id, cell);
         entities.set_air_membership(id, Some(bucket), order);
     }
 
@@ -133,17 +76,17 @@ impl Simulation {
         id: u64,
         new_cell: (i16, i16),
     ) {
-        let Some(entity) = substrate.entities.get_mut(id) else {
+        if substrate.entities.get(id).is_none() {
             return;
-        };
-        entity.retain_air_tracker_cell(new_cell);
+        }
+        substrate.entities.retain_air_tracker_cell(id, new_cell);
         let bucket = air_spatial_bucket_index(
             new_cell.0 as u16,
             new_cell.1 as u16,
             session.map_width(),
             session.map_height(),
         );
-        if entity.foot_air.air_spatial_bucket == Some(bucket) {
+        if substrate.entities.air_spatial_bucket(id) == Some(bucket) {
             return;
         }
         let order = substrate.next_air_tracker_order.next();
@@ -158,16 +101,14 @@ impl crate::sim::world::ObjectSubstrate {
     /// 413601 with NativeNull8B3D88. Slot notification+564 is independent.
     pub(crate) fn aircraft_tracker_remove(&mut self, id: u64) {
         let entities = &mut self.entities;
-        if let Some(entity) = entities.get_mut(id) {
-            entity.retain_air_tracker_cell(NATIVE_NULL_CELL);
-            entities.set_air_membership(id, None, 0);
-        }
+        entities.retain_air_tracker_cell(id, NATIVE_NULL_CELL);
+        entities.set_air_membership(id, None, 0);
     }
     /// CellClass::SetAltObject487D70. A foreign claim returns AL0 unchanged.
     /// A successful claim writes Cell+E0 at487DC8, then directly notifies the
     /// Foot at487DD9. Release notifies the prior Foot at487DA5 before clearing
     /// Cell+E0 at487DAA; an empty release performs no notification.
-    pub(crate) fn set_cell_air_slot(&mut self, cell: (i16, i16), owner: Option<u64>) -> bool {
+    pub fn set_cell_air_slot(&mut self, cell: (i16, i16), owner: Option<u64>) -> bool {
         let held = self.air_slots.holder(cell.0 as u16, cell.1 as u16);
         if let Some(owner) = owner {
             if held.is_some_and(|held| held != owner) {
@@ -192,17 +133,19 @@ impl crate::sim::world::ObjectSubstrate {
         let Some(entity) = self.entities.get(id) else {
             return;
         };
-        if entity.category == EntityCategory::Structure {
+        if entity.category().is_structure() {
             return;
         }
-        let old_cell = entity.foot_air.air_slot_cell;
+        let old_cell = self.entities.air_slot_cell(id);
         if old_cell != NATIVE_NULL_CELL
             && new_cell != NATIVE_NULL_CELL
             && self.air_slots.holder(old_cell.0 as u16, old_cell.1 as u16) == Some(id)
         {
             self.air_slots.set_holder(old_cell, None);
         }
-        self.entities.get_mut(id).unwrap().foot_air.air_slot_cell = new_cell;
+        if new_cell != old_cell {
+            self.entities.occupy_air_slot(id, new_cell);
+        }
     }
     /// Foot destructor's selected cache block4D3632..4D366E, with EBX0 from
     /// original XOR4D3595. If the remembered non-null Cell still holds this
@@ -214,10 +157,10 @@ impl crate::sim::world::ObjectSubstrate {
         let Some(entity) = self.entities.get(id) else {
             return;
         };
-        if entity.category == EntityCategory::Structure {
+        if entity.category().is_structure() {
             return;
         }
-        let cell = entity.foot_air.air_slot_cell;
+        let cell = self.entities.air_slot_cell(id);
         if cell != NATIVE_NULL_CELL
             && self.air_slots.holder(cell.0 as u16, cell.1 as u16) == Some(id)
         {
@@ -232,9 +175,9 @@ mod tests {
 
     fn native_control_world() -> Simulation {
         let mut sim = Simulation::new();
-        // Composed native controls initialize the tracker with extent40x40.
-        sim.session.set_map_width_for_test(40);
-        sim.session.set_map_height_for_test(40);
+        // A 40 by 40 tracking span plus storage for index zero.
+        sim.session.set_map_width_for_test(41);
+        sim.session.set_map_height_for_test(41);
         for (id, rx) in [(1, 10), (2, 12)] {
             sim.substrate.entities.insert(GameEntity::test_default(
                 id,
@@ -261,50 +204,29 @@ mod tests {
     fn native_tracker_crossings_preserve_or_append_vector_order() {
         let mut sim = native_control_world();
         Simulation::aircraft_tracker_add(&sim.session, &mut sim.substrate, 1);
-        let actor_order = sim
-            .substrate
-            .entities
-            .get(1)
-            .unwrap()
-            .air_spatial_enter_order();
-        let foreign_order = sim
-            .substrate
-            .entities
-            .get(2)
-            .unwrap()
-            .air_spatial_enter_order();
-        assert_eq!(
-            sim.substrate.entities.get(1).unwrap().air_spatial_bucket(),
-            Some(105)
-        );
-        assert_eq!(
-            sim.substrate.entities.get(2).unwrap().air_spatial_bucket(),
-            Some(106)
-        );
+        let actor_order = sim.substrate.entities.air_spatial_enter_order(1);
+        let foreign_order = sim.substrate.entities.air_spatial_enter_order(2);
+        assert_eq!(sim.substrate.entities.air_spatial_bucket(1), Some(105));
+        assert_eq!(sim.substrate.entities.air_spatial_bucket(2), Some(106));
 
         Simulation::aircraft_tracker_update_cell(&sim.session, &mut sim.substrate, 1, (11, 10));
-        let actor = sim.substrate.entities.get(1).unwrap();
-        assert_eq!(actor.air_tracker_cell(), (11, 10));
-        assert_eq!(actor.air_spatial_enter_order(), actor_order);
+        assert_eq!(sim.substrate.entities.air_tracker_cell(1), (11, 10));
+        assert_eq!(sim.substrate.entities.air_spatial_enter_order(1), actor_order);
         Simulation::aircraft_tracker_update_cell(&sim.session, &mut sim.substrate, 1, (12, 10));
-        let actor = sim.substrate.entities.get(1).unwrap();
-        assert_eq!(actor.air_spatial_bucket(), Some(106));
-        assert!(actor.air_spatial_enter_order() > foreign_order);
-        let crossed_order = actor.air_spatial_enter_order();
+        assert_eq!(sim.substrate.entities.air_spatial_bucket(1), Some(106));
+        assert!(sim.substrate.entities.air_spatial_enter_order(1) > foreign_order);
+        let crossed_order = sim.substrate.entities.air_spatial_enter_order(1);
         for cell in [(13, 10), (13, 11)] {
             Simulation::aircraft_tracker_update_cell(&sim.session, &mut sim.substrate, 1, cell);
-            let actor = sim.substrate.entities.get(1).unwrap();
-            assert_eq!(actor.air_tracker_cell(), cell);
-            assert_eq!(actor.air_spatial_enter_order(), crossed_order);
+            assert_eq!(sim.substrate.entities.air_tracker_cell(1), cell);
+            assert_eq!(sim.substrate.entities.air_spatial_enter_order(1), crossed_order);
         }
         sim.substrate.aircraft_tracker_remove(1);
-        let actor = sim.substrate.entities.get(1).unwrap();
-        assert_eq!(actor.air_tracker_cell(), NATIVE_NULL_CELL);
-        assert_eq!(actor.air_spatial_bucket(), None);
-        assert_eq!(actor.air_spatial_enter_order(), 0);
-        let foreign = sim.substrate.entities.get(2).unwrap();
-        assert_eq!(foreign.air_spatial_bucket(), Some(106));
-        assert_eq!(foreign.air_spatial_enter_order(), foreign_order);
+        assert_eq!(sim.substrate.entities.air_tracker_cell(1), NATIVE_NULL_CELL);
+        assert_eq!(sim.substrate.entities.air_spatial_bucket(1), None);
+        assert_eq!(sim.substrate.entities.air_spatial_enter_order(1), 0);
+        assert_eq!(sim.substrate.entities.air_spatial_bucket(2), Some(106));
+        assert_eq!(sim.substrate.entities.air_spatial_enter_order(2), foreign_order);
     }
 
     /// Executed native r8: slot_claim_replacement_release. The same-owner
@@ -316,37 +238,24 @@ mod tests {
         Simulation::aircraft_tracker_add(&sim.session, &mut sim.substrate, 1);
         assert!(!sim.substrate.set_cell_air_slot((12, 10), Some(1)));
         assert_eq!(sim.substrate.air_slots.holder(12, 10), Some(2));
-        assert_eq!(
-            sim.substrate.entities.get(1).unwrap().air_slot_cell(),
-            NATIVE_NULL_CELL
-        );
+        assert_eq!(sim.substrate.entities.air_slot_cell(1), NATIVE_NULL_CELL);
         assert!(sim.substrate.set_cell_air_slot((10, 10), Some(1)));
         assert!(sim.substrate.set_cell_air_slot((11, 10), Some(1)));
         assert_eq!(sim.substrate.air_slots.holder(10, 10), None);
         assert_eq!(sim.substrate.air_slots.holder(11, 10), Some(1));
-        assert_eq!(
-            sim.substrate.entities.get(1).unwrap().air_slot_cell(),
-            (11, 10)
-        );
+        assert_eq!(sim.substrate.entities.air_slot_cell(1), (11, 10));
         assert!(sim.substrate.set_cell_air_slot((11, 10), Some(1)));
         assert_eq!(sim.substrate.air_slots.holder(11, 10), None);
         assert!(sim.substrate.set_cell_air_slot((11, 10), None));
-        assert_eq!(
-            sim.substrate.entities.get(1).unwrap().air_slot_cell(),
-            (11, 10)
-        );
+        assert_eq!(sim.substrate.entities.air_slot_cell(1), (11, 10));
         assert!(sim.substrate.set_cell_air_slot((12, 10), None));
         assert!(sim.substrate.set_cell_air_slot((12, 10), Some(1)));
-        assert_eq!(
-            sim.substrate.entities.get(1).unwrap().air_slot_cell(),
-            (12, 10)
-        );
+        assert_eq!(sim.substrate.entities.air_slot_cell(1), (12, 10));
         assert!(sim.substrate.set_cell_air_slot((12, 10), None));
         assert_eq!(sim.substrate.air_slots.holder(12, 10), None);
-        let actor = sim.substrate.entities.get(1).unwrap();
-        assert_eq!(actor.air_slot_cell(), NATIVE_NULL_CELL);
-        assert_eq!(actor.air_tracker_cell(), (10, 10));
-        assert_eq!(actor.air_spatial_bucket(), Some(105));
+        assert_eq!(sim.substrate.entities.air_slot_cell(1), NATIVE_NULL_CELL);
+        assert_eq!(sim.substrate.entities.air_tracker_cell(1), (10, 10));
+        assert_eq!(sim.substrate.entities.air_spatial_bucket(1), Some(105));
     }
 
     /// Actual active-game UnInit followed by the selected original destructor
@@ -397,21 +306,32 @@ mod tests {
         assert!(sim.substrate.set_cell_air_slot((10, 10), Some(1)));
         sim.uninit(1);
         let retired = after("unit_uninit");
-        let actor = sim.substrate.entities.get(1).unwrap();
-        assert_eq!(actor.air_tracker_cell(), cell(&retired["tracker_cell"]));
-        assert_eq!(actor.air_slot_cell(), cell(&retired["slot_cell"]));
-        assert_eq!(actor.lifecycle.object_alive(), retired["alive"] == 1);
-        assert_eq!(actor.lifecycle.cell_marked(), retired["marked"] == 1);
-        assert!(actor.lifecycle.in_limbo());
+        let (_, actor_status) = sim.substrate.entities.get_with_status(1).unwrap();
+        assert_eq!(
+            sim.substrate.entities.air_tracker_cell(1),
+            cell(&retired["tracker_cell"])
+        );
+        assert_eq!(
+            sim.substrate.entities.air_slot_cell(1),
+            cell(&retired["slot_cell"])
+        );
+        assert_eq!(actor_status.is_object_alive(), retired["alive"] == 1);
+        assert_eq!(actor_status.cell_marked(), retired["marked"] == 1);
+        assert!(actor_status.in_limbo());
         assert_eq!(sim.substrate.pending_delete.object_ids(), vec![1]);
         assert_eq!(slot(retired, [10, 10]), "0x20000000");
         assert_eq!(sim.substrate.air_slots.holder(10, 10), Some(1));
 
         sim.substrate.clear_foot_air_slot_at_destruction(1);
         let destroyed = after("foot_destructor_slot_block");
-        let actor = sim.substrate.entities.get(1).unwrap();
-        assert_eq!(actor.air_tracker_cell(), cell(&destroyed["tracker_cell"]));
-        assert_eq!(actor.air_slot_cell(), cell(&destroyed["slot_cell"]));
+        assert_eq!(
+            sim.substrate.entities.air_tracker_cell(1),
+            cell(&destroyed["tracker_cell"])
+        );
+        assert_eq!(
+            sim.substrate.entities.air_slot_cell(1),
+            cell(&destroyed["slot_cell"])
+        );
         assert_eq!(slot(destroyed, [10, 10]), "0x0");
         assert_eq!(sim.substrate.air_slots.holder(10, 10), None);
         assert_eq!(slot(destroyed, [12, 10]), "0x28060000");
@@ -428,16 +348,10 @@ mod tests {
         assert!(sim.substrate.set_cell_air_slot((10, 10), Some(1)));
         assert!(sim.substrate.set_cell_air_slot((10, 10), Some(2)));
         sim.uninit(1);
-        let foreign_before = sim.substrate.entities.get(2).unwrap().air_slot_cell();
+        let foreign_before = sim.substrate.entities.air_slot_cell(2);
         sim.substrate.clear_foot_air_slot_at_destruction(1);
         assert_eq!(sim.substrate.air_slots.holder(10, 10), Some(2));
-        assert_eq!(
-            sim.substrate.entities.get(1).unwrap().air_slot_cell(),
-            (10, 10)
-        );
-        assert_eq!(
-            sim.substrate.entities.get(2).unwrap().air_slot_cell(),
-            foreign_before
-        );
+        assert_eq!(sim.substrate.entities.air_slot_cell(1), (10, 10));
+        assert_eq!(sim.substrate.entities.air_slot_cell(2), foreign_before);
     }
 }

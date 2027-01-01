@@ -9,9 +9,18 @@ use crate::rules::team_ai_ini::TeamAiIniRegistry;
 use crate::sim::combat::TargetKind;
 use crate::sim::command::Command;
 use crate::sim::house_state::{HouseState, MatchStatistics};
+use crate::sim::light_sources::rebuild_lighting_sources_after_load;
 use crate::sim::mission::MissionType;
 use crate::sim::runtime::{SimResources, SimRuntime};
 use crate::sim::snapshot::GameSnapshot;
+use crate::sim::trigger_runtime::classify_map_triggers;
+use crate::sim::trigger_runtime::global_variables;
+use crate::sim::trigger_runtime::initialize_trigger_definitions;
+use crate::sim::trigger_runtime::object_has_trigger_tag;
+use crate::sim::vision_fixtures::FogStateFixtures;
+use crate::sim::world::intern_rule_type_ids;
+use crate::sim::world::reconstruct_cellclass_dummy_for_map_resize;
+use crate::sim::world::retain_process_state_for_load;
 use crate::sim::world::{LifecycleTestEvent, SimFrameOutput, SnapshotProcessState, TickLane};
 
 struct Scene(SimRuntime);
@@ -34,7 +43,7 @@ impl Scene {
         let mut sim = Simulation::with_seed(0x71a9c4);
         crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
         *sim.overlay_grid_mut_for_test() = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
-        sim.intern_rule_type_ids(&rules);
+        intern_rule_type_ids(&mut sim.interner, &rules);
         sim.resolve_type_handles(&rules);
         for name in ["Americans", "Russians"] {
             let owner = sim.interner.intern(name);
@@ -66,7 +75,15 @@ impl Scene {
             let teams =
                 TeamAiIniRegistry::load_retail(&assets, &map.ini, RulePolicy::stock_multiplayer())
                     .unwrap();
-            sim.initialize_trigger_definitions(map, &teams, None, None, None);
+            initialize_trigger_definitions(
+                &sim.session,
+                &mut sim.trigger_runtime,
+                map,
+                &teams,
+                None,
+                None,
+                None,
+            );
             let terrain = sim.resolved_terrain().unwrap().clone();
             assert_eq!(
                 sim.spawn_from_map_with_resolved_and_overlay_registry(
@@ -77,7 +94,14 @@ impl Scene {
                 ),
                 map.entities.len() as u32
             );
-            sim.classify_map_triggers(&rules);
+            classify_map_triggers(
+                &sim.interner,
+                &sim.session,
+                &mut sim.scenario_rng,
+                &mut sim.houses,
+                &mut sim.trigger_runtime,
+                &rules,
+            );
         }
         let terrain_template = sim.resolved_terrain().cloned();
         Some(Self(SimRuntime {
@@ -144,9 +168,9 @@ impl Scene {
         self.until(900, |scene| {
             scene.actor(child).passenger_role().inside_transport_id() == Some(reactor)
         });
+        assert!(self.0.simulation.entities().in_limbo(child));
         let child = self.actor(child);
-        assert!(child.lifecycle.in_limbo());
-        assert!(!child.seldom.in_logic_vector.is_member());
+        assert!(!self.0.simulation.in_logic_vector(child.stable_id()));
     }
 
     fn cargo(&self, reactor: u64) -> &[u64] {
@@ -168,11 +192,11 @@ impl Scene {
 
     fn remaining(&self, cleg: u64) -> i32 {
         self.actor(cleg)
-            .temporal
-            .link
+            .temporal()
+            .link()
             .as_ref()
             .expect("actual Temporal owner")
-            .warp_remaining
+            .warp_remaining()
     }
 
     fn start_warp(&mut self, reactor: u64) -> u64 {
@@ -199,9 +223,9 @@ impl Scene {
                 );
                 saw_shot = true;
             }
-            if self.actor(reactor).temporal.chain_head() == Some(cleg) {
+            if self.actor(reactor).temporal().chain_head() == Some(cleg) {
                 assert!(saw_shot, "real FireAt must precede the active chain");
-                assert_eq!(self.actor(cleg).temporal.warp_target(), Some(reactor));
+                assert_eq!(self.actor(cleg).temporal().warp_target(), Some(reactor));
                 assert!(self.remaining(cleg) > 0);
                 return cleg;
             }
@@ -272,9 +296,23 @@ impl Scene {
         .unwrap()
         .sim;
         // Keep the loader's Scenario reseed and preserve process-owned cursors.
-        loaded.retain_process_state_for_load(SnapshotProcessState::Live(live));
+        retain_process_state_for_load(
+            &mut loaded.substrate.raw_cell_occupation,
+            &mut loaded.session,
+            &mut loaded.main_rng,
+            &mut loaded.mapgen_rng,
+            &mut loaded.map.resolved_terrain,
+            &mut loaded.map.shared_cell_dummy,
+            SnapshotProcessState::Live(live),
+        );
         loaded.bind_shared_cell_dummy(crate::map::resolved_terrain::SharedCellDummy::fresh());
-        loaded.reconstruct_cellclass_dummy_for_map_resize();
+        reconstruct_cellclass_dummy_for_map_resize(
+            &mut loaded.substrate.raw_cell_occupation,
+            &mut loaded.substrate.base_reservations,
+            loaded.map.resolved_terrain.as_ref(),
+            &loaded.map.shared_cell_dummy,
+            &mut loaded.trigger_runtime,
+        );
         loaded.restore_after_snapshot_load().unwrap();
         loaded.rebuild_caches_after_load(
             resources.terrain_template.clone().unwrap(),
@@ -289,7 +327,13 @@ impl Scene {
             )
             .unwrap();
         loaded.resolve_type_handles(&resources.rules);
-        loaded.rebuild_lighting_sources_after_load(&resources.rules);
+        rebuild_lighting_sources_after_load(
+            &loaded.substrate.entities,
+            &loaded.interner,
+            &loaded.session,
+            &mut loaded.lighting_sources,
+            &resources.rules,
+        );
         self.0.replace_simulation(loaded);
     }
 }
@@ -326,7 +370,7 @@ fn stock_bio_reactor_temporal_erase_does_not_book_absorbed_infantry_as_a_loss() 
         attacker_before.units_killed()
     );
     assert_eq!(scene.tracked_initiates(), (0, 0));
-    assert!(!scene.actor(cleg).temporal.is_warping_someone());
+    assert!(!scene.actor(cleg).temporal().is_warping_someone());
     scene.scalar_order(reactor, &[child]);
 
     // Actual House defeat/Savour/outcome and the master-frame finalizer own
@@ -351,6 +395,7 @@ fn stock_bio_reactor_temporal_erase_does_not_book_absorbed_infantry_as_a_loss() 
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn pending_reactor_warp_restores_cargo_and_scalar_disposes_without_child_kill_tags() {
     let map = MapFile::from_bytes(b"[Map]\nTheater=TEMPERATE\nSize=0,0,16,16\nLocalSize=0,0,16,16\n\
         [Basic]\nNewINIFormat=4\n\
@@ -386,9 +431,15 @@ fn pending_reactor_warp_restores_cargo_and_scalar_disposes_without_child_kill_ta
     scene.spawn("GAPOWR", "Americans", (4, 24));
     scene.spawn("NAPOWR", "Russians", (28, 28));
     for id in [reactor, first, second] {
-        assert!(scene.0.simulation.object_has_trigger_tag(id));
+        assert!(object_has_trigger_tag(
+            &scene.0.simulation.trigger_runtime,
+            id
+        ));
     }
-    assert_eq!(&scene.0.simulation.global_variables()[7..10], [false; 3]);
+    assert_eq!(
+        &global_variables(&scene.0.simulation.trigger_runtime)[7..10],
+        [false; 3]
+    );
     scene.enter(first, reactor);
     scene.enter(second, reactor);
     assert_eq!(scene.cargo(reactor), [second, first]);
@@ -397,27 +448,36 @@ fn pending_reactor_warp_restores_cargo_and_scalar_disposes_without_child_kill_ta
     let remaining = scene.remaining(cleg);
     scene.frame();
     assert!(remaining > scene.remaining(cleg) && scene.remaining(cleg) > 0);
-    let saved_work = scene.actor(cleg).temporal.clone();
+    let saved_work = scene.actor(cleg).temporal().clone();
     let before = scene.stats("Russians");
     scene.save_and_restore();
-    assert_eq!(scene.actor(cleg).temporal, saved_work);
-    assert_eq!(scene.actor(reactor).temporal.chain_head(), Some(cleg));
+    assert_eq!(*scene.actor(cleg).temporal(), saved_work);
+    assert_eq!(scene.actor(reactor).temporal().chain_head(), Some(cleg));
     assert_eq!(scene.cargo(reactor), [second, first]);
     for id in [first, second] {
         assert_eq!(
             scene.actor(id).passenger_role().inside_transport_id(),
             Some(reactor)
         );
-        assert!(scene.actor(id).lifecycle.in_limbo());
-        assert!(scene.0.simulation.object_has_trigger_tag(id));
+        assert!(scene.0.simulation.entities().in_limbo(id));
+        assert!(object_has_trigger_tag(
+            &scene.0.simulation.trigger_runtime,
+            id
+        ));
     }
-    assert!(scene.0.simulation.object_has_trigger_tag(reactor));
-    assert_eq!(&scene.0.simulation.global_variables()[7..10], [false; 3]);
+    assert!(object_has_trigger_tag(
+        &scene.0.simulation.trigger_runtime,
+        reactor
+    ));
+    assert_eq!(
+        &global_variables(&scene.0.simulation.trigger_runtime)[7..10],
+        [false; 3]
+    );
     scene.erase(reactor);
     // The real parent29 proves operative definitions/attachments; absorbed
     // scalar children produce neither of their authored48/29 kill effects.
     assert_eq!(
-        &scene.0.simulation.global_variables()[7..10],
+        &global_variables(&scene.0.simulation.trigger_runtime)[7..10],
         [false, false, true]
     );
     assert_eq!(scene.stats("Russians").units_lost(), before.units_lost());
@@ -427,5 +487,5 @@ fn pending_reactor_warp_restores_cargo_and_scalar_disposes_without_child_kill_ta
     );
     assert_eq!(scene.tracked_initiates(), (0, 0));
     scene.scalar_order(reactor, &[second, first]);
-    assert!(!scene.actor(cleg).temporal.is_warping_someone());
+    assert!(!scene.actor(cleg).temporal().is_warping_someone());
 }

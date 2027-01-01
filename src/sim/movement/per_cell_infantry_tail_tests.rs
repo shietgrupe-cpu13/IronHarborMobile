@@ -7,8 +7,10 @@ use super::*;
 use crate::sim::combat::TargetKind;
 use crate::sim::components::DriveCoord;
 use crate::sim::mission::MissionDispatchTimer;
+use crate::sim::mission::authority::mission_ready_to_commence;
 use crate::sim::mission::state::MissionTestFixture;
 use crate::sim::radio::{self, RadioPayload, RadioResponse};
+use crate::sim::world::house_is_human_player;
 
 const CELL: (u16, u16) = (12, 12);
 
@@ -28,9 +30,8 @@ fn retail_world() -> Option<(Simulation, RuleSet)> {
 fn set_missions(sim: &mut Simulation, id: u64, current: MissionType, queued: MissionId) {
     sim.substrate
         .entities
-        .get_mut(id)
+        .mission_mut_for_test(id)
         .unwrap()
-        .mission
         .apply_test_fixture(MissionTestFixture {
             current: MissionId::from_known(current),
             suspended: MissionId::NONE,
@@ -183,7 +184,7 @@ fn a_computer_owned_tethered_arrival_plays_the_second_comment() {
         .register(crate::sim::house_state::HouseState::new(
             owner, 0, None, false, 0, 10,
         ));
-    assert!(!sim.house_is_human_player(owner));
+    assert!(!house_is_human_player(&sim.session, &sim.houses, owner));
     let barracks = sim
         .spawn_object("GAPILE", "Russians", 4, 4, 0, &rules)
         .unwrap();
@@ -242,21 +243,30 @@ fn an_idle_arrival_guards_and_a_queued_mission_commences_at_once() {
             "target" | "queued" | "sticky" => {
                 sim.substrate
                     .entities
-                    .get_mut(man)
+                    .attack_target_mut_for_test(man)
                     .unwrap()
-                    .attack_target
                     .set_for_test(Some(TargetKind::Entity(barracks)));
             }
             "contact" => send(&mut sim, &rules, man, barracks, RadioMessage::Hello),
             _ => {}
         }
         if case == "sticky" {
-            assert!(!sim.mission_ready_to_commence(man, &rules));
+            assert!(!mission_ready_to_commence(
+                &sim.substrate.occupancy,
+                &sim.substrate.entities,
+                &sim.substrate.miners,
+                &sim.interner,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.session.binary_frame(),
+                man,
+                &rules
+            ));
         }
 
         arrive(&mut sim, &rules, man);
 
-        let mission = &sim.substrate.entities.get(man).unwrap().mission;
+        let mission = sim.substrate.entities.mission(man).unwrap();
         let expected = match case {
             "idle" => MissionType::Guard,
             "queued" | "sticky" => MissionType::Attack,
@@ -315,9 +325,9 @@ fn a_capturer_with_no_destination_idles_and_scatters_off_a_building() {
 
         arrive(&mut sim, &rules, man);
 
-        let entity = sim.substrate.entities.get(man).unwrap();
+        let (entity, hot) = sim.substrate.entities.get_with_hot(man).unwrap();
         assert_eq!(
-            entity.mission.current(),
+            hot.mission().current(),
             MissionId::from_known(MissionType::Guard),
             "on_building={on_building}"
         );

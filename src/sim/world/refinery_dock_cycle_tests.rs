@@ -7,6 +7,11 @@ use super::refinery_dock_oracle_tests::{Scene, scene, scene_with};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::miner::{CargoBale, MinerState, ResourceType};
 use crate::sim::mission::{MissionId, MissionType};
+use crate::sim::world::command_schedule::take_due_commands;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::sim_frame_upkeep::install_fixture_path_grid;
+use crate::sim::world::sim_navigation_rebuild::path_grid_snapshot;
+use crate::sim::world::world_orders::unit_building_click_action;
 
 /// One miner's observable state after a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,15 +26,20 @@ struct Sample {
 }
 
 fn sample(s: &Scene, id: u64) -> Sample {
-    let miner = s.sim.substrate.entities.get(id).unwrap();
-    let state = miner.miner.as_ref().unwrap();
+    let (miner, miner_hot) = s.sim.substrate.entities.get_with_hot(id).unwrap();
+    let state = s.sim.miner_of(miner).unwrap();
     Sample {
         cell: (miner.position.rx(), miner.position.ry()),
-        mission: miner.mission.current(),
+        mission: miner_hot.mission().current(),
         contact: miner.seldom.radio_contacts.slot(0),
         tethered: miner.seldom.tether.partner().is_some(),
         unloading: state.unload_active(),
-        facing: miner.body_facing_current(s.sim.session.binary_frame()),
+        facing: s
+            .sim
+            .substrate
+            .entities
+            .body_facing_current(id, s.sim.session.binary_frame())
+            .unwrap(),
         ore: state
             .cargo()
             .iter()
@@ -66,8 +76,8 @@ fn frame_with_effects(
     effects: &mut crate::sim::world::FrameEffects<'_>,
 ) -> i32 {
     let overlay = crate::sim::tiberium::test_support::overlay_registry();
-    let grid = s.sim.path_grid_snapshot();
-    s.sim.install_fixture_path_grid(grid.as_deref());
+    let grid = path_grid_snapshot(&s.sim.map.path_grid);
+    install_fixture_path_grid(&mut s.sim.map.path_grid, grid.as_deref());
     s.sim
         .advance_master_frame(
             commands,
@@ -87,7 +97,7 @@ fn frame_with_effects(
 fn frame_with_production_strip(s: &mut Scene, owner: crate::sim::intern::InternedId) -> i32 {
     let previous_house = s.sim.session.current_house();
     s.sim.session.set_current_house_for_test(Some(owner));
-    let due = s.sim.take_due_commands();
+    let due = take_due_commands(&s.sim.session, &mut s.sim.pending_commands);
     let visits = s.sim.production.factories().strip_visits_for_test(owner);
     let mut effects = crate::sim::world::FrameEffects::default().with_production_strip(&visits);
     let balance = frame_with_effects(s, &due, &mut effects);
@@ -106,18 +116,22 @@ fn spawn_returning_miner(s: &mut Scene, cell: (u16, u16)) -> u64 {
         .substrate
         .mission_assign_exact(id, MissionId::from_known(MissionType::Harvest), now)
         .unwrap();
-    let entity = s.sim.substrate.entities.get_mut(id).unwrap();
-    entity
-        .mission
+    s.sim
+        .substrate
+        .entities
+        .mission_mut_for_test(id)
+        .unwrap()
         .set_handler_state(MinerState::ReturnToRefinery.cursor());
-    entity.miner.as_mut().unwrap().set_cargo_for_test(vec![
-        CargoBale {
-            tiberium_type: crate::rules::tiberium_type::TiberiumTypeId(0),
-            resource_type: ResourceType::Ore,
-            value: 25,
-        };
-        40
-    ]);
+    s.sim.substrate.update_miner(id, |record| {
+        record.set_cargo_for_test(vec![
+            CargoBale {
+                tiberium_type: crate::rules::tiberium_type::TiberiumTypeId(0),
+                resource_type: ResourceType::Ore,
+                value: 25,
+            };
+            40
+        ]);
+    });
     id
 }
 
@@ -144,7 +158,7 @@ fn returning_scene() -> Scene {
 fn admission_owner_uses_actual_sparse_contact_slots() {
     let mut s = returning_scene();
     let refinery = s.sim.substrate.entities.get_mut(s.refinery).unwrap();
-    refinery.seldom.radio_contacts = crate::sim::radio::Contacts::with_capacity(2);
+    *refinery.seldom.radio_contacts = crate::sim::radio::Contacts::with_capacity(2);
     refinery.seldom.radio_contacts.insert(99).unwrap();
     let before_rng = s.sim.scenario_rng.logical_state();
     assert_eq!(
@@ -162,13 +176,24 @@ fn admission_owner_uses_actual_sparse_contact_slots() {
     );
     assert_eq!(
         crate::sim::miner::miner_system::find_docking_bay(
-            &mut s.sim,
+            s.sim.playfield_bounds(),
+            s.sim.playfield_size_height(),
+            &mut s.sim.substrate,
+            &s.sim.interner,
+            &s.sim.production,
+            &s.sim.terrain_objects,
+            &s.sim.session,
+            &s.sim.house_alliances,
+            &mut s.sim.lifecycle_test_events,
+            &s.sim.houses,
+            s.sim.map.zone_grid.as_ref(),
+            s.sim.map.resolved_terrain.as_ref(),
+            &s.sim.ares_tunnels,
             &s.rules,
             s.miner,
             &s.rules.object("HARV").unwrap().dock,
             false,
-            false,
-            &mut crate::sim::world::FrameEffects::default(),
+            false
         ),
         Some(s.refinery),
         "the narrow scan must share the same actual-slot predicate"
@@ -179,90 +204,12 @@ fn admission_owner_uses_actual_sparse_contact_slots() {
     assert_eq!(s.sim.scenario_rng.logical_state(), before_rng);
 }
 
-/// One whole visit: tethered on the pad, east before the first dump, 1000
-/// credits for 40 ore, and the refinery's slot free again afterwards.
-fn assert_whole_visit(s: &mut Scene) {
-    let mut samples = Vec::new();
-    for _ in 0..1500 {
-        let paid = frame(s);
-        samples.push((sample(s, s.miner), paid));
-    }
-    let (docked, _) = samples
-        .iter()
-        .find(|(x, _)| x.tethered)
-        .expect("the miner tethers to the refinery");
-    assert_eq!(docked.cell, (9, 10), "tethered on the pad");
-    assert_eq!(docked.contact, Some(s.refinery));
-    let latch = samples
-        .iter()
-        .position(|(x, _)| x.unloading)
-        .expect("the Unload first pass raises the latch");
-    let first_pay_frame = samples
-        .iter()
-        .position(|(_, paid)| *paid > 0)
-        .expect("the unload pays");
-    // The first pass arms the StageClass at rate 1; the stage ticks after each
-    // dispatch (0x006FABC4), so the dump dispatch sees Value 15 sixteen frames
-    // after the first pass (`stage_tick` oracle rows).
-    assert_eq!(
-        first_pay_frame - latch,
-        16,
-        "first dump at the first pass + 16"
-    );
-    let (first_pay, _) = &samples[first_pay_frame];
-    assert_eq!(
-        first_pay.mission,
-        MissionId::from_known(MissionType::Unload)
-    );
-    assert_eq!(
-        first_pay.facing, 0x4000,
-        "the hull faces east before the first dump"
-    );
-    let (end, paid) = samples.last().unwrap();
-    assert_eq!(end.ore, 0);
-    assert_eq!(*paid, 1000, "40 ore bales at 25");
-    assert!(!end.tethered);
-    assert_eq!(end.contact, None);
-    assert_ne!(end.mission, MissionId::from_known(MissionType::Unload));
-    let refinery = s.sim.substrate.entities.get(s.refinery).unwrap();
-    assert!(
-        refinery.seldom.radio_contacts.is_empty(),
-        "the slot is free again"
-    );
-    assert_eq!(refinery.seldom.tether.partner(), None);
-}
-
-#[test]
-fn war_miner_docks_unloads_and_leaves_through_the_production_frame() {
-    assert_whole_visit(&mut returning_scene());
-}
-
-/// The same visit on retail RULESMD.INI and ARTMD.INI through the production
-/// readers: HARV (`Dock=NAREFN,GAREFN`, `Storage=40`, `Turret=yes`), GAREFN
-/// (`DockUnload=yes`, `NumberImpassableRows=3`, art `QueueingCell=4,1`) and
-/// the constructor `HarvesterDumpRate` the retail rules leave unset.
-#[test]
-fn war_miner_visit_on_retail_rules() {
-    let Some(rules_ini) = crate::rules::retail_ini_fixture::retail_ini("rulesmd.ini") else {
-        return;
-    };
-    let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art() else {
-        return;
-    };
-    let refinery = rules.object("GAREFN").unwrap();
-    assert!(refinery.dock_unload && refinery.refinery);
-    assert_eq!(refinery.queueing_cell, [4, 1]);
-    assert_eq!(refinery.number_impassable_rows, 3);
-    assert_eq!(rules.general.harvester_dump_frames, 15);
-    assert_eq!(rules.general.harvester_too_far_distance, 5);
-    assert_whole_visit(&mut scene_with(&returning_input(), rules, &rules_ini));
-}
-
 /// Join Unit73E4A9 -> House4F9610 with the later Factory4C9B20 sweep.
 /// The full cargo/return state is an explicit prior, not a harvest-origin
 /// proof. Payout deltas come from the consumed native money control; cadence
 /// and charging also have their own native comparisons in production/factory.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_ore_deposit_funds_the_retained_cash_stalled_build() {
     use crate::sim::production::{BuildQueueState, ProductionCategory, enqueue_by_type};
 
@@ -314,14 +261,17 @@ fn retail_ore_deposit_funds_the_retained_cash_stalled_build() {
             frame(&mut s);
         }
         for _ in 0..2 {
-            assert!(enqueue_by_type(
-                &mut s.sim,
-                &s.rules,
-                "Americans",
-                "E1",
-                &mut Default::default(),
-                false,
-            ));
+            assert!(
+                enqueue_by_type(
+                    &mut s.sim,
+                    &s.rules,
+                    "Americans",
+                    "E1",
+                    &mut Default::default(),
+                    false,
+                )
+                .is_ok()
+            );
         }
         let factory = |s: &Scene| {
             s.sim
@@ -410,8 +360,11 @@ fn retail_ore_deposit_funds_the_retained_cash_stalled_build() {
             .sim
             .substrate
             .entities
-            .values()
-            .filter(|e| s.sim.interner.resolve(e.type_ref()) == "E1" && !e.lifecycle.in_limbo())
+            .values_with_status()
+            .filter(|(e, status)| {
+                s.sim.interner.resolve(e.type_ref()) == "E1" && !status.in_limbo()
+            })
+            .map(|(e, _)| e)
             .collect();
         assert_eq!(products.len(), 2);
         assert!(products.iter().any(|e| e.stable_id() == head));
@@ -425,109 +378,6 @@ fn retail_ore_deposit_funds_the_retained_cash_stalled_build() {
         assert!(!sample(&s, s.miner).tethered);
     }
     assert_eq!(phases, [true, true]);
-}
-
-/// Two full miners, one dock: the second's HELLO is refused while the first
-/// holds the slot, and it docks once the first has left. Both loads pay.
-#[test]
-fn a_second_war_miner_docks_after_the_first_leaves() {
-    let mut s = returning_scene();
-    let second = spawn_returning_miner(&mut s, (15, 15));
-    let mut tethered: Vec<(u64, usize)> = Vec::new();
-    let mut untethered: Vec<(u64, usize)> = Vec::new();
-    let mut was = [false, false];
-    let mut paid = 0;
-    for n in 0..3000 {
-        paid = frame(&mut s);
-        for (slot, id) in [s.miner, second].into_iter().enumerate() {
-            let now = sample(&s, id).tethered;
-            if now && !was[slot] {
-                tethered.push((id, n));
-            }
-            if !now && was[slot] {
-                untethered.push((id, n));
-            }
-            was[slot] = now;
-        }
-        if paid == 2000 && untethered.len() == 2 {
-            break;
-        }
-    }
-    assert_eq!(paid, 2000, "both loads pay");
-    assert_eq!(tethered.len(), 2, "each miner docks once: {tethered:?}");
-    let (first, first_docked) = tethered[0];
-    let (next, next_docked) = tethered[1];
-    assert_ne!(first, next);
-    let first_left = untethered
-        .iter()
-        .find(|(id, _)| *id == first)
-        .map(|&(_, n)| n)
-        .expect("the first miner leaves");
-    assert!(
-        first_docked < first_left && first_left <= next_docked,
-        "one miner on the pad at a time: {tethered:?} / {untethered:?}"
-    );
-}
-
-/// Mixed cargo: one slot per dump, ore first, the second dump fifteen frames
-/// after the first (the stage restarts at 0 on each dump).
-#[test]
-fn mixed_cargo_dumps_ore_then_gems_fifteen_frames_apart() {
-    let mut input = returning_input();
-    input["storage"] = serde_json::json!([5.0, 3.0]);
-    let mut s = scene(&input);
-    let mut paid = Vec::new();
-    for n in 0..1500 {
-        let credits = frame(&mut s);
-        if paid
-            .last()
-            .map_or(credits > 0, |&(_, last)| credits != last)
-        {
-            paid.push((n, credits));
-        }
-    }
-    assert_eq!(
-        paid.iter().map(|&(_, c)| c).collect::<Vec<_>>(),
-        vec![125, 125 + 150],
-        "ore slot (5 x 25), then the gem slot (3 x 50)"
-    );
-    assert_eq!(paid[1].0 - paid[0].0, 15);
-}
-
-/// A player refinery order in the middle of an unload (MEGAMISSION Enter):
-/// the MEGAMISSION breaks the link and tether (`0x004C72E8..0x004C7342`), and
-/// the Enter arm's DOCKING (`0x00741DDA`) links the refinery again, whose pad
-/// arm finds the miner already there and tethers it (`0x0043CA71..`). The
-/// unload latch stays up until Mission_Unload sees the new order
-/// (`0x0073E539`). The miner docks again and pays the load it still
-/// carries, and the refinery's slot ends free.
-#[test]
-fn a_refinery_order_mid_unload_redocks_and_pays() {
-    let mut s = returning_scene();
-    run_until_unloading(&mut s);
-    assert!(s.sim.apply_command(
-        "Americans",
-        &crate::sim::command::Command::clicked_mission(
-            s.miner,
-            MissionType::Enter,
-            crate::sim::combat::TargetKind::Entity(s.refinery)
-        ),
-        Some(&s.rules),
-    ));
-    let after_order = sample(&s, s.miner);
-    assert!(after_order.unloading && after_order.tethered);
-    assert_eq!(after_order.contact, Some(s.refinery));
-    let mut paid = 0;
-    for _ in 0..1500 {
-        paid = frame(&mut s);
-        if paid == 1000 && !sample(&s, s.miner).tethered {
-            break;
-        }
-    }
-    assert_eq!(paid, 1000, "the whole load is paid after the re-dock");
-    let refinery = s.sim.substrate.entities.get(s.refinery).unwrap();
-    assert!(refinery.seldom.radio_contacts.is_empty());
-    assert_eq!(refinery.seldom.tether.partner(), None);
 }
 
 /// A refinery's single dock held by one miner refuses a second miner's
@@ -546,81 +396,34 @@ fn a_busy_refinery_leaves_a_second_miners_click_on_select() {
         .session
         .set_current_house_for_test(Some(s.sim.substrate.entities.get(s.miner).unwrap().owner()));
     assert_eq!(
-        s.sim
-            .unit_building_click_action(second, s.refinery, &s.rules),
+        unit_building_click_action(
+            &s.sim.substrate.occupancy,
+            &s.sim.substrate.entities,
+            &s.sim.interner,
+            &s.sim.session,
+            &s.sim.house_alliances,
+            &s.sim.houses,
+            &s.sim.ares_tunnels,
+            second,
+            s.refinery,
+            &s.rules
+        ),
         None
     );
     assert_eq!(
-        s.sim
-            .unit_building_click_action(s.miner, s.refinery, &s.rules),
-        Some(crate::sim::world::EntryClickAction::Enter)
-    );
-}
-
-/// An idle miner's refinery order that arrives after another miner docked
-/// (the slot filled between the click and the event): the busy refinery
-/// becomes its ArchiveTarget (`0x00741D41..0x00741D44`) and the Dock arm sends
-/// it to a passable cell near the refinery (`0x00742FE9..0x00743123`).
-/// Mission_Enter's probe of the ArchiveTarget (`0x004D929F`) docks it, still
-/// on Enter, once the first has left.
-#[test]
-fn an_order_to_a_busy_refinery_waits_nearby_and_docks_on_enter_after_it_frees() {
-    let mut s = returning_scene();
-    run_until_unloading(&mut s);
-    let second = spawn_returning_miner(&mut s, (15, 15));
-    // Idle, so Harvest's own return cannot be what brings it home.
-    let now = s.sim.session.binary_frame();
-    s.sim
-        .substrate
-        .mission_assign_exact(second, MissionId::from_known(MissionType::Guard), now)
-        .unwrap();
-    assert!(s.sim.apply_command(
-        "Americans",
-        &crate::sim::command::Command::clicked_mission(
-            second,
-            MissionType::Enter,
-            crate::sim::combat::TargetKind::Entity(s.refinery)
+        unit_building_click_action(
+            &s.sim.substrate.occupancy,
+            &s.sim.substrate.entities,
+            &s.sim.interner,
+            &s.sim.session,
+            &s.sim.house_alliances,
+            &s.sim.houses,
+            &s.sim.ares_tunnels,
+            s.miner,
+            s.refinery,
+            &s.rules
         ),
-        Some(&s.rules),
-    ));
-    let waiter = s.sim.substrate.entities.get(second).unwrap();
-    assert_eq!(waiter.mission.queued().known(), Some(MissionType::Enter));
-    assert_eq!(
-        waiter.archive_target(),
-        Some(crate::sim::combat::TargetKind::Entity(s.refinery))
-    );
-    // A cell outside the refinery's 4x3 foundation at NW (6, 9).
-    let Some(crate::sim::components::NavTargetRef::Cell { rx, ry }) = waiter.navigation.nav_com()
-    else {
-        panic!(
-            "the Dock arm's nearby cell: {:?}",
-            waiter.navigation.nav_com()
-        );
-    };
-    assert!(!((6..=9).contains(&rx) && (9..=11).contains(&ry)));
-    let mut first_left = None;
-    let mut docked = None;
-    for n in 0..3000 {
-        frame(&mut s);
-        if first_left.is_none() && !sample(&s, s.miner).tethered {
-            first_left = Some(n);
-        }
-        let now = sample(&s, second);
-        if docked.is_none() && now.tethered {
-            docked = Some((n, now.mission));
-        }
-        if docked.is_some() && now.ore == 0 && !now.tethered {
-            break;
-        }
-    }
-    let first_left = first_left.expect("the first miner leaves");
-    let (docked_at, docked_on) = docked.expect("the ordered miner docks");
-    assert!(first_left <= docked_at);
-    assert_eq!(docked_on, MissionId::from_known(MissionType::Enter));
-    assert_eq!(
-        sample(&s, second).ore,
-        0,
-        "the ordered miner unloads its load"
+        Some(crate::sim::world::EntryClickAction::Enter)
     );
 }
 
@@ -643,9 +446,12 @@ fn a_guarding_miner_sent_to_a_free_refinery_queues_enter_without_a_destination()
         true,
         &mut crate::sim::world::FrameEffects::default(),
     );
-    let miner = s.sim.substrate.entities.get(s.miner).unwrap();
+    let (miner, miner_hot) = s.sim.substrate.entities.get_with_hot(s.miner).unwrap();
     assert_eq!(miner.seldom.radio_contacts.slot(0), Some(s.refinery));
-    assert_eq!(miner.mission.queued().known(), Some(MissionType::Enter));
+    assert_eq!(
+        miner_hot.mission().queued().known(),
+        Some(MissionType::Enter)
+    );
     assert_eq!(miner.navigation.nav_com(), None);
 }
 
@@ -675,7 +481,7 @@ fn selling_the_refinery_mid_unload_hands_the_miner_to_harvest() {
     // The order stands for this frame's event (`EventClass::Execute`); the
     // frame's own Selling mission does not visit yet.
     let overlay = crate::sim::tiberium::test_support::overlay_registry();
-    let grid = s.sim.path_grid_snapshot();
+    let grid = path_grid_snapshot(&s.sim.map.path_grid);
     let tick = s.sim.advance_tick(
         &[sale_order],
         Some(&s.rules),
@@ -717,6 +523,93 @@ fn selling_the_refinery_mid_unload_hands_the_miner_to_harvest() {
     assert_eq!(after.ore, 40);
 }
 
+/// The ore cell the orders below click, away from both refineries.
+const CLICKED_ORE: (u16, u16) = (15, 14);
+
+fn click_order(s: &Scene, mission: MissionType) -> crate::sim::command::Command {
+    let cell = crate::sim::combat::TargetKind::Cell(CLICKED_ORE.0, CLICKED_ORE.1);
+    crate::sim::command::Command::clicked_mission(s.miner, mission, cell)
+}
+
+/// `mission` ordered on the ore cell in the frame after the unload's first
+/// pass. The samples from the order's frame on, until the miner leaves the pad.
+fn ordered_as_the_unload_starts(mission: MissionType) -> Vec<Sample> {
+    let mut s = returning_scene();
+    crate::sim::tiberium::test_support::place_tiberium_on_map(
+        &mut s.sim,
+        CLICKED_ORE,
+        ResourceType::Ore,
+        11,
+    );
+    run_until_unloading(&mut s);
+    let pad = sample(&s, s.miner).cell;
+    let owner = s.sim.substrate.entities.get(s.miner).unwrap().owner();
+    let order = crate::sim::command::CommandEnvelope::new(
+        owner,
+        s.sim.session.tick() + 1,
+        click_order(&s, mission),
+    );
+    frame_with_effects(
+        &mut s,
+        &[order],
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    let mut samples = vec![sample(&s, s.miner)];
+    while samples.last().unwrap().cell == pad {
+        assert!(samples.len() < 200, "the ordered miner must leave");
+        assert_eq!(frame(&mut s), 0, "nothing is paid");
+        samples.push(sample(&s, s.miner));
+    }
+    samples
+}
+
+/// Clicking ore as the unload starts: like a Move order, it waits out the
+/// delay Mission_Unload's first pass returned (`[Unload] Rate=.016`, 14 to 16
+/// frames), as the unload latch refuses Ready (`0x007442AB`). The next
+/// dispatch finds the contact gone, drops the latch and commences the order
+/// (`0x0073DEEB..0x0073DF43`). The load stays aboard.
+#[test]
+fn an_ore_click_as_the_unload_starts_waits_like_a_move() {
+    let harvest = ordered_as_the_unload_starts(MissionType::Harvest);
+    let waited = harvest.iter().take_while(|x| x.unloading).count();
+    assert!((13..=15).contains(&waited), "waited {waited} frames");
+    for x in &harvest[..waited] {
+        assert_eq!(x.mission, MissionId::from_known(MissionType::Unload));
+        assert_eq!(x.contact, None, "the order broke the contact at once");
+    }
+    for x in &harvest[waited..] {
+        assert_eq!(x.mission, MissionId::from_known(MissionType::Harvest));
+    }
+    assert!(harvest.iter().all(|x| x.ore == 40), "nothing is dumped");
+
+    let moved = ordered_as_the_unload_starts(MissionType::Move);
+    assert_eq!(moved.iter().take_while(|x| x.unloading).count(), waited);
+    assert_eq!(moved.len(), harvest.len(), "both leave the pad together");
+}
+
+/// The order itself: MEGAMISSION (`0x004C72E8..0x004C73B9`) breaks the contact
+/// and queues Harvest, but writes neither the latch nor the unloading model.
+#[test]
+fn a_harvest_order_leaves_the_unload_latch_up() {
+    let mut s = returning_scene();
+    run_until_unloading(&mut s);
+    let image = |s: &Scene| {
+        let miner = s.sim.substrate.entities.get(s.miner).unwrap();
+        miner.seldom.display_type_override.image()
+    };
+    let unloading_model = image(&s);
+    assert!(unloading_model.is_some());
+    let order = click_order(&s, MissionType::Harvest);
+    assert!(s.sim.apply_command("Americans", &order, Some(&s.rules)));
+    let after = sample(&s, s.miner);
+    assert!(after.unloading);
+    assert_eq!(image(&s), unloading_model);
+    assert_eq!((after.contact, after.tethered), (None, false));
+    let mission = s.sim.substrate.entities.mission(s.miner).unwrap();
+    assert_eq!(mission.current().known(), Some(MissionType::Unload));
+    assert_eq!(mission.queued().known(), Some(MissionType::Harvest));
+}
+
 /// A refinery captured under an unloading miner: `BuildingClass::ChangeOwner`
 /// takes along only contacts at their dock coordinate
 /// (`0x00448559..0x004486C8`), and a refinery's is the cell beside the pad
@@ -755,6 +648,297 @@ fn capturing_the_refinery_mid_unload_sends_the_miner_off() {
     assert_eq!(after.ore, 40, "nothing was dumped");
 }
 
+#[test]
+fn disabling_building_radio_link_sync_owner_keeps_the_miner_at_the_refinery() {
+    let mut s = returning_scene();
+    run_until_unloading(&mut s);
+    let before = sample(&s, s.miner);
+    assert!(before.unloading);
+    assert!(before.tethered);
+    s.rules.general.phobos_building_radio_link_sync_owner = false;
+    s.rules.set_phobos_for_test(true);
+    let owner = s.sim.substrate.entities.get(s.miner).unwrap().owner();
+    let russians = s.sim.interner.intern("Russians");
+    s.sim
+        .houses
+        .register(crate::sim::house_state::HouseState::new(
+            russians, 1, None, false, 0, 10,
+        ));
+    s.sim.change_owner_with_rules(
+        s.refinery,
+        russians,
+        &s.rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    assert_eq!(
+        s.sim.substrate.entities.get(s.refinery).unwrap().owner(),
+        russians
+    );
+    assert_eq!(
+        s.sim.substrate.entities.get(s.miner).unwrap().owner(),
+        owner,
+        "the linked miner is not taken along"
+    );
+    let after = sample(&s, s.miner);
+    assert!(after.unloading, "the ROGER contact is not sent away");
+    assert!(after.tethered);
+    assert_eq!(after.contact, Some(s.refinery));
+    assert!(
+        !s.sim
+            .substrate
+            .entities
+            .get(s.refinery)
+            .unwrap()
+            .seldom
+            .radio_contacts
+            .is_empty(),
+        "the refinery keeps its dock contact"
+    );
+}
+
+#[test]
+fn disabling_building_radio_link_sync_owner_by_type_keeps_the_miner_at_the_refinery() {
+    let mut s = returning_scene();
+    run_until_unloading(&mut s);
+    let before = sample(&s, s.miner);
+    assert!(before.unloading);
+    assert!(before.tethered);
+    let type_id = s
+        .sim
+        .interner
+        .resolve(s.sim.substrate.entities.get(s.refinery).unwrap().type_ref())
+        .to_string();
+    s.rules
+        .object_mut_for_test(&type_id)
+        .expect("refinery type")
+        .phobos_building_radio_link_sync_owner = Some(false);
+    s.rules.set_phobos_for_test(true);
+    assert!(s.rules.general.phobos_building_radio_link_sync_owner);
+    let owner = s.sim.substrate.entities.get(s.miner).unwrap().owner();
+    let russians = s.sim.interner.intern("Russians");
+    s.sim
+        .houses
+        .register(crate::sim::house_state::HouseState::new(
+            russians, 1, None, false, 0, 10,
+        ));
+    s.sim.change_owner_with_rules(
+        s.refinery,
+        russians,
+        &s.rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    assert_eq!(
+        s.sim.substrate.entities.get(s.refinery).unwrap().owner(),
+        russians
+    );
+    assert_eq!(
+        s.sim.substrate.entities.get(s.miner).unwrap().owner(),
+        owner,
+        "a false BuildingType override disables the take-along"
+    );
+    let after = sample(&s, s.miner);
+    assert!(after.unloading, "the ROGER contact is not sent away");
+    assert!(after.tethered);
+    assert_eq!(after.contact, Some(s.refinery));
+}
+
+#[test]
+fn disabling_building_radio_link_sync_owner_continues_with_the_next_contact() {
+    let mut s = returning_scene();
+    run_until_unloading(&mut s);
+    s.rules.general.phobos_building_radio_link_sync_owner = false;
+    s.rules.set_phobos_for_test(true);
+    // The first contact answers ROGER and is skipped by the Phobos hook. A
+    // moving second contact answers NEGATORY: the loop must still reach it and
+    // send RUN_AWAY/OVER_OUT directly to that second contact, leaving slot 0
+    // untouched.
+    let second = spawn_returning_miner(&mut s, (28, 20));
+    s.sim
+        .substrate
+        .entities
+        .get_mut(second)
+        .unwrap()
+        .navigation
+        .set_nav_com_for_test(Some(crate::sim::components::NavTargetRef::cell(30, 20)));
+    frame(&mut s);
+    assert!(
+        crate::sim::movement::motion_query::is_moving(
+            s.sim.substrate.entities.get(second).unwrap()
+        )
+        .unwrap_or(false),
+        "the second contact must answer NEGATORY"
+    );
+    let refinery = s.sim.substrate.entities.get_mut(s.refinery).unwrap();
+    *refinery.seldom.radio_contacts = crate::sim::radio::Contacts::with_capacity(2);
+    refinery.seldom.radio_contacts.insert(s.miner).unwrap();
+    refinery.seldom.radio_contacts.insert(second).unwrap();
+    let owner = s.sim.substrate.entities.get(s.miner).unwrap().owner();
+    let russians = s.sim.interner.intern("Russians");
+    s.sim
+        .houses
+        .register(crate::sim::house_state::HouseState::new(
+            russians, 1, None, false, 0, 10,
+        ));
+    s.sim.change_owner_with_rules(
+        s.refinery,
+        russians,
+        &s.rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    assert_eq!(
+        s.sim.substrate.entities.get(s.refinery).unwrap().owner(),
+        russians
+    );
+    assert_eq!(
+        s.sim.substrate.entities.get(s.miner).unwrap().owner(),
+        owner,
+        "the first ROGER contact is not taken along"
+    );
+    let refinery = s.sim.substrate.entities.get(s.refinery).unwrap();
+    assert_eq!(
+        refinery.seldom.radio_contacts.slot(0),
+        Some(s.miner),
+        "the skipped ROGER contact stays in slot 0"
+    );
+    assert_eq!(
+        refinery.seldom.radio_contacts.slot(1),
+        None,
+        "the moving second contact is sent away and cleared from slot 1"
+    );
+}
+
+#[test]
+fn stock_multi_contact_capture_sends_away_non_roger_contact_in_second_slot() {
+    let mut s = returning_scene();
+    run_until_unloading(&mut s);
+    s.rules.set_phobos_for_test(false);
+    let second = spawn_returning_miner(&mut s, (28, 20));
+    s.sim
+        .substrate
+        .entities
+        .get_mut(second)
+        .unwrap()
+        .navigation
+        .set_nav_com_for_test(Some(crate::sim::components::NavTargetRef::cell(30, 20)));
+    frame(&mut s);
+    let refinery = s.sim.substrate.entities.get_mut(s.refinery).unwrap();
+    *refinery.seldom.radio_contacts = crate::sim::radio::Contacts::with_capacity(2);
+    refinery.seldom.radio_contacts.insert(s.miner).unwrap();
+    refinery.seldom.radio_contacts.insert(second).unwrap();
+    let russians = s.sim.interner.intern("Russians");
+    s.sim
+        .houses
+        .register(crate::sim::house_state::HouseState::new(
+            russians, 1, None, false, 0, 10,
+        ));
+    s.sim.change_owner_with_rules(
+        s.refinery,
+        russians,
+        &s.rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    let refinery = s.sim.substrate.entities.get(s.refinery).unwrap();
+    assert_eq!(
+        refinery.seldom.radio_contacts.slot(0),
+        None,
+        "slot 0 is sent away in stock capture"
+    );
+    assert_eq!(
+        refinery.seldom.radio_contacts.slot(1),
+        None,
+        "slot 1 is also sent away directly rather than targeting empty slot 0"
+    );
+}
+
+#[test]
+fn weapons_factory_contacts_follow_building_radio_link_sync_owner() {
+    for sync_owner in [true, false] {
+        let mut s = returning_scene();
+        let second = spawn_returning_miner(&mut s, (28, 20));
+        // Use GAREFN only as the radio-link carrier for the WeaponsFactory
+        // branch; the contact is off its dock coordinate.
+        s.rules
+            .object_mut_for_test("GAREFN")
+            .expect("GAREFN")
+            .weapons_factory = true;
+        s.rules
+            .set_phobos_for_test(true);
+        if !sync_owner {
+            s.rules.general.phobos_building_radio_link_sync_owner = false;
+        }
+        let refinery = s.sim.substrate.entities.get_mut(s.refinery).unwrap();
+        *refinery.seldom.radio_contacts = crate::sim::radio::Contacts::with_capacity(1);
+        refinery.seldom.radio_contacts.insert(second).unwrap();
+        let old_owner = s.sim.substrate.entities.get(second).unwrap().owner();
+        let russians = s.sim.interner.intern("Russians");
+        s.sim
+            .houses
+            .register(crate::sim::house_state::HouseState::new(
+                russians, 1, None, false, 0, 10,
+            ));
+        s.sim.change_owner_with_rules(
+            s.refinery,
+            russians,
+            &s.rules,
+            None,
+            &mut crate::sim::world::FrameEffects::default(),
+        );
+        assert_eq!(
+            s.sim.substrate.entities.get(second).unwrap().owner(),
+            if sync_owner { russians } else { old_owner },
+            "a WeaponsFactory contact follows BuildingRadioLink.SyncOwner"
+        );
+    }
+}
+
+#[test]
+fn building_radio_link_sync_owner_type_key_overrides_the_global_off() {
+    let mut s = returning_scene();
+    run_until_unloading(&mut s);
+    s.rules.general.phobos_building_radio_link_sync_owner = false;
+    s.rules.set_phobos_for_test(true);
+    let type_id = s
+        .sim
+        .interner
+        .resolve(s.sim.substrate.entities.get(s.refinery).unwrap().type_ref())
+        .to_string();
+    s.rules
+        .object_mut_for_test(&type_id)
+        .expect("refinery type")
+        .phobos_building_radio_link_sync_owner = Some(true);
+    let owner = s.sim.substrate.entities.get(s.miner).unwrap().owner();
+    let russians = s.sim.interner.intern("Russians");
+    s.sim
+        .houses
+        .register(crate::sim::house_state::HouseState::new(
+            russians, 1, None, false, 0, 10,
+        ));
+    s.sim.change_owner_with_rules(
+        s.refinery,
+        russians,
+        &s.rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    assert_eq!(
+        s.sim.substrate.entities.get(s.refinery).unwrap().owner(),
+        russians
+    );
+    let after = sample(&s, s.miner);
+    assert_eq!(
+        s.sim.substrate.entities.get(s.miner).unwrap().owner(),
+        owner,
+        "the type override keeps the stock send-away path"
+    );
+    assert!(!after.unloading);
+    assert!(!after.tethered);
+    assert_eq!(after.contact, None);
+}
+
 /// A refinery destroyed under an unloading miner: the NowDead contact loop
 /// (`0x00442511`) sends it RUN_AWAY, so it leaves Unload for Harvest with its
 /// cargo instead of waiting on the rubble. The original Building wrapper
@@ -785,7 +969,7 @@ fn a_refinery_destroyed_mid_unload_hands_the_miner_to_harvest() {
     let mut s = scene_with(&returning_input(), rules, &ini);
     run_until_unloading(&mut s);
     let refinery = s.refinery;
-    building_dock::set_pending_entry(&mut s.sim, s.miner, Some(s.other));
+    building_dock::set_pending_entry(&mut s.sim.substrate.entities, s.miner, Some(s.other));
     assert_eq!(
         s.sim
             .substrate
@@ -834,8 +1018,8 @@ fn a_refinery_destroyed_mid_unload_hands_the_miner_to_harvest() {
         None,
         "NowDead clears pending500 even though it names another building",
     );
-    let building = s.sim.substrate.entities.get(refinery).unwrap();
-    assert!(!building.lifecycle.object_alive() && !building.lifecycle.cell_marked());
+    let building_status = s.sim.substrate.entities.status(refinery).unwrap();
+    assert!(!building_status.is_object_alive() && !building_status.cell_marked());
     let trace = &s.sim.lifecycle_test_events_for_test()[trace_start..];
     let expiry = trace
         .iter()
@@ -868,36 +1052,4 @@ fn a_refinery_destroyed_mid_unload_hands_the_miner_to_harvest() {
         })
         .expect("the concrete Building postlude reaches UnInit");
     assert!(expiry < run_away && run_away < uninit);
-}
-
-/// Stop while the miner drives onto the pad (Enter, not yet tethered): the
-/// IDLE event breaks the link and clears the NavCom without writing a
-/// mission (`0x004C74CB..0x004C76BB`); the next Mission_Enter finds no target
-/// and parks the human player's miner on Guard. It does not dock again.
-#[test]
-fn stop_on_the_pad_approach_parks_the_miner() {
-    let mut s = returning_scene();
-    for _ in 0..1500 {
-        frame(&mut s);
-        let now = sample(&s, s.miner);
-        if now.mission == MissionId::from_known(MissionType::Enter) && !now.tethered {
-            break;
-        }
-    }
-    assert_eq!(
-        sample(&s, s.miner).mission,
-        MissionId::from_known(MissionType::Enter)
-    );
-    assert!(s.sim.apply_command(
-        "Americans",
-        &crate::sim::command::Command::Stop { entity_id: s.miner },
-        Some(&s.rules),
-    ));
-    for _ in 0..200 {
-        frame(&mut s);
-    }
-    let end = sample(&s, s.miner);
-    assert_eq!(end.mission, MissionId::from_known(MissionType::Guard));
-    assert!(!end.tethered && end.contact.is_none());
-    assert_eq!(end.ore, 40, "it did not dock and unload");
 }

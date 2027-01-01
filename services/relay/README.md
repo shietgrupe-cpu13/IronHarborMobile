@@ -56,7 +56,7 @@ old/new routes during renewal; Leave acknowledgements, which need no admission,
 share that budget. Leave for a room the relay no longer holds also has a
 relay-wide 512/second. Only permitted handshakes count toward the relay's
 8,192/second: 1,024 players at their own rate, more than the lobby's sessions and
-an hour's new guests together (`../../docs/lobby-protocol.md`). A Pull that
+an hour's new guests together (`../../docs/en/lobby-protocol.md`). A Pull that
 reads the journal spends its sender's own 256/second before it reads.
 Relay-wide input of 16,384 datagrams/second, and ordering output of as many
 packets, count only datagrams that authenticate and pass their sender's own
@@ -86,7 +86,8 @@ A deploy reaches every version the lobby admits. On a PR that touches the relay,
 the Relay compatibility workflow (`tools/relay_compat.py`) builds a compat client
 against the protocol crate of each stable release from `OLDEST_ADMITTED` (the
 lobby's lowest admitted version) on and of the newest dev build, and plays each
-against it, including a player the relay removes for silence.
+against it, including a player who comes back to a match the others began and one
+the relay removes for silence.
 
 Clients read a Status, PauseStatus, Ready, Ack or Error longer than they know
 by its known prefix, and an unknown error code as an unknown reply. A canonical
@@ -104,13 +105,17 @@ the `relay-compat-break` label.
 Install the executable as `/usr/local/bin/vera20k-relay`, create the unprivileged
 `vera20k-relay` user, and install `vera20k-relay.service`. Allow UDP port 5000 in
 the cloud firewall. Limit administrative SSH access to the management network.
+[hosting.md](hosting.md) goes through these steps, the key and updates, one at a
+time, for a relay that a lobby admin adds on the dashboard.
 
 Generate a 32-byte cryptographic random key outside the repository and encode it
 as 64 hexadecimal digits. Store it in root-owned mode-0600
 `/etc/vera20k/relay-ticket-key`; the unit supplies it through systemd credentials.
-Set the identical key as the Cloudflare Worker's `RELAY_TICKET_KEY` secret. Never
-place it in a command argument, source, test result, or client configuration.
-Rotate the key during maintenance after existing matches have ended.
+Set the identical key as the Cloudflare Worker's `RELAY_TICKET_KEY` secret. A
+relay added on the lobby's admin dashboard instead takes the key the lobby makes
+for it, which the dashboard shows once. Never place it in a command argument,
+source, test result, or client configuration. Rotate the key during maintenance
+after existing matches have ended.
 
 Set the Worker's public `RELAY_ADDRESS` to the server's IPv4 address and port.
 Clients obtain individual signed tickets and packet keys over authenticated HTTPS;
@@ -123,7 +128,10 @@ The service journal reports aggregate traffic and rejection counts once a minute
 with the ordering push datagrams and their bytes as `pushed` and `pushed_bytes`
 the Pull requests answered as `pull_replies`, the matches it ended with a
 desync record as `desyncs`, and the startups it refused for a different initial
-world as `start_mismatches`. The reader downlink adds `push_packets` and
+world as `start_mismatches`. For single-relay matches, `start_silence`
+counts starts cancelled when one of the last two players stopped sending,
+and `start_loading_limit` counts cancellations at the loading deadline
+while a player was still answering. The reader downlink adds `push_packets` and
 `push_bytes` by kind (status, new pack, repeat, retransmission, tail probe),
 `piggybacked_records`, `down_lost` datagrams and the `retransmitted_records`
 for them, `readers_avg` (subscribed readers per state: good, lossy, congested,
@@ -134,7 +142,7 @@ Use them to distinguish rate limits, expired grants and authentication failures
 from packet loss and client timeouts.
 
 Modern ordering uses authenticated control kind 4 and a lobby-signed `VO1C` or
-`VO2C` certificate (see `../../docs/lobby-protocol.md`). The relay orders a match of
+`VO2C` certificate (see `../../docs/en/lobby-protocol.md`). The relay orders a match of
 two or more sources, or of one whose `VO2C` flags bit 1 the lobby set: one person
 who watches AI play, ordered so that others can watch it
 (`OrderingCertificate::relay_orders`). It refuses the Ready of any other one-source
@@ -150,8 +158,8 @@ the first frame of the next turn. A turn's frames reach the players together
 when its last frame is due, so clients play them a turn's span behind receipt,
 evenly, and count a backlog only beyond a whole turn.
 
-Clients send everything but Ready (request 0), Pull (2), Leave (3) and Pause
-(5) in one control request, UPLINK (8), scheduled by the client session
+Clients send everything but Ready (request 0), Pull (2), Leave (3), Pause (5)
+and Speed (9) in one control request, UPLINK (8), scheduled by the client session
 (`adaptive-transport/spec.md` holds the fields and scheduling rules,
 `bandwidth-compaction/spec.md` §7 this encoding):
 
@@ -164,9 +172,10 @@ Clients send everything but Ready (request 0), Pull (2), Leave (3) and Pause
 A varint is unsigned LEB128 in its shortest form, at most 10 bytes, within the
 field's former width (frames u32, milliseconds u16); anything else is
 malformed. Pull is `[2][next varint]`, Pause `[5][request id varint][expected
-epoch varint][paused]`, Error `[6][code][expected varint]` and PauseStatus
-`[8][supported u32][active u32][request id varint][epoch varint][paused][frame
-u32]`.
+epoch varint][paused]`, Speed `[9][request id varint][rate u16]`, Error
+`[6][code][expected varint]`, PauseStatus `[8][supported u32][active u32][request
+id varint][epoch varint][paused][frame u32]` and SpeedStatus `[16][supported
+u32][active u32][request id varint][refused]`.
 
 Flags: bit0 PUSH subscribes or renews push, bit1 PACE, bit2 PROBE asks for a
 Status, bit3 RESTORING keeps the subscription without new records; `link` is
@@ -215,8 +224,8 @@ then per entry a tag byte (kind in bits 0..3; bits 4..5 the frame: same as the
 previous, the next, or a varint delta of at least 2 after the tag; bit 6 a
 BATCH's ID one more than the pack's previous BATCH of its source) and the
 entry's fields: BATCH `[source][batch id varint unless bit 6][len varint][batch]`,
-DEPARTURE `[source][lost 0 or 1]`, PAUSE `[epoch varint][paused][source]`, RATE
-and DESYNC their canonical bytes after the frame. The relay writes the one
+DEPARTURE `[source][lost 0 or 1]`, PAUSE `[epoch varint][paused][source]`, RATE,
+DESYNC and SPEED their canonical bytes after the frame. The relay writes the one
 shortest encoding and the client refuses any other. Each pack decodes alone:
 the client rebuilds each canonical entry, byte for byte, with sequence base plus
 its index and reads it as if it had come alone. Status, Ack, Error and the other
@@ -244,16 +253,48 @@ explicit desired state and expected epoch. Each source advertises once its
 match has started, and the room can pause after every active source has. The
 relay counts the asking source before it answers, so a PauseStatus whose
 supported mask leaves the asker out means the room never pauses (a federated
-room, below), and the game stops asking. Accepted transitions append
+match with an older relay in it, below), and the game stops asking. Accepted transitions append
 an authenticated canonical pause marker after the current head's frame end.
 That frame remains the barrier until an explicit resume appends its marker and
 displaces the paused wall time; buffered input retains its assigned frames.
 Pause and resume share the existing journal/cache writer, with both marker
 reservations made before accepting pause. Retries and stale epochs never toggle
-state. After a resume nobody can pause for 30 seconds; a refused pause returns
+state. The relay keeps each source's last request for the whole match, also for a
+process that replaces a departed one: a lower ID, or the same request again, gets
+the status, and the same ID with other content a ModifiedRetry error. A
+replacement numbers its requests past the ID its first PauseStatus names. After
+a resume nobody can pause for 30 seconds; a refused pause returns
 the unchanged status. Lost markers replay through Pull. Ticket loss does not
 resume a game;
 the last explicit Leave appends a resume marker so the departure tail can finish.
+
+Speed (VERA): any player still in a match sets its game speed for everyone, as
+gamemd's GAMESPEED event does (`EventClass::Execute` type 13, `0x004C794B`).
+Ordering request 9 with request ID 0 and rate 0 advertises support and asks for
+status; a positive ID carries the rate wanted. Every request is answered with
+SpeedStatus, whose request ID is the last the relay holds for the asker: a
+rejoined game numbers its own past it. Each source advertises once its match
+has started. A request takes effect only once every active source has, in a
+started match short of its final frame, for a Game Speed rate (90, 60, 45, 30,
+20, 15, 12 or 10) no faster than the certificate's, while the match is not
+paused and at least 10 seconds after the asker's last change. Otherwise the
+status's refused byte says why, which every retry of that request repeats: 1
+the asker's cooldown, 2 a pause, 3 a match that takes no change (not started,
+not every source advertised, its final frame, a rate it does not take, or a
+journal too full to store it). The speed already set changes nothing and
+refuses nothing (0). As for pause, the relay counts the asker before it
+answers, so a status whose supported mask leaves it out means the room never
+changes speed (a federated match with an older relay in it), and the game stops
+asking. An accepted
+request appends `[13][seq][frame][rate LE u16][source]` after the current
+head's frame end. Every game opens the next frame with that source's GAMESPEED
+event, which stores the matching Game Speed in its world. Later frames are due
+at that rate from then, and pacing (below) waits a step before it changes the
+rate again; it slows the clock under the speed set as before, and raises it
+back to that speed, never faster. The journal line counts the changes as
+`speed_changes`. A relay without request 9 counts it as malformed and answers
+nothing, and a game that never asks never advertises, so neither side meets a
+speed marker it cannot read.
 
 Pace: clients report about once a second in the next UPLINK's pace segment,
 once, with no reply: pace 0 keeping up, 1 behind, 2 catching up, the frames run
@@ -263,7 +304,8 @@ reporter holds the fastest rate its tick cost fits into four fifths of a second
 (legacy reports: nine tenths of what it ran). A fresh behind report (at most 3
 seconds old) from a player who cannot hold the current rate slows the clock to
 the fastest Game Speed rate that player holds, at least one row slower and at
-most two rows below the certificate's rate. When fresh behind reports span two
+most two rows below the game speed players set (Speed, above; the certificate's
+rate until one does). When fresh behind reports span two
 seconds of running fewer frames than the clock, the relay also limits the rate
 to nine tenths of the measured frames per second. This measured capacity can
 hold back a raise for five minutes, unless the player's ticks become at least
@@ -277,17 +319,32 @@ at least 5 seconds apart. After 30 seconds with no fresh behind or catching-up
 report, and while every tick-cost reporter holds the next faster rate, the clock
 tries one row faster; a slowdown within 30 seconds of a raise doubles that wait,
 up to 5 minutes. Pauses displace these times like the start. Status keeps the
-certificate's rate. A `VO2C` with flags bit 2 (continuous pacing) instead lets
-the clock seal at any whole rate from the certificate's down to 10: a behind
-player slows it to its holdable rate, at least one frame and at most 25%
-slower per change; a player catching up for 10 seconds straight slows it 5%
-once the last change is 10 seconds old. After a third of the raise wait it goes
-half the way to the slowest raise ceiling, at least one frame and at most a
-tenth of the rate per step. The ceiling is a reporter's tick cost and 95% of
-what it ran in a 10-second backlog or in a second sustained shortfall within
-five minutes, unless its ticks got 10% quicker since.
+certificate's rate.
+
+With continuous pacing (`VO2C` bit 2) the relay instead checks two recent
+reports 0.5–1.75 seconds apart from each player with frames waiting locally.
+It uses the better reported throughput and tick budget over the two windows,
+taking the lower of those ceilings. If the tick costs fit and throughput is
+within 25% of the clock, reports of falling behind must span two seconds.
+No progress or a missing tick measurement supplies no new limit. A client
+that runs exactly at the clock rate for two seconds while frames remain
+queued also needs a margin to clear them. A gap over 1.75 seconds breaks
+the run of evidence. A sample that old cannot trigger another cut.
+
+The relay targets about 5% below measured capacity with extra headroom to
+drain queued frames over six seconds, capped at 20% in total. The gap from
+the current head to a sampled checksum, less its smallest value while keeping
+up, sizes that drain only during a confirmed backlog. The clock moves at most
+once every two seconds, down by up to 25% or up by up to 20%. A 5% threshold
+suppresses small changes except at the floor and on return to full speed.
+
+A client running faster while draining queued frames can lift its limit early.
+Otherwise, after 12 seconds keeping up, the relay tests about 5% above measured
+capacity for eight seconds before allowing further recovery within the tick
+budget. A fast relapse extends the next wait to 90 seconds, then five minutes.
+Each player has a separate limit and the lowest target governs the room.
 Its rate markers carry any rate from 10 to 90; each game checks the rate
-against its certificate. In a federated room the coordinator decides from every
+against its certificate and the speed set. In a federated room the coordinator decides from every
 relay's reports (see below). The relay's
 per-minute journal line counts the slowdowns as `slowdowns`, the raises as
 `raises`, and the reports of a player catching up or behind, about a second of
@@ -312,7 +369,7 @@ error, naming the outlier's House (or the other side's, if it is the outlier),
 as it reaches the frame after that record.
 
 A federated match spreads its sources over up to six relays, each serving the
-players nearest it. The lobby-signed `VO1F` roster (see `../../docs/lobby-protocol.md`)
+players nearest it. The lobby-signed `VO1F` roster (see `../../docs/en/lobby-protocol.md`)
 rides in every CONFIRM after the cookie; a relay admits only the sources its
 own roster entry homes and recovers the match link key with its ticket key. It
 refuses Ready as an agreement mismatch unless the roster homes exactly the
@@ -332,7 +389,7 @@ reason: another relay's Leave before the start asks it to, and becomes a
 frame-1 departure if the start was already on its way. A relay that proves an
 agreement mismatch (below) refuses the start itself and asks it to cancel the
 rest; one that hears another link version (below) cancels its own startup.
-Federated rooms cannot pause. The other relays forward
+The other relays forward
 their players' latest pace reports to the coordinator every 500 ms as link kind
 2, `[count]` then per source `[source][pace][LE frames u16][LE tick µs u32, 0
 none][LE age ms u32]`. The coordinator's rate change travels as a contribution
@@ -345,7 +402,9 @@ coordinator as they arrive, as link kind 3, `[count]` then per report
 them, and its desync travels as a contribution of source 255 (batch ID
 `u64::MAX - 1`, the record's 14 bytes after its frame) for the frame after its
 seal, which every relay emits after that frame's end. Every relay also tells
-every other when it last heard its players (link kind 4, Silence below). Link packets go to the roster
+every other when it last heard its players (link kind 4, Silence below), and
+which of them it names as behind (link kind 5, Behind below), and its players'
+part in pause and speed (link kind 6, next paragraph). Link packets go to the roster
 address on the relay's existing UDP port and are authenticated by their MAC,
 whatever address they arrive from. Deploy and roll back every relay at once,
 so all run one version: relays of different versions can end the same startup
@@ -358,11 +417,64 @@ build has used (`VF3L` and `VF4L` next), so no two versions share a digit. A
 relay refuses a packet it cannot read: one refused FRAME stalls the
 merged stream, and refused reports leave desyncs and slow players unnoticed.
 Only a new kind whose loss changes no result needs none, as kind 4 did: an
-older relay only leaves that silence untold. The 32-byte link header and the
+older relay only leaves that silence untold, and so did kind 5. Nor does a
+coordinator control batch sent only once every other relay has said it reads
+it, as the pause and speed batches are under kind 6. The 32-byte link header and the
 MAC domain stay the same in every version, so a relay that authenticates a link
 packet of another version cancels that startup at once. A relay too old to
 know this drops the packet and cancels at its 3-minute loading limit. Relays of
 different link versions therefore never start a match together.
+
+Pause and speed across relays: the coordinator decides every player's pause,
+resume and speed request in a federated match, under the rules above. Every
+relay sends the others link kind 6 when it has news and otherwise every 500 ms:
+`[pause sources LE u32][speed sources LE u32][playing sources LE u32]` for the
+players it homes, those whose games advertised each and those still in the
+match, then any requests and answers. A follower lists each request of its
+players the coordinator has not answered, every 100 ms until it has: pause
+`[0][source][request id varint][expected epoch varint][paused]` or speed
+`[1][source][request id varint][rate LE u16]`. The coordinator lists its last
+answer to each player of the other relays, pause `[2]` or speed `[3]`, then
+`[source][request id varint][markers varint][refused]`. The player's own relay
+names a request in its status only once its stream holds that many markers of
+that kind, so an answer never overtakes the marker it speaks of. A probe closes
+a request still open, which a departed process left.
+
+The decision travels as a contribution of source 255: speed `u64::MAX - 2`,
+pause `u64::MAX - 3` and resume `u64::MAX - 4`, each with its record's bytes
+after the frame. A speed follows the first frame the coordinator has not sealed
+and no scheduled rate change holds, and applies from that frame's due time as a
+rate change does. A pause follows the end of the turn being played. No relay
+seals or merges past that frame until the resume; one further along than the
+coordinator keeps what it already sealed for after it. The coordinator sends the
+resume at once, moves its start later by the time the match stood plus the
+slowest link's round trip, and every FRAME packet carries that start. A follower
+takes it with the resume, exactly, where it otherwise only slews. The resume
+marker names the frame the match stopped at and precedes the next one. Games
+time every later frame from it, so it has to come as late as the turns after
+it: each relay appends it half its slowest link's round trip and 20 ms after
+that frame's due time, and holds turns the others had sealed before the pause
+as long after theirs. It does not wait for a frame, which none can merge while
+another relay is out of reach: the players then see a match that stands still,
+which they can leave, and not a pause. A player who leaves during a pause
+departs in the stream after it, but every relay's statuses drop them once the
+playing masks do. Once those masks show nobody left, the coordinator resumes by
+itself, so the stream ends. The relay left in a two-relay match that lost the
+other for 10 minutes decides for its own players from then on.
+
+The coordinator starts no pause and changes no speed while it has had no round
+trip with another relay for a second. That relay would seal on past the stop
+until the link is back, and its players' orders would wait as long after the
+resume. Players on a follower that loses the coordinator during a pause cannot
+resume. Games from this version on show Reconnecting after five seconds
+without an answer, so they can leave; an older game stays paused until the link
+is back, or in a two-relay match until the coordinator is given up.
+
+An older relay sends no kind 6 and could not read these batches. With one in the
+match the coordinator therefore sends none, and nobody pauses it or changes its
+speed: each relay reports only its own players as supporting, and nobody once it
+has 200 FRAME packets from a relay that never reported, on which their games
+stop asking. Such a match starts and plays on as before.
 
 The RAM hot cache retains 4,096 entries/2 MiB per room under a 64 MiB global
 budget. Across rooms, the relay evicts the oldest cached entry by its estimated
@@ -384,10 +496,14 @@ match's UPLINKs and pushes are its keepalive (a released game pings throughout).
 A started
 source silent for 10 minutes departs through the stream (`ABSENT_MS`; a game
 that hears nothing from its relay for that long releases its route, which ends
-the match). Before the start, a
-source that never sent Ready departs in frame 1 after 60 seconds of silence,
-counted from its last packet even before the room existed, or once the room is 3
-minutes old, and the others start without it; a Ready source waits. A Ready
+the match). Before the start, a source that never sent Ready times out
+after 60 seconds of silence, counted from its last packet even before the
+room existed, or once the room is 3 minutes old. On a single relay, the
+others can start without it if at least two remain in contact, and its place
+stays ([Missing players](#missing-players)). A player silent for 60 seconds no
+longer counts toward that minimum, even after sending Ready. If fewer than two
+remain, players receive the ordinary cancelled-start reply on their next Ready.
+A signed one-source match can still start alone. A Ready
 whose agreement or signed match settings (including pacing) differ from the
 room's first gets
 `AgreementMismatch`. From a source still loading, it proves the others cannot
@@ -425,7 +541,7 @@ watchers receive `Inactive` with expected cursor 1. Released games show a game
 server failure; updated games say the match ended without a winner. A normal
 game signs its own ordinary close only after the ordered terminal frame.
 The lobby settles a marked game from the signed results, as described in the
-[federation outcome protocol](../../docs/lobby-protocol.md). Unmarked grants
+[federation outcome protocol](../../docs/en/lobby-protocol.md). Unmarked grants
 and two-relay matches continue to use VF1L. Enable the lobby's gate after all
 selected relays support the marked grants; disable it and drain marked matches
 before rolling relays back.
@@ -465,6 +581,16 @@ acknowledgement, or until 235 unanswered attempts 256 ms apart (about a minute);
 the client then releases it, leaving the place to be treated as a lost
 connection. Network silence never creates a Leave request.
 
+A player whose match cannot begin leaves in the same way, also before its first
+Ready: Leave needs only the admitted hop. The relay tells a player who still
+loads nothing of it and forwards nothing after it, so the client first
+broadcasts a farewell to the other players as ordinary DATA. Nobody confirms
+that: four copies go out 64 ms apart before the first Leave, and one more beside
+each Leave. The client gives up after 19 Leaves (five seconds), because the
+player's next match waits for the end of them. A client that has just renewed its
+key takes DATA under the old one as well, since the relay sends under that until
+the first packet under the new one arrives.
+
 The unit owns `/var/lib/vera20k-relay` through `StateDirectory=vera20k-relay` and
 `StateDirectoryMode=0700`. The executable requires `STATE_DIRECTORY`, or an
 explicit absolute `VERA_RELAY_STATE_DIR` for local development. Journal files
@@ -486,7 +612,9 @@ the command allowance backpressures new batches while the clock and already
 accepted entries remain writable. A finished room keeps only the bytes it wrote
 through its replay grace. A room whose files could not all be created, or whose
 exact files could not all be removed, keeps its reservation while the relay
-retries the removal once a second.
+retries the removal once a second. Ending a room tries only that room's
+removal; the earlier failures wait for that timed retry, so a relay that ends
+many rooms does not repeat them on every end.
 
 Unexpected journal I/O failure, or a federated entry that no longer fits the
 journal, reports `StorageUnavailable` and preserves the files, rather than
@@ -506,16 +634,56 @@ for diagnosis and remove them by hand. The
 in-memory `RelayServer::new` constructor remains useful for short protocol
 fixtures; deployed ordering uses `RelayServer::with_journal`.
 
+## Missing players
+
+On a single relay, a player the others started without has not departed: their
+place is that of a player who fell silent during play. The others' stream holds
+no departure for it, their games keep its House, and their Status names it as
+silent, even while its game answers ([Silence](#silence)). A Ready brings the
+player in at any time, before or after the start, with the first record still to
+read: a new process after a crash, or a slow PC that is still loading. No packet
+is new, and a released game reads such a match as it reads one with a silent
+player.
+
+Until that Ready, the relay waits for nothing from the player. The start, the
+ordinary pacing of a `VO1C` match and the comparison of checksums go on without
+them, and pauses and speed changes count them as able to follow, because their
+Ready must name the others' build. Before the start, their Leave or a different
+startup agreement ends only their own part in it, not the others' start. Where the
+games themselves wait for every player, as at a cutscene of an online campaign,
+they go on without this one as without any silent player: once Status has named
+them for 20 seconds. Older games wait for them there for 3 minutes and then end
+the mission for everyone.
+
+A slow PC that joins late reports its backlog as after a long outage, so the clock
+can slow for everyone until it has caught up (Pace, above). A new process reports
+none while it catches up.
+
+The place ends as it does during play: by 10 minutes of silence (`ABSENT_MS`),
+counted from the player's last packet, by a Leave, or by an admission with a
+newer lobby generation. A game that answers without ever becoming ready departs
+as lost 13 minutes after the others stopped waiting (`MISSING_LIMIT_MS`), so one
+that comes back in the last of the 10 minutes still has 3 to load. That limit does
+not start again: a slow PC that crashes when it has answered for more than 3 of the
+13 minutes has less than 10 left to come back.
+
+A desktop game that its player closes while it loads sends a Leave. An older one
+sends none, and neither does a closed browser tab: the relay cannot tell those from
+a crash and keeps the place.
+
+A federated startup still ends for everyone, and so does one with two players.
+
 ## Silence
 
 The relay plays on without a silent player where gamemd would hold the match in
 its wait dialog, so it tells the others who is silent and the game names them.
 Once the match has started, an active source the relay has heard nothing from
 for 10 seconds (`SILENT_NOTICE_MS`; any authenticated packet counts, as for
-`ABSENT_MS`) is silent until it is heard again. While any source is silent, a
-player's Status ends, after the hop feedback, in `[silent sources u32]`; while
-none is, it ends at the feedback, so a match whose players all keep in touch
-sends no extra byte. Clients ignore it, as any appended field. A
+`ABSENT_MS`) is silent until it is heard again. So is a source the others
+started without, until its Ready ([Missing players](#missing-players)). While
+any source is silent, a player's Status ends, after the hop feedback, in
+`[silent sources u32]`; while none is, it ends at the feedback, so a match whose
+players all keep in touch sends no extra byte. Clients ignore it, as any appended field. A
 field added after it later must come with `[silent sources u32]` always
 written, or a reader cannot tell the two apart.
 
@@ -526,6 +694,30 @@ another relay's players only once that relay has sent such a report. An older
 relay rejects the kind as malformed, which touches nothing else, and never sends
 it, so its players are never named. Once a relay stops reporting, its link
 down, its players count as silent from the time of its last report.
+
+## Behind
+
+Pacing slows a match only so far (Pace, above), so the relay also tells every
+player who cannot keep up, and the game names them. A pace report carries on a
+run of lagging reports (catching up or behind, with a tick cost), or of
+keeping-up reports, when the one before it is at most 3 seconds old. A Behind
+report in a lagging run at least 10 seconds old (`BEHIND_NOTICE_MS`) names its
+player, across any gap in its reports, until a keeping-up run is 5 seconds old
+(`BEHIND_CLEAR_MS`): a game reports keeping up for up to 2 seconds after a stall
+before its new backlog counts (`PACE_BACKLOG_MS`). A player only catching up, as
+after a hitch, is never named. A game that does not measure its pace (minimized
+or covered, rejoining or leaving) reports keeping up, which ends its name too. While any active player is named
+and not silent, a player's Status ends, after the hop feedback, in `[silent
+sources u32][sources behind u32]`, the first 0 while nobody is silent; while
+nobody is named, it ends as Silence says. The names include the player reading
+them. Released games ignore the extra field, as any appended field.
+
+A relay names its own players by their reports. In a federated match, each time a
+relay tells the others when it last heard its players (Silence), it also sends
+link kind 5, `[LE sources u32]`: those of its active players it names. A relay
+names another relay's players as that relay last told it, and never while they
+are silent. An older relay rejects the kind as malformed, which touches nothing
+else, and never sends it, so its players are never named.
 
 ## Watchers
 

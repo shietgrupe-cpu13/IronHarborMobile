@@ -1,6 +1,7 @@
 //! The owner-draw list `0x00618D40` (paint `0x00619230`) and its scrollbar
 //! child (`0x0061C690`) on the Skirmish-family atlas.
 use super::*;
+use crate::render::skirmish_shell_chrome::SkirmishShellChromeEntry;
 use crate::ui::shell::geom::ShellScale;
 use vera20k_gui::shell::list::{
     ListFrameTone, ListScrollPart, ShellListGeometry, list_frame_lines, scrollbar_edge_lines,
@@ -13,15 +14,24 @@ fn tone_rgb(tone: ListFrameTone) -> [f32; 3] {
 
 /// The list's two frame rings around `window`, for a list and for a box
 /// that sits against one.
-pub(crate) fn paint_list_frame(
+pub fn paint_list_frame(
     out: &mut Vec<SpriteInstance>,
     atlas: &SkirmishShellChromeAtlas,
     window: RectPx,
 ) {
+    paint_list_frame_px(out, atlas.white_pixel, window);
+}
+
+/// [`paint_list_frame`] with the atlas's white pixel.
+pub fn paint_list_frame_px(
+    out: &mut Vec<SpriteInstance>,
+    white_pixel: Option<SkirmishShellChromeEntry>,
+    window: RectPx,
+) {
     for (line, tone) in list_frame_lines(window) {
-        push_solid_rect(
+        push_solid_rect_px(
             out,
-            atlas,
+            white_pixel,
             line,
             tone_rgb(tone),
             SHELL_DROPDOWN_DEPTH - 0.00012,
@@ -35,7 +45,7 @@ pub(crate) fn paint_list_frame(
 /// list also darkens the background under its rows by one RGB565 unit; that
 /// is not drawn here. `solid_fill` backs the rows and the scrollbar's track
 /// with the panel color, for a list that no art backs.
-pub(crate) fn paint_list(
+pub fn paint_list(
     out: &mut Vec<SpriteInstance>,
     atlas: &SkirmishShellChromeAtlas,
     geometry: ShellListGeometry,
@@ -47,10 +57,19 @@ pub(crate) fn paint_list(
 ) {
     let depth = SHELL_DROPDOWN_DEPTH - 0.00010;
     if solid_fill {
-        push_solid_rect(out, atlas, geometry.content, SHELL_MODAL_PANEL_RGB, depth);
+        // A hovering transcript can cover roster widgets. Back its whole
+        // surface, including the roster scrollbar's outside edge, so none of
+        // those rows or frame pixels show through the expanded chat.
+        let fill = RectPx::new(
+            geometry.outer.x,
+            geometry.outer.y - scale.factor().ceil() as i32,
+            geometry.outer.w + 2,
+            geometry.outer.h + scale.factor().ceil() as i32,
+        );
+        push_solid_rect(out, atlas, fill, [0.0, 0.0, 0.0], depth);
         if let Some(bar) = geometry.scrollbar {
             let track = scrollbar_interior(bar);
-            push_solid_rect(out, atlas, track, SHELL_MODAL_PANEL_RGB, depth);
+            push_solid_rect(out, atlas, track, [0.0, 0.0, 0.0], depth);
         }
     }
     if let Some(selected) = selected.filter(|i| *i >= top && *i < top + geometry.visible_rows) {

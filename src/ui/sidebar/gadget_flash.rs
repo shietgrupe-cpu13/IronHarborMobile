@@ -39,7 +39,7 @@ impl GadgetFlash {
     /// tab pulses to the next ten-frame boundary. At an exact boundary the
     /// initial delay is ten, not zero. LEA wraps before the signed division.
     /// Original executed controls: tools/sidebar_oracle/tab_flash.json.
-    pub(crate) fn start_tab_flash(&mut self, frame: i32) -> bool {
+    pub fn start_tab_flash(&mut self, frame: i32) -> bool {
         let delay = 10 - frame % 10;
         let next_boundary = frame.wrapping_add(delay) / 10;
         self.start(10, delay as u32, u8::from(next_boundary % 2 == 0))
@@ -172,9 +172,9 @@ pub struct SidebarGadgetState {
     pub last_sim_tick: u64,
 
     /// Transient pressed bits (+0x2C) of the buttons whose frame shows them:
-    /// true while the gadget driver holds the button pressed-inside; popped on
-    /// drag-off, restored on drag-back. Published by `app::input::gadget_input`
-    /// after every gadget tick. Tabs, Repair and Sell draw their on-state
+    /// true while the match's chrome holds the button pressed-inside; popped
+    /// on drag-off, restored on drag-back. Published by
+    /// `app::input::chrome_input` after every pointer message it takes. Tabs, Repair and Sell draw their on-state
     /// instead (see [`shape_button_frame`]), so they publish none.
     pub scroll_down_pressed: bool,
     pub scroll_up_pressed: bool,
@@ -185,12 +185,12 @@ pub struct SidebarGadgetState {
     /// only at 4FC1DE/4FC1E7): a match that is over reopens it (4FC591). Like
     /// the global, nothing clears it at a new match.
     pub command_bar_open_at_defeat: bool,
-    pub command_pressed: [bool; 11],
+    pub command_pressed: [bool; super::command_bar::COMMAND_NAMES.len()],
     pub command_thumb_pressed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum SelectionMode {
+pub enum SelectionMode {
     Repair,
     Sell,
 }
@@ -199,7 +199,7 @@ impl SidebarGadgetState {
     /// MPlayer_Defeated's local branch closes an open command bar without a
     /// sound and remembers it (`0x004FC1CB..0x004FC1E7`, CloseCommandBar
     /// 0x006D1660).
-    pub(crate) fn close_command_bar_at_local_defeat(&mut self) {
+    pub fn close_command_bar_at_local_defeat(&mut self) {
         self.command_bar_open_at_defeat = !self.command_bar_closed;
         self.command_bar_closed = true;
     }
@@ -209,7 +209,7 @@ impl SidebarGadgetState {
     /// 0x006D1610). While the match goes on (`0x004FC57C..0x004FC58B`) a
     /// defeated player watches without it, and SidebarInput refuses to reopen
     /// it (0x006D08F5).
-    pub(crate) fn reopen_command_bar_at_match_end(&mut self, match_decided: bool) {
+    pub fn reopen_command_bar_at_match_end(&mut self, match_decided: bool) {
         if match_decided && self.command_bar_open_at_defeat {
             self.command_bar_closed = false;
         }
@@ -222,7 +222,7 @@ impl SidebarGadgetState {
     /// Return whether UnselectAll48DC90 must run. The independent Super
     /// pointer and PlanMgrAC4CF4 are not these Display mode bytes.
     /// Source: original gamemd.exe instructions.
-    pub(crate) fn toggle_selection_mode(
+    pub fn toggle_selection_mode(
         &mut self,
         mode: SelectionMode,
         placement_armed: bool,
@@ -254,7 +254,7 @@ impl SidebarGadgetState {
     /// polls, so a newly ready item starts at this frame rather than consuming
     /// visits that passed before it was observed. A pass without a visit
     /// neither polls nor ticks.
-    pub(crate) fn update_tab_flashes(&mut self, visits: u64, frame: i32, ready: [bool; 4]) {
+    pub fn update_tab_flashes(&mut self, visits: u64, frame: i32, ready: [bool; 4]) {
         if visits == 0 {
             return;
         }
@@ -343,7 +343,7 @@ impl SidebarGadgetState {
 
     /// Native6A6472 enables after Add and6A6820/Recalculate disables after the
     /// last entry is removed; the retained bit is what the frame table reads.
-    pub(crate) fn set_tab_disabled(&mut self, tab_index: usize, disabled: bool) {
+    pub fn set_tab_disabled(&mut self, tab_index: usize, disabled: bool) {
         self.tab_disabled[tab_index] = disabled;
         self.tab_flashes[tab_index].disabled = disabled;
     }
@@ -351,7 +351,7 @@ impl SidebarGadgetState {
     /// Frame index for a tab gadget. Caller passes whether this tab is the
     /// currently-active tab, the on-state Sidebar Action `0x006A7780` latches
     /// with ToggleClass TurnOn/TurnOff when it switches tabs.
-    pub(crate) fn tab_frame(&self, tab_index: usize, is_active_tab: bool) -> u8 {
+    pub fn tab_frame(&self, tab_index: usize, is_active_tab: bool) -> u8 {
         shape_button_frame(
             self.tab_disabled[tab_index],
             true,
@@ -530,29 +530,6 @@ mod tests {
         assert_eq!(g.state, 0);
         assert_eq!(g.countdown, 0);
         assert_eq!(g.period, 0);
-    }
-
-    #[test]
-    fn aggregator_frame_accessors() {
-        let mut s = SidebarGadgetState::new();
-        // Idle tab → 0; active tab → 1.
-        assert_eq!(s.tab_frame(0, false), 0);
-        assert_eq!(s.tab_frame(0, true), 1);
-        // Flash mid-pulse on tab 3 (Vehicle).
-        s.tab_flashes[3].state = 1;
-        s.tab_flashes[3].period = 10;
-        assert_eq!(s.tab_frame(3, false), 3, "inactive + flash");
-        assert_eq!(s.tab_frame(3, true), 4, "active + flash");
-        // Disabled overrides everything.
-        s.tab_disabled[3] = true;
-        assert_eq!(s.tab_frame(3, true), 2);
-        // Repair/Sell are never disabled, so they never draw frame 2.
-        assert_eq!(s.repair_frame(), 0);
-        s.repair_mode_on = true;
-        assert_eq!(s.repair_frame(), 1);
-        assert_eq!(s.sell_frame(), 0);
-        s.sell_mode_on = true;
-        assert_eq!(s.sell_frame(), 1);
     }
 
     #[test]

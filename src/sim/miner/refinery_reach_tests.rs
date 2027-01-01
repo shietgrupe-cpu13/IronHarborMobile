@@ -20,7 +20,7 @@ fn pick(water: impl IntoIterator<Item = (u16, u16)>) -> Option<(Option<u64>, u64
     let far = spawn(&mut sim, &rules, "NAREFN", "Russians", 4, 24);
     let miner = spawn(&mut sim, &rules, "HARV", "Russians", 14, 12);
     crate::sim::arena_fixture::flood(&mut sim, &rules, 40, water);
-    sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(40, 40));
+    sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(40, 40));
     for y in 11..=13 {
         for x in 13..=15 {
             place_tiberium_on_map(&mut sim, (x, y), ResourceType::Ore, 5);
@@ -28,13 +28,24 @@ fn pick(water: impl IntoIterator<Item = (u16, u16)>) -> Option<(Option<u64>, u64
     }
     assert!(sim.rebuild_dynamic_navigation(&rules));
     let found = find_docking_bay(
-        &mut sim,
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.production,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.house_alliances,
+        &mut sim.lifecycle_test_events,
+        &sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.resolved_terrain.as_ref(),
+        &sim.ares_tunnels,
         &rules,
         miner,
         &rules.object("HARV").unwrap().dock,
         false,
         false,
-        &mut crate::sim::world::FrameEffects::default(),
     );
     Some((found, near, far))
 }
@@ -89,13 +100,24 @@ fn an_extended_map_picks_the_true_nearest_refinery() {
     let miner = spawn(&mut sim, &rules, "HARV", "Russians", 5, 5);
     assert!(sim.rebuild_dynamic_navigation(&rules));
     let found = find_docking_bay(
-        &mut sim,
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.production,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.house_alliances,
+        &mut sim.lifecycle_test_events,
+        &sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.resolved_terrain.as_ref(),
+        &sim.ares_tunnels,
         &rules,
         miner,
         &rules.object("HARV").unwrap().dock,
         false,
         false,
-        &mut FrameEffects::default(),
     );
     assert_eq!(found, Some(near));
 }
@@ -124,13 +146,24 @@ fn a_native_readable_map_keeps_the_original_wrapped_distance() {
     let miner = spawn(&mut sim, &rules, "HARV", "Russians", 5, 5);
     assert!(sim.rebuild_dynamic_navigation(&rules));
     let found = find_docking_bay(
-        &mut sim,
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.production,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.house_alliances,
+        &mut sim.lifecycle_test_events,
+        &sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.resolved_terrain.as_ref(),
+        &sim.ares_tunnels,
         &rules,
         miner,
         &rules.object("HARV").unwrap().dock,
         false,
         false,
-        &mut FrameEffects::default(),
     );
     assert_eq!(found, Some(far));
 }

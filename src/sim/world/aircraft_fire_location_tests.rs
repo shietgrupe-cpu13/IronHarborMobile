@@ -1,9 +1,20 @@
 use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::sim::game_entity::GameEntity;
+use crate::sim::mission::authority::mission_ready_to_commence;
 use crate::sim::passenger::{PassengerCargo, PassengerRole};
 use crate::sim::snapshot::GameSnapshot;
 use crate::sim::vision::OwnerVisibility;
+use crate::sim::world::aircraft_move::aircraft_find_attack_cell;
+use crate::sim::world::fly_landing::foot_land_zone_clear;
+use crate::sim::world::sim_navigation_rebuild::rebuild_dynamic_navigation;
+use crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::sim_state_access::set_next_stable_object_id_for_test;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::sim_state_access::set_playfield_bounds_for_test;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::sim_state_access::set_playfield_size_height_for_test;
 use crate::util::fixed_math::SimFixed;
 use serde_json::{Value, json};
 
@@ -23,7 +34,7 @@ fn insert(
 ) {
     let owner = sim.interner.intern("AIRCRAFT_OWNER");
     let kind = sim.interner.intern(name);
-    let mut entity = GameEntity::new_at_frame_zero_for_test(
+    let (mut entity, hot) = GameEntity::new_at_frame_zero_for_test(
         id,
         (point[0] / 256) as u16,
         (point[1] / 256) as u16,
@@ -44,10 +55,11 @@ fn insert(
         .position
         .set_sub_y_for_test(SimFixed::from_num(point[1] % 256));
     entity.position.set_exact_z_leptons_for_test(Some(point[2]));
-    entity.lifecycle.set_object_alive_for_test(true);
-    entity.lifecycle.set_cell_marked_for_test(marked);
-    entity.lifecycle.set_in_limbo_for_test(false);
-    sim.substrate.entities.insert(entity);
+    sim.substrate.entities.insert_pair((entity, hot));
+    let status = sim.substrate.entities.status_mut_for_test(id).unwrap();
+    status.lifecycle_mut_for_test().set_object_alive_for_test(true);
+    status.lifecycle_mut_for_test().set_cell_marked_for_test(marked);
+    status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
     sim.set_next_stable_object_id_for_test(sim.next_stable_object_id().max(id + 1));
 }
 
@@ -224,16 +236,16 @@ fn fixture_with_art(input: &Value, art: &IniFile) -> (Simulation, RuleSet) {
                 100,
             );
             assert!(manager.is_some());
-            sim.substrate.entities.get_mut(4).unwrap().spawn_manager = manager;
+            sim.substrate.spawn_managers.install(4, *manager.unwrap());
         }
         if input.get("blocker_cells").is_some() {
             // Let Mark(DOWN) publish the native packet's explicit ground-list
             // member; insert() already supplied the independent marked byte.
             sim.substrate
                 .entities
-                .get_mut(4)
+                .status_mut_for_test(4)
                 .unwrap()
-                .lifecycle
+                .lifecycle_mut_for_test()
                 .set_cell_marked_for_test(false);
             sim.add_entity_occupancy(4);
         }
@@ -249,8 +261,9 @@ fn fixture_with_art(input: &Value, art: &IniFile) -> (Simulation, RuleSet) {
                 [1, 1, 0],
                 input["reservation_marked"].as_bool().unwrap_or(true),
             );
-            let e = sim.substrate.entities.get_mut(id).unwrap();
-            e.lifecycle
+            let (e, status) = sim.substrate.entities.get_mut_with_status_for_test(id).unwrap();
+            status
+                .lifecycle_mut_for_test()
                 .set_in_limbo_for_test(input["reservation_limbo"].as_bool().unwrap_or(false));
             e.navigation.set_nav_com_for_test(Some(NavTargetRef::cell(
                 cell[0].as_u64().unwrap() as u16,
@@ -269,8 +282,8 @@ fn fixture_with_art(input: &Value, art: &IniFile) -> (Simulation, RuleSet) {
             [1, 1, 0],
             true,
         );
-        let e = sim.substrate.entities.get_mut(id).unwrap();
-        e.lifecycle.set_in_limbo_for_test(true);
+        let (e, status) = sim.substrate.entities.get_mut_with_status_for_test(id).unwrap();
+        status.lifecycle_mut_for_test().set_in_limbo_for_test(true);
         e.veterancy
             .set_rank_for_test((passenger["veterancy"].as_u64().unwrap_or(0) * 100) as u16);
         e.set_gunner_selection_for_test(passenger["current"].as_i64().unwrap_or(0) as i32, -1);
@@ -348,10 +361,16 @@ pub(super) fn reengagement_fixture_with_art(input: &Value, art: &IniFile) -> (Si
         rules.object("TEST").unwrap(),
         0,
     ));
-    let entity = sim.substrate.entities.get_mut(1).unwrap();
-    entity
-        .mission
-        .apply_test_fixture(crate::sim::mission::state::MissionTestFixture {
+    sim.substrate
+        .entities
+        .attack_target_mut_for_test(1)
+        .unwrap()
+        .set_for_test(
+            (!input["null_target"].as_bool().unwrap_or(false))
+                .then(|| crate::sim::combat::TargetKind::Entity(2)),
+        );
+    let (entity, mission) = sim.substrate.entities.get_mut_with_mission(1).unwrap();
+    mission.apply_test_fixture(crate::sim::mission::state::MissionTestFixture {
             current: MissionId::from_raw(1),
             suspended: MissionId::NONE,
             queued: MissionId::NONE,
@@ -362,10 +381,6 @@ pub(super) fn reengagement_fixture_with_art(input: &Value, art: &IniFile) -> (Si
             dispatch_timer: MissionDispatchTimer::at_frame(100),
         });
     entity.mission_leaf = MissionLeafState::aircraft_raw_for_test(1, 1);
-    entity.attack_target.set_for_test(
-        (!input["null_target"].as_bool().unwrap_or(false))
-            .then(|| crate::sim::combat::TargetKind::Entity(2)),
-    );
     let mut ammo = TechnoAmmo::new(2);
     ammo.set_current_for_test(input["ammo"].as_i64().unwrap_or(2) as i32);
     if input["pending"].as_bool().unwrap_or(false) {
@@ -382,7 +397,7 @@ pub(super) fn reengagement_fixture_with_art(input: &Value, art: &IniFile) -> (Si
             .then(|| NavTargetRef::cell(32, 32)),
     );
     entity
-        .lift
+        .lift_mut()
         .set_swap_active_for_test(input["swap"].as_bool().unwrap_or(false));
     if input["open_transport"].as_bool().unwrap_or(false) {
         entity.set_passenger_role_for_test(PassengerRole::inside_for_test(4, true));
@@ -414,15 +429,48 @@ pub(super) fn reengagement_fixture_with_art(input: &Value, art: &IniFile) -> (Si
     (sim, rules)
 }
 
-pub(super) fn assert_reengagement(sim: &mut Simulation, row: &Value) {
-    let entity = sim.substrate.entities.get(1).unwrap();
+// Compare the entire world except for the temporary shared destination.
+// Stock loads clear it even if the next attack leaves navigation untouched.
+fn assert_stock_aircraft_state(live: &Simulation, restored: &Simulation) {
+    let mut expected = live.clone();
+    let nav = &mut expected.substrate.entities.get_mut(1).unwrap().navigation;
+    nav.clear_nav_com_aux();
+    let loaded_nav = &restored.substrate.entities.get(1).unwrap().navigation;
+    assert_eq!(loaded_nav.nav_com_aux(), None);
+    assert_eq!(expected.state_hash(), restored.state_hash());
+}
+
+pub(super) fn check_aircraft_dispatch(
+    live: &mut Simulation,
+    row: &Value,
+    dispatch: impl Fn(&mut Simulation),
+) {
+    let saved = GameSnapshot::save(live, 0, 0, "aircraft dispatch", 0);
+    let mut restored = GameSnapshot::load(&saved).unwrap().sim;
+    restored.restore_after_snapshot_load().unwrap();
+    // Use the same random stream to isolate the mission and navigation state.
+    restored.scenario_rng = live.scenario_rng.clone();
+
+    let nav = &live.substrate.entities.get(1).unwrap().navigation;
+    assert_eq!(nav.nav_com_aux(), Some(NavTargetRef::Object { id: 2 }));
+    assert_stock_aircraft_state(live, &restored);
+
+    dispatch(live);
+    assert_reengagement(live, row, row["aux"].as_bool().unwrap());
+    dispatch(&mut restored);
+    assert_reengagement(&mut restored, row, false);
+    assert_stock_aircraft_state(live, &restored);
+}
+
+fn assert_reengagement(sim: &mut Simulation, row: &Value, expected_aux: bool) {
+    let (entity, hot) = sim.substrate.entities.get_with_hot(1).unwrap();
     let nav = match entity.navigation.nav_com() {
         Some(NavTargetRef::Cell { rx, ry }) => json!([rx, ry]),
         Some(NavTargetRef::Object { id: 2 }) => json!("target"),
         None => Value::Null,
         other => panic!("unexpected NavCom: {other:?}"),
     };
-    let Some(sub_state) = crate::sim::aircraft::attack_state(entity) else {
+    let Some(sub_state) = crate::sim::aircraft::attack_state(entity, hot.mission()) else {
         panic!("Attack must remain active");
     };
     let fly = entity.locomotor.as_ref().unwrap().fly_runtime().unwrap();
@@ -430,8 +478,8 @@ pub(super) fn assert_reengagement(sim: &mut Simulation, row: &Value) {
     let path = entity.navigation.path_runtime();
     let fields = json!({
         "state": sub_state,
-        "delay": entity.mission.dispatch_timer().delay(),
-        "nav": nav, "aux": entity.navigation.nav_com_aux().is_some(),
+        "delay": hot.mission().dispatch_timer().delay(),
+        "nav": nav,
         "ammo": entity.ammo().unwrap().current(),
         "pending": entity.ammo().unwrap().release_pending(),
         "latch": entity.mission_leaf.as_aircraft().unwrap().action_latch() != 0,
@@ -441,10 +489,16 @@ pub(super) fn assert_reengagement(sim: &mut Simulation, row: &Value) {
         "blocked_timer": [path.blocked_timer().start_frame(), path.blocked_timer().duration()],
         "retry": path.retries_left(), "blocked": path.path_blocked(),
     });
+    assert_eq!(
+        entity.navigation.nav_com_aux(),
+        expected_aux.then_some(NavTargetRef::Object { id: 2 }),
+        "{} aux",
+        row["input"]
+    );
     for (key, value) in fields.as_object().unwrap() {
         assert_eq!(value, &row[key], "{} {key}", row["input"]);
     }
-    assert_eq!(entity.mission.dispatch_timer().start_frame(), 100);
+    assert_eq!(hot.mission().dispatch_timer().start_frame(), 100);
     assert_eq!(
         sim.scenario_rng.next_u32(),
         row["next_random"].as_u64().unwrap() as u32
@@ -452,6 +506,7 @@ pub(super) fn assert_reengagement(sim: &mut Simulation, row: &Value) {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn aircraft_reengagement_matches_original_through_production_dispatch() {
     let rows: Vec<Value> = serde_json::from_str(crate::test_fixture::text(
         "tools/spatial_oracle/aircraft_reengagement.json",
@@ -460,22 +515,23 @@ fn aircraft_reengagement_matches_original_through_production_dispatch() {
     assert_eq!(rows.len(), 16);
     for row in rows {
         let (mut sim, rules) = reengagement_fixture(&row["input"]);
-        let saved = GameSnapshot::save(&sim, 0, 0, "aircraft re-engagement", 0);
-        let mut restored = GameSnapshot::load(&saved).unwrap().sim;
-        restored.restore_after_snapshot_load().unwrap();
-        // The snapshot envelope's seed-reset policy is independent of the
-        // persisted mission/navigation inputs compared in this fixture.
-        restored.scenario_rng = sim.scenario_rng.clone();
-        assert_eq!(sim.state_hash(), restored.state_hash());
-        for world in [&mut sim, &mut restored] {
-            crate::sim::aircraft::tick_aircraft_missions(world, &rules);
+        check_aircraft_dispatch(&mut sim, &row, |world| {
+            crate::sim::aircraft::dispatch_mission(
+                world,
+                1,
+                &rules,
+                &mut crate::sim::world::ObjectAiCtx::default(),
+            );
             let hash = world.state_hash();
             // A second same-frame call must respect the native returned delay.
-            crate::sim::aircraft::tick_aircraft_missions(world, &rules);
+            crate::sim::aircraft::dispatch_mission(
+                world,
+                1,
+                &rules,
+                &mut crate::sim::world::ObjectAiCtx::default(),
+            );
             assert_eq!(world.state_hash(), hash);
-            assert_reengagement(world, &row);
-        }
-        assert_eq!(sim.state_hash(), restored.state_hash());
+        });
     }
 }
 
@@ -489,34 +545,42 @@ fn aircraft_reengagement_reserves_in_logic_order_and_ignores_inactive_objects() 
     let run = |order: Vec<u64>| {
         let (mut sim, rules) = reengagement_fixture(&base["input"]);
         for id in [7, 9] {
-            let mut other = sim.substrate.entities.get(1).unwrap().clone();
+            let (orig, hot) = sim.substrate.entities.get_with_hot(1).unwrap();
+            let mut other = orig.clone();
             other.set_stable_id_for_test(id);
-            sim.substrate.entities.insert(other);
+            sim.substrate.entities.insert_pair((other, hot));
         }
-        sim.set_next_stable_object_id_for_test(10);
+        set_next_stable_object_id_for_test(&mut sim.substrate.next_stable_object_id, 10);
         sim.set_logic_order_for_test(order.clone());
-        crate::sim::aircraft::tick_aircraft_missions(&mut sim, &rules);
-        let first = sim.substrate.entities.get(order[0]).unwrap();
+        for id in sim.substrate.logic.snapshot() {
+            crate::sim::aircraft::dispatch_mission(
+                &mut sim,
+                id,
+                &rules,
+                &mut crate::sim::world::ObjectAiCtx::default(),
+            );
+        }
+        let (first, first_hot) = sim.substrate.entities.get_with_hot(order[0]).unwrap();
         assert_eq!(selected(first.navigation.nav_com()), base["nav"]);
         assert_eq!(
-            first.mission.dispatch_timer().delay(),
+            first_hot.mission().dispatch_timer().delay(),
             base["delay"].as_i64().unwrap() as i32
         );
-        let second = sim.substrate.entities.get(order[1]).unwrap();
+        let (second, second_hot) = sim.substrate.entities.get_with_hot(order[1]).unwrap();
         assert!(second.navigation.nav_com().is_some());
         assert_ne!(
             first.navigation.nav_com(),
             second.navigation.nav_com(),
             "later search observes the first live reservation"
         );
-        let inactive = sim.substrate.entities.get(9).unwrap();
-        assert_eq!(inactive.mission.handler_state(), 1);
-        assert_eq!(inactive.mission.dispatch_timer().delay(), 0);
+        let (inactive, inactive_hot) = sim.substrate.entities.get_with_hot(9).unwrap();
+        assert_eq!(inactive_hot.mission().handler_state(), 1);
+        assert_eq!(inactive_hot.mission().dispatch_timer().delay(), 0);
         assert_eq!(inactive.navigation.nav_com(), None);
         (
             first.navigation.nav_com(),
             second.navigation.nav_com(),
-            second.mission.dispatch_timer().delay(),
+            second_hot.mission().dispatch_timer().delay(),
             sim.scenario_rng.logical_state(),
         )
     };
@@ -535,6 +599,7 @@ fn selected(value: Option<NavTargetRef>) -> Value {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn fire_location_live_inputs_and_rng_match_original_search() {
     let rows: Vec<Value> = serde_json::from_str(crate::test_fixture::text(
         "tools/spatial_oracle/aircraft_fire_location.json",
@@ -560,7 +625,22 @@ fn fire_location_live_inputs_and_rng_match_original_search() {
         let target = (!row["input"]["null_target"].as_bool().unwrap_or(false))
             .then_some(NavTargetRef::Object { id: 2 });
         let before = sim.scenario_rng.logical_state();
-        let result = sim.aircraft_find_fire_location(1, target, &rules);
+        let result = aircraft_find_fire_location(
+            sim.playfield_bounds(),
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.substrate.spawn_managers,
+            &sim.substrate.voxel_anims,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &sim.fog,
+            sim.map.resolved_terrain.as_ref(),
+            1,
+            target,
+            &rules,
+        );
         assert_eq!(selected(result), row["result"], "{}", row["input"]);
         assert_eq!(
             before != sim.scenario_rng.logical_state(),
@@ -578,6 +658,7 @@ fn fire_location_live_inputs_and_rng_match_original_search() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn fire_location_reads_restored_reservations_cargo_and_current_house() {
     let rows: Vec<Value> = serde_json::from_str(crate::test_fixture::text(
         "tools/spatial_oracle/aircraft_fire_location.json",
@@ -603,7 +684,18 @@ fn fire_location_reads_restored_reservations_cargo_and_current_house() {
         restored.scenario_rng = sim.scenario_rng.clone();
         for world in [&mut sim, &mut restored] {
             assert_eq!(
-                selected(world.aircraft_find_fire_location(
+                selected(aircraft_find_fire_location(
+                    world.playfield_bounds(),
+                    &world.substrate.occupancy,
+                    &world.substrate.entities,
+                    &world.substrate.spawn_managers,
+                    &world.substrate.voxel_anims,
+                    &world.interner,
+                    &world.terrain_objects,
+                    &world.session,
+                    &mut world.scenario_rng,
+                    &world.fog,
+                    world.map.resolved_terrain.as_ref(),
                     1,
                     Some(NavTargetRef::Object { id: 2 }),
                     &rules
@@ -619,6 +711,47 @@ fn fire_location_reads_restored_reservations_cargo_and_current_house() {
         }
         assert_eq!(sim.state_hash(), restored.state_hash(), "{name}");
     }
+}
+
+/// A live object's Cell NavCom holds its cell against a landing aircraft
+/// (`0x00419BF1`): the cell is not free for landing, and a cell nobody
+/// holds stays free.
+#[test]
+fn a_live_objects_cell_nav_com_holds_its_cell_against_a_landing_aircraft() {
+    let input = json!({"name": "reserved_holds_its_cell", "reserved": [[59, 64]]});
+    let (sim, rules) = fixture(&input);
+    assert!(
+        !aircraft_cell_free_for_landing(
+            sim.playfield_bounds(),
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.substrate.spawn_managers,
+            &sim.interner,
+            sim.map.resolved_terrain.as_ref(),
+            1,
+            (59, 64),
+            true,
+            &rules,
+            &mut None
+        ),
+        "the cell a live object's NavCom holds is not free for landing"
+    );
+    assert!(
+        aircraft_cell_free_for_landing(
+            sim.playfield_bounds(),
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.substrate.spawn_managers,
+            &sim.interner,
+            sim.map.resolved_terrain.as_ref(),
+            1,
+            (59, 62),
+            true,
+            &rules,
+            &mut None
+        ),
+        "a cell nobody holds stays free"
+    );
 }
 
 /// Unit737E43 restores a fatally hit surface ship, then737F7A unmarks it.
@@ -663,12 +796,34 @@ fn retail_hornet_launch_move_ignores_an_unmarked_sinking_aegis() {
         cell
     });
     terrain.set_land_speed_rules_for_test(&rules.terrain_rules);
-    sim.install_resolved_terrain_for_new_map(terrain);
-    sim.set_playfield_bounds_for_test(Some(
-        crate::map::playfield::PlayfieldBounds::from_normalized_local_size(64, 0, 0, 64, 64),
+    install_resolved_terrain_for_new_map(
+        &mut sim.terrain_objects,
+        &mut sim.houses,
+        &mut sim.movement_pass_cache,
+        &mut sim.map.resolved_terrain,
+        &mut sim.map.shared_cell_dummy,
+        &mut sim.map.real_cell_bridge_flags_0x1180,
+        &mut sim.map.dynamic_terrain_cells,
+        &mut sim.map.ice_cracks,
+        terrain,
+    );
+    set_playfield_bounds_for_test(
+        &mut sim.playfield_bounds,
+        Some(crate::map::playfield::PlayfieldBounds::from_normalized_local_size(64, 0, 0, 64, 64)),
+    );
+    set_playfield_size_height_for_test(&mut sim.playfield_size_height, Some(64));
+    assert!(rebuild_dynamic_navigation(
+        sim.playfield_bounds(),
+        &sim.substrate.entities,
+        &sim.interner,
+        &mut sim.map.zone_grid,
+        &mut sim.map.path_grid,
+        &mut sim.map.structure_navigation_cells,
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.bridge_state.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &rules
     ));
-    sim.set_playfield_size_height_for_test(Some(64));
-    assert!(sim.rebuild_dynamic_navigation(&rules));
     for (index, name) in ["Americans", "Russians"].into_iter().enumerate() {
         let owner = sim.interner.intern(name);
         sim.houses
@@ -681,10 +836,7 @@ fn retail_hornet_launch_move_ignores_an_unmarked_sinking_aegis() {
         .unwrap();
     let hornet = sim
         .substrate
-        .entities
-        .get(carrier)
-        .unwrap()
-        .spawn_manager
+        .spawn_manager(carrier)
         .as_ref()
         .unwrap()
         .slots()[0]
@@ -692,10 +844,7 @@ fn retail_hornet_launch_move_ignores_an_unmarked_sinking_aegis() {
         .unwrap();
     assert_eq!(
         sim.substrate
-            .entities
-            .get(carrier)
-            .unwrap()
-            .spawn_manager
+            .spawn_manager(carrier)
             .as_ref()
             .unwrap()
             .slots()
@@ -708,10 +857,12 @@ fn retail_hornet_launch_move_ignores_an_unmarked_sinking_aegis() {
     let enemy = sim
         .spawn_object("AEGIS", "Russians", 63, 65, 0, &rules)
         .unwrap();
+    let (carrier_entity, carrier_status) = sim.substrate.entities.get_with_status(carrier).unwrap();
     assert!(
         !crate::sim::combat::in_range::is_on_bridge_for_firing(
-            sim.substrate.entities.get(carrier).unwrap(),
-            sim.resolved_terrain.as_ref().unwrap(),
+            carrier_entity,
+            carrier_status.on_bridge(),
+            sim.map.resolved_terrain.as_ref().unwrap(),
         ),
         "the adjacent deck must not suppress the Spawner weapon"
     );
@@ -719,14 +870,9 @@ fn retail_hornet_launch_move_ignores_an_unmarked_sinking_aegis() {
     // constructor timer, launch and queued Move. Spawned craft cannot take
     // ordinary player Move orders (Techno700C40). Three slots keep the first
     // Hornet on Move; a one-slot DEST switches it to Attack in this same visit.
-    sim.substrate
-        .entities
-        .get_mut(carrier)
-        .unwrap()
-        .spawn_manager
-        .as_mut()
-        .unwrap()
-        .set_target(Some(TargetKind::Entity(enemy)));
+    sim.substrate.update_spawn_manager(carrier, |manager| {
+        manager.set_target(Some(TargetKind::Entity(enemy)));
+    });
     for frame in [20, 30] {
         sim.session.set_binary_frame_for_test(frame);
         crate::sim::spawn_manager::spawn_manager_ai(
@@ -737,15 +883,25 @@ fn retail_hornet_launch_move_ignores_an_unmarked_sinking_aegis() {
         );
     }
     let target = Some(NavTargetRef::cell(59, 64));
-    let actor = sim.substrate.entities.get(hornet).unwrap();
-    assert!(!actor.lifecycle.in_limbo());
+    let (actor, actor_hot) = sim.substrate.entities.get_with_hot(hornet).unwrap();
+    assert!(!actor_hot.status().in_limbo());
     assert_eq!(actor.navigation.nav_com(), target, "launch Adjacent(0)");
     assert_eq!(
-        actor.mission.queued().known(),
+        actor_hot.mission().queued().known(),
         Some(crate::sim::mission::MissionType::Move)
     );
-    if actor.mission.current().known() != Some(crate::sim::mission::MissionType::Move) {
-        assert!(sim.mission_ready_to_commence(hornet, &rules));
+    if actor_hot.mission().current().known() != Some(crate::sim::mission::MissionType::Move) {
+        assert!(mission_ready_to_commence(
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.substrate.miners,
+            &sim.interner,
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            sim.session.binary_frame(),
+            hornet,
+            &rules
+        ));
         assert!(
             sim.substrate
                 .mission_commence_exact(hornet, sim.session.binary_frame())
@@ -755,17 +911,32 @@ fn retail_hornet_launch_move_ignores_an_unmarked_sinking_aegis() {
     assert_eq!(
         sim.substrate
             .entities
-            .get(hornet)
+            .mission(hornet)
             .unwrap()
-            .mission
             .handler_state(),
         0
     );
-    let ship_entity = sim.substrate.entities.get(ship).unwrap();
-    assert!(ship_entity.lifecycle.cell_marked());
-    assert!(!ship_entity.on_bridge.get());
-    assert!(ship_entity.spawn_manager.is_none());
-    assert!(!sim.aircraft_cell_free_for_landing(hornet, (59, 64), false, &rules, &mut None));
+    let (ship_entity, ship_status) = sim.substrate.entities.get_with_status(ship).unwrap();
+    assert!(ship_status.cell_marked());
+    assert!(!ship_status.on_bridge());
+    assert!(
+        sim.substrate
+            .spawn_manager(ship_entity.stable_id())
+            .is_none()
+    );
+    assert!(!aircraft_cell_free_for_landing(
+        sim.playfield_bounds(),
+        &sim.substrate.occupancy,
+        &sim.substrate.entities,
+        &sim.substrate.spawn_managers,
+        &sim.interner,
+        sim.map.resolved_terrain.as_ref(),
+        hornet,
+        (59, 64),
+        false,
+        &rules,
+        &mut None
+    ));
 
     let warhead = sim.interner.intern(&rules.bridge_warheads.c4_name);
     let hit = EntityDamageEvent::direct_receiver(
@@ -781,30 +952,77 @@ fn retail_hornet_launch_move_ignores_an_unmarked_sinking_aegis() {
         },
     );
     sim.commit_noncombat_aoe_hits(&rules, None, &[hit], &mut FrameEffects::default());
-    let retained = sim.substrate.entities.get(ship).unwrap();
-    assert!(retained.sinking.is_active());
-    assert_eq!(retained.health.current(), 1);
-    assert!(retained.lifecycle.object_alive() && !retained.lifecycle.in_limbo());
-    assert!(!retained.lifecycle.cell_marked());
+    let (retained, retained_core) = sim.substrate.entities.get_with_core(ship).unwrap();
+    assert!(retained.sinking().is_active());
+    assert_eq!(retained_core.health().current(), 1);
+    assert!(retained_core.status().is_object_alive() && !retained_core.status().in_limbo());
+    assert!(!retained_core.status().cell_marked());
     assert!(!sim.substrate.pending_delete.contains_object(&ship));
-    assert!(sim.aircraft_cell_free_for_landing(hornet, (59, 64), false, &rules, &mut None));
+    assert!(aircraft_cell_free_for_landing(
+        sim.playfield_bounds(),
+        &sim.substrate.occupancy,
+        &sim.substrate.entities,
+        &sim.substrate.spawn_managers,
+        &sim.interner,
+        sim.map.resolved_terrain.as_ref(),
+        hornet,
+        (59, 64),
+        false,
+        &rules,
+        &mut None
+    ));
     assert!(
-        sim.foot_land_zone_clear(hornet, target.unwrap(), &rules),
+        foot_land_zone_clear(
+            sim.playfield_bounds(),
+            &sim.substrate.occupancy,
+            &sim.substrate.raw_cell_occupation,
+            &sim.substrate.entities,
+            &sim.substrate.spawn_managers,
+            &sim.substrate.voxel_anims,
+            &sim.interner,
+            &sim.terrain_objects,
+            sim.map.zone_grid.as_ref(),
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            hornet,
+            target.unwrap(),
+            &rules,
+            None
+        ),
         "empty bridge deck"
     );
     let before = sim.scenario_rng.logical_state();
     assert_eq!(
-        sim.aircraft_find_attack_cell(hornet, target, &rules),
+        aircraft_find_attack_cell(
+            sim.playfield_bounds(),
+            &sim.substrate.occupancy,
+            &sim.substrate.raw_cell_occupation,
+            &sim.substrate.entities,
+            &sim.substrate.spawn_managers,
+            &sim.substrate.voxel_anims,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.session,
+            sim.object_placement_scope.depth(),
+            &mut sim.scenario_rng,
+            &*sim.team_script_vm,
+            sim.map.zone_grid.as_ref(),
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            hornet,
+            target,
+            &rules
+        ),
         target
     );
     assert_eq!(sim.scenario_rng.logical_state(), before, "no ring search");
 
     crate::sim::aircraft::dispatch_mission(&mut sim, hornet, &rules, &mut ObjectAiCtx::default());
-    let actor = sim.substrate.entities.get(hornet).unwrap();
+    let (actor, actor_hot) = sim.substrate.entities.get_with_hot(hornet).unwrap();
     assert_eq!(
-        actor.mission.current().known(),
+        actor_hot.mission().current().known(),
         Some(crate::sim::mission::MissionType::Move)
     );
-    assert_eq!(actor.mission.handler_state(), 1);
+    assert_eq!(actor_hot.mission().handler_state(), 1);
     assert_eq!(actor.navigation.nav_com(), target);
 }

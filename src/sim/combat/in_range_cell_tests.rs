@@ -48,7 +48,7 @@ fn reset_dummy(terrain: &ResolvedTerrainGrid, state: &CellState) {
     dummy.write_raw_flags(state.flags);
 }
 
-fn placed(id: u64, xyz: [i32; 3], marked: bool, on_bridge: bool) -> GameEntity {
+fn placed(id: u64, xyz: [i32; 3]) -> GameEntity {
     let [x, y, z] = xyz;
     let mut entity = GameEntity::test_default(id, "FV", "Test", (x / 256) as u16, (y / 256) as u16);
     entity.set_category_for_test(EntityCategory::Unit);
@@ -59,9 +59,21 @@ fn placed(id: u64, xyz: [i32; 3], marked: bool, on_bridge: bool) -> GameEntity {
         .position
         .set_sub_y_for_test(SimFixed::from_num(y % 256));
     entity.position.set_exact_z_leptons_for_test(Some(z));
-    entity.lifecycle.set_cell_marked_for_test(marked);
-    entity.set_on_bridge(on_bridge);
     entity
+}
+
+fn insert_placed(
+    entities: &mut crate::sim::entity_store::EntityStore,
+    entity: GameEntity,
+    marked: bool,
+    on_bridge: bool,
+) {
+    let id = entities.insert(entity);
+    let status = entities.status_mut_for_test(id).unwrap();
+    status
+        .lifecycle_mut_for_test()
+        .set_cell_marked_for_test(marked);
+    status.set_on_bridge_for_test(on_bridge);
 }
 
 #[test]
@@ -104,15 +116,16 @@ fn original_fv_range_uses_live_dummy_ground_and_source_bridge_queries() {
         terrain.test_set_native_allocated_cells(&[(mx, my)]);
         reset_dummy(&terrain, &input.dummy);
         let initial_dummy = terrain.shared_cell_dummy().snapshot();
-        let actor = placed(100, input.source_xyz, true, false);
-        let target = placed(
-            200,
-            input.target_xyz,
+        let actor = placed(100, input.source_xyz);
+        let target = placed(200, input.target_xyz);
+        let mut world = Simulation::new();
+        insert_placed(&mut world.substrate.entities, actor.clone(), true, false);
+        insert_placed(
+            &mut world.substrate.entities,
+            target,
             input.target_marked != 0,
             input.target_on_bridge != 0,
         );
-        let mut world = Simulation::new();
-        world.substrate.entities.insert(target);
         let interner = test_interner();
         // Match supplied retained fields in the native direct-call fixture,
         // independently of the physical reader values asserted above.
@@ -139,7 +152,8 @@ fn original_fv_range_uses_live_dummy_ground_and_source_bridge_queries() {
                     &weapon,
                     &rules,
                     &interner,
-                    &world,
+                    &world.substrate.entities,
+                    &world.terrain_objects,
                     &cells,
                     &LineOfFireInputs::terrain_only(),
                 ),
@@ -169,7 +183,8 @@ fn original_fv_range_uses_live_dummy_ground_and_source_bridge_queries() {
             assert_eq!(
                 resolve_target_coords_3d(
                     &target,
-                    &world,
+                    &world.substrate.entities,
+                    &world.terrain_objects,
                     &rules,
                     &interner,
                     &NativeCellQuery::canonical(&terrain),
@@ -223,7 +238,7 @@ fn original_fv_cell_range_matches_bridge_states_and_boundaries() {
         }
         terrain.test_set_native_allocated_cells(&allocated);
         let xyz = std::array::from_fn(|i| row["source_xyz"][i].as_i64().unwrap() as i32);
-        let actor = placed(100, xyz, true, false);
+        let actor = placed(100, xyz);
         let target_xy = (
             row["target"][0].as_u64().unwrap() as u16,
             row["target"][1].as_u64().unwrap() as u16,
@@ -235,7 +250,8 @@ fn original_fv_cell_range_matches_bridge_states_and_boundaries() {
             .unwrap()
             .has_bridge_deck = true;
         let target = TargetKind::Cell(target_xy.0, target_xy.1);
-        let world = Simulation::new();
+        let mut world = Simulation::new();
+        insert_placed(&mut world.substrate.entities, actor.clone(), true, false);
         let interner = test_interner();
         for isolated in [true, false] {
             let cells = if isolated {
@@ -247,13 +263,21 @@ fn original_fv_cell_range_matches_bridge_states_and_boundaries() {
                 &actor,
                 &target,
                 weapon,
-                &world,
+                &world.substrate.entities,
+                &world.terrain_objects,
                 &cells,
                 (&rules, &interner),
             )
             .unwrap();
-            let geometry =
-                resolve_target_coords_3d(&target, &world, &rules, &interner, &cells).unwrap();
+            let geometry = resolve_target_coords_3d(
+                &target,
+                &world.substrate.entities,
+                &world.terrain_objects,
+                &rules,
+                &interner,
+                &cells,
+            )
+            .unwrap();
             assert_eq!(
                 serde_json::json!([geometry.0, geometry.1, geometry.2]),
                 row["target_geometry"],
@@ -267,7 +291,8 @@ fn original_fv_cell_range_matches_bridge_states_and_boundaries() {
                     weapon,
                     &rules,
                     &interner,
-                    &world,
+                    &world.substrate.entities,
+                    &world.terrain_objects,
                     &cells,
                     &LineOfFireInputs::terrain_only()
                 ),
@@ -275,5 +300,69 @@ fn original_fv_cell_range_matches_bridge_states_and_boundaries() {
                 "{name}: isolated={isolated}",
             );
         }
+    }
+}
+
+/// NPatch (NPExt bug-fix changelog item 84, issue #2948): an arcing
+/// projectile with `SubjectToCliffs=no` may fire at a unit three or more
+/// levels up on a structural bridge; native refuses regardless of the
+/// flag, and a cliff-respecting arcing projectile stays refused.
+#[test]
+fn npatch_arcing_subject_to_cliffs_no_shells_an_elevated_bridge() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::util::lepton::LEPTONS_PER_LEVEL;
+    let mut rules = RuleSet::from_ini(&IniFile::from_str(
+        "[ProjectileTypes]\n0=FREE\n1=WALL\n[WeaponTypes]\n0=ARC\n1=ARC2\n[VehicleTypes]\n0=HOWI\n[HOWI]\nStrength=300\nSpeed=6\nSight=10\nPrimary=ARC\nSecondary=ARC2\n\
+         [ARC]\nDamage=110\nROF=50\nRange=12\nProjectile=FREE\nWarhead=WH\n\
+         [ARC2]\nDamage=110\nROF=50\nRange=12\nProjectile=WALL\nWarhead=WH\n\
+         [WH]\nCellSpread=0\nVersus.none=100%\nVersus.steel=100%\n\
+         [FREE]\nArcing=yes\nSubjectToCliffs=no\nSubjectToWalls=no\n\
+         [WALL]\nArcing=yes\nSubjectToCliffs=yes\nSubjectToWalls=no\n",
+    ))
+    .unwrap();
+    rules.set_npatch_for_test(true);
+    let interner = test_interner();
+    let mut terrain = flat_terrain(43, 43);
+    let deck = terrain.cell_mut_for_test(12, 10).unwrap();
+    deck.level = 3;
+    deck.bridge_facts.raw_flags = 0x100;
+    terrain.test_set_native_allocated_cells(&[(12, 10)]);
+    let cells = NativeCellQuery::canonical(&terrain);
+    let mut world = Simulation::new();
+    let actor = placed(100, [10 * 256, 10 * 256, 0]);
+    insert_placed(&mut world.substrate.entities, actor.clone(), true, false);
+    let mut target = placed(
+        200,
+        [
+            12 * 256 + 128,
+            10 * 256 + 128,
+            (3 * LEPTONS_PER_LEVEL) as i32,
+        ],
+    );
+    target.set_category_for_test(EntityCategory::Unit);
+    insert_placed(&mut world.substrate.entities, target, false, true);
+    let target = TargetKind::Entity(200);
+    let deck_z = (3 * LEPTONS_PER_LEVEL) as i32;
+    for (arc_name, projectile_name, expected) in [("ARC", "FREE", true), ("ARC2", "WALL", false)] {
+        let projectile = rules.projectile(projectile_name).unwrap();
+        assert!(projectile.arcing, "{projectile_name} is arcing");
+        let weapon = rules.weapon(arc_name).unwrap();
+        assert_eq!(
+            compute_in_range_in_query(
+                &actor,
+                (10 * 256i64, 10 * 256i64, 0),
+                &target,
+                weapon,
+                &rules,
+                &interner,
+                &world.substrate.entities,
+                &world.terrain_objects,
+                &cells,
+                &LineOfFireInputs::terrain_only(),
+            ),
+            expected,
+            "{projectile_name}: SubjectToCliffs={}, deck at z={deck_z}",
+            projectile.subject_to_cliffs,
+        );
     }
 }

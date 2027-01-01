@@ -5,8 +5,9 @@
 //! is applyRipples, the abduction of a snapped bullet, applyIronCurtain
 //! (here), applyEMP and applyAttachedEffect (`game_entity::{emp,
 //! attach_effect}`), the occupant damage of a snapped bullet, then
-//! applyPermaMC (here); a permanent capture skips the vanilla arms and the
-//! area damage (0x469AA4) but not the anim tail.
+//! applyPermaMC (its checks here; the detonation receiver makes the
+//! capture); a permanent capture skips the vanilla arms and the area damage
+//! (0x469AA4) but not the anim tail.
 //!
 //! Ledger: applyIronCurtain draws nothing itself; the receivers it calls
 //! (the pre-curtain ReceiveDamage and the vt+0x154 overrides) keep their own
@@ -23,14 +24,14 @@
 use crate::rules::{
     overlay_types::OverlayTypeRegistry, ruleset::RuleSet, warhead_type::WarheadType,
 };
-use crate::sim::combat::world_receiver::{ReceiverRun, commit_entities};
+use crate::sim::combat::world_receiver::{ReceiverRun, commit_receiver};
 use crate::sim::combat::{DeathEffects, EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
+use crate::sim::entity_store::EntityStore;
+use crate::sim::game_entity::ares_cell_spread_items;
 use crate::sim::intern::InternedId;
 use crate::sim::projectile::ProjectileCoord;
-use crate::sim::superweapon::invulnerability::{
-    InvulnKind, ares_curtain_duration, ares_curtain_time_left, ares_write_curtain_timer,
-};
-use crate::sim::world::{FrameEffects, Simulation};
+use crate::sim::superweapon::invulnerability::{InvulnKind, ares_curtain_duration};
+use crate::sim::world::Simulation;
 
 impl Simulation {
     /// WarheadTypeExt::applyIronCurtain (installed 10052890) with a nonzero
@@ -65,14 +66,22 @@ impl Simulation {
             return;
         }
         let warhead_ref = self.interner.intern(&warhead.id);
-        for target in self.ares_cell_spread_items(coordinate, warhead.cell_spread_f64, rules) {
-            let Some(victim) = self.substrate.entities.get(target) else {
+        for target in ares_cell_spread_items(
+            &self.substrate.occupancy,
+            &self.substrate.entities,
+            &self.substrate.voxel_anims,
+            &self.interner,
+            &self.terrain_objects,
+            self.map.resolved_terrain.as_ref(),
+            coordinate,
+            warhead.cell_spread_f64,
+            rules,
+        ) {
+            let Some((victim, core)) = self.substrate.entities.get_with_core(target) else {
                 continue;
             };
-            if victim.lifecycle.in_limbo()
-                || !victim.lifecycle.object_alive()
-                || victim.health.current() == 0
-            {
+            let status = core.status();
+            if status.in_limbo() || !status.is_object_alive() || core.health().current() == 0 {
                 continue;
             }
             let allied = source_house.is_some_and(|source| {
@@ -104,12 +113,12 @@ impl Simulation {
                 duration
             };
             let frame = self.session.binary_frame();
-            let old = ares_curtain_time_left(victim, frame);
+            let old = self.substrate.entities.ares_curtain_time_left(target, frame);
             let new = crate::sim::timer::ares_capped_duration(old, duration, cap);
             if old > 0 {
-                if let Some(victim) = self.substrate.entities.get_mut(target) {
-                    ares_write_curtain_timer(victim, frame, (new > 0).then_some(new), new > 0);
-                }
+                self.substrate
+                    .entities
+                    .ares_write_curtain_timer(target, frame, (new > 0).then_some(new), new > 0);
                 continue;
             }
             if new <= 0 {
@@ -131,70 +140,63 @@ impl Simulation {
                 // The pings follow the receiver's effects in `effects`, so
                 // they gather apart first.
                 let mut pings = Vec::new();
-                let death = commit_entities(
-                    self,
-                    run,
-                    &[event],
-                    None,
-                    rules,
-                    overlay_registry,
-                    &mut pings,
-                );
+                let (death, _) =
+                    commit_receiver(self, run, event.into(), rules, overlay_registry, &mut pings);
                 effects.append(death);
                 effects.under_attack_events.append(&mut pings);
             }
             let Some(category) = self
                 .substrate
                 .entities
-                .get(target)
-                .filter(|victim| victim.lifecycle.object_alive())
-                .map(|victim| victim.category())
+                .get_with_status(target)
+                .filter(|&(_, status)| status.is_object_alive())
+                .map(|(victim, _)| victim.category())
             else {
                 continue;
             };
             crate::sim::superweapon::iron_curtain::curtain_object(
-                self,
+                &mut self.substrate,
+                &mut self.interner,
+                self.session.binary_frame(),
                 rules,
-                overlay_registry,
                 target,
                 category,
                 source_house,
                 new,
-                run.effects(),
             );
-            if let Some(victim) = self.substrate.entities.get_mut(target) {
-                ares_write_curtain_timer(victim, self.session.binary_frame(), Some(new), false);
-            }
+            self.apply_call_follow_ups(rules, run.effects());
+            self.substrate.entities.ares_write_curtain_timer(
+                target,
+                self.session.binary_frame(),
+                Some(new),
+                false,
+            );
         }
     }
+}
 
-    /// WarheadTypeExt::applyPermaMC (installed 10052CD0), last in 100536E0:
-    /// with `MindControl.Permanent=yes`, a source house and a Techno bullet
-    /// target, TechnoExt::ApplyPermaMC ([`Self::ares_apply_perma_mc`]).
-    /// True skips the vanilla detonation arms (0x469AA4).
-    pub(crate) fn apply_ares_perma_mc_detonation(
-        &mut self,
-        target: Option<u64>,
-        source_house: Option<InternedId>,
-        warhead: &WarheadType,
-        rules: &RuleSet,
-        overlay_registry: Option<&OverlayTypeRegistry>,
-        effects: &mut FrameEffects<'_>,
-    ) -> bool {
-        if !warhead
-            .ares_combat()
-            .is_some_and(|combat| combat.mind_control_permanent())
-        {
-            return false;
-        }
-        let (Some(house), Some(target)) = (source_house, target) else {
-            return false;
-        };
-        // generic_cast<TechnoClass*>: every entity is a Techno; a terrain
-        // or cell target never reaches here.
-        if !self.substrate.entities.contains(target) {
-            return false;
-        }
-        self.ares_apply_perma_mc(target, house, rules, overlay_registry, effects)
+/// WarheadTypeExt::applyPermaMC (installed 10052CD0), last in 100536E0:
+/// with `MindControl.Permanent=yes`, a source house and a Techno bullet
+/// target, answers that target and the house for TechnoExt::ApplyPermaMC
+/// ([`Simulation::ares_apply_perma_mc`]), which the detonation receiver calls
+/// next.
+#[must_use = "capture the target for the house (ares_apply_perma_mc)"]
+pub(crate) fn ares_perma_mc_detonation_target(
+    entities: &EntityStore,
+    target: Option<u64>,
+    source_house: Option<InternedId>,
+    warhead: &WarheadType,
+) -> Option<(u64, InternedId)> {
+    if !warhead
+        .ares_combat()
+        .is_some_and(|combat| combat.mind_control_permanent())
+    {
+        return None;
     }
+    let (Some(house), Some(target)) = (source_house, target) else {
+        return None;
+    };
+    // generic_cast<TechnoClass*>: every entity is a Techno; a terrain
+    // or cell target never reaches here.
+    entities.contains(target).then_some((target, house))
 }

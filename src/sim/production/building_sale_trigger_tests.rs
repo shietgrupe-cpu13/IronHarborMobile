@@ -45,7 +45,7 @@ fn accounting_fixture(category: EntityCategory, loss_index: i32) -> (Simulation,
         sim.houses
             .register(HouseState::new(owner, 0, None, true, 1000, 10));
     }
-    let kind = if category == EntityCategory::Structure {
+    let kind = if category.is_structure() {
         "HOST"
     } else {
         "TANK"
@@ -54,9 +54,13 @@ fn accounting_fixture(category: EntityCategory, loss_index: i32) -> (Simulation,
     actor.set_owner_for_test(sim.intern("VICTIM"));
     actor.set_type_ref_for_test(sim.intern(kind));
     actor.set_category_for_test(category);
-    actor.health.set_for_test(0);
     actor.initialize_building_loss_index(loss_index);
     sim.substrate.entities.insert(actor);
+    sim.substrate
+        .entities
+        .health_mut_for_test(1)
+        .unwrap()
+        .set_for_test(0);
     (sim, rules)
 }
 
@@ -80,7 +84,7 @@ fn building_sale_sentinel_suppresses_only_the_victim_building_loss() {
         assert_eq!(sim.houses[&killer].stats().kills(), 1);
         assert_eq!(
             sim.houses[&killer].economy().score(),
-            if category == EntityCategory::Structure {
+            if category.is_structure() {
                 800
             } else {
                 700

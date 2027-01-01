@@ -22,6 +22,7 @@ fn shadow_atlas() -> SpriteAtlas {
             house_color: HouseColorIndex(0),
         },
         ShpSpriteEntry {
+            custom_palette: false,
             uv_origin: [0.0; 2],
             uv_size: [1.0; 2],
             pixel_size: [12.0, 6.0],
@@ -74,6 +75,7 @@ fn shadow(z: i32, bridges: &[((u16, u16), u32)]) -> Option<ObjectPieceInstance> 
             crate::rules::ruleset::RuleSet::empty_for_test(),
         ),
         Some(&cells),
+        None,
         [100.0, 50.0],
         0.25,
     )

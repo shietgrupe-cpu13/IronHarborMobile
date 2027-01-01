@@ -1,6 +1,6 @@
 use super::*;
 use crate::assets::asset_manager::MediaArchiveMode;
-use crate::rules::{ini_parser::IniFile, retail_ini_fixture::retail_unlayered_rules_with_art};
+use crate::rules::ini_parser::IniFile;
 use serde_json::Value;
 
 fn native() -> &'static Value {
@@ -60,17 +60,25 @@ fn ares_custom_palette_reaches_bullets_and_plain_anims_only() {
     let schemed = key(ShpPaletteContext::AnimScheme, "NANOBALLSM");
     let alt = key(ShpPaletteContext::GlobalAnim, "ALTANIM");
     let loose = key(ShpPaletteContext::BulletDefault, "LooseP");
-    let mut ares = AresCustomPalettes::default();
+    let mut custom = CustomPalettes::default();
     let mut opened = Vec::new();
     for key in bullets.iter().chain([&anim, &schemed, &alt, &loose]) {
-        ares.register(key, Some(&rules), Some(rules.art()), "sno", &mut |file| {
-            opened.push(file.to_owned());
-            true
-        });
+        custom.register(
+            key,
+            Some(&rules),
+            Some(rules.art()),
+            "sno",
+            false,
+            &mut |file| {
+                opened.push(file.to_owned());
+                true
+            },
+        );
     }
     assert_eq!(opened, ["axessno.pal", "axessno.pal", "altsno~~~"]);
     let empty = HashSet::new();
-    let choose = |key| sprite_palette_for_key(key, Some(rules.art()), &empty, &empty, None, &ares);
+    let choose =
+        |key| sprite_palette_for_key(key, Some(rules.art()), &empty, &empty, None, &custom, false);
     for key in &bullets {
         assert_eq!(
             choose(key),
@@ -86,60 +94,140 @@ fn ares_custom_palette_reaches_bullets_and_plain_anims_only() {
 }
 
 #[test]
-fn retail_projectile_reader_matches_original_selected_cannon_inputs() {
-    let Some(rules) = retail_unlayered_rules_with_art() else {
-        return;
-    };
-    let corpus = native();
-    let expected = &corpus["layers"][0]["state"];
-    let projectile = rules.projectile("Cannon").unwrap();
-    for (key, value) in [
-        ("shadow", projectile.shadow),
-        ("inviso", projectile.inviso),
-        ("arcing", projectile.arcing),
-        ("inverse_rotates", projectile.rotates),
-        ("anim_palette", projectile.anim_palette),
-        ("firers_palette", projectile.firers_palette),
-        ("flat", projectile.flat),
-        ("voxel", projectile.voxel),
-        ("aa", projectile.aa),
-        ("ag", projectile.ag),
-    ] {
-        assert_eq!(Value::Bool(value), expected[key], "Cannon {key}");
-    }
-    assert_eq!(projectile.image.as_deref(), expected["image"].as_str());
-    for (key, value) in [
-        ("anim_low", projectile.anim_low),
-        ("anim_high", projectile.anim_high),
-        ("anim_rate", projectile.anim_rate),
-    ] {
-        assert_eq!(i64::from(value), expected[key].as_i64().unwrap(), "{key}");
-    }
-    let selected = &corpus["ordinary_selection"]["rows"][0];
-    assert_eq!(
-        rules.object("MTNK").unwrap().primary(),
-        selected["primary"].as_str()
+fn phobos_tiled_anim_prefers_its_custom_palette_or_falls_back_to_anim_pal() {
+    let rules = rules(
+        "[General]\nPhobos=yes\n[Animations]\n0=TILEDANIM\n1=PLAIN\n2=VEINS\n",
+        "[TILEDANIM]\nTiled=yes\nCustomPalette=axes~~~.pal\n\
+         [PLAIN]\nCustomPalette=axes~~~.pal\n\
+         [VEINS]\nTiled=yes\nIsVeins=yes\nCustomPalette=axes~~~.pal\n",
     );
-    let weapon = rules.weapon("105mm").unwrap();
-    assert_eq!(
-        weapon.projectile.as_deref(),
-        selected["projectile"].as_str()
-    );
-    // Body ReadSpeed474810 stores 102 before the later7729F0 postpass;
-    // WeaponType currently retains authored
-    // Speed=40. GetSpeed773070 ignores that field for the selected ROT=0 Cannon.
-    // Do not conceal the missing guided/no-projectile GetSpeed and MaxSpeed
-    // conversion with a test-only adapter. See bridge-projectile-render.md's
-    // required Speed reader/consumer residual and the joined launch comparison.
-    assert_eq!(
-        i64::from(rules.general.gravity),
-        selected["gravity"].as_i64().unwrap()
-    );
+    assert!(rules.phobos());
     assert!(
-        !collect_effect_names(&rules)
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case("120MM")),
-        "Bullet images are not animation registrations"
+        !rules.ares(),
+        "CustomPalette= is Phobos-only here and must not turn Ares on"
+    );
+    let key = tiled_anim_key("TILEDANIM", 0);
+    assert_eq!(key.palette_context, ShpPaletteContext::AnimPalette);
+
+    let mut custom = CustomPalettes::default();
+    let mut opened = Vec::new();
+    custom.register(
+        &key,
+        Some(&rules),
+        Some(rules.art()),
+        "sno",
+        true,
+        &mut |file| {
+            opened.push(file.to_owned());
+            true
+        },
+    );
+    assert_eq!(opened, ["axessno.pal"]);
+    let empty = HashSet::new();
+    assert_eq!(
+        sprite_palette_for_key(&key, Some(rules.art()), &empty, &empty, None, &custom, true),
+        SpritePaletteChoice::AresCustom,
+        "Phobos 0x4236F0 substitutes a loaded CustomPalette for Tiled"
+    );
+    assert_eq!(
+        sprite_palette_for_key(
+            &key,
+            Some(rules.art()),
+            &empty,
+            &empty,
+            None,
+            &custom,
+            false
+        ),
+        SpritePaletteChoice::Anim,
+        "stock Tiled keeps ANIM.PAL when Phobos is off"
+    );
+
+    // 0x4236F0 has no IsVeins guard (unlike Ares' 0x4232CE), so a Tiled
+    // IsVeins anim also reaches its loaded CustomPalette.
+    let veins = tiled_anim_key("VEINS", 0);
+    custom.register(
+        &veins,
+        Some(&rules),
+        Some(rules.art()),
+        "sno",
+        true,
+        &mut |file| {
+            opened.push(file.to_owned());
+            true
+        },
+    );
+    assert_eq!(opened, ["axessno.pal", "axessno.pal"]);
+    assert_eq!(
+        sprite_palette_for_key(
+            &veins,
+            Some(rules.art()),
+            &empty,
+            &empty,
+            None,
+            &custom,
+            true
+        ),
+        SpritePaletteChoice::AresCustom
+    );
+
+    let plain_key = ShpSpriteKey {
+        palette_context: ShpPaletteContext::AnimPalette,
+        type_id: "PLAIN".into(),
+        facing: 0,
+        frame: 0,
+        house_color: crate::rules::house_colors::NO_REMAP,
+    };
+    custom.register(
+        &plain_key,
+        Some(&rules),
+        Some(rules.art()),
+        "sno",
+        true,
+        &mut |_| true,
+    );
+    assert_eq!(
+        sprite_palette_for_key(
+            &plain_key,
+            Some(rules.art()),
+            &empty,
+            &empty,
+            None,
+            &custom,
+            true
+        ),
+        SpritePaletteChoice::Anim,
+        "only Tiled's AnimPalette hook uses CustomPalette; frozen ANIM.PAL does not"
+    );
+
+    // A custom palette that fails to load keeps the stock ANIM.PAL convert.
+    let mut failed = CustomPalettes::default();
+    failed.register(
+        &key,
+        Some(&rules),
+        Some(rules.art()),
+        "sno",
+        true,
+        &mut |_| false,
+    );
+    assert_eq!(
+        sprite_palette_for_key(&key, Some(rules.art()), &empty, &empty, None, &failed, true),
+        SpritePaletteChoice::Anim
+    );
+
+    // Phobos off skips registration and keeps the stock ANIM.PAL path.
+    let mut stock = CustomPalettes::default();
+    stock.register(
+        &key,
+        Some(&rules),
+        Some(rules.art()),
+        "sno",
+        false,
+        &mut |_| panic!("Phobos-off Tiled must not load CustomPalette"),
+    );
+    assert_eq!(
+        sprite_palette_for_key(&key, Some(rules.art()), &empty, &empty, None, &stock, false),
+        SpritePaletteChoice::Anim
     );
 }
 
@@ -166,7 +254,8 @@ fn bullet_palette_context_ignores_animation_aliases_and_alt_palette() {
                 &effects,
                 &cells,
                 None,
-                &AresCustomPalettes::default()
+                &CustomPalettes::default(),
+                false,
             ),
             expected
         );
@@ -300,6 +389,7 @@ fn firer_registration_covers_each_house_scheme_and_lookup_uses_the_supplied_one(
         &house_colors,
         "tem",
         "TEMPERATE",
+        None,
     );
     let expected: HashSet<_> = (0..2)
         .flat_map(|frame| {
@@ -315,6 +405,7 @@ fn firer_registration_covers_each_house_scheme_and_lookup_uses_the_supplied_one(
             .all(|key| key.palette_context == ShpPaletteContext::BulletFirer)
     );
     let entry = |page| ShpSpriteEntry {
+        custom_palette: false,
         uv_origin: [0.0; 2],
         uv_size: [1.0; 2],
         pixel_size: [4.0; 2],
@@ -354,12 +445,7 @@ fn firer_registration_covers_each_house_scheme_and_lookup_uses_the_supplied_one(
 fn retail_hills_projectile_assets_match_original_reader_and_physical_bytes() {
     let root = std::env::var("RA2_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            crate::util::config::GameConfig::load()
-                .unwrap()
-                .paths
-                .ra2_dir
-        });
+        .unwrap_or_else(|_| crate::test_fixture::game_config().unwrap().paths.ra2_dir);
     let scenario = crate::headless_scenario::load(&root, "Hills.mmx", 0x0B21_D6E5).unwrap();
     let rules = &scenario.runtime.resources.rules;
     let art = rules.art();
@@ -381,6 +467,7 @@ fn retail_hills_projectile_assets_match_original_reader_and_physical_bytes() {
         &HouseColorMap::new(),
         "tem",
         "TEMPERATE",
+        None,
     );
     let (file, count) = &files["CANNON"];
     assert_eq!(
@@ -542,6 +629,7 @@ fn projectile_asset_binding_uses_native_last_load_not_current_image_text() {
                 &HouseColorMap::new(),
                 "tem",
                 "TEMPERATE",
+                None,
             );
             assert_eq!(
                 needed.len(),

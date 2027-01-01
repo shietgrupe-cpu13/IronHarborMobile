@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors.
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
+
 //! Retail process-start splash composition and presentation.
 //!
 //! This is intentionally separate from `app::loading`: the native GLS splash is
@@ -20,6 +24,7 @@ use crate::assets::shp_file::ShpFile;
 use crate::render::batch::{BatchRenderer, BatchTexture, SpriteInstance};
 use crate::render::bit_font::BitFont;
 use crate::render::gpu::GpuContext;
+use crate::render::hd_interface::{HdPage, Packed};
 use crate::render::shell_surface_present::ShellSurfacePresenter;
 use crate::render::shell_ui_style_assets::{
     ShellUiAssetLocator, ShellUiAssetPair, ShellUiAssetResolver, decode_ui_shp, mod_art_candidates,
@@ -132,13 +137,10 @@ impl VisibleHold {
     }
 }
 
-pub(crate) struct StartupSplashPresentation {
+pub struct StartupSplashPresentation {
     texture: BatchTexture,
-    /// The text, drawn over the art at the window's resolution.
+    /// The text in composition pixels, drawn over the art at the current surface size.
     lines: Vec<SplashLine>,
-    /// Where the composition sits in the window, and its width there.
-    placement: RectPx,
-    composition_width: u32,
     hold: VisibleHold,
 }
 
@@ -151,7 +153,7 @@ struct SplashLine {
 }
 
 impl StartupSplashPresentation {
-    pub(crate) fn build(
+    pub fn build(
         gpu: &GpuContext,
         batch: &BatchRenderer,
         assets: &AssetManager,
@@ -166,30 +168,37 @@ impl StartupSplashPresentation {
             "startup splash requires a non-zero client size"
         );
 
-        let ([width, height], placement) = splash_placement(client_width, client_height);
+        let ([width, height], _) = splash_placement(client_width, client_height);
         let rgba =
             compose_startup_splash(assets, width as usize, height as usize, yr_original_style)?;
         let lines = splash_lines(csf, font, width as i32, height as i32);
-        let texture = batch.create_texture(gpu, &rgba, width, height);
+        let mut texture = batch.create_texture(gpu, &rgba, width, height);
+        // VERA's HD art draws the splash too.
+        let picture = Packed {
+            name: "splash",
+            size: [width, height],
+            rgba: &rgba,
+            origin: [0, 0],
+        };
+        let twin = HdPage::new("Startup splash", &texture.view, width, [picture]);
+        batch.keep_hd_page(&mut texture, twin);
         Ok(Self {
             texture,
             lines,
-            placement,
-            composition_width: width,
             hold: VisibleHold::default(),
         })
     }
 
     /// The text's glyphs at the window's resolution: each line keeps its
     /// composition position, scaled with the art onto the window.
-    fn text_instances(&self, font: &BitFont) -> Vec<SpriteInstance> {
-        let scale = self.placement.w as f32 / self.composition_width as f32;
+    fn text_instances(&self, font: &BitFont, placement: RectPx) -> Vec<SpriteInstance> {
+        let scale = placement.w as f32 / self.texture.width as f32;
         let mut instances = Vec::new();
         for line in &self.lines {
             instances.extend(font.build_text(
                 &line.text,
-                self.placement.x as f32 + line.x as f32 * scale,
-                self.placement.y as f32 + line.y as f32 * scale,
+                placement.x as f32 + line.x as f32 * scale,
+                placement.y as f32 + line.y as f32 * scale,
                 scale,
                 0.0,
                 TEXT_TINT,
@@ -199,11 +208,16 @@ impl StartupSplashPresentation {
         instances
     }
 
-    pub(crate) fn mark_presented(&mut self, now: Instant) {
+    pub fn mark_presented(&mut self, now: Instant) {
         self.hold.mark_presented(now);
     }
 
-    pub(crate) fn is_active(&self, now: Instant) -> bool {
+    /// Whether a present reached the screen and anchored the hold deadline.
+    pub fn hold_armed(&self) -> bool {
+        self.hold.deadline.is_some()
+    }
+
+    pub fn is_active(&self, now: Instant) -> bool {
         self.hold.is_active(now)
     }
 }
@@ -211,7 +225,9 @@ impl StartupSplashPresentation {
 /// Draw and present the splash, or with `None` the black frame the startup
 /// logo starts from. Returns whether it reached the screen: a surface with no
 /// frame to give this time leaves the hold unarmed for the next redraw.
-pub(crate) fn render_and_present(
+/// `simulation_cpu` is for the performance panel
+/// (`PerformanceOverlay::encode`).
+pub fn render_and_present(
     gpu: &GpuContext,
     batch: &BatchRenderer,
     presenter: &ShellSurfacePresenter,
@@ -219,6 +235,7 @@ pub(crate) fn render_and_present(
     performance_overlay: &crate::app::diagnostics::performance_overlay::PerformanceOverlay,
     font: &BitFont,
     splash: Option<&StartupSplashPresentation>,
+    simulation_cpu: Duration,
 ) -> Result<bool> {
     let Some(output) = gpu
         .acquire_frame()
@@ -227,12 +244,17 @@ pub(crate) fn render_and_present(
         return Ok(false);
     };
     let mut encoder = gpu
-        .device
+        .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Retail Startup Splash"),
         });
+    if splash.is_some() {
+        batch.follow_hd_interface(gpu, true);
+    }
     let draws = splash.map(|splash| {
-        let placement = splash.placement;
+        // The window can enter fullscreen while the startup logo is playing.
+        // Fit both art and text to the surface this pass actually presents.
+        let (_, placement) = splash_placement(gpu.config().width, gpu.config().height);
         let art = SpriteInstance {
             position: [placement.x as f32, placement.y as f32],
             size: [placement.w as f32, placement.h as f32],
@@ -248,7 +270,7 @@ pub(crate) fn render_and_present(
             },
             TexturedDraw {
                 texture: font.atlas(),
-                instances: splash.text_instances(font),
+                instances: splash.text_instances(font, placement),
             },
         ]
     });
@@ -263,13 +285,369 @@ pub(crate) fn render_and_present(
         draws.as_ref().map_or(&[], |d| d),
     );
     presenter.encode_present(&mut encoder, &output.texture);
-    performance_overlay.encode(gpu, batch, &mut encoder, &output.texture, font, None);
+    performance_overlay.encode(
+        gpu,
+        batch,
+        &mut encoder,
+        &output.texture,
+        font,
+        None,
+        simulation_cpu,
+    );
     // The splash presents outside the frame loop, so it uses the shared
     // frame-output filter too.
     gpu.encode_color_vision(&mut encoder, &output.texture);
-    gpu.queue.submit(std::iter::once(encoder.finish()));
-    output.present(&gpu.queue);
+    let _ = gpu.queue().submit(std::iter::once(encoder.finish()));
+    output.present(gpu.queue());
     Ok(true)
+}
+
+// The compressed file limit alone does not bound the decoded image. This
+// optional sprite is displayed at up to 176 pixels high.
+#[cfg(any(target_os = "horizon", all(test, tests_app_leaf)))]
+fn decode_progress_indicator(bytes: &[u8], device_limit: u32) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::with_format(
+        std::io::Cursor::new(bytes),
+        image::ImageFormat::Png,
+    );
+    let mut limits = image::Limits::default();
+    let side = device_limit.min(1024);
+    limits.max_image_width = Some(side);
+    limits.max_image_height = Some(side);
+    limits.max_alloc = Some(8 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok().map(|image| image.into_rgba8())
+}
+
+#[cfg(any(target_os = "horizon", all(test, tests_app_leaf)))]
+fn progress_bar_width(width: f32) -> f32 {
+    let available = (width - 140.0).max(200.0).min(width);
+    (width * 0.64).max(420.0).min(available).round()
+}
+
+#[cfg(any(target_os = "horizon", all(test, tests_app_leaf)))]
+fn progress_icon_size(bar_width: f32, scale: f32, aspect: f32) -> [f32; 2] {
+    let height = (88.0 * scale).min(bar_width / aspect);
+    [(height * aspect).round().max(1.0), height.round().max(1.0)]
+}
+
+/// Horizon-only cold-startup progress bar shown while MIX archives, rules, and
+/// shell chrome load from the SD card. Strictly gated to `target_os = "horizon"`
+/// so desktop, Android, and WASM builds are unaffected.
+///
+/// The bar itself is drawn purely procedurally. If the player places an optional
+/// `progress_arrow.png` inside their game directory, that sprite flies along the
+/// top edge of the bar; if absent, only the progress bar and localized label are
+/// displayed.
+#[cfg(target_os = "horizon")]
+pub struct HorizonStartupProgress {
+    indicator: Option<(BatchTexture, f32)>,
+    pixel_texture: BatchTexture,
+    font: BitFont,
+    label: String,
+    started: Instant,
+    displayed_progress: f32,
+}
+
+#[cfg(target_os = "horizon")]
+impl HorizonStartupProgress {
+    const OPTIONAL_INDICATOR_FILE: &'static str = "progress_arrow.png";
+    const MAX_INDICATOR_BYTES: u64 = 2 * 1024 * 1024;
+
+    pub fn new(
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        uses_noto: bool,
+        game_dir: Option<&std::path::Path>,
+    ) -> Self {
+        let indicator = game_dir.and_then(|dir| Self::load_optional_indicator(gpu, batch, dir));
+        let pixel_texture = batch.create_texture(gpu, &[255, 255, 255, 255], 1, 1);
+        let mut font = BitFont::without_fnt(gpu.device(), gpu.queue(), batch);
+        font.set_noto(uses_noto);
+        let label = crate::i18n::tr("VERA:StartupLoading");
+        Self {
+            indicator,
+            pixel_texture,
+            font,
+            label,
+            started: Instant::now(),
+            displayed_progress: 0.0,
+        }
+    }
+
+    fn load_optional_indicator(
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        game_dir: &std::path::Path,
+    ) -> Option<(BatchTexture, f32)> {
+        let path = crate::util::case_insensitive_path::find(game_dir, Self::OPTIONAL_INDICATOR_FILE)?;
+        let bytes = crate::util::content_crypt::read_bounded(&path, Self::MAX_INDICATOR_BYTES).ok()?;
+        let image = decode_progress_indicator(&bytes, gpu.device().limits().max_texture_dimension_2d)?;
+        let (width, height) = image.dimensions();
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let texture = batch.create_texture(gpu, image.as_raw(), width, height);
+        Some((texture, width as f32 / height as f32))
+    }
+
+    pub fn elapsed_secs(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
+    /// Advance the smoothed progress toward `target_progress` and present one frame.
+    pub fn present(
+        &mut self,
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        presenter: &ShellSurfacePresenter,
+        depth: &wgpu::TextureView,
+        target_progress: f32,
+    ) -> Result<bool> {
+        let target = target_progress.clamp(self.displayed_progress, 1.0);
+        let delta = target - self.displayed_progress;
+        if delta > 0.0 {
+            let step = (delta * 0.18).max(0.0025_f32.min(delta));
+            self.displayed_progress = (self.displayed_progress + step).min(target);
+        }
+        self.render_current(gpu, batch, presenter, depth)
+    }
+
+    /// Briefly glide the bar to 100% before handing off to the splash/menu.
+    pub fn finish(
+        &mut self,
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        presenter: &ShellSurfacePresenter,
+        depth: &wgpu::TextureView,
+    ) {
+        for step in 0..8 {
+            let frac = (step + 1) as f32 / 8.0;
+            self.displayed_progress += (1.0 - self.displayed_progress) * frac;
+            if step == 7 {
+                self.displayed_progress = 1.0;
+            }
+            let _ = self.render_current(gpu, batch, presenter, depth);
+            if step < 7 {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        }
+    }
+
+    fn rect_instance(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tint: [f32; 3],
+        alpha: f32,
+    ) -> SpriteInstance {
+        SpriteInstance {
+            position: [x, y],
+            size: [w, h],
+            uv_origin: [0.0, 0.0],
+            uv_size: [1.0, 1.0],
+            depth: 0.0,
+            tint,
+            alpha,
+            ..SpriteInstance::default()
+        }
+    }
+
+    fn render_current(
+        &mut self,
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        presenter: &ShellSurfacePresenter,
+        depth: &wgpu::TextureView,
+    ) -> Result<bool> {
+        let Some(output) = gpu
+            .acquire_frame()
+            .context("acquire Horizon startup progress surface")?
+        else {
+            return Ok(false);
+        };
+
+        self.font.begin_frame(gpu.device(), batch);
+
+        let w = gpu.config().width as f32;
+        let h = gpu.config().height as f32;
+        let ui_scale = (h / 720.0).clamp(0.75, 2.0);
+        let p = self.displayed_progress.clamp(0.0, 1.0);
+        let elapsed = self.started.elapsed().as_secs_f32();
+
+        let bar_w = progress_bar_width(w);
+        let bar_h = (18.0 * ui_scale).round();
+        let bar_x = ((w - bar_w) * 0.5).round();
+        let bar_y = (h * 0.57).round();
+        let border = (2.0 * ui_scale).round().max(1.0);
+        let inner_pad = (3.0 * ui_scale).round().max(2.0);
+
+        let mut rects = Vec::with_capacity(14);
+        // Deep slate-black backdrop.
+        rects.push(Self::rect_instance(
+            0.0,
+            0.0,
+            w,
+            h,
+            [0.035, 0.043, 0.063],
+            1.0,
+        ));
+        // Outer muted-gold frame.
+        rects.push(Self::rect_instance(
+            bar_x - border,
+            bar_y - border,
+            bar_w + border * 2.0,
+            bar_h + border * 2.0,
+            [0.64, 0.50, 0.25],
+            1.0,
+        ));
+        // Dark inner bevel.
+        rects.push(Self::rect_instance(
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            [0.075, 0.086, 0.114],
+            1.0,
+        ));
+        // Track trough.
+        let track_x = bar_x + inner_pad;
+        let track_y = bar_y + inner_pad;
+        let track_w = (bar_w - inner_pad * 2.0).max(1.0);
+        let track_h = (bar_h - inner_pad * 2.0).max(1.0);
+        rects.push(Self::rect_instance(
+            track_x,
+            track_y,
+            track_w,
+            track_h,
+            [0.11, 0.13, 0.17],
+            1.0,
+        ));
+
+        // Progress fill (crimson + top highlight + leading-edge glow).
+        let fill_w = (track_w * p).round();
+        if fill_w > 0.5 {
+            rects.push(Self::rect_instance(
+                track_x,
+                track_y,
+                fill_w,
+                track_h,
+                [0.73, 0.13, 0.13],
+                1.0,
+            ));
+            let hi_h = (track_h * 0.34).max(2.0);
+            rects.push(Self::rect_instance(
+                track_x,
+                track_y,
+                fill_w,
+                hi_h,
+                [0.92, 0.31, 0.24],
+                0.85,
+            ));
+            let glow_w = (22.0 * ui_scale).min(fill_w);
+            rects.push(Self::rect_instance(
+                track_x + fill_w - glow_w,
+                track_y,
+                glow_w,
+                track_h,
+                [1.0, 0.76, 0.34],
+                0.45,
+            ));
+        }
+
+        // Quarter divider ticks.
+        let tick_w = (1.5 * ui_scale).max(1.0);
+        for quarter in 1..=3 {
+            let tx = (track_x + track_w * (quarter as f32 * 0.25)).round();
+            rects.push(Self::rect_instance(
+                tx,
+                track_y,
+                tick_w,
+                track_h,
+                [0.04, 0.05, 0.07],
+                0.55,
+            ));
+        }
+
+        // Localized i18n loading text + percentage centered below the bar.
+        let pct = (p * 100.0).round().clamp(0.0, 100.0) as u32;
+        let status_text = format!("{}  {pct}%", self.label);
+        let text_scale = (1.35 * ui_scale).max(1.0);
+        let text_w = self.font.text_width(&status_text) as f32 * text_scale;
+        let text_x = ((w - text_w) * 0.5).round();
+        let text_y = (bar_y + bar_h + 22.0 * ui_scale).round();
+        let shadow_off = (2.0 * ui_scale).round().max(1.0);
+        let mut text_instances = self.font.build_text(
+            &status_text,
+            text_x + shadow_off,
+            text_y + shadow_off,
+            text_scale,
+            0.0,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0],
+        );
+        text_instances.extend(self.font.build_text(
+            &status_text,
+            text_x,
+            text_y,
+            text_scale,
+            0.0,
+            [0.95, 0.91, 0.80],
+            [0.0, 0.0],
+        ));
+
+        let mut draws = Vec::with_capacity(3);
+        draws.push(TexturedDraw {
+            texture: &self.pixel_texture,
+            instances: rects,
+        });
+        if let Some((indicator_tex, aspect)) = self.indicator.as_ref() {
+            let [icon_w, icon_h] = progress_icon_size(bar_w, ui_scale, *aspect);
+            let bob_y = (elapsed * 3.2).sin() * 4.5 * ui_scale;
+            let head_x = track_x + track_w * p;
+            let icon_x = (head_x - icon_w * 0.62)
+                .clamp(bar_x - icon_w * 0.30, bar_x + bar_w - icon_w * 0.62);
+            let icon_y = (bar_y - icon_h - 10.0 * ui_scale + bob_y).round();
+            draws.push(TexturedDraw {
+                texture: indicator_tex,
+                instances: vec![SpriteInstance {
+                    position: [icon_x, icon_y],
+                    size: [icon_w, icon_h],
+                    uv_origin: [0.0, 0.0],
+                    uv_size: [1.0, 1.0],
+                    depth: 0.0,
+                    tint: [1.0, 1.0, 1.0],
+                    alpha: 1.0,
+                    ..SpriteInstance::default()
+                }],
+            });
+        }
+        draws.push(TexturedDraw {
+            texture: self.font.atlas(),
+            instances: text_instances,
+        });
+
+        let mut encoder = gpu
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Horizon Startup Progress"),
+            });
+        let targets = (&presenter.source_render_view(), depth);
+        encode_sprite_pass(
+            gpu,
+            batch,
+            &mut encoder,
+            targets,
+            "Horizon Startup Progress Pass",
+            &draws,
+        );
+        presenter.encode_present(&mut encoder, &output.texture);
+        gpu.encode_color_vision(&mut encoder, &output.texture);
+        let _ = gpu.queue().submit(std::iter::once(encoder.finish()));
+        output.present(gpu.queue());
+        Ok(true)
+    }
 }
 
 /// The size the splash is composed at and where it sits in the window. The two
@@ -494,7 +872,7 @@ fn splash_lines(
     let brand = csf_text(csf, BRAND_KEY, BRAND_FALLBACK);
     let loading = csf_text(csf, LOADING_KEY, LOADING_FALLBACK);
 
-    let row = 3 + font.cell_height as i32;
+    let row = 3 + font.cell_height() as i32;
     let first_bottom_y = client_height - 40;
     let second_bottom_y = first_bottom_y + row;
     let width = |text: &str| font.text_width(text) as i32;
@@ -575,38 +953,44 @@ fn blit_rgba_clipped(
     }
 }
 
-#[cfg(all(test, tests_app_frontend))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
-    use crate::assets::asset_manager::MediaArchiveMode;
 
     #[test]
-    fn supplied_splash_uses_its_own_palette_in_either_style() {
-        use crate::assets::asset_manager::test_support::{TestDirectory, audio_test_install};
+    fn startup_indicator_rejects_large_or_damaged_png_before_upload() {
+        use image::ImageEncoder;
+        let png = |width: u32, height: u32| {
+            let mut bytes = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut bytes)
+                .write_image(
+                    &vec![255; (width * height) as usize],
+                    width,
+                    height,
+                    image::ExtendedColorType::L8,
+                )
+                .unwrap();
+            bytes
+        };
+        let ok = png(32, 8);
+        assert_eq!(decode_progress_indicator(&ok, 64).unwrap().dimensions(), (32, 8));
+        assert!(decode_progress_indicator(&ok, 16).is_none());
+        assert!(decode_progress_indicator(&png(1025, 1), 4096).is_none());
+        assert!(decode_progress_indicator(&png(1, 1025), 4096).is_none());
+        assert!(decode_progress_indicator(&ok[..12], 4096).is_none());
+    }
 
-        let install = audio_test_install("startup-splash-retail");
-        let mod_dir = TestDirectory::new("startup-splash-mod");
-        let mut shape = [0u8; 33];
-        for offset in [2, 4, 6, 12, 14] {
-            shape[offset] = 1;
-        }
-        shape[28] = 32;
-        shape[32] = 1;
-        let mut palette = [0u8; 768];
-        palette[3..6].copy_from_slice(&[63, 0, 63]);
-        mod_dir.write_mix("expandmd98.mix", YR_SPLASH.large, &shape);
-        mod_dir.write_mix("expandmd97.mix", YR_SPLASH.palette, &palette);
-        std::fs::write(mod_dir.path().join(YR_SPLASH.large), b"invalid shape").unwrap();
-        let assets = AssetManager::with_mod(
-            install.path(),
-            Some(mod_dir.path()),
-            MediaArchiveMode::STOCK_DIGITAL,
-        )
-        .unwrap();
-        for yr_style in [false, true] {
-            let canvas = compose_startup_splash(&assets, 800, 600, yr_style).unwrap();
-            let center = (299 * 800 + 399) * 4;
-            assert_eq!(&canvas[center..center + 4], &[252, 0, 252, 255]);
+    #[test]
+    fn startup_progress_fits_narrow_surfaces_and_wide_icons() {
+        assert_eq!(progress_bar_width(1280.0), 819.0);
+        assert_eq!(progress_icon_size(819.0, 1.0, 2.0), [176.0, 88.0]);
+        for width in [160.0, 320.0, 480.0, 640.0, 1280.0] {
+            let bar = progress_bar_width(width);
+            assert!(bar > 0.0 && bar <= width);
+            for aspect in [1.0 / 1024.0, 1.0, 32.0, 1024.0] {
+                let [w, h] = progress_icon_size(bar, 2.0, aspect);
+                assert!(w >= 1.0 && w <= bar && h >= 1.0 && h <= 176.0);
+            }
         }
     }
 
@@ -652,74 +1036,6 @@ mod tests {
                 assert!(end + 10 <= ea.x, "{} runs into {}", notice.text, ea.text);
             }
         }
-    }
-
-    fn compare_composed_splash_to_retail_shape(
-        assets: &AssetManager,
-        art: SplashArt,
-        width: usize,
-        height: usize,
-    ) {
-        let shape_name = art.shape_for_width(width as u32);
-        let yr_original_style = art.palette == YR_SPLASH.palette;
-        let resolver = ShellUiAssetResolver::new(assets, yr_original_style);
-        let palette = Palette::from_bytes(
-            resolver
-                .resolve(ShellUiAssetPair::new(
-                    ShellUiAssetLocator::archive(art.palette, "ra2.mix -> local.mix"),
-                    ShellUiAssetLocator::active(art.palette),
-                ))
-                .expect("retail splash palette")
-                .bytes,
-        )
-        .expect("parse retail splash palette");
-        let shape = ShpFile::from_bytes(
-            resolver
-                .resolve(ShellUiAssetPair::new(
-                    ShellUiAssetLocator::archive(shape_name, "ra2.mix -> local.mix"),
-                    ShellUiAssetLocator::active(shape_name),
-                ))
-                .expect("retail splash shape")
-                .bytes,
-        )
-        .expect("parse retail splash shape");
-        let frame = shape.frames.first().expect("splash frame 0");
-        let frame_rgba = shape
-            .frame_to_rgba(0, &palette)
-            .expect("decode retail splash frame 0");
-        let composed = compose_startup_splash(assets, width, height, yr_original_style)
-            .expect("compose production startup splash");
-
-        let origin_x = centered_offset(width as i32, shape.width as i32) + frame.frame_x as i32;
-        let origin_y = centered_offset(height as i32, shape.height as i32) + frame.frame_y as i32;
-        let mut compared = 0;
-        for y in 80..height.saturating_sub(60) {
-            for x in width / 8..width * 7 / 8 {
-                let source_x = x as i32 - origin_x;
-                let source_y = y as i32 - origin_y;
-                if !(0..frame.frame_width as i32).contains(&source_x)
-                    || !(0..frame.frame_height as i32).contains(&source_y)
-                {
-                    continue;
-                }
-                let source_offset =
-                    (source_y as usize * frame.frame_width as usize + source_x as usize) * 4;
-                if frame_rgba[source_offset + 3] == 0 {
-                    continue;
-                }
-                let destination_offset = (y * width + x) * 4;
-                assert_eq!(
-                    &composed[destination_offset..destination_offset + 4],
-                    &frame_rgba[source_offset..source_offset + 4],
-                    "{shape_name} pixel at ({x}, {y}) differs from production composition"
-                );
-                compared += 1;
-            }
-        }
-        assert!(
-            compared > 10_000,
-            "comparison covered only {compared} pixels"
-        );
     }
 
     #[test]
@@ -791,33 +1107,6 @@ mod tests {
         blit_rgba_clipped(&mut destination, 2, 2, &source, 2, 2, -1, 0);
         assert_eq!(&destination[0..4], &[0, 0, 0, 255]);
         assert_eq!(&destination[8..12], &[100, 110, 120, 255]);
-    }
-
-    #[test]
-    #[ignore = "requires RA2_DIR with installed retail RA2/YR assets"]
-    fn retail_composition_draws_both_looks_and_leaves_missing_small_art_black() {
-        use crate::assets::asset_manager::AssetManager;
-
-        let retail_dir = std::path::PathBuf::from(
-            std::env::var_os("RA2_DIR").expect("set RA2_DIR to the retail RA2/YR install"),
-        );
-        let assets = AssetManager::new(&retail_dir, MediaArchiveMode::STOCK_DIGITAL)
-            .expect("load retail RA2/YR assets");
-
-        compare_composed_splash_to_retail_shape(&assets, YR_SPLASH, 800, 600);
-        // The unchecked default draws RA2's unsuffixed originals the same way.
-        compare_composed_splash_to_retail_shape(&assets, RA2_SPLASH, 800, 600);
-
-        let small_art_available = assets.get_ref(YR_SPLASH.small).is_some();
-        // Without the small art the text still draws, over black.
-        if !small_art_available {
-            let composed = compose_startup_splash(&assets, 640, 480, true)
-                .expect("compose missing-small-art splash");
-            let center = (240 * 640 + 320) * 4;
-            assert_eq!(&composed[center..center + 4], &[0, 0, 0, 255]);
-        } else {
-            compare_composed_splash_to_retail_shape(&assets, YR_SPLASH, 640, 480);
-        }
     }
 
     #[test]

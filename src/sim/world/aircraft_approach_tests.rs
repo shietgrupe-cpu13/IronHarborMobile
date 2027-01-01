@@ -1,10 +1,12 @@
 //! Full states0/3 calls, unlike the older selected-range-branch corpus.
-use super::tests::{assert_reengagement, reengagement_fixture_with_art};
+use super::tests::{check_aircraft_dispatch, reengagement_fixture_with_art};
 use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::sim::combat::{build_attacker_snapshot, fire_coord};
 use crate::sim::movement::FacingClass;
 use crate::sim::snapshot::GameSnapshot;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::sim_state_access::set_next_stable_object_id_for_test;
 use crate::util::native_x87::NativeF64Bits;
 use serde_json::{Value, json};
 
@@ -43,16 +45,20 @@ fn fixture(input: &Value) -> (Simulation, RuleSet) {
         5,
         true,
     );
-    sim.substrate.entities.insert(manager);
-    sim.set_next_stable_object_id_for_test(1000);
+    sim.substrate.entities.insert_pair(manager);
+    set_next_stable_object_id_for_test(&mut sim.substrate.next_stable_object_id, 1000);
     Simulation::initialize_airstrike(&sim.interner, &mut sim.substrate, 999, &manager_rules);
     // The oracle's target mark is Object+0x74, which IsHighFlying reads.
     let marked = input["target_marked"].as_bool().unwrap_or(true);
-    let target = sim.substrate.entities.get_mut(2).unwrap();
-    target.lifecycle.set_cell_marked_for_test(marked);
-    let entity = sim.substrate.entities.get_mut(1).unwrap();
+    sim.substrate
+        .entities
+        .status_mut_for_test(2)
+        .unwrap()
+        .lifecycle_mut_for_test()
+        .set_cell_marked_for_test(marked);
+    let (entity, mission) = sim.substrate.entities.get_mut_with_mission(1).unwrap();
     let state = input["state"].as_u64().unwrap_or(3) as u8;
-    entity.mission.set_handler_state(u32::from(state));
+    mission.set_handler_state(u32::from(state));
     entity.mission_leaf = crate::sim::mission::MissionLeafState::aircraft_raw_for_test(1, state);
     entity.seldom.airstrike.set_test_link(Some(999));
     entity
@@ -81,8 +87,8 @@ fn fixture(input: &Value) -> (Simulation, RuleSet) {
         facing.snap(input[key].as_u64().unwrap_or(0) as u16, 100);
         facing
     };
-    entity.body_facing = facing("primary");
     entity.barrel_facing = Some(facing("secondary"));
+    *sim.substrate.entities.body_facing_mut_for_test(1).unwrap() = facing("primary");
     (sim, rules)
 }
 
@@ -90,15 +96,21 @@ fn assert_flh(sim: &Simulation, rules: &RuleSet, row: &Value) {
     if row["flh"].is_null() {
         return;
     }
-    let entity = sim.substrate.entities.get(1).unwrap();
-    let snapshot = build_attacker_snapshot(entity, entity.attack_target.target().unwrap(), None);
+    let (entity, hot) = sim.substrate.entities.get_with_hot(1).unwrap();
+    let body_facing = hot.body_facing();
+    let target = hot.attack_target().target().unwrap();
+    let snapshot = build_attacker_snapshot(entity, body_facing, hot.mission(), target, None);
     let point = fire_coord::fire_coordinate(
-        sim,
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.terrain_objects,
+        sim.map.resolved_terrain.as_ref(),
+        sim.session.binary_frame(),
         rules,
         &fire_coord::FireSource::from(&snapshot),
         rules.object("TEST").unwrap(),
         0,
-        entity.seldom.weapon_burst.index() as u8,
+        entity.seldom.weapon_burst.index(),
         Default::default(),
     )
     .coord;
@@ -116,7 +128,8 @@ fn assert_flh(sim: &Simulation, rules: &RuleSet, row: &Value) {
 
 fn assert_facings(sim: &Simulation, row: &Value) {
     let entity = sim.substrate.entities.get(1).unwrap();
-    for (index, facing) in [entity.body_facing, entity.barrel_facing.unwrap()]
+    let body_facing = sim.substrate.entities.body_facing(1).unwrap();
+    for (index, facing) in [body_facing, entity.barrel_facing.unwrap()]
         .into_iter()
         .enumerate()
     {
@@ -144,23 +157,25 @@ fn aircraft_approach_matches_original_dispatch_and_restored_continuation() {
     assert_eq!(rows.len(), 49);
     for row in rows {
         let (mut sim, rules) = fixture(&row["input"]);
-        let saved = GameSnapshot::save(&sim, 0, 0, "aircraft approach", 0);
-        let mut restored = GameSnapshot::load(&saved).unwrap().sim;
-        restored.restore_after_snapshot_load().unwrap();
-        // Snapshot-envelope seed policy is separate from persisted mission inputs.
-        restored.scenario_rng = sim.scenario_rng.clone();
-        assert_eq!(sim.state_hash(), restored.state_hash());
-        for world in [&mut sim, &mut restored] {
+        check_aircraft_dispatch(&mut sim, &row, |world| {
             // GetFLH reads the headings before this visit changes SecondaryFacing.
             assert_flh(world, &rules, &row);
-            crate::sim::aircraft::tick_aircraft_missions(world, &rules);
+            crate::sim::aircraft::dispatch_mission(
+                world,
+                1,
+                &rules,
+                &mut crate::sim::world::ObjectAiCtx::default(),
+            );
             assert_facings(world, &row);
             let hash = world.state_hash();
-            crate::sim::aircraft::tick_aircraft_missions(world, &rules);
+            crate::sim::aircraft::dispatch_mission(
+                world,
+                1,
+                &rules,
+                &mut crate::sim::world::ObjectAiCtx::default(),
+            );
             assert_eq!(world.state_hash(), hash, "same-frame dispatch must wait");
-            assert_reengagement(world, &row);
-        }
-        assert_eq!(sim.state_hash(), restored.state_hash());
+        });
     }
 }
 
@@ -176,10 +191,18 @@ fn aircraft_initial_attack_reaches_live_search_on_the_next_due_visit() {
     input["target_marked"] = json!(false); // same supplied Foot membership as search corpus
     let (mut sim, rules) = fixture(&input);
     let rng = sim.scenario_rng.logical_state();
-    crate::sim::aircraft::tick_aircraft_missions(&mut sim, &rules);
-    let entity = sim.substrate.entities.get(1).unwrap();
-    assert_eq!(crate::sim::aircraft::attack_state(entity), Some(1));
-    assert_eq!(entity.mission.dispatch_timer().delay(), 1);
+    crate::sim::aircraft::dispatch_mission(
+        &mut sim,
+        1,
+        &rules,
+        &mut crate::sim::world::ObjectAiCtx::default(),
+    );
+    let (entity, hot) = sim.substrate.entities.get_with_hot(1).unwrap();
+    assert_eq!(
+        crate::sim::aircraft::attack_state(entity, hot.mission()),
+        Some(1)
+    );
+    assert_eq!(hot.mission().dispatch_timer().delay(), 1);
     assert!(entity.navigation.nav_com().is_none());
     assert_eq!(sim.scenario_rng.logical_state(), rng);
     let saved = GameSnapshot::save(&sim, 0, 0, "initial attack before search", 0);
@@ -188,15 +211,28 @@ fn aircraft_initial_attack_reaches_live_search_on_the_next_due_visit() {
     restored.scenario_rng = sim.scenario_rng.clone();
     for world in [&mut sim, &mut restored] {
         let before = world.state_hash();
-        crate::sim::aircraft::tick_aircraft_missions(world, &rules);
+        crate::sim::aircraft::dispatch_mission(
+            world,
+            1,
+            &rules,
+            &mut crate::sim::world::ObjectAiCtx::default(),
+        );
         assert_eq!(world.state_hash(), before);
         world.session.set_binary_frame_for_test(101);
-        crate::sim::aircraft::tick_aircraft_missions(world, &rules);
-        let entity = world.substrate.entities.get(1).unwrap();
-        assert_eq!(crate::sim::aircraft::attack_state(entity), Some(3));
-        assert_eq!(entity.mission.dispatch_timer().start_frame(), 101);
+        crate::sim::aircraft::dispatch_mission(
+            world,
+            1,
+            &rules,
+            &mut crate::sim::world::ObjectAiCtx::default(),
+        );
+        let (entity, hot) = world.substrate.entities.get_with_hot(1).unwrap();
         assert_eq!(
-            i64::from(entity.mission.dispatch_timer().delay()),
+            crate::sim::aircraft::attack_state(entity, hot.mission()),
+            Some(3)
+        );
+        assert_eq!(hot.mission().dispatch_timer().start_frame(), 101);
+        assert_eq!(
+            i64::from(hot.mission().dispatch_timer().delay()),
             row["delay"].as_i64().unwrap()
         );
         let Some(NavTargetRef::Cell { rx, ry }) = entity.navigation.nav_com() else {

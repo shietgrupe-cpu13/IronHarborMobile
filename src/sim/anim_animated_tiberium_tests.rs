@@ -2,12 +2,14 @@ use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::rules::native_processing::RulesLayerStack;
 use crate::rules::retail_ini_fixture::{art_registry, retail_assets, retail_rules_and_art};
+use crate::sim::anim_class::lifecycle::set_anim_owner_object;
 use crate::sim::overlay_grid::OverlayGrid;
 
 /// AnimAI4243BC..424427 checks the shifted virtual coordinate after the
 /// first-AI/delay gates, sets inactive on a mismatch, and still runs this
 /// visit's frame work. The next visit retires it through ordinary UnInit.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn animated_tiberium_checks_live_cell_identity_after_delay_without_cutting_the_visit() {
     let Some((mut root, mut art)) = retail_rules_and_art() else {
         return;
@@ -56,7 +58,7 @@ fn animated_tiberium_checks_live_cell_identity_after_delay_without_cutting_the_v
                 delay: 1,
                 ..AnimClassSpawnDescriptor::new(type_name, 1, 17, SimFixed::ZERO, SimFixed::ZERO, 0)
             },
-            // After -384, X is -1: Map565730 truncates it to cell0, not-1.
+            // Subtracting 384 puts X at -1, which truncates to cell zero.
             AnimWorldCoord {
                 x: 383,
                 y: 16 * 256 + 384,
@@ -64,7 +66,15 @@ fn animated_tiberium_checks_live_cell_identity_after_delay_without_cutting_the_v
             },
         )
         .unwrap();
-    assert!(sim.set_anim_owner_object(id, Some(owner), &rules));
+    assert!(set_anim_owner_object(
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.terrain_objects,
+        sim.map.resolved_terrain.as_ref(),
+        id,
+        Some(owner),
+        &rules
+    ));
     assert!(
         sim.anim(id).unwrap().world_coord.x < 0,
         "stored and virtual coordinates differ"
@@ -218,7 +228,7 @@ fn inactive_tiberium_anim_lands_before_retirement_without_an_ordinary_trailer() 
     assert!(sim.anims().any(|(_, anim)| {
         sim.interner.resolve(anim.type_id()) == "BOOM"
             && anim.world_coord() == landed
-            && anim.in_logic_vector()
+            && sim.in_logic_vector(anim.stable_id())
     }));
     assert!(
         sim.anims()
@@ -226,6 +236,6 @@ fn inactive_tiberium_anim_lands_before_retirement_without_an_ordinary_trailer() 
     );
     for id in [chunk, marker] {
         assert!(sim.substrate.pending_delete.contains_object(&id));
-        assert!(!sim.anim(id).unwrap().in_logic_vector());
+        assert!(sim.anim(id).is_some() && !sim.in_logic_vector(id));
     }
 }

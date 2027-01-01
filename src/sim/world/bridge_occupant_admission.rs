@@ -6,12 +6,12 @@ pub(super) fn impassable(
     object: CellObjectMember,
     cell: Cell,
 ) -> Result<bool, String> {
-    crate::sim::world::object_entry::classify_object(
-        live.sim,
-        live.rules,
-        object,
-        cell,
-        crate::sim::movement::infantry_entry::InfantryEntryArgs::REPAIR,
-    )
-    .map(|code| code == 7)
+    live.sim
+        .entry_reads(live.rules)
+        .classify_object(
+            object,
+            cell,
+            crate::sim::movement::infantry_entry::InfantryEntryArgs::REPAIR,
+        )
+        .map(|code| code == 7)
 }

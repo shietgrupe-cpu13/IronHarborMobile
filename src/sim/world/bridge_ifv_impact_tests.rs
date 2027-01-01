@@ -14,6 +14,8 @@ use crate::sim::projectile::{
     ProjectilePayload, ProjectileSpawn, ProjectileTarget, ProjectileTrajectory, ProjectileVelocity,
     ProjectileVisualState, TargetExpiryPolicy,
 };
+use crate::sim::world::sim_construction::resolve_rule_animation_lists;
+use crate::sim::world::sim_object_admission::admit_projectile;
 
 fn translated_stock() -> Value {
     let mut input: Value = serde_json::from_str(crate::test_fixture::text(
@@ -80,11 +82,11 @@ fn retail_rules(native: &Value) -> Option<(RuleSet, OverlayTypeRegistry)> {
         .iter()
         .enumerate()
     {
-        assert_eq!(overlays.name(index as u8), name.as_str());
+        assert_eq!(overlays.name(index as u16), name.as_str());
     }
     for layer in initial["overlay_types"]["read_layers"].as_array().unwrap() {
         let flags = overlays
-            .flags(layer["index"].as_u64().unwrap() as u8)
+            .flags(layer["index"].as_u64().unwrap() as u16)
             .unwrap();
         assert_eq!(json!(flags.wall), layer["wall"]);
         assert_eq!(json!(flags.land.as_index()), layer["land"]);
@@ -143,6 +145,7 @@ fn assert_cells(world: &Simulation, rows: &Value, label: &str) {
     }
 }
 
+#[cfg(tests_sim_world_a_b)]
 #[test]
 fn native_ifv_bridge_impact_orders_live_selection_debris_ids_and_rng() {
     let native: Value = serde_json::from_str(crate::test_fixture::text(
@@ -156,9 +159,14 @@ fn native_ifv_bridge_impact_orders_live_selection_debris_ids_and_rng() {
     for row in native["rows"].as_array().unwrap() {
         let name = row["name"].as_str().unwrap();
         let mut world = stock_world(&rules, &stock);
-        world.resolve_rule_animation_lists(&rules);
-        world.bridge_state = Some(BridgeRuntimeState::from_resolved_terrain_with_map_size(
-            world.resolved_terrain.as_ref().unwrap(),
+        resolve_rule_animation_lists(
+            &mut world.interner,
+            &mut world.bridge_explosions,
+            &mut world.metallic_debris,
+            &rules,
+        );
+        world.map.bridge_state = Some(BridgeRuntimeState::from_resolved_terrain_with_map_size(
+            world.map.resolved_terrain.as_ref().unwrap(),
             true,
             rules.bridge_rules.strength,
             serde_json::from_value(stock["size"].clone()).unwrap(),
@@ -166,13 +174,14 @@ fn native_ifv_bridge_impact_orders_live_selection_debris_ids_and_rng() {
         if name == "collapsed" {
             // Same original HighBridgeBody576BA0 priming boundary as native:
             // 9 -> 15, without a preceding AreaDamage admission or effect.
-            let result = super::super::super::run_state_machine(
-                &mut world,
-                &rules,
-                (10, 20),
-                Family::High,
-                &mut crate::sim::world::FrameEffects::default(),
-            );
+            let result = crate::sim::world::bridge_orchestrator::BridgeDamageDrivers {
+                sim: &mut world,
+                rules: &rules,
+                collapsed: false,
+                frame_effects: crate::sim::world::FrameEffects::default(),
+            }
+            .publication()
+            .run_state_machine((10, 20), Family::High);
             let body: Value = serde_json::from_str(crate::test_fixture::text(
                 "tools/spatial_oracle/bridge_rim_body.json",
             ))
@@ -228,7 +237,14 @@ fn native_ifv_bridge_impact_orders_live_selection_debris_ids_and_rng() {
         let stable_id = world.substrate.allocate_stable_id();
         // Only retained location/OnBridge and payload are read by this handoff.
         // Motion fields below are inert: this test never calls Bullet AI.
-        world.admit_projectile(
+        admit_projectile(
+            &mut world.substrate,
+            &mut world.lifecycle_outputs,
+            &mut world.lifecycle_test_events,
+            &mut world.projectiles,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            world.session.binary_frame(),
             stable_id,
             ProjectileSpawn {
                 native_unique_id: row["launch"]["unique_id"].as_i64().unwrap() as i32,
@@ -267,8 +283,10 @@ fn native_ifv_bridge_impact_orders_live_selection_debris_ids_and_rng() {
             &rules,
             Some(&overlays),
         );
+        // The area damage's bridge hit collapses the span synchronously and
+        // records the bridge change for the tick result.
         assert_eq!(
-            receipt.effects.bridge_state_changed,
+            world.navigation_requests.bridges,
             name == "collapsed",
             "{name}"
         );

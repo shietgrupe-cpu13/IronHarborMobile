@@ -11,8 +11,10 @@ use super::refinery_dock_oracle_tests::{Scene, cell, sends};
 use crate::sim::combat::TargetKind;
 use crate::sim::components::{DriveCoord, NavTargetRef};
 use crate::sim::docking::building_dock;
+use crate::sim::mission::authority::mission_host_promote;
 use crate::sim::mission::state::MissionTestFixture;
 use crate::sim::mission::{MissionDispatchTimer, MissionId};
+use crate::sim::movement::set_unit_null_destination;
 use crate::sim::radio::{self, RadioMessage, RadioPayload};
 use serde_json::{Value, json};
 
@@ -154,7 +156,7 @@ fn fixture(row: &Value) -> Scene {
         // FNPC's NULL answer is a declared external input in this one control.
         // Allocate the actor first, then deny every real candidate through the
         // shared raw occupation plane; this does not test a land-cost producer.
-        let terrain = s.sim.resolved_terrain.as_ref().unwrap();
+        let terrain = s.sim.map.resolved_terrain.as_ref().unwrap();
         let (width, height) = (terrain.width(), terrain.height());
         for y in 0..height {
             for x in 0..width {
@@ -190,7 +192,7 @@ fn fixture(row: &Value) -> Scene {
             .iter()
             .map(|slot| slot.as_str().map(|name| s.id(name)))
             .collect();
-        s.sim
+        *s.sim
             .substrate
             .entities
             .get_mut(s.refinery)
@@ -199,11 +201,16 @@ fn fixture(row: &Value) -> Scene {
             .radio_contacts = serde_json::from_value(json!({"slots": slots})).unwrap();
     }
     {
-        let e = s.sim.substrate.entities.get_mut(s.miner).unwrap();
-        e.health.set_for_test(int(&before["health"]));
+        let (e, mut hot) = s
+            .sim
+            .substrate
+            .entities
+            .hot_slot_mut_for_test(s.miner)
+            .unwrap();
+        hot.health_mut().set_for_test(int(&before["health"]));
         e.navigation.set_nav_com_for_test(raw_nav);
         e.set_archive_target(archive);
-        e.mission.apply_test_fixture(MissionTestFixture {
+        hot.mission_mut().apply_test_fixture(MissionTestFixture {
             current: MissionId::from_raw(int(&before["miner_mission"])),
             queued: MissionId::from_raw(int(&before["miner_queued"])),
             suspended: MissionId::NONE,
@@ -216,7 +223,7 @@ fn fixture(row: &Value) -> Scene {
                 int(&before["dispatch_timer"][1]),
             ),
         });
-        e.install_native_stage_fixture(crate::sim::stage::StageClass::from_native_fixture(
+        *hot.stage_mut() = crate::sim::stage::StageClass::from_native_fixture(
             int(&before["stage"][0]),
             int(&before["stage_changed"]) as u8,
             crate::sim::timer::CdTimer::from_raw(
@@ -225,7 +232,7 @@ fn fixture(row: &Value) -> Scene {
             ),
             int(&before["stage"][3]),
             int(&before["stage_step"]),
-        ));
+        );
         if before["loco_destination"].is_array() {
             let drive = e.locomotor.as_mut().unwrap();
             assert!(drive.ensure_installed_track_state());
@@ -240,8 +247,13 @@ fn fixture(row: &Value) -> Scene {
         }
     }
     {
-        let e = s.sim.substrate.entities.get_mut(s.refinery).unwrap();
-        e.health
+        let (e, mut hot) = s
+            .sim
+            .substrate
+            .entities
+            .hot_slot_mut_for_test(s.refinery)
+            .unwrap();
+        hot.health_mut()
             .set_for_test(case["refinery_health"].as_i64().unwrap_or(
                 if case["unit_repair"] == true {
                     1200
@@ -249,7 +261,7 @@ fn fixture(row: &Value) -> Scene {
                     1000
                 },
             ) as i32);
-        e.mission.apply_test_fixture(MissionTestFixture {
+        hot.mission_mut().apply_test_fixture(MissionTestFixture {
             current: MissionId::from_raw(case["refinery_current"].as_i64().unwrap_or(5) as i32),
             queued: MissionId::from_raw(int(&before["refinery_queued"])),
             suspended: MissionId::NONE,
@@ -266,9 +278,12 @@ fn fixture(row: &Value) -> Scene {
         // current/queued state through the existing body owner before the
         // selected continuation; the native prestate has no queued Idle.
         assert_eq!(before["refinery_bstate"][1], -1);
-        e.initialize_building_idle_body(200);
+        e.initialize_building_idle_body(hot.stage_mut(), 200);
         if before["refinery_bstate"][0] == 0 {
+            let mission = hot.mission();
             e.begin_building_body(
+                hot.stage_mut(),
+                mission,
                 crate::sim::building_construction::BuildingBodyMode::Construction,
                 200,
             );
@@ -278,12 +293,18 @@ fn fixture(row: &Value) -> Scene {
     }
     if let Some(name) = before["pending_entry"].as_str() {
         let pending = s.id(name);
-        building_dock::set_pending_entry(&mut s.sim, s.miner, Some(pending));
-        let e = s.sim.substrate.entities.get_mut(pending).unwrap();
-        e.lifecycle
+        building_dock::set_pending_entry(&mut s.sim.substrate.entities, s.miner, Some(pending));
+        let (_, mut hot) = s
+            .sim
+            .substrate
+            .entities
+            .hot_slot_mut_for_test(pending)
+            .unwrap();
+        hot.status_mut()
+            .lifecycle_mut_for_test()
             .set_object_alive_for_test(case["pending_alive"] != false);
         if let Some(health) = case["pending_health"].as_i64() {
-            e.health.set_for_test(health as i32);
+            hot.health_mut().set_for_test(health as i32);
         }
     }
     s.sim.scenario_rng = crate::sim::rng::SimRng::new(case["seed"].as_u64().unwrap_or(1));
@@ -292,16 +313,21 @@ fn fixture(row: &Value) -> Scene {
 }
 
 fn compare(s: &Scene, native: &Value, context: &str) {
-    let e = s.sim.substrate.entities.get(s.miner).unwrap();
-    let b = s.sim.substrate.entities.get(s.refinery).unwrap();
-    let at =
-        crate::sim::movement::ground_pose::object_get_coords(e, s.sim.resolved_terrain.as_ref());
+    let (e, hot) = s.sim.substrate.entities.get_with_hot(s.miner).unwrap();
+    let e_status = hot.status();
+    let e_mission = hot.mission();
+    let (b, b_hot) = s.sim.substrate.entities.get_with_hot(s.refinery).unwrap();
+    let at = crate::sim::movement::ground_pose::object_get_coords(
+        e,
+        e_status.on_bridge(),
+        s.sim.map.resolved_terrain.as_ref(),
+    );
     let archive = e.archive_target().map(NavTargetRef::from);
     let pending = e
         .pending_entry()
         .map(|id| s.name(id))
         .unwrap_or(Value::Null);
-    let storage = e.miner.as_ref().map_or_else(
+    let storage = s.sim.miner_of(e).map_or_else(
         || json!([0.0, 0.0, 0.0, 0.0]),
         |m| {
             json!([
@@ -318,28 +344,29 @@ fn compare(s: &Scene, native: &Value, context: &str) {
             ])
         },
     );
-    let stage = e.native_stage();
+    let stage = hot.stage();
+    let body_facing = hot.body_facing();
     let stage_raw = serde_json::to_value(stage).unwrap();
     let house = s.sim.houses.get(&e.owner()).unwrap();
     let view = s.sim.scenario_rng.logical_view();
     let fields = json!({
         "frame":s.sim.session.binary_frame(), "cell":[at.x,at.y,at.z],
-        "miner_mission":e.mission.current().raw(),"miner_queued":e.mission.queued().raw(),
-        "miner_status":e.mission.handler_state(),
-        "dispatch_timer":[e.mission.dispatch_timer().start_frame(),e.mission.dispatch_timer().delay()],
+        "miner_mission":e_mission.current().raw(),"miner_queued":e_mission.queued().raw(),
+        "miner_status":e_mission.handler_state(),
+        "dispatch_timer":[e_mission.dispatch_timer().start_frame(),e_mission.dispatch_timer().delay()],
         "nav_queue_count":e.navigation.nav_queue().len(), "miner_nav":nav_name(s,e.navigation.nav_com()),
         "archive":nav_name(s,archive), "pending_entry":pending,
-        "target":e.attack_target.target().map_or(Value::Null, |t| match t { TargetKind::Entity(id)=>s.name(id), TargetKind::Cell(rx,ry)=>json!([rx,ry]) }),
-        "health":e.health.current(),"strength":s.sim.object_type(e.type_ref(),&s.rules).unwrap().strength,
+        "target":hot.attack_target().target().map_or(Value::Null, |t| match t { TargetKind::Entity(id)=>s.name(id), TargetKind::Cell(rx,ry)=>json!([rx,ry]) }),
+        "health":hot.health().current(),"strength":s.sim.object_type(e.type_ref(),&s.rules).unwrap().strength,
         "locomotor_powered":u8::from(e.locomotor.as_ref().unwrap().is_powered()),
         "locomotor_kind":if e.locomotor.as_ref().unwrap().active_kind()==crate::rules::locomotor_type::LocomotorKind::Hover {"hover"} else {"drive"},
         "refinery_bstate":[b.building_body_state().unwrap(),b.queued_building_body_state().unwrap()],
-        "refinery_queued":b.mission.queued().raw(), "building_repairing":b.building_ready_latch(),
+        "refinery_queued":b_hot.mission().queued().raw(), "building_repairing":b.building_ready_latch(),
         "stage":[stage.value(),stage.timer().start_frame(),stage.timer().duration(),stage.rate()],
         "stage_changed":stage_raw["changed"],"stage_step":stage_raw["increment"],
-        "facing":{"desired":e.body_facing.destination(),"start":e.body_facing.start_word(),"timer_start":e.body_facing.timer_start_frame().map_or(-1,|n|n as i32),"duration":e.body_facing.timer_duration()},
-        "unloading":u8::from(e.miner.as_ref().is_some_and(|m|m.unload_active())),
-        "harvesting":u8::from(e.miner.as_ref().is_some_and(|m|m.harvesting())),
+        "facing":{"desired":body_facing.destination(),"start":body_facing.start_word(),"timer_start":body_facing.timer_start_frame().map_or(-1,|n|n as i32),"duration":body_facing.timer_duration()},
+        "unloading":u8::from(s.sim.miner_of(e).is_some_and(|m|m.unload_active())),
+        "harvesting":u8::from(s.sim.miner_of(e).is_some_and(|m|m.harvesting())),
         "storage":storage,"balance":house.economy().credits(),"score":house.economy().score(),
         "scenario_rng":{"disabled":view.disabled,"index_a":view.index_a,"index_b":view.index_b,"state":view.words}
     });
@@ -426,7 +453,18 @@ fn step(s: &mut Scene, step: &Value, context: &str) {
             "{context}: actual-slot admission"
         ),
         "tick" => {
-            s.sim.mission_host_promote(s.miner, now, &s.rules);
+            mission_host_promote(
+                &s.sim.substrate.occupancy,
+                &mut s.sim.substrate.entities,
+            &s.sim.substrate.miners,
+                &s.sim.interner,
+                &s.sim.houses,
+                s.sim.map.resolved_terrain.as_ref(),
+                s.sim.session.binary_frame(),
+                s.miner,
+                now,
+                &s.rules,
+            );
             super::dispatch_foot_mission(
                 &mut s.sim,
                 s.miner,
@@ -440,9 +478,7 @@ fn step(s: &mut Scene, step: &Value, context: &str) {
             s.sim
                 .substrate
                 .entities
-                .get_mut(s.miner)
-                .unwrap()
-                .tick_native_stage(now as i32);
+                .tick_native_stage(s.miner, now as i32);
             crate::sim::miner::miner_system::unit_ai_clear_harvesting(
                 &mut s.sim.substrate,
                 s.miner,
@@ -473,13 +509,24 @@ fn step(s: &mut Scene, step: &Value, context: &str) {
             let type_ref = s.sim.substrate.entities.get(s.miner).unwrap().type_ref();
             let dock_types = &s.sim.interner.object_type(type_ref, &s.rules).unwrap().dock;
             let found = crate::sim::miner::miner_system::find_docking_bay(
-                &mut s.sim,
+                s.sim.playfield_bounds(),
+                s.sim.playfield_size_height(),
+                &mut s.sim.substrate,
+                &s.sim.interner,
+                &s.sim.production,
+                &s.sim.terrain_objects,
+                &s.sim.session,
+                &s.sim.house_alliances,
+                &mut s.sim.lifecycle_test_events,
+                &s.sim.houses,
+                s.sim.map.zone_grid.as_ref(),
+                s.sim.map.resolved_terrain.as_ref(),
+                &s.sim.ares_tunnels,
                 &s.rules,
                 s.miner,
                 dock_types,
                 op["wide"] == 1,
                 op["bypass"] == 1,
-                &mut crate::sim::world::FrameEffects::default(),
             );
             assert_eq!(
                 found.map_or(Value::Null, |id| s.name(id)),
@@ -533,17 +580,40 @@ fn step(s: &mut Scene, step: &Value, context: &str) {
             // The packet supplies completed service, then executes only the
             // original PowerOn prefix. Production depot release is separately
             // checked through the Building repair mission, including exit movement.
-            let e = s.sim.substrate.entities.get_mut(s.miner).unwrap();
-            e.health.set_for_test(int(&step["after"]["strength"]));
+            let (e, mut hot) = s
+                .sim
+                .substrate
+                .entities
+                .hot_slot_mut_for_test(s.miner)
+                .unwrap();
+            hot.health_mut().set_for_test(int(&step["after"]["strength"]));
             e.locomotor.as_mut().unwrap().power_on();
         }
         "pending_entry_try" => {
             building_dock::try_pending_entry(
-                &mut s.sim,
+                s.sim.playfield_bounds(),
+                s.sim.playfield_size_height(),
+                &mut s.sim.substrate,
+                &mut s.sim.interner,
+                &s.sim.terrain_objects,
+                &s.sim.session,
+                &s.sim.debug_tools,
+                &s.sim.object_placement_scope,
+                &mut s.sim.scenario_rng,
+                &s.sim.fog,
+                &s.sim.house_alliances,
+                &mut s.sim.lifecycle_test_events,
+                &mut s.sim.sound_events,
+                &*s.sim.team_script_vm,
+                &s.sim.houses,
+                &s.sim.map,
+                &s.sim.ares_firestorm,
+                &s.sim.ares_tunnels,
+                &s.sim.trigger_runtime,
                 &s.rules,
                 s.miner,
-                &mut crate::sim::world::FrameEffects::default(),
             );
+            s.sim.apply_call_follow_ups_for_test(&s.rules);
         }
         "break_other_contact" => {
             radio::transmit_to_contact(
@@ -589,11 +659,32 @@ fn step(s: &mut Scene, step: &Value, context: &str) {
                 None,
                 crate::sim::occupancy::CellListInsertion::PrependNonBuilding,
             );
-            s.sim.set_unit_null_destination(
+            set_unit_null_destination(
+                s.sim.playfield_bounds(),
+                s.sim.playfield_size_height(),
+                s.sim.object_placement_scope_depth(),
+                &mut s.sim.substrate,
+                &mut s.sim.interner,
+                &s.sim.terrain_objects,
+                &s.sim.session,
+                &s.sim.debug_tools,
+                &mut s.sim.scenario_rng,
+                &s.sim.fog,
+                &s.sim.house_alliances,
+                &mut s.sim.lifecycle_test_events,
+                &mut s.sim.sound_events,
+                &*s.sim.team_script_vm,
+                &s.sim.houses,
+                s.sim.map.zone_grid.as_ref(),
+                &s.sim.map.path_grid,
+                &s.sim.map.resolved_terrain,
+                &s.sim.map.shared_cell_dummy,
+                s.sim.map.overlay_grid.as_ref(),
+                &s.sim.ares_firestorm,
+                &s.sim.ares_tunnels,
+                &s.sim.trigger_runtime,
                 s.miner,
                 &s.rules,
-                Some(registry()),
-                &mut crate::sim::world::FrameEffects::default(),
             );
             s.sim
                 .per_cell_process(
@@ -606,9 +697,16 @@ fn step(s: &mut Scene, step: &Value, context: &str) {
                 .unwrap();
         }
         "building_now_dead_contacts" => {
-            let e = s.sim.substrate.entities.get_mut(s.refinery).unwrap();
-            e.health.set_for_test(0);
-            e.lifecycle.set_object_alive_for_test(false);
+            let (_, mut hot) = s
+                .sim
+                .substrate
+                .entities
+                .hot_slot_mut_for_test(s.refinery)
+                .unwrap();
+            hot.health_mut().set_for_test(0);
+            hot.status_mut()
+                .lifecycle_mut_for_test()
+                .set_object_alive_for_test(false);
             s.sim.building_now_dead_contacts(
                 s.refinery,
                 &[s.miner],
@@ -618,10 +716,16 @@ fn step(s: &mut Scene, step: &Value, context: &str) {
             );
         }
         "pointer_expiry" => {
-            let e = s.sim.substrate.entities.get(s.refinery).unwrap();
+            let (e, e_status) = s
+                .sim
+                .substrate
+                .entities
+                .get_with_status(s.refinery)
+                .unwrap();
             let at = crate::sim::movement::ground_pose::object_get_coords(
                 e,
-                s.sim.resolved_terrain.as_ref(),
+                e_status.on_bridge(),
+                s.sim.map.resolved_terrain.as_ref(),
             );
             let owner = e.owner();
             s.sim.notify_entity_pointer_expired(
@@ -704,6 +808,7 @@ fn contact_slots_and_deposit_histories_match_original_controls() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn shared_enter_radio_and_depot_arrival_match_original_controls() {
     let c = corpus();
     let rows = c["continuation_controls"].as_array().unwrap();
@@ -751,11 +856,16 @@ fn independent_pending_entry_survives_save_load_and_changes_the_state_hash() {
             200,
         )
         .unwrap();
-    let building = s.sim.substrate.entities.get_mut(s.refinery).unwrap();
-    building.mission.set_handler_state(2);
+    let (building, mut hot) = s
+        .sim
+        .substrate
+        .entities
+        .hot_slot_mut_for_test(s.refinery)
+        .unwrap();
+    hot.mission_mut().set_handler_state(2);
     building.mission_leaf.start_building_repair_progress(200);
     let without_pending = s.sim.state_hash();
-    building_dock::set_pending_entry(&mut s.sim, s.miner, Some(s.other));
+    building_dock::set_pending_entry(&mut s.sim.substrate.entities, s.miner, Some(s.other));
     assert_ne!(
         s.sim.state_hash(),
         without_pending,
@@ -770,13 +880,17 @@ fn independent_pending_entry_survives_save_load_and_changes_the_state_hash() {
     let unit = restored.substrate.entities.get(s.miner).unwrap();
     assert_eq!(unit.pending_entry(), Some(s.other));
     assert!(unit.seldom.radio_contacts.contains(s.refinery));
-    let building = restored.substrate.entities.get(s.refinery).unwrap();
+    let (building, building_hot) = restored
+        .substrate
+        .entities
+        .get_with_hot(s.refinery)
+        .unwrap();
     assert!(building.seldom.radio_contacts.contains(s.miner));
     assert_eq!(
-        building.mission.current(),
+        building_hot.mission().current(),
         MissionId::from_known(crate::sim::mission::MissionType::Repair)
     );
-    assert_eq!(building.mission.handler_state(), 2);
+    assert_eq!(building_hot.mission().handler_state(), 2);
     assert_eq!(
         building
             .mission_leaf

@@ -77,14 +77,14 @@ pub const PUMP_PERIOD_MS: u64 = 0x21;
 /// One process AudioSystem406F70 cadence for Sound, Vox and Theme. Device
 /// callbacks are independent; this clock gates only the main-thread service.
 #[derive(Default)]
-pub(crate) struct AudioServiceClock {
+pub struct AudioServiceClock {
     /// Native process global87E760/764 starts at zero;406FD5 writes both
     /// halves only after an admitted service.
     last_ms: u64,
 }
 
 impl AudioServiceClock {
-    pub(crate) fn admit(&mut self, now_ms: u64) -> bool {
+    pub fn admit(&mut self, now_ms: u64) -> bool {
         //406FA6..406FB5 subtract both timestamp halves before the >33 gate.
         if now_ms.wrapping_sub(self.last_ms) <= PUMP_PERIOD_MS {
             return false;
@@ -96,6 +96,10 @@ impl AudioServiceClock {
 
 /// Priority rows in `g_PriorityVolumeBuckets @ 0x0087DE38` (row stride 0x78).
 pub const PRIORITY_ROWS: usize = 7;
+
+/// The rank of a far-off rumble ([`SoundArbiter::rank_at`]): below even
+/// `Priority=lowest`, as an equal rank would win a full channel.
+const BACKGROUND_PRIORITY: i32 = -1;
 
 /// Volume buckets per priority row (bucket stride 0x0C).
 pub const VOLUME_BUCKETS: usize = 10;
@@ -155,7 +159,7 @@ pub const fn delay_below_floor(delay_ms: i32) -> bool {
 /// none), whether it held a next buffer back for after that gap (`+0x148`),
 /// and SelectNextSample's remaining queue (`+0x268`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PlayoutEnd {
+pub struct PlayoutEnd {
     pub gap_ms: u32,
     pub next: bool,
     pub queue_count: i32,
@@ -308,7 +312,7 @@ pub struct EventId(pub u32);
 
 /// A delayed output belongs to this allocation, never to a reused pool slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EventToken {
+pub struct EventToken {
     pub event: EventId,
     pub serial: u32,
 }
@@ -432,12 +436,15 @@ pub enum ArbiterAction {
     Start {
         event: EventId,
         volume_linear: i32,
+        /// The volume it is compared by ([`SoundArbiter::rank_at`]).
+        ranked_linear: i32,
         pan: i32,
     },
     /// Live gain update while playing (the `VolumeInterp` glide).
     Gain {
         event: EventId,
         volume_linear: i32,
+        ranked_linear: i32,
         pan: i32,
     },
     /// Released state3 stops its current buffer and selects decay4058E5.
@@ -511,9 +518,25 @@ struct EventRec {
     suspend_depth: i32,
     /// The owner that holds this event's `VocHandle` (`+0x278`).
     handle_owner: Option<HandleOwner>,
+    /// VERA's own: the original's volume for a sound Distance Sound plays
+    /// louder ([`SoundArbiter::rank_at`]). 0 is a far-off rumble the original
+    /// would not play at all.
+    original: Option<i32>,
 }
 
 impl EventRec {
+    fn in_background(&self) -> bool {
+        self.original == Some(0)
+    }
+
+    /// The volume it is compared by: its own, or the original's where it
+    /// plays louder. Rumbles in the background only meet each other.
+    fn ranked_volume(&self) -> i32 {
+        self.original
+            .filter(|&original| original > 0)
+            .unwrap_or_else(|| self.volume.value())
+    }
+
     fn is_dead(&self) -> bool {
         self.flags & event_flags::DEAD != 0
     }
@@ -710,6 +733,7 @@ impl SoundArbiter {
             priority_bonus: 0,
             suspend_depth: 0,
             handle_owner: None,
+            original: None,
         });
         self.order.push(id);
         Some(id)
@@ -883,7 +907,7 @@ impl SoundArbiter {
             .is_some_and(|event| event.flags & event_flags::STARTED == 0)
     }
 
-    pub(crate) fn event_token(&self, id: EventId) -> Option<EventToken> {
+    pub fn event_token(&self, id: EventId) -> Option<EventToken> {
         self.event(id)
             .filter(|event| !event.is_dead() && event.serial != 0)
             .map(|event| EventToken {
@@ -892,24 +916,24 @@ impl SoundArbiter {
             })
     }
 
-    pub(crate) fn is_live_token(&self, token: EventToken) -> bool {
+    pub fn is_live_token(&self, token: EventToken) -> bool {
         self.event_token(token.event) == Some(token)
     }
 
     /// A dead record with serial0 remains physically occupied until Reap.
     /// A different live serial proves that this token was already reaped
     /// before slot reuse. A reused dead slot waits conservatively for Reap.
-    pub(crate) fn is_token_retired(&self, token: EventToken) -> bool {
+    pub fn is_token_retired(&self, token: EventToken) -> bool {
         self.event(token.event)
             .is_none_or(|event| event.serial != 0 && event.serial != token.serial)
     }
 
-    pub(crate) fn event_slot_occupied(&self, id: EventId) -> bool {
+    pub fn event_slot_occupied(&self, id: EventId) -> bool {
         self.event(id).is_some()
     }
 
     #[cfg(test)]
-    pub(crate) fn native_event_snapshot(&self, id: EventId) -> Option<serde_json::Value> {
+    pub fn native_event_snapshot(&self, id: EventId) -> Option<serde_json::Value> {
         // Read-only witness of this owner, not a fixture-supplied decision.
         // Native4055C0 state numbers and405A00 endpoint fields.
         let event = self.event(id)?;
@@ -929,7 +953,7 @@ impl SoundArbiter {
         }))
     }
 
-    pub(crate) fn token_has_channel(&self, token: EventToken) -> bool {
+    pub fn token_has_channel(&self, token: EventToken) -> bool {
         self.is_live_token(token)
             && self
                 .event(token.event)
@@ -937,7 +961,7 @@ impl SoundArbiter {
                 .is_some_and(|index| self.channels[index].event == Some(token.event))
     }
 
-    pub(crate) fn playout_no_replay(&self, id: EventId) -> bool {
+    pub fn playout_no_replay(&self, id: EventId) -> bool {
         self.event(id)
             .is_some_and(|event| event.flags & event_flags::NO_REPLAY != 0)
     }
@@ -977,6 +1001,57 @@ impl SoundArbiter {
         }
     }
 
+    /// With Distance Sound off, a sound it played louder ([`Self::rank_at`])
+    /// is the original's again: at the volume and pan just set for it, at once
+    /// and not in a glide.
+    pub fn restore_original(&mut self, id: EventId, now_ms: u64) {
+        let Some(event) = self.event_mut(id) else {
+            return;
+        };
+        if event.original.is_none() {
+            return;
+        }
+        for glide in [&mut event.volume, &mut event.pan] {
+            glide.set_target_immediate(glide.target_value());
+            glide.tick(now_ms);
+        }
+        self.rank_at(id, None);
+    }
+
+    /// Rank a sound that Distance Sound plays louder by the spatial volume
+    /// the original gives it, so it costs other sounds no more than it does
+    /// there. `None` ranks it by its own.
+    ///
+    /// At 0 the original would not play it. It then ranks under every other
+    /// sound ([`BACKGROUND_PRIORITY`]), comes after every other copy of itself
+    /// at `Limit=`, and stays out of the many-sounds sum: a distant rumble
+    /// takes only a channel nobody wants, and never cuts off a sound close by
+    /// or turns one down.
+    pub fn rank_at(&mut self, id: EventId, original: Option<i32>) {
+        let Some(event) = self.event(id) else {
+            return;
+        };
+        let authored = self.facts_of(event).entry_volume_linear;
+        let original = original.map(|linear| combine_linear(linear, authored));
+        let Some(event) = self.event_mut(id) else {
+            return;
+        };
+        if event.original == original {
+            return;
+        }
+        event.original = original;
+        // The channel it may hold already ranks as it now does.
+        let Some(event) = self.event(id) else {
+            return;
+        };
+        let (index, priority) = (event.channel, self.effective_priority(event));
+        if let Some(channel) = index.and_then(|index| self.channels.get_mut(index))
+            && channel.event == Some(id)
+        {
+            channel.priority = priority;
+        }
+    }
+
     /// Current glide values, as the device layer must apply them.
     #[cfg(test)]
     pub fn live_gain(&self, id: EventId) -> Option<(i32, i32)> {
@@ -1005,6 +1080,21 @@ impl SoundArbiter {
             self.reap(id);
         }
         self.handles.clear();
+    }
+
+    /// Stop and reap every live or pending sound event while retaining loopable
+    /// owner handles (with `event = None`) so surviving ambient and working
+    /// loops resume cleanly once catch-up or restore mute ends.
+    pub fn clear_events_preserving_loops(&mut self) {
+        for id in std::mem::take(&mut self.order) {
+            self.stop(id);
+            self.reap(id);
+        }
+        self.handles.retain(|_, handle| {
+            handle.event = None;
+            handle.serial = 0;
+            handle.loopable
+        });
     }
 
     fn release_channel(&mut self, id: EventId) {
@@ -1058,7 +1148,7 @@ impl SoundArbiter {
     }
 
     /// `SoundEvent::Suspend4053E0`, shared by404FD0 and coordinate751040.
-    pub(crate) fn suspend_event(&mut self, id: EventId, now_ms: u64) {
+    pub fn suspend_event(&mut self, id: EventId, now_ms: u64) {
         if let Some(event) = self.event_mut(id) {
             event.suspend(now_ms);
         }
@@ -1076,7 +1166,7 @@ impl SoundArbiter {
     }
 
     /// `SoundEvent::Resume405430`, shared by751080 and405040.
-    pub(crate) fn resume_event(&mut self, id: EventId, now_ms: u64) {
+    pub fn resume_event(&mut self, id: EventId, now_ms: u64) {
         if let Some(event) = self.event_mut(id) {
             event.resume(now_ms);
         }
@@ -1092,7 +1182,7 @@ impl SoundArbiter {
     /// validate the handle before the next service reaches 405974.
     ///
     /// Returns whether the event plays again.
-    pub(crate) fn notify_playout_ended(
+    pub fn notify_playout_ended(
         &mut self,
         token: EventToken,
         end: PlayoutEnd,
@@ -1137,7 +1227,7 @@ impl SoundArbiter {
 
     /// DriverStop4025B0's stop callback (`0x004059F0`) sets state 4: a
     /// released event that starts no decay ends with its channel's buffer.
-    pub(crate) fn notify_playout_stopped(&mut self, token: EventToken) {
+    pub fn notify_playout_stopped(&mut self, token: EventToken) {
         if !self.is_live_token(token) {
             return;
         }
@@ -1186,6 +1276,9 @@ impl SoundArbiter {
     }
 
     fn effective_priority(&self, event: &EventRec) -> i32 {
+        if event.in_background() {
+            return BACKGROUND_PRIORITY;
+        }
         self.facts_of(event).priority + event.priority_bonus
     }
 
@@ -1365,7 +1458,7 @@ impl SoundArbiter {
             }
 
             let facts = self.facts_of(event);
-            let volume = event.volume.value();
+            let volume = event.ranked_volume();
             let interrupt = facts.control & control::INTERRUPT != 0;
             // `iVar2 < (Voc+0x1c / 0xa0000)`: the tie-break band is a tenth
             // of the entry's own authored volume.
@@ -1378,7 +1471,10 @@ impl SoundArbiter {
                     let Some(other) = self.event(*other) else {
                         return true;
                     };
-                    let other_volume = other.volume.value();
+                    if other.in_background() != event.in_background() {
+                        return other.in_background();
+                    }
+                    let other_volume = other.ranked_volume();
                     let gap = (other_volume - volume).abs();
                     if gap < band {
                         if interrupt {
@@ -1618,12 +1714,12 @@ impl SoundArbiter {
             // `(Volume=linear * 5) >> 12` — about `VolumePercent / 5` — to the
             // budget the limiter holds at 100.
             let facts = self.facts_of(event);
-            if event.suspend_depth == 0 {
+            if event.suspend_depth == 0 && !event.in_background() {
                 volume_sum = volume_sum.saturating_add((facts.entry_volume_linear * 5) >> 12);
             }
 
             let priority = self.effective_priority(event);
-            let bucket = event.volume.value() / BUCKET_DIVISOR;
+            let bucket = event.ranked_volume() / BUCKET_DIVISOR;
             let entry_index = event.entry as usize;
             let entry = &mut self.entries[entry_index];
             let rank_epoch = self.rank_epoch;
@@ -1654,10 +1750,11 @@ impl SoundArbiter {
             // data — `Priority=` parses to `LOWEST(0)..CRITICAL(4)` and the
             // spill costs one row, so the highest slot a stock cue can reach
             // is row 5, bucket 0. Trigger: an effective priority of 6 or more,
-            // or a negative one. Player effect if it ever fired: the entry is
-            // simply not rankable, so `preempt_for_playout` cannot pick
-            // it. Frequency: never on stock `soundmd.ini`. Downstream risk:
-            // none — nothing else reads the bucket array.
+            // or a negative one, which only VERA's far-off rumbles have.
+            // Player effect if it ever fired: the entry is simply not
+            // rankable, so `preempt_for_playout` cannot pick it. Frequency:
+            // never on stock `soundmd.ini`. Downstream risk: none — nothing
+            // else reads the bucket array.
             let Ok(slot) = usize::try_from(slot) else {
                 continue;
             };
@@ -1790,7 +1887,7 @@ impl SoundArbiter {
             event.pan.tick(now_ms);
             event.flags |= event_flags::STARTED | event_flags::PLAYING;
             event.state = EventState::Playing;
-            let volume_linear = event.volume.value();
+            let (volume_linear, ranked_linear) = (event.volume.value(), event.ranked_volume());
             let pan = event.pan.value();
             if let Some(index) = event.channel {
                 self.channels[index].playing = true;
@@ -1805,6 +1902,7 @@ impl SoundArbiter {
             actions.push(ArbiterAction::Start {
                 event: id,
                 volume_linear,
+                ranked_linear,
                 pan,
             });
         }
@@ -1831,21 +1929,22 @@ impl SoundArbiter {
             actions.push(ArbiterAction::Gain {
                 event: id,
                 volume_linear: event.volume.value(),
+                ranked_linear: event.ranked_volume(),
                 pan: event.pan.value(),
             });
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
-pub(crate) struct TestPlayback {
+pub struct TestPlayback {
     predelay_ms: i32,
     /// Combined channel volumes; unlisted events read as silent.
     volumes: BTreeMap<EventId, i32>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl PlaybackService for TestPlayback {
     fn channel_acquired(&mut self, _: EventId) -> i32 {
         self.predelay_ms
@@ -1955,6 +2054,138 @@ mod tests {
         }
     }
 
+    /// A far-off rumble gives its channel to any newcomer, takes none from a
+    /// full pool, and ranks as usual once the original would play it. The
+    /// others here are `Priority=lowest`, as rivers and birds are.
+    #[test]
+    fn a_background_rumble_gives_way_to_every_other_sound() {
+        let quiet = facts(0, 0);
+        let boom = facts(4, 0);
+        // The full pool: a rumble first, or a sound close by in its place.
+        let full = |background: bool| {
+            let mut arbiter = SoundArbiter::new(0);
+            let first = arbiter
+                .submit(&request("BOOM", boom, VOLUME_SCALE), 0)
+                .unwrap();
+            arbiter.rank_at(first, background.then_some(0));
+            for index in 1..MAX_CHANNELS {
+                arbiter
+                    .submit(&request(&format!("NEAR{index}"), quiet, VOLUME_SCALE), 0)
+                    .unwrap();
+            }
+            let actions = arbiter.update_tick(100, &mut TestPlayback::default());
+            assert_eq!(started(&actions).len(), MAX_CHANNELS);
+            (arbiter, first)
+        };
+        let newcomer = |arbiter: &mut SoundArbiter, background: bool| {
+            let next = arbiter
+                .submit(
+                    &request("NEXT", if background { boom } else { quiet }, VOLUME_SCALE),
+                    110,
+                )
+                .unwrap();
+            arbiter.rank_at(next, background.then_some(0));
+            let actions = arbiter.update_tick(150, &mut TestPlayback::default());
+            (next, started(&actions), stopped(&actions))
+        };
+
+        let (mut arbiter, rumble) = full(true);
+        let (next, started, stopped) = newcomer(&mut arbiter, false);
+        assert_eq!((started, stopped), (vec![next], vec![rumble]));
+
+        let (mut arbiter, _) = full(false);
+        let (next, started, stopped) = newcomer(&mut arbiter, true);
+        assert_eq!((started, stopped), (vec![], vec![next]));
+
+        // Scrolled to while it plays: its channel is no longer the first to go.
+        let (mut arbiter, rumble) = full(true);
+        arbiter.rank_at(rumble, None);
+        let (next, started, stopped) = newcomer(&mut arbiter, false);
+        assert_eq!(started, [next]);
+        assert!(!stopped.contains(&rumble));
+    }
+
+    /// Of more copies of one sound than its `Limit=` lets play, a rumble goes
+    /// before any the original plays, however loud it is and whenever it came.
+    #[test]
+    fn a_background_rumble_is_the_first_to_go_at_the_limit() {
+        let boom = facts(2, 2);
+        for rumble_at in 0..3 {
+            let mut arbiter = SoundArbiter::new(0);
+            let copies = [0, 1, 2].map(|index| {
+                let rumble = index == rumble_at;
+                let volume = VOLUME_SCALE / if rumble { 2 } else { 5 };
+                let event = arbiter.submit(&request("BOOM", boom, volume), 0).unwrap();
+                arbiter.rank_at(event, rumble.then_some(0));
+                event
+            });
+            let actions = arbiter.update_tick(100, &mut TestPlayback::default());
+            assert_eq!(stopped(&actions), [copies[rumble_at]], "{rumble_at}");
+            assert_eq!(started(&actions).len(), 2, "{rumble_at}");
+        }
+    }
+
+    /// Where the original plays a blast too, its louder rumble still ranks by
+    /// the original's volume. At the limit it goes before a nearer copy that
+    /// is less loud than the rumble, whichever came first.
+    #[test]
+    fn a_louder_rumble_ranks_by_the_originals_volume() {
+        let (rumble, near, original) = (VOLUME_SCALE / 2, VOLUME_SCALE / 3, VOLUME_SCALE / 5);
+        for far_first in [true, false] {
+            let mut arbiter = SoundArbiter::new(0);
+            let mut copy = |far: bool| {
+                let volume = if far { rumble } else { near };
+                let event = arbiter
+                    .submit(&request("BOOM", facts(2, 1), volume), 0)
+                    .unwrap();
+                arbiter.rank_at(event, far.then_some(original));
+                event
+            };
+            let copies = [copy(far_first), copy(!far_first)];
+            let far = copies[usize::from(!far_first)];
+            let actions = arbiter.update_tick(100, &mut TestPlayback::default());
+            assert_eq!(stopped(&actions), [far], "{far_first}");
+            assert_eq!(started(&actions).len(), 1, "{far_first}");
+        }
+
+        // Alone it plays at its own, and says what it is compared by.
+        let mut arbiter = SoundArbiter::new(0);
+        let event = arbiter
+            .submit(&request("BOOM", facts(2, 1), rumble), 0)
+            .unwrap();
+        arbiter.rank_at(event, Some(original));
+        let actions = arbiter.update_tick(100, &mut TestPlayback::default());
+        let start = ArbiterAction::Start {
+            event,
+            volume_linear: rumble,
+            ranked_linear: original,
+            pan: VOLUME_SCALE / 2,
+        };
+        assert_eq!(actions, [start]);
+    }
+
+    /// Five full-volume sounds are all the original plays before it turns
+    /// everything down. Rumbles beside them change nothing.
+    #[test]
+    fn background_rumbles_leave_the_many_sounds_scaler_alone() {
+        for (background, turned_down) in [(true, false), (false, true)] {
+            let mut arbiter = SoundArbiter::new(0);
+            for index in 0..10 {
+                let event = arbiter
+                    .submit(
+                        &request(&format!("BOOM{index}"), facts(2, 0), VOLUME_SCALE),
+                        0,
+                    )
+                    .unwrap();
+                arbiter.rank_at(event, (background && index >= 5).then_some(0));
+            }
+            for now in [100, 200, 5_000, 10_000] {
+                arbiter.update_tick(now, &mut TestPlayback::default());
+            }
+            assert_eq!(arbiter.many_sounds_linear() < VOLUME_SCALE, turned_down);
+        }
+    }
+
     #[test]
     fn channel_reuse_and_limit_stop_old_playout_before_next_admission() {
         struct BoundaryProbe(Vec<(&'static str, EventId)>);
@@ -2037,99 +2268,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ordinary_startup_reserves_three_channels_for_streams() {
-        // Executed unit_voice_playback startup census: original Audio's
-        // Vox752290 and Speech752AD0, then Theme ReadINI720590, reserve
-        // three channels through407860 ->4036C0 ->402440. Native group1
-        // contains13 channels even while those streams are not playing.
-        let mut arbiter = SoundArbiter::new(0);
-        for index in 0..16 {
-            arbiter
-                .submit(
-                    &request(&format!("CUE{index}"), facts(2, 0), VOLUME_SCALE),
-                    0,
-                )
-                .expect("pool slot");
-        }
-        let actions = arbiter.update_tick(1034, &mut TestPlayback::default());
-        assert_eq!(started(&actions).len(), 13);
-        assert_eq!(arbiter.busy_channel_count(), 13);
-    }
-
-    /// One extra equal-priority cue in the same full pass still *takes*
-    /// a channel — `StreamBuffer::Allocate @
-    /// 0x00405B50` refuses only a strictly lower priority — and the
-    /// dispossessed event is caught by the reaping pass' "my channel no
-    /// longer names me" test.
-    #[test]
-    fn an_extra_equal_priority_cue_displaces_one_in_the_full_ordinary_pool() {
-        let mut arbiter = SoundArbiter::new(0);
-        let mut ids = Vec::new();
-        for index in 0..=MAX_CHANNELS {
-            let key = format!("CUE{index}");
-            ids.push(
-                arbiter
-                    .submit(&request(&key, facts(2, 0), VOLUME_SCALE), 0)
-                    .expect("pool slot"),
-            );
-        }
-        let actions = arbiter.update_tick(100, &mut TestPlayback::default());
-        assert_eq!(started(&actions).len(), MAX_CHANNELS);
-        assert_eq!(arbiter.busy_channel_count(), MAX_CHANNELS);
-        // `FindAvailable` walks the list in order and keeps the first
-        // lowest-priority candidate, so the newcomer takes channel 0 and the
-        // event that had it is stopped — not the newcomer.
-        assert_eq!(stopped(&actions), vec![ids[0]]);
-        assert!(started(&actions).contains(&ids[MAX_CHANNELS]));
-    }
-
-    /// A `CRITICAL` cue arriving into a full pool of `LOWEST` cues takes a
-    /// channel: `FindLowestPriority` walks rows `[0, 4)`, finds the quietest
-    /// low-priority entry and stops every one of its events.
-    #[test]
-    fn a_higher_priority_cue_preempts_a_full_pool_of_lower_priority_ones() {
-        let mut arbiter = SoundArbiter::new(0);
-        for index in 0..MAX_CHANNELS {
-            let key = format!("QUIET{index}");
-            arbiter
-                .submit(&request(&key, facts(0, 0), VOLUME_SCALE / 4), 0)
-                .expect("pool slot");
-        }
-        assert_eq!(
-            started(&arbiter.update_tick(100, &mut TestPlayback::default())).len(),
-            MAX_CHANNELS
-        );
-
-        let loud = arbiter
-            .submit(&request("LOUD", facts(4, 0), VOLUME_SCALE), 200)
-            .expect("pool slot");
-        let actions = arbiter.update_tick(200, &mut TestPlayback::default());
-        assert!(started(&actions).contains(&loud));
-        assert_eq!(stopped(&actions).len(), 1);
-    }
-
-    /// The reverse: an old `CRITICAL` bed is never displaced by a new
-    /// `LOWEST` cue. `StreamBuffer::Allocate` rejects the newcomer outright.
-    #[test]
-    fn a_lower_priority_cue_never_displaces_a_full_pool_of_higher_priority_ones() {
-        let mut arbiter = SoundArbiter::new(0);
-        for index in 0..MAX_CHANNELS {
-            let key = format!("LOUD{index}");
-            arbiter
-                .submit(&request(&key, facts(4, 0), VOLUME_SCALE), 0)
-                .expect("pool slot");
-        }
-        arbiter.update_tick(100, &mut TestPlayback::default());
-        let quiet = arbiter
-            .submit(&request("QUIET", facts(0, 0), VOLUME_SCALE), 200)
-            .expect("pool slot");
-        let actions = arbiter.update_tick(200, &mut TestPlayback::default());
-        assert!(!started(&actions).contains(&quiet));
-        assert_eq!(stopped(&actions), vec![quiet]);
-        assert_eq!(arbiter.busy_channel_count(), MAX_CHANNELS);
-    }
-
     /// `[Defaults] Limit=5` applies to all 588 stock entries, and 17 of them
     /// author `Limit=1`. The victim is the entry's **quietest** live instance
     /// (the list tail), never the newcomer.
@@ -2147,181 +2285,6 @@ mod tests {
         assert!(started(&actions).contains(&loud));
     }
 
-    /// `Control=interrupt` is a `Limit=` **sort** tie-break, not a "stop the
-    /// previous instance" flag — but at equal volume it does decide which of
-    /// two instances survives the cap.
-    ///
-    /// `0x004042AF..0x004042C6`: inside the volume band, without INTERRUPT the
-    /// newcomer sorts before the first instance still in state 0, and with
-    /// INTERRUPT before the first instance that has *left* state 0. So against
-    /// one already-playing instance the newcomer sorts to the tail without the
-    /// flag (and is culled) and to the head with it (culling the playing one).
-    /// 106 stock entries author it.
-    #[test]
-    fn control_interrupt_only_flips_the_limit_sort_tie_break() {
-        // Two instances at the same volume, `Limit=1`. One is already
-        // playing, one has just been submitted.
-        let run = |interrupt: bool| {
-            let mut arbiter = SoundArbiter::new(0);
-            let mut cue = facts(2, 1);
-            if interrupt {
-                cue.control = control::INTERRUPT;
-            }
-            let first = arbiter
-                .submit(&request("CUE", cue, VOLUME_SCALE), 0)
-                .expect("pool slot");
-            arbiter.update_tick(100, &mut TestPlayback::default());
-            let second = arbiter
-                .submit(&request("CUE", cue, VOLUME_SCALE), 200)
-                .expect("pool slot");
-            let victims = stopped(&arbiter.update_tick(200, &mut TestPlayback::default()));
-            (first, second, victims)
-        };
-
-        // Without INTERRUPT the walk never breaks (no list member is still in
-        // state 0), so the newcomer is appended at the tail and the cap kills
-        // it — the already-playing instance keeps the slot.
-        let (_first, second, victims) = run(false);
-        assert_eq!(victims, vec![second]);
-
-        // With INTERRUPT the walk breaks on the first member that has left
-        // state 0, so the newcomer takes the head and the playing instance
-        // becomes the tail that is culled.
-        let (first, _second, victims) = run(true);
-        assert_eq!(victims, vec![first]);
-    }
-
-    /// `Limit=0` is unlimited (`if (Voc+0x48 != 0 && ...)`).
-    #[test]
-    fn limit_zero_is_unlimited() {
-        let mut arbiter = SoundArbiter::new(0);
-        for _ in 0..6 {
-            arbiter
-                .submit(&request("CUE", facts(2, 0), VOLUME_SCALE), 0)
-                .expect("pool slot");
-        }
-        let actions = arbiter.update_tick(100, &mut TestPlayback::default());
-        assert!(stopped(&actions).is_empty());
-        assert_eq!(started(&actions).len(), 6);
-    }
-
-    /// A `Control=loop` cue with `Loop=` absent sustains for as long as its
-    /// owner re-drives the handle, and dies on the first pass after the owner
-    /// clears it (`UpdateState` state 3, `0x004057DC`).
-    #[test]
-    fn an_owner_driven_loop_sustains_until_the_handle_is_cleared() {
-        let mut arbiter = SoundArbiter::new(0);
-        let mut loop_facts = facts(1, 3);
-        loop_facts.control = control::LOOP | control::RANDOM | control::ALL;
-        let event = arbiter
-            .submit(
-                &request("ROCKETEERMOVELOOP", loop_facts, VOLUME_SCALE / 4),
-                0,
-            )
-            .expect("pool slot");
-        arbiter.set_loop_handle(
-            HandleOwner::Positional(1234),
-            Some(event),
-            "ROCKETEERMOVELOOP",
-        );
-
-        let actions = arbiter.update_tick(100, &mut TestPlayback::default());
-        assert!(matches!(
-            actions
-                .iter()
-                .find(|a| matches!(a, ArbiterAction::Start { .. })),
-            Some(ArbiterAction::Start { .. })
-        ));
-        // Ten more passes with the handle intact: still alive.
-        for pass in 1..=10 {
-            let actions = arbiter.update_tick(100 + pass * 40, &mut TestPlayback::default());
-            assert!(stopped(&actions).is_empty(), "pass {pass} stopped the loop");
-        }
-
-        arbiter.set_loop_handle(HandleOwner::Positional(1234), None, "ROCKETEERMOVELOOP");
-        let actions = arbiter.update_tick(1000, &mut TestPlayback::default());
-        assert_eq!(stopped(&actions), vec![event]);
-    }
-
-    /// `SoundEvent::Release @ 0x00406060`: a live owner-driven loop stops
-    /// repeating and plays out (`flags |= 0x60`), so the leash spares it once
-    /// the owner lets go of its handle; a one-shot and a `Loop=`-counted
-    /// entry are left alone.
-    #[test]
-    fn release_lets_an_owner_loop_play_out_and_spares_other_entries() {
-        let mut arbiter = SoundArbiter::new(0);
-        let mut loop_facts = facts(1, 0);
-        loop_facts.control = control::LOOP;
-        let mut counted_facts = loop_facts;
-        counted_facts.loop_count = 3;
-        let looped = arbiter
-            .submit(&request("SPINLOOP", loop_facts, VOLUME_SCALE), 0)
-            .expect("pool slot");
-        let counted = arbiter
-            .submit(&request("COUNTED", counted_facts, VOLUME_SCALE), 0)
-            .expect("pool slot");
-        let one_shot = arbiter
-            .submit(&request("SHOT", facts(1, 0), VOLUME_SCALE), 0)
-            .expect("pool slot");
-        arbiter.set_loop_handle(HandleOwner::Positional(1), Some(looped), "SPINLOOP");
-        arbiter.update_tick(100, &mut TestPlayback::default());
-        for id in [looped, counted, one_shot] {
-            arbiter.release(id);
-        }
-        let released = |arbiter: &SoundArbiter, id: EventId| {
-            arbiter.event(id).map(|event| {
-                event.flags & (event_flags::NO_REPLAY | event_flags::RELEASED)
-                    == event_flags::NO_REPLAY | event_flags::RELEASED
-            })
-        };
-        assert_eq!(released(&arbiter, looped), Some(true));
-        assert_eq!(released(&arbiter, counted), Some(false));
-        assert_eq!(released(&arbiter, one_shot), Some(false));
-        arbiter.clear_loop_handle(HandleOwner::Positional(1));
-        let actions = arbiter.update_tick(200, &mut TestPlayback::default());
-        assert!(
-            !stopped(&actions).contains(&looped),
-            "a released loop plays out its pass"
-        );
-    }
-
-    /// `AnimClass::UpdateLoopingSound`'s re-allocation needs the handle to
-    /// outlive its event: after the event ends (a stop at zero volume or a
-    /// `Limit=` kill) a loopable sound stays named and its owner stays in the
-    /// re-drive list, while a one-shot's handle is dropped. `keep_loop_sound`
-    /// is an inaudible first play; clearing the handle ends it for good.
-    #[test]
-    fn a_loopable_handle_outlives_its_event_for_the_re_drive() {
-        let mut arbiter = SoundArbiter::new(0);
-        let mut loop_facts = facts(1, 0);
-        loop_facts.control = control::LOOP;
-        let looped = arbiter
-            .submit(&request("SPINLOOP", loop_facts, VOLUME_SCALE), 0)
-            .expect("pool slot");
-        let one_shot = arbiter
-            .submit(&request("SHOT", facts(1, 0), VOLUME_SCALE), 0)
-            .expect("pool slot");
-        arbiter.set_loop_handle(HandleOwner::Positional(1), Some(looped), "SPINLOOP");
-        arbiter.set_loop_handle(HandleOwner::Positional(2), Some(one_shot), "SHOT");
-        arbiter.keep_loop_sound(HandleOwner::Positional(3), "SPINLOOP", true);
-        arbiter.update_tick(100, &mut TestPlayback::default());
-        arbiter.stop(looped);
-        arbiter.stop(one_shot);
-        arbiter.update_tick(200, &mut TestPlayback::default());
-        assert_eq!(arbiter.loop_handle_owners(), vec![1, 3]);
-        assert_eq!(
-            arbiter.kept_loop_key(HandleOwner::Positional(1)),
-            Some("SPINLOOP")
-        );
-        assert_eq!(
-            arbiter.kept_loop_key(HandleOwner::Positional(3)),
-            Some("SPINLOOP")
-        );
-        assert_eq!(arbiter.kept_loop_key(HandleOwner::Positional(2)), None);
-        arbiter.clear_loop_handle(HandleOwner::Positional(1));
-        assert_eq!(arbiter.loop_handle_owners(), vec![3]);
-    }
-
     /// A looping event with no owner at all is killed on its first serviced
     /// pass in state 3: the leash reads `event+0x278` and falls straight to
     /// the kill when it is null.
@@ -2336,161 +2299,6 @@ mod tests {
         arbiter.update_tick(100, &mut TestPlayback::default());
         let actions = arbiter.update_tick(200, &mut TestPlayback::default());
         assert_eq!(stopped(&actions), vec![event]);
-    }
-
-    /// The pre-delay is a real wait, and the `0x21` ms floor discards a
-    /// shorter draw entirely (`if (iVar5 < 0x21) return;`). `[GTNK]
-    /// MoveSound=GrizzlyTankMoveStart` is the stock shape: `Control= random
-    /// predelay`, `Delay=0 400`.
-    #[test]
-    fn a_predelay_holds_the_cue_and_a_sub_floor_draw_is_discarded() {
-        let mut delayed = facts(2, 0);
-        delayed.control = control::PREDELAY;
-        delayed.delay_ms = (0, 400);
-
-        let mut arbiter = SoundArbiter::new(0);
-        let held = request("GRIZZLYSTART", delayed, VOLUME_SCALE);
-
-        let event = arbiter.submit(&held, 0).expect("pool slot");
-        assert!(
-            started(&arbiter.update_tick(
-                40,
-                &mut TestPlayback {
-                    predelay_ms: 300,
-                    ..Default::default()
-                }
-            ))
-            .is_empty()
-        );
-        assert!(started(&arbiter.update_tick(200, &mut TestPlayback::default())).is_empty());
-        assert!(started(&arbiter.update_tick(400, &mut TestPlayback::default())).contains(&event));
-
-        // A draw under the floor never parks the event.
-        let mut arbiter = SoundArbiter::new(0);
-        let prompt = request("GRIZZLYSTART", delayed, VOLUME_SCALE);
-
-        let event = arbiter.submit(&prompt, 0).expect("pool slot");
-        assert!(
-            started(&arbiter.update_tick(
-                40,
-                &mut TestPlayback {
-                    predelay_ms: PREDELAY_FLOOR_MS - 1,
-                    ..Default::default()
-                }
-            ))
-            .contains(&event)
-        );
-
-        // Without `Control=predelay`/`ambient` the draw is ignored outright:
-        // `if ((Voc.Control & 0x88) == 0) return;`.
-        let mut arbiter = SoundArbiter::new(0);
-        let plain = request("PLAIN", facts(2, 0), VOLUME_SCALE);
-
-        let event = arbiter.submit(&plain, 0).expect("pool slot");
-        assert!(
-            started(&arbiter.update_tick(
-                40,
-                &mut TestPlayback {
-                    predelay_ms: 300,
-                    ..Default::default()
-                }
-            ))
-            .contains(&event)
-        );
-    }
-
-    /// Pause suspends events rather than stopping the service: bookkeeping
-    /// keeps running, the pre-delay clock freezes, and nothing starts.
-    #[test]
-    fn suspension_freezes_the_predelay_and_blocks_the_start_pass() {
-        let mut arbiter = SoundArbiter::new(0);
-        let mut delayed = facts(2, 0);
-        delayed.control = control::PREDELAY;
-        delayed.delay_ms = (100, 100);
-        let held = request("CUE", delayed, VOLUME_SCALE);
-
-        let event = arbiter.submit(&held, 0).expect("pool slot");
-        arbiter.update_tick(
-            10,
-            &mut TestPlayback {
-                predelay_ms: 100,
-                ..Default::default()
-            },
-        );
-        arbiter.suspend_all(50);
-        // 10 seconds of paused passes: nothing starts, and the service keeps
-        // running throughout.
-        for pass in 0..10 {
-            assert!(
-                started(&arbiter.update_tick(100 + pass * 1000, &mut TestPlayback::default()))
-                    .is_empty()
-            );
-        }
-        assert_eq!(arbiter.live_event_count(), 1);
-        arbiter.resume_all(10_100);
-        assert!(started(&arbiter.update_tick(10_140, &mut TestPlayback::default())).is_empty());
-        assert!(
-            started(&arbiter.update_tick(10_200, &mut TestPlayback::default())).contains(&event)
-        );
-    }
-
-    /// The entry-level layer takes the whole losing entry, quietest bucket
-    /// first, and never touches an equal tier.
-    #[test]
-    fn sample_memory_preemption_stops_every_event_of_the_lowest_priority_entry() {
-        let mut arbiter = SoundArbiter::new(0);
-        let a = arbiter
-            .submit(&request("QUIET", facts(1, 0), VOLUME_SCALE / 8), 0)
-            .expect("pool slot");
-        let b = arbiter
-            .submit(&request("QUIET", facts(1, 0), VOLUME_SCALE / 8), 0)
-            .expect("pool slot");
-        let peer = arbiter
-            .submit(&request("PEER", facts(3, 0), VOLUME_SCALE), 0)
-            .expect("pool slot");
-        arbiter.update_tick(100, &mut TestPlayback::default());
-
-        // Equal priority is never preempted here (`for p in 0..prio-1`).
-        assert!(
-            arbiter
-                .preempt_for_playout(1, &mut TestPlayback::default())
-                .is_empty()
-        );
-        // A priority-3 caller takes the whole `QUIET` entry, both instances.
-        let mut victims = arbiter.preempt_for_playout(3, &mut TestPlayback::default());
-        victims.sort();
-        assert_eq!(victims, vec![a, b]);
-        assert!(arbiter.event(peer).is_some_and(|event| !event.is_dead()));
-    }
-
-    /// The many-sounds limiter is a *volume budget*, not a sound count: each
-    /// live event contributes `Volume= / 5`, and the master is scaled to hold
-    /// the total at 100 once the sum passes it. Seven events at the stock
-    /// `[Defaults] Volume=80` (linear 13107, contribution 15) cross it.
-    #[test]
-    fn the_many_sounds_limiter_engages_on_the_summed_volume_budget() {
-        let mut arbiter = SoundArbiter::new(0);
-        let mut quiet = facts(2, 0);
-        quiet.entry_volume_linear = 13107; // Volume=80
-        for index in 0..6 {
-            arbiter
-                .submit(&request(&format!("C{index}"), quiet, VOLUME_SCALE), 0)
-                .expect("pool slot");
-        }
-        arbiter.update_tick(100, &mut TestPlayback::default());
-        assert_eq!(arbiter.many_sounds_linear(), VOLUME_SCALE);
-
-        arbiter
-            .submit(&request("C6", quiet, VOLUME_SCALE), 200)
-            .expect("pool slot");
-        arbiter.update_tick(200, &mut TestPlayback::default());
-        // The scaler glides rather than jumping (`SetTarget`, not
-        // `SetTargetImmediate`), so it has only started to move here.
-        arbiter.update_tick(4000, &mut TestPlayback::default());
-        assert!(
-            arbiter.many_sounds_linear() < VOLUME_SCALE,
-            "limiter never engaged at a 105-unit budget"
-        );
     }
 
     /// The ramp is `0x4000` over 1000 ms, and it is the *only* fade native
@@ -2560,88 +2368,6 @@ mod tests {
         );
     }
 
-    /// Original device worker40974F -> endpoint405A00 clears PLAYING and
-    /// sets state4, but the handle remains valid until service405974. The
-    /// unit_voice_playback oracle reaches an intervening full Logic pass:
-    /// a different pending acknowledgement must still wait during that pass.
-    #[test]
-    fn natural_completion_retains_voice_handle_until_sound_service() {
-        let mut arbiter = SoundArbiter::new(1000);
-        let owner = HandleOwner::UnitVoice(1);
-        let event = arbiter
-            .submit(&request("GIMOVE", facts(2, 5), 13926), 1000)
-            .unwrap();
-        arbiter.set_loop_handle(owner, Some(event), "GIMOVE");
-        arbiter.update_tick(1034, &mut TestPlayback::default());
-        let serial = arbiter.event(event).unwrap().serial;
-        let channel = arbiter.event(event).unwrap().channel;
-        let token = arbiter.event_token(event).unwrap();
-        assert!(!arbiter.notify_playout_ended(token, PlayoutEnd::default(), 1100));
-        assert_eq!(arbiter.validate_loop_handle(owner), Some(event));
-        let ended = arbiter.event(event).unwrap();
-        assert_eq!(ended.state, EventState::Finished);
-        assert_eq!(ended.serial, serial);
-        assert_eq!(ended.channel, channel);
-        assert_eq!(ended.flags & event_flags::PLAYING, 0);
-        assert_eq!(ended.flags & event_flags::DEAD, 0);
-        arbiter.update_tick(2635, &mut TestPlayback::default());
-        assert_eq!(arbiter.validate_loop_handle(owner), None);
-        assert_eq!(arbiter.live_event_count(), 0);
-        assert_eq!(arbiter.busy_channel_count(), 0);
-    }
-
-    /// The ranking insert applies no bound to the volume column
-    /// (`0x004044CA LEA EBX,[EAX*8 + 0x87de38]`, `0x0040454D
-    /// LEA ECX,[EBX + ECX*4]`), so a full-scale instance's bucket
-    /// `0x4000 / 1638 = 10` is written at `base + 120*prio + 120` —
-    /// `bucket[prio + 1][0]`. A full-volume entry therefore reads one
-    /// priority tier higher to `FindLowestPriority` and survives a caller
-    /// that takes its quieter same-priority peer.
-    #[test]
-    fn a_full_volume_entry_spills_into_the_next_priority_row() {
-        let mut arbiter = SoundArbiter::new(0);
-        let loud = arbiter
-            .submit(&request("LOUD", facts(2, 0), VOLUME_SCALE), 0)
-            .expect("pool slot");
-        let quiet = arbiter
-            .submit(&request("QUIET", facts(2, 0), VOLUME_SCALE / 4), 0)
-            .expect("pool slot");
-        arbiter.update_tick(100, &mut TestPlayback::default());
-
-        // `VOLUME_SCALE / 4 = 4096` buckets to 2 and stays in row 2 (slot
-        // 22); `VOLUME_SCALE` buckets to 10 and lands at slot 30, which is
-        // row 3 bucket 0.
-        let loud_entry = arbiter.entry_index("LOUD") as usize;
-        let quiet_entry = arbiter.entry_index("QUIET") as usize;
-        assert_eq!(
-            arbiter.entries[loud_entry].bucket_slot,
-            Some(3 * VOLUME_BUCKETS)
-        );
-        assert_eq!(
-            arbiter.entries[quiet_entry].bucket_slot,
-            Some(2 * VOLUME_BUCKETS + 2)
-        );
-
-        // Rows `[0, 3)` reach row 2, where only the quiet entry sits.
-        assert_eq!(
-            arbiter.preempt_for_playout(3, &mut TestPlayback::default()),
-            vec![quiet]
-        );
-        // Asked again, the same caller finds nothing: the loud entry is out
-        // of its reach. Clamping the column to 9 would have put it in row 2
-        // and surrendered it here.
-        assert!(
-            arbiter
-                .preempt_for_playout(3, &mut TestPlayback::default())
-                .is_empty()
-        );
-        // It takes a caller one tier higher to reach it.
-        assert_eq!(
-            arbiter.preempt_for_playout(4, &mut TestPlayback::default()),
-            vec![loud]
-        );
-    }
-
     /// `SoundEvent::OnChannelDone @ 0x00405A00` on the rows executed by
     /// tools/spatial_oracle/ambient_playout (`channel_done`).
     #[test]
@@ -2694,38 +2420,6 @@ mod tests {
         }
     }
 
-    /// A gap waits in state 2 and the next start pass plays again; a release
-    /// consumed there ends the event (`0x0040589E`, stop callback
-    /// `0x004059F0`) instead of a later start pass refusing NO_REPLAY.
-    #[test]
-    fn a_gap_restarts_the_event_and_a_release_in_it_ends_the_event() {
-        let mut arbiter = SoundArbiter::new(0);
-        let owner = HandleOwner::Positional(9);
-        let event = arbiter
-            .submit(&request("AMB", facts(2, 0), VOLUME_SCALE), 0)
-            .unwrap();
-        arbiter.set_loop_handle(owner, Some(event), "AMB");
-        assert!(started(&arbiter.update_tick(40, &mut TestPlayback::default())).contains(&event));
-        let token = arbiter.event_token(event).unwrap();
-        let gap = PlayoutEnd {
-            gap_ms: 5000,
-            next: false,
-            queue_count: 2,
-        };
-        assert!(arbiter.notify_playout_ended(token, gap, 100));
-        assert!(started(&arbiter.update_tick(5100, &mut TestPlayback::default())).is_empty());
-        assert!(started(&arbiter.update_tick(5140, &mut TestPlayback::default())).contains(&event));
-
-        assert!(arbiter.notify_playout_ended(token, gap, 6000));
-        arbiter.detach_owner(owner);
-        let actions = arbiter.update_tick(6040, &mut TestPlayback::default());
-        assert!(started(&actions).is_empty() && stopped(&actions).is_empty());
-        assert_eq!(arbiter.event(event).unwrap().state, EventState::Finished);
-        let actions = arbiter.update_tick(12_000, &mut TestPlayback::default());
-        assert_eq!(stopped(&actions), [event]);
-        assert!(started(&actions).is_empty());
-    }
-
     /// `UpdateState` state 0 (`0x0040563C..0x0040564B`) kills an event whose
     /// entry has no samples before it takes a channel or draws its shifts.
     #[test]
@@ -2762,5 +2456,36 @@ mod tests {
         assert!(started(&actions).is_empty());
         assert_eq!(playback.0, 0);
         assert_eq!(arbiter.busy_channel_count(), 0);
+    }
+
+    #[test]
+    fn clear_events_preserving_loops_drops_one_shots_and_keeps_loop_handles() {
+        let mut arbiter = SoundArbiter::new(0);
+        let one_shot_owner = HandleOwner::Positional(10);
+        let loop_owner = HandleOwner::Positional(20);
+        let coord_loop_owner = HandleOwner::Coordinate(30);
+
+        let one_shot = arbiter
+            .submit(&request("BOOM", facts(1, 0), VOLUME_SCALE), 0)
+            .unwrap();
+        arbiter.set_loop_handle(one_shot_owner, Some(one_shot), "BOOM");
+
+        let mut loop_facts = facts(1, 0);
+        loop_facts.control |= control::LOOP;
+        let active_loop = arbiter
+            .submit(&request("AMBIENT", loop_facts, VOLUME_SCALE), 0)
+            .unwrap();
+        arbiter.set_loop_handle(loop_owner, Some(active_loop), "AMBIENT");
+        arbiter.keep_loop_sound(coord_loop_owner, "POWERHUM", true);
+
+        arbiter.clear_events_preserving_loops();
+
+        assert_eq!(arbiter.live_event_count(), 0);
+        assert_eq!(arbiter.busy_channel_count(), 0);
+        assert_eq!(arbiter.validate_loop_handle(one_shot_owner), None);
+        assert_eq!(arbiter.kept_loop_key(one_shot_owner), None);
+        assert_eq!(arbiter.validate_loop_handle(loop_owner), None);
+        assert_eq!(arbiter.kept_loop_key(loop_owner), Some("AMBIENT"));
+        assert_eq!(arbiter.kept_loop_key(coord_loop_owner), Some("POWERHUM"));
     }
 }

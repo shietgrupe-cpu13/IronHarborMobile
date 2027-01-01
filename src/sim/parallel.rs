@@ -86,7 +86,7 @@ pub(crate) fn map_in_order_then_filter_map_indices<T: Sync, A: Send, B: Send>(
 /// [`map`] with scratch: each thread takes its own clone of `init` and keeps
 /// it across the items it takes, so `work` may cache in it answers that do
 /// not depend on the item.
-pub(crate) fn map_with<T: Sync, S: Clone + Send, R: Send>(
+pub fn map_with<T: Sync, S: Clone + Send, R: Send>(
     items: &[T],
     init: S,
     work: impl Fn(&mut S, &T) -> R + Sync,
@@ -118,6 +118,18 @@ pub(crate) fn filter_map_indices<R: Send>(
     }
     // A shared reference to a `Sync` closure is `Send`.
     (0..len).into_par_iter().filter_map(&pick).collect()
+}
+
+/// Split the slice once. Each ticket takes a different chunk and releases
+/// its guard before calling any simulation code. The slice references stay
+/// borrowed for the entire call, including panic unwinding.
+fn chunks<'a, T: Send>(items: &'a mut [T]) -> impl Fn(usize) -> &'a mut [T] + Sync {
+    let step = Takes::chunked(items.len()).step;
+    let slices: Vec<_> = items
+        .chunks_mut(step)
+        .map(crate::util::sync::Mutex::new)
+        .collect();
+    move |ticket: usize| std::mem::take(&mut *slices[ticket].lock().expect("single chunk owner"))
 }
 
 /// `work` on every item in place.
@@ -172,15 +184,28 @@ pub(crate) fn any_index(len: usize, test: impl Fn(usize) -> bool + Sync) -> bool
 }
 
 /// Run `pooled` on the worker pool while `here` runs on this thread, and
-/// return once both are done. Only `pooled` crosses threads, so `here` may
+/// return both results in that order. Only `pooled` crosses threads, so `here` may
 /// hold this thread's `&mut` borrows and read its thread-locals. A panic in
-/// either resumes on the caller.
+/// either resumes on the caller. Beside a one-worker pool ([`runs_alone`])
+/// this thread runs `pooled` and then `here`, as the browser does.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn alongside(pooled: impl FnOnce() + Send, here: impl FnOnce()) {
-    rayon::in_place_scope(|scope| {
-        scope.spawn(move |_| pooled());
-        here();
+pub fn alongside<A: Send, B>(
+    pooled: impl FnOnce() -> A + Send,
+    here: impl FnOnce() -> B,
+) -> (A, B) {
+    if runs_alone() {
+        return (pooled(), here());
+    }
+    let mut result = None;
+    let local = rayon::in_place_scope(|scope| {
+        let out = &mut result;
+        scope.spawn(move |_| *out = Some(pooled()));
+        here()
     });
+    (
+        result.expect("the pool returned before the scope closed"),
+        local,
+    )
 }
 
 /// The browser's main thread traps if it waits on a contended lock, so it runs
@@ -188,18 +213,53 @@ pub fn alongside(pooled: impl FnOnce() + Send, here: impl FnOnce()) {
 /// on the pool) finishes before `here` starts. The two share only reads, so
 /// their order changes no result.
 #[cfg(target_arch = "wasm32")]
-pub fn alongside(pooled: impl FnOnce() + Send, here: impl FnOnce()) {
-    pooled();
-    here();
+pub fn alongside<A: Send, B>(
+    pooled: impl FnOnce() -> A + Send,
+    here: impl FnOnce() -> B,
+) -> (A, B) {
+    (pooled(), here())
 }
 
 /// Drop `value` on the worker pool, so the caller does not wait for it to be
-/// freed. The browser drops it here: its pool may not run.
+/// freed. The browser drops it here: its pool may not run. So does a thread
+/// beside a one-worker pool ([`runs_alone`]).
 pub fn drop_on_pool<T: Send + 'static>(value: T) {
     #[cfg(not(target_arch = "wasm32"))]
-    rayon::spawn(move || drop(value));
-    #[cfg(target_arch = "wasm32")]
+    if !runs_alone() {
+        return rayon::spawn(move || drop(value));
+    }
     drop(value);
+}
+
+/// The worker pool's thread count. Callers use it only to decide whether to
+/// split independent work across the pool; results keep item order.
+pub fn pool_threads() -> usize {
+    rayon::current_num_threads()
+}
+
+/// rayon's global pool as the game starts it: each worker has the game's
+/// stack and a name. A helper's item runs on the calling thread or on a
+/// worker ([`side_by_side`]), so with rayon's default 2 MiB a deep item that
+/// fits the simulation thread could overflow a worker. A crash report then
+/// names the worker.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn worker_pool() -> rayon::ThreadPoolBuilder {
+    rayon::ThreadPoolBuilder::new()
+        .stack_size(crate::util::GAME_STACK_BYTES)
+        .thread_name(|index| format!("worker {index}"))
+}
+
+/// Start the global pool from [`worker_pool`], before anything uses it. A
+/// second call does nothing; a pool something else already started stays,
+/// with a warning.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn start_worker_pool() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if let Err(error) = worker_pool().build_global() {
+            log::warn!("The worker pool keeps rayon's default stack: {error}");
+        }
+    });
 }
 
 /// Run a fixture on the pool's only worker so deferred drops stay queued until it yields.
@@ -606,26 +666,201 @@ mod tests {
         });
     }
 
-    #[test]
-    fn alongside_runs_here_on_the_caller_and_waits_for_the_pooled_work() {
-        let items: Vec<u64> = (0..1000).collect();
-        let mut pooled_sum = 0;
-        let mut here_thread = None;
-        super::alongside(
-            || pooled_sum = super::map(&items, |item| item * 3).iter().sum(),
-            || here_thread = Some(std::thread::current().id()),
-        );
-        assert_eq!(
-            (here_thread, pooled_sum),
-            (Some(std::thread::current().id()), 3 * 499_500)
-        );
-        // On a one-thread pool's own worker, the caller runs the pooled work.
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .expect("a worker pool");
-        let mut ran = false;
-        pool.install(|| super::alongside(|| ran = true, || ()));
-        assert!(ran);
+    /// `len` indices a few at a time: enough that taking them costs little
+    /// beside the work, few enough that a faster thread takes what a slower
+    /// one leaves. A short list goes one at a time, since its items may be
+    /// costly.
+    fn chunked(len: usize) -> Self {
+        Self::one_by_one(0).then_chunked(len)
+    }
+
+    /// These takes, then `len` more indices a few at a time.
+    fn then_chunked(self, len: usize) -> Self {
+        Self {
+            len: self.len + len,
+            singles: self.len,
+            step: (len / ((rayon::current_num_threads() + 1) * 16)).max(1),
+        }
+    }
+
+    /// How many takes hand out every index.
+    fn count(self) -> usize {
+        self.singles + (self.len - self.singles).div_ceil(self.step)
+    }
+
+    /// Whether take `take` still hands out indices.
+    fn left_from(self, take: usize) -> bool {
+        take < self.count()
+    }
+
+    /// The unique ticket determines both the work and where its answers go.
+    fn next(self, next: &AtomicUsize) -> Option<(usize, Range<usize>)> {
+        let take = next.fetch_add(1, Ordering::Relaxed);
+        if take < self.singles {
+            return Some((take, take..take + 1));
+        }
+        let start = (take - self.singles)
+            .checked_mul(self.step)?
+            .checked_add(self.singles)?;
+        (start < self.len).then(|| (take, start..self.len.min(start.saturating_add(self.step))))
     }
 }
+
+/// What one thread took of a call: its answers in the order it made them,
+/// and for each ticket that answered, its number and how many answers.
+struct Taken<R> {
+    answers: Vec<R>,
+    takes: Vec<(usize, usize)>,
+}
+
+impl<R> Taken<R> {
+    fn new(len: usize) -> Self {
+        let share = len / ((rayon::current_num_threads() + 1) * 4);
+        Self {
+            answers: Vec::with_capacity(share.min(512)),
+            takes: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, ticket: usize, values: impl Iterator<Item = R>) {
+        let before = self.answers.len();
+        self.answers.extend(values);
+        if self.answers.len() > before {
+            self.takes.push((ticket, self.answers.len() - before));
+        }
+    }
+}
+
+/// Each thread owns and drops its answers. A short or empty selection
+/// and a full row use the same ordered merge. Thread-local scratch may
+/// borrow a cell reader that cannot cross a thread boundary.
+fn collect<S: Clone + Send, L, R: Send>(
+    len: usize,
+    init: S,
+    local: impl Fn() -> L + Sync,
+    work: impl Fn(&mut S, &mut L, usize) -> Option<R> + Sync,
+) -> Vec<R> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let takes = Takes::chunked(len);
+    let next = AtomicUsize::new(0);
+    let taken = side_by_side(
+        takes.count(),
+        init,
+        || takes.left_from(next.load(Ordering::Relaxed)),
+        |scratch| {
+            let mut here = local();
+            let mut taken = Taken::new(len);
+            while let Some((ticket, range)) = takes.next(&next) {
+                taken.record(
+                    ticket,
+                    range.filter_map(|index| work(scratch, &mut here, index)),
+                );
+            }
+            taken
+        },
+    );
+    in_index_order(taken, takes.count())
+}
+
+/// Every thread's answers as one list in index order. A thread takes
+/// ascending indices, so each one's answers are in order already.
+fn in_index_order<R>(mut taken: Vec<Taken<R>>, tickets: usize) -> Vec<R> {
+    taken.retain(|taken| !taken.answers.is_empty());
+    if taken.len() <= 1 {
+        return taken.pop().map_or_else(Vec::new, |taken| taken.answers);
+    }
+    let mut order = vec![(0, 0); tickets];
+    for (worker, batch) in taken.iter().enumerate() {
+        for &(ticket, count) in &batch.takes {
+            order[ticket] = (worker, count);
+        }
+    }
+    let mut answers: Vec<_> = taken
+        .into_iter()
+        .map(|taken| taken.answers.into_iter())
+        .collect();
+    let mut ordered = Vec::with_capacity(answers.iter().map(ExactSizeIterator::len).sum());
+    for (worker, count) in order {
+        if count != 0 {
+            ordered.extend(answers[worker].by_ref().take(count));
+        }
+    }
+    ordered
+}
+
+thread_local! {
+    /// Whether this thread, outside the pool, is pulling its own share of a
+    /// call ([`side_by_side`]).
+    static PULLING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The caller starts immediately and lends the pool one job. Its first
+/// worker invites the others while there is still work to claim. Each
+/// participant owns its scratch and a single result slot.
+///
+/// A nested call on the caller stays there. Waiting for the occupied
+/// pool would delay the outer call.
+fn side_by_side<S: Clone + Send, T: Send>(
+    takes: usize,
+    mut scratch: S,
+    work_left: impl Fn() -> bool + Sync,
+    pull: impl Fn(&mut S) -> T + Sync,
+) -> Vec<T> {
+    // A worker's share of pooled work never reaches a test's RNG trace, so
+    // this thread's share stays out of it too.
+    #[cfg(any(test, feature = "test-support"))]
+    let _untraced = crate::sim::rng::untraced_draws();
+    let helpers = if PULLING.get() || runs_alone() {
+        0
+    } else {
+        most_helpers().min(takes.saturating_sub(1))
+    };
+    if helpers == 0 {
+        return vec![pull(&mut scratch)];
+    }
+    struct Pulling;
+    impl Drop for Pulling {
+        fn drop(&mut self) {
+            PULLING.set(false);
+        }
+    }
+    let mut theirs: Vec<Option<T>> = std::iter::repeat_with(|| None).take(helpers).collect();
+    let mut mine = None;
+    rayon::in_place_scope(|scope| {
+        let (lead, rest) = theirs.split_first_mut().expect("at least one helper");
+        let (pull, waiting) = (&pull, &work_left);
+        let mut state = scratch.clone();
+        scope.spawn(move |scope| {
+            for slot in rest {
+                if !waiting() {
+                    break;
+                }
+                let mut local = state.clone();
+                scope.spawn(move |_| *slot = Some(pull(&mut local)));
+            }
+            *lead = Some(pull(&mut state));
+        });
+        PULLING.set(true);
+        let _pulling = Pulling;
+        mine = Some(pull(&mut scratch));
+    });
+    mine.into_iter()
+        .chain(theirs.into_iter().flatten())
+        .collect()
+}
+
+/// The most workers a call off the pool enlists: all of them, but with the
+/// caller no more threads than the machine has cores, so that a pool as
+/// large as the machine and the caller do not take turns on a core. At
+/// least one, so the pool is always asked.
+fn most_helpers() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    let cores =
+        *CORES.get_or_init(|| std::thread::available_parallelism().map_or(usize::MAX, usize::from));
+    rayon::current_num_threads().min(cores.saturating_sub(1).max(1))
+}
+
+#[cfg(all(test, tests_sim_execution))]
+mod tests;

@@ -2,21 +2,16 @@
 //! resolution, the RNG stream accessors and entity and object store access.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 
-use crate::map::resolved_terrain::RealCellBridgeFlags0x1180;
-use crate::map::resolved_terrain::SharedCellDummy;
 use crate::rules::object_type::ObjectType;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::entity_store::EntityStore;
-use crate::sim::house_state::HouseState;
 use crate::sim::intern::InternedId;
 use crate::sim::occupancy::OccupancyGrid;
 use crate::sim::pathfinding::terrain_speed;
 use crate::sim::production::ProductionState;
 use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
 
@@ -25,14 +20,17 @@ use super::ChangedLooks;
 use super::DEFAULT_SIM_SEED;
 use super::FrameChannel;
 use super::LoadObjectLifecycle;
+use super::NavigationRequests;
 use super::ObjectSubstrate;
 use super::Simulation;
-use super::SyncedWorld;
 use super::TypeTechLevels;
+use super::WorldMap;
 use super::disk_laser;
 use super::display_layers;
 use super::every_frame;
 use super::planning;
+use crate::sim::anim_class::AnimStore;
+use crate::sim::particles::ParticleSystemStore;
 
 impl Simulation {
     /// Create a new empty simulation with the test fixtures' seed. Test builds
@@ -57,18 +55,78 @@ impl Simulation {
     /// looks its name up (`spawn_move_flash`), since a name only the clicking
     /// game added would renumber that game's later names.
     ///
+    /// The raw occupation grid's infantry owner reset follows the rules here
+    /// too ([`RuleSet::counts_cell_infantry_for_owner_reset`]), at init and
+    /// after a load, which does not save it.
+    ///
     /// [`StringInterner::bind_types`]: crate::sim::intern::StringInterner::bind_types
     pub fn resolve_type_handles(&mut self, rules: &RuleSet) {
-        self.interner.bind_types(rules);
-        self.rule_handles = Some(crate::sim::type_handle_table::ResolvedRuleHandles::resolve(
-            rules,
-            &mut self.interner,
-        ));
-        if !rules.general.move_flash.name.is_empty() {
-            self.interner.intern(&rules.general.move_flash.name);
-        }
+        self.substrate
+            .raw_cell_occupation
+            .follow_owner_reset_rule(rules);
+        resolve_type_handles(&mut self.interner, &mut self.rule_handles, rules)
     }
 
+    /// Rebuild the raw occupation grid's ground infantry counts, which a
+    /// save does not hold, from the infantry on the map
+    /// ([`crate::sim::movement::walk_head::infantry_ground_raw_marks`]).
+    /// A player load runs it once the map is back.
+    pub fn rebuild_raw_infantry_counts(&mut self) {
+        let marks = crate::sim::movement::walk_head::infantry_ground_raw_marks(
+            &self.substrate.entities,
+            self.map.resolved_terrain.as_ref(),
+            self.map.path_grid.as_deref(),
+        );
+        self.substrate
+            .raw_cell_occupation
+            .rebuild_infantry_counts(marks);
+    }
+
+    /// Cells whose live ground infantry count differs from what
+    /// [`Self::rebuild_raw_infantry_counts`] would rebuild:
+    /// `(cell, live, rebuilt)`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn raw_infantry_count_mismatches(&self) -> Vec<((u16, u16), i32, i32)> {
+        self.substrate
+            .raw_cell_occupation
+            .infantry_count_mismatches(crate::sim::movement::walk_head::infantry_ground_raw_marks(
+                &self.substrate.entities,
+                self.map.resolved_terrain.as_ref(),
+                self.map.path_grid.as_deref(),
+            ))
+    }
+}
+
+/// Bind the interner's type handles ([`StringInterner::bind_types`]) and
+/// build the pre-resolved rule handles beside them. Call once at sim init
+/// AFTER `intern_rule_type_ids`, and again after load once the RuleSet is
+/// available. Idempotent: the warhead names are already interned on every
+/// re-resolution path, so serialized interner state cannot grow or reorder
+/// (a save made before MoveFlash's name was interned here gains it at the
+/// end on load).
+///
+/// MoveFlash (Rules+0xBB4) enters the interner here, after the rules
+/// types, as it does in every game of a match: a LAN or online flash only
+/// looks its name up (`spawn_move_flash`), since a name only the clicking
+/// game added would renumber that game's later names.
+///
+/// [`StringInterner::bind_types`]: crate::sim::intern::StringInterner::bind_types
+pub fn resolve_type_handles(
+    interner: &mut crate::sim::intern::StringInterner,
+    rule_handles_slot: &mut Option<crate::sim::type_handle_table::ResolvedRuleHandles>,
+    rules: &RuleSet,
+) {
+    interner.bind_types(rules);
+    *rule_handles_slot = Some(crate::sim::type_handle_table::ResolvedRuleHandles::resolve(
+        rules,
+        &mut *interner,
+    ));
+    if !rules.general.move_flash.name.is_empty() {
+        interner.intern(&rules.general.move_flash.name);
+    }
+}
+
+impl Simulation {
     /// Intern every rules type id (infantry, vehicle, aircraft, building,
     /// `[SuperWeaponTypes]`) so `interner.get(type_id)` succeeds for any type
     /// this ruleset references, and a command naming one carries the same id
@@ -76,51 +134,96 @@ impl Simulation {
     /// without ever being granted. Moved from `RuleSet::intern_all_ids` (F04):
     /// interning is sim-side work over rules-owned canonical names.
     pub fn intern_rule_type_ids(&mut self, rules: &RuleSet) {
-        for id in rules
-            .infantry_ids
-            .iter()
-            .chain(&rules.vehicle_ids)
-            .chain(&rules.aircraft_ids)
-            .chain(&rules.building_ids)
-            .chain(&rules.super_weapon_order)
-        {
-            self.interner.intern(id);
-        }
+        intern_rule_type_ids(&mut self.interner, rules)
     }
+}
 
+/// Intern every rules type id (infantry, vehicle, aircraft, building,
+/// `[SuperWeaponTypes]`) so `interner.get(type_id)` succeeds for any type
+/// this ruleset references, and a command naming one carries the same id
+/// in every world built from these rules: the Chrono Warp is clicked
+/// without ever being granted. Moved from `RuleSet::intern_all_ids` (F04):
+/// interning is sim-side work over rules-owned canonical names.
+pub fn intern_rule_type_ids(interner: &mut crate::sim::intern::StringInterner, rules: &RuleSet) {
+    for id in rules
+        .infantry_ids
+        .iter()
+        .chain(&rules.vehicle_ids)
+        .chain(&rules.aircraft_ids)
+        .chain(&rules.building_ids)
+        .chain(&rules.super_weapon_order)
+    {
+        interner.intern(id);
+    }
+}
+
+impl Simulation {
     /// Resolve the rules-owned ordered AnimType lists in this world's interner.
     /// These IDs are derived, never portable between independently constructed
     /// worlds. Native ReadGeneral owns the list names/order; both map binding
     /// and snapshot restoration project those names through this one writer.
     pub fn resolve_rule_animation_lists(&mut self, rules: &RuleSet) {
-        self.bridge_explosions = rules
-            .bridge_rules
-            .explosions
-            .iter()
-            .map(|name| self.interner.intern(name))
-            .collect();
-        self.metallic_debris = rules
-            .general
-            .metallic_debris
-            .iter()
-            .map(|name| self.interner.intern(name))
-            .collect();
+        resolve_rule_animation_lists(
+            &mut self.interner,
+            &mut self.bridge_explosions,
+            &mut self.metallic_debris,
+            rules,
+        )
     }
+}
 
+/// Resolve the rules-owned ordered AnimType lists in this world's interner.
+/// These IDs are derived, never portable between independently constructed
+/// worlds. Native ReadGeneral owns the list names/order; both map binding
+/// and snapshot restoration project those names through this one writer.
+pub fn resolve_rule_animation_lists(
+    interner: &mut crate::sim::intern::StringInterner,
+    bridge_explosions: &mut Vec<InternedId>,
+    metallic_debris: &mut Vec<InternedId>,
+    rules: &RuleSet,
+) {
+    *bridge_explosions = rules
+        .bridge_rules
+        .explosions
+        .iter()
+        .map(|name| interner.intern(name))
+        .collect();
+    *metallic_debris = rules
+        .general
+        .metallic_debris
+        .iter()
+        .map(|name| interner.intern(name))
+        .collect();
+}
+
+impl Simulation {
     /// Pre-resolved rule handles for combat comparisons.
     ///
     /// # Panics
     /// Panics if `resolve_type_handles` has not run (init and load both call it
     /// before any combat tick).
     pub fn rule_handles(&self) -> crate::sim::type_handle_table::ResolvedRuleHandles {
-        self.rule_handles.expect(
-            "Simulation::resolve_type_handles must run at sim init \
-             before combat reads warhead handles",
-        )
+        rule_handles(&self.rule_handles)
     }
+}
 
+/// Pre-resolved rule handles for combat comparisons.
+///
+/// # Panics
+/// Panics if `resolve_type_handles` has not run (init and load both call it
+/// before any combat tick).
+pub fn rule_handles(
+    rule_handles_slot: &Option<crate::sim::type_handle_table::ResolvedRuleHandles>,
+) -> crate::sim::type_handle_table::ResolvedRuleHandles {
+    rule_handles_slot.expect(
+        "Simulation::resolve_type_handles must run at sim init \
+         before combat reads warhead handles",
+    )
+}
+
+impl Simulation {
     /// The rule handles, or `None` before `resolve_type_handles` has run.
-    pub(crate) fn resolved_rule_handles(
+    pub fn resolved_rule_handles(
         &self,
     ) -> Option<crate::sim::type_handle_table::ResolvedRuleHandles> {
         self.rule_handles
@@ -179,11 +282,21 @@ impl Simulation {
             movement_pass_cache: Default::default(),
             reveal_viewers: Default::default(),
             civilian_house_memo: Default::default(),
+            approach_threat_memos: Default::default(),
+            approach_batch: Default::default(),
+            pass_scratch: Default::default(),
+            fire_answers: Default::default(),
+            commander_profiles: Default::default(),
+            commander_driver: Default::default(),
+            computer_inputs: Default::default(),
+            team_driver: None,
+            ext_driver: Default::default(),
             expiry_listeners: Default::default(),
             path_batch: None,
             idle_sleep: Default::default(),
             scan_batch: None,
             effect_anims: Default::default(),
+            turn_streams: Default::default(),
             interner: crate::sim::intern::StringInterner::new(),
             type_tech_levels: TypeTechLevels::default(),
             rule_handles: None,
@@ -192,14 +305,12 @@ impl Simulation {
             ore_growth_config: crate::sim::ore_growth::OreGrowthConfig::disabled(),
             ore_growth_state: crate::sim::ore_growth::OreGrowthState::new(0, 0),
             session,
-            #[cfg(feature = "debug-tools")]
             debug_tools: Default::default(),
             frame_profiling: false,
             frame_profile: Default::default(),
-            object_placement_scope_depth: 0,
+            object_placement_scope: Default::default(),
             buildup_bypass: false,
-            #[cfg(feature = "phobos")]
-            reflected_warhead: None,
+            reflected_warhead: Default::default(),
             ares_made_up_rules: None,
             scenario_rng: SimRng::new(seed),
             main_rng: SimRng::new(seed),
@@ -215,51 +326,35 @@ impl Simulation {
             lifecycle_outputs: FrameChannel::default(),
             unit_voice_visit_interest: Default::default(),
             mission_spawned_entities: false,
+            navigation_requests: NavigationRequests::default(),
             ownership_changed_since_output: false,
             frame_overlay_updates: Vec::new(),
             frame_overlay_removals: Vec::new(),
             terminal_score_snapshot: Default::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            lifecycle_test_events: Vec::new(),
-            #[cfg(test)]
-            receiver_fixture: None,
-            trigger_effects: Vec::new(),
+            lifecycle_test_events: Default::default(),
+            receiver_fixture: Default::default(),
+            trigger_effects: FrameChannel::default(),
             revision: 0,
-            #[cfg(any(test, feature = "test-support"))]
-            frame_step_trace: Vec::new(),
-            #[cfg(any(test, feature = "test-support"))]
-            house_ai_activation_order_test_trace: Vec::new(),
+            frame_step_trace: Default::default(),
+            house_ai_activation_order_test_trace: Default::default(),
             sound_events: FrameChannel::default(),
             lighting_sources: crate::sim::light_sources::LightingSources::default(),
             fire_events: FrameChannel::default(),
             combat_light_requests: FrameChannel::default(),
             screen_shake_updates: FrameChannel::default(),
+            local_tactical_view: None,
             projectiles: crate::sim::projectile::ProjectileStore::new(),
-            #[cfg(feature = "phobos")]
             warhead_anim_runtime: Default::default(),
             waves: crate::sim::wave::WaveStore::new(),
-            active_wave_links: BTreeMap::new(),
+            active_wave_links: Default::default(),
             object_custom_sounds: BTreeMap::new(),
-            #[cfg(any(test, feature = "test-support"))]
-            bale_events: Vec::new(),
-            #[cfg(any(test, feature = "test-support"))]
-            bunker_wall_events: Vec::new(),
-            team_script_vm: TeamScriptVm::default(),
+            bale_events: Default::default(),
+            bunker_wall_events: Default::default(),
+            team_script_vm: Default::default(),
+            auto_death_objects: Default::default(),
+            transport_reloaders: Default::default(),
             houses: crate::sim::houses::Houses::default(),
-            zone_grid: None,
-            path_grid: None,
-            structure_navigation_cells: BTreeSet::new(),
-            resolved_terrain: None,
-            shared_cell_dummy: SharedCellDummy::fresh(),
-            native_local_cell_cursor: None,
-            native_allocated_cell_cursor: None,
-            real_cell_bridge_flags_0x1180: RealCellBridgeFlags0x1180::default(),
-            dynamic_terrain_cells: Default::default(),
-            bridge_state: None,
-            pending_bridge_collapses: Default::default(),
-            overlay_grid: None,
-            crate_authority: crate::sim::crates::CrateAuthority::default(),
-            smudge_grid: None,
+            map: WorldMap::new(),
             radiation: crate::sim::radiation::RadiationState::default(),
             bombs: crate::sim::bomb::BombList::default(),
             kamikaze: crate::sim::kamikaze::KamikazeTracker::default(),
@@ -280,7 +375,7 @@ impl Simulation {
             ares_chrono_warps: Default::default(),
             ares_firestorm: Default::default(),
             ares_tunnels: Default::default(),
-            ion_blasts: Vec::new(),
+            ion_blasts: Default::default(),
             alpha_shapes: Default::default(),
             terrain_speed_config: terrain_speed::TerrainSpeedConfig::default(),
             input_delay_ticks: u64::from(crate::util::config::default_input_delay_ticks()),
@@ -298,6 +393,7 @@ impl Simulation {
             planning: planning::PlanningState::default(),
             replaying_recorded_commands: false,
             trigger_runtime: TriggerRuntime::default(),
+            ext_modules: Default::default(),
         };
         debug_assert_eq!(out.scenario_rng.state(), out.main_rng.state());
         // Authoritative map bounds are session state, known at construction —
@@ -315,13 +411,47 @@ impl Simulation {
     // sub-cell rotation and paradrop sub-cell; destruction smudge, survivor and
     // debris and the smudge type pick; the overlay/wall damage roll; ore growth
     // and spread (queue, direction, variant, TIBTRE); the building damage-fire
-    // type and start frame.
+    // type and start frame; a Smoke system's children's AI
+    // (`ParticleSystemStore::system_and_rng_mut`).
+    #[cfg(all(test, tests_sim_world_p_s))]
     pub(crate) fn bridge_rng(&mut self) -> &mut SimRng {
         &mut self.scenario_rng
     } // bridge collapse/debris/explosion
+    /// Particle/smoke/gas/fire lifetime/offset/dir/insert draws: Scenario's,
+    /// or while presentation particles are made or run
+    /// (`crate::sim::particles::spawn::begin_presenting_particles`), their own stream, so the shared one
+    /// stays as the other games have it.
+    #[cfg(test)]
     pub(crate) fn particle_rng(&mut self) -> &mut SimRng {
-        &mut self.scenario_rng
-    } // particle/smoke/gas/fire lifetime/offset/dir/insert
+        particle_rng(&mut self.substrate.particle_systems, &mut self.scenario_rng)
+    }
+}
+
+/// Particle/smoke/gas/fire lifetime/offset/dir/insert draws: Scenario's,
+/// or while presentation particles are made or run
+/// (`crate::sim::particles::spawn::begin_presenting_particles`), their own stream, so the shared one
+/// stays as the other games have it.
+pub(crate) fn particle_rng<'w>(
+    particle_systems: &'w mut ParticleSystemStore,
+    rng: &'w mut SimRng,
+) -> &'w mut SimRng {
+    particle_stream(particle_systems, rng)
+}
+
+/// [`Self::particle_rng`]'s stream, not yet taken for writing, for a
+/// consumer that draws only on some visits (the Smoke AI).
+pub(crate) fn particle_stream<'w>(
+    particle_systems: &'w mut ParticleSystemStore,
+    rng: &'w mut SimRng,
+) -> &'w mut SimRng {
+    if particle_systems.presenting() {
+        particle_systems.presented_rng()
+    } else {
+        &mut *rng
+    }
+}
+
+impl Simulation {
     pub(crate) fn superweapon_rng(&mut self) -> &mut SimRng {
         &mut self.scenario_rng
     } // lightning-storm scatter/bolt
@@ -329,9 +459,18 @@ impl Simulation {
     /// the frontend. The app stores this clone until the next successful Start
     /// reseeds the gameplay pair.
     pub fn clone_scenario_rng(&self) -> SimRng {
-        self.scenario_rng.clone()
+        clone_scenario_rng(&self.scenario_rng)
     }
+}
 
+/// Capture the process-continuity Scenario cursor when gameplay returns to
+/// the frontend. The app stores this clone until the next successful Start
+/// reseeds the gameplay pair.
+pub fn clone_scenario_rng(rng: &SimRng) -> SimRng {
+    (*rng).clone()
+}
+
+impl Simulation {
     // --- Main/global process stream (`main_rng`) ---
     // Its owning modules draw the same generator through `&mut`: terrain-load
     // variants (`terrain_load_draws`), selection_voice, Gattling Report, death
@@ -354,15 +493,80 @@ impl Simulation {
         &self.substrate.entities
     }
 
+    /// Keep `stable_id`'s storage slot focused for repeated id lookups in
+    /// the current owner operation. A lookup hint only; answers never change.
+    pub fn focus_entity(&mut self, stable_id: u64) {
+        self.substrate.entities.focus(stable_id);
+    }
+
+    /// The raw per-cell occupation bits. Read access for systems above sim/.
+    pub fn raw_cell_occupation(&self) -> &crate::sim::occupancy::RawCellOccupationGrid {
+        &self.substrate.raw_cell_occupation
+    }
+
+    /// The miners' harvest state. Read access for systems above sim/.
+    pub fn miners(&self) -> &crate::sim::miner::MinerStore {
+        &self.substrate.miners
+    }
+
+    /// A fresh stable object id from the world's one identity source
+    /// (`AbstractClass::Create_ID @ 0x00410230`).
+    pub fn allocate_stable_id(&mut self) -> u64 {
+        self.substrate.allocate_stable_id()
+    }
+
+    /// The authoritative bomb records. Read access for systems above sim/.
+    pub fn bombs(&self) -> &crate::sim::bomb::BombList {
+        &self.bombs
+    }
+
+    /// The authoritative spawn pools. Read access for systems above sim/.
+    pub fn spawn_managers(&self) -> &crate::sim::spawn_manager::SpawnManagerStore {
+        &self.substrate.spawn_managers
+    }
+
+    /// The spawn pool `owner` carries, if any.
+    pub fn spawn_manager(
+        &self,
+        owner: u64,
+    ) -> Option<&crate::sim::spawn_manager::SpawnManagerState> {
+        self.substrate.spawn_managers.get(owner)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_spawn_manager_for_test(
+        &mut self,
+        owner: u64,
+        manager: crate::sim::spawn_manager::SpawnManagerState,
+    ) {
+        self.substrate.spawn_managers.install(owner, manager);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spawn_manager_mut_for_test(
+        &mut self,
+        owner: u64,
+    ) -> Option<&mut crate::sim::spawn_manager::SpawnManagerState> {
+        self.substrate.spawn_managers.get_mut_for_test(owner)
+    }
+
+    /// Whether `carrier` holds a planted bomb.
+    pub fn has_bomb(&self, carrier: u64) -> bool {
+        self.bombs.has_bomb(carrier)
+    }
+
+    /// The planted bomb on `carrier`, if any.
+    pub fn bomb_record(&self, carrier: u64) -> Option<&crate::sim::bomb::Bomb> {
+        self.bombs.record(carrier)
+    }
+
     /// The objects that may draw differently since the last take, leaving
     /// none: for the presentation's atlas check, which then checks only
     /// those. The simulation never reads these logs.
     pub fn take_looks(&mut self) -> ChangedLooks {
-        ChangedLooks {
-            entities: self.substrate.entities.take_looks(),
-            anims: self.substrate.anims.take_looks(),
-        }
+        take_looks(&mut self.substrate.entities, &mut self.substrate.anims)
     }
+}
 
     /// The copy of the world drawing reads while this one ticks elsewhere
     /// (docs/sim-thread.md). It shares no storage with this world:
@@ -478,7 +682,9 @@ impl Simulation {
         }
         copy
     }
+}
 
+impl Simulation {
     /// The live terrain objects and their indexes. Read access for systems
     /// above sim/.
     pub fn terrain_objects(&self) -> &crate::sim::terrain_object::TerrainObjectStore {
@@ -490,6 +696,18 @@ impl Simulation {
         &mut self,
     ) -> &mut crate::sim::terrain_object::TerrainObjectStore {
         &mut self.terrain_objects
+    }
+
+    /// Whether this object has a live turn, including during deferred
+    /// removal. The turn index excludes holes before the order compacts.
+    #[inline]
+    pub fn in_logic_vector(&self, id: u64) -> bool {
+        self.substrate.logic.contains(id)
+    }
+
+    /// The turn order and its index.
+    pub fn logic(&self) -> &super::LogicVector {
+        &self.substrate.logic
     }
 
     /// Logic scheduling order, also consumed by the current radar pipeline.
@@ -509,11 +727,6 @@ impl Simulation {
         &mut self.substrate.entities
     }
 
-    #[cfg(test)]
-    pub(crate) fn ground_occupation_bits_for_test(&self, rx: u16, ry: u16) -> u8 {
-        self.substrate.raw_cell_occupation.ground_bits(rx, ry)
-    }
-
     /// Borrow one fixture actor, recording the same touch as a simulation writer.
     #[cfg(any(test, feature = "test-support"))]
     pub fn entity_mut_for_test(
@@ -522,19 +735,18 @@ impl Simulation {
     ) -> Option<&mut crate::sim::game_entity::GameEntity> {
         self.substrate.entities.get_mut(stable_id)
     }
+}
 
-    /// Disjoint access to the entity store (mutable) and the interner (shared)
-    /// for callers that need both at once.
-    pub(in crate::sim) fn entities_mut_and_interner(
-        &mut self,
-    ) -> (&mut EntityStore, &crate::sim::intern::StringInterner) {
-        (&mut self.substrate.entities, &self.interner)
-    }
-
+impl Simulation {
     /// Resolve an InternedId back to its display string.
     #[inline]
     pub fn resolve(&self, id: crate::sim::intern::InternedId) -> &str {
         self.interner.resolve(id)
+    }
+
+    /// Name for telemetry, logs and diagnostics; see [`Houses::display_name`].
+    pub fn house_display_name(&self, owner: crate::sim::intern::InternedId) -> &str {
+        crate::sim::houses::house_display_name(&self.houses, &self.interner, owner)
     }
 
     /// Client-crate fixture for a pending radar batch.
@@ -543,6 +755,15 @@ impl Simulation {
         &mut self,
         cells: impl IntoIterator<Item = (u16, u16)>,
     ) {
-        self.dirty_cells.mark_radar(cells);
+        mark_radar_terrain_dirty_for_test(&mut self.dirty_cells, cells)
     }
+}
+
+/// Client-crate fixture for a pending radar batch.
+#[cfg(any(test, feature = "test-support"))]
+pub fn mark_radar_terrain_dirty_for_test(
+    dirty_cells: &mut crate::sim::dirty_cells::DirtyCells,
+    cells: impl IntoIterator<Item = (u16, u16)>,
+) {
+    dirty_cells.mark_radar(cells);
 }

@@ -10,7 +10,6 @@ use crate::app::input::cursor::{
     ActionDistanceTarget, capability_cursor_for_hover, select_best_for_action,
 };
 use crate::app::types::CursorFeedbackKind;
-use crate::map::entities::EntityCategory;
 use crate::sim::world::TickLane;
 use serde_json::Value;
 
@@ -35,7 +34,7 @@ fn retail_garrison_scene() -> Option<(crate::headless_scenario::HeadlessScenario
         .entities()
         .values()
         .find(|e| {
-            e.category() == EntityCategory::Structure && sim.resolve(e.type_ref()) == "CASTL03"
+            e.category().is_structure() && sim.resolve(e.type_ref()) == "CASTL03"
         })
         .expect("XMP03T4 places one CASTL03");
     assert_eq!((castle.position.rx(), castle.position.ry()), (82, 112));
@@ -103,12 +102,7 @@ fn retail_gi_group_boards_a_4x4_garrison_from_its_far_side() {
         stable_id: castle,
     };
     for &gi in &gis {
-        assert!(crate::sim::passenger::can_enter_transport(
-            &runtime.simulation,
-            rules,
-            gi,
-            castle
-        ));
+        assert!(runtime.simulation.can_enter_transport(rules, gi, castle));
     }
     let best = select_best_for_action(
         &runtime.simulation,
@@ -178,9 +172,12 @@ fn retail_gi_group_boards_a_4x4_garrison_from_its_far_side() {
             .unwrap();
         let sim = &runtime.simulation;
         for &gi in &gis {
-            let e = sim.entities().get(gi).unwrap();
             assert!(
-                e.attack_target.target().is_none(),
+                sim.entities()
+                    .attack_target(gi)
+                    .unwrap()
+                    .target()
+                    .is_none(),
                 "frame {frame}: GI {gi} must not target the castle while entering"
             );
         }
@@ -199,28 +196,27 @@ fn retail_gi_group_boards_a_4x4_garrison_from_its_far_side() {
         "all five GIs board within 600 frames; roles: {:?}",
         gis.iter()
             .map(|&gi| {
-                let e = sim.entities().get(gi).unwrap();
+                let (e, hot) = sim.entities().get_with_hot(gi).unwrap();
                 (
                     gi,
                     (e.position.rx(), e.position.ry()),
-                    e.mission.effective().known(),
+                    hot.mission().effective().known(),
                 )
             })
             .collect::<Vec<_>>()
     );
     for &gi in &gis {
-        let occupant = sim.entities().get(gi).unwrap();
+        let (occupant, occupant_status) = sim.entities().get_with_status(gi).unwrap();
         assert_eq!(
             occupant.passenger_role().inside_transport_id(),
             Some(castle)
         );
-        assert!(occupant.lifecycle.in_limbo());
-        assert!(!occupant.lifecycle.cell_marked());
-        assert!(!occupant.seldom.in_logic_vector.is_member());
-        assert!(!sim.live_object_order_snapshot().contains(&gi));
+        assert!(occupant_status.in_limbo());
+        assert!(!occupant_status.cell_marked());
+        assert!(!sim.in_logic_vector(gi));
     }
-    let castle_entity = sim.entities().get(castle).unwrap();
-    assert_eq!(castle_entity.health.current(), castle_strength);
+    let (castle_entity, castle_core) = sim.entities().get_with_core(castle).unwrap();
+    assert_eq!(castle_core.health().current(), castle_strength);
     assert_eq!(sim.resolve(castle_entity.owner()), owner_name);
 }
 
@@ -255,9 +251,9 @@ fn retail_capture_walk_rechecks_admission_and_respects_a_replacement_order() {
         for _ in 0..4 {
             advance_garrison_frame(runtime);
         }
-        let actor = runtime.simulation.entities().get(gi).unwrap();
+        let (actor, actor_hot) = runtime.simulation.entities().get_with_hot(gi).unwrap();
         assert_eq!(
-            actor.mission.effective().known(),
+            actor_hot.mission().effective().known(),
             Some(crate::sim::mission::MissionType::Capture)
         );
         assert!(actor.passenger_role().is_none());
@@ -270,9 +266,9 @@ fn retail_capture_walk_rechecks_admission_and_respects_a_replacement_order() {
             "red_health" => {
                 runtime
                     .simulation
-                    .entity_mut_for_test(castle)
+                    .entities_mut_for_test()
+                    .health_mut_for_test(castle)
                     .unwrap()
-                    .health
                     .set_for_test(1);
                 0
             }
@@ -320,22 +316,23 @@ fn retail_capture_walk_rechecks_admission_and_respects_a_replacement_order() {
         let mut left_order = false;
         for _ in 0..600 {
             advance_garrison_frame(runtime);
-            let actor = runtime.simulation.entities().get(gi).unwrap();
+            let (actor, actor_hot) = runtime.simulation.entities().get_with_hot(gi).unwrap();
             assert!(
-                !actor.lifecycle.in_limbo(),
+                !actor_hot.status().in_limbo(),
                 "{control}: refused GI stays visible"
             );
             assert!(actor.passenger_role().is_none(), "{control}");
             let outside = !(82..86).contains(&actor.position.rx())
                 || !(112..116).contains(&actor.position.ry());
-            if actor.mission.effective().known() != Some(crate::sim::mission::MissionType::Capture)
+            if actor_hot.mission().effective().known()
+                != Some(crate::sim::mission::MissionType::Capture)
                 && outside
             {
                 left_order = true;
                 break;
             }
         }
-        let actor = runtime.simulation.entities().get(gi).unwrap();
+        let (actor, actor_status) = runtime.simulation.entities().get_with_status(gi).unwrap();
         assert!(
             left_order,
             "{control}: GI must leave Capture and the foundation; at {:?}, NavCom {:?}",
@@ -343,7 +340,7 @@ fn retail_capture_walk_rechecks_admission_and_respects_a_replacement_order() {
             actor.navigation.nav_com()
         );
         assert!(
-            actor.lifecycle.cell_marked() && actor.seldom.in_logic_vector.is_member(),
+            actor_status.cell_marked() && runtime.simulation.in_logic_vector(gi),
             "{control}"
         );
         assert!(
@@ -369,6 +366,7 @@ fn retail_capture_walk_rechecks_admission_and_respects_a_replacement_order() {
 /// Ctrl without Shift (`0x0051E3B0..0x0051E42A`): Alt and Ctrl+Shift+Alt
 /// garrison, cursor and click alike, while Ctrl and Ctrl+Alt do not.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_alt_garrisons_as_its_cursor_shows() {
     let Some((mut scene, castle)) = retail_garrison_scene() else {
         return;
@@ -427,6 +425,7 @@ fn retail_alt_garrisons_as_its_cursor_shows() {
 /// A carrier takes the passenger row's Enter (3), the MEGAMISSION Enter
 /// event, not garrison action 9.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_gi_ifv_click_keeps_enter() {
     let Some((mut scene, _)) = retail_garrison_scene() else {
         return;

@@ -1,12 +1,17 @@
-//! Bink movie surface for shell playback.
+//! Movie surface for shell playback: a Bink movie, or its AV1 `.webm`
+//! replacement (docs/en/webm-movies.md), behind one clock and texture.
 
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
+use crate::assets::av1_decode::Av1Decoder;
 use crate::assets::bink_decode::{BinkDecoder, BinkFrame, ColorRange};
 use crate::assets::bink_file::BinkFile;
+use crate::assets::movie_media::MovieMedia;
 use crate::render::batch::{BatchRenderer, BatchTexture};
 use crate::render::gpu::GpuContext;
+use crate::render::movie_backdrop::MovieBackdrop;
 
 pub enum BinkMovieStep {
     Unchanged,
@@ -14,14 +19,125 @@ pub enum BinkMovieStep {
     Ended,
 }
 
+/// The video decoder for the surface's media.
+enum VideoDecoder {
+    Bink(BinkDecoder),
+    Av1(Av1Decoder),
+}
+
+impl VideoDecoder {
+    fn new(media: &MovieMedia) -> Result<Self, crate::assets::error::AssetError> {
+        Ok(match media {
+            MovieMedia::Bink(file) => Self::Bink(BinkDecoder::new(&file.header)?),
+            MovieMedia::Webm(movie) => Self::Av1(Av1Decoder::new(movie.width, movie.height)?),
+        })
+    }
+
+    fn decode(&mut self, packet: &[u8]) -> Result<(), crate::assets::error::AssetError> {
+        match self {
+            Self::Bink(decoder) => decoder.decode_frame(packet).map(|_| ()),
+            Self::Av1(decoder) => decoder.decode_frame(packet).map(|_| ()),
+        }
+    }
+
+    /// The last decoded picture.
+    fn current(&self) -> &BinkFrame {
+        match self {
+            Self::Bink(decoder) => &decoder.cur,
+            Self::Av1(decoder) => &decoder.cur,
+        }
+    }
+
+    fn flush(&mut self) {
+        match self {
+            Self::Bink(decoder) => decoder.flush(),
+            Self::Av1(decoder) => decoder.flush(),
+        }
+    }
+}
+
+/// A picture [`PicturesAhead`] decoded, and how many pictures of the movie are
+/// decoded with it.
+struct Picture {
+    decoded: usize,
+    rgba: Vec<u8>,
+}
+
+/// The pictures of a looping movie from its second on, decoded on a thread of
+/// their own: VERA's HD menu movie takes longer to decode than the menu has
+/// for a frame. Dropping it ends the thread.
+struct PicturesAhead {
+    ready: Receiver<Picture>,
+    /// Shown pictures' pixels, for the thread to write the next ones to.
+    spent: Sender<Vec<u8>>,
+}
+
+/// Pictures decoded and waiting, at most.
+const PICTURES_AHEAD: usize = 3;
+
+impl PicturesAhead {
+    fn start(media: Arc<MovieMedia>, mut decoder: VideoDecoder) -> std::io::Result<Self> {
+        let (send, ready) = std::sync::mpsc::sync_channel(PICTURES_AHEAD);
+        let (spent, pixels) = std::sync::mpsc::channel::<Vec<u8>>();
+        let run = move || {
+            let mut next = 1;
+            loop {
+                if next >= media.frame_count() {
+                    decoder.flush();
+                    next = 0;
+                }
+                let packet = media.video_packet(next);
+                if let Err(err) = packet.and_then(|packet| decoder.decode(packet)) {
+                    log::warn!("Skipping movie video frame {next}: {err}");
+                }
+                next += 1;
+                let mut rgba = pixels.try_recv().unwrap_or_else(|_| {
+                    vec![0; media.width() as usize * media.height() as usize * 4]
+                });
+                write_frame_rgba(decoder.current(), &mut rgba);
+                let picture = Picture {
+                    decoded: next,
+                    rgba,
+                };
+                if send.send(picture).is_err() {
+                    return;
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("Movie decoder".to_owned())
+            .spawn(run)?;
+        Ok(Self { ready, spent })
+    }
+
+    /// The last of the next `due` pictures that are ready.
+    fn take(&self, due: usize) -> Option<Picture> {
+        let mut last: Option<Picture> = None;
+        for picture in self.ready.try_iter().take(due) {
+            if let Some(skipped) = last.replace(picture) {
+                let _ = self.spent.send(skipped.rgba);
+            }
+        }
+        last
+    }
+}
+
+/// Where a surface's pictures come from.
+enum Pictures {
+    Here(VideoDecoder),
+    Ahead(PicturesAhead),
+}
+
 pub struct BinkMovieSurface {
-    file: BinkFile,
-    decoder: BinkDecoder,
+    media: Arc<MovieMedia>,
+    pictures: Pictures,
     current_frame: usize,
     clock: BinkFrameClock,
     texture: wgpu::Texture,
     batch_texture: BatchTexture,
     rgba: Vec<u8>,
+    /// VERA's blurred copy of the frame, while a page shows it.
+    backdrop: Option<MovieBackdrop>,
     looping: bool,
     source_archive: String,
 }
@@ -36,50 +152,106 @@ impl BinkMovieSurface {
         looping: bool,
         filter: wgpu::FilterMode,
     ) -> Result<Self, crate::assets::error::AssetError> {
-        let file = BinkFile::parse(bytes)?;
-        let mut decoder = BinkDecoder::new(&file.header)?;
-        let first_packet = file.video_packet(0)?;
-        let frame = decoder.decode_frame(first_packet)?;
-        let rgba = frame_to_rgba(frame);
+        let media = MovieMedia::Bink(BinkFile::parse(bytes)?);
+        Self::from_media(gpu, batch, media, source_archive, looping, filter)
+    }
+
+    /// Play already parsed media (`assets::movie_media::open_movie`).
+    pub fn from_media(
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        media: MovieMedia,
+        source_archive: String,
+        looping: bool,
+        filter: wgpu::FilterMode,
+    ) -> Result<Self, crate::assets::error::AssetError> {
+        if !crate::render::gpu::texture_fits(gpu.device(), [media.width(), media.height()]) {
+            return Err(crate::assets::error::AssetError::WebmMovieError {
+                reason: format!(
+                    "movie {}x{} exceeds GPU texture limit",
+                    media.width(),
+                    media.height()
+                ),
+            });
+        }
+        let mut decoder = VideoDecoder::new(&media)?;
+        decoder.decode(media.video_packet(0)?)?;
+        let rgba = frame_to_rgba(decoder.current());
         let (texture, batch_texture) = batch.create_updatable_texture(
-            &gpu.device,
-            &gpu.queue,
+            gpu.device(),
+            gpu.queue(),
             &rgba,
-            file.header.width,
-            file.header.height,
+            media.width(),
+            media.height(),
             filter,
         );
         Ok(Self {
-            file,
-            decoder,
+            media: Arc::new(media),
+            pictures: Pictures::Here(decoder),
             current_frame: 1,
             clock: BinkFrameClock::default(),
             texture,
             batch_texture,
             rgba,
+            backdrop: None,
             looping,
             source_archive,
         })
+    }
+
+    /// Decode this looping, silent movie ahead on a thread of its own from
+    /// now on ([`PicturesAhead`]). A build without threads keeps decoding here.
+    pub fn decode_ahead(mut self) -> std::io::Result<Self> {
+        if cfg!(target_arch = "wasm32") {
+            return Ok(self);
+        }
+        if let Pictures::Here(decoder) = self.pictures {
+            let ahead = PicturesAhead::start(self.media.clone(), decoder)?;
+            self.pictures = Pictures::Ahead(ahead);
+        }
+        Ok(self)
     }
 
     pub fn batch_texture(&self) -> &BatchTexture {
         &self.batch_texture
     }
 
+    /// Keep a blurred copy of each frame from now on, or drop it.
+    pub fn show_backdrop(&mut self, gpu: &GpuContext, batch: &BatchRenderer, shown: bool) {
+        if !shown {
+            self.backdrop = None;
+        } else if self.backdrop.is_none() {
+            let size = (self.width(), self.height());
+            self.backdrop = Some(MovieBackdrop::movie(gpu, batch, &self.rgba, size));
+        }
+    }
+
+    pub fn backdrop(&self) -> Option<&MovieBackdrop> {
+        self.backdrop.as_ref()
+    }
+
     pub fn width(&self) -> u32 {
-        self.file.header.width
+        self.media.width()
     }
 
     pub fn height(&self) -> u32 {
-        self.file.header.height
+        self.media.height()
     }
 
     pub fn fps(&self) -> f64 {
-        self.file.header.fps()
+        f64::from(self.media.fps_num()) / f64::from(self.media.fps_den().max(1))
+    }
+
+    pub fn fps_num(&self) -> u32 {
+        self.media.fps_num()
+    }
+
+    pub fn fps_den(&self) -> u32 {
+        self.media.fps_den()
     }
 
     pub fn frame_count(&self) -> usize {
-        self.file.frame_index.len()
+        self.media.frame_count()
     }
 
     pub fn source_archive(&self) -> &str {
@@ -92,13 +264,13 @@ impl BinkMovieSurface {
         self.current_frame
     }
 
-    pub fn file(&self) -> &BinkFile {
-        &self.file
+    pub fn media(&self) -> &MovieMedia {
+        &self.media
     }
 
     /// BinkPause(0) at 0x1000A5C5 invalidates the clock; the next BinkWait
     /// starts timing from the frame already on screen.
-    pub(crate) fn resume_clock(&mut self) {
+    pub fn resume_clock(&mut self) {
         self.clock.reanchor(self.current_frame);
     }
 
@@ -110,7 +282,7 @@ impl BinkMovieSurface {
         self.step_with_sound(gpu, elapsed_secs, MovieSoundTiming::Silent)
     }
 
-    pub(crate) fn step_with_sound(
+    pub fn step_with_sound(
         &mut self,
         gpu: &GpuContext,
         elapsed_secs: f64,
@@ -120,24 +292,44 @@ impl BinkMovieSurface {
         let due = self.clock.frames_due(
             elapsed,
             self.current_frame,
-            self.file.header.fps_num,
-            self.file.header.fps_den,
+            self.media.fps_num(),
+            self.media.fps_den(),
             sound,
         );
         self.advance_frames(gpu, due)
     }
 
     /// Decode in order and upload the last of the requested frames.
-    pub(crate) fn advance_frames(
+    pub fn advance_frames(
         &mut self,
         gpu: &GpuContext,
         due: usize,
     ) -> Result<BinkMovieStep, crate::assets::error::AssetError> {
+        let decoder = match &mut self.pictures {
+            Pictures::Here(decoder) => decoder,
+            Pictures::Ahead(ahead) => {
+                let Some(picture) = ahead.take(due) else {
+                    return Ok(BinkMovieStep::Unchanged);
+                };
+                if picture.decoded <= self.current_frame {
+                    // The movie began again, and its clock with it.
+                    self.clock = BinkFrameClock::default();
+                }
+                self.current_frame = picture.decoded;
+                let shown = std::mem::replace(&mut self.rgba, picture.rgba);
+                let _ = ahead.spent.send(shown);
+                self.upload_picture(gpu);
+                return Ok(BinkMovieStep::FrameUploaded);
+            }
+        };
         let mut changed = false;
         for i in 0..due {
-            if self.current_frame >= self.frame_count() {
+            if self.current_frame >= self.media.frame_count() {
                 if self.looping {
-                    self.restart_at_original_frame_one()?;
+                    decoder.flush();
+                    decoder.decode(self.media.video_packet(0)?)?;
+                    self.current_frame = 1;
+                    self.clock = BinkFrameClock::default();
                     changed = true;
                     break;
                 }
@@ -148,28 +340,28 @@ impl BinkMovieSurface {
                 }
                 break;
             }
-            let pkt = self.file.video_packet(self.current_frame)?;
-            match self.decoder.decode_frame(pkt) {
+            let pkt = self.media.video_packet(self.current_frame)?;
+            match decoder.decode(pkt) {
                 Ok(_) => changed = true,
                 // Two retail clips contain a single rejected picture. The decoder
                 // keeps its last good reference; audio and subtitles keep this slot.
-                Err(err) => log::warn!("Skipping Bink video frame {}: {err}", self.current_frame),
+                Err(err) => log::warn!("Skipping movie video frame {}: {err}", self.current_frame),
             }
             self.current_frame += 1;
         }
         if changed {
-            self.upload_current_frame(gpu);
+            // Intervening frames supply prediction data. Only the displayed frame
+            // needs RGB pixels, even when several frames were due on this redraw.
+            write_frame_rgba(decoder.current(), &mut self.rgba);
+            self.upload_picture(gpu);
             Ok(BinkMovieStep::FrameUploaded)
         } else {
             Ok(BinkMovieStep::Unchanged)
         }
     }
 
-    fn upload_current_frame(&mut self, gpu: &GpuContext) {
-        // Intervening frames supply prediction data. Only the displayed frame
-        // needs RGB pixels, even when several frames were due on this redraw.
-        write_frame_rgba(&self.decoder.cur, &mut self.rgba);
-        gpu.queue.write_texture(
+    fn upload_picture(&self, gpu: &GpuContext) {
+        gpu.queue().write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
                 mip_level: 0,
@@ -188,15 +380,9 @@ impl BinkMovieSurface {
                 depth_or_array_layers: 1,
             },
         );
-    }
-
-    fn restart_at_original_frame_one(&mut self) -> Result<(), crate::assets::error::AssetError> {
-        self.decoder.flush();
-        let pkt = self.file.video_packet(0)?;
-        self.decoder.decode_frame(pkt)?;
-        self.current_frame = 1;
-        self.clock = BinkFrameClock::default();
-        Ok(())
+        if let Some(backdrop) = &self.backdrop {
+            backdrop.update(gpu, &self.rgba);
+        }
     }
 }
 
@@ -229,7 +415,7 @@ fn write_frame_rgba(frame: &BinkFrame, out: &mut [u8]) {
     }
 }
 
-pub(crate) enum MovieSoundTiming {
+pub enum MovieSoundTiming {
     Silent,
     Playing,
     /// Real PCM delivered before the mixer started inserting silence.
@@ -239,7 +425,7 @@ pub(crate) enum MovieSoundTiming {
 /// BINKW32 BinkWait (0x1000A3C0) compares integer millisecond deadlines
 /// measured from one clock origin. Frame zero was decoded when the movie opened.
 #[derive(Default)]
-pub(crate) struct BinkFrameClock {
+pub struct BinkFrameClock {
     elapsed: Duration,
     baseline_frame: usize,
 }
@@ -250,7 +436,7 @@ impl BinkFrameClock {
         self.baseline_frame = decoded_frames - 1;
     }
 
-    pub(crate) fn frames_due(
+    pub fn frames_due(
         &mut self,
         elapsed: Duration,
         decoded_frames: usize,

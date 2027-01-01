@@ -8,11 +8,11 @@
 //! owns the render pass, the camera, the buffers, and the parent-compose order:
 //! it submits the buffers this pass returns in the verified C8 sequence.
 //!
-//! Slice 5 adds `paint_modal_shp`: the shared mode-2 SHP modal emitter (PUDLGBGN
-//! frame 0 background + MNBTTN owner-draw type-3 button + body/OK labels). It is
+//! Slice 5 adds `paint_modal_sprites`: the shared mode-2 SHP modal emitter
+//! (PUDLGBGN frame 0 background + MNBTTN owner-draw type-3 buttons). It is
 //! source-atlas-neutral — the caller passes the resolved chrome entries (the modal
-//! art lives in the skirmish chrome atlas today) so the emitter stays a pure
-//! composition the quit-confirm and validation modals both delegate to.
+//! art lives in the skirmish chrome atlas today). The boxes' texts are their
+//! widgets' (`app::frontend::skirmish_shell_render::shell_box`).
 
 use std::borrow::Cow;
 
@@ -34,6 +34,8 @@ use vera20k_gui::shell::list::{
 /// Parent background sits behind the movie in the Z stack. Greater depth =
 /// farther back, so this must exceed `MOVIE_DEPTH`. 0xE2-only (the main-menu
 /// MNSCRN parent bg); kept here so the whole compose order lives in one place.
+/// VERA's widescreen main menu's blurred picture, behind the background.
+pub const WIDE_BACKDROP_DEPTH: f32 = 0.00099;
 pub const PARENT_BACKGROUND_DEPTH: f32 = 0.00098;
 pub const MOVIE_DEPTH: f32 = 0.00095;
 pub const CHROME_DEPTH: f32 = 0.00085;
@@ -78,16 +80,61 @@ fn entry_sprite(
     size: [f32; 2],
     depth: f32,
 ) -> SpriteInstance {
-    SpriteInstance {
-        position: [x, y],
+    quad(
+        [x, y],
         size,
-        uv_origin: entry.uv_origin,
-        uv_size: entry.uv_size,
+        (entry.uv_origin, entry.uv_size),
+        [1.0; 3],
+        1.0,
         depth,
-        tint: [1.0, 1.0, 1.0],
-        alpha: 1.0,
+    )
+}
+
+/// One quad on the target: `size` pixels from `position`, sampling `uv`
+/// (origin, size) in `tint` and `alpha` at `depth`. Every shell skin's
+/// picture and solid fill (a white texel) is one, and so is each of the
+/// HUD paint's fills and pictures (`HudPaint::build`).
+pub fn quad(
+    position: [f32; 2],
+    size: [f32; 2],
+    (uv_origin, uv_size): ([f32; 2], [f32; 2]),
+    tint: [f32; 3],
+    alpha: f32,
+    depth: f32,
+) -> SpriteInstance {
+    SpriteInstance {
+        position,
+        size,
+        uv_origin,
+        uv_size,
+        depth,
+        tint,
+        alpha,
         ..Default::default()
     }
+}
+
+/// How dark [`wide_list_shade`] makes the picture behind a list's rows.
+const WIDE_LIST_SHADE: f32 = 0.5;
+
+/// VERA: the darker ground of a list box `window` over a wide page's picture,
+/// inside its frame ring, from the atlas's white `pixel`.
+pub fn wide_list_shade(pixel: ChromeAtlasEntry, window: RectPx, depth: f32) -> SpriteInstance {
+    let inside = RectPx::new(window.x + 1, window.y + 1, window.w - 1, window.h - 1);
+    wide_shade(pixel, inside, WIDE_LIST_SHADE, depth)
+}
+
+/// VERA: black over `rect` of a wide page's picture at `alpha`, from the
+/// atlas's white `pixel`.
+pub fn wide_shade(pixel: ChromeAtlasEntry, rect: RectPx, alpha: f32, depth: f32) -> SpriteInstance {
+    quad(
+        [rect.x as f32, rect.y as f32],
+        [rect.w as f32, rect.h as f32],
+        (pixel.uv_origin, pixel.uv_size),
+        [0.0; 3],
+        alpha,
+        depth,
+    )
 }
 
 /// One chrome atlas entry stretched to `size`, top-left at `(x, y)`.
@@ -136,16 +183,66 @@ pub fn push_tinted_entry(
     tint: [f32; 3],
     depth: f32,
 ) {
-    out.push(SpriteInstance {
+    let (position, size) = (
+        [rect.x as f32, rect.y as f32],
+        [rect.w as f32, rect.h as f32],
+    );
+    out.push(quad(
+        position,
+        size,
+        (entry.uv_origin, entry.uv_size),
         tint,
-        ..entry_sprite(
-            entry,
-            rect.x as f32,
-            rect.y as f32,
-            [rect.w as f32, rect.h as f32],
+        1.0,
+        depth,
+    ));
+}
+
+/// One chrome atlas entry as a horizontal 3-slice over `rect`: its `caps`
+/// (left, right) native columns at whole-pixel scale, and its middle
+/// stretched to fill the rest, so a face keeps its bevel ends at any width.
+pub fn push_entry_sliced(
+    out: &mut Vec<SpriteInstance>,
+    entry: ChromeAtlasEntry,
+    rect: RectPx,
+    caps: (i32, i32),
+    scale: ShellScale,
+    depth: f32,
+) {
+    let (native_w, native_h) = entry.native_size();
+    if native_w <= 0 || native_h <= 0 || rect.w <= 0 {
+        return;
+    }
+    let grow = |n: i32| (n as f32 * scale.factor()).round() as i32;
+    let (mut left, mut right) = (grow(caps.0), grow(caps.1));
+    if left + right > rect.w {
+        // Too narrow for both caps: share what there is.
+        let total = (left + right).max(1);
+        left = left * rect.w / total;
+        right = rect.w - left;
+    }
+    let middle = rect.w - left - right;
+    let ux = entry.uv_size[0] / native_w as f32;
+    let mut push = |x: i32, w: i32, source_x: i32, source_w: i32| {
+        if w <= 0 || source_w <= 0 {
+            return;
+        }
+        let uv_origin = [
+            entry.uv_origin[0] + source_x as f32 * ux,
+            entry.uv_origin[1],
+        ];
+        let uv_size = [source_w as f32 * ux, entry.uv_size[1]];
+        out.push(quad(
+            [x as f32, rect.y as f32],
+            [w as f32, rect.h as f32],
+            (uv_origin, uv_size),
+            [1.0; 3],
+            1.0,
             depth,
-        )
-    });
+        ));
+    };
+    push(rect.x, left, 0, caps.0);
+    push(rect.x + left, middle, caps.0, native_w - caps.0 - caps.1);
+    push(rect.x + left + middle, right, native_w - caps.1, caps.1);
 }
 
 /// One chrome atlas entry at its native size, top-left at `(x, y)`.
@@ -497,6 +594,37 @@ pub fn paint_chrome(
     out
 }
 
+/// The authored width of each end of the lower strip's frame, which
+/// [`paint_wide_lower_strip`] never stretches.
+const LOWER_STRIP_END_W: f32 = 16.0;
+
+/// A VERA wide page's lower strip: LWSCRNL's (`entry`) two ends at the page's
+/// scale and its middle stretched between them.
+pub fn paint_wide_lower_strip(
+    entry: Option<ChromeAtlasEntry>,
+    strip: RectPx,
+    scale: ShellScale,
+    depth: f32,
+) -> Vec<SpriteInstance> {
+    let mut out = Vec::new();
+    let Some(entry) = entry else {
+        return out;
+    };
+    let end = (LOWER_STRIP_END_W * scale.factor()).round() as i32;
+    let end_u = LOWER_STRIP_END_W / entry.pixel_size[0].max(1.0);
+    let mut push = |x: i32, w: i32, from: f32, part: f32| {
+        let mut slice = entry;
+        slice.uv_origin[0] += entry.uv_size[0] * from;
+        slice.uv_size[0] *= part;
+        let rect = RectPx::new(strip.x + x, strip.y, w, strip.h);
+        push_entry(&mut out, slice, rect, depth);
+    };
+    push(0, end, 0.0, end_u);
+    push(end, strip.w - 2 * end, end_u, 1.0 - 2.0 * end_u);
+    push(strip.w - end, end, 1.0 - end_u, end_u);
+    out
+}
+
 /// `RightPanel__Draw`'s column (`0x0072E450`): the SDTP top cap, the
 /// SDBTNBKGD tile rows with the SDBTNANM frame-10 `overlay` right-aligned
 /// over each when given, and the SDBTM bottom cap's top rows, at `depths`.
@@ -529,7 +657,7 @@ pub fn push_right_panel_column(
 /// draw order (later on top): the parent paint's SDTP frame 1
 /// (`0x0072E8C0`) when steady, or the slide engine's SDTP and SDWRNTMP
 /// draws of one tick ([`crate::ui::shell::slide::SlideColumn::panel_art`]).
-pub(crate) fn paint_top_panel(
+pub fn paint_top_panel(
     atlas: &MainMenuShellChromeAtlas,
     panel: RightPanelRects,
     art: &[PanelArt],
@@ -548,7 +676,7 @@ pub(crate) fn paint_top_panel(
 /// The slide engine's top-panel draws of one tick (`0x006071E0`) in draw
 /// order, later on top: each shape `entry` resolves, stretched with the
 /// panel and placed by [`panel_art_origin`], from `depth` forward.
-pub(crate) fn push_panel_art(
+pub fn push_panel_art(
     out: &mut Vec<SpriteInstance>,
     panel: RightPanelRects,
     art: &[PanelArt],
@@ -575,7 +703,7 @@ pub(crate) fn push_panel_art(
 /// The slide engine's SDBTNANM draws (`0x006071E0`): each frame right-aligned
 /// over its tile row of [`paint_chrome`]'s column, in draw order (later on
 /// top), in place of the buttons.
-pub(crate) fn paint_slide_column(
+pub fn paint_slide_column(
     atlas: &MainMenuShellChromeAtlas,
     panel: RightPanelRects,
     draws: &[ColumnDraw],
@@ -594,7 +722,7 @@ pub(crate) fn paint_slide_column(
 /// Each slide draw's SDBTNANM `frames` entry in the cell its native canvas
 /// occupies on its tile row, scaled like the button authored there, from
 /// `depth` forward.
-pub(crate) fn push_column_frames(
+pub fn push_column_frames(
     out: &mut Vec<SpriteInstance>,
     panel: RightPanelRects,
     frames: &[Option<ChromeAtlasEntry>],
@@ -635,7 +763,7 @@ pub fn column_button(
 /// shell backdrop (`0x0072E820(0)`, painted by `0x0052FEC0` between dialogs)
 /// draws it: every tile row closed (SDBTNANM frame 10), the state a slide-out
 /// ends in.
-pub(crate) fn shuttered_column(panel: RightPanelRects) -> Vec<ColumnDraw> {
+pub fn shuttered_column(panel: RightPanelRects) -> Vec<ColumnDraw> {
     (0..panel.tile_count.max(0) as u32)
         .map(|row| ColumnDraw { row, frame: 10 })
         .collect()
@@ -673,7 +801,8 @@ fn paint_scaled_warning_monitor(
         return paint_kind4_static(entry, monitor, scale);
     }
     let native_window = scale.base_rect(monitor);
-    let mut sprite = paint_kind4_static(entry, native_window, crate::ui::shell::geom::RETAIL_SCALE)?;
+    let mut sprite =
+        paint_kind4_static(entry, native_window, crate::ui::shell::geom::RETAIL_SCALE)?;
     let drawn = scale.scale_rect(RectPx::new(
         sprite.position[0] as i32,
         sprite.position[1] as i32,
@@ -881,23 +1010,6 @@ pub fn paint_modal_sprites(
     out
 }
 
-/// Compose the full mode-2 SHP modal: [`paint_modal_sprites`] plus the body/button
-/// labels at the modal's front-most text depth, all using the layout's scale.
-pub fn paint_modal_shp(
-    font: &BitFont,
-    background: Option<SkirmishShellChromeEntry>,
-    button_frames: ModalButtonFrames,
-    dialog: RectPx,
-    buttons: &[ModalButton],
-    labels: &[PaintLabel<'_>],
-    scale: ShellScale,
-    depths: ModalDepths,
-) -> ModalDraw {
-    let sprites = paint_modal_sprites(background, button_frames, dialog, buttons, scale, depths);
-    let text = paint_labels_at_depth_scaled(font, labels, depths.text, scale.factor());
-    ModalDraw { sprites, text }
-}
-
 /// Center the button art, grown by `scale`, on its control rect (matches the
 /// existing modal button placement: integer-halved gaps on each axis).
 fn modal_button_centered_position(
@@ -926,12 +1038,6 @@ mod tests {
         }
     }
 
-    fn one_sprite(push: impl Fn(&mut Vec<SpriteInstance>)) -> SpriteInstance {
-        let mut out = Vec::new();
-        push(&mut out);
-        out.pop().expect("one instance")
-    }
-
     /// The panel's drift factor is read off its own top cap: 199 native rows at
     /// every retail screen size, the scaled row count on a responsive panel.
     #[test]
@@ -951,38 +1057,12 @@ mod tests {
             assert_eq!(panel.stretch(), (1.0, 1.0), "{w}x{h}");
             assert_eq!(panel.tile.w, RIGHT_PANEL_WIDTH, "{w}x{h}");
         }
-    }
 
-    /// SDBTM is a 168x65 SHP whose bottom cap shows 23 rows. Stretching the cap
-    /// must show the same 23 source rows over a taller rect, not reveal more of
-    /// the SHP or keep the rect at 23 px.
-    #[test]
-    fn clipped_top_stretches_the_destination_and_keeps_the_source_rows() {
-        let entry = fake_entry(168.0, 65.0);
-        let retail = one_sprite(|out| {
-            push_entry_top_clipped(
-                out,
-                entry,
-                RectPx::new(632, 577, 168, 23),
-                1.0,
-                CHROME_DEPTH,
-            )
-        });
-        assert_eq!(retail.size, [168.0, 23.0]);
-        assert_eq!(retail.uv_size[1], 23.0 / 65.0);
-
-        let stretched = one_sprite(|out| {
-            push_entry_top_clipped(
-                out,
-                entry,
-                RectPx::new(1264, 1154, 336, 46),
-                2.0,
-                CHROME_DEPTH,
-            )
-        });
-        assert_eq!(stretched.size, [336.0, 46.0]);
-        assert_eq!(stretched.uv_size, retail.uv_size);
-        assert_eq!(stretched.uv_origin, retail.uv_origin);
+        // A window smaller than 800x600 shrinks the panel, and its art with it
+        // (a 960x480 window: the map button no longer overhangs).
+        let small = retail.scaled(crate::ui::shell::geom::shell_scale(960, 480));
+        let (x, y) = small.stretch();
+        assert!((x - 0.8).abs() < 0.01 && (y - 0.8).abs() < 0.01, "{x}x{y}");
     }
 
     #[test]
@@ -991,7 +1071,9 @@ mod tests {
         // zero, y half-gap is one (0x0061595E..0x0061597E).
         let window = RectPx::new(670, 47, 93, 55);
         let entry = fake_entry(92.0, 53.0);
-        let retail = paint_scaled_warning_monitor(entry, window, crate::ui::shell::geom::RETAIL_SCALE).unwrap();
+        let retail =
+            paint_scaled_warning_monitor(entry, window, crate::ui::shell::geom::RETAIL_SCALE)
+                .unwrap();
         assert_eq!(retail.position, [670.0, 48.0]);
         let scale = crate::ui::shell::geom::shell_scale(1600, 1200);
         let scaled = paint_scaled_warning_monitor(entry, scale.scale_rect(window), scale).unwrap();
@@ -1002,9 +1084,12 @@ mod tests {
     #[test]
     fn warning_monitor_preserves_retail_640_and_downscaled_placement() {
         let entry = fake_entry(92.0, 53.0);
-        let retail =
-            paint_scaled_warning_monitor(entry, RectPx::new(510, 47, 93, 55), crate::ui::shell::geom::RETAIL_SCALE)
-                .unwrap();
+        let retail = paint_scaled_warning_monitor(
+            entry,
+            RectPx::new(510, 47, 93, 55),
+            crate::ui::shell::geom::RETAIL_SCALE,
+        )
+        .unwrap();
         assert_eq!(retail.position, [510.0, 48.0]);
         let scale = crate::ui::shell::geom::shell_scale(400, 300);
         let window = scale.scale_rect(RectPx::new(670, 47, 93, 55));
@@ -1030,38 +1115,21 @@ mod tests {
     fn warning_monitor_shape_follows_the_layout_scale() {
         let entry = fake_entry(62.0, 44.0);
         let window = RectPx::new(640, 30, 200, 200);
-        let retail = paint_kind4_static(entry, window, crate::ui::shell::geom::RETAIL_SCALE).expect("shape");
+        let retail =
+            paint_kind4_static(entry, window, crate::ui::shell::geom::RETAIL_SCALE).expect("shape");
         assert_eq!(retail.size, [62.0, 44.0]);
         // Integer-halved gaps: (200-62)/2 right, (200-44)/2 down.
         assert_eq!(retail.position, [709.0, 108.0]);
 
-        let stretched =
-            paint_kind4_static(entry, window, crate::ui::shell::geom::shell_scale(1600, 1200)).expect("shape");
+        let stretched = paint_kind4_static(
+            entry,
+            window,
+            crate::ui::shell::geom::shell_scale(1600, 1200),
+        )
+        .expect("shape");
         // 2x on both axes, then re-centred in the same window.
         assert_eq!(stretched.size, [124.0, 88.0]);
         assert_eq!(stretched.position, [678.0, 86.0]);
-    }
-
-    #[test]
-    fn campaign_score_emblem_uses_kind4_centering_and_clips_to_static_client() {
-        let layout = crate::ui::campaign_score_shell::CampaignScoreLayout::compute(
-            Default::default(),
-            800,
-            600,
-            0,
-        );
-        let window = layout
-            .control_rect(crate::ui::campaign_score_shell::SCORE_ART_REGION_STATIC)
-            .expect("campaign score art static");
-        // 0x00608500 sizes the 0x72B window to the SCRA frame exactly, so the
-        // kind-4 draw fills it without centering or clipping.
-        assert_eq!(window, RectPx::new(104, 142, 424, 220));
-        let sprite = paint_kind4_static(fake_entry(424.0, 220.0), window, crate::ui::shell::geom::RETAIL_SCALE)
-            .expect("kind-4 SCRA frame");
-
-        assert_eq!(sprite.position, [104.0, 142.0]);
-        assert_eq!(sprite.size, [424.0, 220.0]);
-        assert_eq!(sprite.uv_size, [1.0, 1.0]);
     }
 
     fn fake_skirmish_entry(
@@ -1081,38 +1149,6 @@ mod tests {
         button: 0.4,
         text: 0.3,
     };
-
-    #[test]
-    fn modal_labels_grow_with_the_panel_and_button_art() {
-        let font = crate::render::bit_font::tests::make_test_font(&[(b'A' as u16, 6)], 4);
-        let draw = |scale: ShellScale| {
-            let rect = scale.scale_rect(RectPx::new(175, 137, 451, 326));
-            paint_modal_shp(
-                &font,
-                Some(fake_skirmish_entry([0.0; 2], [1.0; 2], [451.0, 326.0])),
-                ModalButtonFrames::default(),
-                rect,
-                &[],
-                &[PaintLabel {
-                    text: "A".into(),
-                    rect,
-                    align: ShellAlign::NONE,
-                    rgb: SHELL_TEXT_RGB_ENABLED,
-                    path_a_reveal: None,
-                }],
-                scale,
-                MODAL_DEPTHS,
-            )
-        };
-        let retail = draw(crate::ui::shell::geom::RETAIL_SCALE);
-        let fitted = draw(crate::ui::shell::geom::shell_scale(1600, 1200));
-        assert_eq!(fitted.sprites[0].size, [902.0, 652.0]);
-        let glyph = &retail.text[0].instances[0];
-        let grown = &fitted.text[0].instances[0];
-        assert_eq!(grown.size, glyph.size.map(|v| v * 2.0));
-        assert_eq!(grown.position, glyph.position.map(|v| v * 2.0));
-        assert_eq!(fitted.text[0].scissor.w, retail.text[0].scissor.w * 2);
-    }
 
     #[test]
     fn progress_background_is_clipped_to_original_dialog_client() {
@@ -1223,40 +1259,5 @@ mod tests {
         assert_eq!(sprites[0].size, [400.0, 240.0]);
         assert_eq!(sprites[1].size, [160.0, 40.0]);
         assert_eq!(sprites[1].position, [730.0, 590.0]);
-    }
-
-    /// Two buttons (OK + Cancel) share the frame set; each resolves its own state.
-    #[test]
-    fn modal_sprites_draw_multiple_buttons() {
-        let up = fake_skirmish_entry([0.3, 0.0], [0.05, 0.05], [80.0, 20.0]);
-        let pressed_frame = fake_skirmish_entry([0.6, 0.0], [0.05, 0.05], [80.0, 20.0]);
-        let frames = ModalButtonFrames {
-            up: Some(up),
-            disabled: None,
-            pressed: Some(pressed_frame),
-        };
-        // OK pressed, Cancel idle.
-        let sprites = paint_modal_sprites(
-            None,
-            frames,
-            RectPx::new(0, 0, 10, 10),
-            &[
-                ModalButton {
-                    rect: RectPx::new(100, 100, 90, 30),
-                    pressed: true,
-                    enabled: true,
-                },
-                ModalButton {
-                    rect: RectPx::new(100, 140, 90, 30),
-                    pressed: false,
-                    enabled: true,
-                },
-            ],
-            crate::ui::shell::geom::RETAIL_SCALE,
-            MODAL_DEPTHS,
-        );
-        assert_eq!(sprites.len(), 2);
-        assert_eq!(sprites[0].uv_origin, pressed_frame.uv_origin); // OK pressed
-        assert_eq!(sprites[1].uv_origin, up.uv_origin); // Cancel idle
     }
 }

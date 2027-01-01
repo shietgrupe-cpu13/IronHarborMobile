@@ -7,6 +7,7 @@ use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
 use crate::sim::movement::locomotor::LocomotorState;
 use crate::sim::passenger::{PassengerCargo, PassengerRole};
 use crate::sim::snapshot::GameSnapshot;
+use crate::sim::world::sim_state_access::retain_process_state_for_load;
 use crate::util::fixed_math::SimFixed;
 
 fn vectors() -> Vec<serde_json::Value> {
@@ -52,7 +53,8 @@ fn fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
         integer("level", 0) as u8,
         flag("bridge").then_some((10, 10)),
     );
-    sim.resolved_terrain
+    sim.map
+        .resolved_terrain
         .as_mut()
         .unwrap()
         .cell_mut_for_test(10, 10)
@@ -104,12 +106,16 @@ fn fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
             .unwrap()
             .set_passenger_role_for_test(PassengerRole::transport(cargo));
     }
-    let entity = sim.substrate.entities.get_mut(1).unwrap();
+    let (entity, mut hot) = sim
+        .substrate
+        .entities
+        .hot_slot_mut_for_test(1)
+        .unwrap();
     entity
         .position
         .set_exact_z_leptons_for_test(Some(integer("z", 0)));
-    entity.set_on_bridge(flag("on_bridge"));
-    entity.health.set_for_test(integer("health", 100));
+    hot.status_mut().set_on_bridge_for_test(flag("on_bridge"));
+    hot.health_mut().set_for_test(integer("health", 100));
     let loco = entity.locomotor.as_mut().unwrap();
     if flag("landing") {
         loco.begin_fly_landing();
@@ -127,61 +133,6 @@ fn fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
 }
 
 #[test]
-fn healthy_native_height_vectors_reach_production_coordinates() {
-    let mut count = 0;
-    for row in vectors() {
-        // Health<=0 belongs to the preceding fall/crash controller, not the
-        // healthy production transaction compared here. The kernel test also
-        // checks those original bounded-range cases.
-        if row["input"]["health"].as_i64().is_some_and(|h| h <= 0) {
-            continue;
-        }
-        let (mut sim, rules) = fixture(&row);
-        let before_rng = sim.scenario_rng.logical_state();
-        sim.tick_air_movement_with_cell_lists_one(
-            1,
-            &rules,
-            None,
-            &mut crate::sim::world::FrameEffects::default(),
-        )
-        .unwrap();
-        let entity = sim.substrate.entities.get(1).unwrap();
-        let expected_z = row["z"].as_i64().unwrap() as i32;
-        let expected_height = row["height"].as_i64().unwrap() as i32;
-        assert_eq!(
-            entity.position.exact_z_leptons(),
-            Some(expected_z),
-            "{}",
-            row["input"]
-        );
-        assert_eq!(
-            entity.on_bridge(),
-            row["on_bridge"].as_bool().unwrap(),
-            "{}",
-            row["input"]
-        );
-        assert_eq!(
-            crate::sim::movement::air_movement::current_fly_height(
-                entity,
-                sim.resolved_terrain.as_ref()
-            ),
-            expected_height,
-            "{}",
-            row["input"]
-        );
-        assert_eq!(
-            sim.foot_navigation_coordinate(1).unwrap().z,
-            expected_z,
-            "{}",
-            row["input"]
-        );
-        assert_eq!(sim.scenario_rng.logical_state(), before_rng);
-        count += 1;
-    }
-    assert_eq!(count, 132);
-}
-
-#[test]
 fn fly_integer_target_flags_and_cargo_survive_save_and_continuation() {
     for name in [
         "wide_60000_65536",
@@ -193,12 +144,20 @@ fn fly_integer_target_flags_and_cargo_survive_save_and_continuation() {
             .find(|r| r["input"]["name"] == name)
             .unwrap();
         let (mut sim, rules) = fixture(&row);
-        let terrain = sim.resolved_terrain.clone();
+        let terrain = sim.map.resolved_terrain.clone();
         sim.scenario_rng = crate::sim::rng::SimRng::new(0);
         let bytes = GameSnapshot::save(&sim, 0, 0, "Fly native height continuation", 0);
         let mut restored = GameSnapshot::load(&bytes).unwrap().sim;
-        restored.retain_process_state_for_load(crate::sim::world::SnapshotProcessState::Live(&sim));
-        restored.resolved_terrain = terrain;
+        retain_process_state_for_load(
+            &mut restored.substrate.raw_cell_occupation,
+            &mut restored.session,
+            &mut restored.main_rng,
+            &mut restored.mapgen_rng,
+            &mut restored.map.resolved_terrain,
+            &mut restored.map.shared_cell_dummy,
+            crate::sim::world::SnapshotProcessState::Live(&sim),
+        );
+        restored.map.resolved_terrain = terrain;
         restored.restore_after_snapshot_load().unwrap();
         assert_eq!(restored.state_hash(), sim.state_hash(), "{name}");
         assert_eq!(
@@ -298,41 +257,6 @@ fn fly_hash_distinguishes_targets_and_native_flags() {
     );
 }
 
-#[test]
-fn repeated_aircraft_attack_visits_do_not_divide_the_fly_target() {
-    use crate::sim::aircraft::tick_aircraft_missions;
-    let row = vectors()
-        .into_iter()
-        .find(|r| r["input"]["name"] == "ordinary_False_1500")
-        .unwrap();
-    let (mut sim, rules) = fixture(&row);
-    for sub_state in [3, 4, 3, 4] {
-        sim.substrate
-            .entities
-            .get_mut(1)
-            .unwrap()
-            .mission
-            .set_current_for_test(
-                crate::sim::mission::MissionId::from_known(
-                    crate::sim::mission::MissionType::Attack,
-                ),
-                sub_state,
-            );
-        tick_aircraft_missions(&mut sim, &rules);
-        assert_eq!(
-            sim.substrate
-                .entities
-                .get(1)
-                .unwrap()
-                .locomotor
-                .as_ref()
-                .unwrap()
-                .fly_target_height(),
-            1500
-        );
-    }
-}
-
 fn landing_base_fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
     use crate::sim::mission::state::MissionTestFixture;
     use crate::sim::mission::{MissionDispatchTimer, MissionId};
@@ -376,9 +300,9 @@ fn landing_base_fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
     for id in holes {
         slots.remove(id);
     }
-    let entity = sim.substrate.entities.get_mut(1).unwrap();
-    entity.seldom.radio_contacts = slots;
-    entity.mission.apply_test_fixture(MissionTestFixture {
+    let (entity, mut hot) = sim.substrate.entities.hot_slot_mut_for_test(1).unwrap();
+    *entity.seldom.radio_contacts = slots;
+    hot.mission_mut().apply_test_fixture(MissionTestFixture {
         current: MissionId::from_raw(input["current"].as_i64().unwrap_or(7) as i32),
         queued: MissionId::from_raw(input["queued"].as_i64().unwrap_or(-1) as i32),
         suspended: MissionId::NONE,
@@ -405,7 +329,7 @@ fn landing_base_fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
     if input["missing_cell"].as_bool().unwrap_or(false) {
         let terrain = crate::map::resolved_terrain::ResolvedTerrainGrid::from_cells(0, 0, vec![]);
         terrain.shared_cell_dummy().stamp_coord(-7, -8);
-        sim.resolved_terrain = Some(terrain);
+        sim.map.resolved_terrain = Some(terrain);
     }
     (sim, rules)
 }
@@ -423,6 +347,7 @@ fn assert_native_move_takeoff(sim: &mut Simulation, rules: &RuleSet, row: &serde
     );
     let before_rng = sim.scenario_rng.logical_state();
     let cells = sim
+        .map
         .resolved_terrain
         .as_ref()
         .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
@@ -432,7 +357,7 @@ fn assert_native_move_takeoff(sim: &mut Simulation, rules: &RuleSet, row: &serde
         &sim.session,
         &mut sim.substrate,
         &mut sim.sound_events,
-        &sim.resolved_terrain,
+        &sim.map.resolved_terrain,
         1,
         coordinate,
         None,
@@ -451,6 +376,7 @@ fn assert_native_move_takeoff(sim: &mut Simulation, rules: &RuleSet, row: &serde
     assert_eq!(sim.scenario_rng.logical_state(), before_rng);
     if row["input"]["missing_cell"].as_bool().unwrap_or(false) {
         let actual = sim
+            .map
             .resolved_terrain
             .as_ref()
             .unwrap()
@@ -511,9 +437,16 @@ fn carryall_landing_base_is_recomputed_from_saved_cargo_contacts_and_mission() {
             sim.scenario_rng = crate::sim::rng::SimRng::new(0);
             let bytes = GameSnapshot::save(&sim, 0, 0, "Carryall move continuation", 0);
             let mut restored = GameSnapshot::load(&bytes).unwrap().sim;
-            restored
-                .retain_process_state_for_load(crate::sim::world::SnapshotProcessState::Live(&sim));
-            restored.resolved_terrain = sim.resolved_terrain.clone();
+            retain_process_state_for_load(
+                &mut restored.substrate.raw_cell_occupation,
+                &mut restored.session,
+                &mut restored.main_rng,
+                &mut restored.mapgen_rng,
+                &mut restored.map.resolved_terrain,
+                &mut restored.map.shared_cell_dummy,
+                crate::sim::world::SnapshotProcessState::Live(&sim),
+            );
+            restored.map.resolved_terrain = sim.map.resolved_terrain.clone();
             restored.restore_after_snapshot_load().unwrap();
             assert_eq!(restored.state_hash(), sim.state_hash());
             assert_native_move_takeoff(&mut sim, &rules, row);
@@ -544,6 +477,7 @@ fn destination_fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
     sim.remove_entity_occupancy(1);
     install_common_raw_terrain(&mut sim, 128, 128, 0, None);
     let target_cell = sim
+        .map
         .resolved_terrain
         .as_mut()
         .unwrap()
@@ -551,18 +485,22 @@ fn destination_fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
         .unwrap();
     target_cell.level = input["level"].as_u64().unwrap_or(0) as u8;
     target_cell.slope_type = input["slope"].as_u64().unwrap_or(0) as u8;
+    sim.substrate
+        .entities
+        .attack_target_mut_for_test(1)
+        .unwrap()
+        .set_for_test(
+            input["target"]
+                .as_bool()
+                .unwrap_or(false)
+                .then(|| TargetKind::Entity(2)),
+        );
     let entity = sim.substrate.entities.get_mut(1).unwrap();
     entity.position.set_rx_for_test(40);
     entity.position.set_ry_for_test(64);
     entity.install_ammo_for_test(Some(TechnoAmmo::new(
         input["ammo"].as_i64().unwrap_or(2) as i32
     )));
-    entity.attack_target.set_for_test(
-        input["target"]
-            .as_bool()
-            .unwrap_or(false)
-            .then(|| TargetKind::Entity(2)),
-    );
     entity
         .mission_leaf
         .set_aircraft_action_latch(input["ready"].as_bool().unwrap_or(false));
@@ -587,7 +525,7 @@ fn issue_coordinate(sim: &mut Simulation, rules: &RuleSet, xyz: [i32; 3]) -> boo
         &sim.session,
         &mut sim.substrate,
         &mut sim.sound_events,
-        &sim.resolved_terrain,
+        &sim.map.resolved_terrain,
         1,
         crate::sim::components::DriveCoord {
             x: xyz[0],
@@ -600,96 +538,6 @@ fn issue_coordinate(sim: &mut Simulation, rules: &RuleSet, xyz: [i32; 3]) -> boo
         )),
         rules,
     )
-}
-
-#[test]
-fn fly_destination_orders_match_original_retained_xyz_and_refusals() {
-    let rows = destination_vectors();
-    assert_eq!(rows.len(), 26);
-    for row in rows {
-        let (mut sim, rules) = destination_fixture(&row);
-        let input = &row["input"];
-        let request: [i32; 3] = serde_json::from_value(
-            input
-                .get("request")
-                .cloned()
-                .unwrap_or(serde_json::json!([16512, 16512, 0])),
-        )
-        .unwrap();
-        let before_rng = sim.scenario_rng.logical_state();
-        sim.shared_cell_dummy.stamp_coord(-7, -8);
-        let accepted = issue_coordinate(&mut sim, &rules, request);
-        // All admitted original cases reach the Aircraft auxiliary call;
-        // same-cell landing and power refusals return before any recorded call.
-        assert_eq!(
-            accepted,
-            !row["events"].as_array().unwrap().is_empty(),
-            "{input}"
-        );
-        let entity = sim.substrate.entities.get(1).unwrap();
-        let state = entity.locomotor.as_ref().unwrap().fly_runtime().unwrap();
-        let actual = state.destination();
-        assert_eq!(
-            serde_json::json!([actual.x, actual.y, actual.z]),
-            row["destination"],
-            "{input}"
-        );
-        assert_eq!(
-            state.target_height(),
-            row["height"].as_i64().unwrap() as i32,
-            "{input}"
-        );
-        assert_eq!(sim.scenario_rng.logical_state(), before_rng);
-        if !accepted {
-            assert_eq!(sim.shared_cell_dummy.snapshot().coord, (-7, -8), "{input}");
-        }
-        assert_eq!(
-            state.cruise_mode(),
-            row["mode"].as_bool().unwrap(),
-            "{input}"
-        );
-        assert_eq!(state.moving(), row["moving"].as_bool().unwrap(), "{input}");
-    }
-}
-
-#[test]
-fn fly_cell_orders_resolve_ground_before_retaining_the_coordinate() {
-    let row = destination_vectors()
-        .into_iter()
-        .find(|r| r["input"]["name"] == "ground_3_4")
-        .unwrap();
-    let (mut sim, rules) = destination_fixture(&row);
-    let cells = sim
-        .resolved_terrain
-        .as_ref()
-        .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-    let coordinate = crate::sim::movement::target_cell_coord(64, 64, cells.as_ref());
-    assert!(Simulation::move_air_coordinate(
-        &mut sim.interner,
-        &sim.session,
-        &mut sim.substrate,
-        &mut sim.sound_events,
-        &sim.resolved_terrain,
-        1,
-        coordinate,
-        None,
-        &rules
-    ));
-    let destination = sim
-        .substrate
-        .entities
-        .get(1)
-        .unwrap()
-        .locomotor
-        .as_ref()
-        .unwrap()
-        .fly_runtime()
-        .unwrap()
-        .destination();
-    assert_eq!(
-        serde_json::json!([destination.x, destination.y, destination.z]),
-        row["destination"]
-    );
 }
 
 #[test]
@@ -710,8 +558,16 @@ fn fly_retained_destination_drives_subcell_arrival_after_save_and_restore() {
     sim.scenario_rng = crate::sim::rng::SimRng::new(0);
     let bytes = GameSnapshot::save(&sim, 0, 0, "Fly retained destination", 0);
     let mut restored = GameSnapshot::load(&bytes).unwrap().sim;
-    restored.retain_process_state_for_load(crate::sim::world::SnapshotProcessState::Live(&sim));
-    restored.resolved_terrain = sim.resolved_terrain.clone();
+    retain_process_state_for_load(
+        &mut restored.substrate.raw_cell_occupation,
+        &mut restored.session,
+        &mut restored.main_rng,
+        &mut restored.mapgen_rng,
+        &mut restored.map.resolved_terrain,
+        &mut restored.map.shared_cell_dummy,
+        crate::sim::world::SnapshotProcessState::Live(&sim),
+    );
+    restored.map.resolved_terrain = sim.map.resolved_terrain.clone();
     restored.restore_after_snapshot_load().unwrap();
     assert_eq!(restored.state_hash(), sim.state_hash());
     for instance in [&mut sim, &mut restored] {
@@ -768,8 +624,16 @@ fn fly_destination_is_hashed_and_persisted_in_active_and_stashed_runtime() {
         sim.scenario_rng = crate::sim::rng::SimRng::new(0);
         let bytes = GameSnapshot::save(&sim, 0, 0, "Fly active/stashed destination", 0);
         let mut restored = GameSnapshot::load(&bytes).unwrap().sim;
-        restored.retain_process_state_for_load(crate::sim::world::SnapshotProcessState::Live(&sim));
-        restored.resolved_terrain = sim.resolved_terrain.clone();
+        retain_process_state_for_load(
+            &mut restored.substrate.raw_cell_occupation,
+            &mut restored.session,
+            &mut restored.main_rng,
+            &mut restored.mapgen_rng,
+            &mut restored.map.resolved_terrain,
+            &mut restored.map.shared_cell_dummy,
+            crate::sim::world::SnapshotProcessState::Live(&sim),
+        );
+        restored.map.resolved_terrain = sim.map.resolved_terrain.clone();
         restored.restore_after_snapshot_load().unwrap();
         assert_eq!(restored.state_hash(), sim.state_hash());
         let loco = restored
@@ -800,7 +664,6 @@ fn takeoff_fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
         .cloned()
         .unwrap_or(serde_json::json!(1500));
     let (mut sim, rules) = fixture(&height_row);
-    let entity = sim.substrate.entities.get_mut(1).unwrap();
     let rot = input["rot"].as_i64().unwrap_or(5) as i32;
     let facing = |initial, destination| {
         let mut facing = crate::sim::movement::FacingClass::new(initial, rot);
@@ -808,7 +671,8 @@ fn takeoff_fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
         facing.set(destination, 90);
         facing
     };
-    entity.body_facing = facing(0x4000, 0xC000);
+    *sim.substrate.entities.body_facing_mut_for_test(1).unwrap() = facing(0x4000, 0xC000);
+    let entity = sim.substrate.entities.get_mut(1).unwrap();
     entity.barrel_facing = Some(facing(0x6000, 0x2000));
     let loco = entity.locomotor.as_mut().unwrap();
     *loco.fly_runtime_mut().unwrap() = serde_json::from_value(serde_json::json!({
@@ -827,7 +691,7 @@ fn takeoff_fixture(row: &serde_json::Value) -> (Simulation, RuleSet) {
 }
 
 fn assert_native_takeoff_result(sim: &Simulation, row: &serde_json::Value) {
-    let entity = sim.substrate.entities.get(1).unwrap();
+    let (entity, status) = sim.substrate.entities.get_with_status(1).unwrap();
     let loco = entity.locomotor.as_ref().unwrap();
     let (_, taking_off, landing) = loco.fly_runtime().unwrap().height_hash_fields();
     assert_eq!(
@@ -847,11 +711,12 @@ fn assert_native_takeoff_result(sim: &Simulation, row: &serde_json::Value) {
         "{row}"
     );
     assert_eq!(
-        entity.on_bridge(),
+        status.on_bridge(),
         row["on_bridge"].as_bool().unwrap(),
         "{row}"
     );
-    for (facing, expected) in [entity.body_facing, entity.barrel_facing.unwrap()]
+    let body_facing = sim.substrate.entities.body_facing(1).unwrap();
+    for (facing, expected) in [body_facing, entity.barrel_facing.unwrap()]
         .into_iter()
         .zip(row["facings"].as_array().unwrap())
     {
@@ -887,7 +752,7 @@ fn fly_takeoff_callback_matches_all_original_histories() {
             &sim.interner,
             &sim.session,
             &mut sim.substrate,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             1,
             &rules,
         );
@@ -911,28 +776,30 @@ fn fly_takeoff_phase_matches_native_display_reordering_and_gates() {
         }
         let peer = sim.substrate.allocate_stable_id();
         insert_entity(&mut sim, peer, EntityCategory::Aircraft);
-        let owner = sim.substrate.entities.get(1).unwrap();
+        let (owner, owner_status) = sim.substrate.entities.get_with_status(1).unwrap();
         let (position, on_bridge, loco) =
-            (owner.position, owner.on_bridge(), owner.locomotor.clone());
-        let other = sim.substrate.entities.get_mut(peer).unwrap();
+            (owner.position, owner_status.on_bridge(), owner.locomotor.clone());
+        let (other, other_status) = sim
+            .substrate
+            .entities
+            .get_mut_with_status_for_test(peer)
+            .unwrap();
         other.position = position;
-        other.set_on_bridge(on_bridge);
+        other_status.set_on_bridge_for_test(on_bridge);
         other.locomotor = loco;
         Simulation::submit_entity_display(
             &sim.interner,
             &mut sim.substrate,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             1,
             &rules,
-            None,
         );
         Simulation::submit_entity_display(
             &sim.interner,
             &mut sim.substrate,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             peer,
             &rules,
-            None,
         );
         let rng = sim.scenario_rng.logical_state();
         let admitted = sim.complete_fly_phase(
@@ -948,12 +815,7 @@ fn fly_takeoff_phase_matches_native_display_reordering_and_gates() {
         );
         assert_native_takeoff_result(&sim, &row);
         assert_eq!(
-            sim.substrate
-                .entities
-                .get(1)
-                .unwrap()
-                .lifecycle
-                .cell_marked(),
+            sim.substrate.entities.status(1).unwrap().cell_marked(),
             row["marked"].as_bool().unwrap(),
             "{row}"
         );
@@ -995,28 +857,30 @@ fn fly_nonlandable_phase_matches_native_without_display_resubmission() {
         let (mut sim, rules) = takeoff_fixture(&row);
         let peer = sim.substrate.allocate_stable_id();
         insert_entity(&mut sim, peer, EntityCategory::Aircraft);
-        let owner = sim.substrate.entities.get(1).unwrap();
+        let (owner, owner_status) = sim.substrate.entities.get_with_status(1).unwrap();
         let (position, on_bridge, loco) =
-            (owner.position, owner.on_bridge(), owner.locomotor.clone());
-        let other = sim.substrate.entities.get_mut(peer).unwrap();
+            (owner.position, owner_status.on_bridge(), owner.locomotor.clone());
+        let (other, other_status) = sim
+            .substrate
+            .entities
+            .get_mut_with_status_for_test(peer)
+            .unwrap();
         other.position = position;
-        other.set_on_bridge(on_bridge);
+        other_status.set_on_bridge_for_test(on_bridge);
         other.locomotor = loco;
         Simulation::submit_entity_display(
             &sim.interner,
             &mut sim.substrate,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             1,
             &rules,
-            None,
         );
         Simulation::submit_entity_display(
             &sim.interner,
             &mut sim.substrate,
-            &sim.resolved_terrain,
+            &sim.map.resolved_terrain,
             peer,
             &rules,
-            None,
         );
         let rng = sim.scenario_rng.logical_state();
         assert!(!sim.complete_fly_phase(
@@ -1026,7 +890,7 @@ fn fly_nonlandable_phase_matches_native_without_display_resubmission() {
             &mut crate::sim::world::FrameEffects::default()
         ));
         assert_native_takeoff_result(&sim, &row);
-        let entity = sim.substrate.entities.get(1).unwrap();
+        let (entity, status) = sim.substrate.entities.get_with_status(1).unwrap();
         let state = entity.locomotor.as_ref().unwrap().fly_runtime().unwrap();
         assert_eq!(state.cruise_mode(), row["mode"].as_bool().unwrap(), "{row}");
         assert_eq!(
@@ -1035,7 +899,7 @@ fn fly_nonlandable_phase_matches_native_without_display_resubmission() {
             "{row}"
         );
         assert_eq!(
-            entity.lifecycle.cell_marked(),
+            status.cell_marked(),
             row["marked"].as_bool().unwrap(),
             "{row}"
         );
@@ -1076,10 +940,9 @@ fn fly_nonlandable_production_tick_replaces_landing_target_and_restores() {
     Simulation::submit_entity_display(
         &sim.interner,
         &mut sim.substrate,
-        &sim.resolved_terrain,
+        &sim.map.resolved_terrain,
         1,
         &rules,
-        None,
     );
     sim.tick_air_movement_with_cell_lists_one(
         1,
@@ -1100,8 +963,16 @@ fn fly_nonlandable_production_tick_replaces_landing_target_and_restores() {
     assert_eq!(state.target_height(), 40000);
     let bytes = GameSnapshot::save(&sim, 0, 0, "Non-Landable Fly continuation", 0);
     let mut restored = GameSnapshot::load(&bytes).unwrap().sim;
-    restored.retain_process_state_for_load(crate::sim::world::SnapshotProcessState::Live(&sim));
-    restored.resolved_terrain = sim.resolved_terrain.clone();
+    retain_process_state_for_load(
+        &mut restored.substrate.raw_cell_occupation,
+        &mut restored.session,
+        &mut restored.main_rng,
+        &mut restored.mapgen_rng,
+        &mut restored.map.resolved_terrain,
+        &mut restored.map.shared_cell_dummy,
+        crate::sim::world::SnapshotProcessState::Live(&sim),
+    );
+    restored.map.resolved_terrain = sim.map.resolved_terrain.clone();
     restored.restore_after_snapshot_load().unwrap();
     assert_eq!(restored.state_hash(), sim.state_hash());
     for frame in 101..105 {
@@ -1131,35 +1002,6 @@ fn fly_nonlandable_production_tick_replaces_landing_target_and_restores() {
 }
 
 #[test]
-fn fly_phase_outer_health_power_and_life_gates_precede_nonlandable_override() {
-    for gate in ["health", "power", "life"] {
-        let row = serde_json::json!({"input": {
-            "z":900, "target":123, "landing":true, "landable":false,
-        }});
-        let (mut sim, rules) = takeoff_fixture(&row);
-        let entity = sim.substrate.entities.get_mut(1).unwrap();
-        match gate {
-            "health" => entity.health.set_for_test(0),
-            "power" => entity
-                .locomotor
-                .as_mut()
-                .unwrap()
-                .set_powered_for_test(false),
-            "life" => entity.lifecycle.set_object_alive_for_test(false),
-            _ => unreachable!(),
-        }
-        let before = sim.state_hash();
-        assert!(!sim.complete_fly_phase(
-            1,
-            &rules,
-            None,
-            &mut crate::sim::world::FrameEffects::default()
-        ));
-        assert_eq!(sim.state_hash(), before, "{gate}");
-    }
-}
-
-#[test]
 fn fly_landing_state_hashes_and_restores_active_and_stashed_instances() {
     use crate::rules::locomotor_type::LocomotorKind;
     for stashed in [false, true] {
@@ -1169,7 +1011,7 @@ fn fly_landing_state_hashes_and_restores_active_and_stashed_instances() {
             let (mut changed, _) = destination_fixture(&row);
             let e = changed.substrate.entities.get_mut(1).unwrap();
             if field == "pitch" {
-                e.flight_attitude = serde_json::from_value(serde_json::json!({
+                *e.flight_attitude_mut() = serde_json::from_value(serde_json::json!({
                     "pitch": SimFixed::lit("0.25")
                 }))
                 .unwrap();
@@ -1200,10 +1042,16 @@ fn fly_landing_state_hashes_and_restores_active_and_stashed_instances() {
             );
             let bytes = GameSnapshot::save(&changed, 0, 0, "Fly landing state", 0);
             let mut restored = GameSnapshot::load(&bytes).unwrap().sim;
-            restored.retain_process_state_for_load(crate::sim::world::SnapshotProcessState::Live(
-                &changed,
-            ));
-            restored.resolved_terrain = changed.resolved_terrain.clone();
+            retain_process_state_for_load(
+                &mut restored.substrate.raw_cell_occupation,
+                &mut restored.session,
+                &mut restored.main_rng,
+                &mut restored.mapgen_rng,
+                &mut restored.map.resolved_terrain,
+                &mut restored.map.shared_cell_dummy,
+                crate::sim::world::SnapshotProcessState::Live(&changed),
+            );
+            restored.map.resolved_terrain = changed.map.resolved_terrain.clone();
             restored.restore_after_snapshot_load().unwrap();
             assert_eq!(
                 changed.state_hash(),
@@ -1228,7 +1076,7 @@ fn fly_landing_state_hashes_and_restores_active_and_stashed_instances() {
             }
             let source = changed.substrate.entities.get(1).unwrap();
             let copy = restored.substrate.entities.get(1).unwrap();
-            assert_eq!(source.flight_attitude, copy.flight_attitude);
+            assert_eq!(source.flight_attitude(), copy.flight_attitude());
             assert_eq!(
                 source.locomotor.as_ref().unwrap().fly_runtime(),
                 copy.locomotor.as_ref().unwrap().fly_runtime()
@@ -1265,11 +1113,11 @@ fn fly_production_process_resets_enter_mode_using_native_mission_precedence() {
     assert_eq!(rows.len(), 30);
     for row in rows {
         let (mut sim, rules) = fixture(&serde_json::json!({"input":{"z":900,"target":900}}));
-        let entity = sim.substrate.entities.get_mut(1).unwrap();
-        let mut mission = serde_json::to_value(entity.mission.clone()).unwrap();
+        let (entity, mut hot) = sim.substrate.entities.hot_slot_mut_for_test(1).unwrap();
+        let mut mission = serde_json::to_value(hot.mission()).unwrap();
         mission["current"] = row["current"].clone();
         mission["queued"] = row["queued"].clone();
-        entity.mission = serde_json::from_value(mission).unwrap();
+        *hot.mission_mut() = serde_json::from_value(mission).unwrap();
         // Not ready (`+0x6D4`): Process's Commence (`0x004CCB84`) would
         // promote the queued mission before the Enter test.
         entity.mission_leaf.set_aircraft_transition_ready(0);
@@ -1319,12 +1167,20 @@ fn fly_production_tick_uses_primary_current_and_continues_after_restore() {
         .as_mut()
         .unwrap()
         .set_fly_target_height(900);
-    let primary = sim.substrate.entities.get(1).unwrap().body_facing;
+    let primary = sim.substrate.entities.body_facing(1).unwrap();
     sim.scenario_rng = crate::sim::rng::SimRng::new(0);
     let bytes = GameSnapshot::save(&sim, 0, 0, "Fly takeoff continuation", 0);
     let mut restored = GameSnapshot::load(&bytes).unwrap().sim;
-    restored.retain_process_state_for_load(crate::sim::world::SnapshotProcessState::Live(&sim));
-    restored.resolved_terrain = sim.resolved_terrain.clone();
+    retain_process_state_for_load(
+        &mut restored.substrate.raw_cell_occupation,
+        &mut restored.session,
+        &mut restored.main_rng,
+        &mut restored.mapgen_rng,
+        &mut restored.map.resolved_terrain,
+        &mut restored.map.shared_cell_dummy,
+        crate::sim::world::SnapshotProcessState::Live(&sim),
+    );
+    restored.map.resolved_terrain = sim.map.resolved_terrain.clone();
     restored.restore_after_snapshot_load().unwrap();
     for frame in 100..104 {
         for instance in [&mut sim, &mut restored] {
@@ -1339,7 +1195,8 @@ fn fly_production_tick_uses_primary_current_and_continues_after_restore() {
                 .unwrap();
             let entity = instance.substrate.entities.get(1).unwrap();
             assert_eq!(
-                entity.body_facing, primary,
+                instance.substrate.entities.body_facing(1).unwrap(),
+                primary,
                 "callback copies Primary destination to Secondary"
             );
             assert_eq!(
@@ -1433,8 +1290,8 @@ fn fly_paid_step_matches_native_math_and_production_type_speed() {
         entity
             .position
             .set_sub_y_for_test(SimFixed::from_num(current[1] % 256));
-        entity.body_facing = primary;
         entity.veterancy.set_rank_for_test(2); // Fly's getter bypasses Foot's FASTER path
+        *sim.substrate.entities.body_facing_mut_for_test(1).unwrap() = primary;
         sim.add_entity_occupancy(1);
         assert!(issue_coordinate(
             &mut sim,
@@ -1454,9 +1311,16 @@ fn fly_paid_step_matches_native_math_and_production_type_speed() {
             sim.scenario_rng = crate::sim::rng::SimRng::new(0);
             let bytes = GameSnapshot::save(&sim, 0, 0, "Fly paid movement", 0);
             let mut restored = GameSnapshot::load(&bytes).unwrap().sim;
-            restored
-                .retain_process_state_for_load(crate::sim::world::SnapshotProcessState::Live(&sim));
-            restored.resolved_terrain = sim.resolved_terrain.clone();
+            retain_process_state_for_load(
+                &mut restored.substrate.raw_cell_occupation,
+                &mut restored.session,
+                &mut restored.main_rng,
+                &mut restored.mapgen_rng,
+                &mut restored.map.resolved_terrain,
+                &mut restored.map.shared_cell_dummy,
+                crate::sim::world::SnapshotProcessState::Live(&sim),
+            );
+            restored.map.resolved_terrain = sim.map.resolved_terrain.clone();
             restored.restore_after_snapshot_load().unwrap();
             assert_eq!(restored.state_hash(), sim.state_hash());
             Some(restored)

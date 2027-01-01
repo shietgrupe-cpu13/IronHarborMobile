@@ -2,10 +2,15 @@
 //! the locked units' move cells.
 
 use super::{context_order_receiver, finish_order, move_click_command, push_move_flash};
-use crate::app::AppState;
-use crate::app::input::commands::preferred_local_owner;
+use crate::app::input::commands::{CommandBus, preferred_local_owner};
 use crate::app::input::dispatch::selected_stable_ids_in_order;
-use crate::map::entities::EntityCategory;
+use crate::app::input::planning_mode::PlanningCell;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_audio::MatchAudioState;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::match_runtime::tactical_queries::TargetLineState;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::UiSounds;
 use crate::sim::combat::TargetKind;
 use crate::sim::command::CommandEnvelope;
 use crate::sim::intern::InternedId;
@@ -25,22 +30,26 @@ fn formation_units(
         .filter(|&id| context_order_receiver(sim, &control, id))
         .filter_map(|id| {
             let entity = sim.entities().get(id)?;
-            (entity.category() != EntityCategory::Structure).then(|| (id, place(entity)))
+            (!entity.category().is_structure()).then(|| (id, place(entity)))
         })
         .collect()
 }
 
 /// How many of the selection's units a VERA formation line or block would
 /// order: one dot each.
-pub(crate) fn formation_unit_count(state: &AppState) -> usize {
-    let Some(rt) = state.match_state.sim_runtime.runtime() else {
+pub fn formation_unit_count(
+    input: &MatchInputState,
+    sim_runtime: &SimHost,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+) -> usize {
+    let Some(rt) = sim_runtime.runtime() else {
         return 0;
     };
     let current_objects = selected_stable_ids_in_order(
         Some(&rt.simulation),
-        state.rules(),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
+        rules,
+        input.selection_order(),
+        input.selection_order_pending(),
     );
     formation_units(
         &rt.simulation,
@@ -86,98 +95,130 @@ fn heading_cell(entity: &crate::sim::game_entity::GameEntity) -> (i32, i32) {
 /// attack-move in that mode, from [`move_click_command`]. Buildings take no
 /// point. The first selected object flashes and speaks, as for one click.
 ///
-/// Returns `false`, having ordered nothing, in Planning Mode and when fewer
-/// than two units can take a point; the release is then an ordinary click.
-pub(crate) fn queue_formation_line(
-    state: &mut AppState,
+/// In Planning Mode the group shares one waypoint, with a separate goal
+/// for each unit. Only a drag without enough receivers falls back to a click.
+pub fn queue_formation_line(
+    input: &mut MatchInputState,
+    bus: &mut CommandBus<'_>,
+    match_audio: &mut MatchAudioState,
+    target_lines: &mut TargetLineState,
+    strings: &Strings,
+    sounds: &mut UiSounds,
     path: &crate::app::input::formation_line::FormationPath,
 ) -> bool {
-    let order_mode = state.match_state.input.queued_order_mode;
-    let Some(owner) = preferred_local_owner(state) else {
+    let order_mode = input.queued_order_mode();
+    let Some(owner) = preferred_local_owner(bus.sim_runtime) else {
         return false;
     };
     let current_objects = selected_stable_ids_in_order(
-        state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .map(|rt| &rt.simulation),
-        state.rules(),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
+        bus.sim_runtime.runtime().map(|rt| &rt.simulation),
+        bus.rules(),
+        input.selection_order(),
+        input.selection_order_pending(),
     );
-    if state.match_state.input.planning.active() {
-        return false;
-    }
-    let Some(rt) = state.match_state.sim_runtime.runtime() else {
-        return false;
-    };
-    let resources = &rt.resources;
-    let sim = &rt.simulation;
-    let owner_id: InternedId = sim.interner().get(&owner).unwrap_or_default();
-    let execute_tick = sim.session().tick();
-    let control = sim.control_projection();
-    let mut current_objects = current_objects;
-    current_objects.retain(|&actor| context_order_receiver(sim, &control, actor));
-    let units = formation_units(sim, &current_objects, standing_cell, resources.rules.ares());
-    if units.len() < 2 {
-        return false;
-    }
-    let cells = crate::app::match_runtime::sim_tick::tactical_cells(sim);
-    let points: Vec<(i32, i32)> = path
-        .points(units.len())
-        .into_iter()
-        .map(|(x, y)| {
-            let cell = sim.clamped_click_cell(
-                crate::app::match_runtime::sim_tick::world_point_to_cell(x, y, cells),
-            );
-            (i32::from(cell.0), i32::from(cell.1))
-        })
-        .collect();
-    let mut queued: Vec<CommandEnvelope> = Vec::new();
-    for (stable_id, cell) in crate::app::input::formation_line::assign(&units, &points) {
-        let (Ok(rx), Ok(ry)) = (u16::try_from(cell.0), u16::try_from(cell.1)) else {
-            continue;
+    let planning = input.planning().active();
+    let (queued, speaker_id, waypoint) = {
+        let Some(rt) = bus.sim_runtime.runtime() else {
+            return false;
         };
-        push_move_flash(
-            &mut queued,
+        let resources = &rt.resources;
+        let sim = &rt.simulation;
+        let owner_id: InternedId = sim.interner().get(&owner).unwrap_or_default();
+        let execute_tick = sim.session().tick();
+        let control = sim.control_projection();
+        let mut current_objects = current_objects;
+        current_objects.retain(|&actor| context_order_receiver(sim, &control, actor));
+        // Match from the end of each unit's route, even while it is
+        // still standing at the start of the first leg.
+        let units = formation_units(
             sim,
-            &control,
-            &resources.rules,
-            owner_id,
-            execute_tick,
             &current_objects,
-            stable_id,
-            (rx, ry),
-            false,
+            |unit| {
+                if planning && let Some((x, y)) = sim.planning_move_destination(unit.stable_id()) {
+                    (i32::from(x), i32::from(y))
+                } else {
+                    standing_cell(unit)
+                }
+            },
+            resources.rules.ares(),
         );
-        let Some(goal) = crate::app::input::commands::ordinary_cell_move_goal_with(
-            sim,
-            &control,
-            &resources.rules,
-            owner_id,
-            stable_id,
-            (rx, ry),
-            false,
-        ) else {
-            continue;
+        if units.len() < 2 {
+            return false;
+        }
+        let cells = crate::app::match_runtime::sim_tick::tactical_cells(sim);
+        let points: Vec<(i32, i32)> = path
+            .points(units.len())
+            .into_iter()
+            .map(|(x, y)| {
+                let cell = sim.clamped_click_cell(
+                    crate::app::match_runtime::sim_tick::world_point_to_cell(x, y, cells),
+                );
+                (i32::from(cell.0), i32::from(cell.1))
+            })
+            .collect();
+        // A marker on the formation itself stays on the map even for
+        // curved lines or a block clipped by the playfield edge.
+        let Some(&middle) = points.get(points.len() / 2) else {
+            return false;
         };
-        queued.push(CommandEnvelope::new(
-            owner_id,
-            execute_tick,
-            move_click_command(
+        let waypoint = planning.then(|| PlanningCell::Formation(clamp_to_cell(middle)));
+        let mut queued = Vec::with_capacity(units.len() + 1);
+        for (stable_id, cell) in crate::app::input::formation_line::assign(&units, &points) {
+            let (Ok(rx), Ok(ry)) = (u16::try_from(cell.0), u16::try_from(cell.1)) else {
+                continue;
+            };
+            push_move_flash(
+                &mut queued,
                 sim,
+                &control,
                 &resources.rules,
-                order_mode,
+                owner_id,
+                execute_tick,
+                &current_objects,
                 stable_id,
-                TargetKind::Cell(goal.0, goal.1),
-            ),
-        ));
-    }
+                (rx, ry),
+                false,
+            );
+            let Some(goal) = crate::app::input::commands::ordinary_cell_move_goal_with(
+                sim,
+                &control,
+                &resources.rules,
+                owner_id,
+                stable_id,
+                (rx, ry),
+                false,
+            ) else {
+                continue;
+            };
+            queued.push(CommandEnvelope::new(
+                owner_id,
+                execute_tick,
+                move_click_command(
+                    sim,
+                    &resources.rules,
+                    order_mode,
+                    stable_id,
+                    TargetKind::Cell(goal.0, goal.1),
+                ),
+            ));
+        }
+        (queued, current_objects.first().copied(), waypoint)
+    };
     if queued.is_empty() {
-        return false;
+        return planning;
     }
-    finish_order(state, queued, current_objects.first().copied(), false, None)
+    finish_order(
+        input,
+        bus,
+        match_audio,
+        target_lines,
+        strings,
+        sounds,
+        queued,
+        speaker_id,
+        false,
+        waypoint,
+    )
 }
 
 /// A locked unit's place as a map cell: one off the map's low edges becomes the
@@ -193,40 +234,44 @@ fn clamp_to_cell(cell: (i32, i32)) -> (u16, u16) {
 /// heading for; pressed on units that are one locked formation already, it
 /// unlocks them. Says which happened in the message list. Fewer than two
 /// units cannot be locked.
-pub(crate) fn toggle_formation_lock(state: &mut AppState) {
-    let current_objects = selected_stable_ids_in_order(
-        state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .map(|rt| &rt.simulation),
-        state.rules(),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
-    );
-    let Some(rt) = state.match_state.sim_runtime.runtime() else {
-        return;
+pub fn toggle_formation_lock(
+    input: &mut MatchInputState,
+    bus: &mut CommandBus<'_>,
+    sounds: &mut UiSounds,
+) {
+    let (locked, count) = {
+        let current_objects = selected_stable_ids_in_order(
+            bus.sim_runtime.runtime().map(|rt| &rt.simulation),
+            bus.rules(),
+            input.selection_order(),
+            input.selection_order_pending(),
+        );
+        let Some(rt) = bus.sim_runtime.runtime() else {
+            return;
+        };
+        let sim = &rt.simulation;
+        let units = formation_units(
+            sim,
+            &current_objects,
+            heading_cell,
+            rt.resources.rules.ares(),
+        );
+        let ids: Vec<u64> = units.iter().map(|&(id, _)| id).collect();
+        let locks = input.formation_locks_mut();
+        locks.retain(|id| sim.entities().get(id).is_some());
+        let locked = if locks.is_one_formation(&ids) {
+            locks.unlock(&ids);
+            false
+        } else if units.len() >= 2 {
+            locks.lock(&units);
+            true
+        } else {
+            return;
+        };
+        (locked, units.len())
     };
-    let sim = &rt.simulation;
-    let units = formation_units(
-        sim,
-        &current_objects,
-        heading_cell,
-        rt.resources.rules.ares(),
-    );
-    let ids: Vec<u64> = units.iter().map(|&(id, _)| id).collect();
-    let locks = &mut state.match_state.input.formation_locks;
-    locks.retain(|id| sim.entities().get(id).is_some());
-    let locked = if locks.is_one_formation(&ids) {
-        locks.unlock(&ids);
-        false
-    } else if units.len() >= 2 {
-        locks.lock(&units);
-        true
-    } else {
-        return;
-    };
-    crate::app::input::messages::post_formation_lock(state, locked, units.len());
+    let mut ctx = bus.message_ctx();
+    crate::app::input::messages::post_formation_lock(&mut ctx, sounds, locked, count);
 }
 
 /// VERA formation lock: each receiver's own cell for a plain move click on

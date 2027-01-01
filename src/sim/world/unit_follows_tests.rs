@@ -13,6 +13,13 @@ use crate::sim::house_state::HouseState;
 use crate::sim::mission::MissionType;
 use crate::sim::scenario_session::ScenarioGameMode;
 use crate::sim::snapshot::GameSnapshot;
+use crate::sim::trigger_runtime::classify_map_triggers;
+use crate::sim::trigger_runtime::initialize_trigger_definitions;
+use crate::sim::trigger_runtime::object_has_trigger_tag;
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_type_handles;
+use crate::sim::world::sim_house_ownership::house_by_trigger_selector;
+use crate::sim::world::sim_navigation_rebuild::rebuild_caches_after_load;
 
 fn arena(rules: &RuleSet) -> Simulation {
     let tank = rules.object("MTNK").unwrap();
@@ -21,12 +28,12 @@ fn arena(rules: &RuleSet) -> Simulation {
         "selected stock MTNK route"
     );
     let mut sim = Simulation::with_seed(0x7463_A0);
-    sim.intern_rule_type_ids(rules);
-    sim.resolve_type_handles(rules);
+    intern_rule_type_ids(&mut sim.interner, rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, rules);
     // Clear ground, Houses and non-short-game policy are scene priors. Units,
     // FOLLOWS, object Tag and Event13/Action14 all use production readers.
     crate::sim::arena_fixture::flat_arena(&mut sim, rules);
-    sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
+    sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
     sim.session.set_game_mode(ScenarioGameMode::Skirmish);
     sim.session.game_options_mut_for_test().short_game = false;
     for (index, name) in ["Americans", "Russians"].into_iter().enumerate() {
@@ -68,11 +75,22 @@ fn restore(sim: &Simulation, rules: &RuleSet) -> Simulation {
     let bytes = GameSnapshot::save(sim, 0, rules.simulation_config_hash(), "Unit FOLLOWS", 0);
     let mut loaded = GameSnapshot::load(&bytes).unwrap().sim;
     loaded.restore_after_snapshot_load().unwrap();
-    loaded.rebuild_caches_after_load(terrain, terrain_speed, rules);
+    rebuild_caches_after_load(
+        &mut loaded.interner,
+        &loaded.terrain_objects,
+        &mut loaded.map.resolved_terrain,
+        &loaded.map.shared_cell_dummy,
+        &mut loaded.bridge_explosions,
+        &mut loaded.metallic_debris,
+        &mut loaded.terrain_speed_config,
+        terrain,
+        terrain_speed,
+        rules,
+    );
     loaded
         .restore_map_authority_after_snapshot_load(rules, rules.overlay_registry(), None)
         .unwrap();
-    loaded.resolve_type_handles(rules);
+    resolve_type_handles(&mut loaded.interner, &mut loaded.rule_handles, rules);
     loaded
 }
 
@@ -87,7 +105,13 @@ fn authored_follows_peer_changes_house_with_only_head_tagged() {
     let target = sim.interner.get("Americans").unwrap();
     let country = rules.country_index("Americans").unwrap().0;
     assert_eq!(
-        sim.house_by_trigger_selector(i32::from(country), rules),
+        house_by_trigger_selector(
+            &sim.interner,
+            &sim.session,
+            &sim.houses,
+            i32::from(country),
+            rules
+        ),
         Some(target)
     );
     let map = map(&format!(
@@ -105,12 +129,27 @@ fn authored_follows_peer_changes_house_with_only_head_tagged() {
         &map.ini,
         RulePolicy::stock_multiplayer(),
     );
-    sim.initialize_trigger_definitions(&map, &teams, None, None, None);
+    initialize_trigger_definitions(
+        &sim.session,
+        &mut sim.trigger_runtime,
+        &map,
+        &teams,
+        None,
+        None,
+        None,
+    );
     assert_eq!(sim.spawn_from_map(&map.entities, Some(rules)), 3);
-    sim.classify_map_triggers(rules);
+    classify_map_triggers(
+        &sim.interner,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.houses,
+        &mut sim.trigger_runtime,
+        rules,
+    );
     let [head, peer, control] = [8, 10, 28].map(|x| at_x(&sim, x));
-    assert!(sim.object_has_trigger_tag(head));
-    assert!(!sim.object_has_trigger_tag(peer));
+    assert!(object_has_trigger_tag(&sim.trigger_runtime, head));
+    assert!(!object_has_trigger_tag(&sim.trigger_runtime, peer));
     for id in [head, peer] {
         assert_eq!(sim.entities().get(id).unwrap().owner(), original);
     }
@@ -129,7 +168,7 @@ fn authored_follows_peer_changes_house_with_only_head_tagged() {
         target,
         "FOLLOWS peer transfers through the tagged head's Unit callback"
     );
-    assert!(!sim.object_has_trigger_tag(peer));
+    assert!(!object_has_trigger_tag(&sim.trigger_runtime, peer));
     assert_eq!(sim.entities().get(control).unwrap().owner(), original);
 
     // Find_Path4D3ECD has no IsTrain gate: an ordinary order must publish
@@ -162,7 +201,7 @@ fn authored_follows_peer_changes_house_with_only_head_tagged() {
             )
             .unwrap();
         assert!(output.tick.frame_committed);
-        let follower = sim.entities().get(peer).unwrap();
+        let (follower, follower_hot) = sim.entities().get_with_hot(peer).unwrap();
         if follower.navigation.nav_com() == Some(NavTargetRef::cell(19, 8)) {
             assert_eq!(
                 sim.entities().get(head).unwrap().navigation.nav_com(),
@@ -178,8 +217,8 @@ fn authored_follows_peer_changes_house_with_only_head_tagged() {
             );
             // A later peer visit in this same frame may already Commence it.
             assert!(
-                follower.mission.queued().known() == Some(MissionType::Move)
-                    || follower.mission.current().known() == Some(MissionType::Move)
+                follower_hot.mission().queued().known() == Some(MissionType::Move)
+                    || follower_hot.mission().current().known() == Some(MissionType::Move)
             );
             followed = true;
             break;
@@ -286,4 +325,83 @@ fn a_follower_cycle_does_not_stop_the_frame() {
             == Some(NavTargetRef::cell(20, 8));
     }
     assert!(routed, "the head still takes its order");
+}
+
+#[test]
+fn mind_control_requires_the_follower_chain_to_transfer() {
+    use crate::sim::arena_fixture::{clear_ground_ini, rival_arena};
+
+    for ra2 in [false, true] {
+        let mut rules = RuleSet::from_ini(&clear_ground_ini(
+            "[InfantryTypes]\n0=CTRL\n[VehicleTypes]\n0=CAR\n[Warheads]\n0=Capture\n\
+             [CTRL]\nStrength=120\nSpeed=4\nPrimary=Psi\nImmuneToPsionics=yes\n\
+             [Psi]\nDamage=1\nRange=7\nROF=60\nProjectile=Shot\nWarhead=Capture\n\
+             [Shot]\nInviso=yes\n[Capture]\nMindControl=yes\n\
+             [CAR]\nStrength=300\nSpeed=5\n",
+        ))
+        .unwrap();
+        rules.set_ra2_for_test(ra2);
+        for (cycle, peer_house) in [(false, "Russians"), (true, "Russians"), (true, "Americans")] {
+            let mut sim = rival_arena(&rules, 53);
+            let back = if cycle { 0 } else { -1 };
+            let map = map(&format!(
+                "[Units]\n\
+                 0=Russians,CAR,256,8,8,0,Sleep,None,0,-1,0,1,1,1\n\
+                 1={peer_house},CAR,256,10,8,0,Sleep,None,0,-1,0,{back},1,1\n"
+            ));
+            assert_eq!(sim.spawn_from_map(&map.entities, Some(&rules)), 2);
+            let head = at_x(&sim, 8);
+            let peer = at_x(&sim, 10);
+            let controller = sim
+                .spawn_object("CTRL", "Americans", 6, 8, 0, &rules)
+                .unwrap();
+            let original = sim.interner.get("Russians").unwrap();
+            let captor = sim.interner.get("Americans").unwrap();
+            let accepted =
+                sim.capture_unit(controller, head, &rules, None, &mut FrameEffects::default());
+            assert_eq!(
+                accepted, !cycle,
+                "ra2={ra2}, cycle={cycle}, peer={peer_house}"
+            );
+            let manager = sim
+                .entities()
+                .get(controller)
+                .unwrap()
+                .capture_manager()
+                .unwrap();
+            assert_eq!(
+                manager.victims().collect::<Vec<_>>(),
+                if cycle { vec![] } else { vec![head] }
+            );
+            let target = sim.entities().get(head).unwrap();
+            let follower = sim.entities().get(peer).unwrap();
+            assert_eq!(
+                target.seldom.mind_control.controller(),
+                (!cycle).then_some(controller)
+            );
+            assert_eq!(target.owner(), if cycle { original } else { captor });
+            let peer_owner = sim.interner.get(peer_house).unwrap();
+            assert_eq!(follower.owner(), if cycle { peer_owner } else { captor });
+            assert_eq!(target.unit_follower(), Some(peer));
+            assert_eq!(follower.unit_follower(), cycle.then_some(head));
+            assert_eq!(target.is_unit_follower(), cycle);
+            assert!(follower.is_unit_follower());
+            if cycle {
+                sim.perma_capture(head, captor, &rules, None, &mut FrameEffects::default());
+                let target = sim.entities().get(head).unwrap();
+                assert!(!target.seldom.mind_control.permanent());
+                assert_eq!(target.owner(), original);
+            } else {
+                assert!(sim.free_unit(
+                    controller,
+                    head,
+                    &rules,
+                    None,
+                    &mut FrameEffects::default()
+                ));
+                assert_eq!(sim.entities().get(head).unwrap().owner(), original);
+                assert_eq!(sim.entities().get(peer).unwrap().owner(), original);
+            }
+        }
+    }
 }

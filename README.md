@@ -24,6 +24,47 @@ Android-specific source and integration files are in [android/](android/). See t
 
 The original project accepts voluntary contributions through its [official repository](https://github.com/YuriPlanet/vera20k). Its contribution ledger is maintained [here](https://github.com/YuriPlanet/tibtre-ledger). This fork is independent and does not represent upstream fundraising or support.
 
+## Reporting a problem
+
+For a crash, freeze or rendering fault, attach `logs/ra2.log`, `logs/session.json`, and the latest `logs/crashes/<run>/report.txt` with its `system.txt`. You can run `vera20k --export-diagnostics` locally to build a redacted ZIP package at `logs/diagnostics-<UTC>.zip` (one JSON summary line on stdout; the package is never uploaded automatically). See [logs and crash diagnostics](docs/en/logging.md#exporting-a-diagnostics-package) for details and the `--include-replay` option.
+
+## Media
+
+<p>
+  <img src="docs/images/cnc-vietnam.webp" width="64" height="64" align="left" alt="Command &amp; Conquer Vietnam (YouTube)">
+  VERA20K is featured on Command &amp; Conquer Vietnam.<br>
+  <a href="https://www.youtube.com/watch?v=njpQRCTZ_MY">1 vs 29 Brutal AI on Arctic Circle 30</a>&nbsp;·
+  <a href="https://www.youtube.com/watch?v=7r_z_7w0InA&amp;t=1440s">Survival Fortress 5.0</a>&nbsp;·
+  <a href="https://www.youtube.com/watch?v=wHDX_ixacF0&amp;t=329s">FlyingZ Elite Survival Map</a><br clear="all">
+</p>
+
+<p>
+  <img src="docs/images/haojun0823.webp" width="64" height="64" align="left" alt="HaoJun0823">
+  VERA20K is featured on HaoJun0823.<br>
+  <a href="https://www.youtube.com/watch?v=ucz-EiMeW88">Red Alert 2 in VERA20K 0.41</a>&nbsp;·
+  <a href="https://www.youtube.com/watch?v=VSY0hmheC1Y">Download and installation guide &amp; FAQ</a><br clear="all">
+</p>
+
+## Map editors
+
+<p>
+  <a href="https://github.com/996666925/ra2-map-editor"><img src="https://ra2.diy/favicon.svg" width="64" height="64" align="left" alt="YR Map Editor"></a>
+  <a href="https://github.com/996666925/ra2-map-editor">YR Map Editor</a><br>
+  Create Yuri’s Revenge maps and playtest them in VERA20K.<br clear="all">
+</p>
+
+<p>
+  <a href="https://play.thaira2.com/fa2/"><img src="https://play.thaira2.com/fa2/assets/fa2/logo.png" width="64" height="64" align="left" alt="RA2:YR web map editor"></a>
+  <a href="https://play.thaira2.com/fa2/">RA2:YR web map editor</a> by THAI RA2 LOVERS<br>
+  Make Yuri’s Revenge maps in your browser with your own game files.<br clear="all">
+</p>
+
+<p>
+  <a href="https://github.com/handama/FA2sp/releases"><img src="https://avatars.githubusercontent.com/u/55939089?s=128" width="64" height="64" align="left" alt="handama"></a>
+  <a href="https://github.com/handama/FA2sp/releases">FA2sp HDM Edition</a> by handama<br>
+  Make Yuri’s Revenge maps on Windows, with many extra tools and fixes.<br clear="all">
+</p>
+
 ## Credits and legal
 
 Thanks to OpenRA, XCC Mixer, the ModEnc wiki, Project Perfect Mod, EA's GPL source release of
@@ -44,12 +85,16 @@ The Android launcher also uses [Material Design icons](LICENSES/MATERIAL_DESIGN_
 
 ## Documentation
 
-- [WebAssembly preview](docs/wasm.md): an opt-in single-player build that runs in a browser.
-- [Modding guide](docs/modding.md): what mods can and can't do, and how VERA20K differs from the original game.
-- [INI profiles](docs/ini-roots.md): choosing rules, art and AI files.
-- [Ares](docs/ares.md), [Phobos](docs/phobos.md), [NPatch](docs/npatch.md) and [VeraX](docs/verax.md): extension support and limitations.
-- [Engine overview](docs/index.md): code layout and how the engine fits together.
+- [Documentation Atlas](https://yuriplanet.github.io/vera20k/atlas/): browse all documentation in the browser by topic — gameplay, extensions, build, rules, interface and multiplayer.
+- [Repository Statistics](https://yuriplanet.github.io/vera20k/stats/): lines of Rust over 150 days, test counts, unsafe footprint and subsystem refactoring targets.
+- [WebAssembly preview](docs/en/wasm.md): an opt-in browser build with single-player and optional online play (can join desktop rooms on the same build).
+- [Modding guide](docs/en/modding.md): what mods can and can't do, and how VERA20K differs from the original game.
+- [INI profiles](docs/en/ini-roots.md): choosing rules, art and AI files.
+- [Ares](docs/en/ares.md), [Phobos](docs/en/phobos.md), [Kratos](docs/en/kratos.md)
+  and [NPatch](docs/en/npatch.md): extension support and limitations.
+- [Engine overview](docs/en/index.md): code layout and how the engine fits together.
 - [Developer tools](tools/README.md): builds, tests and asset inspection.
 - [Map testing](tools/map_observation.md): scripted scenarios, screenshots and match observations.
 - [Native comparisons](tools/native_oracle.md): comparing behavior with the original game.
-- [Ghidra workflow](docs/ghidra-workflow.md): inspecting the original engine.
+
+<a href="https://yuriplanet.github.io/vera20k/stats/"><img src="https://yuriplanet.github.io/vera20k/stats/repo-stats.svg" alt="VERA20K repository statistics: lines of Rust over 150 days, automated tests, workspace crates, safe Rust and technical debt counters" width="100%"></a>

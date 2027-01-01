@@ -3,6 +3,84 @@
 
 use super::*;
 
+#[test]
+fn live_column_digests_match_individual_reads_with_holes_and_live_mission_clocks() {
+    let mut sim = Simulation::new();
+    let store = &mut sim.substrate.entities;
+    for id in 1..=4224 {
+        store.insert(GameEntity::test_default(id, "MTNK", "Americans", 8, 8));
+        if id % 3 == 0 {
+            store.count_mission_ai_visit(id);
+        }
+    }
+    for id in (1..=4224).step_by(59) {
+        store.remove(id);
+    }
+    let store = &sim.substrate.entities;
+    let expected: Vec<u64> = store
+        .values()
+        .map(|entity| {
+            let id = entity.stable_id();
+            let mut hasher = FrameHasher::new();
+            hash_entity(
+                entity,
+                store.hot_of(id).unwrap(),
+                store.damage_fires(id),
+                store.rocking(id),
+                store.berserk(id),
+                store.low_bridge_tube_state(id),
+                store.gattling(id),
+                store.kratos_aircraft_attitude(id),
+                store.rare_links(id),
+                store.invulnerability(id),
+                &store.foot_air_value(id),
+                store.parasite(id),
+                &sim.substrate.slave_managers,
+                &sim.substrate.spawn_managers,
+                &sim.substrate.miners,
+                &sim.bombs,
+                sim.session.binary_frame(),
+                &mut hasher,
+            );
+            if sim.session.execution_topology().is_lockstep() {
+                entity.seldom.discovery.hash_network(&mut hasher);
+            }
+            hasher.finish()
+        })
+        .collect();
+    assert_eq!(expected.len(), store.len());
+    let owners = sim.state_hash_owners();
+    let (_, entities) = owners
+        .iter()
+        .find(|(name, _)| *name == "entities")
+        .expect("the entities part");
+    assert_eq!(*entities, digest(|h| expected.hash(h)));
+}
+
+/// The state hash folds exactly the parts its owners list, in that order;
+/// the interner, listed last, stays out.
+#[test]
+fn the_state_hash_folds_its_owners_in_order() {
+    let mut sim = Simulation::new();
+    for id in 1..=40 {
+        sim.substrate
+            .entities
+            .insert(GameEntity::test_default(id, "MTNK", "Americans", 8, 8));
+    }
+    let owners = sim.state_hash_owners();
+    let (last, parts) = owners.split_last().expect("owners");
+    assert_eq!(last.0, "interner");
+    let parts: &[(&'static str, u64); PART_COUNT] = parts.try_into().expect("every part");
+    assert_eq!(sim.state_hash(), fold_parts(parts));
+    let names: std::collections::BTreeSet<_> = owners.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names.len(), owners.len(), "each owner has its own name");
+    assert_eq!(
+        sim.state_hash(),
+        sim.state_hash(),
+        "hashing changes nothing"
+    );
+}
+
 #[cfg(all(test, tests_sim_world_t_z))]
 mod retained_cell_hash_tests {
     use super::*;
@@ -15,21 +93,22 @@ mod retained_cell_hash_tests {
     fn retained_cell_targets_hash_live_dummy_coordinate_without_restamping_it() {
         let mut sim = Simulation::new();
         let mut terrain = ResolvedTerrainGrid::from_cells(0, 0, Vec::new());
-        terrain.bind_shared_cell_dummy(sim.shared_cell_dummy.clone());
-        sim.resolved_terrain = Some(terrain);
-        let dummy = sim.effective_shared_cell_dummy();
+        terrain.bind_shared_cell_dummy(sim.map.shared_cell_dummy.clone());
+        sim.map.resolved_terrain = Some(terrain);
+        let dummy = crate::sim::world::sim_state_access::effective_shared_cell_dummy(
+            sim.map.resolved_terrain.as_ref(),
+            &sim.map.shared_cell_dummy,
+        );
         let mut entity = GameEntity::test_default(1, "FV", "Test", 10, 10);
         // Every cell is deliberately unallocated. These different requested
         // coordinates retain the same process object; hashing may not stamp it.
         for retained_field in 0..8 {
-            entity.attack_target.set_for_test(None);
+            let mut attack_target = None;
             entity.seldom.suspended_attack_target.set_for_test(None);
             entity.set_archive_target(None);
             entity.navigation = Default::default();
             match retained_field {
-                0 => entity
-                    .attack_target
-                    .set_for_test(Some(TargetKind::Cell(1, 2))),
+                0 => attack_target = Some(TargetKind::Cell(1, 2)),
                 1 => entity
                     .seldom
                     .suspended_attack_target
@@ -53,6 +132,11 @@ mod retained_cell_hash_tests {
                 _ => unreachable!(),
             }
             sim.substrate.entities.insert(entity.clone());
+            sim.substrate
+                .entities
+                .attack_target_mut_for_test(1)
+                .unwrap()
+                .set_for_test(attack_target);
             dummy.stamp_coord(99, 98);
             let before = sim.state_hash();
             assert_eq!(dummy.snapshot().coord, (99, 98));
@@ -69,8 +153,21 @@ mod retained_cell_hash_tests {
         anchored.bridge_facts.native_anchor =
             Some(crate::map::cell_index::NativeCellIdentity::Dummy);
         let cells = vec![crate::map::resolved_terrain::test_flat_cell(0, 0), anchored];
-        sim.install_resolved_terrain_for_new_map(ResolvedTerrainGrid::from_cells(2, 1, cells));
-        let dummy = sim.effective_shared_cell_dummy();
+        crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map(
+            &mut sim.terrain_objects,
+            &mut sim.houses,
+            &mut sim.movement_pass_cache,
+            &mut sim.map.resolved_terrain,
+            &mut sim.map.shared_cell_dummy,
+            &mut sim.map.real_cell_bridge_flags_0x1180,
+            &mut sim.map.dynamic_terrain_cells,
+            &mut sim.map.ice_cracks,
+            ResolvedTerrainGrid::from_cells(2, 1, cells),
+        );
+        let dummy = crate::sim::world::sim_state_access::effective_shared_cell_dummy(
+            sim.map.resolved_terrain.as_ref(),
+            &sim.map.shared_cell_dummy,
+        );
         let coordinate_hashes = |sim: &Simulation| {
             dummy.stamp_coord(5, 6);
             let before = sim.state_hash();
@@ -78,13 +175,13 @@ mod retained_cell_hash_tests {
             before != sim.state_hash()
         };
         assert!(coordinate_hashes(&sim));
-        let terrain = sim.resolved_terrain.as_mut().expect("installed map");
+        let terrain = sim.map.resolved_terrain.as_mut().expect("installed map");
         terrain.test_set_native_allocated_cells(&[(0, 0)]);
         assert!(
             !coordinate_hashes(&sim),
             "an unallocated cell retains nothing"
         );
-        let terrain = sim.resolved_terrain.as_mut().expect("installed map");
+        let terrain = sim.map.resolved_terrain.as_mut().expect("installed map");
         terrain.test_set_native_allocated_cells(&[(0, 0), (1, 0)]);
         let anchor = &mut terrain
             .cell_mut_for_test(1, 0)
@@ -268,7 +365,7 @@ mod hash_owner_attribution_tests {
             .filter(|(left, right)| left != right)
             .map(|(left, _)| left.0)
             .collect();
-        assert_eq!(differing, ["fold_before_fog", "scenario_rng"]);
+        assert_eq!(differing, ["scenario_rng"]);
     }
 
     /// The causes of the failed 0.3.5 starts: carried trigger locals and
@@ -289,7 +386,9 @@ mod hash_owner_attribution_tests {
             map
         };
         let mut previous = Simulation::new();
-        previous.initialize_trigger_definitions(
+        crate::sim::trigger_runtime::initialize_trigger_definitions(
+            &previous.session,
+            &mut previous.trigger_runtime,
             &map("7=Previous,1\n"),
             &Default::default(),
             None,
@@ -298,15 +397,34 @@ mod hash_owner_attribution_tests {
         );
         let start = |carried| {
             let mut sim = Simulation::new();
-            sim.install_session_mode(ScenarioGameMode::Lan);
+            crate::sim::world::sim_state_access::install_session_mode(
+                &mut sim.session,
+                &mut sim.mapgen_rng,
+                ScenarioGameMode::Lan,
+            );
             if let Some(carried) = carried {
-                sim.inherit_local_variables_for_fresh_load(carried);
+                crate::sim::trigger_runtime::inherit_local_variables_for_fresh_load(
+                    &mut sim.trigger_runtime,
+                    carried,
+                );
             }
-            sim.initialize_trigger_definitions(&map(""), &Default::default(), None, None, None);
+            crate::sim::trigger_runtime::initialize_trigger_definitions(
+                &sim.session,
+                &mut sim.trigger_runtime,
+                &map(""),
+                &Default::default(),
+                None,
+                None,
+                None,
+            );
             sim
         };
         let first = start(None);
-        let mut second = start(Some(previous.retain_local_variables_for_fresh_load()));
+        let mut second = start(Some(
+            crate::sim::trigger_runtime::retain_local_variables_for_fresh_load(
+                &previous.trigger_runtime,
+            ),
+        ));
         second.mapgen_rng.next_u32();
         let differing: Vec<_> = first
             .state_hash_owners()
@@ -315,10 +433,7 @@ mod hash_owner_attribution_tests {
             .filter(|(left, right)| left != right)
             .map(|(left, _)| left.0)
             .collect();
-        assert_eq!(
-            differing,
-            ["fold_before_fog", "trigger_locals", "mapgen_rng"]
-        );
+        assert_eq!(differing, ["trigger_locals", "mapgen_rng"]);
     }
 }
 
@@ -353,7 +468,10 @@ mod shared_dummy_bridge_hash_tests {
     #[test]
     fn gsi_04_01_hashes_dummy_bridge_bits_without_retained_projectile() {
         let sim = Simulation::new();
-        let dummy = sim.effective_shared_cell_dummy();
+        let dummy = crate::sim::world::sim_state_access::effective_shared_cell_dummy(
+            sim.map.resolved_terrain.as_ref(),
+            &sim.map.shared_cell_dummy,
+        );
         let clear_hash = sim.state_hash();
 
         dummy.set_bridge_flags_0x1180(BRIDGE_FLAG_ANCHOR_SELF);
@@ -375,7 +493,10 @@ mod shared_dummy_bridge_hash_tests {
     fn bridge_publication_hashes_full_dummy_flags_and_retained_anchor_coordinate() {
         use crate::map::cell_index::NativeCellIdentity;
         let sim = Simulation::new();
-        let dummy = sim.effective_shared_cell_dummy();
+        let dummy = crate::sim::world::sim_state_access::effective_shared_cell_dummy(
+            sim.map.resolved_terrain.as_ref(),
+            &sim.map.shared_cell_dummy,
+        );
         let baseline = sim.state_hash();
         dummy.write_raw_flags(0x10000);
         let side_flag = sim.state_hash();
@@ -396,9 +517,27 @@ mod shared_dummy_bridge_hash_tests {
     #[test]
     fn gsi_04_03_hashes_dummy_level_slope_without_retained_projectile() {
         let mut sim = Simulation::new();
-        sim.install_resolved_terrain_for_new_map(ResolvedTerrainGrid::from_cells(0, 0, Vec::new()));
-        let dummy = sim.effective_shared_cell_dummy();
-        let terrain_dummy = sim.resolved_terrain.as_ref().unwrap().shared_cell_dummy();
+        crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map(
+            &mut sim.terrain_objects,
+            &mut sim.houses,
+            &mut sim.movement_pass_cache,
+            &mut sim.map.resolved_terrain,
+            &mut sim.map.shared_cell_dummy,
+            &mut sim.map.real_cell_bridge_flags_0x1180,
+            &mut sim.map.dynamic_terrain_cells,
+            &mut sim.map.ice_cracks,
+            ResolvedTerrainGrid::from_cells(0, 0, Vec::new()),
+        );
+        let dummy = crate::sim::world::sim_state_access::effective_shared_cell_dummy(
+            sim.map.resolved_terrain.as_ref(),
+            &sim.map.shared_cell_dummy,
+        );
+        let terrain_dummy = sim
+            .map
+            .resolved_terrain
+            .as_ref()
+            .unwrap()
+            .shared_cell_dummy();
         assert!(
             dummy.same_identity(&terrain_dummy),
             "the hash authority must be the dummy bound into production terrain"
@@ -407,10 +546,17 @@ mod shared_dummy_bridge_hash_tests {
         let clear_hash = sim.state_hash();
 
         dummy.set_level_slope(-3, 0);
-        let level_facts = SparkCollisionWorld::new(&sim, &rules)
-            .unwrap()
-            .query(spark_motion_at(320, 192, 300))
-            .unwrap();
+        let level_facts = SparkCollisionWorld::new(
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.interner,
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            &rules,
+        )
+        .unwrap()
+        .query(spark_motion_at(320, 192, 300))
+        .unwrap();
         assert_eq!(level_facts.ground_z, -311);
         assert!(level_facts.slope_matrix.is_none());
         let level_only_hash = sim.state_hash();
@@ -423,10 +569,17 @@ mod shared_dummy_bridge_hash_tests {
         assert_eq!(clear_hash, sim.state_hash());
 
         dummy.set_level_slope(0, 9);
-        let slope_facts = SparkCollisionWorld::new(&sim, &rules)
-            .unwrap()
-            .query(spark_motion_at(320, 192, -100))
-            .unwrap();
+        let slope_facts = SparkCollisionWorld::new(
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.interner,
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            &rules,
+        )
+        .unwrap()
+        .query(spark_motion_at(320, 192, -100))
+        .unwrap();
         assert_eq!(slope_facts.ground_z, 104);
         assert_eq!(slope_facts.slope_matrix, Some(slope_matrix(9).unwrap()));
         let slope_only_hash = sim.state_hash();
@@ -500,21 +653,21 @@ mod overlay_grid_hash_tests {
     fn gsi_04_09_empty_overlay_raw_data_changes_state_hash() {
         let mut sim_a = Simulation::new();
         let mut sim_b = Simulation::new();
-        sim_a.overlay_grid = Some(OverlayGrid::from_overlay_packs(
+        sim_a.map.overlay_grid = Some(OverlayGrid::from_overlay_packs(
             &[],
             &OverlayDataPack::from_cells([]),
             2,
             2,
         ));
-        sim_b.overlay_grid = Some(OverlayGrid::from_overlay_packs(
+        sim_b.map.overlay_grid = Some(OverlayGrid::from_overlay_packs(
             &[],
             &OverlayDataPack::from_cells([(1, 1, 42)]),
             2,
             2,
         ));
 
-        let a = sim_a.overlay_grid.as_ref().expect("overlay grid A");
-        let b = sim_b.overlay_grid.as_ref().expect("overlay grid B");
+        let a = sim_a.map.overlay_grid.as_ref().expect("overlay grid A");
+        let b = sim_b.map.overlay_grid.as_ref().expect("overlay grid B");
         assert_eq!(a.cell(1, 1).overlay_id, None);
         assert_eq!(b.cell(1, 1).overlay_id, None);
         assert_eq!(a.cell(1, 1).overlay_data, 0);
@@ -529,7 +682,7 @@ mod overlay_grid_hash_tests {
         let cells = vec![(-1, 0), (1, 2), (-1, 0), (-1, 0)];
         let mut sim_a = Simulation::new();
         let mut sim_b = Simulation::new();
-        sim_a.overlay_grid = Some(OverlayGrid::from_finalized_map_payload(
+        sim_a.map.overlay_grid = Some(OverlayGrid::from_finalized_map_payload(
             crate::map::authored_overlay::FinalizedOverlayPayload::from_cells_for_test(
                 2,
                 2,
@@ -537,7 +690,7 @@ mod overlay_grid_hash_tests {
                 vec![0, 1, 0, 0],
             ),
         ));
-        sim_b.overlay_grid = Some(OverlayGrid::from_finalized_map_payload(
+        sim_b.map.overlay_grid = Some(OverlayGrid::from_finalized_map_payload(
             crate::map::authored_overlay::FinalizedOverlayPayload::from_cells_for_test(
                 2,
                 2,
@@ -549,8 +702,8 @@ mod overlay_grid_hash_tests {
         for y in 0..2 {
             for x in 0..2 {
                 assert_eq!(
-                    sim_a.overlay_grid.as_ref().expect("A").cell(x, y),
-                    sim_b.overlay_grid.as_ref().expect("B").cell(x, y)
+                    sim_a.map.overlay_grid.as_ref().expect("A").cell(x, y),
+                    sim_b.map.overlay_grid.as_ref().expect("B").cell(x, y)
                 );
             }
         }
@@ -560,10 +713,10 @@ mod overlay_grid_hash_tests {
     #[test]
     fn a_new_grid_hashes_like_a_finalized_all_zero_wall_plane() {
         let mut fresh = Simulation::new();
-        fresh.overlay_grid = Some(OverlayGrid::new(2, 2));
+        fresh.map.overlay_grid = Some(OverlayGrid::new(2, 2));
 
         let mut finalized = Simulation::new();
-        finalized.overlay_grid = Some(OverlayGrid::from_finalized_map_payload(
+        finalized.map.overlay_grid = Some(OverlayGrid::from_finalized_map_payload(
             crate::map::authored_overlay::FinalizedOverlayPayload::from_cells_for_test(
                 2,
                 2,
@@ -616,6 +769,27 @@ mod lifecycle_hash_tests {
         let before = sim.state_hash();
         mutate(sim.substrate.entities.get_mut(1).expect("fixture entity"));
         assert_ne!(before, sim.state_hash());
+    }
+
+    #[test]
+    fn phobos_warhead_animation_runtime_changes_state_hash() {
+        let mut sim = Simulation::new();
+        let before = sim.state_hash();
+        let warhead = sim.interner.intern("WH");
+        assert!(sim.warhead_anim_runtime.interval_allows(warhead, 2));
+        assert_ne!(before, sim.state_hash());
+    }
+
+    #[test]
+    fn phobos_techno_warhead_animation_interval_changes_state_hash() {
+        assert_entity_mutation_changes_hash(|entity| {
+            assert!(
+                entity
+                    .seldom
+                    .wh_anim_remaining_creation_interval
+                    .interval_allows(3)
+            );
+        });
     }
 
     #[test]
@@ -690,23 +864,41 @@ mod lifecycle_hash_tests {
     #[test]
     fn lifecycle_authority_axes_and_pending_queue_change_state_hash() {
         {
-            assert_entity_mutation_changes_hash(|entity| {
-                entity
-                    .lifecycle
-                    .set_object_alive_for_test(!entity.lifecycle.object_alive());
+            let assert_status_mutation_changes_hash =
+                |mutate: fn(&mut crate::sim::entity_store::HotStatus)| {
+                    let mut sim = Simulation::new();
+                    sim.substrate.entities.insert(GameEntity::test_default(
+                        1,
+                        "E1",
+                        "Americans",
+                        5,
+                        5,
+                    ));
+                    let before = sim.state_hash();
+                    mutate(sim.substrate.entities.status_mut_for_test(1).unwrap());
+                    assert_ne!(sim.state_hash(), before);
+                };
+            assert_status_mutation_changes_hash(|status| {
+                let alive = status.is_object_alive();
+                status
+                    .lifecycle_mut_for_test()
+                    .set_object_alive_for_test(!alive);
             });
-            assert_entity_mutation_changes_hash(|entity| {
-                entity
-                    .lifecycle
-                    .set_in_limbo_for_test(!entity.lifecycle.in_limbo());
+            assert_status_mutation_changes_hash(|status| {
+                let in_limbo = status.in_limbo();
+                status
+                    .lifecycle_mut_for_test()
+                    .set_in_limbo_for_test(!in_limbo);
             });
-            assert_entity_mutation_changes_hash(|entity| {
-                entity
-                    .lifecycle
-                    .set_cell_marked_for_test(!entity.lifecycle.cell_marked());
+            assert_status_mutation_changes_hash(|status| {
+                let marked = status.cell_marked();
+                status
+                    .lifecycle_mut_for_test()
+                    .set_cell_marked_for_test(!marked);
             });
-            assert_entity_mutation_changes_hash(|entity| {
-                entity.death.set_dying_for_test(!entity.death.is_dying());
+            assert_status_mutation_changes_hash(|status| {
+                let dying = status.is_dying();
+                status.death_mut_for_test().set_dying_for_test(!dying);
             });
             assert_entity_mutation_changes_hash(|entity| {
                 let eligible = entity.seldom.removal_facts.dirty_rect_eligible();
@@ -726,12 +918,29 @@ mod lifecycle_hash_tests {
                 let occupier = entity.seldom.removal_facts.occupier();
                 entity.seldom.removal_facts.set_occupier_for_test(!occupier);
             });
-            assert_entity_mutation_changes_hash(|entity| {
-                entity.set_in_playfield(!entity.in_playfield());
+            assert_status_mutation_changes_hash(|status| {
+                let in_playfield = status.in_playfield();
+                status.set_in_playfield_for_test(!in_playfield);
             });
-            assert_entity_mutation_changes_hash(|entity| {
-                entity.passive_scan.timer_mut_for_test().arm(7, 12);
-            });
+            {
+                let mut mutated = Simulation::new();
+                mutated.substrate.entities.insert(GameEntity::test_default(
+                    1,
+                    "E1",
+                    "Americans",
+                    5,
+                    5,
+                ));
+                let before = mutated.state_hash();
+                mutated
+                    .substrate
+                    .entities
+                    .passive_scan_mut_for_test(1)
+                    .unwrap()
+                    .timer_mut_for_test()
+                    .arm(7, 12);
+                assert_ne!(mutated.state_hash(), before);
+            }
         }
         {
             let mut empty = Simulation::new();
@@ -766,10 +975,55 @@ mod mission_authority_hash_tests {
         sim.state_hash()
     }
 
+    fn hash_with_kratos_attitude(
+        attitude: Option<
+            vera20k_sim_world::sim::aircraft::kratos_attitude_state::KratosAircraftAttitude,
+        >,
+    ) -> u64 {
+        let mut sim = Simulation::new();
+        sim.substrate
+            .entities
+            .insert(GameEntity::test_default(1, "ORCA", "Americans", 5, 5));
+        if let Some(attitude) = attitude {
+            sim.substrate.entities.set_kratos_aircraft_attitude(1, attitude);
+        }
+        sim.state_hash()
+    }
+
+    #[test]
+    fn kratos_aircraft_attitude_folds_only_when_active() {
+        use vera20k_sim_world::sim::aircraft::kratos_attitude_state::KratosAircraftAttitude;
+        let absent = hash_with_kratos_attitude(None);
+        // Level pitch and target are `Some` but inactive: fold nothing.
+        assert_eq!(
+            absent,
+            hash_with_kratos_attitude(Some(KratosAircraftAttitude::setup([1, 2, 3], 4))),
+            "level attitude folds nothing"
+        );
+        let active = hash_with_kratos_attitude(Some(
+            KratosAircraftAttitude::from_radians(-0.2, -0.3, [1, 2, 3], 4),
+        ));
+        assert_ne!(absent, active, "active attitude folds 0x3a71");
+        // A different type_ref folds differently.
+        assert_ne!(
+            active,
+            hash_with_kratos_attitude(Some(
+                KratosAircraftAttitude::from_radians(-0.2, -0.3, [1, 2, 3], 7)
+            )),
+            "type_ref reaches the fold"
+        );
+    }
+
     fn hash_mission(fixture: MissionTestFixture) -> u64 {
-        let mut entity = GameEntity::test_default(1, "MTNK", "Americans", 5, 5);
-        entity.mission.apply_test_fixture(fixture);
-        hash_entity(entity)
+        let mut sim = Simulation::new();
+        let entity = GameEntity::test_default(1, "MTNK", "Americans", 5, 5);
+        sim.substrate.entities.insert(entity);
+        sim.substrate
+            .entities
+            .mission_mut_for_test(1)
+            .unwrap()
+            .apply_test_fixture(fixture);
+        sim.state_hash()
     }
 
     fn hash_leaf(leaf: MissionLeafState) -> u64 {
@@ -904,8 +1158,8 @@ mod mission_authority_hash_tests {
         }
         {
             let base = MissionLeafState::infantry_raw_for_test(7, 12);
-            let base_hash = hash_leaf(base);
-            let mut water = base;
+            let base_hash = hash_leaf(base.clone());
+            let mut water = base.clone();
             water.set_infantry_water_state(false);
             let mut land = base;
             land.set_infantry_water_state(true);
@@ -915,8 +1169,8 @@ mod mission_authority_hash_tests {
                     MissionLeafState::infantry_raw_for_test(8, 12),
                 ),
                 ("Doing", MissionLeafState::infantry_raw_for_test(7, 13)),
-                ("water state", water),
-                ("land state", land),
+                ("water state", water.clone()),
+                ("land state", land.clone()),
             ] {
                 assert_ne!(
                     base_hash,
@@ -1181,10 +1435,15 @@ mod state_hash_field_tests {
         let mut sim_a = Simulation::new();
         let mut sim_b = Simulation::new();
         let entity_a = GameEntity::test_default(1, "GTNK", "Americans", 10, 10);
-        let mut entity_b = entity_a.clone();
-        entity_b.mover_facts.set_drive_accelerates_for_test(false);
+        let entity_b = entity_a.clone();
         sim_a.substrate.entities.insert(entity_a);
         sim_b.substrate.entities.insert(entity_b);
+        sim_b
+            .substrate
+            .entities
+            .mover_facts_mut_for_test(1)
+            .unwrap()
+            .set_drive_accelerates_for_test(false);
 
         assert_ne!(sim_a.state_hash(), sim_b.state_hash());
     }
@@ -1540,11 +1799,15 @@ mod particle_hash_tests {
         ParticleSystem::test_fixture(0, ParticleSystemTypeId(0), coords)
     }
 
-    fn insert_system(sim: &mut Simulation, mut system: ParticleSystem) -> u64 {
-        let id = sim.substrate.allocate_stable_id();
+    fn insert_system(
+        substrate: &mut crate::sim::world::ObjectSubstrate,
+        lifecycle_test_events: &mut crate::sim::world::gated::LifecycleTestEvents,
+        mut system: ParticleSystem,
+    ) -> u64 {
+        let id = substrate.allocate_stable_id();
         system.set_stable_id_for_test(id);
-        sim.substrate.particle_systems.insert(system);
-        sim.reveal_particle_system(id);
+        substrate.particle_systems.insert(system);
+        crate::sim::world::lifecycle::reveal_particle_system(substrate, lifecycle_test_events, id);
         id
     }
 
@@ -1559,7 +1822,7 @@ mod particle_hash_tests {
         let mut sim = Simulation::new();
         let mut system = fake_system(IVec3::ZERO);
         system.particles_mut_for_test().push(particle);
-        insert_system(&mut sim, system);
+        insert_system(&mut sim.substrate, &mut sim.lifecycle_test_events, system);
         sim.state_hash()
     }
 
@@ -1583,7 +1846,7 @@ mod particle_hash_tests {
 
     fn hash_with_system(system: ParticleSystem) -> u64 {
         let mut sim = Simulation::new();
-        insert_system(&mut sim, system);
+        insert_system(&mut sim.substrate, &mut sim.lifecycle_test_events, system);
         sim.state_hash()
     }
 
@@ -1681,16 +1944,19 @@ mod radio_contact_hash_tests {
     use crate::sim::combat::Health;
     use crate::sim::game_entity::GameEntity;
 
-    fn vehicle_entity(sim: &mut Simulation, id: u64) -> GameEntity {
+    fn vehicle_entity(
+        interner: &mut crate::sim::intern::StringInterner,
+        id: u64,
+    ) -> (GameEntity, crate::sim::entity_store::HotRow) {
         GameEntity::new_at_frame_zero_for_test(
             id,
             10,
             10,
             0,
             0,
-            sim.interner.intern("Americans"),
+            interner.intern("Americans"),
             Health::new(100),
-            sim.interner.intern("MTNK"),
+            interner.intern("MTNK"),
             EntityCategory::Unit,
             0,
             5,
@@ -1702,16 +1968,19 @@ mod radio_contact_hash_tests {
     fn live_radio_contacts_change_state_hash_per_mover() {
         let mut sim_a = Simulation::new();
         let mut sim_b = Simulation::new();
-        let mut contacted = vehicle_entity(&mut sim_a, 1);
-        let unrelated = vehicle_entity(&mut sim_a, 2);
-        let contacted_b = vehicle_entity(&mut sim_b, 1);
-        let unrelated_b = vehicle_entity(&mut sim_b, 2);
+        let (mut contacted, contacted_hot) = vehicle_entity(&mut sim_a.interner, 1);
+        let unrelated = vehicle_entity(&mut sim_a.interner, 2);
+        let contacted_b = vehicle_entity(&mut sim_b.interner, 1);
+        let unrelated_b = vehicle_entity(&mut sim_b.interner, 2);
 
         contacted.mark_live_contact_with(100);
-        sim_a.substrate.entities.insert(contacted);
-        sim_a.substrate.entities.insert(unrelated);
-        sim_b.substrate.entities.insert(contacted_b);
-        sim_b.substrate.entities.insert(unrelated_b);
+        sim_a
+            .substrate
+            .entities
+            .insert_pair((contacted, contacted_hot));
+        sim_a.substrate.entities.insert_pair(unrelated);
+        sim_b.substrate.entities.insert_pair(contacted_b);
+        sim_b.substrate.entities.insert_pair(unrelated_b);
 
         assert_ne!(
             sim_a.state_hash(),
@@ -1733,17 +2002,23 @@ mod radio_contact_hash_tests {
         let mut with_stale_contact = Simulation::new();
         let mut never_contacted = Simulation::new();
 
-        let mut removed = vehicle_entity(&mut with_stale_contact, 1);
-        let mut survivor = vehicle_entity(&mut with_stale_contact, 2);
+        let (mut removed, removed_hot) = vehicle_entity(&mut with_stale_contact.interner, 1);
+        let (mut survivor, survivor_hot) = vehicle_entity(&mut with_stale_contact.interner, 2);
         removed.mark_live_contact_with(2);
         survivor.mark_live_contact_with(1);
-        with_stale_contact.substrate.entities.insert(removed);
-        with_stale_contact.substrate.entities.insert(survivor);
+        with_stale_contact
+            .substrate
+            .entities
+            .insert_pair((removed, removed_hot));
+        with_stale_contact
+            .substrate
+            .entities
+            .insert_pair((survivor, survivor_hot));
 
-        let removed_b = vehicle_entity(&mut never_contacted, 1);
-        let survivor_b = vehicle_entity(&mut never_contacted, 2);
-        never_contacted.substrate.entities.insert(removed_b);
-        never_contacted.substrate.entities.insert(survivor_b);
+        let removed_b = vehicle_entity(&mut never_contacted.interner, 1);
+        let survivor_b = vehicle_entity(&mut never_contacted.interner, 2);
+        never_contacted.substrate.entities.insert_pair(removed_b);
+        never_contacted.substrate.entities.insert_pair(survivor_b);
 
         for id in [1, 2] {
             assert!(matches!(
@@ -1756,8 +2031,8 @@ mod radio_contact_hash_tests {
             ));
         }
 
-        with_stale_contact.despawn_entity(1);
-        never_contacted.despawn_entity(1);
+        with_stale_contact.despawn_entity_for_test(1);
+        never_contacted.despawn_entity_for_test(1);
 
         assert_eq!(
             with_stale_contact.state_hash(),
@@ -1773,9 +2048,38 @@ mod building_anim_slot_hash_tests {
     fn retained_slot_identity_flag_and_runtime_change_hash() {
         let (mut sim, rules, id) = crate::sim::building_art::slot_test_fixture();
         let empty = sim.state_hash();
-        let anim = sim
-            .set_building_anim_slot(id, 3, false, false, 0, &rules)
-            .unwrap();
+        let anim = crate::sim::building_art::set_building_anim_slot(
+            sim.object_placement_scope_depth(),
+            &mut sim.substrate,
+            &mut sim.interner,
+            &sim.building_upgrade_art_names,
+            &mut sim.terrain_objects,
+            &sim.ore_growth_config,
+            &mut sim.ore_growth_state,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            &mut sim.fog,
+            &mut sim.lifecycle_test_events,
+            &mut sim.sound_events,
+            &mut sim.projectiles,
+            &mut sim.waves,
+            &mut sim.expiry_listeners,
+            &mut sim.map.resolved_terrain,
+            &sim.map.shared_cell_dummy,
+            &mut sim.map.overlay_grid,
+            &mut sim.map.smudge_grid,
+            &mut sim.dirty_cells,
+            &sim.power_states,
+            &mut sim.alpha_shapes,
+            id,
+            3,
+            false,
+            false,
+            0,
+            &rules,
+        )
+        .unwrap();
         let present = sim.state_hash();
         assert_ne!(empty, present);
         sim.substrate
@@ -1803,6 +2107,158 @@ mod building_anim_slot_hash_tests {
             .swap(3, 4);
         assert_ne!(retained, sim.state_hash());
     }
+
+    #[test]
+    fn phobos_shield_placement_and_bullet_firepower_affect_state_hash() {
+        use crate::map::entities::EntityCategory;
+        use crate::rules::ini_parser::IniFile;
+        use crate::rules::ruleset::RuleSet;
+        use crate::sim::projectile::{
+            ProjectileCoord, ProjectilePayload, ProjectileTarget, ProjectileVelocity,
+        };
+        use crate::sim::shield::ShieldState;
+        use crate::sim::world::Simulation;
+        use crate::util::native_x87::NativeF64Bits;
+
+        let mut sim = Simulation::new();
+        let (entity, hot) = crate::sim::game_entity::GameEntity::new_at_frame_zero_for_test(
+            1,
+            0,
+            0,
+            0,
+            0,
+            sim.interner.intern("Americans"),
+            crate::sim::combat::Health::new(200),
+            sim.interner.intern("MTNK"),
+            EntityCategory::Unit,
+            0,
+            5,
+            false,
+        );
+        sim.substrate.entities.insert_pair((entity, hot));
+
+        // 1. Default shield (None) vs active shield vs damaged shield all hash differently.
+        let base_hash = sim.state_hash();
+        sim.substrate.entities.get_mut(1).unwrap().seldom.shield =
+            Some(Box::new(ShieldState::new("S1".to_owned(), 100, 100)));
+        let shielded_hash = sim.state_hash();
+        assert_ne!(
+            base_hash, shielded_hash,
+            "Phobos shield must fold into state_hash"
+        );
+        sim.substrate.entities.get_mut(1).unwrap().seldom.shield =
+            Some(Box::new(ShieldState::new("S1".to_owned(), 100, 40)));
+        assert_ne!(
+            shielded_hash,
+            sim.state_hash(),
+            "Phobos shield HP mutation must fold into state_hash"
+        );
+
+        // Parked shield state also folds in; clearing it returns to the
+        // active-only stream without changing the payload.
+        let damaged_shield_hash = sim.state_hash();
+        sim.substrate.entities.get_mut(1).unwrap().seldom.shield = None;
+        let unshielded_hash = sim.state_hash();
+        sim.substrate
+            .entities
+            .get_mut(1)
+            .unwrap()
+            .seldom
+            .saved_shield = Some(Box::new(ShieldState::new("S1".to_owned(), 100, 100)));
+        let parked_shield_hash = sim.state_hash();
+        assert_ne!(
+            unshielded_hash, parked_shield_hash,
+            "parked Phobos shield must fold into state_hash"
+        );
+        sim.substrate
+            .entities
+            .get_mut(1)
+            .unwrap()
+            .seldom
+            .saved_shield = Some(Box::new(ShieldState::new("S1".to_owned(), 100, 40)));
+        assert_ne!(
+            parked_shield_hash,
+            sim.state_hash(),
+            "parked Phobos shield HP mutation must fold into state_hash"
+        );
+        sim.substrate
+            .entities
+            .get_mut(1)
+            .unwrap()
+            .seldom
+            .saved_shield = None;
+        sim.substrate.entities.get_mut(1).unwrap().seldom.shield =
+            Some(Box::new(ShieldState::new("S1".to_owned(), 100, 40)));
+        assert_eq!(sim.state_hash(), damaged_shield_hash);
+
+        // 2. phobos_placement mutation folds into state_hash.
+        let before_placed = sim.state_hash();
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[Countries]\n0=Americans\n[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=200\n",
+        ))
+        .unwrap();
+        let mut auto_death = crate::sim::auto_death::AutoDeathObjects::default();
+        crate::sim::house_tracking::phobos_tracking_before_unlimbo(
+            &mut sim.substrate.entities,
+            &sim.substrate.phobos_limbo_control,
+            &mut sim.houses,
+            false,
+            &mut auto_death,
+            1,
+        );
+        assert_ne!(
+            before_placed,
+            sim.state_hash(),
+            "phobos_placement must fold into state_hash"
+        );
+        let _ = rules;
+
+        // 3. Bullet firepower_multiplier != 1.0 folds into state_hash.
+        use crate::sim::projectile::{
+            ProjectileCollisionPolicy, ProjectileSpawn, ProjectileTrajectory,
+            ProjectileVisualState, TargetExpiryPolicy,
+        };
+        let make_spawn = |payload: ProjectilePayload| ProjectileSpawn {
+            native_unique_id: 0,
+            line_trail: None,
+            flat: false,
+            source_id: 1,
+            origin: ProjectileCoord::new(100, 100, 0),
+            target: ProjectileTarget::Cell { rx: 5, ry: 5 },
+            initial_target_position: ProjectileCoord::new(5 * 256, 5 * 256, 0),
+            payload,
+            speed_leptons_per_frame: 100,
+            velocity: ProjectileVelocity::new(0, 0, 0),
+            trajectory: ProjectileTrajectory::Straight,
+            guidance: None,
+            visual: ProjectileVisualState::new(0, 0, 0),
+            arm_frames: 0,
+            fuse_frames: None,
+            ranged_fuse: false,
+            tracks_target: false,
+            target_expiry: TargetExpiryPolicy::DetonateAtLastKnown,
+            collision: ProjectileCollisionPolicy::NONE,
+        };
+        let mut sim_one = Simulation::new();
+        let wh_one = sim_one.interner.intern("AP");
+        let _ = sim_one
+            .projectiles
+            .spawn(1, make_spawn(ProjectilePayload::new(50, wh_one, None, false)));
+        let mut sim_boosted = Simulation::new();
+        let wh_boosted = sim_boosted.interner.intern("AP");
+        let _ = sim_boosted.projectiles.spawn(
+            1,
+            make_spawn(
+                ProjectilePayload::new(50, wh_boosted, None, false)
+                    .with_firepower_multiplier(NativeF64Bits::from_bits(1.5_f64.to_bits())),
+            ),
+        );
+        assert_ne!(
+            sim_one.state_hash(),
+            sim_boosted.state_hash(),
+            "non-default bullet firepower_multiplier must fold into state_hash"
+        );
+    }
 }
 
 #[cfg(all(test, tests_sim_world_t_z))]
@@ -1814,16 +2270,19 @@ mod infantry_hash_tests {
     use crate::sim::game_entity::GameEntity;
     use crate::sim::infantry::InfantryRuntime;
 
-    fn hash_entity(sim: &mut Simulation, category: EntityCategory) -> GameEntity {
+    fn hash_entity(
+        interner: &mut crate::sim::intern::StringInterner,
+        category: EntityCategory,
+    ) -> (GameEntity, crate::sim::entity_store::HotRow) {
         GameEntity::new_at_frame_zero_for_test(
             1,
             0,
             0,
             0,
             0,
-            sim.interner.intern("Allies"),
+            interner.intern("Allies"),
             Health::new(100),
-            sim.interner.intern("E1"),
+            interner.intern("E1"),
             category,
             0,
             5,
@@ -1833,9 +2292,11 @@ mod infantry_hash_tests {
 
     fn hash_with_animation(category: EntityCategory, animation: Option<Animation>) -> u64 {
         let mut sim = Simulation::new();
-        let mut entity = hash_entity(&mut sim, category);
-        entity.animation = animation;
-        sim.substrate.entities.insert(entity);
+        let (entity, mut hot) = hash_entity(&mut sim.interner, category);
+        if let Some(animation) = animation {
+            hot.install_animation(animation);
+        }
+        sim.substrate.entities.insert_pair((entity, hot));
         sim.state_hash()
     }
 
@@ -1884,49 +2345,49 @@ mod infantry_hash_tests {
         {
             let mut sim_a = Simulation::new();
             let mut sim_b = Simulation::new();
-            let mut a = hash_entity(&mut sim_a, EntityCategory::Infantry);
-            let b = hash_entity(&mut sim_b, EntityCategory::Infantry);
+            let (mut a, a_hot) = hash_entity(&mut sim_a.interner, EntityCategory::Infantry);
+            let b = hash_entity(&mut sim_b.interner, EntityCategory::Infantry);
             a.infantry = Some({
                 let mut runtime = InfantryRuntime::new();
                 runtime.set_fear_level_for_test(10);
                 runtime.set_is_prone_for_test(false);
                 runtime
             });
-            sim_a.substrate.entities.insert(a);
-            sim_b.substrate.entities.insert(b);
+            sim_a.substrate.entities.insert_pair((a, a_hot));
+            sim_b.substrate.entities.insert_pair(b);
             assert_ne!(sim_a.state_hash(), sim_b.state_hash());
 
             let mut sim_a = Simulation::new();
             let mut sim_b = Simulation::new();
-            let mut a = hash_entity(&mut sim_a, EntityCategory::Infantry);
-            let b = hash_entity(&mut sim_b, EntityCategory::Infantry);
+            let (mut a, a_hot) = hash_entity(&mut sim_a.interner, EntityCategory::Infantry);
+            let b = hash_entity(&mut sim_b.interner, EntityCategory::Infantry);
             a.infantry = Some({
                 let mut runtime = InfantryRuntime::new();
                 runtime.set_fear_level_for_test(0);
                 runtime.set_is_prone_for_test(true);
                 runtime
             });
-            sim_a.substrate.entities.insert(a);
-            sim_b.substrate.entities.insert(b);
+            sim_a.substrate.entities.insert_pair((a, a_hot));
+            sim_b.substrate.entities.insert_pair(b);
             assert_ne!(sim_a.state_hash(), sim_b.state_hash());
         }
         {
             let mut sim_a = Simulation::new();
             let mut sim_b = Simulation::new();
-            let mut a = hash_entity(&mut sim_a, EntityCategory::Infantry);
-            let b = hash_entity(&mut sim_b, EntityCategory::Infantry);
+            let (mut a, a_hot) = hash_entity(&mut sim_a.interner, EntityCategory::Infantry);
+            let b = hash_entity(&mut sim_b.interner, EntityCategory::Infantry);
             a.infantry = Some({
                 let mut runtime = InfantryRuntime::new();
                 runtime.set_cell_entry_blocked_for_test(true);
                 runtime
             });
-            sim_a.substrate.entities.insert(a);
-            sim_b.substrate.entities.insert(b);
+            sim_a.substrate.entities.insert_pair((a, a_hot));
+            sim_b.substrate.entities.insert_pair(b);
             assert_ne!(sim_a.state_hash(), sim_b.state_hash());
             // A clear byte folds nothing: prior streams keep their pins.
             let mut sim_c = Simulation::new();
-            let c = hash_entity(&mut sim_c, EntityCategory::Infantry);
-            sim_c.substrate.entities.insert(c);
+            let c = hash_entity(&mut sim_c.interner, EntityCategory::Infantry);
+            sim_c.substrate.entities.insert_pair(c);
             assert_eq!(sim_b.state_hash(), sim_c.state_hash());
         }
     }
@@ -1936,8 +2397,8 @@ mod infantry_hash_tests {
         use crate::sim::components::FootPathRuntime;
         use crate::sim::timer::CdTimer;
         let mut sim = Simulation::new();
-        let actor = hash_entity(&mut sim, EntityCategory::Infantry);
-        sim.substrate.entities.insert(actor);
+        let actor = hash_entity(&mut sim.interner, EntityCategory::Infantry);
+        sim.substrate.entities.insert_pair(actor);
         let before = sim.state_hash();
         let mut retained = FootPathRuntime::at_frame(0);
         retained.set_movement_timer_for_test(CdTimer::from_raw(-1, -7));
@@ -1984,8 +2445,8 @@ mod infantry_hash_tests {
         // Native Scenario load reseeds its stream to zero. Isolate this
         // retained Foot state from that established load-time RNG change.
         sim.scenario_rng = crate::sim::rng::SimRng::new(0);
-        let actor = hash_entity(&mut sim, EntityCategory::Infantry);
-        sim.substrate.entities.insert(actor);
+        let actor = hash_entity(&mut sim.interner, EntityCategory::Infantry);
+        sim.substrate.entities.insert_pair(actor);
         let clear_hash = sim.state_hash();
         sim.substrate
             .entities
@@ -2047,7 +2508,7 @@ mod infantry_hash_tests {
             let type_ref = sim.interner.intern(type_name);
             sim.substrate
                 .entities
-                .insert(GameEntity::new_at_frame_zero_for_test(
+                .insert_pair(GameEntity::new_at_frame_zero_for_test(
                     1,
                     0,
                     0,
@@ -2106,9 +2567,9 @@ mod infantry_hash_tests {
         // retained-byte fixture at that same state so its full-hash assertion
         // isolates persistence, not the intentionally changed RNG future.
         sim.scenario_rng = crate::sim::rng::SimRng::new(0);
-        let actor = hash_entity(&mut sim, EntityCategory::Infantry);
+        let (actor, hot) = hash_entity(&mut sim.interner, EntityCategory::Infantry);
         assert_eq!(actor.navigation.path_runtime().scold_latch_raw(), 0);
-        sim.substrate.entities.insert(actor);
+        sim.substrate.entities.insert_pair((actor, hot));
         let clear_hash = sim.state_hash();
         let mut retained_hashes = vec![clear_hash];
         let native: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
@@ -2162,9 +2623,9 @@ mod smudge_hash_tests {
     #[test]
     fn hash_changes_when_smudge_placed() {
         let mut sim = Simulation::new();
-        sim.smudge_grid = Some(SmudgeGrid::new(8, 8));
+        sim.map.smudge_grid = Some(SmudgeGrid::new(8, 8));
         let h0 = sim.state_hash();
-        if let Some(grid) = sim.smudge_grid.as_mut() {
+        if let Some(grid) = sim.map.smudge_grid.as_mut() {
             grid.test_force_set(
                 2,
                 3,
@@ -2201,8 +2662,8 @@ mod bridge_state_hash_tests {
         record.bridge_kind = BridgeRecordKind::Low;
         state_b.test_set_endpoint_records(vec![record]);
 
-        sim_a.bridge_state = Some(state_a);
-        sim_b.bridge_state = Some(state_b);
+        sim_a.map.bridge_state = Some(state_a);
+        sim_b.map.bridge_state = Some(state_b);
 
         assert_ne!(
             sim_a.state_hash(),
@@ -2283,7 +2744,7 @@ mod rocking_hash_tests {
             5,
             true,
         );
-        sim.substrate.entities.insert(e);
+        sim.substrate.entities.insert_pair(e);
         sim
     }
 
@@ -2297,18 +2758,25 @@ mod rocking_hash_tests {
             // Mutate only the rocking state of one — hashes must diverge.
             let mut a = a;
             let id = a.substrate.entities.values().next().unwrap().stable_id();
-            a.substrate.entities.get_mut(id).unwrap().rocking = Some({
-                let mut value = RockingState::default();
-                value.set_angle_sideways(SimFixed::lit("0.1"));
-                value
-            });
+            assert!(a.substrate.entities.set_rocking_for_test(
+                id,
+                Some({
+                    let mut value = RockingState::default();
+                    value.set_angle_sideways(SimFixed::lit("0.1"));
+                    value
+                }),
+            ));
             assert_ne!(a.state_hash(), b.state_hash());
         }
         {
             let mut a = make_sim_with_one_vehicle();
             let b = make_sim_with_one_vehicle();
             let id = a.substrate.entities.values().next().unwrap().stable_id();
-            a.substrate.entities.get_mut(id).unwrap().rocking = Some(RockingState::default());
+            assert!(
+                a.substrate
+                    .entities
+                    .set_rocking_for_test(id, Some(RockingState::default()))
+            );
             // a has Some(default), b has None — hashes must diverge.
             assert_ne!(a.state_hash(), b.state_hash());
         }
@@ -2344,7 +2812,7 @@ mod c4_hash_tests {
             5,
             false,
         );
-        sim.substrate.entities.insert(e);
+        sim.substrate.entities.insert_pair(e);
         let h_initial = sim.state_hash();
 
         // Mutate pending_c4_detonation — hash must change.
@@ -2446,7 +2914,7 @@ mod bridge161_hash_projection_tests {
         let mut sim = Simulation::new();
         let owner = sim.intern("Americans");
         let type_ref = sim.intern("HASHFOOT");
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+        let (mut entity, hot) = GameEntity::new_at_frame_zero_for_test(
             1,
             5,
             5,
@@ -2470,7 +2938,7 @@ mod bridge161_hash_projection_tests {
             assert!(locomotor.begin_piggyback(LocomotorKind::Teleport, 0));
         }
         entity.locomotor = Some(locomotor);
-        sim.substrate.entities.insert(entity);
+        sim.substrate.entities.insert_pair((entity, hot));
         sim
     }
 
@@ -2499,26 +2967,26 @@ mod bridge161_hash_projection_tests {
                 }
             }
             LocomotorRuntimePayload::Jumpjet(state) => {
-                *state = match field {
-                    0 => state.clone().with_destination_for_test(coord),
-                    1 => state.clone().with_moving_for_test(true),
-                    2 => state.clone().with_phase_for_test(2),
+                **state = match field {
+                    0 => state.as_ref().clone().with_destination_for_test(coord),
+                    1 => state.as_ref().clone().with_moving_for_test(true),
+                    2 => state.as_ref().clone().with_phase_for_test(2),
                     3 => {
                         let mut flight = state.flight();
                         flight.set_target_height_for_test(7);
-                        state.clone().with_flight_for_test(flight)
+                        state.as_ref().clone().with_flight_for_test(flight)
                     }
                     4 => {
                         let mut flight = state.flight();
                         flight.set_current_speed_bits_for_test(1.0f64.to_bits());
-                        state.clone().with_flight_for_test(flight)
+                        state.as_ref().clone().with_flight_for_test(flight)
                     }
                     5 => {
                         let mut params = state.params();
                         params.set_speed_for_test(99);
-                        state.clone().with_params_for_test(params)
+                        state.as_ref().clone().with_params_for_test(params)
                     }
-                    6 => state.clone().with_landing_latched_for_test(true),
+                    6 => state.as_ref().clone().with_landing_latched_for_test(true),
                     _ => unreachable!(),
                 };
             }
@@ -2553,7 +3021,7 @@ mod bridge161_hash_projection_tests {
                     } else {
                         loco
                     };
-                    mutate(object.runtime_payload_mut(), field);
+                    mutate(object.runtime_payload_mut_for_test(), field);
                     assert_ne!(
                         before.state_hash(),
                         after.state_hash(),
@@ -2580,13 +3048,23 @@ mod dynamic_terrain_hash_tests {
     fn a_replaced_cells_variant_does_not_reach_the_state_hash() {
         let hash = |edit: fn(&mut crate::map::resolved_terrain::ResolvedTerrainCell)| {
             let mut sim = Simulation::new();
-            sim.install_resolved_terrain_for_new_map(ResolvedTerrainGrid::from_cells(
-                4,
-                4,
-                (0..4)
-                    .flat_map(|y| (0..4).map(move |x| test_flat_cell(x, y)))
-                    .collect(),
-            ));
+            crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map(
+                &mut sim.terrain_objects,
+                &mut sim.houses,
+                &mut sim.movement_pass_cache,
+                &mut sim.map.resolved_terrain,
+                &mut sim.map.shared_cell_dummy,
+                &mut sim.map.real_cell_bridge_flags_0x1180,
+                &mut sim.map.dynamic_terrain_cells,
+                &mut sim.map.ice_cracks,
+                ResolvedTerrainGrid::from_cells(
+                    4,
+                    4,
+                    (0..4)
+                        .flat_map(|y| (0..4).map(move |x| test_flat_cell(x, y)))
+                        .collect(),
+                ),
+            );
             let mut cell = test_flat_cell(1, 2);
             edit(&mut cell);
             sim.dynamic_terrain_cells_mut_for_test().record(&cell);
@@ -2602,5 +3080,75 @@ mod dynamic_terrain_hash_tests {
             drawn
         );
         assert_ne!(hash(|cell| cell.level = 4), drawn);
+    }
+}
+
+mod low_bridge_tube_hash_tests {
+    use super::Simulation;
+    use crate::map::entities::EntityCategory;
+    use crate::map::tube_facts::TubeId;
+    use crate::sim::combat::Health;
+    use crate::sim::components::DriveCoord;
+    use crate::sim::game_entity::GameEntity;
+    use vera20k_sim_world::sim::movement::state::LowBridgeTubeMovementState;
+
+    fn make_sim_with_one_vehicle() -> Simulation {
+        let mut sim = Simulation::new();
+        let owner = sim.interner.intern("Americans");
+        let type_id = sim.interner.intern("HTNK");
+        let id = sim.next_stable_object_id();
+        sim.set_next_stable_object_id_for_test(sim.next_stable_object_id() + 1);
+        let e = GameEntity::new_at_frame_zero_for_test(
+            id,
+            10,
+            10,
+            0,
+            0,
+            owner,
+            Health::new(400),
+            type_id,
+            EntityCategory::Unit,
+            0,
+            5,
+            true,
+        );
+        sim.substrate.entities.insert_pair(e);
+        sim
+    }
+
+    #[test]
+    fn low_bridge_tube_none_vs_some_and_raw_above_gate_contribute_to_hash() {
+        // None vs Some(cursor: 0): the discriminant alone must diverge,
+        // exactly as the old Option<Box<…>> fold did.
+        let mut a = make_sim_with_one_vehicle();
+        let b = make_sim_with_one_vehicle();
+        assert_eq!(a.state_hash(), b.state_hash());
+        let id = a.substrate.entities.values().next().unwrap().stable_id();
+        a.substrate.entities.set_low_bridge_tube_state(
+            id,
+            Some(LowBridgeTubeMovementState::for_test(
+                TubeId(0),
+                0,
+                DriveCoord::cell(1, 0, 0),
+            )),
+        );
+        assert_ne!(a.state_hash(), b.state_hash());
+
+        // Raw, not gated: a tube_id above the signed-byte gate is still
+        // folded unconditionally, and clearing it restores the hash.
+        let mut c = make_sim_with_one_vehicle();
+        let d = make_sim_with_one_vehicle();
+        let id = c.substrate.entities.values().next().unwrap().stable_id();
+        c.substrate.entities.set_low_bridge_tube_state(
+            id,
+            Some(LowBridgeTubeMovementState::for_test(
+                TubeId(128),
+                0,
+                DriveCoord::cell(1, 0, 0),
+            )),
+        );
+        assert_ne!(c.state_hash(), d.state_hash());
+        c.substrate.entities.set_low_bridge_tube_state(id, None);
+        assert_eq!(c.state_hash(), d.state_hash());
     }
 }

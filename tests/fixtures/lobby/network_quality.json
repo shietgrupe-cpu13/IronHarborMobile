@@ -1,5 +1,5 @@
 {
-  "about": "A report as a game sends it with `finish` (`network_quality`, docs/lobby-protocol.md), every field filled. The game's test in src/app/match_runtime/network_quality.rs writes this file; a lobby keeps the report.",
+  "about": "A report as a game sends it with `finish` (`network_quality`, docs/en/lobby-protocol.md), every field filled. The game's test in src/app/match_runtime/network_quality.rs writes this file; a lobby keeps the report.",
   "report": {
     "catch_up": {
       "episodes": 3,
@@ -7,6 +7,30 @@
       "seconds": 12.25,
       "skipped_draws": 17
     },
+    "experience": {
+      "blocked_ms": 90,
+      "frame_gap_max_ms": 1450,
+      "frame_gaps_100": 9,
+      "frame_gaps_250": 2,
+      "frame_intervals": 45000,
+      "peak_units": 640,
+      "speed": {
+        "behind_draw_ms": 2125,
+        "behind_ms": 9500,
+        "behind_network_ms": 40,
+        "behind_screen_ms": 6000,
+        "behind_tick_ms": 3250,
+        "refresh_hz": 59.94,
+        "slowed_fps_mean": 24.0,
+        "slowed_fps_min": 19,
+        "vsync": true
+      },
+      "tick_gap_max_ms": 1400,
+      "tick_gaps_1000": 1,
+      "tick_gaps_250": 5,
+      "tick_intervals": 22400
+    },
+    "game_speed": 30,
     "network": {
       "command_round_trip_ms": {
         "max": 250,
@@ -31,6 +55,11 @@
     },
     "outcome": {
       "desync_frame": 9000,
+      "desync_hash": {
+        "barrier_frame": "0000000000002346",
+        "houses": "0123456789abcdef",
+        "world": "ffffffffffffffff"
+      },
       "failure": "agreement_mismatch",
       "reconnects": 1,
       "start_hash": {
@@ -56,6 +85,7 @@
       "tick_ms_p99": 31.25,
       "unfocused_seconds": 2.5
     },
+    "platform": "linux-x64",
     "played_seconds": 754.5
   }
 }

@@ -6,6 +6,8 @@
 use crate::sim::house_state::HouseState;
 use crate::sim::mission::state::MissionTestFixture;
 use crate::sim::mission::{MissionDispatchTimer, MissionId, MissionType};
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_type_handles;
 use crate::sim::world::{ObjectAiCtx, Simulation};
 
 /// On retail rules a rifleman (`E1`) hunting a map with no enemy runs its
@@ -26,8 +28,8 @@ fn a_hunter_without_a_target_idles_unless_a_campaign_computer_owns_it() {
         ("Russians", false, false),
     ] {
         let mut sim = Simulation::with_seed(9);
-        sim.intern_rule_type_ids(&rules);
-        sim.resolve_type_handles(&rules);
+        intern_rule_type_ids(&mut sim.interner, &rules);
+        resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
         for (name, side, human) in [("Americans", 0, true), ("Russians", 1, false)] {
             let id = sim.interner.intern(name);
             sim.houses
@@ -48,13 +50,16 @@ fn a_hunter_without_a_target_idles_unless_a_campaign_computer_owns_it() {
                 crate::sim::movement::infantry_action::DO_READY,
                 false,
                 &rules,
-                &mut crate::sim::world::FrameEffects::default(),
             )
             .unwrap()
         );
         let now = sim.session.binary_frame();
-        let entity = sim.substrate.entities.get_mut(hunter).unwrap();
-        entity.mission.apply_test_fixture(MissionTestFixture {
+        let (entity, mut hot) = sim
+            .substrate
+            .entities
+            .hot_slot_mut_for_test(hunter)
+            .unwrap();
+        hot.mission_mut().apply_test_fixture(MissionTestFixture {
             current: MissionId::from_known(MissionType::Hunt),
             queued: MissionId::NONE,
             suspended: MissionId::NONE,
@@ -75,9 +80,16 @@ fn a_hunter_without_a_target_idles_unless_a_campaign_computer_owns_it() {
         )
         .unwrap();
 
-        let entity = sim.substrate.entities.get(hunter).unwrap();
-        assert_eq!(entity.attack_target.target(), None, "no enemy to hunt");
-        assert_eq!(entity.mission.current().known(), Some(MissionType::Hunt));
+        let (entity, entity_hot) = sim.substrate.entities.get_with_hot(hunter).unwrap();
+        assert_eq!(
+            sim.substrate.entities.attack_target_of(hunter),
+            None,
+            "no enemy to hunt"
+        );
+        assert_eq!(
+            entity_hot.mission().current().known(),
+            Some(MissionType::Hunt)
+        );
         assert_eq!(
             !entity
                 .infantry
@@ -113,8 +125,8 @@ fn campaign_hunt_marches_to_the_current_players_primary_or_alternate_base() {
         (false, false, true, (20, 20), (0, 0), None),
     ] {
         let mut sim = Simulation::with_seed(31);
-        sim.intern_rule_type_ids(&rules);
-        sim.resolve_type_handles(&rules);
+        intern_rule_type_ids(&mut sim.interner, &rules);
+        resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
         sim.session.set_game_mode(
             crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(game_mode_nonzero),
         );
@@ -137,9 +149,8 @@ fn campaign_hunt_marches_to_the_current_players_primary_or_alternate_base() {
         let now = sim.session.binary_frame();
         sim.substrate
             .entities
-            .get_mut(hunter)
+            .mission_mut_for_test(hunter)
             .unwrap()
-            .mission
             .apply_test_fixture(MissionTestFixture {
                 current: MissionId::from_known(MissionType::Hunt),
                 queued: MissionId::NONE,
@@ -159,14 +170,14 @@ fn campaign_hunt_marches_to_the_current_players_primary_or_alternate_base() {
         )
         .unwrap();
 
-        let actor = sim.entities().get(hunter).unwrap();
-        assert_eq!(actor.attack_target.target(), None);
+        let (actor, actor_hot) = sim.entities().get_with_hot(hunter).unwrap();
+        assert_eq!(sim.entities().attack_target_of(hunter), None);
         assert_eq!(
             actor.navigation.nav_com(),
             destination.map(|(x, y)| NavTargetRef::cell(x, y))
         );
         assert_eq!(
-            actor.mission.current().known(),
+            actor_hot.mission().current().known(),
             Some(if destination.is_some() {
                 MissionType::Move
             } else {

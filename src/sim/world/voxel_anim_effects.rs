@@ -6,27 +6,60 @@
 //! Remaining native paths: `StartSound=`, which the constructor plays into
 //! the anim's sound handle (`0x00749838`, +0x114) and the AI keeps at the
 //! anim's position (`0x00749F43`), and Trailer74A70E's distinct height
-//! conversion. No retail [VoxelAnims] type authors StartSound or
-//! TrailerAnim; authored types which do still miss those effects.
+//! conversion: the trailer plays every `Trailer.SpawnDelay=` flight ticks
+//! (default 2) at the shared anim coordinate. No retail [VoxelAnims] type
+//! authors StartSound, and the ARTMD pieces that do author `TrailerAnim=`
+//! still miss the native height.
 
 use glam::IVec3;
 
-use super::{FrameEffects, Simulation, UninitContext};
+use super::{FrameEffects, SimSoundEvent, Simulation, UninitContext};
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::ruleset::RuleSet;
 use crate::rules::voxel_anim_type::VoxelAnimTypeId;
 use crate::sim::anim_class::AnimWorldCoord;
+use crate::sim::anim_class::bounce_landing_deck_z;
+use crate::sim::anim_class::spawn_named_anim;
 use crate::sim::bounce::BounceOutcome;
+use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::combat::{
     CombatLightRequest, DamageWriteback, EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags,
     TerrainDamageEvent, world_receiver,
 };
+use crate::sim::dirty_cells::DirtyCells;
+use crate::sim::houses::Houses;
 use crate::sim::intern::InternedId;
+use crate::sim::intern::StringInterner;
+use crate::sim::light_sources::LightingSources;
 use crate::sim::movement::ground_pose::{object_center_xy, position_world_xy};
 use crate::sim::movement::locomotor::MovementLayer;
+use crate::sim::native_identity::NativeUniqueIdCursor;
 use crate::sim::occupancy::CellObjectMember;
+use crate::sim::ore_growth::OreGrowthConfig;
+use crate::sim::ore_growth::OreGrowthState;
 use crate::sim::overlay_mark_host::RuntimeOverlayError;
 use crate::sim::projectile::ProjectileCoord;
+use crate::sim::projectile::ProjectileStore;
+use crate::sim::rng::SimRng;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::voxel_anim::VoxelAnimAiStep;
+use crate::sim::voxel_anim::VoxelTypeDamage;
+use crate::sim::world::AlphaShapes;
+use crate::sim::world::FrameChannel;
+use crate::sim::world::LoadObjectLifecycle;
+use crate::sim::world::ObjectSubstrate;
+use crate::sim::world::WorldMap;
+use crate::sim::world::cell_content::cell_objects;
+use crate::sim::world::cell_content::next_cell_object;
+use crate::sim::world::gated::DebugTools;
+use crate::sim::world::gated::LifecycleTestEvents;
+use crate::sim::world::lifecycle::ObjectPlacementScope;
+use crate::sim::world::sim_map_services::publish_tiberium_cells;
+use crate::sim::world::sim_object_admission::emit_debris_voxel;
+use crate::sim::world::techno_ai::bounce_cell_is_water;
+use crate::sim::world::terrain_deformation::dig_meteor_craters;
+use crate::sim::world::trigger_camera::trigger_waypoint_coord;
 
 /// The native caller's packet and target-coordinate contract. Anim423A01
 /// asks virtual GetCoords and supplies a fresh local damage value; Voxel
@@ -45,21 +78,30 @@ pub(crate) enum BounceContactDamage {
 impl Simulation {
     /// Current shared VoxelAnimType+2F0, including concrete receiver writes.
     pub fn voxel_type_damage(&self, type_id: VoxelAnimTypeId, rules: &RuleSet) -> i32 {
-        self.voxel_type_damage
-            .get(type_id, rules.voxel_anim_type(type_id).damage)
+        voxel_type_damage(&self.voxel_type_damage, type_id, rules)
     }
+}
 
-    pub(crate) fn write_voxel_type_damage(
-        &mut self,
-        type_id: VoxelAnimTypeId,
-        value: i32,
-        rules: &RuleSet,
-    ) {
-        let kind = rules.voxel_anim_type(type_id);
-        self.voxel_type_damage
-            .set(type_id, &kind.name, value, kind.damage);
-    }
+/// Current shared VoxelAnimType+2F0, including concrete receiver writes.
+pub fn voxel_type_damage(
+    voxel_type_damage: &VoxelTypeDamage,
+    type_id: VoxelAnimTypeId,
+    rules: &RuleSet,
+) -> i32 {
+    voxel_type_damage.get(type_id, rules.voxel_anim_type(type_id).damage)
+}
 
+pub(crate) fn write_voxel_type_damage(
+    voxel_type_damage: &mut VoxelTypeDamage,
+    type_id: VoxelAnimTypeId,
+    value: i32,
+    rules: &RuleSet,
+) {
+    let kind = rules.voxel_anim_type(type_id);
+    voxel_type_damage.set(type_id, &kind.name, value, kind.damage);
+}
+
+impl Simulation {
     /// Canonical sparse order for snapshot validation and the shared hash.
     pub fn voxel_type_damage_entries(&self) -> impl Iterator<Item = (VoxelAnimTypeId, i32)> + '_ {
         self.voxel_type_damage.entries()
@@ -78,56 +120,201 @@ impl Simulation {
     pub fn retire_voxel_type_damage(&mut self) -> Vec<(String, i32)> {
         self.voxel_type_damage.take()
     }
+}
 
-    /// Original TAction43 PlayVoxelAnimAtWP6E2520, reached at6DECEF: the
-    /// shared signed waypoint/Ground/bridge coordinate, then constructor
-    /// 7493B0(VoxelAnimTypes[+90], coord, null owner); native returns true.
-    /// Invalid Rust input fails instead of taking the original unchecked
-    /// array read.
-    pub(crate) fn trigger_play_voxel_anim_at_waypoint(
-        &mut self,
-        rules: &RuleSet,
-        type_index: i32,
-        waypoint: i32,
-    ) -> bool {
-        let Some(type_id) = u32::try_from(type_index)
-            .ok()
-            .filter(|&index| (index as usize) < rules.voxel_anim_type_count())
-            .map(VoxelAnimTypeId)
-        else {
-            return false;
-        };
-        let Some([x, y, z]) = self.trigger_waypoint_coord(waypoint) else {
-            return false;
-        };
-        if let Err(error) = self.emit_debris_voxel(
-            type_id,
-            rules.voxel_anim_type(type_id),
-            None,
-            IVec3::new(x, y, z),
-            true,
-            &mut Vec::new(),
-            rules,
-        ) {
-            log::warn!("trigger voxel anim {type_index} left the supported launch domain: {error}");
-        }
-        true
+/// Original TAction43 PlayVoxelAnimAtWP6E2520, reached at6DECEF: the
+/// shared signed waypoint/Ground/bridge coordinate, then constructor
+/// 7493B0(VoxelAnimTypes[+90], coord, null owner); native returns true.
+/// Invalid Rust input fails instead of taking the original unchecked
+/// array read.
+pub(crate) fn trigger_play_voxel_anim_at_waypoint(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    terrain_objects: &mut TerrainObjectStore,
+    session: &ScenarioSession,
+    rng: &mut SimRng,
+    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    projectiles: &mut ProjectileStore,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    alpha_shapes: &mut AlphaShapes,
+    rules: &RuleSet,
+    type_index: i32,
+    waypoint: i32,
+) -> bool {
+    let Some(type_id) = u32::try_from(type_index)
+        .ok()
+        .filter(|&index| (index as usize) < rules.voxel_anim_type_count())
+        .map(VoxelAnimTypeId)
+    else {
+        return false;
+    };
+    let Some([x, y, z]) = trigger_waypoint_coord(session, resolved_terrain.as_ref(), waypoint)
+    else {
+        return false;
+    };
+    if let Err(error) = emit_debris_voxel(
+        substrate,
+        interner,
+        terrain_objects,
+        rng,
+        native_unique_ids_slot,
+        lifecycle_test_events,
+        projectiles,
+        resolved_terrain,
+        alpha_shapes,
+        type_id,
+        rules.voxel_anim_type(type_id),
+        None,
+        IVec3::new(x, y, z),
+        true,
+        &mut Vec::new(),
+        rules,
+    ) {
+        log::warn!("trigger voxel anim {type_index} left the supported launch domain: {error}");
     }
+    true
+}
 
+/// Phobos `VoxelAnimTypeExt::WakeAnim` (`WakeAnim=`, list) through
+/// `AnimExt::CreateRandomAnim`: one `RandomRanged(0, len - 1)` pick over the
+/// names that resolved to an `[AnimTypes]` entry, meteors included. An
+/// authored list with no resolved entry keeps the stock `[General] Wake=` for
+/// a non-meteor and plays nothing for a meteor, as `pWakeAnim.size() > 0`
+/// decides in `HandleDebrisImpact`.
+/// Stock water wake: `[General] Wake=` for a non-meteor, none for a meteor.
+fn voxel_water_wake(
+    interner: &mut StringInterner,
+    rules: &RuleSet,
+    kind: &crate::rules::voxel_anim_type::VoxelAnimType,
+) -> Option<InternedId> {
+    if kind.is_meteor {
+        return None;
+    }
+    let wake = rules.general.wake.name.as_str();
+    if wake.is_empty() {
+        return None;
+    }
+    Some(interner.intern(wake))
+}
+
+/// Stock water splash over `[CombatDamage] SplashList=`: first entry or last
+/// for a meteor.
+fn voxel_water_splash(
+    interner: &mut StringInterner,
+    rng: &mut SimRng,
+    rules: &RuleSet,
+    kind: &crate::rules::voxel_anim_type::VoxelAnimType,
+) -> Option<InternedId> {
+    let stock = &rules.combat_damage.splash_list;
+    let index = crate::sim::voxel_anim::pick_anim_index(stock.len(), false, kind.is_meteor, rng)?;
+    stock.get(index).map(|name| interner.intern(name))
+}
+
+/// One AnimClass for a Voxel landing effect: with an owner house — and only
+/// while Phobos' expiry replacement runs — the anim gets the same
+/// `SetAnimOwnerHouseKind(..., false, true)` tail `spawn_owned_anim` installs
+/// (`src/Ext/Anim/Body.cpp`); otherwise the stock unowned constructor runs.
+#[allow(clippy::too_many_arguments)]
+fn spawn_voxel_effect_anim(
+    object_placement_scope: &ObjectPlacementScope,
+    substrate: &mut ObjectSubstrate,
+    interner: &mut StringInterner,
+    terrain_objects: &mut TerrainObjectStore,
+    ore_growth_config: &OreGrowthConfig,
+    ore_growth_state: &mut OreGrowthState,
+    session: &ScenarioSession,
+    rng: &mut SimRng,
+    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<SimSoundEvent>,
+    projectiles: &mut ProjectileStore,
+    map: &mut WorldMap,
+    dirty_cells: &mut DirtyCells,
+    alpha_shapes: &mut AlphaShapes,
+    rules: &RuleSet,
+    houses: &crate::sim::houses::Houses,
+    type_name: InternedId,
+    coord: AnimWorldCoord,
+    delay: u16,
+    draw_flags: u32,
+    owner_house: Option<InternedId>,
+) {
+    let scope_depth = object_placement_scope.depth();
+    if rules.phobos() {
+        crate::sim::anim_class::spawn_owned_anim(
+            scope_depth,
+            substrate,
+            interner,
+            terrain_objects,
+            ore_growth_config,
+            ore_growth_state,
+            session,
+            rng,
+            native_unique_ids_slot,
+            lifecycle_test_events,
+            sounds,
+            projectiles,
+            &mut map.resolved_terrain,
+            &map.shared_cell_dummy,
+            &mut map.overlay_grid,
+            &mut map.smudge_grid,
+            dirty_cells,
+            alpha_shapes,
+            rules,
+            houses,
+            type_name,
+            coord,
+            delay,
+            draw_flags,
+            owner_house,
+            None,
+            None,
+        );
+        return;
+    }
+    spawn_named_anim(
+        scope_depth,
+        substrate,
+        interner,
+        terrain_objects,
+        ore_growth_config,
+        ore_growth_state,
+        session,
+        rng,
+        native_unique_ids_slot,
+        lifecycle_test_events,
+        sounds,
+        projectiles,
+        &mut map.resolved_terrain,
+        &map.shared_cell_dummy,
+        &mut map.overlay_grid,
+        &mut map.smudge_grid,
+        dirty_cells,
+        alpha_shapes,
+        rules,
+        type_name,
+        coord,
+        delay,
+        draw_flags,
+        0,
+    );
+}
+
+impl Simulation {
     /// One VoxelAnimClass::AI749F30 visit. Original gamemd: prefix749F67,
     /// expiry749FA2..74A6FC, flight74A7AB..949 and common UnInit74A700.
-    /// The caller publishes the returned bridge notification.
     pub fn visit_voxel_anim(
         &mut self,
         id: u64,
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
-    ) -> Result<bool, RuntimeOverlayError> {
+    ) -> Result<(), RuntimeOverlayError> {
         let Some(debris) = self.substrate.voxel_anims.get_mut(id) else {
-            return Ok(false);
+            return Ok(());
         };
         if !debris.lifecycle().object_alive() {
-            return Ok(false);
+            return Ok(());
         }
         let step = debris.begin_ai_visit();
         let type_id = debris.type_id();
@@ -135,24 +322,69 @@ impl Simulation {
         match step {
             VoxelAnimAiStep::Delete => {
                 self.uninit_with_context(id, context);
-                return Ok(false);
+                return Ok(());
             }
             VoxelAnimAiStep::Expire => {
                 // Native expiry always reaches UnInit (`0x0074A700`). Ore
-                // VERA cannot place is the expiry's last step: log it, keep
-                // the area damage's bridge notice and retire the piece.
-                let changed = self.voxel_anim_expiry(id, rules, context.effects());
+                // VERA cannot place is the expiry's last step: log it and
+                // retire the piece.
+                self.voxel_anim_expiry(id, rules, context.effects());
                 self.uninit_with_context(id, context);
-                return Ok(changed);
+                return Ok(());
             }
             VoxelAnimAiStep::Flight => {}
+        }
+
+        let kind = rules.voxel_anim_type(type_id);
+        if let Some(trailer) = kind.trailer_anim.as_deref()
+            && debris.trailer_due(
+                self.session.binary_frame(),
+                rules.phobos(),
+                kind.duration,
+                kind.trailer_spawn_delay,
+            )
+        {
+            let location = debris.world_coord();
+            let owner_house = debris.owner_house();
+            let type_name = self.interner.intern(trailer);
+            spawn_voxel_effect_anim(
+                &self.object_placement_scope,
+                &mut self.substrate,
+                &mut self.interner,
+                &mut self.terrain_objects,
+                &self.ore_growth_config,
+                &mut self.ore_growth_state,
+                &self.session,
+                &mut self.scenario_rng,
+                &mut self.native_unique_ids,
+                &mut self.lifecycle_test_events,
+                &mut self.sound_events,
+                &mut self.projectiles,
+                &mut self.map,
+                &mut self.dirty_cells,
+                &mut self.alpha_shapes,
+                rules,
+                &self.houses,
+                type_name,
+                anim_coord(location),
+                u16::from(rules.phobos()),
+                0x600,
+                owner_house,
+            );
         }
 
         // Copy only the numeric body for the terrain query. The live object
         // and its old Location remain observable during all later callbacks.
         let mut body = self.substrate.voxel_anims.get(id).unwrap().bounce();
         let outcome = {
-            let terrain = super::bounce_terrain::ResolvedBounceTerrain { sim: self, rules };
+            let terrain = super::bounce_terrain::ResolvedBounceTerrain {
+                occupancy: &self.substrate.occupancy,
+                entities: &self.substrate.entities,
+                interner: &self.interner,
+                terrain: self.map.resolved_terrain.as_ref(),
+                overlays: self.map.overlay_grid.as_ref(),
+                rules,
+            };
             body.update(&terrain)
         };
         //74A7B8..74A7D4: a meteor adds gravity back after Update.
@@ -167,7 +399,7 @@ impl Simulation {
             Err(error) => {
                 log::warn!("voxel debris {id} left the supported bounce domain: {error}");
                 self.uninit_with_context(id, context);
-                return Ok(false);
+                return Ok(());
             }
         };
         self.substrate
@@ -176,7 +408,6 @@ impl Simulation {
             .unwrap()
             .replace_bounce(body);
 
-        let mut changed = false;
         match outcome {
             BounceOutcome::Falling => {}
             BounceOutcome::Stopped => {
@@ -190,7 +421,15 @@ impl Simulation {
                 let old_location = self.substrate.voxel_anims.get(id).unwrap().world_coord();
                 //74A7EF..829 selects Water from retained Object.Location,
                 // not from the newly integrated Bounce position.
-                if self.bounce_cell_is_water(old_location, rules) {
+                if bounce_cell_is_water(
+                    &self.substrate.occupancy,
+                    &self.substrate.entities,
+                    &self.interner,
+                    self.map.resolved_terrain.as_ref(),
+                    self.map.overlay_grid.as_ref(),
+                    old_location,
+                    rules,
+                ) {
                     self.substrate
                         .voxel_anims
                         .get_mut(id)
@@ -199,39 +438,67 @@ impl Simulation {
                 } else {
                     let kind = rules.voxel_anim_type(type_id);
                     if let Some(name) = kind.bounce_anim.as_deref() {
-                        self.spawn_named_anim(rules, name, anim_coord(old_location), 0, 0x600, 0);
+                        spawn_named_anim(
+                            self.object_placement_scope_depth(),
+                            &mut self.substrate,
+                            &mut self.interner,
+                            &mut self.terrain_objects,
+                            &self.ore_growth_config,
+                            &mut self.ore_growth_state,
+                            &self.session,
+                            &mut self.scenario_rng,
+                            &mut self.native_unique_ids,
+                            &mut self.lifecycle_test_events,
+                            &mut self.sound_events,
+                            &mut self.projectiles,
+                            &mut self.map.resolved_terrain,
+                            &self.map.shared_cell_dummy,
+                            &mut self.map.overlay_grid,
+                            &mut self.map.smudge_grid,
+                            &mut self.dirty_cells,
+                            &mut self.alpha_shapes,
+                            rules,
+                            name,
+                            anim_coord(old_location),
+                            0,
+                            0x600,
+                            0,
+                        );
                     }
-                    // RESIDUAL: native walks the cell's objects within
-                    // DamageRadius (X+Y distance) with no `Warhead=` too,
-                    // handing ReceiveDamage the type's own Damage and a null
-                    // warhead (`0x0074A884..0x0074A92E`); VERA skips the walk.
-                    // Every retail VoxelAnim with `Damage=` names a
-                    // `Warhead=`, but retail TIRE sets neither (Damage 0,
-                    // DamageRadius 0): a bounce on an object's exact XY
-                    // reaches TechnoClass::ReceiveDamage, which raises the
-                    // type's Damage to 1 (`0x00701900`), and a building there
-                    // loses 1 HP. It needs an exact-lepton hit.
-                    if let Some(name) = kind.warhead.as_deref() {
-                        let warhead = self.interner.intern(name);
-                        // 1005D640: a negative DamageRadius or a Damage of
-                        // zero skips the walk.
-                        let source = if rules.ares() {
-                            let damage = self.voxel_type_damage(type_id, rules);
-                            (kind.damage_radius >= 0 && damage != 0)
-                                .then_some(BounceContactDamage::AresVoxel(damage))
-                        } else {
-                            Some(BounceContactDamage::VoxelType(type_id))
-                        };
-                        if let Some(source) = source {
-                            changed |= self.apply_bounce_contact_damage(
-                                body.position_leptons(),
-                                kind.damage_radius,
-                                source,
-                                warhead,
-                                rules,
-                                effects,
-                            );
-                        }
+                    // Tiberian Sun's BounceSound= at the same Location, with
+                    // or without a BounceAnim=: Firestorm 2.0 VoxelAnimClass
+                    // AI 0x0065EC59..0x0065EC86. gamemd has no such sound.
+                    if let Some(sound) = kind.bounce_sound.as_deref() {
+                        self.sound_events.emit(SimSoundEvent::voc_at_world_coord(
+                            rules.sound_name(sound),
+                            anim_coord(old_location),
+                        ));
+                    }
+                    // VoxelAnimClass::AI 74A884..74A92E passes the Type's
+                    // Damage by address even with a null Warhead. The stock
+                    // TIRE can hit a CanC4=no building at its exact Location.
+                    // Ares 1005D659..1005D680 requires a warhead and nonzero
+                    // damage, and passes a separate copy to each receiver.
+                    let source = if rules.ares() {
+                        let damage = voxel_type_damage(&self.voxel_type_damage, type_id, rules);
+                        (kind.damage_radius >= 0 && damage != 0 && kind.warhead.is_some())
+                            .then_some(BounceContactDamage::AresVoxel(damage))
+                    } else {
+                        Some(BounceContactDamage::VoxelType(type_id))
+                    };
+                    if let Some(source) = source {
+                        let warhead = kind
+                            .warhead
+                            .as_deref()
+                            .map(|name| self.interner.intern(name));
+                        self.apply_bounce_contact_damage(
+                            body.position_leptons(),
+                            kind.damage_radius,
+                            source,
+                            warhead,
+                            rules,
+                            effects,
+                        );
                     }
                 }
             }
@@ -241,67 +508,252 @@ impl Simulation {
         if let Some(debris) = self.substrate.voxel_anims.get_mut(id) {
             debris.finish_flight();
         }
-        Ok(changed)
+        Ok(())
     }
 
     /// Natural Voxel expiry749FA2..74A6FC. The land/deck query reads the
     /// retained Location; the dry Anim, area, light, children and ore read
     /// Bounce coords. A water landing below the deck ends at its splash.
-    fn voxel_anim_expiry(
-        &mut self,
-        id: u64,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) -> bool {
+    fn voxel_anim_expiry(&mut self, id: u64, rules: &RuleSet, effects: &mut FrameEffects<'_>) {
         let debris = self.substrate.voxel_anims.get(id).unwrap();
         let type_id = debris.type_id();
         let location = debris.world_coord();
         let impact = debris.bounce().position_leptons();
         let kind = rules.voxel_anim_type(type_id);
-        let water = self.bounce_cell_is_water(location, rules);
-        let above = location.z >= self.bounce_landing_deck_z(location);
-        if water && !above {
-            if kind.is_meteor {
-                //74A035..099: the last SplashList entry at Location+5.
-                if let Some(splash) = rules.combat_damage.splash_list.last() {
-                    self.spawn_named_anim(
-                        rules,
-                        splash,
-                        AnimWorldCoord {
-                            z: location.z.wrapping_add(5),
-                            ..anim_coord(location)
-                        },
-                        0,
-                        0x600,
-                        0,
-                    );
-                }
-                return false;
-            }
-            self.spawn_named_anim(
-                rules,
-                &rules.general.wake.name,
-                anim_coord(location),
-                0,
-                0x600,
-                0,
+        let water = bounce_cell_is_water(
+            &self.substrate.occupancy,
+            &self.substrate.entities,
+            &self.interner,
+            self.map.resolved_terrain.as_ref(),
+            self.map.overlay_grid.as_ref(),
+            location,
+            rules,
+        );
+        let above = location.z
+            >= bounce_landing_deck_z(
+                self.map.resolved_terrain.as_ref(),
+                &self.map.shared_cell_dummy,
+                location,
             );
-            if let Some(splash) = rules.combat_damage.splash_list.first() {
-                self.spawn_named_anim(
+        let owner_house = debris.owner_house();
+        if water && !above && !(rules.phobos() && kind.explode_on_water) {
+            // Phobos selects the splash before drawing the wake. Constructing
+            // the wake may itself consume random numbers.
+            let (wake, splash) = if rules.phobos() {
+                let splash = crate::sim::anim_class::phobos_water_splash(
+                    &mut self.interner,
+                    &mut self.scenario_rng,
                     rules,
-                    splash,
-                    AnimWorldCoord {
-                        z: location.z.wrapping_add(10),
-                        ..anim_coord(location)
-                    },
+                    kind.splash_anims.as_deref(),
+                    kind.splash_anims_pick_random,
+                    kind.is_meteor,
+                );
+                let wake = crate::sim::anim_class::phobos_water_wake(
+                    &mut self.interner,
+                    &mut self.scenario_rng,
+                    rules,
+                    &kind.wake_anims,
+                    kind.is_meteor,
+                );
+                (wake, splash)
+            } else {
+                let wake = voxel_water_wake(&mut self.interner, rules, kind);
+                let splash =
+                    voxel_water_splash(&mut self.interner, &mut self.scenario_rng, rules, kind);
+                (wake, splash)
+            };
+            let lift = if rules.phobos() {
+                0
+            } else if kind.is_meteor {
+                5
+            } else {
+                10
+            };
+            for (name, offset) in [(wake, 0), (splash, lift)] {
+                let Some(name) = name else { continue };
+                let mut coord = anim_coord(location);
+                coord.z = coord.z.wrapping_add(offset);
+                spawn_voxel_effect_anim(
+                    &self.object_placement_scope,
+                    &mut self.substrate,
+                    &mut self.interner,
+                    &mut self.terrain_objects,
+                    &self.ore_growth_config,
+                    &mut self.ore_growth_state,
+                    &self.session,
+                    &mut self.scenario_rng,
+                    &mut self.native_unique_ids,
+                    &mut self.lifecycle_test_events,
+                    &mut self.sound_events,
+                    &mut self.projectiles,
+                    &mut self.map,
+                    &mut self.dirty_cells,
+                    &mut self.alpha_shapes,
+                    rules,
+                    &self.houses,
+                    name,
+                    coord,
                     0,
                     0x600,
-                    0,
+                    owner_house,
                 );
             }
-            return false;
+            return;
         }
-        let changed = self.voxel_anim_expire_damage(type_id, impact, rules, effects);
+        // Expiry74A13E..225: the ExpireAnim, its area, then the area's light.
+        if rules.phobos() {
+            // Phobos `AnimExt::HandleDebrisImpact` dry branch: the warhead
+            // first — released whole through `Warhead.Detonate=`, which does
+            // not require `Bright=yes`, or as plain area damage plus flash —
+            // then the ExpireAnim, both at the retained `Location`. Plain area damage
+            // is credited to the piece's owner house.
+            let warhead = kind.warhead.as_deref().and_then(|name| rules.warhead(name));
+            match warhead {
+                Some(warhead) => {
+                    let warhead_ref = self.interner.intern(&warhead.id);
+                    let damage = voxel_type_damage(&self.voxel_type_damage, type_id, rules);
+                    let area = VoxelExpireArea {
+                        coord: ProjectileCoord::new(location.x, location.y, location.z),
+                        damage,
+                        warhead,
+                        warhead_ref,
+                    };
+                    if kind.warhead_detonate {
+                        let detonation = crate::sim::projectile::ProjectileDetonation {
+                            projectile_id: 0,
+                            source_id: RAD_NO_ATTACKER,
+                            target: crate::sim::projectile::ProjectileTarget::None,
+                            impact: area.coord,
+                            payload: crate::sim::projectile::ProjectilePayload::new(
+                                area.damage,
+                                area.warhead_ref,
+                                None,
+                                area.warhead.bright,
+                            ),
+                            reason: crate::sim::projectile::ProjectileDetonationReason::CritWarhead,
+                        };
+                        self.commit_projectile_detonations(
+                            rules,
+                            Some(rules.overlay_registry()),
+                            &[detonation],
+                            effects,
+                        );
+                    } else {
+                        world_receiver::apply_area_damage(
+                            self,
+                            rules,
+                            Some(rules.overlay_registry()),
+                            area.coord,
+                            area.damage,
+                            area.warhead,
+                            area.warhead.tiberium,
+                            (RAD_NO_ATTACKER, owner_house, area.warhead_ref),
+                            effects,
+                        );
+                        if crate::sim::combat::CombatLightRequest::phobos_flash_chance_passes(
+                            rules.phobos(),
+                            Some(area.warhead),
+                            &mut self.main_rng,
+                        ) {
+                            voxel_anim_expire_light(
+                                &self.voxel_type_damage,
+                                &mut self.combat_light_requests,
+                                type_id,
+                                area,
+                                rules,
+                            );
+                        }
+                    }
+                }
+                None => {}
+            };
+            if let Some(expire) = kind.expire_anim.as_deref() {
+                let expire_id = self.interner.intern(expire);
+                spawn_voxel_effect_anim(
+                    &self.object_placement_scope,
+                    &mut self.substrate,
+                    &mut self.interner,
+                    &mut self.terrain_objects,
+                    &self.ore_growth_config,
+                    &mut self.ore_growth_state,
+                    &self.session,
+                    &mut self.scenario_rng,
+                    &mut self.native_unique_ids,
+                    &mut self.lifecycle_test_events,
+                    &mut self.sound_events,
+                    &mut self.projectiles,
+                    &mut self.map,
+                    &mut self.dirty_cells,
+                    &mut self.alpha_shapes,
+                    rules,
+                    &self.houses,
+                    expire_id,
+                    anim_coord(location),
+                    0,
+                    0x2600,
+                    owner_house,
+                );
+            }
+        } else {
+            match voxel_anim_expire_anim(
+                &mut self.substrate,
+                &mut self.interner,
+                &self.voxel_type_damage,
+                &mut self.terrain_objects,
+                &self.ore_growth_config,
+                &mut self.ore_growth_state,
+                &self.session,
+                &self.object_placement_scope,
+                &mut self.scenario_rng,
+                &mut self.native_unique_ids,
+                &mut self.lifecycle_test_events,
+                &mut self.sound_events,
+                &mut self.projectiles,
+                &mut self.map,
+                &mut self.dirty_cells,
+                &mut self.alpha_shapes,
+                type_id,
+                impact,
+                rules,
+            ) {
+                Some(area) => {
+                    world_receiver::apply_area_damage(
+                        self,
+                        rules,
+                        Some(rules.overlay_registry()),
+                        area.coord,
+                        area.damage,
+                        area.warhead,
+                        true,
+                        (RAD_NO_ATTACKER, None, area.warhead_ref),
+                        effects,
+                    );
+                    if crate::sim::combat::CombatLightRequest::phobos_flash_chance_passes(
+                        rules.phobos(),
+                        Some(area.warhead),
+                        &mut self.main_rng,
+                    ) {
+                        voxel_anim_expire_light(
+                            &self.voxel_type_damage,
+                            &mut self.combat_light_requests,
+                            type_id,
+                            area,
+                            rules,
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        // Tiberian Sun's ExpireSound= at the retained Location on every dry
+        // expiry, with or without an ExpireAnim=: Firestorm 2.0 VoxelAnimClass
+        // AI 0x0065E482..0x0065E4AF. gamemd has no such sound.
+        if let Some(sound) = kind.expire_sound.as_deref() {
+            self.sound_events.emit(SimSoundEvent::voc_at_world_coord(
+                rules.sound_name(sound),
+                anim_coord(location),
+            ));
+        }
         let mut ore = Ok(());
         if kind.is_meteor {
             //74A288..301: two RandomRanged(0, SpawnCount) draws, then that
@@ -317,7 +769,16 @@ impl Simulation {
                     .next_range_i32_inclusive(0, kind.spawn_count);
                 if let Some(child_id) = rules.voxel_anim_type_id_by_name(child) {
                     for _ in 0..first.wrapping_add(second) {
-                        if let Err(error) = self.emit_debris_voxel(
+                        if let Err(error) = emit_debris_voxel(
+                            &mut self.substrate,
+                            &self.interner,
+                            &mut self.terrain_objects,
+                            &mut self.scenario_rng,
+                            &mut self.native_unique_ids,
+                            &mut self.lifecycle_test_events,
+                            &mut self.projectiles,
+                            &self.map.resolved_terrain,
+                            &mut self.alpha_shapes,
                             child_id,
                             rules.voxel_anim_type(child_id),
                             None,
@@ -332,6 +793,32 @@ impl Simulation {
                     }
                 }
             }
+            // Firestorm's meteor craters (Firestorm 2.0 0x65E58D), VERA's
+            // terrain deformation.
+            if !above {
+                dig_meteor_craters(
+                    self.playfield_bounds(),
+                    self.playfield_size_height(),
+                    self.object_placement_scope_depth(),
+                    &mut self.substrate,
+                    &self.interner,
+                    &self.building_upgrade_art_names,
+                    &self.terrain_objects,
+                    &self.session,
+                    &mut self.scenario_rng,
+                    &self.fog,
+                    &mut self.lifecycle_test_events,
+                    &mut self.lighting_sources,
+                    &mut self.houses,
+                    &mut self.map,
+                    &mut self.dirty_cells,
+                    &mut self.power_states,
+                    &self.trigger_runtime,
+                    impact,
+                    rules,
+                    effects,
+                );
+            }
             //74A303..572: ore in the eight neighbours of the impact cell,
             // AdjacentCell89F688 order, never the impact cell itself; each
             // looked up through GetCell5657A0.
@@ -342,129 +829,293 @@ impl Simulation {
                         (impact.y / 256).wrapping_add(dy) as u16,
                     )
                 });
-                ore = self.voxel_anim_place_tiberium(rules, &ring, effects);
+                ore = voxel_anim_place_tiberium(
+                    self.playfield_bounds(),
+                    self.playfield_size_height(),
+                    self.object_placement_scope_depth(),
+                    &mut self.substrate,
+                    &mut self.interner,
+                    &mut self.terrain_objects,
+                    &self.ore_growth_config,
+                    &mut self.ore_growth_state,
+                    &self.session,
+                    &self.debug_tools,
+                    &mut self.scenario_rng,
+                    &mut self.native_unique_ids,
+                    &mut self.load_objects,
+                    &mut self.lifecycle_test_events,
+                    &mut self.sound_events,
+                    &mut self.lighting_sources,
+                    &mut self.projectiles,
+                    &self.houses,
+                    &mut self.map,
+                    &mut self.dirty_cells,
+                    &mut self.alpha_shapes,
+                    rules,
+                    &ring,
+                );
             }
         } else if kind.is_tiberium
             && !above
-            && let Some(cell) = Self::map_coord_cell(&self.resolved_terrain, impact.x, impact.y)
+            && let Some(cell) = Self::map_coord_cell(&self.map.resolved_terrain, impact.x, impact.y)
         {
             //74A5B6..6F7: ore in the impact cell (565730).
-            ore = self.voxel_anim_place_tiberium(rules, &[cell], effects);
+            ore = voxel_anim_place_tiberium(
+                self.playfield_bounds(),
+                self.playfield_size_height(),
+                self.object_placement_scope_depth(),
+                &mut self.substrate,
+                &mut self.interner,
+                &mut self.terrain_objects,
+                &self.ore_growth_config,
+                &mut self.ore_growth_state,
+                &self.session,
+                &self.debug_tools,
+                &mut self.scenario_rng,
+                &mut self.native_unique_ids,
+                &mut self.load_objects,
+                &mut self.lifecycle_test_events,
+                &mut self.sound_events,
+                &mut self.lighting_sources,
+                &mut self.projectiles,
+                &self.houses,
+                &mut self.map,
+                &mut self.dirty_cells,
+                &mut self.alpha_shapes,
+                rules,
+                &[cell],
+            );
         }
         if let Err(error) = ore {
             log::warn!("voxel debris {id} expired without placing its ore: {error}");
         }
-        changed
     }
+}
 
-    /// Expiry74A13E..225: without ExpireAnim, no anim, area or light.
-    fn voxel_anim_expire_damage(
-        &mut self,
-        type_id: VoxelAnimTypeId,
-        impact: IVec3,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) -> bool {
-        let kind = rules.voxel_anim_type(type_id);
-        let Some(expire) = kind.expire_anim.as_deref() else {
-            return false;
-        };
-        self.spawn_named_anim(rules, expire, anim_coord(impact), 0, 0x2600, -30);
-        let Some(warhead) = kind.warhead.as_deref().and_then(|name| rules.warhead(name)) else {
-            return false;
-        };
-        let warhead_ref = self.interner.intern(&warhead.id);
-        let coord = ProjectileCoord::new(impact.x, impact.y, impact.z);
-        let damage = self.voxel_type_damage(type_id, rules);
-        let changed = world_receiver::apply_area_damage(
-            self,
-            rules,
-            Some(rules.overlay_registry()),
-            coord,
-            damage,
-            warhead,
-            true,
-            (RAD_NO_ATTACKER, None, warhead_ref),
-            effects,
-        )
-        .bridge_state_changed;
-        //74A1F6..225 reloads the shared Type value after the nested area.
-        let damage = self.voxel_type_damage(type_id, rules);
-        self.combat_light_requests.emit(CombatLightRequest::Impact {
-            target_id: None,
-            damage,
-            warhead_ref,
-            coord,
-            force_create: false,
-            flags: 0,
-        });
-        changed
-    }
+/// Expiry74A13E..225 up to its area: without ExpireAnim, no anim, area or
+/// light. The ExpireAnim plays at the Bounce coords `impact`; with a
+/// Warhead, answers the area there for the shared Type damage, which the
+/// caller ([`Simulation::voxel_anim_expiry`]) applies, then lights
+/// ([`voxel_anim_expire_light`]).
+#[must_use = "apply_area_damage the area, then voxel_anim_expire_light"]
+fn voxel_anim_expire_anim<'r>(
+    substrate: &mut ObjectSubstrate,
+    interner: &mut StringInterner,
+    voxel_type_damage_owner: &VoxelTypeDamage,
+    terrain_objects: &mut TerrainObjectStore,
+    ore_growth_config: &OreGrowthConfig,
+    ore_growth_state: &mut OreGrowthState,
+    session: &ScenarioSession,
+    object_placement_scope: &ObjectPlacementScope,
+    rng: &mut SimRng,
+    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    projectiles: &mut ProjectileStore,
+    map: &mut WorldMap,
+    dirty_cells: &mut DirtyCells,
+    alpha_shapes: &mut AlphaShapes,
+    type_id: VoxelAnimTypeId,
+    impact: IVec3,
+    rules: &'r RuleSet,
+) -> Option<VoxelExpireArea<'r>> {
+    let kind = rules.voxel_anim_type(type_id);
+    let expire = kind.expire_anim.as_deref()?;
+    spawn_named_anim(
+        object_placement_scope.depth(),
+        substrate,
+        interner,
+        terrain_objects,
+        ore_growth_config,
+        ore_growth_state,
+        session,
+        rng,
+        native_unique_ids_slot,
+        lifecycle_test_events,
+        sounds,
+        projectiles,
+        &mut map.resolved_terrain,
+        &map.shared_cell_dummy,
+        &mut map.overlay_grid,
+        &mut map.smudge_grid,
+        dirty_cells,
+        alpha_shapes,
+        rules,
+        expire,
+        anim_coord(impact),
+        0,
+        0x2600,
+        -30,
+    );
+    let warhead = kind
+        .warhead
+        .as_deref()
+        .and_then(|name| rules.warhead(name))?;
+    let warhead_ref = interner.intern(&warhead.id);
+    let coord = ProjectileCoord::new(impact.x, impact.y, impact.z);
+    let damage = voxel_type_damage(voxel_type_damage_owner, type_id, rules);
+    Some(VoxelExpireArea {
+        coord,
+        damage,
+        warhead,
+        warhead_ref,
+    })
+}
 
-    /// Expiry ore74A385..566 (meteor ring) / 74A5F0..6F7 (ordinary): an
-    /// inline copy of PlaceTiberium487190's new-cell arm with amount 0
-    /// ([`crate::sim::tiberium::place_new_tiberium`]), for the Tiberium of
-    /// overlay 0x7F (OverlayToTiberiumIndex5FDD20; TIB2_01, Vinifera, in
-    /// retail). The ring dirties one union rectangle and the ordinary arm
-    /// none; both mark radar per cell. When overlay 0x7F is not Tiberium,
-    /// native reads Tiberiums[-1]; VERA places nothing there.
-    fn voxel_anim_place_tiberium(
-        &mut self,
-        rules: &RuleSet,
-        cells: &[(u16, u16)],
-        effects: &mut FrameEffects<'_>,
-    ) -> Result<(), RuntimeOverlayError> {
-        use crate::sim::tiberium::{NewTiberiumAdmission, TiberiumPlacementObjectContext};
+/// Expiry's light after its `area`: an Impact light at the area's
+/// coordinate for the Type's damage as the area left it.
+fn voxel_anim_expire_light(
+    voxel_type_damage_owner: &VoxelTypeDamage,
+    combat_light_requests: &mut FrameChannel<CombatLightRequest>,
+    type_id: VoxelAnimTypeId,
+    area: VoxelExpireArea<'_>,
+    rules: &RuleSet,
+) {
+    //74A1F6..225 reloads the shared Type value after the nested area.
+    let damage = voxel_type_damage(voxel_type_damage_owner, type_id, rules);
+    combat_light_requests.emit(CombatLightRequest::Impact {
+        target_id: None,
+        damage,
+        warhead_ref: area.warhead_ref,
+        coord: area.coord,
+        force_create: false,
+        flags: 0,
+    });
+}
 
-        let registry = rules.overlay_registry();
-        let mut placed = Vec::new();
-        for &requested in cells {
-            // VoxelAI74A38C..74A3A2 /74A5ED..74A602 first admits this
-            // cell, then classifies literal Overlay127. A blocked landing
-            // must not dereference an otherwise unused null Tiberium image.
-            let admitted = {
-                let (Some(terrain), Some(grid)) =
-                    (self.resolved_terrain.as_ref(), self.overlay_grid.as_ref())
-                else {
-                    return Ok(());
-                };
-                let objects = TiberiumPlacementObjectContext::new(
-                    &self.substrate.entities,
-                    &self.substrate.occupancy,
-                    &self.substrate.raw_cell_occupation,
-                    rules,
-                    &self.interner,
-                    self.terrain_objects.cell_index(),
-                );
-                crate::sim::tiberium::admit_new_tiberium_target(
-                    grid,
-                    self.terrain_objects.spawning_cells(),
-                    NewTiberiumAdmission::runtime(terrain, objects),
-                    requested,
-                )
-            };
-            let Some(cell) = admitted else {
-                continue;
-            };
-            let Some(type_id) = registry.tiberium_type_for_overlay(&rules.tiberium_types, 0x7F)?
+/// The area an expiry with an ExpireAnim and a Warhead owes at the Bounce
+/// coords ([`voxel_anim_expire_anim`]).
+#[derive(Clone, Copy)]
+struct VoxelExpireArea<'r> {
+    coord: ProjectileCoord,
+    damage: i32,
+    warhead: &'r crate::rules::warhead_type::WarheadType,
+    warhead_ref: InternedId,
+}
+
+/// Expiry ore74A385..566 (meteor ring) / 74A5F0..6F7 (ordinary): an
+/// inline copy of PlaceTiberium487190's new-cell arm with amount 0
+/// ([`crate::sim::tiberium::place_new_tiberium`]), for the Tiberium of
+/// overlay 0x7F (OverlayToTiberiumIndex5FDD20; TIB2_01, Vinifera, in
+/// retail). The ring dirties one union rectangle and the ordinary arm
+/// none; both mark radar per cell. When overlay 0x7F is not Tiberium,
+/// native reads Tiberiums[-1]; VERA places nothing there.
+fn voxel_anim_place_tiberium(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    object_placement_scope_depth: u32,
+    substrate: &mut ObjectSubstrate,
+    interner: &mut StringInterner,
+    terrain_objects: &mut TerrainObjectStore,
+    ore_growth_config: &OreGrowthConfig,
+    ore_growth_state: &mut OreGrowthState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    rng: &mut SimRng,
+    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
+    load_objects: &mut LoadObjectLifecycle,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<crate::sim::world::SimSoundEvent>,
+    lighting_sources: &mut LightingSources,
+    projectiles: &mut ProjectileStore,
+    houses: &Houses,
+    map: &mut WorldMap,
+    dirty_cells: &mut DirtyCells,
+    alpha_shapes: &mut AlphaShapes,
+    rules: &RuleSet,
+    cells: &[(u16, u16)],
+) -> Result<(), RuntimeOverlayError> {
+    use crate::sim::tiberium::{NewTiberiumAdmission, TiberiumPlacementObjectContext};
+
+    let registry = rules.overlay_registry();
+    let mut placed = Vec::new();
+    for &requested in cells {
+        // VoxelAI74A38C..74A3A2 /74A5ED..74A602 first admits this
+        // cell, then classifies literal Overlay127. A blocked landing
+        // must not dereference an otherwise unused null Tiberium image.
+        let admitted = {
+            let (Some(terrain), Some(grid)) =
+                (map.resolved_terrain.as_ref(), map.overlay_grid.as_ref())
             else {
-                continue;
+                return Ok(());
             };
-            if let Some(placement) = crate::sim::tiberium::place_new_tiberium(
-                self, rules, registry, cell, type_id, 0, effects,
-            )? {
-                placed.push(placement.cell());
-            }
+            let objects = TiberiumPlacementObjectContext::new(
+                &substrate.entities,
+                &substrate.occupancy,
+                &substrate.raw_cell_occupation,
+                rules,
+                &*interner,
+                terrain_objects.cell_index(),
+            );
+            crate::sim::tiberium::admit_new_tiberium_target(
+                grid,
+                terrain_objects.spawning_cells(),
+                NewTiberiumAdmission::runtime(terrain, objects),
+                requested,
+            )
+        };
+        let Some(cell) = admitted else {
+            continue;
+        };
+        let Some(type_id) = registry.tiberium_type_for_overlay(&rules.tiberium_types, 0x7F)? else {
+            continue;
+        };
+        if let Some(placement) = crate::sim::tiberium::place_new_tiberium(
+            playfield_bounds,
+            playfield_size_height,
+            object_placement_scope_depth,
+            substrate,
+            interner,
+            terrain_objects,
+            ore_growth_config,
+            ore_growth_state,
+            session,
+            debug_tools,
+            rng,
+            native_unique_ids_slot,
+            load_objects,
+            lifecycle_test_events,
+            sounds,
+            lighting_sources,
+            projectiles,
+            houses,
+            map,
+            dirty_cells,
+            alpha_shapes,
+            rules,
+            registry,
+            cell,
+            type_id,
+            0,
+        )? {
+            placed.push(placement.cell());
         }
-        // Ordinary ore keeps the existing batch Recalc policy. The shared
-        // constructor has already completed each lifecycle and special Mark
-        // callback, including nested CellAnim/Start, before the next cell.
-        if !placed.is_empty() {
-            self.publish_tiberium_cells(rules, registry, &placed);
-        }
-        Ok(())
     }
+    // Ordinary ore keeps the existing batch Recalc policy. The shared
+    // constructor has already completed each lifecycle and special Mark
+    // callback, including nested CellAnim/Start, before the next cell.
+    if !placed.is_empty() {
+        publish_tiberium_cells(
+            playfield_bounds,
+            &substrate.entities,
+            &*interner,
+            object_placement_scope_depth,
+            &mut map.zone_grid,
+            &mut map.path_grid,
+            &mut map.structure_navigation_cells,
+            &mut map.resolved_terrain,
+            map.bridge_state.as_ref(),
+            &mut map.overlay_grid,
+            &mut *dirty_cells,
+            rules,
+            registry,
+            &placed,
+        );
+    }
+    Ok(())
+}
 
+impl Simulation {
     /// Anim4239D3..23A88 / Voxel74A884..929: select the live ground-list
     /// head, test wrapping Manhattan XY radius, dispatch one concrete
     /// receiver, then read Object.Next after all synchronous callbacks.
@@ -473,20 +1124,34 @@ impl Simulation {
         position: IVec3,
         radius: i32,
         source: BounceContactDamage,
-        warhead_ref: InternedId,
+        warhead_ref: Option<InternedId>,
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
-    ) -> bool {
-        let Some(cell) = Self::map_coord_cell(&self.resolved_terrain, position.x, position.y)
+    ) {
+        let Some(cell) = Self::map_coord_cell(&self.map.resolved_terrain, position.x, position.y)
         else {
-            return false;
+            return;
         };
-        let mut current = self.cell_objects(cell, MovementLayer::Ground).next();
-        let mut changed = false;
+        let mut current = cell_objects(
+            &self.substrate.occupancy,
+            &self.terrain_objects,
+            cell,
+            MovementLayer::Ground,
+        )
+        .next();
         while let Some(target) = current {
             // Only Ares' walk (`AresVoxel`) reads the successor first.
-            let ares_next = matches!(source, BounceContactDamage::AresVoxel(_))
-                .then(|| self.next_cell_object(target));
+            let ares_next = matches!(source, BounceContactDamage::AresVoxel(_)).then(|| {
+                next_cell_object(
+                    self.playfield_bounds(),
+                    self.playfield_size_height(),
+                    &self.substrate.occupancy,
+                    &self.substrate.entities,
+                    &self.terrain_objects,
+                    self.map.resolved_terrain.as_ref(),
+                    target,
+                )
+            });
             let center = match target {
                 CellObjectMember::Entity(id) => {
                     self.substrate.entities.get(id).map(|entity| match source {
@@ -507,16 +1172,17 @@ impl Simulation {
                     .wrapping_abs()
                     .wrapping_add(position.y.wrapping_sub(y).wrapping_abs());
                 if distance <= radius {
+                    let warhead_ref = warhead_ref.unwrap_or_else(|| self.interner.intern(""));
                     let distance_leptons = crate::util::native_x87::adjust_for_z_standard(distance);
                     let (damage, writeback) = match source {
                         BounceContactDamage::Anim(value) => (value, None),
                         BounceContactDamage::VoxelType(id) => (
-                            self.voxel_type_damage(id, rules),
+                            voxel_type_damage(&self.voxel_type_damage, id, rules),
                             Some(DamageWriteback::VoxelType(id)),
                         ),
                         BounceContactDamage::AresVoxel(value) => (value, None),
                     };
-                    let receipt = match target {
+                    match target {
                         CellObjectMember::Entity(id) => self.commit_direct_damage_receiver(
                             rules,
                             Some(rules.overlay_registry()),
@@ -546,26 +1212,32 @@ impl Simulation {
                                 warhead_ref,
                                 near_center_ic_isolation_eligible: false,
                                 damage_writeback: writeback,
+                                ignore_defenses: false,
                             };
-                            self.commit_direct_terrain_damage_receiver(
+                            self.commit_direct_damage_receiver(
                                 rules,
                                 Some(rules.overlay_registry()),
                                 event,
-                                false,
                                 effects,
                             )
                         }
                     };
-                    changed |= receipt.bridge_state_changed;
                 }
             }
             if let Some(next) = ares_next {
                 current = next;
                 continue;
             }
-            current = self.next_cell_object(target);
+            current = next_cell_object(
+                self.playfield_bounds(),
+                self.playfield_size_height(),
+                &self.substrate.occupancy,
+                &self.substrate.entities,
+                &self.terrain_objects,
+                self.map.resolved_terrain.as_ref(),
+                target,
+            );
         }
-        changed
     }
 }
 

@@ -117,31 +117,73 @@ pub const CANCEL: u16 = 2;
 /// them); a press on the category face opens its list anywhere and takes the
 /// focus off the field. Every press on a command row selects it, and the
 /// wheel moves the list three rows a notch.
+///
+/// After them the statics that only paint (no help, so the pointer passes
+/// them by): the captions, the description, the capture field's key and its
+/// sunken frame, then the heading and status line. The texts sit at their rects' top left, like the rows; the
+/// combo face's caption is cut at its arrow reserve.
 fn spec() -> NodeSpec {
+    use crate::ui::shell::geom::ShellAlign;
     let focus = |node: NodeSpec| node.with(Prop::FocusOnPress, Value::Bool(true));
+    let align =
+        |node: NodeSpec, align: ShellAlign| node.with(Prop::Align, Value::Int(i32::from(align.0)));
+    let text = || align(NodeSpec::new(NodeKind::Text), ShellAlign::NONE);
     let controls = CONTROLS.map(|(control, id, help)| {
         let node = match control {
             KeyboardControl::Button(_) => NodeSpec::new(NodeKind::Button),
-            KeyboardControl::Commands => NodeSpec::new(NodeKind::List)
-                .with(Prop::RowCount, Value::Int(0))
+            // The rows are the category's command names (`Items`).
+            KeyboardControl::Commands => align(NodeSpec::new(NodeKind::List), ShellAlign::NONE)
+                .with(Prop::Items, Value::Items(Vec::new()))
                 .with(Prop::WheelStep, Value::Int(1)),
             KeyboardControl::Category => focus(NodeSpec::new(NodeKind::Combo))
                 .with(Prop::RowCount, Value::Int(0))
                 .with(Prop::OpenAnywhere, Value::Bool(true))
                 // The open list's wheel steps the selection and closes it,
                 // silently (the combo's own step: CBN_SELCHANGE, no cue).
-                .with(Prop::WheelPicks, Value::Bool(true)),
+                .with(Prop::WheelPicks, Value::Bool(true))
+                .with(Prop::TextInset, Value::Rect(combo_caption_inset())),
             KeyboardControl::Capture => focus(NodeSpec::new(NodeKind::Text)),
-            _ => NodeSpec::new(NodeKind::Text),
+            KeyboardControl::Description => NodeSpec::new(NodeKind::Text),
+            _ => text(),
         };
         node.id(id.into()).tooltip(help)
     });
     let cancel = NodeSpec::new(NodeKind::Button)
         .id(CANCEL.into())
         .with(Prop::Cancel, Value::Bool(true));
+    let labels = LABELS.map(|(id, key, centred)| {
+        let look = if centred {
+            ShellAlign::H_CENTER
+        } else {
+            ShellAlign::NONE
+        };
+        align(NodeSpec::new(NodeKind::Text), look)
+            .id(id.into())
+            .with(Prop::Label, Value::Text(key.into()))
+    });
     NodeSpec::new(NodeKind::Dialog)
         .children(controls)
         .child(cancel)
+        .children(labels)
+        .child(
+            align(NodeSpec::new(NodeKind::Text), ShellAlign::NATURAL_WRAP)
+                .id(DESCRIPTION_TEXT.into()),
+        )
+        .child(text().id(CAPTURE_TEXT.into()))
+        .child(NodeSpec::new(NodeKind::Text).id(CAPTURE_FRAME.into()))
+        .children(in_game_shell::panel_statics())
+}
+
+/// The combo face's caption rect as a `TextInset`: `combo_text_rect`'s,
+/// from the left inset to the arrow reserve.
+fn combo_caption_inset() -> RectPx {
+    use crate::ui::skirmish_shell::{COMBO_ARROW_RESERVE_W, COMBO_TEXT_LEFT_INSET};
+    RectPx::new(
+        COMBO_TEXT_LEFT_INSET,
+        0,
+        COMBO_ARROW_RESERVE_W - COMBO_TEXT_LEFT_INSET,
+        0,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +195,7 @@ pub struct KeyboardCommandRow {
 }
 #[derive(Debug)]
 pub struct KeyboardState {
-    pub(crate) title: super::static_reveal::PresentedKind1Static,
+    pub title: super::static_reveal::PresentedKind1Static,
     pub parent: KeyboardParent,
     pub commands: Vec<KeyboardCommandRow>,
     pub categories: Vec<String>,
@@ -243,10 +285,11 @@ impl KeyboardState {
         self.rows
             .sort_by_key(|i| self.commands[*i].name.to_lowercase());
         // 5FB60E targets static63B, not list4C8: initial selection stays absent.
-        let count = self.rows.len() as i32;
+        let names = self.rows.iter().map(|i| self.commands[*i].name.clone());
+        let names = Value::Items(names.collect());
         if let Some(node) = self.list_node() {
             let gui = self.ui.gui_mut();
-            let _ = gui.set(node, Prop::RowCount, Value::Int(count));
+            let _ = gui.set(node, Prop::Items, names);
             let _ = gui.set(node, Prop::Selected, Value::Int(-1));
             let _ = gui.set(node, Prop::Top, Value::Int(0));
         }
@@ -269,6 +312,7 @@ impl KeyboardState {
     }
     /// The open category list's lit row: the one under the pointer, or the
     /// selection until the pointer reaches a row.
+    #[cfg(all(test, tests_ui))]
     pub fn category_hot_row(&self) -> Option<usize> {
         let node = self.category_node()?;
         self.ui.gui().combo_drop_down(node)?.hot_row
@@ -335,7 +379,7 @@ impl KeyboardState {
 }
 
 /// The captions (statics `0xFFFF`): key and whether centred.
-const LABELS: [(u16, &str, bool); 6] = [
+pub const LABELS: [(u16, &str, bool); 6] = [
     (0xFF00, "GUI:Category", false),
     (0xFF01, "GUI:Commands", false),
     (0xFF02, "GUI:PressShortcut", false),
@@ -344,7 +388,11 @@ const LABELS: [(u16, &str, bool); 6] = [
     (0xFF05, "GUI:CurrentShortcut", false),
 ];
 /// The description text inside group box `0x6E9`.
-const DESCRIPTION_TEXT: u16 = 0xFF06;
+pub const DESCRIPTION_TEXT: u16 = 0xFF06;
+/// The captured key's name in the capture field `0x4CD`.
+pub const CAPTURE_TEXT: u16 = 0xFF07;
+/// The capture field's sunken frame.
+pub const CAPTURE_FRAME: u16 = 0xFF08;
 
 #[derive(Debug, Clone, Copy)]
 pub struct KeyboardLayout {
@@ -386,6 +434,34 @@ impl KeyboardLayout {
         )
     }
 
+    /// VERA's wide front-end page (`[VERA] WideMainMenu=`): the panel as
+    /// [`super::menu_page::compute_wide_layout`] docks it, the rest moved to
+    /// the middle of the space left of it. None in a window no wider than
+    /// 4:3.
+    pub fn wide(width: i32, height: i32) -> Option<Self> {
+        let page = super::menu_page::compute_wide_layout(
+            &KEYBOARD_PAGE,
+            width as u32,
+            height as u32,
+        )?;
+        let panel = (page.title, page.buttons[0].rect, page.status_help);
+        Some(Self::arrange(panel, page.scale, |template: RectPx| {
+            page.wide_content(geom::dlu_rect(
+                template.x, template.y, template.w, template.h,
+            ))
+        }))
+    }
+
+    /// Whether this is [`Self::wide`]'s: no other page stands off centre.
+    pub fn is_wide(&self) -> bool {
+        self.scale.is_anchored_right()
+    }
+
+    /// VERA: the wide page's grounds behind its boxes.
+    pub fn wide_grounds(&self) -> [RectPx; 3] {
+        [self.commands, self.group, self.capture]
+    }
+
     fn build(
         width: i32,
         height: i32,
@@ -421,6 +497,16 @@ impl KeyboardLayout {
             );
             (page.title, page.buttons[0].rect, page.status_help)
         };
+        Self::arrange((title, back, footer), scale, dlu)
+    }
+
+    /// The heading, Back and status line, and the controls where `dlu` puts
+    /// their templates.
+    fn arrange(
+        (title, back, footer): (RectPx, RectPx, RectPx),
+        scale: ShellScale,
+        dlu: impl Fn(RectPx) -> RectPx,
+    ) -> Self {
         let rects = super::layout_data::map("0xA3", dlu);
         let rect = |id| rects.get(id).unwrap_or_default();
         let control = |control: KeyboardControl| rect(control.id());
@@ -452,8 +538,36 @@ impl KeyboardLayout {
             KeyboardButton::ResetAll => self.reset,
         }
     }
-    /// Control `id`'s rect.
+    /// Control or static `id`'s rect.
     pub fn rect(self, id: u16) -> Option<RectPx> {
+        let capture = self.capture;
+        match id {
+            in_game_shell::TITLE => return Some(self.title),
+            in_game_shell::FOOTER => return Some(self.footer),
+            DESCRIPTION_TEXT => return Some(self.description),
+            //620F60 ignores the supplied0x24 flags; it paints at the inset origin.
+            CAPTURE_TEXT => {
+                return Some(RectPx::new(
+                    capture.x + 4,
+                    capture.y + 4,
+                    capture.w - 8,
+                    capture.h - 8,
+                ));
+            }
+            //61ED86..88 adds one to the window extents before6208F0 expands border2.
+            CAPTURE_FRAME => {
+                return Some(RectPx::new(
+                    capture.x - 2,
+                    capture.y - 2,
+                    capture.w + 5,
+                    capture.h + 5,
+                ));
+            }
+            _ => {}
+        }
+        if let Some(index) = LABELS.iter().position(|label| label.0 == id) {
+            return Some(self.labels[index].1);
+        }
         Some(match KeyboardControl::from_id(id)? {
             KeyboardControl::Button(button) => self.button(button),
             KeyboardControl::Category => self.category,
@@ -528,12 +642,16 @@ mod tests {
             if index == 3 {
                 rect.h = case["resource_rect"][3].as_i64().unwrap() as i32;
             }
-            let expected: Vec<i32> = case["rect"]
+            let mut expected: Vec<i32> = case["rect"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|v| v.as_i64().unwrap() as i32)
                 .collect();
+            if index == 8 {
+                // VERA extends the description body inside the original group box.
+                expected[3] = geom::dlu_rect(0, 0, 0, 64).h;
+            }
             assert_eq!(
                 [rect.x, rect.y, rect.w, rect.h].as_slice(),
                 expected,
@@ -544,7 +662,8 @@ mod tests {
     }
     #[test]
     fn a_stretched_keyboard_page_moves_its_popup_rows_with_the_face() {
-        use crate::ui::skirmish_shell::{COMBO_DROPDOWN_ROW_H, COMBO_FACE_H, DropdownMetrics};
+        use crate::ui::skirmish_shell::{COMBO_DROPDOWN_ROW_H, COMBO_FACE_H};
+        use vera20k_gui::shell::list::ListMetrics;
 
         // At the authored size the responsive page is the retail page.
         let retail = KeyboardLayout::new(800, 600, None);
@@ -562,10 +681,10 @@ mod tests {
         // click at that row's centre has to select it.
         for (layout, row_h) in [
             (retail, COMBO_DROPDOWN_ROW_H),
-            (stretched, DropdownMetrics::scaled(stretched.scale).row_h),
+            (stretched, ListMetrics::combo(stretched.scale).row_h),
         ] {
             assert_eq!(
-                DropdownMetrics::scaled(layout.scale).row_h,
+                ListMetrics::combo(layout.scale).row_h,
                 row_h,
                 "layout rows and paint pitch agree"
             );
@@ -751,5 +870,52 @@ mod tests {
         assert!(!state.current_owner_visible);
         assert!(state.selected_command().is_none());
         assert_eq!(state.rows, [1]);
+    }
+
+    /// The wide page docks the family panel and keeps every control, at its
+    /// size, in the middle of the space beside it.
+    #[test]
+    fn the_wide_page_centres_its_controls_beside_the_docked_panel() {
+        for (w, h) in [(1280, 720), (1366, 768), (1920, 1080), (1920, 1200)]
+            .into_iter()
+            .chain([(2560, 1440), (3440, 1440), (3840, 2160)])
+        {
+            let wide = KeyboardLayout::wide(w, h).unwrap();
+            let page = KeyboardLayout::responsive(w, h);
+            assert!(wide.is_wide() && !page.is_wide(), "{w}x{h}");
+            let docked = crate::ui::shell::menu_page::compute_wide_layout(
+                &KEYBOARD_PAGE,
+                w as u32,
+                h as u32,
+            )
+            .unwrap();
+            assert_eq!(wide.back, docked.buttons[0].rect, "{w}x{h}");
+            assert_eq!(wide.title, docked.title, "{w}x{h}");
+            assert_eq!(wide.footer, docked.status_help, "{w}x{h}");
+            let step = wide.scale.factor().ceil() as i32 + 1;
+            let panel_x = docked.right_panel.top.x;
+            let mut parts = vec![
+                (wide.category, page.category),
+                (wide.commands, page.commands),
+                (wide.group, page.group),
+                (wide.description, page.description),
+                (wide.capture, page.capture),
+                (wide.assign, page.assign),
+                (wide.reset, page.reset),
+                (wide.current_owner, page.current_owner),
+                (wide.current_shortcut, page.current_shortcut),
+                (wide.error, page.error),
+            ];
+            parts.extend((wide.labels.iter().zip(&page.labels)).map(|(a, b)| (a.1, b.1)));
+            for (placed, centred) in parts {
+                assert!((placed.x - centred.x).abs() <= step, "{w}x{h}");
+                assert!((placed.w - centred.w).abs() <= 1, "{w}x{h}");
+                assert_eq!((placed.y, placed.h), (centred.y, centred.h), "{w}x{h}");
+                assert!(placed.x + placed.w < panel_x, "{w}x{h}");
+            }
+        }
+        for (w, h) in [(640, 480), (800, 600), (1024, 768), (1280, 1024)] {
+            assert!(KeyboardLayout::wide(w, h).is_none(), "{w}x{h}");
+        }
     }
 }

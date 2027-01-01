@@ -32,11 +32,58 @@ use std::sync::{Arc, OnceLock};
 
 use rodio::Player;
 use rodio::source::EmptyCallback;
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "test-support", feature = "video")
+))]
 use rodio::{DeviceSinkBuilder, MixerDeviceSink};
 
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-type SfxOutput = MixerDeviceSink;
+/// The client's SFX player mixes into the shared tapped output, so the
+/// dashboard streams the same mix the player hears (`audio::tap_output`).
+#[cfg(not(any(
+    test,
+    feature = "test-support",
+    feature = "video",
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+)))]
+type SfxOutput = crate::audio::tap_output::SharedOutput;
+
+/// Tests and a capture (`--features video`) keep rodio's own sink.
+/// A replay video swaps the physical device for an offline mixer, so the
+/// sounds the match plays can be pulled as PCM instead of being sent to
+/// speakers.
+#[cfg(all(
+    not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "test-support", feature = "video")
+))]
+enum SfxOutput {
+    Device(MixerDeviceSink),
+    #[cfg(feature = "video")]
+    Offline(rodio::mixer::Mixer),
+}
+
+#[cfg(all(
+    not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "test-support", feature = "video")
+))]
+impl SfxOutput {
+    fn newer_generation(&self) -> Option<u64> {
+        None
+    }
+
+    fn uses_tapped_output(&self) -> bool {
+        false
+    }
+
+    fn mixer(&self) -> &rodio::mixer::Mixer {
+        match self {
+            Self::Device(device) => device.mixer(),
+            #[cfg(feature = "video")]
+            Self::Offline(mixer) => mixer,
+        }
+    }
+}
+
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
 type SfxOutput = crate::audio::web_output::WebAudioSink;
 
@@ -49,19 +96,20 @@ use crate::audio::arbiter::{
 use crate::audio::events::SoundSource;
 use crate::audio::voice_queue::VoiceQueue;
 use crate::audio::vox::{VoxNode, VoxQueue, VoxRequest};
-#[cfg(test)]
-use crate::rules::sound_ini::EvaSide;
 use crate::rules::sound_ini::{
     EvaPriority, EvaRegistry, EvaType, SoundEntry, SoundRegistry, VOLUME_SCALE, control, sound_type,
 };
-use crate::sim::snapshot::scenario_resources::SavedStaticSound;
+use crate::sim::snapshot::static_sound::SavedStaticSound;
 use crate::util::native_x87::X87Chop53;
 
 mod clip_cache;
+mod distance;
 mod observation;
 mod playback;
 mod sample_queue;
 use clip_cache::ClipCache;
+use distance::loudness;
+pub use distance::{CameraHeight, Distance, blast_carries, blast_gain};
 use playback::{PlaybackControl, PlaylistCursor, RingSource};
 use sample_queue::SampleQueue;
 #[cfg(all(test, tests_audio))]
@@ -80,7 +128,7 @@ mod ring_resample_tests;
 mod unit_voice_lifecycle_tests;
 #[cfg(all(test, tests_audio))]
 mod unit_voice_tests;
-pub(crate) use observation::{PcmObservationConfig, PcmObservationContext, PcmObservationReport};
+pub use observation::{PcmObservationConfig, PcmObservationContext, PcmObservationReport};
 use observation::{PcmObserver, VoiceLatchState};
 
 /// `VocClass::CalcVolumeAndPan @ 0x00750AC0` (`0x00750B0F..0x00750B17`):
@@ -146,9 +194,19 @@ pub struct SpatialListener {
     /// VERA-internal camera zoom (`app::input::camera`, 0.25..=4.0, default
     /// 1.0). `1.0` reproduces gamemd bit for bit.
     pub zoom: f32,
+    /// Whether [`distance`] shapes what this listener hears. Off, every
+    /// sound keeps the original's.
+    pub distance_sound: bool,
 }
 
 impl SpatialListener {
+    /// What the camera's height does to the sounds on the map; `None` with
+    /// Distance Sound off.
+    pub fn camera_height(&self) -> Option<CameraHeight> {
+        self.distance_sound
+            .then(|| CameraHeight::at_zoom(self.zoom))
+    }
+
     /// Client (view-relative) pixel of a world-pixel position; the native
     /// client point is integer, so the fractional VERA camera is truncated.
     pub fn client_point(&self, screen_x: f32, screen_y: f32) -> (i32, i32) {
@@ -164,7 +222,7 @@ impl SpatialListener {
     /// by exactly 1.0 is exact in IEEE-754).
     ///
     /// VERA-internal, gamemd equivalent UNCHECKED: the `max(EPSILON)` floor.
-    /// `zoom_level` is clamped to `MIN_ZOOM` 0.25 in `app::input::camera`, so
+    /// `zoom_level` is clamped to `MIN_ZOOM` 0.5 in `app::input::camera`, so
     /// nothing in the app can reach it; it only stops a hand-built listener
     /// from dividing by zero. Same guard the visible-bounds code already uses
     /// (`presentation::instances::helpers`).
@@ -213,6 +271,8 @@ impl SpatialSource {
 pub struct SpatialGain {
     pub volume: f32,
     pub pan: i32,
+    /// Distance Sound's share; `None` plays the sound as the original does.
+    pub distance: Option<Distance>,
 }
 
 impl SpatialGain {
@@ -221,6 +281,7 @@ impl SpatialGain {
     pub const CENTRED_FULL: Self = Self {
         volume: 1.0,
         pan: PAN_CENTRE,
+        distance: None,
     };
 
     /// Native linear volume `min(ftol(volume * 0x4000), 0x4000)`
@@ -329,13 +390,20 @@ pub fn calc_volume_and_pan(
     let pan = X87Chop53::ftol_f64_low_masked(
         f64::from(clamped) * f64::from(PAN_CENTRE) / f64::from(full_w) + f64::from(PAN_CENTRE),
     );
-    Some(SpatialGain { volume, pan })
+    Some(SpatialGain {
+        volume,
+        pan,
+        distance: None,
+    })
 }
 
 /// [`calc_volume_and_pan`] for a world-pixel position against a listener.
 ///
 /// Both operands come out of the listener in the world-pixel frame, so the
 /// falloff distance and the pan stay in one unit at every zoom.
+///
+/// With Distance Sound on, a sound the original does not play everywhere is
+/// marked as one it shapes ([`distance`]).
 pub fn spatial_gain(
     source: SpatialSource,
     screen_x: f32,
@@ -345,7 +413,11 @@ pub fn spatial_gain(
 ) -> Option<SpatialGain> {
     let (client_x, client_y) = listener.client_point(screen_x, screen_y);
     let (view_w, view_h) = listener.view_extent();
-    calc_volume_and_pan(client_x, client_y, view_w, view_h, source, shrouded)
+    let mut gain = calc_volume_and_pan(client_x, client_y, view_w, view_h, source, shrouded)?;
+    if listener.distance_sound && source.type_flags & sound_type::GLOBAL == 0 {
+        gain.distance = Some(Distance::default());
+    }
+    Some(gain)
 }
 
 /// DirectSound attenuation table, hundredths of a decibel, indexed by the
@@ -430,10 +502,10 @@ impl<F: FnMut(i32, i32) -> i32> SampleRng for F {
 /// Lifetime-safe draw capability supplied by the app's process Main owner.
 /// Clones call the same owner; audio never seeds, copies or reads its state.
 #[derive(Clone)]
-pub(crate) struct PlaybackDraws(Arc<dyn Fn(i32, i32) -> i32 + Send + Sync>);
+pub struct PlaybackDraws(Arc<dyn Fn(i32, i32) -> i32 + Send + Sync>);
 
 impl PlaybackDraws {
-    pub(crate) fn new(draw: impl Fn(i32, i32) -> i32 + Send + Sync + 'static) -> Self {
+    pub fn new(draw: impl Fn(i32, i32) -> i32 + Send + Sync + 'static) -> Self {
         Self(Arc::new(draw))
     }
 }
@@ -658,31 +730,18 @@ impl LoadedSampleIndices {
 /// A clone shares the samples, so every start of a clip the [`ClipCache`]
 /// keeps plays one decode.
 #[derive(Clone)]
-pub(crate) struct DecodedAudio {
+pub struct DecodedAudio {
     /// Interleaved stereo f32 samples (L, R, L, R, ...).
-    pub(crate) samples: Arc<[f32]>,
-    pub(crate) sample_rate: u32,
+    pub samples: Arc<[f32]>,
+    pub sample_rate: u32,
     /// Always 2 (stereo) — we upmix mono sources for consistency.
-    pub(crate) channels: u16,
+    pub channels: u16,
     /// The native format's channel count and bytes per sample before mono is
     /// upmixed for rodio: descriptor `+0xC` and `+0x10`, filled by
     /// `WAV__ParseHeader @ 0x00408610` (`0x0040876A..0x00408792`) and
     /// `AudioIndex__GetFormat @ 0x00401640`. IMA ADPCM decodes to 2 bytes.
-    pub(crate) native_channels: u16,
-    pub(crate) native_sample_bytes: u16,
-}
-
-impl DecodedAudio {
-    /// Append another clip; the native playlist chains buffers back to back,
-    /// each in the first clip's format (see [`playback::chained_samples`]).
-    #[cfg(test)]
-    fn append(&mut self, other: DecodedAudio) {
-        let layout = (self.native_channels, self.native_sample_bytes);
-        let chained = playback::chained_samples(&other, layout);
-        let mut samples = self.samples.to_vec();
-        samples.extend_from_slice(chained.as_deref().unwrap_or(&other.samples));
-        self.samples = samples.into();
-    }
+    pub native_channels: u16,
+    pub native_sample_bytes: u16,
 }
 
 impl Drop for SfxPlayer {
@@ -753,6 +812,8 @@ struct SfxOutputScales {
     /// chained into every channel at `ch+0x98` and multiplied in by
     /// `DSoundBuffer::CombineInterps FUN_004010C0` as `(a * b) >> 14`.
     many_sounds_linear: i32,
+    /// Distance Sound's camera; `None` while the setting is off.
+    camera: Option<CameraHeight>,
 }
 
 /// Master-independent gain retained beside one live secondary output.
@@ -769,25 +830,50 @@ struct SfxOutputScales {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SfxOutputGain {
     base_linear: i32,
+    /// `base_linear` where volumes are compared and with Distance Sound off:
+    /// the original's, for a rumble louder than that
+    /// ([`SoundArbiter::rank_at`]).
+    ranked_linear: i32,
     /// The channel's own `+0x10` interp. For Voc it holds the per-play
     /// VShift (`0x004054A0`), which never changes the event gain used by
     /// Limit/priority in4041D0; for the EVA and taunt streams it is the
     /// stream's own volume interp (see `SfxPlayer::eva_stream_volume`).
     buffer_linear: i32,
     channel: SfxChannel,
+    distance: Option<Distance>,
 }
 
 impl SfxOutputGain {
     fn new(base_linear: i32, channel: SfxChannel) -> Self {
         Self {
             base_linear,
+            ranked_linear: base_linear,
             buffer_linear: VOLUME_SCALE,
             channel,
+            distance: None,
+        }
+    }
+
+    /// This gain at the volume it is compared by.
+    fn ranked(self) -> Self {
+        Self {
+            base_linear: self.ranked_linear,
+            ..self
         }
     }
 
     fn effective(self, scales: SfxOutputScales) -> f32 {
-        native_volume_amplitude(self.combined_linear(scales)) * scales.focus_output_scale
+        // With the setting off, a rumble is the original's sound again.
+        let gain = if scales.camera.is_some() {
+            self
+        } else {
+            self.ranked()
+        };
+        let amplitude = native_volume_amplitude(gain.combined_linear(scales))
+            * scales.focus_output_scale
+            * loudness(scales.camera, self.distance);
+        // Zooming in may raise a sound, but never past a full-volume one.
+        amplitude.min(1.0)
     }
 
     /// The linear product `0x0040A6D0` converts: for a Voc channel, the
@@ -853,19 +939,6 @@ fn prepare_normal_sfx_output(
     )
 }
 
-#[cfg(test)]
-fn prepare_eva_stream_output(
-    decoded: DecodedAudio,
-    base_linear: i32,
-    scales: SfxOutputScales,
-) -> PreparedSfxOutput {
-    PreparedSfxOutput::new(
-        decoded,
-        SfxOutputGain::new(base_linear, SfxChannel::EvaStream),
-        scales,
-    )
-}
-
 struct LiveSfxOutput {
     player: Player,
     gain: SfxOutputGain,
@@ -917,6 +990,7 @@ struct PendingPlayback {
     initial: Option<usize>,
     source: Option<(RingSource, PlaybackControl)>,
     queue: SampleQueue,
+    distance: Option<Distance>,
 }
 
 impl PendingPlayback {
@@ -932,6 +1006,7 @@ impl PendingPlayback {
             initial: None,
             source: None,
             queue: SampleQueue::default(),
+            distance: None,
         }
     }
 
@@ -1061,40 +1136,6 @@ impl LoadedPlayback {
         };
         (!clips.is_empty()).then_some(Self { selected, clips })
     }
-
-    #[cfg(test)]
-    fn prepare(
-        &self,
-        entry: &SoundEntry,
-        rng: &mut impl SampleRng,
-        shifts: PlayShifts,
-        plays_attack: bool,
-        observe_samples: bool,
-    ) -> Option<ResolvedPlayback> {
-        let order = self
-            .selected
-            .playout_order(entry.control, rng, plays_attack);
-        let mut decoded: Option<DecodedAudio> = None;
-        let mut observed_samples = observe_samples.then(Vec::new);
-        for index in order {
-            let Some(clip) = self.clips.get(&index) else {
-                continue;
-            };
-            if let Some(names) = &mut observed_samples {
-                names.push(entry.sounds[index].clone());
-            }
-            match decoded.as_mut() {
-                Some(chain) => chain.append(clip.clone()),
-                None => decoded = Some(clip.clone()),
-            }
-        }
-        let mut decoded = decoded?;
-        decoded.sample_rate = shifts.shifted_sample_rate(decoded.sample_rate);
-        Some(ResolvedPlayback {
-            decoded,
-            observed_samples,
-        })
-    }
 }
 
 /// Borrowed service capability; it has no RNG cursor, event pool or device.
@@ -1115,9 +1156,9 @@ impl PlaybackService for PendingSampleService<'_> {
     /// An allocation runs before this pass starts anything, so every playing
     /// channel already has its output; one without reads as silent.
     fn channel_volume(&self, event: EventId) -> i32 {
-        self.live
-            .get(&event)
-            .map_or(0, |output| output.gain.combined_linear(self.scales))
+        self.live.get(&event).map_or(0, |output| {
+            output.gain.ranked().combined_linear(self.scales)
+        })
     }
 
     fn stop_playout(&mut self, event: EventId) {
@@ -1287,6 +1328,8 @@ pub struct SfxPlayer {
     sound_volume: f64,
     /// EVA announcement master volume (0.0 to 1.0).
     voice_volume: f64,
+    /// Distance Sound's camera; see [`Self::set_camera_height`].
+    camera: Option<CameraHeight>,
     /// Current `[0x0087E758]` / `[0x0087E750]` linears; see [`Self::set_master_groups`].
     sound_master_linear: i32,
     eva_master_linear: i32,
@@ -1339,7 +1382,10 @@ const MAX_COORDINATE_REQUESTS: usize = 200;
 /// device ever rendered them. DirectSound starts a secondary buffer as it is
 /// played, so native ticks are audible. A period below the pump interval lets
 /// each cue reach the device first. Clamped to the device's supported range.
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "test-support", feature = "video")
+))]
 fn sfx_buffer_frames(sample_rate: u32, supported: &rodio::cpal::SupportedBufferSize) -> u32 {
     let target = (sample_rate / 100).max(1).next_power_of_two();
     match *supported {
@@ -1348,44 +1394,94 @@ fn sfx_buffer_frames(sample_rate: u32, supported: &rodio::cpal::SupportedBufferS
     }
 }
 
-/// Open the default output with [`sfx_buffer_frames`], falling back to
-/// rodio's own default sink when the device refuses that period.
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+/// Join the shared output. It already runs the 512-frame period
+/// [`sfx_buffer_frames`] derives, so short cues still reach the device before
+/// the arbiter stops them, and both players mix into the one source the
+/// dashboard taps.
+#[cfg(not(any(
+    test,
+    feature = "test-support",
+    feature = "video",
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+)))]
 fn open_sfx_sink(
-    health: &crate::audio::output_health::OutputHealth,
-) -> Result<SfxOutput, rodio::DeviceSinkError> {
-    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    mut health: crate::audio::output_health::OutputHealth,
+    device: Option<rodio::cpal::Device>,
+    allow_other_device_fallback: bool,
+) -> Result<(SfxOutput, crate::audio::output_health::OutputHealth), String> {
+    let output = crate::audio::tap_output::SharedOutput::open(
+        &mut health,
+        device,
+        "SFX",
+        allow_other_device_fallback,
+    )
+    .ok_or_else(|| "no audio output device".to_owned())?;
+    Ok((output, health))
+}
 
-    let low_latency = rodio::cpal::default_host()
-        .default_output_device()
-        .and_then(|device| {
-            let config = device.default_output_config().ok()?;
-            let frames = sfx_buffer_frames(config.sample_rate(), config.buffer_size());
-            DeviceSinkBuilder::from_device(device)
-                .ok()?
-                .with_buffer_size(rodio::cpal::BufferSize::Fixed(frames))
-                .with_error_callback(health.callback("SFX"))
-                .open_stream()
-                .inspect(|_| {
-                    log::info!(
-                        "SFX output buffer: {frames} frames at {} Hz",
-                        config.sample_rate()
-                    );
-                })
-                .map_err(|e| log::warn!("SFX low-latency output unavailable ({e}); using default"))
-                .ok()
-        });
-    match low_latency {
-        Some(sink) => Ok(sink),
-        // With no usable default device, rodio's own opener tries every other.
-        None => DeviceSinkBuilder::from_default_device()
-            .and_then(|builder| {
-                builder
-                    .with_error_callback(health.callback("SFX"))
-                    .open_sink_or_fallback()
+/// Open `device` (the output's target, `OutputHealth::for_choice`) with
+/// [`sfx_buffer_frames`], falling back to its own period when it refuses that
+/// one, and to rodio's opener when there is no device to name.
+#[cfg(all(
+    not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "test-support", feature = "video")
+))]
+fn open_sfx_sink(
+    health: crate::audio::output_health::OutputHealth,
+    device: Option<rodio::cpal::Device>,
+    _allow_other_device_fallback: bool,
+) -> Result<(SfxOutput, crate::audio::output_health::OutputHealth), rodio::DeviceSinkError> {
+    use rodio::cpal::traits::DeviceTrait;
+
+    let choice = health.choice();
+    let opened_on = health.opened_on().cloned();
+    let low_latency = device.clone().and_then(|device| {
+        let config = device.default_output_config().ok()?;
+        let frames = sfx_buffer_frames(config.sample_rate(), config.buffer_size());
+        let attempt_health = crate::audio::output_health::OutputHealth::for_opened(
+            choice.clone(),
+            opened_on.clone(),
+        );
+        DeviceSinkBuilder::from_device(device)
+            .ok()?
+            .with_buffer_size(rodio::cpal::BufferSize::Fixed(frames))
+            .with_error_callback(attempt_health.callback("SFX"))
+            .open_stream()
+            .inspect(|_| {
+                log::info!(
+                    "SFX output buffer: {frames} frames at {} Hz",
+                    config.sample_rate()
+                );
             })
-            .or_else(|_| DeviceSinkBuilder::open_default_sink()),
-    }
+            .map(|sink| (sink, attempt_health))
+            .map_err(|e| log::warn!("SFX low-latency output unavailable ({e}); using default"))
+            .ok()
+    });
+    let (mut sink, health) = match low_latency {
+        Some(opened) => Ok(opened),
+        // With no usable device, rodio's own opener tries every other.
+        None => device
+            .ok_or(rodio::DeviceSinkError::NoDevice)
+            .and_then(|device| {
+                crate::audio::tap_output::open_sink_on_device(
+                    device,
+                    choice.clone(),
+                    opened_on,
+                    "SFX",
+                )
+            })
+            .or_else(|_| {
+                DeviceSinkBuilder::open_default_sink().map(|sink| {
+                    (
+                        sink,
+                        crate::audio::output_health::OutputHealth::for_opened(choice, None),
+                    )
+                })
+            }),
+    }?;
+    // Rodio's drop message can panic when stderr is a closed pipe.
+    sink.log_on_drop(false);
+    Ok((SfxOutput::Device(sink), health))
 }
 
 /// The browser keeps short blocks with a deeper queue; see
@@ -1396,15 +1492,27 @@ fn open_sfx_sink() -> Result<SfxOutput, String> {
 }
 
 impl SfxPlayer {
-    /// Create a new SfxPlayer. Returns None if audio output cannot be opened.
+    /// Create a new SfxPlayer on the system default. Returns None if audio
+    /// output cannot be opened.
     pub fn new() -> Option<Self> {
+        Self::on_output("")
+    }
+
+    /// As [`Self::new`], on the device `saved` names (`[VERA] AudioOutput=`,
+    /// blank for the system default; the browser build always uses its own).
+    pub fn on_output(saved: &str) -> Option<Self> {
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-        let health = crate::audio::output_health::OutputHealth::default();
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-        let opened = open_sfx_sink(&health);
+        let (health, target) = crate::audio::output_health::OutputHealth::for_choice(
+            crate::audio::output_health::parse_choice(saved),
+        );
         #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        let opened = open_sfx_sink();
-        let device = opened
+        let _ = saved;
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        let (device, health) = open_sfx_sink(health, target, true)
+            .map_err(|e| log::error!("Failed to initialize SFX audio: {}", e))
+            .ok()?;
+        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        let device = open_sfx_sink()
             .map_err(|e| log::error!("Failed to initialize SFX audio: {}", e))
             .ok()?;
 
@@ -1432,6 +1540,7 @@ impl SfxPlayer {
             // @ 0x005FA350`'s 0.7; the profile is the persisted authority.
             sound_volume: 0.7,
             voice_volume: 0.7,
+            camera: None,
             sound_master_linear: VOLUME_SCALE,
             eva_master_linear: VOLUME_SCALE,
             focus_output_scale: 1.0,
@@ -1453,6 +1562,26 @@ impl SfxPlayer {
             eva_master_linear: self.eva_master_linear,
             focus_output_scale: self.focus_output_scale,
             many_sounds_linear: self.arbiter.many_sounds_linear(),
+            camera: self.camera,
+        }
+    }
+
+    /// Follow the camera's height ([`SpatialListener::camera_height`]). The
+    /// next service pass applies it to every sound playing on the map.
+    pub fn set_camera_height(&mut self, camera: Option<CameraHeight>) {
+        self.camera = camera;
+    }
+
+    /// [`distance`]'s half of a re-drive, after the arbiter's volume and pan.
+    fn set_distance(&mut self, event: EventId, distance: Option<Distance>) {
+        match distance {
+            Some(distance) => self.arbiter.rank_at(event, distance.original),
+            None => self.arbiter.restore_original(event, self.now_ms),
+        }
+        if let Some(output) = self.live.get_mut(&event) {
+            output.gain.distance = distance;
+        } else if let Some(pending) = self.pending.get_mut(&event) {
+            pending.distance = distance;
         }
     }
 
@@ -1478,6 +1607,7 @@ impl SfxPlayer {
             SpatialGain {
                 volume,
                 pan: PAN_CENTRE,
+                distance: None,
             },
             registry,
         )
@@ -1492,7 +1622,7 @@ impl SfxPlayer {
     ) -> bool {
         let facts = entry_facts(sound_id, registry);
         let base_linear = combine_linear(gain.volume_linear(), facts.entry_volume_linear);
-        self.submit_request(sound_id, facts, base_linear, gain.pan, SfxChannel::Sound)
+        self.submit_request(sound_id, facts, base_linear, gain, SfxChannel::Sound)
             .is_some()
     }
 
@@ -1512,7 +1642,7 @@ impl SfxPlayer {
         };
         let facts = EntryFacts::from(entry);
         let base_linear = combine_linear(gain.volume_linear(), facts.entry_volume_linear);
-        self.submit_request(sound_id, facts, base_linear, gain.pan, SfxChannel::Sound)
+        self.submit_request(sound_id, facts, base_linear, gain, SfxChannel::Sound)
             .is_some()
     }
 
@@ -1555,9 +1685,9 @@ impl SfxPlayer {
         };
         let facts = EntryFacts::from(entry);
         let base_linear = combine_linear(gain.volume_linear(), facts.entry_volume_linear);
-        let Some(event) = event.or_else(|| {
-            self.submit_request(sound_id, facts, base_linear, gain.pan, SfxChannel::Sound)
-        }) else {
+        let Some(event) = event
+            .or_else(|| self.submit_request(sound_id, facts, base_linear, gain, SfxChannel::Sound))
+        else {
             // Original750AAE/4060F0 keeps the valid Voc even when both pool
             // allocations fail. An uncounted loop can retry on a later visit.
             self.arbiter
@@ -1567,6 +1697,7 @@ impl SfxPlayer {
         self.arbiter
             .set_volume(event, gain.volume_linear(), self.now_ms);
         self.arbiter.set_pan(event, gain.pan, self.now_ms);
+        self.set_distance(event, gain.distance);
         // The handle is bound either way: a one-shot still belongs to its
         // owner so `stop_animation_sound` can find it, it is just not leashed
         // (`UpdateState` state 3 checks `Control & LOOP` first).
@@ -1614,6 +1745,7 @@ impl SfxPlayer {
             self.arbiter
                 .set_volume(event, gain.volume_linear().min(VOLUME_SCALE), now);
             self.arbiter.set_pan(event, gain.pan, now);
+            self.set_distance(event, gain.distance);
             return true;
         }
         let (Some(gain), Some(key)) = (gain, self.arbiter.kept_loop_key(owner).map(str::to_owned))
@@ -1649,6 +1781,47 @@ impl SfxPlayer {
             .keep_loop_sound(owner, &registry_key(sound_id), loopable);
     }
 
+    /// Retain a loopable coordinate-bound sound (`VocAtCoord`) silently while
+    /// fast-forwarding, skipping one-shot sounds so catch-up neither decodes
+    /// WAVs nor fills the coordinate request pool with expired one-shots.
+    pub fn bind_inaudible_coord_loop(
+        &mut self,
+        sound_id: &str,
+        coordinate: [i32; 3],
+        flags: u32,
+        source: SoundSource,
+        registry: &SoundRegistry,
+    ) -> bool {
+        let Some(entry) = registered_entry(sound_id, registry) else {
+            return false;
+        };
+        if !EntryFacts::from(entry).is_loopable() {
+            return false;
+        }
+        if self.coordinate_requests.len() >= MAX_COORDINATE_REQUESTS {
+            self.reap_detached_coordinate_requests();
+        }
+        self.play_sound_at_coord(sound_id, coordinate, flags, source, None, registry)
+    }
+
+    /// Retire coordinate sound slots whose handles were already detached
+    /// during a muted catch-up slice (when `service_coordinate_sounds` is
+    /// skipped) so long slices never saturate the 200-entry pool.
+    fn reap_detached_coordinate_requests(&mut self) {
+        let mut index = 0;
+        while index < self.coordinate_requests.len() {
+            let owner = HandleOwner::Coordinate(self.coordinate_requests[index].id);
+            if self.arbiter.validate_loop_handle(owner).is_some()
+                || self.arbiter.kept_loop_key(owner).is_some()
+            {
+                index += 1;
+            } else {
+                self.arbiter.clear_loop_handle(owner);
+                self.coordinate_requests.remove(index);
+            }
+        }
+    }
+
     /// `VocClass::PlayAtCoord750E20`: retain an independent coordinate
     /// request, including an initially inaudible one. The 200-node request
     /// pool is distinct from SoundArbiter's 300 events. Original750EC0 reaps
@@ -1657,7 +1830,7 @@ impl SfxPlayer {
     ///
     /// The return value reports Rust request admission, not native EAX (an
     /// inaudible native call returns zero even though its node is retained).
-    pub(crate) fn play_sound_at_coord(
+    pub fn play_sound_at_coord(
         &mut self,
         sound_id: &str,
         coordinate: [i32; 3],
@@ -1700,7 +1873,7 @@ impl SfxPlayer {
     /// `flags`, then invoke the existing405FD0 handle detach. The node is not
     /// removed here;750EC0 retires it once its detached handle no longer owns
     /// an event or an uncounted-loop binding. Current buffers can finish/decay.
-    pub(crate) fn stop_sound_at_coord(&mut self, coordinate: [i32; 3], flags: u32) {
+    pub fn stop_sound_at_coord(&mut self, coordinate: [i32; 3], flags: u32) {
         for index in 0..self.coordinate_requests.len() {
             let request = &self.coordinate_requests[index];
             if request.coordinate == coordinate && request.flags & flags != 0 {
@@ -1713,7 +1886,7 @@ impl SfxPlayer {
     /// `VocClass::SaveStaticSounds @ 0x00751620`: every retained node's sound
     /// and Coord, in list order. A node whose handle names no sound any more
     /// (native writes no usable index for it) is left out.
-    pub(crate) fn saved_static_sounds(&self) -> Vec<SavedStaticSound> {
+    pub fn saved_static_sounds(&self) -> Vec<SavedStaticSound> {
         self.coordinate_requests
             .iter()
             .filter_map(|request| {
@@ -1736,11 +1909,7 @@ impl SfxPlayer {
     /// The listener is not restored yet here, so the node starts on the next
     /// sound service through 750D40, which skips an `attack` sample; heard
     /// once per load on a loop that has one and is in earshot.
-    pub(crate) fn restore_static_sounds(
-        &mut self,
-        saved: &[SavedStaticSound],
-        registry: &SoundRegistry,
-    ) {
+    pub fn restore_static_sounds(&mut self, saved: &[SavedStaticSound], registry: &SoundRegistry) {
         for node in saved {
             if entry_facts(&node.sound_id, registry).is_loopable() {
                 self.play_sound_at_coord(
@@ -1756,23 +1925,27 @@ impl SfxPlayer {
     }
 
     /// Refresh this derived gain cache from the current listener/shroud.
-    /// The app owns that context; audio retains only immutable source facts.
+    /// The app owns that context; audio retains only immutable source facts,
+    /// and whether the sound is one [`Self::is_seen_blast`] names.
     /// Applying the gain and retiring requests remain in admitted750EC0.
-    pub(crate) fn refresh_coordinate_sound_gains(
+    pub fn refresh_coordinate_sound_gains(
         &mut self,
-        mut gain_for: impl FnMut(&str, SoundSource) -> Option<SpatialGain>,
+        mut gain_for: impl FnMut(&str, SoundSource, bool) -> Option<SpatialGain>,
     ) {
-        for request in &mut self.coordinate_requests {
-            request.gain = self
+        for index in 0..self.coordinate_requests.len() {
+            let request = &self.coordinate_requests[index];
+            let (owner, source) = (HandleOwner::Coordinate(request.id), request.source);
+            let seen_blast = self.is_seen_blast(owner);
+            self.coordinate_requests[index].gain = self
                 .arbiter
-                .handle_sound_key(HandleOwner::Coordinate(request.id))
-                .and_then(|key| gain_for(key, request.source));
+                .handle_sound_key(owner)
+                .and_then(|key| gain_for(key, source, seen_blast));
         }
     }
 
     /// Passive capture diagnostics of the actual request owner. This creates
     /// no request, validates no handle, and influences no audio/RNG decision.
-    pub(crate) fn coordinate_sound_observation(&self) -> Vec<serde_json::Value> {
+    pub fn coordinate_sound_observation(&self) -> Vec<serde_json::Value> {
         self.coordinate_requests
             .iter()
             .map(|request| {
@@ -1935,13 +2108,13 @@ impl SfxPlayer {
 
     /// A derived frame-local interest view. VoiceQueue remains the only
     /// pending authority; simulation uses these IDs only to emit reached heads.
-    pub(crate) fn pending_unit_voice_owners(&self) -> BTreeSet<u64> {
+    pub fn pending_unit_voice_owners(&self) -> BTreeSet<u64> {
         self.voice_queue.pending_owners().collect()
     }
 
     /// One reached Techno6F9EBB head, in the actual Logic/effect order.
     /// ValidateOrClear406130 treats a queued pool event as live as well.
-    pub(crate) fn visit_unit_voice(&mut self, owner: u64, registry: &SoundRegistry) {
+    pub fn visit_unit_voice(&mut self, owner: u64, registry: &SoundRegistry) {
         self.report_finished_outputs();
         let handle = HandleOwner::UnitVoice(owner);
         let live_event = self.arbiter.validate_loop_handle(handle);
@@ -1957,7 +2130,7 @@ impl SfxPlayer {
                 &entry.id,
                 EntryFacts::from(entry),
                 entry.volume_linear,
-                PAN_CENTRE,
+                SpatialGain::CENTRED_FULL,
                 SfxChannel::Sound,
             );
             self.arbiter
@@ -1983,7 +2156,7 @@ impl SfxPlayer {
     /// Mission_Selling @ 0x0044A0D4..0x0044A115`, building to unit): the new
     /// object takes the handle, pending and playing slots and the old one is
     /// left empty, so its destructor stops nothing and the line plays on.
-    pub(crate) fn move_unit_voice(&mut self, from: u64, to: u64) {
+    pub fn move_unit_voice(&mut self, from: u64, to: u64) {
         self.arbiter
             .move_loop_handle(HandleOwner::UnitVoice(from), HandleOwner::UnitVoice(to));
         self.voice_queue.move_owner(from, to);
@@ -1991,7 +2164,7 @@ impl SfxPlayer {
 
     /// Techno destructor6F4607 -> VocHandle405C00 hard-stops this handle's
     /// event, then destroys pending/last with the Techno. Other owners survive.
-    pub(crate) fn destroy_unit_voice(&mut self, owner: u64) {
+    pub fn destroy_unit_voice(&mut self, owner: u64) {
         let before = self
             .pcm_observer
             .as_ref()
@@ -2093,7 +2266,7 @@ impl SfxPlayer {
     /// `== 0` test always passes: SpeechSystem init zeroes it (`0x00752B23`),
     /// and the increment and decrement, `0x00753520`/`0x00753540`, have no
     /// references (no call, jump or stored pointer).
-    pub(crate) fn play_taunt(&mut self, byte: u8, assets: &AssetManager, pattern: Option<&str>) {
+    pub fn play_taunt(&mut self, byte: u8, assets: &AssetManager, pattern: Option<&str>) {
         const COUNTRIES: [&str; 10] = ["am", "ko", "fr", "ge", "br", "li", "ir", "cu", "ru", "yu"];
         let number = byte & 0xF;
         if !(1..=8).contains(&number) {
@@ -2114,12 +2287,20 @@ impl SfxPlayer {
         if let Some(output) = self.taunt_player.take() {
             output.player.stop();
         }
-        let decoded = match assets.read_install_file(&name) {
+        // VERA: a `.opus` file beside the taunt plays in its place, looked up
+        // the same two ways once per name ([`ClipCache::load_override`]).
+        let opus = self.clips.load_override(&name, |file| {
+            assets
+                .read_install_file(file)
+                .map(std::borrow::Cow::Owned)
+                .or_else(|| assets.get_ref(file).map(std::borrow::Cow::Borrowed))
+        });
+        let decoded = opus.or_else(|| match assets.read_install_file(&name) {
             Some(bytes) => decode_wav(&bytes, &name),
             None => assets
                 .get_ref(&name)
                 .and_then(|bytes| decode_wav(bytes, &name)),
-        };
+        });
         let Some(decoded) = decoded else {
             log::debug!("Taunt {name} is missing");
             return;
@@ -2134,7 +2315,7 @@ impl SfxPlayer {
     }
 
     /// Whether the taunt stream has audio left to play.
-    pub(crate) fn taunt_stream_busy(&self) -> bool {
+    pub fn taunt_stream_busy(&self) -> bool {
         self.taunt_player
             .as_ref()
             .is_some_and(|output| !output.player.empty())
@@ -2165,56 +2346,76 @@ impl SfxPlayer {
             self.vox.remove_from_queues(&entry.name);
         }
     }
-    pub(crate) fn clear_eva_queues(&mut self) {
+    pub fn clear_eva_queues(&mut self) {
         self.vox.clear_all_queues();
     }
-    pub(crate) fn stop_eva(&mut self, clear_queues: bool) {
+    pub fn stop_eva(&mut self, clear_queues: bool) {
         self.stop_eva_stream();
         self.vox.stop_all(clear_queues);
     }
-    pub(crate) fn set_voc_enabled(&mut self, enabled: bool) {
+    pub fn set_voc_enabled(&mut self, enabled: bool) {
         self.voc_enabled = enabled;
     }
-    pub(crate) fn set_chrono_screen_active(&mut self, active: bool) {
+    pub fn set_chrono_screen_active(&mut self, active: bool) {
         self.chrono_screen_active = active;
     }
     /// `RadarClass::AI`'s pass outside its prelude: `ResumeEVA @ 0x00753580`
     /// unless ChronoScreen holds the screen (`0x0053BAE0` at
     /// `0x006539AE..0x006539B7`).
-    pub(crate) fn resume_eva_unless_chrono_screen(&mut self) {
+    pub fn resume_eva_unless_chrono_screen(&mut self) {
         if !self.chrono_screen_active {
             self.vox.resume();
         }
     }
-    pub(crate) fn set_eva_quiet(&mut self, quiet: bool) {
+    pub fn set_eva_quiet(&mut self, quiet: bool) {
         self.eva_quiet = quiet;
     }
-    pub(crate) fn suspend_eva(&mut self) {
+    pub fn suspend_eva(&mut self) {
         self.vox.suspend();
     }
-    pub(crate) fn resume_eva(&mut self) {
+    pub fn resume_eva(&mut self) {
         self.vox.resume();
     }
 
     /// InitSideMixFiles534FAC / successful-load67E761 bind the incoming
     /// Scenario.Side; ordinary requests never infer it from a live House.
-    pub(crate) fn set_eva_side(&mut self, side: i32, rules: &crate::rules::ruleset::RuleSet) {
+    pub fn set_eva_side(&mut self, side: i32, rules: &crate::rules::ruleset::RuleSet) {
         self.vox.set_side(side, rules);
     }
     /// Ares trigger action 148's voice selection ([`super::vox::VoxQueue::set_trigger_voice`]).
-    pub(crate) fn set_trigger_eva_voice(&mut self, index: i32, registry: &EvaRegistry) {
+    pub fn set_trigger_eva_voice(&mut self, index: i32, registry: &EvaRegistry) {
         self.vox.set_trigger_voice(index, registry);
     }
-    pub(crate) fn eva_entry_done(&self, index: i32, registry: &EvaRegistry) -> bool {
+    pub fn eva_entry_done(&self, index: i32, registry: &EvaRegistry) -> bool {
         registry
             .entry_by_index(index)
             .is_none_or(|entry| self.vox.entry_done(&entry.name))
     }
-    pub(crate) fn current_eva_event(&self) -> Option<&str> {
+    pub fn current_eva_event(&self) -> Option<&str> {
         self.vox.current().map(|node| node.event.as_str())
     }
-    pub(crate) fn mixer(&self) -> &rodio::mixer::Mixer {
+    pub fn mixer(&self) -> &rodio::mixer::Mixer {
         self._device.mixer()
+    }
+
+    /// Move this player's output to an offline mixer and hand back the pull
+    /// side. Replay video uses it to capture the exact sounds the match
+    /// plays; the old device's queue goes with the old sink.
+    #[cfg(all(
+        feature = "video",
+        not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    pub fn switch_to_offline(
+        &mut self,
+        channels: std::num::NonZero<u16>,
+        rate: std::num::NonZero<u32>,
+    ) -> rodio::mixer::MixerSource {
+        let (mixer, source) = rodio::mixer::mixer(channels, rate);
+        // rodio treats a mixer with no pending source as finished; a silent
+        // infinite input keeps the pull side alive between sound events.
+        mixer.add(rodio::source::Zero::new(channels, rate));
+        self._device = SfxOutput::Offline(mixer);
+        source
     }
 
     /// Whether the announcement stream has audio left to play
@@ -2341,7 +2542,7 @@ impl SfxPlayer {
         sound_id: &str,
         facts: EntryFacts,
         base_linear: i32,
-        pan: i32,
+        gain: SpatialGain,
         channel: SfxChannel,
     ) -> Option<EventId> {
         if !self.voc_enabled {
@@ -2353,7 +2554,7 @@ impl SfxPlayer {
                 key: key.clone(),
                 facts,
                 volume_linear: base_linear,
-                pan,
+                pan: gain.pan,
             },
             self.now_ms,
         )?;
@@ -2366,6 +2567,7 @@ impl SfxPlayer {
         }
         self.pending
             .insert(event, PendingPlayback::new(token, key, channel));
+        self.set_distance(event, gain.distance);
         Some(event)
     }
 
@@ -2383,7 +2585,7 @@ impl SfxPlayer {
     /// The app's shared `AudioServiceClock` separately gates Sound/Vox/Theme;
     /// completion observation also runs between admitted main-thread passes.
     /// PCM quarter refill is driven by the continuous source.
-    pub(crate) fn service_device_outputs(&mut self, now_ms: u64) {
+    pub fn service_device_outputs(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         self.reopen_lost_output(now_ms);
@@ -2391,21 +2593,44 @@ impl SfxPlayer {
         self.tick_stream_volumes(now_ms);
     }
 
-    /// VERA-only: when the device went away, open the default device again.
-    /// Sounds on the dead stream would never finish, so they are stopped the
-    /// way a world change stops them; sounds asked for from here on are heard.
+    /// The Options pick (`[VERA] AudioOutput=`, blank for the system
+    /// default); the output moves at the next service pass.
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    pub fn set_output_choice(&mut self, choice: Option<rodio::cpal::DeviceId>) {
+        self.health.set_choice(choice);
+    }
+
+    /// VERA-only: when the device went away, the system default is now
+    /// another device or the player picked one, open the device the output
+    /// should be on. Sounds on the old stream would never finish, so they are
+    /// stopped the way a world change stops them; sounds asked for from here
+    /// on are heard.
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     fn reopen_lost_output(&mut self, now_ms: u64) {
-        if !self.health.reopen_due(now_ms) {
+        // An offline mixer has no device to lose; a video capture must stay
+        // on the same mixer so its PCM keeps a single timeline.
+        #[cfg(feature = "video")]
+        if matches!(self._device, SfxOutput::Offline(_)) {
             return;
         }
-        let health = crate::audio::output_health::OutputHealth::default();
-        let Ok(device) = open_sfx_sink(&health) else {
+        if !self
+            .health
+            .reopen_due(now_ms, self._device.newer_generation())
+        {
+            return;
+        }
+        let allow_other = self.health.is_lost();
+        let (health, target) =
+            crate::audio::output_health::OutputHealth::for_choice(self.health.choice());
+        let Ok((device, mut health)) = open_sfx_sink(health, target, allow_other) else {
             return;
         };
-        log::info!("SFX output reopened on the default device");
-        self.clear_sound_pool();
-        // The lost device took the stream with it, held or not.
+        health.carry_schedule_from(&self.health, now_ms);
+        log::info!("SFX output reopened");
+        self.clear_live_and_pending();
+        self.arbiter.clear_events_preserving_loops();
+        self.reap_detached_coordinate_requests();
+        // The old device's stream goes with it, held or not.
         self.drop_eva_stream();
         if let Some(output) = self.taunt_player.take() {
             output.player.stop();
@@ -2434,20 +2659,20 @@ impl SfxPlayer {
 
     /// The radar-movie pre-fade `0x00408390` for the EVA and taunt streams
     /// (Theme's is `MusicPlayer::fade_stream_out`).
-    pub(crate) fn fade_streams_out(&mut self, now_ms: u64) {
+    pub fn fade_streams_out(&mut self, now_ms: u64) {
         self.eva_stream_volume.set_target(0, now_ms);
         self.taunt_stream_volume.set_target(0, now_ms);
     }
 
     /// `StreamPlayers__RestoreVolumeTargets @ 0x004083D0` for the EVA and
     /// taunt streams.
-    pub(crate) fn restore_stream_volumes(&mut self, now_ms: u64) {
+    pub fn restore_stream_volumes(&mut self, now_ms: u64) {
         self.eva_stream_volume.set_target(VOLUME_SCALE, now_ms);
         self.taunt_stream_volume.set_target(VOLUME_SCALE, now_ms);
     }
 
     /// `0x00408410`: no playing stream's own interp is still moving.
-    pub(crate) fn streams_settled(&self) -> bool {
+    pub fn streams_settled(&self) -> bool {
         [
             (&self.eva_player, &self.eva_stream_volume),
             (&self.taunt_player, &self.taunt_stream_volume),
@@ -2458,7 +2683,7 @@ impl SfxPlayer {
 
     /// The app's one AudioServiceClock admits Sound4041D0, then Vox752760,
     /// then Theme7209D0. No second SFX or Theme cadence exists.
-    pub(crate) fn service_events(
+    pub fn service_events(
         &mut self,
         now_ms: u64,
         registry: &SoundRegistry,
@@ -2489,16 +2714,18 @@ impl SfxPlayer {
                 ArbiterAction::Start {
                     event,
                     volume_linear,
+                    ranked_linear,
                     pan,
-                    ..
-                } => self.start_output(event, volume_linear, pan, now_ms),
+                } => self.start_output(event, [volume_linear, ranked_linear], pan, now_ms),
                 ArbiterAction::Gain {
                     event,
                     volume_linear,
+                    ranked_linear,
                     pan,
                 } => {
                     if let Some(output) = self.live.get_mut(&event) {
                         output.gain.base_linear = volume_linear;
+                        output.gain.ranked_linear = ranked_linear;
                         output.apply_scales(scales);
                         if let Some(control) = &output.control {
                             control.set_pan(pan);
@@ -2531,7 +2758,8 @@ impl SfxPlayer {
 
     /// Attach the source prepared synchronously in StartPlayback4054A0's
     /// service phase. Subsequent quarter fills use that same source owner.
-    fn start_output(&mut self, event: EventId, volume_linear: i32, pan: i32, now_ms: u64) {
+    /// `volumes` are the event's own and the one it is compared by.
+    fn start_output(&mut self, event: EventId, volumes: [i32; 2], pan: i32, now_ms: u64) {
         let Some(mut pending) = self.pending.remove(&event) else {
             return;
         };
@@ -2540,10 +2768,13 @@ impl SfxPlayer {
             return;
         }
         let shifts = pending.shifts.expect("channel admission precedes playback");
+        let [base_linear, ranked_linear] = volumes;
         let gain = SfxOutputGain {
-            base_linear: volume_linear,
+            base_linear,
+            ranked_linear,
             buffer_linear: shifts.volume_linear(),
             channel: pending.channel,
+            distance: pending.distance,
         };
         let player = if let Some(observer) = self
             .pcm_observer
@@ -2615,6 +2846,7 @@ impl SfxPlayer {
             {
                 output.stop();
                 if let Some(mut pending) = output.parked {
+                    pending.distance = output.gain.distance;
                     if let Some((_, loaded, cursor)) = ring {
                         pending.resume_after(loaded, cursor);
                     }
@@ -2688,7 +2920,7 @@ impl SfxPlayer {
     /// playing (at the halved effects master the caller sets) and new ones
     /// still start; only full-screen `Play_Movie` also suspends them, through
     /// [`Self::set_movie_sounds_suspended`].
-    pub(crate) fn set_movie_held(&mut self, held: bool, now_ms: u64) {
+    pub fn set_movie_held(&mut self, held: bool, now_ms: u64) {
         self.now_ms = now_ms;
         if held == self.movie_held {
             return;
@@ -2704,7 +2936,7 @@ impl SfxPlayer {
     /// `0x005BF09F`/`0x005BF0C9`): the same kind-1 channel pause and
     /// `SoundSystem` / `VocClass` suspension as `GamePause::Enter`, without its
     /// ChronoScreen gate.
-    pub(crate) fn set_movie_sounds_suspended(&mut self, suspended: bool, now_ms: u64) {
+    pub fn set_movie_sounds_suspended(&mut self, suspended: bool, now_ms: u64) {
         self.now_ms = now_ms;
         if suspended == self.movie_sounds_suspended {
             return;
@@ -2781,7 +3013,7 @@ impl SfxPlayer {
     /// master `[0x0087E758]` over every Voc channel (SFX and unit voices) and
     /// `[0x0087E750]` over the EVA stream, as current `0..=0x4000` linears.
     /// Neither changes the saved settings or the foreground gate.
-    pub(crate) fn set_master_groups(&mut self, sound_master_linear: i32, eva_master_linear: i32) {
+    pub fn set_master_groups(&mut self, sound_master_linear: i32, eva_master_linear: i32) {
         if (sound_master_linear, eva_master_linear)
             == (self.sound_master_linear, self.eva_master_linear)
         {
@@ -2792,6 +3024,19 @@ impl SfxPlayer {
         self.apply_live_output_scales();
     }
 
+    /// Whether this player currently rides the shared tapped output rather
+    /// than a standalone fallback sink, offline mixer, or browser output.
+    pub fn uses_tapped_output(&self) -> bool {
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        {
+            self._device.uses_tapped_output()
+        }
+        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        {
+            false
+        }
+    }
+
     /// Gate global SFX/voice output on the application-activation edge.
     ///
     /// gamemd-derived: the active `WM_ACTIVATEAPP` changed edge at `0x007778AC`
@@ -2800,7 +3045,11 @@ impl SfxPlayer {
     /// looping Play through `FUN_00407040 @ 0x00407040` -> `FUN_0040A950 @
     /// 0x0040A950`. It does not pause the secondary buffers modelled here.
     pub fn set_focus_output_active(&mut self, active: bool) {
-        self.focus_output_scale = if active { 1.0 } else { 0.0 };
+        let scale = if active { 1.0 } else { 0.0 };
+        if self.focus_output_scale == scale {
+            return;
+        }
+        self.focus_output_scale = scale;
         self.apply_live_output_scales();
     }
 
@@ -2863,9 +3112,7 @@ impl SfxPlayer {
         self.chrono_screen_active = false;
     }
 
-    ///406E80, shared by world teardown and ChronoScreen53B501. Preserve
-    ///Vox depths, owner voice latches and coordinate requests at this boundary.
-    pub(crate) fn clear_sound_pool(&mut self) {
+    fn clear_live_and_pending(&mut self) {
         for event in self.live.keys().copied().collect::<Vec<_>>() {
             let token = self.output_token(event);
             if let (Some(observer), Some(token)) = (&mut self.pcm_observer, token) {
@@ -2882,10 +3129,28 @@ impl SfxPlayer {
             }
         }
         self.pending.clear();
+    }
+
+    ///406E80, shared by world teardown and ChronoScreen53B501. Preserve
+    ///Vox depths, owner voice latches and coordinate requests at this boundary.
+    pub fn clear_sound_pool(&mut self) {
+        self.clear_live_and_pending();
         self.arbiter.clear_for_world_replacement();
     }
 
-    pub(crate) fn observe_pcm(&mut self, config: PcmObservationConfig) -> Result<(), &'static str> {
+    /// Discard live/pending one-shot SFX, queued unit voices, and queued EVA
+    /// lines when entering or exiting fast-forward restore/catch-up mute, while
+    /// preserving loopable owner handles and active coordinate loop requests so
+    /// surviving ambient and building loops resume cleanly at live speed.
+    pub fn clear_transient_events_for_restore(&mut self) {
+        self.clear_live_and_pending();
+        self.arbiter.clear_events_preserving_loops();
+        self.voice_queue = VoiceQueue::new();
+        self.stop_eva(true);
+        self.reap_detached_coordinate_requests();
+    }
+
+    pub fn observe_pcm(&mut self, config: PcmObservationConfig) -> Result<(), &'static str> {
         if self.pcm_observer.is_some() {
             return Err("PCM observation is already active");
         }
@@ -2893,13 +3158,13 @@ impl SfxPlayer {
         Ok(())
     }
 
-    pub(crate) fn set_pcm_observation_context(&mut self, context: PcmObservationContext) {
+    pub fn set_pcm_observation_context(&mut self, context: PcmObservationContext) {
         if let Some(observer) = &mut self.pcm_observer {
             observer.context(context);
         }
     }
 
-    pub(crate) fn observed_pcm_settled(&self) -> bool {
+    pub fn observed_pcm_settled(&self) -> bool {
         self.pcm_observer.as_ref().is_some_and(|observer| {
             observer.settled()
                 && observer.observed_tokens().all(|token| {
@@ -2910,7 +3175,7 @@ impl SfxPlayer {
         })
     }
 
-    pub(crate) fn finish_pcm_observation(&mut self) -> Option<PcmObservationReport> {
+    pub fn finish_pcm_observation(&mut self) -> Option<PcmObservationReport> {
         self.pcm_observer.take().map(|mut observer| {
             let pending: Vec<_> = self.pending.values().map(|value| value.token).collect();
             let live: Vec<_> = self.live.values().filter_map(|value| value.token).collect();
@@ -2942,6 +3207,27 @@ impl SfxPlayer {
     /// The `[SoundList]` identity one owner's live loop handle names.
     pub fn loop_handle_sound_id(&self, owner: u64) -> Option<&str> {
         self.arbiter.loop_handle_key(HandleOwner::Positional(owner))
+    }
+
+    /// The sounds admitted and not started yet, each with what Distance Sound
+    /// does to it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn waiting_sounds(&self) -> impl Iterator<Item = (&str, Option<Distance>)> {
+        self.pending
+            .values()
+            .map(|pending| (pending.key.as_str(), pending.distance))
+    }
+
+    /// Whether one owner's sound started as a blast the player saw, so it
+    /// still carries as one ([`blast_gain`]).
+    pub fn is_seen_blast(&mut self, owner: impl Into<HandleOwner>) -> bool {
+        self.arbiter
+            .validate_loop_handle(owner.into())
+            .and_then(|event| match self.live.get(&event) {
+                Some(output) => output.gain.distance,
+                None => self.pending.get(&event)?.distance,
+            })
+            .is_some_and(|distance| distance.seen_blast)
     }
 
     /// The identity one owner's handle names, live or kept.
@@ -3039,38 +3325,6 @@ fn entry_facts(sound_id: &str, registry: &SoundRegistry) -> EntryFacts {
     }
 }
 
-/// Device-free core of one play request: draw the shifts, select the
-/// samples, load and chain them, and apply the pitch shift. Production calls
-/// the same helpers separately at the arbiter's service boundaries.
-#[cfg(test)]
-fn resolve_entry_playback(
-    entry: &SoundEntry,
-    rng: &mut impl SampleRng,
-    load: impl FnMut(&str) -> Option<DecodedAudio>,
-) -> Option<ResolvedPlayback> {
-    resolve_entry_playback_pass(entry, rng, load, true, false)
-}
-
-/// [`resolve_entry_playback`] for one pass; `plays_attack` is
-/// `PreparePlayout`'s `flags & 8` test — see [`select_playout_pass`].
-#[cfg(test)]
-fn resolve_entry_playback_pass(
-    entry: &SoundEntry,
-    rng: &mut impl SampleRng,
-    mut load: impl FnMut(&str) -> Option<DecodedAudio>,
-    plays_attack: bool,
-    observe_samples: bool,
-) -> Option<ResolvedPlayback> {
-    let shifts = PlayShifts::draw(entry, rng);
-    LoadedPlayback::load(entry, rng, &mut load)?.prepare(
-        entry,
-        rng,
-        shifts,
-        plays_attack,
-        observe_samples,
-    )
-}
-
 /// A sample decoded from its file bytes, without the [`ClipCache`]: what
 /// [`ClipCache::load`] gives for a name it has not kept.
 #[cfg(test)]
@@ -3089,7 +3343,11 @@ fn decode_index_clip(
     index: &crate::assets::audio_bag::AudioIndex,
 ) -> Option<DecodedAudio> {
     let (entry, data) = index.get(filename)?;
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     let bag_audio = crate::assets::audio_bag::decode_bag_audio(entry, data)?;
+    // The browser build reads the sample from the bag for this decode alone.
+    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+    let bag_audio = crate::assets::audio_bag::decode_bag_audio(entry, &data)?;
     let mut stereo = Vec::new();
     upmix_i16_to_f32_stereo(&mut stereo, &bag_audio.samples_i16, bag_audio.channels);
     Some(DecodedAudio {
@@ -3102,6 +3360,26 @@ fn decode_index_clip(
         } else {
             1
         },
+    })
+}
+
+/// Decode a sample's `.opus` override (`assets::opus_file`) to interleaved
+/// f32 stereo at 48 kHz. The native layout it reports is 16-bit at the
+/// stream's channel count, the PCM it decodes to, so a ring that chains it
+/// after a retail 16-bit clip of the same channels needs no conversion.
+fn decode_opus_clip(data: &[u8], filename: &str) -> Option<DecodedAudio> {
+    let Some(audio) = crate::assets::opus_file::decode(data) else {
+        log::warn!("Sound {filename}: its .opus override is not mono or stereo Ogg Opus");
+        return None;
+    };
+    let mut stereo = Vec::new();
+    upmix_i16_to_f32_stereo(&mut stereo, &audio.samples_i16, audio.channels);
+    Some(DecodedAudio {
+        samples: stereo.into(),
+        sample_rate: crate::assets::opus_file::OPUS_SAMPLE_RATE,
+        channels: 2,
+        native_channels: audio.channels,
+        native_sample_bytes: 2,
     })
 }
 
@@ -3139,7 +3417,7 @@ fn decode_archive_clip(filename: &str, assets: &AssetManager) -> Option<DecodedA
 
 /// Append i16 PCM samples to `out` as interleaved f32 stereo.
 /// Mono input is duplicated to both channels.
-pub(crate) fn upmix_i16_to_f32_stereo(out: &mut Vec<f32>, samples: &[i16], channels: u16) {
+pub fn upmix_i16_to_f32_stereo(out: &mut Vec<f32>, samples: &[i16], channels: u16) {
     if channels >= 2 {
         // Already stereo (or more) — just convert to f32.
         out.extend(samples.iter().map(|&s| s as f32 / 32768.0));
@@ -3158,7 +3436,7 @@ pub(crate) fn upmix_i16_to_f32_stereo(out: &mut Vec<f32>, samples: &[i16], chann
 /// Supports uncompressed PCM (format tag 1) with 8-bit or 16-bit samples,
 /// and IMA ADPCM (format tag 0x11) used by RA2 EVA announcements.
 /// Mono or stereo. This covers all RA2 sound effects and EVA voices.
-pub(crate) fn decode_wav(data: &[u8], filename: &str) -> Option<DecodedAudio> {
+pub fn decode_wav(data: &[u8], filename: &str) -> Option<DecodedAudio> {
     let wav = crate::assets::wav_file::WavFile::parse(data)?;
     let Some(mut cursor) = crate::assets::wav_file::WavPcmCursor::new(&wav) else {
         log::trace!(

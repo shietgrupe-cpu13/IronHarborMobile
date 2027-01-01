@@ -2,25 +2,92 @@
 //! Native House4FC1EE calls the planner before the outcome sound boundary;
 //! both use the same queue, and no client borrow survives advance_frame.
 
-use super::sound_dispatch::dispatch_sim_sound_events;
+use super::deferred_effects::{DeferredClientEffects, DeferredEffect};
+use super::sound_dispatch::dispatch_sim_sound_events_gated;
 use crate::app::input::messages::HudMessage;
 use crate::app::input::planning_mode::PlanningInputState;
+use crate::app::input::state::BandBoxState;
+use crate::app::match_audio::EvaNotificationThrottle;
 use crate::app::presentation::building_anim::SoundPlaybackInputs;
-use crate::app::sidebar_projection::SidebarProjectionState;
+use crate::app::sidebar_projection::SidebarModel;
 use crate::audio::events::{GameSoundEvent, SoundEventQueue};
 use crate::audio::sfx::SfxPlayer;
 use crate::rules::ruleset::RuleSet;
-use crate::sim::selection::SelectionState;
 use crate::sim::world::{
-    FrameClient, LocalPlanningBoundary, NetworkCommandBoundary, NetworkCommandError,
+    ClientWorld, FrameClient, LocalPlanningBoundary, NetworkCommandBoundary, NetworkCommandError,
     OutcomeWaitBoundary, SimSoundEvent, Simulation, SoundBoundary, TacticalRadarBoundary,
 };
 
-#[cfg(all(test, tests_app_match))]
+/// Write the record a deferred tick collected to the client owners on the main
+/// thread, after the tick, in the order the tick asked.
+pub(crate) fn apply_deferred_effects(
+    deferred: DeferredClientEffects,
+    match_state: &mut crate::app::match_runtime::state::MatchState,
+    sfx_player: &mut Option<SfxPlayer>,
+) {
+    let (outcome_wait, recorded) = deferred.into_parts();
+    match_state.scenario_outcome = outcome_wait;
+    for effect in recorded {
+        match effect {
+            DeferredEffect::TacticalRadar(available) => {
+                crate::app::presentation::building_anim::set_local_tactical_radar(
+                    &mut match_state.presentation_mut(),
+                    sfx_player,
+                    available,
+                );
+            }
+            DeferredEffect::PlanningLeft => {
+                let rules = match_state
+                    .sim_runtime
+                    .runtime()
+                    .map(|rt| &rt.resources.rules);
+                // The tick already issued the PLANCOMMIT; without a world
+                // this leaves the mode and queues EndPlanningModeSound only.
+                let (planning, selection_state) = match_state.input.planning_and_selection_mut();
+                let _ = planning.set_active(
+                    false,
+                    None,
+                    rules,
+                    selection_state,
+                    match_state.match_audio.sound_events_mut(),
+                );
+            }
+            DeferredEffect::ProductionRequestCleared(type_id) => match_state
+                .match_presentation
+                .sidebar_mut().projection_mut()
+                .model
+                .clear_production_request(type_id),
+            // Recorded only when the sim emits Ares bounty text, so this runs in every game.
+            DeferredEffect::Bounty(text) => {
+                if let Some(rt) = match_state.sim_runtime.runtime() {
+                    match_state
+                        .match_presentation
+                        .flying_credits_mut()
+                        .admit(rt.simulation.client_world(), &rt.resources.rules, text);
+                }
+            }
+            DeferredEffect::DamageText(notice) => {
+                if let Some(rt) = match_state.sim_runtime.runtime() {
+                    match_state
+                        .match_presentation
+                        .damage_text_mut()
+                        .admit(rt.simulation.client_world(), &rt.resources.rules, notice);
+                }
+            }
+            DeferredEffect::FrameChecksum { frame, checksum } => {
+                if let Some((_, checksums)) = match_state.sim_runtime.tick_parts() {
+                    checksums.record_frame_checksum(frame, checksum);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, tests_app_match_host))]
 #[path = "planning_defeat_tests.rs"]
 mod planning_defeat_tests;
 
-#[cfg(all(test, tests_app_match))]
+#[cfg(all(test, tests_app_match_host))]
 #[path = "outcome_wait_tests.rs"]
 mod outcome_wait_tests;
 
@@ -38,8 +105,8 @@ type TacticalRadarSetter<'a> =
     dyn FnMut(bool, Option<&mut SfxPlayer>, &RuleSet) -> Option<GameSoundEvent> + 'a;
 /// MainTick55DBCD's campaign save, given the strip and the elapsed clock this
 /// boundary also lends to Strip6A8F42's request clear and to scenario pauses.
-type CampaignSave<'a> = dyn FnMut(&Simulation, &mut SidebarProjectionState, &mut super::frame_pacer::ScenarioElapsedClock)
-    + 'a;
+type CampaignSave<'a> =
+    dyn FnMut(&Simulation, &mut SidebarModel, &mut super::frame_pacer::ScenarioElapsedClock) + 'a;
 
 struct ScenarioPauseOwners<'a> {
     clock: &'a mut super::scenario_pause::ScenarioPauseClock,
@@ -59,7 +126,7 @@ pub(crate) struct FrameClientBoundary<'a> {
     output: &'a mut SoundEventQueue,
     admit_radar: &'a mut RadarAdmission<'a>,
     tactical_radar: Option<&'a mut TacticalRadarSetter<'a>>,
-    planning: Option<(&'a mut PlanningInputState, &'a mut SelectionState)>,
+    planning: Option<(&'a mut PlanningInputState, &'a mut BandBoxState)>,
     /// [`super::session::MatchSession::latency_fudge`] as the frame began;
     /// only the frame's lifecycle outputs change it, after the frame.
     latency_fudge: i32,
@@ -74,7 +141,7 @@ pub(crate) struct FrameClientBoundary<'a> {
     scenario_pause: Option<ScenarioPauseOwners<'a>>,
     /// The local production strip, for Strip6A8F42's synchronous request
     /// clear and the campaign save's sidebar order.
-    sidebar: Option<&'a mut SidebarProjectionState>,
+    sidebar: Option<&'a mut SidebarModel>,
     campaign_save: Option<&'a mut CampaignSave<'a>>,
     /// Whether the result's own EVA line is withheld for a commander clip
     /// (`Custom End Game Movie`,
@@ -94,6 +161,12 @@ pub(crate) struct FrameClientBoundary<'a> {
     /// Sounds of the player's own automatic orders this game skips
     /// ([`crate::app::match_audio::QuietSounds`]).
     quiet: Option<&'a mut crate::app::match_audio::QuietSounds>,
+    /// Per-match EVA notification audio throttle and frame presentation clock.
+    eva_gate: Option<(&'a mut EvaNotificationThrottle, u64)>,
+    /// True while a watcher is fast-forwarding with audio muted: skip
+    /// synchronous one-shot sound/radar dispatch mid-tick (the frame tail
+    /// syncs persistent looping handles in order instead).
+    catch_up_muted: bool,
 }
 
 impl<'a> FrameClientBoundary<'a> {
@@ -122,7 +195,16 @@ impl<'a> FrameClientBoundary<'a> {
             defer_verdict_to_clip: false,
             eva_text: None,
             quiet: None,
+            eva_gate: None,
+            catch_up_muted: false,
         }
+    }
+
+    /// Suppress synchronous mid-frame sound/radar dispatch while a watcher
+    /// fast-forwards; the frame tail maintains looping sound handles directly.
+    pub(crate) fn with_catch_up_muted(mut self, muted: bool) -> Self {
+        self.catch_up_muted = muted;
+        self
     }
 
     /// Skip the sounds the player's own automatic orders cause. `None`, as
@@ -143,6 +225,15 @@ impl<'a> FrameClientBoundary<'a> {
         self
     }
 
+    /// Gate EVA notification audio through the per-match compensation throttle.
+    pub(crate) fn with_eva_throttle(
+        mut self,
+        gate: Option<(&'a mut EvaNotificationThrottle, u64)>,
+    ) -> Self {
+        self.eva_gate = gate;
+        self
+    }
+
     /// Hold the result's EVA line for the losing commander's clip. See
     /// [`FrameClientBoundary::defer_verdict_to_clip`].
     pub(crate) fn with_deferred_verdict(mut self, deferred: bool) -> Self {
@@ -155,7 +246,7 @@ impl<'a> FrameClientBoundary<'a> {
         self
     }
 
-    fn consume_queued_audio(&mut self, sim: &Simulation, rules: &RuleSet) {
+    fn consume_queued_audio(&mut self, sim: ClientWorld<'_>, rules: &RuleSet) {
         let events = self.output.drain();
         if let Some((sfx, inputs)) = self.playback.as_mut() {
             inputs.consume(
@@ -171,7 +262,7 @@ impl<'a> FrameClientBoundary<'a> {
     pub(crate) fn with_planning(
         mut self,
         planning: &'a mut PlanningInputState,
-        selection: &'a mut SelectionState,
+        selection: &'a mut BandBoxState,
     ) -> Self {
         self.planning = Some((planning, selection));
         self
@@ -234,7 +325,7 @@ impl<'a> FrameClientBoundary<'a> {
     /// scenario pause's elapsed clock.
     pub(crate) fn with_sidebar(
         mut self,
-        sidebar: &'a mut SidebarProjectionState,
+        sidebar: &'a mut SidebarModel,
         campaign_save: Option<&'a mut CampaignSave<'a>>,
     ) -> Self {
         self.sidebar = Some(sidebar);
@@ -329,7 +420,7 @@ impl FrameClient for FrameClientBoundary<'_> {
         }
     }
 
-    fn production_request_cleared(&mut self, type_id: crate::sim::intern::InternedId) {
+    fn production_request_cleared(&mut self, type_id: crate::sim::production::BuildTypeId) {
         if let Some(sidebar) = self.sidebar.as_deref_mut() {
             sidebar.clear_production_request(type_id);
         }
@@ -452,7 +543,7 @@ impl NetworkCommandBoundary for FrameClientBoundary<'_> {
 impl LocalPlanningBoundary for FrameClientBoundary<'_> {
     fn leave_planning(
         &mut self,
-        sim: &Simulation,
+        sim: ClientWorld<'_>,
         rules: &RuleSet,
     ) -> Option<crate::sim::command::CommandEnvelope> {
         let (planning, selection) = self.planning.as_mut()?;
@@ -467,7 +558,7 @@ impl LocalPlanningBoundary for FrameClientBoundary<'_> {
 }
 
 impl SoundBoundary for FrameClientBoundary<'_> {
-    fn consume(&mut self, sim: &Simulation, rules: &RuleSet, events: &[SimSoundEvent]) {
+    fn consume(&mut self, sim: ClientWorld<'_>, rules: &RuleSet, events: &[SimSoundEvent]) {
         let delivered = self.delivered;
         let pending = events
             .get(delivered..)
@@ -475,11 +566,19 @@ impl SoundBoundary for FrameClientBoundary<'_> {
         if pending.is_empty() {
             return;
         }
+        if self.catch_up_muted {
+            self.delivered = delivered + pending.len();
+            return;
+        }
         let frame = sim.session().tick();
         let defer_verdict_to_clip = self.defer_verdict_to_clip;
         let admit_radar = &mut *self.admit_radar;
         let mut quiet = self.quiet.as_deref_mut();
-        dispatch_sim_sound_events(
+        let eva_gate = self
+            .eva_gate
+            .as_mut()
+            .map(|(throttle, now_ms)| (&mut **throttle, *now_ms));
+        dispatch_sim_sound_events_gated(
             pending.iter().cloned().filter(|event| {
                 // The router says this line after the clip: see
                 // [`FrameClientBoundary::defer_verdict_to_clip`].
@@ -492,6 +591,7 @@ impl SoundBoundary for FrameClientBoundary<'_> {
             &mut |request| admit_radar(request, sim.session().tick(), rules),
             self.output,
             self.eva_text.as_deref_mut(),
+            eva_gate,
         );
         self.consume_queued_audio(sim, rules);
         self.delivered = delivered + pending.len();
@@ -503,7 +603,7 @@ impl SoundBoundary for FrameClientBoundary<'_> {
 
     fn update_looping_sound(
         &mut self,
-        sim: &Simulation,
+        sim: ClientWorld<'_>,
         owner: u64,
         world: crate::sim::anim_class::AnimWorldCoord,
     ) {
@@ -514,7 +614,7 @@ impl SoundBoundary for FrameClientBoundary<'_> {
 }
 
 impl TacticalRadarBoundary for FrameClientBoundary<'_> {
-    fn set_available(&mut self, sim: &Simulation, rules: &RuleSet, available: bool) {
+    fn set_available(&mut self, sim: ClientWorld<'_>, rules: &RuleSet, available: bool) {
         // House508F4F/4FC21B -> Radar656DF0 ->656BE0 is synchronous.
         // Earlier death sounds and637A10's queued EndPlanningModeSound
         // must reach the existing SFX owner before the availability cue.
@@ -539,7 +639,7 @@ impl TacticalRadarBoundary for FrameClientBoundary<'_> {
     }
 }
 
-#[cfg(all(test, tests_app_match))]
+#[cfg(all(test, tests_app_match_host))]
 mod tactical_radar_tests {
     use super::*;
     use crate::sim::world::FrameEffects;
@@ -582,26 +682,32 @@ mod tactical_radar_tests {
             None
         };
         let mut planning = PlanningInputState::default();
-        let mut selection = SelectionState::new();
+        let mut selection = BandBoxState::new();
         let mut sounds = SoundEventQueue::new();
-        planning.set_active(true, Some(&sim), Some(&rules), &mut selection, &mut sounds);
+        planning.set_active(
+            true,
+            Some(sim.client_world()),
+            Some(&rules),
+            &mut selection,
+            &mut sounds,
+        );
         let _ = sounds.drain();
         let mut boundary = FrameClientBoundary::new(None, None, &mut sounds, &mut admit)
             .with_tactical_radar(&mut setter)
             .with_planning(&mut planning, &mut selection);
-        boundary.set_available(&sim, &rules, false);
+        boundary.set_available(sim.client_world(), &rules, false);
         assert_eq!(*observed.borrow(), ["prefix", "setter"]);
         assert_eq!(boundary.delivered(), 1);
 
         //637A10 queues UI audio without a new SimSound fact. A second
         //consume of the same prefix alone would return without draining it.
-        boundary.leave_planning(&sim, &rules);
+        boundary.leave_planning(sim.client_world(), &rules);
         let expected = rules.general.end_planning_mode_sound.as_ref().unwrap();
         assert!(matches!(
             boundary.output.iter().collect::<Vec<_>>().as_slice(),
             [crate::audio::events::GameSoundEvent::UiSound { sound_id }] if sound_id.name_in(&rules) == expected
         ));
-        boundary.set_available(&sim, &rules, true);
+        boundary.set_available(sim.client_world(), &rules, true);
         assert!(boundary.output.is_empty());
         assert_eq!(boundary.delivered(), 1);
         assert_eq!(*observed.borrow(), ["prefix", "setter", "setter"]);
@@ -609,7 +715,7 @@ mod tactical_radar_tests {
     }
 }
 
-#[cfg(all(test, tests_app_match))]
+#[cfg(all(test, tests_app_match_host))]
 mod radar_persistence_tests {
     use super::*;
     use crate::render::radar::{ClientRadarEvents, saved_radar_fixture};
@@ -640,7 +746,7 @@ mod radar_persistence_tests {
             // Action55 flushes this boundary before complete_tick increments
             // the simulation frame, which may already have been presented.
             boundary.consume(
-                &sim,
+                sim.client_world(),
                 &rules,
                 &[SimSoundEvent::RadarEvent {
                     radar: RadarEventRequest::new(RadarEventType::Noncombat, 147, 99),
@@ -661,7 +767,7 @@ mod radar_persistence_tests {
     }
 }
 
-#[cfg(all(test, tests_app_match))]
+#[cfg(all(test, tests_app_match_host))]
 pub(super) mod network_command_tests {
     use super::*;
     use crate::sim::house_state::HouseState;
@@ -747,5 +853,72 @@ pub(super) mod network_command_tests {
                 .resume_after_network_failure(&mut FrameEffects::empty())
                 .is_err()
         );
+    }
+
+    /// The simulation thread's part of a network frame stops at Queue_AI
+    /// with its checksum recorded; the main thread's resumed exchange then
+    /// compares the peer's FRAMEINFO against that checksum.
+    #[test]
+    fn a_handed_off_network_frame_compares_the_checksum_its_logic_recorded() {
+        use crate::app::match_runtime::deferred_effects::{DeferredClientEffects, DeferredEffect};
+        let expected = frame_256_runtime()
+            .advance_frame(&[], 33, TickLane::Ordinary, &mut FrameEffects::empty())
+            .unwrap()
+            .multiplayer_checksum
+            .unwrap()
+            .checksum
+            .unwrap()
+            .value;
+        let mut runtime = frame_256_runtime();
+        let peer = crate::sim::command_queue::FrameInfo {
+            house_id: 0,
+            event_frame: 256,
+            checksum: expected ^ 1,
+            timing_word: 0,
+            delay: 0,
+        };
+        runtime
+            .simulation
+            .admit_native_command_record(peer.encode());
+        let assets = crate::app::process_assets::ProcessAssets::new(
+            crate::assets::asset_manager::MediaArchiveMode::STOCK_DIGITAL,
+            false,
+        );
+        let mut effects = DeferredClientEffects::take(false, None, &assets, &None, false, true);
+
+        let logic = runtime
+            .advance_frame(
+                &[],
+                33,
+                TickLane::Ordinary,
+                &mut FrameEffects::empty().with_network_commands(&mut effects),
+            )
+            .unwrap();
+        assert!(logic.network_waiting);
+        assert!(!logic.tick.frame_committed);
+        assert_eq!(
+            effects.recorded(),
+            [DeferredEffect::FrameChecksum {
+                frame: 256,
+                checksum: expected
+            }]
+        );
+
+        // `apply_deferred_effects` stores the recorded checksum in the host's history.
+        let mut checksums = crate::sim::command_queue::FrameChecksumState::default();
+        checksums.record_frame_checksum(0, 0);
+        checksums.record_frame_checksum(256, expected);
+        let mut sounds = SoundEventQueue::new();
+        let mut radar = |_, _, _: &RuleSet| false;
+        let mut boundary = FrameClientBoundary::new(None, Some("Human"), &mut sounds, &mut radar)
+            .with_frame_checksums(&mut checksums);
+        let rest = runtime
+            .resume_network_wait(&mut FrameEffects::for_client(&mut boundary))
+            .unwrap();
+        let failure = rest
+            .network_failure
+            .expect("the peer's FRAMEINFO differs from this frame's checksum");
+        assert_eq!(failure.local_checksum, expected);
+        assert_eq!(failure.remote_checksum, expected ^ 1);
     }
 }

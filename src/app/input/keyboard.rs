@@ -1,214 +1,295 @@
-//! Shared A3 lifecycle/input. Original5FBEF0/5FB320 and command assignment5FBB38.
+//! Shared Keyboard Options dialog lifecycle, key capture, and input (`Layer::Menus`).
+//!
+//! Operates on disjoint platform, renderer, input, presentation, menu, and
+//! `KeyboardState` borrows and returns plain close/parent-rebuild requests for
+//! the host shell to execute.
+
+use crate::app::PlatformState;
+use crate::app::config::Config;
+use crate::app::frontend::shell_layout::ShellLayout;
 use crate::app::input::hotkeys::{self, BindingAssignmentError, catalog::registered_commands};
+use crate::app::input::in_game_shell_layout::{self, InGameShellSurface};
+use crate::app::input::menus_state::MatchMenusState;
+use crate::app::input::state::MatchInputState;
 #[cfg(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
     target_os = "android"
 ))]
 use crate::app::keyboard_shim::KeyEventExtModifierSupplement;
-use crate::app::{App, AppState};
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::state::MatchPresentationState;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::state::PlatformWindow;
+use crate::app::strings::Strings;
+use crate::app::ui_modules::UiModules;
+use crate::app::ui_sound::UiSounds;
+use crate::rules::ruleset::RuleSet;
+use crate::ui::game_screen::GameScreen;
 use crate::ui::shell::keyboard::*;
 use crate::ui::shell::page::PageEvent;
 use crate::util::time::Instant;
 use vera20k_gui::{Prop, Value};
-use winit::event::{ElementState, KeyEvent, MouseButton};
-use winit::keyboard::{Key, KeyCode, KeyLocation, NamedKey};
+use winit::event::{KeyEvent, MouseButton};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 #[cfg(not(any(
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
     target_os = "android"
 )))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
-/// A keyboard edge after the front-end/dialog admission gates. Both a window
-/// event and a literal-key production capture enter this same binding owner.
-pub(crate) struct InGameKeyEdge<'a> {
-    pub physical: KeyCode,
-    pub logical: &'a Key,
-    pub unmodified: &'a Key,
-    pub location: KeyLocation,
-    pub state: ElementState,
-    pub repeat: bool,
-    /// The characters the press types (WM_CHAR), for the chat edit.
-    pub text: Option<&'a str>,
+pub use hotkeys::key_name;
+
+/// One input of the open page.
+#[derive(Debug, Clone, Copy)]
+pub enum KeyboardInput<'a> {
+    /// A controller page requested the same transition as Keyboard Options.
+    #[cfg(target_os = "horizon")]
+    ControllerClose(KeyboardCloseRequest),
+    Key(&'a KeyEvent),
+    Move,
+    Button(MouseButton, bool),
+    /// Wheel lines.
+    Wheel(f32),
+    /// Android's BACK, which is the page's Cancel.
+    Cancel,
 }
 
-pub(crate) fn in_game_key_edge(
-    state: &mut AppState,
-    edge: InGameKeyEdge<'_>,
-    paused_at_event: bool,
-) {
-    // Releases must clear custom scroll state even when chat or a pause owns
-    // the key. Forget its old direction before resolving a new press as well.
-    if state
-        .match_state
-        .input
-        .camera_scroll_keys
-        .release(edge.physical)
-    {
-        state.match_state.input.keys_held.remove(&edge.physical);
-    }
-    // The Formation Line key comes up whoever owns the edge, as above; so
-    // does the ferry's waypoint key.
-    if !edge.state.is_pressed() {
-        crate::app::input::ferry::via_key_edge(state, edge.physical, false);
-        state
-            .match_state
-            .input
-            .formation_line
-            .release_key(edge.physical);
-    }
-    // Native chat owns its edit keys before game-local chords or hotkeys.
-    if crate::app::input::chat::key_edge(state, &edge) {
-        if !edge.state.is_pressed() {
-            state.match_state.input.keys_held.remove(&edge.physical);
-            if let Some(scroll_key) = hotkeys::physical_scroll_key(edge.physical) {
-                state.match_state.input.keys_held.remove(&scroll_key);
-            }
-        }
-        return;
-    }
-    // Shared pause keeps network chat usable without admitting gameplay keys.
-    // Local modal/capture filtering has already happened in the window owner.
-    if !hotkeys::input_admitted_while_paused(paused_at_event, edge.logical) {
-        return;
-    }
-    let is_escape = matches!(edge.logical, Key::Named(NamedKey::Escape));
-    let locked = crate::app::input::campaign_input::is_locked(state);
-    let binding_key = hotkeys::binding_logical_key(edge.logical, edge.unmodified, edge.location);
-    let mut resolution = state.match_state.input.hotkey_bindings.resolve_event(
-        binding_key,
-        edge.location,
-        state.match_state.input.hotkey_modifiers,
-    );
-    // EncodeAndEnqueue54F200 admits Escape while A8ED9C is set and refuses
-    // other buffered keys. ProcessCommand55DF80 then falls back to Options
-    // for the Escape base key even if its ordinary binding cannot execute.
-    if locked && is_escape {
-        resolution = hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::Options);
-    }
-    // VERA ferry: while its drop click is armed, the Planning Mode key marks
-    // the clicks that add waypoints and does not open Planning Mode.
-    if state.match_state.input.ferry.armed()
-        && !locked
-        && !paused_at_event
-        && resolution == hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::PlanningMode)
-    {
-        if edge.state.is_pressed() {
-            crate::app::input::ferry::via_key_edge(state, edge.physical, true);
-        }
-        return;
-    }
-    let owned_planning_release =
-        !edge.state.is_pressed() && state.match_state.input.planning.owns_key(edge.physical);
-    if owned_planning_release || !locked || is_escape {
-        let planning_consumed = crate::app::input::planning_mode::key_edge(
-            state,
-            resolution,
-            edge.physical,
-            edge.state,
-            edge.repeat,
-        );
-        let consumed = planning_consumed
-            || crate::app::input::dispatch::handle_type_select_key_edge(
-                state,
-                resolution,
-                edge.physical,
-                edge.state,
-                edge.repeat,
-            );
-        // VERA formation line: its key is held, not run.
-        if edge.state.is_pressed()
-            && !consumed
-            && !locked
-            && !paused_at_event
-            && resolution
-                == hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::FormationLine)
-        {
-            state
-                .match_state
-                .input
-                .formation_line
-                .press_key(edge.physical);
-        }
-        if edge.state.is_pressed() && !edge.repeat && !consumed {
-            crate::app::input::dispatch::handle_hotkey_pressed(state, resolution, edge.physical);
-        }
-    }
-    // Paused capture changes no held-key state, even on the closing Escape.
-    if paused_at_event {
-        return;
-    }
-    if edge.state.is_pressed() {
-        if let Some(scroll_key) = hotkeys::camera_command_key(resolution)
-            && !locked
-        {
-            state
-                .match_state
-                .input
-                .camera_scroll_keys
-                .press(edge.physical, scroll_key);
-            state.match_state.input.keys_held.insert(edge.physical);
-        } else if let Some(scroll_key) = hotkeys::fallback_scroll_key(resolution)
-            && !locked
-        {
-            state.match_state.input.keys_held.insert(scroll_key);
-        } else if hotkeys::physical_scroll_key(edge.physical).is_none() {
-            state.match_state.input.keys_held.insert(edge.physical);
-        }
-    } else {
-        // Release clears an admitted scroll flag even after a binding/NumLock change.
-        state.match_state.input.keys_held.remove(&edge.physical);
-        if let Some(scroll_key) = hotkeys::fallback_scroll_key(resolution)
-            .or_else(|| hotkeys::physical_scroll_key(edge.physical))
-        {
-            state.match_state.input.keys_held.remove(&scroll_key);
-        }
-    }
+/// What the host does after one [`KeyboardInput`]: draw, play the cues, then
+/// close the page.
+#[derive(Debug, Default)]
+pub struct KeyboardOutput {
+    pub redraw: bool,
+    pub sounds: UiSounds,
+    pub close: Option<KeyboardCloseRequest>,
 }
 
-pub(crate) fn layout(state: &AppState) -> Option<KeyboardLayout> {
-    layout_and_pointer(state).map(|(layout, _)| layout)
+/// Where the open page draws and the pointer on it, in the same pixels: the
+/// active-game shell's in game, or the window's on the front end.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyboardSurface {
+    layout: KeyboardLayout,
+    pointer: (i32, i32),
 }
 
-/// [`layout`] and the pointer in its pixels: the active-game shell's in game,
-/// the window's on the front end.
-fn layout_and_pointer(state: &AppState) -> Option<(KeyboardLayout, (i32, i32))> {
-    let dialog = state.frontend.keyboard_dialog.as_ref()?;
-    let (width, height, shell, pointer) = if dialog.parent == KeyboardParent::GameControls {
-        let shell =
-            crate::app::frontend::skirmish_shell_render::current_in_game_shell_layout(state)?;
-        (
-            shell.width,
-            shell.height,
-            Some((shell.layout, shell.button_size)),
-            crate::app::frontend::skirmish_shell_render::in_game_shell_cursor(state),
-        )
-    } else {
-        let (x, y) = state.cursor_position();
-        (
-            state.render_width() as i32,
-            state.render_height() as i32,
+/// The surface of the page `parent` opened; `in_game` is the active-game
+/// shell, which the page needs over a running game.
+pub fn surface(
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    parent: KeyboardParent,
+    in_game: Option<InGameShellSurface>,
+    input: &MatchInputState,
+) -> Option<KeyboardSurface> {
+    let (width, height, shell, pointer) = match parent {
+        KeyboardParent::GameControls => {
+            let InGameShellSurface { shell, pointer } = in_game?;
+            let art = (shell.layout, shell.button_size);
+            (shell.width, shell.height, Some(art), pointer)
+        }
+        KeyboardParent::Launcher => (
+            renderer.render_width(screen) as i32,
+            renderer.render_height(screen) as i32,
             None,
-            (x.round() as i32, y.round() as i32),
-        )
+            input.cursor_px(),
+        ),
     };
-    Some((
-        crate::app::frontend::shell_layout::keyboard_layout(state, width, height, shell),
-        pointer,
-    ))
+    let layout = crate::app::frontend::shell_layout::keyboard_layout(
+        &renderer.gpu,
+        width,
+        height,
+        shell,
+        shell_layout.wide(),
+    );
+    Some(KeyboardSurface { layout, pointer })
 }
-/// A command's name, category or description. VERA's own (`VERA:`) come from
-/// its language files; the game's from the CSF, else the key itself.
-fn localized(state: &AppState, key: &str, parameter: Option<u8>) -> String {
-    let text = if key.starts_with("VERA:") {
-        crate::i18n::tr(key)
-    } else {
-        state
-            .process_assets
-            .csf
-            .as_ref()
-            .and_then(|csf| csf.get(key))
-            .unwrap_or(key)
-            .to_owned()
+
+/// Resolve the open Keyboard Options dialog's layout.
+pub fn layout(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    dialog: Option<&KeyboardState>,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    rules: Option<&RuleSet>,
+    settings: &RetailOptionsProfile,
+) -> Option<KeyboardLayout> {
+    layout_and_pointer(
+        platform,
+        renderer,
+        screen,
+        shell_layout,
+        dialog,
+        sim_runtime,
+        input,
+        presentation,
+        menus,
+        rules,
+        settings,
+    )
+    .map(|(layout, _)| layout)
+}
+
+/// [`layout`] and the pointer in its pixel space: the active-game shell's in
+/// game, or the window's on the front end.
+pub(super) fn layout_and_pointer(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    dialog: Option<&KeyboardState>,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    rules: Option<&RuleSet>,
+    settings: &RetailOptionsProfile,
+) -> Option<(KeyboardLayout, (i32, i32))> {
+    let parent = dialog?.parent;
+    let in_game = match parent {
+        KeyboardParent::GameControls => in_game_shell_layout::current_surface(
+            platform,
+            renderer,
+            screen,
+            sim_runtime,
+            input,
+            presentation,
+            menus,
+            rules,
+            settings,
+        ),
+        KeyboardParent::Launcher => None,
+    };
+    surface(renderer, screen, shell_layout, parent, in_game, input)
+        .map(|surface| (surface.layout, surface.pointer))
+}
+
+/// Synchronize Keyboard Options nodes before painting.
+pub fn sync(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    dialog: &mut Option<KeyboardState>,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    rules: Option<&RuleSet>,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
+) -> Option<KeyboardLayout> {
+    let layout = layout(
+        platform,
+        renderer,
+        screen,
+        shell_layout,
+        dialog.as_ref(),
+        sim_runtime,
+        input,
+        presentation,
+        menus,
+        rules,
+        settings,
+    )?;
+    let dialog_ref = dialog.as_ref()?;
+    let catalog = registered_commands();
+    let bindings = input.hotkey_bindings();
+    let selected = dialog_ref
+        .selected()
+        .and_then(|row| dialog_ref.rows.get(row).copied());
+    let shortcut = selected
+        .and_then(|row| catalog.get(dialog_ref.commands[row].command_index))
+        .map(|metadata| {
+            bindings
+                .first_key(metadata.command)
+                .map(key_name)
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let owner = shortcut_owner(bindings, &dialog_ref.commands, dialog_ref.captured)
+        .filter(|_| dialog_ref.current_owner_visible)
+        .and_then(|owner| catalog.iter().find(|meta| meta.command == owner))
+        .map(|meta| {
+            let name = localized(strings, meta.name_key, meta.parameter);
+            if name.starts_with("MISSING:") || name == meta.name_key {
+                meta.ini_name.to_owned()
+            } else {
+                name
+            }
+        });
+    let capture = key_name(dialog_ref.captured);
+    let error = dialog_ref.error.map(|key| strings.label(key, key));
+    let dialog_mut = dialog.as_mut()?;
+    let rows = Value::Rect(layout.category_rows(dialog_mut.categories.len()));
+    dialog_mut.ui.set_scale(layout.scale);
+    let KeyboardState {
+        ui,
+        commands,
+        categories,
+        category,
+        title,
+        ..
+    } = dialog_mut;
+    super::dialog_page::sync_dialog(
+        ui,
+        KEYBOARD_PAGE.dialog,
+        || vera20k_gui::NodeSpec::new(vera20k_gui::NodeKind::Dialog),
+        |id| layout.rect(id),
+        |gui, root| {
+            use crate::ui::shell::page::{set, set_text};
+            let heading = crate::ui::shell::in_game_shell::TITLE;
+            set_text(gui, root, heading, Prop::Text, title.text());
+            let face = KeyboardControl::Category.id();
+            set(gui, root, face, Prop::PopupRect, rows);
+            let name = categories.get(*category).map_or("", String::as_str);
+            set_text(gui, root, face, Prop::Text, name);
+            let description = selected.map_or("", |row| commands[row].description.as_str());
+            set_text(gui, root, DESCRIPTION_TEXT, Prop::Text, description);
+            let id = KeyboardControl::CurrentShortcut.id();
+            set_text(gui, root, id, Prop::Text, &shortcut);
+            let name = owner.as_deref().unwrap_or("");
+            set_text(
+                gui,
+                root,
+                KeyboardControl::CurrentOwner.id(),
+                Prop::Text,
+                name,
+            );
+            set_text(gui, root, CAPTURE_TEXT, Prop::Text, &capture);
+            let error = error.as_deref().unwrap_or("");
+            set_text(gui, root, KeyboardControl::Error.id(), Prop::Text, error);
+        },
+    );
+    Some(layout)
+}
+
+pub(super) fn localized(strings: &Strings, key: &str, parameter: Option<u8>) -> String {
+    // Extension commands can be available without the matching string table.
+    // Keep an installed or mod-supplied command name whenever one exists.
+    let fallback = match key {
+        "TXT_TOGGLE_POWER" => Some("VERA:TogglePower"),
+        "TXT_TOGGLE_POWER_DESC" => Some("VERA:TogglePowerDesc"),
+        "TXT_FPS_COUNTER" => Some("VERA:AresFpsCounter"),
+        "TXT_FPS_COUNTER_DESC" => Some("VERA:AresFpsCounterDesc"),
+        "TXT_DEVELOPMENT" => Some(hotkeys::catalog::VERA_CATEGORY_KEY),
+        "TXT_FIRE_TACTICAL_SW_XX" => Some("VERA:SidebarSlot"),
+        "TXT_FIRE_TACTICAL_SW_XX_DESC" => Some("VERA:SidebarSlotDesc"),
+        "TXT_TOGGLE_SW_SIDEBAR" => Some("VERA:ToggleLeftSidebar"),
+        "TXT_TOGGLE_SW_SIDEBAR_DESC" => Some("VERA:ToggleLeftSidebarDesc"),
+        _ => None,
+    };
+    let text = match fallback {
+        Some(vera) if strings.table().and_then(|csf| csf.get(key)).is_none() => {
+            crate::i18n::tr(vera)
+        }
+        _ => strings.label(key, key),
     };
     match parameter {
         Some(value) => text
@@ -238,217 +319,372 @@ pub(crate) fn open(state: &mut AppState, parent: KeyboardParent) {
         .enumerate()
         .filter(|(_, metadata)| ares || !hotkeys::catalog::is_ares_command(metadata.command))
         .filter(|(_, metadata)| {
-            #[cfg(feature = "phobos")]
-            {
-                sw_sidebar_globals.is_none_or(|globals| match metadata.command {
-                    hotkeys::HotkeyCommand::FireTacticalSw(_) => globals.keys_enabled,
-                    hotkeys::HotkeyCommand::ToggleSwSidebar => globals.toggle_key_enabled,
-                    _ => true,
-                })
-            }
-            #[cfg(not(feature = "phobos"))]
-            {
-                let _ = metadata;
-                true
+            ares || !hotkeys::catalog::is_ares_command(metadata.command)
+                || (offline_power && metadata.command == hotkeys::HotkeyCommand::TogglePower)
+        })
+        .filter(|(_, metadata)| {
+            use hotkeys::HotkeyCommand::{FireTacticalSw, ToggleSwSidebar};
+            match metadata.command {
+                FireTacticalSw(_) => sw_sidebar_globals.is_some_and(|globals| globals.keys_enabled),
+                ToggleSwSidebar => {
+                    sw_sidebar_globals.is_some_and(|globals| globals.toggle_key_enabled)
+                }
+                _ => true,
             }
         })
         .map(|(index, metadata)| KeyboardCommandRow {
             command_index: index,
-            name: localized(state, metadata.name_key, metadata.parameter),
-            category: localized(state, metadata.category_key, None),
-            description: localized(state, metadata.description_key, metadata.parameter),
+            name: localized(strings, metadata.name_key, metadata.parameter),
+            category: localized(strings, metadata.category_key, None),
+            description: localized(strings, metadata.description_key, metadata.parameter),
         })
-        .collect();
-    state.frontend.keyboard_dialog = Some(KeyboardState::new(
+        .collect()
+}
+
+/// Populate and install a fresh Keyboard Options dialog state for `parent`.
+/// When opening from `KeyboardParent::GameControls`, the host shell must enter
+/// `InGameMenuState::Keyboard` first.
+pub fn install(
+    window: &PlatformWindow,
+    dialog: &mut Option<KeyboardState>,
+    rules: Option<&RuleSet>,
+    strings: &Strings,
+    parent: KeyboardParent,
+    controller: bool,
+) {
+    let commands = command_rows_for(rules, strings, controller);
+    *dialog = Some(KeyboardState::new(
         parent,
         commands,
-        vec![localized(state, hotkeys::catalog::VERA_CATEGORY_KEY, None)],
+        vec![localized(
+            strings,
+            hotkeys::catalog::VERA_CATEGORY_KEY,
+            None,
+        )],
     ));
-    state.platform.window.request_redraw();
+    refresh_title(dialog, strings);
+    window.request_redraw();
 }
-fn reload(state: &mut AppState, reset: bool) {
-    let Some(config) = state.platform.game_config.as_ref() else {
+
+/// Resolve the open page's heading into its static after opening or language changes.
+pub fn refresh_title(dialog: &mut Option<KeyboardState>, strings: &Strings) {
+    let text = strings.label(KEYBOARD_PAGE.title_key, "Keyboard Options");
+    if let Some(dialog) = dialog.as_mut() {
+        dialog.title.set_text(&text, Instant::now());
+    }
+}
+
+fn reload(
+    config: &Config,
+    input: &mut MatchInputState,
+    ui_modules: &mut Option<UiModules>,
+    process_assets: &ProcessAssets,
+    reset: bool,
+) {
+    let Some(config) = config.game_config() else {
         return;
     };
-    let archive = state
-        .process_assets
+    let archive = process_assets
         .manager()
         .and_then(|a| a.get_archive_ref("KEYBOARDMD.INI"));
-    state.match_state.input.hotkey_bindings = if reset {
+    *input.hotkey_bindings_mut() = if reset {
         crate::app::persistence::keyboard::reset(config.paths.settings_dir(), archive)
     } else {
         crate::app::persistence::keyboard::reload(config.paths.settings_dir(), archive)
     };
+    crate::app::ui_modules::rebind_game_keys(ui_modules, input);
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeyboardExit {
+pub enum KeyboardExit {
     Back,
     Cancel,
     PumpTerminated,
+    #[cfg(target_os = "horizon")]
+    ControllerBack,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BindingExit {
     Save,
     Reload,
     Retain,
 }
+
 impl KeyboardExit {
     fn binding_action(self) -> BindingExit {
         match self {
             Self::Back => BindingExit::Save,
             Self::Cancel => BindingExit::Reload,
             Self::PumpTerminated => BindingExit::Retain,
+            #[cfg(target_os = "horizon")]
+            Self::ControllerBack => BindingExit::Retain,
         }
     }
+
     fn recreate_parent(self, parent: KeyboardParent) -> bool {
         self != Self::PumpTerminated || parent == KeyboardParent::Launcher
     }
 }
-/// Preserve the app's existing OS-close-to-terminal convention for a suspended
-/// D5 parent. Original5FBF37's pump terminal destroys A3 without binding IO;
-/// result2 does not imply that IDCANCEL5FB6D4 executed. Native WM_CLOSE
-/// equivalence is not asserted by this adapter.
-pub(crate) fn prepare_terminal_exit(state: &mut AppState) {
-    close(state, KeyboardExit::PumpTerminated);
+
+/// Close transition requested by the Keyboard Options dialog for the host shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardCloseRequest {
+    /// Slide the front-end dialog out before committing `KeyboardExit`.
+    SlideOutLauncher(KeyboardExit),
+    /// Commit `KeyboardExit` immediately (in-game menu or terminal teardown).
+    CommitImmediate(KeyboardExit),
 }
-/// Back or Cancel. The front-end page slides out first (`0x005FBEF0`
-/// tears A3 down through `0x00622720`); the in-game page closes at once.
-fn close(state: &mut AppState, exit: KeyboardExit) {
-    let launcher = state
-        .frontend
-        .keyboard_dialog
-        .as_ref()
-        .is_some_and(|dialog| dialog.parent == KeyboardParent::Launcher);
+
+/// Decide whether closing `dialog` with `exit` slides out the front-end page
+/// or commits immediately.
+pub fn plan_close(dialog: Option<&KeyboardState>, exit: KeyboardExit) -> KeyboardCloseRequest {
+    let launcher = dialog.is_some_and(|dialog| dialog.parent == KeyboardParent::Launcher);
     if launcher && exit != KeyboardExit::PumpTerminated {
-        App::leave_shell_dialog(
-            state,
-            crate::app::frontend::shell_transition::ShellSlideKind::Keyboard,
-            move |state| crate::app::input::keyboard::commit_close(state, exit),
-        );
+        KeyboardCloseRequest::SlideOutLauncher(exit)
     } else {
-        commit_close(state, exit);
+        KeyboardCloseRequest::CommitImmediate(exit)
     }
 }
 
-/// A3 is gone: save or reload the bindings and rebuild the parent.
-pub(crate) fn commit_close(state: &mut AppState, exit: KeyboardExit) {
-    let Some(dialog) = state.frontend.keyboard_dialog.take() else {
-        return;
-    };
+/// Finalize closing the Keyboard Options dialog: save or reload bindings,
+/// rebind UI module hotkeys, and return which parent menu (if any) the host
+/// should rebuild.
+pub fn commit_close(
+    window: &PlatformWindow,
+    config: &Config,
+    dialog: &mut Option<KeyboardState>,
+    input: &mut MatchInputState,
+    ui_modules: &mut Option<UiModules>,
+    process_assets: &ProcessAssets,
+    exit: KeyboardExit,
+) -> Option<KeyboardParent> {
+    let dialog = dialog.take()?;
     if exit.binding_action() == BindingExit::Save {
-        if let Some(config) = state.platform.game_config.as_ref()
+        if let Some(config) = config.game_config()
             && let Err(error) = crate::app::persistence::keyboard::save(
                 config.paths.settings_dir(),
-                &state.match_state.input.hotkey_bindings,
+                input.hotkey_bindings(),
             )
         {
             log::warn!("Could not save VERA.INI keyboard settings: {error}");
         }
     } else if exit.binding_action() == BindingExit::Reload {
-        // IDCANCEL5FB6D4 reloads CURRENT disk, including a preceding Reset All.
-        reload(state, false);
+        reload(config, input, ui_modules, process_assets, false);
     }
     if !exit.recreate_parent(dialog.parent) {
-        return;
+        return None;
     }
-    match dialog.parent {
-        KeyboardParent::Launcher => App::open_launcher_options_dialog(state),
-        // State_Machine 0x0048CA0D writes state 5 after A3 returns, where
-        // gamemd recreates BBB. VERA's Game Controls is the in-game menu's
-        // page, so the menu is what comes back.
-        KeyboardParent::GameControls => {
-            App::enter_in_game_menu_state(state, crate::ui::pause_menu::InGameMenuState::Menu)
-        }
-    }
-    state.platform.window.request_redraw();
+    window.request_redraw();
+    Some(dialog.parent)
 }
-fn activate(state: &mut AppState, id: KeyboardButton) {
+
+/// Dormant controller keys do not claim a shortcut in the editor. Keep them
+/// in the profile until the player deliberately reassigns that exact key.
+fn shortcut_owner(
+    bindings: &hotkeys::HotkeyBindings,
+    rows: &[KeyboardCommandRow],
+    key: u16,
+) -> Option<hotkeys::HotkeyCommand> {
+    let owner = bindings.command_at(key)?;
+    let catalog = registered_commands();
+    (!hotkeys::is_controller_command(owner)
+        || rows.iter().any(|row| catalog[row.command_index].command == owner))
+        .then_some(owner)
+}
+
+/// Other hidden commands keep their shortcuts until their feature is enabled
+/// or the player explicitly resets the keyboard.
+pub fn assign_key(
+    bindings: &mut hotkeys::HotkeyBindings,
+    rows: &[KeyboardCommandRow],
+    command: hotkeys::HotkeyCommand,
+    key: u16,
+) -> Result<(), BindingAssignmentError> {
+    let catalog = registered_commands();
+    if let Some(owner) = shortcut_owner(bindings, rows, key)
+        && owner != command
+        && !rows
+            .iter()
+            .any(|row| catalog[row.command_index].command == owner)
+    {
+        return Err(BindingAssignmentError::CannotRemap);
+    }
+    bindings.assign(command, key)
+}
+
+fn activate(
+    config: &Config,
+    dialog: &mut Option<KeyboardState>,
+    input: &mut MatchInputState,
+    ui_modules: &mut Option<UiModules>,
+    process_assets: &ProcessAssets,
+    id: KeyboardButton,
+) -> Option<KeyboardCloseRequest> {
     match id {
-        KeyboardButton::Back => close(state, KeyboardExit::Back),
+        KeyboardButton::Back => Some(plan_close(dialog.as_ref(), KeyboardExit::Back)),
         KeyboardButton::ResetAll => {
-            reload(state, true);
-            if let Some(dialog) = state.frontend.keyboard_dialog.as_mut() {
+            reload(config, input, ui_modules, process_assets, true);
+            if let Some(dialog) = dialog.as_mut() {
                 dialog.reset_categories();
             }
+            None
         }
         KeyboardButton::Assign => {
-            let Some(dialog) = state.frontend.keyboard_dialog.as_mut() else {
-                return;
+            let Some(dialog) = dialog.as_mut() else {
+                return None;
             };
             let Some(command) = dialog
                 .selected_command()
                 .map(|r| registered_commands()[r.command_index].command)
             else {
-                return;
+                return None;
             };
-            let result = state
-                .match_state
-                .input
-                .hotkey_bindings
-                .assign(command, dialog.captured);
+            let result = assign_key(
+                input.hotkey_bindings_mut(),
+                &dialog.commands,
+                command,
+                dialog.captured,
+            );
             dialog.error = result.err().map(|error| match error {
                 BindingAssignmentError::CannotMap => "Error:CannotMap",
                 BindingAssignmentError::CannotRemap => "Error:CannotRemap",
             });
-            // Parent466→465 refreshes current shortcut and clears the capture.
             dialog.captured = 0;
             dialog.current_owner_visible = false;
+            crate::app::ui_modules::rebind_game_keys(ui_modules, input);
+            None
         }
     }
 }
-/// A3's control events, after their cues: a button's action, a command
-/// row's selection, a category pick.
-fn apply(state: &mut AppState, events: Vec<PageEvent>) {
-    for event in super::dialog_page::play_cues(state, events) {
+
+fn apply(
+    config: &Config,
+    dialog: &mut Option<KeyboardState>,
+    input: &mut MatchInputState,
+    ui_modules: &mut Option<UiModules>,
+    process_assets: &ProcessAssets,
+    events: Vec<PageEvent>,
+) -> (UiSounds, Option<KeyboardCloseRequest>) {
+    let mut sounds = UiSounds::default();
+    let events = super::dialog_page::take_cues(&mut sounds, events);
+    let mut close = None;
+    for event in events {
         match event {
-            PageEvent::Activated(CANCEL) => close(state, KeyboardExit::Cancel),
+            PageEvent::Activated(CANCEL) => {
+                close = Some(plan_close(dialog.as_ref(), KeyboardExit::Cancel));
+            }
             PageEvent::Activated(id) => {
-                if let Some(KeyboardControl::Button(button)) = KeyboardControl::from_id(id) {
-                    activate(state, button);
+                if let Some(KeyboardControl::Button(button)) = KeyboardControl::from_id(id)
+                    && let Some(req) =
+                        activate(config, dialog, input, ui_modules, process_assets, button)
+                {
+                    close = Some(req);
                 }
             }
             PageEvent::Selected(_, row) => {
-                if let Some(dialog) = state.frontend.keyboard_dialog.as_mut() {
+                if let Some(dialog) = dialog.as_mut() {
                     dialog.select_command(row as usize);
                 }
             }
             PageEvent::Picked(_, row) => {
-                if let Some(dialog) = state.frontend.keyboard_dialog.as_mut() {
+                if let Some(dialog) = dialog.as_mut() {
                     dialog.select_category(row.max(0) as usize);
                 }
             }
             _ => {}
         }
     }
+    (sounds, close)
 }
 
-/// Poll the captured list gesture and return its next event-loop wake deadline.
-pub(crate) fn poll_scroll_repeat(state: &mut AppState) -> Option<Instant> {
-    let dialog = state.frontend.keyboard_dialog.as_mut()?;
-    let window = &state.platform.window;
+/// Poll the captured list scroll-repeat gesture and return its next wake deadline.
+pub fn poll_scroll_repeat(
+    window: &PlatformWindow,
+    dialog: &mut Option<KeyboardState>,
+) -> Option<Instant> {
+    let dialog = dialog.as_mut()?;
     dialog.ui.poll_then(|| window.request_redraw())
 }
 
-/// One pointer message on A3 (`down`: `None` moves). The category combo
-/// opens on a press anywhere on its face; its open list takes every press,
-/// and closes on it. A press on the face or the capture field moves the
-/// focus there. Back, Assign and Reset All are owner-draw
-/// (GUIMainButtonSound, 0x0061376B); a command row press plays the generic
-/// click.
-fn pointer(state: &mut AppState, down: Option<bool>) {
-    let Some((layout, (x, y))) = layout_and_pointer(state) else {
-        return;
+/// Run one input on the open page: `surface` is where it draws, and
+/// `modifiers` the keys a captured shortcut is held with.
+pub fn input(
+    config: &Config,
+    dialog: &mut Option<KeyboardState>,
+    match_input: &mut MatchInputState,
+    ui_modules: &mut Option<UiModules>,
+    process_assets: &ProcessAssets,
+    surface: Option<KeyboardSurface>,
+    modifiers: ModifiersState,
+    input: KeyboardInput<'_>,
+) -> KeyboardOutput {
+    let Some(page) = dialog.as_mut() else {
+        return KeyboardOutput::default();
     };
-    state.platform.window.request_redraw();
-    let Some(dialog) = state.frontend.keyboard_dialog.as_mut() else {
-        return;
+    let mut redraw = false;
+    let mut typed = None;
+    let events = match (input, surface) {
+        #[cfg(target_os = "horizon")]
+        (KeyboardInput::ControllerClose(close), _) => {
+            return KeyboardOutput {
+                close: Some(close),
+                ..Default::default()
+            };
+        }
+        (KeyboardInput::Key(event), _) => {
+            let (events, taken) = key_events(page, event);
+            typed = (!taken).then_some(event);
+            events
+        }
+        (KeyboardInput::Move, Some(surface)) => {
+            redraw = true;
+            pointer_events(page, surface, None)
+        }
+        (KeyboardInput::Button(MouseButton::Left, pressed), Some(surface)) => {
+            redraw = true;
+            pointer_events(page, surface, Some(pressed))
+        }
+        (KeyboardInput::Wheel(lines), Some(surface)) => wheel_events(page, surface, lines),
+        (KeyboardInput::Cancel, _) => vec![PageEvent::Activated(CANCEL)],
+        (KeyboardInput::Move | KeyboardInput::Button(..) | KeyboardInput::Wheel(_), _) => {
+            return KeyboardOutput::default();
+        }
     };
-    let rows = Value::Rect(layout.category_rows(dialog.categories.len()));
-    dialog.ui.set_scale(layout.scale);
-    let events = super::dialog_page::route(
-        &mut dialog.ui,
+    let (sounds, close) = apply(
+        config,
+        dialog,
+        match_input,
+        ui_modules,
+        process_assets,
+        events,
+    );
+    if close.is_none()
+        && let Some(event) = typed
+        && let Some(page) = dialog.as_mut()
+    {
+        capture_shortcut(page, modifiers, event);
+    }
+    KeyboardOutput {
+        redraw,
+        sounds,
+        close,
+    }
+}
+
+fn pointer_events(
+    page: &mut KeyboardState,
+    KeyboardSurface {
+        layout,
+        pointer: (x, y),
+    }: KeyboardSurface,
+    down: Option<bool>,
+) -> Vec<PageEvent> {
+    let rows = Value::Rect(layout.category_rows(page.categories.len()));
+    page.ui.set_scale(layout.scale);
+    super::dialog_page::route(
+        &mut page.ui,
         KEYBOARD_PAGE.dialog,
-        // KeyboardState::new built A3's controls.
         || vera20k_gui::NodeSpec::new(vera20k_gui::NodeKind::Dialog),
         |id| layout.rect(id),
         |gui, root| {
@@ -456,75 +692,59 @@ fn pointer(state: &mut AppState, down: Option<bool>) {
             crate::ui::shell::page::set(gui, root, category, Prop::PopupRect, rows)
         },
         super::dialog_page::event_at(x, y, down),
-    );
-    apply(state, events);
+    )
 }
 
-pub(crate) fn cursor_moved(state: &mut AppState) {
-    pointer(state, None);
-}
-
-pub(crate) fn mouse(state: &mut AppState, button: MouseButton, pressed: bool) {
-    if button == MouseButton::Left {
-        pointer(state, Some(pressed));
-    }
-}
-
-pub(crate) fn wheel(state: &mut AppState, lines: f32) {
-    let Some(layout) = layout(state) else {
-        return;
-    };
-    let Some(dialog) = state.frontend.keyboard_dialog.as_mut() else {
-        return;
-    };
-    // The open category list (`WheelPicks`) steps its selection a notch,
-    // any turn at all; otherwise the hovered command list takes three rows.
-    let lines = match dialog.category_open() {
+fn wheel_events(
+    page: &mut KeyboardState,
+    KeyboardSurface {
+        layout,
+        pointer: (x, y),
+    }: KeyboardSurface,
+    lines: f32,
+) -> Vec<PageEvent> {
+    let lines = match page.category_open() {
         true => lines.signum() as i32,
         false => (lines * 3.0) as i32,
     };
-    dialog.ui.set_scale(layout.scale);
-    dialog.ui.on_input(vera20k_gui::InputEvent::Wheel { lines });
-    let events = dialog.ui.drain_events();
-    let events = crate::ui::shell::page::page_events(dialog.ui.gui(), events);
-    apply(state, events);
+    page.ui.set_scale(layout.scale);
+    page.ui
+        .on_input(vera20k_gui::InputEvent::Wheel { lines, x, y });
+    let events = page.ui.drain_events();
+    crate::ui::shell::page::page_events(page.ui.gui(), events)
 }
-pub(crate) fn key(state: &mut AppState, event: &KeyEvent) {
-    let Some(dialog) = state.frontend.keyboard_dialog.as_mut() else {
-        return;
-    };
-    let code = match event.physical_key {
-        winit::keyboard::PhysicalKey::Code(code) => Some(code),
+
+/// A key on the page's controls: their events, and whether they took it. The
+/// open category list takes every key.
+fn key_events(page: &mut KeyboardState, event: &KeyEvent) -> (Vec<PageEvent>, bool) {
+    let open = page.category_open();
+    let key = match event.physical_key {
+        winit::keyboard::PhysicalKey::Code(code) if event.state.is_pressed() => {
+            crate::ui::shell::controller::gui_key(code, false)
+        }
         _ => None,
     };
-    let gui_key = code.and_then(|code| crate::ui::shell::controller::gui_key(code, false));
-    if event.state.is_pressed()
-        && let Some(key) = gui_key
-    {
-        // The open category list takes the arrows, Enter and Escape (with
-        // its close cue); otherwise Escape reaches the hidden IDCANCEL.
-        let open = dialog.category_open();
-        let consumed = if open {
-            let now = dialog.ui.now();
-            dialog.ui.gui_mut().key_popup(key, now);
-            true
-        } else {
-            dialog.ui.on_input(vera20k_gui::InputEvent::Key(key))
-        };
-        let mut events = dialog.ui.drain_events();
-        events.extend(dialog.ui.gui_mut().drain_events());
-        let events = crate::ui::shell::page::page_events(dialog.ui.gui(), events);
-        apply(state, events);
-        if consumed {
-            return;
-        }
-    } else if dialog.category_open() {
-        return;
-    }
-    let Some(dialog) = state.frontend.keyboard_dialog.as_mut() else {
-        return;
+    let Some(key) = key else {
+        return (Vec::new(), open);
     };
-    if !dialog.capture_focused() {
+    let taken = if open {
+        let now = page.ui.now();
+        page.ui.gui_mut().key_popup(key, now);
+        true
+    } else {
+        page.ui.on_input(vera20k_gui::InputEvent::Key(key))
+    };
+    let mut events = page.ui.drain_events();
+    events.extend(page.ui.gui_mut().drain_events());
+    (
+        crate::ui::shell::page::page_events(page.ui.gui(), events),
+        taken,
+    )
+}
+
+/// A key the controls left to the focused capture field.
+fn capture_shortcut(page: &mut KeyboardState, modifiers: ModifiersState, event: &KeyEvent) {
+    if !page.capture_focused() {
         return;
     }
     let unmodified = event.key_without_modifiers();
@@ -532,7 +752,6 @@ pub(crate) fn key(state: &mut AppState, event: &KeyEvent) {
     let Some(vk) = hotkeys::logical_virtual_key(logical, event.location) else {
         return;
     };
-    // Parent5FB73A rejects HOTKEYF_EXT, including arrows/Insert/Home/etc.
     let extended = event.location != winit::keyboard::KeyLocation::Numpad
         && matches!(
             event.logical_key,
@@ -549,20 +768,18 @@ pub(crate) fn key(state: &mut AppState, event: &KeyEvent) {
             )
         );
     if let Some(captured) = capture_key(
-        dialog.captured,
+        page.captured,
         vk,
-        hotkeys::modifier_bits(state.platform.live_modifiers),
+        hotkeys::modifier_bits(modifiers),
         event.state.is_pressed(),
         extended,
     ) {
-        dialog.captured = captured;
-        dialog.current_owner_visible = true;
-        dialog.error = None;
+        page.captured = captured;
+        page.current_owner_visible = true;
+        page.error = None;
     }
 }
 
-/// Stock hotkey control state plus A3's HOTKEYF_EXT rejection. The saved
-/// current-Windows class probe is distinct from the original formatter oracle.
 fn capture_key(before: u16, vk: u16, modifiers: u16, pressed: bool, extended: bool) -> Option<u16> {
     let modifier = match vk {
         16 => Some(0x100),
@@ -582,7 +799,6 @@ fn capture_key(before: u16, vk: u16, modifiers: u16, pressed: bool, extended: bo
     if !pressed {
         return None;
     }
-    // Clear occurs before DefWindowProc handles these reserved keys.
     if matches!(vk, 8 | 9 | 13 | 27 | 32 | 46) || extended {
         Some(0)
     } else {
@@ -590,68 +806,162 @@ fn capture_key(before: u16, vk: u16, modifiers: u16, pressed: bool, extended: bo
     }
 }
 
-#[cfg(windows)]
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
-    fn GetKeyNameTextW(parameter: i32, buffer: *mut u16, size: i32) -> i32;
-}
-fn virtual_key_name(vk: u16) -> String {
-    #[cfg(windows)]
-    {
-        let mut buffer = [0u16; 32];
-        // SAFETY: read-only platform lookup, valid fixed UTF16 buffer and size.
-        let length = unsafe {
-            let scan = MapVirtualKeyW(u32::from(vk), 0);
-            GetKeyNameTextW(((scan << 16) | 0x02000001) as i32, buffer.as_mut_ptr(), 32)
-        };
-        String::from_utf16_lossy(&buffer[..length.max(0) as usize])
-    }
-    // VERA: Windows names its keys in its own language; elsewhere VERA's
-    // language files name them.
-    #[cfg(not(windows))]
-    {
-        use crate::i18n::tr;
-        match vk {
-            0 => String::new(),
-            0x0d => tr("VERA:KeyEnter"),
-            16 => tr("VERA:KeyShift"),
-            17 => tr("VERA:KeyCtrl"),
-            18 => tr("VERA:KeyAlt"),
-            0x13 => tr("VERA:KeyPause"),
-            0x14 => tr("VERA:KeyCapsLock"),
-            0x1b => tr("VERA:KeyEsc"),
-            0x20 => tr("VERA:KeySpace"),
-            0x2c => tr("VERA:KeyPrintScreen"),
-            0x90 => tr("VERA:KeyNumLock"),
-            0x30..=0x5a => char::from_u32(u32::from(vk)).unwrap().to_string(),
-            0x70..=0x87 => format!("F{}", vk - 0x6f),
-            _ => hotkeys::portable_oem_key_name(vk)
-                .map_or_else(|| format!("{vk}"), |text| text.to_string()),
-        }
-    }
-}
-/// Original61EF70: Alt,Ctrl,Shift names joined by literal '+', then low-byteVK.
-/// No CSF 'None' placeholder; an empty native key name produces an empty caption.
-pub(crate) fn key_name(encoded: u16) -> String {
-    let mut output = String::new();
-    for (mask, vk) in [(0x400, 18), (0x200, 17), (0x100, 16)] {
-        if encoded & mask != 0 {
-            output.push_str(&virtual_key_name(vk));
-            output.push('+');
-        }
-    }
-    output.push_str(&virtual_key_name(encoded & 0xff));
-    output
-}
-
-#[cfg(all(test, tests_app_input_d_z))]
+#[cfg(all(test, tests_app_menus))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_controller_commands_are_separate_from_player_overlays() {
+        let strings = Strings::new(None);
+        let commands = registered_commands();
+        let offered = |controller| {
+            command_rows_for(None, &strings, controller)
+                .into_iter()
+                .map(|row| &commands[row.command_index])
+                .filter(|row| row.ini_name.starts_with("Copilot"))
+                .map(|row| row.ini_name)
+                .collect::<Vec<_>>()
+        };
+        assert!(offered(false).is_empty());
+        assert_eq!(
+            offered(true),
+            [
+                "Copilot", "CopilotBeacon", "CopilotClearBeacon", "CopilotBeaconPriority",
+                "CopilotPause", "CopilotDelegateAll", "CopilotDelegateSelected",
+            ]
+        );
+    }
+
+    #[test]
+    fn copilot_keys_can_be_reassigned_while_the_controller_is_absent() {
+        use hotkeys::HotkeyCommand::{Copilot, CopilotBeacon, StopObject};
+        let mut bindings = hotkeys::HotkeyBindings::reload_from_ini_bytes(Some(
+            b"[Hotkey]\nCopilotBeacon=88\nStopObject=83\n",
+        ));
+        let strings = Strings::new(None);
+        let rows = command_rows_for(None, &strings, false);
+        let visible = command_rows_for(None, &strings, true);
+        let key = bindings.first_key(Copilot).unwrap();
+        assert_eq!(shortcut_owner(&bindings, &visible, key), Some(Copilot));
+        assert_eq!(shortcut_owner(&bindings, &rows, key), None);
+        assert_eq!(shortcut_owner(&bindings, &rows, 88), None);
+        assign_key(&mut bindings, &rows, StopObject, key).unwrap();
+        let saved = bindings.to_ini_string();
+        let restored = hotkeys::HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
+        assert_eq!(restored.command_at(key), Some(StopObject));
+        assert_eq!(restored.first_key(Copilot), None);
+        assert_eq!(restored.command_at(88), Some(CopilotBeacon));
+    }
+
+    #[test]
+    fn offline_power_has_one_keyboard_entry_and_uses_supplied_labels() {
+        let stock = {
+            let _way = crate::rules::ares_switch::read_ares_way(false);
+            RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+                "[General]\nBuildSpeed=0.5\n",
+            ))
+            .unwrap()
+        };
+        let ares = {
+            let _way = crate::rules::ares_switch::read_ares_way(true);
+            RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+                "[General]\nTogglePowerAllowed=yes\n",
+            ))
+            .unwrap()
+        };
+        let strings = Strings::new(Some(vera20k_rules::assets::csf_file::test_csf(&[(
+            "TXT_INTERFACE",
+            "Interface",
+        )])));
+        let commands = registered_commands();
+        for rules in [&stock, &ares] {
+            let rows = command_rows(Some(rules), &strings);
+            let power: Vec<_> = rows
+                .iter()
+                .filter(|row| commands[row.command_index].ini_name == "TogglePower")
+                .collect();
+            assert_eq!(power.len(), 1);
+            assert!(!power[0].name.starts_with("MISSING:"));
+            assert!(!power[0].description.starts_with("MISSING:"));
+            assert_eq!(power[0].name, crate::i18n::tr("VERA:TogglePower"));
+            assert_eq!(power[0].category, "Interface");
+            assert_eq!(
+                power[0].description,
+                crate::i18n::tr("VERA:TogglePowerDesc")
+            );
+            let fps = rows
+                .iter()
+                .find(|row| commands[row.command_index].ini_name == "FPSCounter");
+            assert_eq!(fps.is_some(), rules.ares());
+            if let Some(row) = fps {
+                assert!(!row.name.starts_with("MISSING:"));
+                assert!(!row.description.starts_with("MISSING:"));
+                assert_eq!(row.name, crate::i18n::tr("VERA:AresFpsCounter"));
+                assert_eq!(row.description, crate::i18n::tr("VERA:AresFpsCounterDesc"));
+                assert_eq!(
+                    row.category,
+                    crate::i18n::tr(hotkeys::catalog::VERA_CATEGORY_KEY)
+                );
+            }
+        }
+        let labels = [
+            ("TXT_TOGGLE_POWER", "Mod power"),
+            ("TXT_TOGGLE_POWER_DESC", "Mod details"),
+            ("TXT_DEVELOPMENT", "Mod tools"),
+            ("TXT_FPS_COUNTER", "Mod FPS"),
+            ("TXT_FPS_COUNTER_DESC", "Mod FPS details"),
+        ];
+        let custom = Strings::new(Some(vera20k_rules::assets::csf_file::test_csf(&labels)));
+        for (key, label) in labels {
+            assert_eq!(localized(&custom, key, None), label);
+        }
+    }
+
+    #[test]
+    fn sidebar_shortcut_names_keep_slot_numbers_and_custom_text() {
+        let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+            "[General]\nPhobos=yes\n[GlobalControls]\nSuperWeaponSidebarKeysEnabled=yes\n",
+        ))
+        .unwrap();
+        let fallback = Strings::new(Some(vera20k_rules::assets::csf_file::test_csf(&[(
+            "TXT_INTERFACE",
+            "Interface",
+        )])));
+        let rows = command_rows(Some(&rules), &fallback);
+        let catalog = registered_commands();
+        let by_name = |name: &str| {
+            rows.iter()
+                .find(|row| catalog[row.command_index].ini_name == name)
+                .unwrap()
+        };
+        for number in 1..=10 {
+            let item = by_name(&format!("FireTacticalSW{number}"));
+            for text in [&item.name, &item.description] {
+                assert!(text.contains(&number.to_string()));
+                assert!(!text.contains("%d") && !text.starts_with("MISSING:"));
+            }
+        }
+        let toggle = by_name("Toggle Super Weapon Sidebar");
+        assert!(!toggle.name.starts_with("MISSING:"));
+        assert!(!toggle.description.starts_with("MISSING:"));
+        let custom = Strings::new(Some(vera20k_rules::assets::csf_file::test_csf(&[
+            ("TXT_FIRE_TACTICAL_SW_XX", "Custom %2d"),
+            ("TXT_TOGGLE_SW_SIDEBAR", "Custom bar"),
+        ])));
+        assert_eq!(
+            localized(&custom, "TXT_FIRE_TACTICAL_SW_XX", Some(3)),
+            "Custom  3"
+        );
+        assert_eq!(
+            localized(&custom, "TXT_TOGGLE_SW_SIDEBAR", None),
+            "Custom bar"
+        );
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn a3_punctuation_capture_assignment_and_reload_use_the_same_virtual_key() {
-        use winit::keyboard::{KeyLocation, ModifiersState};
+        use winit::keyboard::KeyLocation;
         for (plain, shifted, vk) in [
             (";", ":", 0xba),
             ("=", "+", 0xbb),
@@ -688,8 +998,6 @@ mod tests {
 
     #[test]
     fn terminal_child_exit_preserves_binding_io_distinction_and_parent_final_write() {
-        // 5FB900 save,5FB6D4 reload,5FBF37 retain.55FD1E->55FCA0 resumesD5;
-        // BBB was accepted before state4 and needs no second terminal write.
         assert_eq!(KeyboardExit::Back.binding_action(), BindingExit::Save);
         assert_eq!(KeyboardExit::Cancel.binding_action(), BindingExit::Reload);
         assert_eq!(
@@ -703,6 +1011,84 @@ mod tests {
         assert!(KeyboardExit::PumpTerminated.recreate_parent(KeyboardParent::Launcher));
         assert!(!KeyboardExit::PumpTerminated.recreate_parent(KeyboardParent::GameControls));
     }
+
+    #[test]
+    fn hidden_sidebar_keys_survive_unrelated_edits_and_rejected_conflicts() {
+        use hotkeys::HotkeyCommand::{FireTacticalSw, StopObject, ToggleSwSidebar};
+
+        let mut bindings = hotkeys::HotkeyBindings::reload_from_ini_bytes(Some(
+            b"[Hotkey]\nFireTacticalSW1=88\nToggle Super Weapon Sidebar=89\nStopObject=83\n",
+        ));
+        let strings = Strings::new(None);
+        let rows = command_rows(None, &strings);
+        assert_eq!(bindings.command_at(88), Some(FireTacticalSw(0)));
+        assert_eq!(bindings.command_at(89), Some(ToggleSwSidebar));
+        for key in [88, 89] {
+            assert_eq!(
+                assign_key(&mut bindings, &rows, StopObject, key),
+                Err(BindingAssignmentError::CannotRemap)
+            );
+            assert_eq!(bindings.first_key(StopObject), Some(83));
+        }
+        assign_key(&mut bindings, &rows, StopObject, 90).unwrap();
+        let saved = bindings.to_ini_string();
+        let restored = hotkeys::HotkeyBindings::reload_from_ini_bytes(Some(saved.as_bytes()));
+        assert_eq!(restored.command_at(88), Some(FireTacticalSw(0)));
+        assert_eq!(restored.command_at(89), Some(ToggleSwSidebar));
+        assert_eq!(restored.command_at(90), Some(StopObject));
+
+        let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+            "[General]\nPhobos=yes\n[GlobalControls]\nSuperWeaponSidebarKeysEnabled=yes\n",
+        ))
+        .unwrap();
+        let visible = command_rows(Some(&rules), &strings);
+        assign_key(&mut bindings, &visible, StopObject, 88).unwrap();
+        assert_eq!(bindings.command_at(88), Some(StopObject));
+        assert_eq!(bindings.first_key(FireTacticalSw(0)), None);
+        assign_key(&mut bindings, &visible, StopObject, 0).unwrap();
+        assert_eq!(bindings.first_key(StopObject), None);
+    }
+
+    #[test]
+    fn sidebar_shortcuts_require_phobos_and_their_own_switch() {
+        use hotkeys::HotkeyCommand::{CenterView, FireTacticalSw, ToggleSwSidebar};
+        let strings = Strings::new(None);
+        let catalog = registered_commands();
+        let check = |rules: Option<&RuleSet>, slots: bool, toggle: bool| {
+            let commands: Vec<_> = command_rows(rules, &strings)
+                .iter()
+                .map(|row| catalog[row.command_index].command)
+                .collect();
+            assert!(commands.contains(&CenterView));
+            assert_eq!(commands.contains(&ToggleSwSidebar), toggle);
+            for slot in 0..10 {
+                assert_eq!(commands.contains(&FireTacticalSw(slot)), slots);
+            }
+        };
+        check(None, false, false);
+        for (phobos, keys, toggle) in [
+            ("no", "yes", "yes"),
+            ("yes", "no", "no"),
+            ("yes", "yes", "no"),
+            ("yes", "no", "yes"),
+            ("yes", "yes", "yes"),
+        ] {
+            let ini = format!(
+                "[General]\nPhobos={phobos}\n[GlobalControls]\n\
+                 SuperWeaponSidebarKeysEnabled={keys}\nToggleSuperWeaponSidebarKeyEnabled={toggle}\n"
+            );
+            let rules =
+                RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(&ini)).unwrap();
+            let active = phobos == "yes";
+            assert_eq!(rules.phobos(), active);
+            check(
+                Some(&rules),
+                active && keys == "yes",
+                active && toggle == "yes",
+            );
+        }
+    }
+
     #[test]
     fn field_state_matches_scoped_windows_control_probe_and_native_ext_rejection() {
         let fixture: serde_json::Value = serde_json::from_str(crate::test_fixture::text(

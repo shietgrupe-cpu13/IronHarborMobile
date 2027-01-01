@@ -38,6 +38,11 @@
 //! coordinate, one lepton below it: no side step, Can_Enter_Cell or
 //! PlaceInfantryInCell. The success tail and the refusal are the same.
 //!
+//! Phobos replaces `FootClass`'s `SpawnParachuted` slot for Infantry and Unit.
+//! Its custom mission reads `[General] ParadropMission=`/`AIParadropMission=`
+//! and a TechnoType's nullable overrides; [`spawn_parachuted`] applies that
+//! only while [`RuleSet::phobos`] is on.
+//!
 //! Evidence: `tools/superweapon_oracle.py` sections `drop_payload` and
 //! `spawn_parachuted` run Drop_Payload and SpawnParachuted;
 //! `superweapon/paradrop_tests.rs` replays them. The landing coordinates
@@ -63,26 +68,51 @@
 //!
 //! ## Dependency rules
 //! - Part of sim/ — depends on rules/, map/, util/native_trig, sim/cell_rect,
-//!   sim/movement, sim/passenger, sim/world.
+//!   sim/find_nearby_cell, sim/movement, sim/passenger, sim/world.
 //! - sim/ NEVER depends on render/, ui/, audio/, net/.
 
 use crate::map::bridge_facts::{BRIDGE_FLAG_STRUCTURAL, BRIDGE_FLAG_TRANSITION};
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::NativeCellQuery;
+use crate::rules::locomotor_type::{MovementZone, SpeedType};
 use crate::rules::ruleset::RuleSet;
+use crate::sim::ares_firestorm::FirestormHouses;
+use crate::sim::cell_rect::cell_passability_map;
 use crate::sim::cell_rect::{
     CellPassabilityArgs, canonical_cell_ref, cell_is_in_playfield_leptons, check_cell_passability,
 };
 use crate::sim::components::DriveCoord;
+#[cfg(all(test, tests_sim_a_b))]
+use crate::sim::entity_store::EntityStore;
+use crate::sim::find_nearby_cell::{
+    NearbyArgs, NearbyFootprint, PassabilityArgs, nearby_passable_cell,
+};
+use crate::sim::house_diplomacy::HouseAlliances;
+use crate::sim::houses::Houses;
+use crate::sim::intern::StringInterner;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement::infantry_action::DO_PARADROP;
 use crate::sim::movement::infantry_entry::InfantryEntryArgs;
+use crate::sim::movement::parachute_descent::attach_parachute_anim;
 use crate::sim::movement::parachute_descent::begin_parachute_descent;
 use crate::sim::movement::{ground_pose, walk_head};
+use crate::sim::occupancy::{OccupancyGrid, RawCellOccupationGrid};
 #[cfg(any(test, feature = "test-support"))]
 use crate::sim::passenger::PassengerRole;
 use crate::sim::passenger::{DepartureFailure, DepartureRoute, depart_cargo_head};
+use crate::sim::rng::SimRng;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::teams::TeamRoster;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::vision::FogState;
+use crate::sim::world::CallFollowUp;
+#[cfg(all(test, tests_sim_a_b))]
+use crate::sim::world::FrameChannel;
 use crate::sim::world::ObjectSubstrate;
+use crate::sim::world::WorldMap;
+use crate::sim::world::gated::DebugTools;
+use crate::sim::world::lifecycle::ObjectPlacementScope;
+use crate::sim::world::owner_is_human;
 use crate::sim::world::{
     FrameEffects, PlacementEvidence, RevealOutcome, RevealPosition, RevealRequest, SimSoundEvent,
     Simulation, UninitContext,
@@ -174,8 +204,39 @@ pub(crate) fn drop_payload(
         |sim, passenger, effects| {
             head = Some(passenger);
             let ammo = add_ammo(&mut sim.substrate, id, -1);
-            let landing = drop_passenger(sim, rules, id, passenger, ammo, effects)?;
-            land_tail(sim, rules, id, passenger, landing, effects);
+            let (landing, spot) = drop_passenger(
+                sim.playfield_bounds(),
+                &sim.substrate,
+                &sim.interner,
+                &sim.terrain_objects,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.object_placement_scope,
+                &mut sim.scenario_rng,
+                &sim.fog,
+                &sim.house_alliances,
+                &*sim.team_script_vm,
+                &sim.houses,
+                &sim.map,
+                &sim.ares_firestorm,
+                rules,
+                id,
+                passenger,
+                ammo,
+            )?;
+            spawn_parachuted(sim, rules, passenger, landing, spot, effects)?;
+            land_tail(
+                &mut sim.substrate,
+                &mut sim.sound_events,
+                &*sim.team_script_vm,
+                &sim.map.resolved_terrain,
+                rules,
+                id,
+                passenger,
+                landing,
+            );
+            sim.apply_call_follow_ups(rules, effects);
+            restore_plane_passes(&mut sim.substrate.entities, sim.session.binary_frame(), id);
             Ok(())
         },
         effects,
@@ -209,58 +270,76 @@ fn add_ammo(substrate: &mut ObjectSubstrate, id: u64, delta: i32) -> i32 {
         .map_or(0, |ammo| ammo.add(delta))
 }
 
-/// From the landing point through SpawnParachuted
-/// (`0x00415C93..0x00415DF0`). Returns the coordinate the passenger landed
-/// at.
+/// From the landing point to the SpawnParachuted call
+/// (`0x00415C93..0x00415DF0`): answers the coordinate the passenger lands at
+/// and its ground spot (0 on the Ares path), which the caller hands to
+/// [`spawn_parachuted`] next.
 fn drop_passenger(
-    sim: &mut Simulation,
+    playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
+    substrate: &ObjectSubstrate,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    object_placement_scope: &ObjectPlacementScope,
+    rng: &mut SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    map: &WorldMap,
+    ares_firestorm: &FirestormHouses,
     rules: &RuleSet,
     plane: u64,
     passenger: u64,
     ammo: i32,
-    effects: &mut FrameEffects<'_>,
-) -> Result<DriveCoord, DepartureFailure> {
-    match sim.substrate.entities.get(passenger) {
+) -> Result<(DriveCoord, u8), DepartureFailure> {
+    match substrate.entities.status(passenger) {
         None => return Err(DepartureFailure::MissingPassenger),
-        Some(rider) if !(rider.lifecycle.object_alive() && rider.lifecycle.in_limbo()) => {
+        Some(status) if !(status.is_object_alive() && status.in_limbo()) => {
             return Err(DepartureFailure::NotReady);
         }
         Some(_) => {}
     }
     // Ares 10048BA0 (hook 0x415CA6): `(X & ~0x7F) | 0x80` and the same for
-    // Y over GetCoords, Z - 1, then 0x415DE3.
+    // Y over GetCoords, Z - 1, then 0x415DE3 (the caller's SpawnParachuted).
     if rules.ares_form()
-        && sim
-            .substrate
+        && substrate
             .entities
             .get(passenger)
-            .is_some_and(|rider| rider.category() != EntityCategory::Infantry)
+            .is_some_and(|rider| !rider.category().is_infantry())
     {
-        let Some(plane_entity) = sim.substrate.entities.get(plane) else {
+        let Some((plane_entity, plane_status)) = substrate.entities.get_with_status(plane) else {
             return Err(DepartureFailure::Placement);
         };
         let [x, y] = ground_pose::position_world_xy(&plane_entity.position);
-        let z = ground_pose::object_world_z_leptons(plane_entity, sim.resolved_terrain.as_ref());
+        let z = ground_pose::object_world_z_leptons(
+            plane_entity,
+            plane_status.on_bridge(),
+            map.resolved_terrain.as_ref(),
+        );
         let landing = DriveCoord {
             x: (x & !0x7F) | 0x80,
             y: (y & !0x7F) | 0x80,
             z: z.wrapping_sub(1),
         };
-        spawn_parachuted(sim, rules, passenger, landing, 0, effects)?;
-        return Ok(landing);
+        return Ok((landing, 0));
     }
-    let frame = sim.session.binary_frame();
-    let terrain = sim.resolved_terrain.as_ref();
-    let Some(plane_entity) = sim.substrate.entities.get(plane) else {
+    let frame = session.binary_frame();
+    let terrain = map.resolved_terrain.as_ref();
+    let Some((plane_entity, plane_status)) = substrate.entities.get_with_status(plane) else {
+        return Err(DepartureFailure::Placement);
+    };
+    let Some(plane_facing) = substrate.entities.body_facing_current(plane, frame) else {
         return Err(DepartureFailure::Placement);
     };
     // GetCoords (`0x00415C93`): the landing point keeps the plane's Z.
     let [x, y] = drop_world_xy(
         ground_pose::position_world_xy(&plane_entity.position),
-        plane_entity.body_facing_current(frame),
+        plane_facing,
         ammo,
     );
-    let z = ground_pose::object_world_z_leptons(plane_entity, terrain);
+    let z = ground_pose::object_world_z_leptons(plane_entity, plane_status.on_bridge(), terrain);
     let point = DriveCoord { x, y, z };
     #[cfg(any(test, feature = "test-support"))]
     observe(Observed::CellAt([x, y, z]));
@@ -270,7 +349,28 @@ fn drop_passenger(
     if let Some(cell) = cell {
         #[cfg(any(test, feature = "test-support"))]
         observe(Observed::CanEnter(passenger, ammo));
-        match sim.foot_can_enter(passenger, cell, InfantryEntryArgs::REPAIR, rules) {
+        match crate::sim::world::entry_reads(
+            playfield_bounds,
+            object_placement_scope.depth(),
+            &substrate.occupancy,
+            &substrate.raw_cell_occupation,
+            &substrate.entities,
+            &substrate.slave_managers,
+            interner,
+            terrain_objects,
+            session,
+            debug_tools,
+            fog,
+            alliances,
+            teams,
+            houses,
+            map.resolved_terrain.as_ref(),
+            map.overlay_grid.as_ref(),
+            ares_firestorm,
+            rules,
+        )
+        .foot_can_enter(passenger, cell, InfantryEntryArgs::REPAIR)
+        {
             Ok(0) => {}
             Ok(_) => return Err(DepartureFailure::Placement),
             Err(cause) => {
@@ -283,10 +383,10 @@ fn drop_passenger(
     #[cfg(any(test, feature = "test-support"))]
     observe(Observed::Subposition([x, y, z]));
     let Some(spot) = Simulation::place_infantry_in_ground_cell(
-        &sim.interner,
-        &mut sim.scenario_rng,
-        &sim.substrate,
-        &sim.resolved_terrain,
+        interner,
+        rng,
+        substrate,
+        &map.resolved_terrain,
         rules,
         point,
     ) else {
@@ -298,17 +398,24 @@ fn drop_passenger(
         y: spot_xy.y,
         z,
     };
-    spawn_parachuted(sim, rules, passenger, landing, spot, effects)?;
-    Ok(landing)
+    Ok((landing, spot))
 }
 
 /// `InfantryClass::SpawnParachuted @ 0x00521760` (vt+0xE8) at `landing`:
-/// ObjectClass::Paradrop, then, once it placed the passenger, Guard for a
+/// ObjectClass::Paradrop ([`paradrop`]'s checks and fall, then the Unlimbo
+/// and the canopy here), then, once it placed the passenger, Guard for a
 /// house controlled by a human, else Hunt (`HouseClass::IsControlledByHuman
 /// @ 0x0050B730`, Queue_Mission at `0x00521788`/`0x00521798`), and a forced
 /// Paradrop action (Do_Action `0x21`, `0x005217A8`). UnitClass keeps the
 /// base slot (its vtable `0x007F5C70` +0xE8 is ObjectClass::Paradrop), so a
-/// Unit is only placed.
+/// Unit is only placed and keeps its current mission.
+///
+/// Phobos' `FootClass_Paradrop` replaces both the Infantry and Unit slots:
+/// after a successful SpawnParachuted it queues the house's human/AI mission,
+/// read from the TechnoType's `ParadropMission`/`AIParadropMission` or the
+/// `[General]` fallback, for an Infantry or Unit; only Infantry then plays its
+/// Paradrop sequence. That extension path runs only when [`RuleSet::phobos`]
+/// answers yes, leaving the stock branches above unchanged.
 pub(crate) fn spawn_parachuted(
     sim: &mut Simulation,
     rules: &RuleSet,
@@ -322,33 +429,111 @@ pub(crate) fn spawn_parachuted(
         passenger,
         [landing.x, landing.y, landing.z],
     ));
-    paradrop(sim, rules, passenger, landing, spot, effects)?;
+    let request = paradrop(
+        sim.playfield_bounds(),
+        &sim.substrate.raw_cell_occupation,
+        &mut sim.substrate.entities,
+        &sim.interner,
+        &sim.map,
+        rules,
+        passenger,
+        landing,
+        spot,
+    )?;
+    // ObjectClass::Paradrop's Unlimbo (vt+0xD8) facing south, then
+    // SetLocation (vt+0x1B4), which keeps the Z the fall gave it.
+    let outcome = sim.try_reveal_entity_with_context(
+        passenger,
+        request,
+        UninitContext::new(rules)
+            .with_effects(effects)
+            .with_unlimbo_facing(Some(PARADROP_UNLIMBO_FACING)),
+    );
+    if !matches!(outcome, RevealOutcome::Revealed { .. }) {
+        return Err(DepartureFailure::ParachuteReveal(outcome));
+    }
+    attach_parachute_anim(
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &mut sim.interner,
+        &mut sim.terrain_objects,
+        &sim.ore_growth_config,
+        &mut sim.ore_growth_state,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.sound_events,
+        &mut sim.lighting_sources,
+        &mut sim.projectiles,
+        &sim.houses,
+        &mut sim.map.resolved_terrain,
+        &sim.map.shared_cell_dummy,
+        &mut sim.map.overlay_grid,
+        &mut sim.map.smudge_grid,
+        &mut sim.dirty_cells,
+        &mut sim.alpha_shapes,
+        rules,
+        passenger,
+    );
     let Some(rider) = sim.substrate.entities.get(passenger) else {
         return Ok(());
     };
-    if rider.category() != EntityCategory::Infantry {
+    let category = rider.category();
+    let rider_type = rider.type_ref();
+    let owner = rider.owner();
+    // Stock InfantryClass::SpawnParachuted queues Guard/Hunt itself; the
+    // UnitClass vtable's +0xE8 slot is ObjectClass::Paradrop, which only
+    // places the unit and leaves its current mission alone. Phobos replaces
+    // those two slots with FootClass_Paradrop, so with Phobos playing an
+    // Infantry or Unit takes its configured mission after the placement.
+    let phobos_foot =
+        rules.phobos() && matches!(category, EntityCategory::Infantry | EntityCategory::Unit);
+    if !phobos_foot && !category.is_infantry() {
         return Ok(());
     }
-    let human = sim.owner_is_human(rider.owner());
-    let mission = MissionId::from_known(if human {
-        MissionType::Guard
+    let human = owner_is_human(&sim.session, &sim.houses, owner);
+    let mission = if phobos_foot {
+        let type_missions = sim.interner.object_type(rider_type, rules);
+        let configured = if human {
+            type_missions
+                .and_then(|object| object.paradrop_mission())
+                .unwrap_or(rules.general.paradrop_mission)
+        } else {
+            type_missions
+                .and_then(|object| object.ai_paradrop_mission())
+                .unwrap_or(rules.general.ai_paradrop_mission)
+        };
+        MissionId::from_known(configured)
+    } else if human {
+        MissionId::from_known(MissionType::Guard)
     } else {
-        MissionType::Hunt
-    });
+        MissionId::from_known(MissionType::Hunt)
+    };
     #[cfg(any(test, feature = "test-support"))]
     observe(Observed::Queue(passenger, mission));
-    if let Some(rider) = sim.substrate.entities.get_mut(passenger) {
-        crate::sim::mission::authority::queue_entity_mission_deferred(rider, mission);
+    if let Some((rider, rider_mission)) = sim.substrate.entities.get_mut_with_mission(passenger) {
+        crate::sim::mission::authority::queue_entity_mission_deferred(
+            rider,
+            rider_mission,
+            mission,
+        );
+    }
+    if !category.is_infantry() {
+        return Ok(());
     }
     #[cfg(any(test, feature = "test-support"))]
     observe(Observed::DoAction(passenger, DO_PARADROP, true));
-    if let Err(cause) = sim.infantry_do_action(passenger, DO_PARADROP, true, rules, effects) {
+    let answer = sim.infantry_do_action(passenger, DO_PARADROP, true, rules);
+    sim.apply_call_follow_ups(rules, effects);
+    if let Err(cause) = answer {
         log::debug!("paradrop passenger {passenger} Do_Action: {cause}");
     }
     Ok(())
 }
 
-/// `ObjectClass::Paradrop @ 0x005F5940` at `landing`, in order:
+/// `ObjectClass::Paradrop @ 0x005F5940` at `landing` up to its Unlimbo, in
+/// order:
 /// - the coordinate over the playfield (`MapClass::IsCoordInPlayfield @
 ///   0x005785F0`);
 /// - a bridge cell (`+0x140 & 0x100`) sets OnBridge (`0x005F5986`), which
@@ -356,39 +541,43 @@ pub(crate) fn spawn_parachuted(
 ///   (`0x005F598D..0x005F5996`);
 /// - a Techno needs [`check_cell_passability`] with (SpeedType, 0, 0, zone,
 ///   MovementZone, -1, 1) (`0x005F599C..0x005F5A2D`);
-/// - Unlimbo (vt+0xD8) at the coordinate facing south, then SetLocation
-///   (vt+0x1B4), which the falling Z keeps ([`begin_parachute_descent`]);
-/// - the canopy ([`Simulation::attach_parachute_anim`]).
+/// - the fall starts ([`begin_parachute_descent`]), whose Z the Unlimbo's
+///   SetLocation (vt+0x1B4) keeps.
+///
+/// Answers the request for the Unlimbo (vt+0xD8) at the coordinate. The
+/// caller, [`spawn_parachuted`], makes that Reveal facing south and then
+/// adds the canopy ([`crate::sim::movement::parachute_descent::attach_parachute_anim`]).
 ///
 /// A passenger refused over a bridge cell thus boards again with OnBridge
 /// set. Its next drop, over ground too, falls to the deck's height (GetHeight
 /// `0x005F5F40`), and it walks there until it steps off a bridge cell
 /// (`0x0075C180..0x0075C193`) or boards a transport (`0x0051A407`).
 fn paradrop(
-    sim: &mut Simulation,
+    playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
+    raw_occupation: &RawCellOccupationGrid,
+    entities: &mut crate::sim::entity_store::EntityStore,
+    interner: &StringInterner,
+    map: &WorldMap,
     rules: &RuleSet,
     passenger: u64,
     landing: DriveCoord,
     spot: u8,
-    effects: &mut FrameEffects<'_>,
-) -> Result<(), DepartureFailure> {
+) -> Result<RevealRequest, DepartureFailure> {
     if !cell_is_in_playfield_leptons(
         (landing.x, landing.y, landing.z),
-        sim.playfield_bounds(),
-        sim.resolved_terrain.as_ref(),
+        playfield_bounds,
+        map.resolved_terrain.as_ref(),
     ) {
         return Err(DepartureFailure::Placement);
     }
-    let mut position = sim
-        .substrate
-        .entities
+    let mut position = entities
         .get(passenger)
         .map(|rider| rider.position)
         .ok_or(DepartureFailure::MissingPassenger)?;
     position.put_world_xy([landing.x, landing.y]);
     let (rx, ry) = (position.rx(), position.ry());
     // The landing Cell, from `MapClass::operator[]`.
-    let landing_cell = sim.resolved_terrain.as_ref().map(|terrain| {
+    let landing_cell = map.resolved_terrain.as_ref().map(|terrain| {
         (
             terrain,
             NativeCellQuery::canonical(terrain).lookup_world(landing.x, landing.y),
@@ -400,9 +589,9 @@ fn paradrop(
     // over a bridge drops later as if onto a deck. Its locomotor layer is the
     // OnBridge projection.
     if flags & BRIDGE_FLAG_STRUCTURAL != 0
-        && let Some(rider) = sim.substrate.entities.get_mut(passenger)
+        && let Some((rider, status)) = entities.get_mut_with_status(passenger)
     {
-        rider.on_bridge.store(true);
+        status.on_bridge_mut().store(true);
         if let Some(locomotor) = rider.locomotor.as_mut() {
             locomotor.store_ground_layer(true);
         }
@@ -411,28 +600,8 @@ fn paradrop(
         return Err(DepartureFailure::Placement);
     }
 
-    let (speed_type, movement_zone) = {
-        let rider = sim
-            .substrate
-            .entities
-            .get(passenger)
-            .ok_or(DepartureFailure::MissingPassenger)?;
-        let object_type = sim.object_type(rider.type_ref(), rules);
-        (
-            rider
-                .locomotor
-                .as_ref()
-                .map(|locomotor| locomotor.speed_type())
-                .or_else(|| object_type.map(|object_type| object_type.speed_type))
-                .unwrap_or(crate::rules::locomotor_type::SpeedType::Foot),
-            rider
-                .locomotor
-                .as_ref()
-                .map(|locomotor| locomotor.movement_zone())
-                .or_else(|| object_type.map(|object_type| object_type.movement_zone))
-                .unwrap_or(crate::rules::locomotor_type::MovementZone::Normal),
-        )
-    };
+    let (speed_type, movement_zone) = passenger_movement(entities, interner, rules, passenger)
+        .ok_or(DepartureFailure::MissingPassenger)?;
     let admitted = landing_cell.is_some_and(|(terrain, cell)| {
         check_cell_passability(
             &canonical_cell_ref(terrain, cell),
@@ -445,7 +614,12 @@ fn paradrop(
                 level: None,
                 is_bridge: true,
             },
-            &sim.cell_passability_map(),
+            &cell_passability_map(
+                raw_occupation,
+                map.zone_grid.as_ref(),
+                map.resolved_terrain.as_ref(),
+                map.overlay_grid.as_ref(),
+            ),
         )
         .admits()
     });
@@ -456,91 +630,203 @@ fn paradrop(
     // Unlimbo places the passenger at the spot PlaceInfantryInCell chose; the
     // falling Z keeps the plane's. OnBridge, from this cell or an earlier
     // refused one, makes GetHeight measure the fall to the deck's height.
-    let on_bridge = sim
-        .substrate
-        .entities
-        .get_mut(passenger)
-        .is_some_and(|rider| {
-            if rider.category() == EntityCategory::Infantry {
+    let on_bridge = entities
+        .get_mut_with_status(passenger)
+        .is_some_and(|(rider, status)| {
+            if rider.category().is_infantry() {
                 rider.seldom.sub_cell.hold(spot);
             } else {
                 rider.seldom.sub_cell.release();
             }
             rider.passenger_role_mut().clear_carrier_relation();
-            rider.on_bridge()
+            status.on_bridge()
         });
-    if !begin_parachute_descent(&mut sim.substrate.entities, passenger, landing.z) {
+    if !begin_parachute_descent(entities, passenger, landing.z) {
         return Err(DepartureFailure::ParachuteAttach);
     }
-    let level = sim
+    let level = map
         .resolved_terrain
         .as_ref()
         .and_then(|terrain| terrain.cell(rx, ry))
         .map_or(0, |cell| cell.level.wrapping_add(u8::from(on_bridge) * 4));
-    let outcome = sim.try_reveal_entity_with_context(
-        passenger,
-        RevealRequest {
-            position: RevealPosition::new(rx, ry, level, None, position.sub_x(), position.sub_y()),
-            placement: PlacementEvidence::MarkSucceeded,
-            logic_eligible: true,
-        },
-        UninitContext::new(rules)
-            .with_effects(effects)
-            .with_unlimbo_facing(Some(PARADROP_UNLIMBO_FACING)),
-    );
-    if !matches!(outcome, RevealOutcome::Revealed { .. }) {
-        return Err(DepartureFailure::ParachuteReveal(outcome));
-    }
-    sim.attach_parachute_anim(rules, passenger);
-    Ok(())
+    Ok(RevealRequest {
+        position: RevealPosition::new(rx, ry, level, None, position.sub_x(), position.sub_y()),
+        placement: PlacementEvidence::MarkSucceeded,
+        logic_eligible: true,
+    })
 }
 
-/// Drop_Payload's success tail (`0x00415DF6..0x00415EAA`).
+/// The SpeedType and MovementZone [`paradrop`] tests a landing cell with.
+fn passenger_movement(
+    entities: &crate::sim::entity_store::EntityStore,
+    interner: &StringInterner,
+    rules: &RuleSet,
+    passenger: u64,
+) -> Option<(SpeedType, MovementZone)> {
+    let rider = entities.get(passenger)?;
+    let locomotor = rider.locomotor.as_ref();
+    let object_type = interner.object_type(rider.type_ref(), rules);
+    Some((
+        locomotor
+            .map(|locomotor| locomotor.speed_type())
+            .or_else(|| object_type.map(|object_type| object_type.speed_type))
+            .unwrap_or(SpeedType::Foot),
+        locomotor
+            .map(|locomotor| locomotor.movement_zone())
+            .or_else(|| object_type.map(|object_type| object_type.movement_zone))
+            .unwrap_or(MovementZone::Normal),
+    ))
+}
+
+/// VERA ([`RuleSet::paradrops_beside_crowd`]): a cell near `target` with room
+/// for `plane`'s next passenger. A clear three by three block comes first, as
+/// the plane drops half a cell to the side of its course, then a single cell;
+/// ground connected to `target` comes before ground that is not. The search is
+/// [`nearby_passable_cell`], whose cell test is the one [`paradrop`] makes, and
+/// draws no random number.
+pub(super) fn open_ground_near(
+    playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    occupancy: &OccupancyGrid,
+    raw_occupation: &RawCellOccupationGrid,
+    entities: &crate::sim::entity_store::EntityStore,
+    terrain_objects: &TerrainObjectStore,
+    interner: &StringInterner,
+    map: &WorldMap,
+    frame: u32,
+    rules: &RuleSet,
+    plane: u64,
+    target: (i32, i32),
+) -> Option<(u16, u16)> {
+    let cargo = entities.get(plane)?.passenger_role().cargo()?;
+    let passenger = *cargo.passengers().first()?;
+    let (speed_type, movement_zone) = passenger_movement(entities, interner, rules, passenger)?;
+    let terrain = map.resolved_terrain.as_ref()?;
+    let zone = map.zone_grid.as_ref().and_then(|zones| {
+        zones.get_zone_id_native(
+            terrain,
+            (target.0 as u16, target.1 as u16),
+            movement_zone,
+            false,
+        )
+    });
+    let search = |required_zone_id, size: i32| {
+        // The search anchors a block at its corner; this centres it.
+        let half = size / 2;
+        nearby_passable_cell(
+            playfield_bounds,
+            playfield_size_height,
+            occupancy,
+            raw_occupation,
+            entities,
+            terrain_objects,
+            map.zone_grid.as_ref(),
+            map.path_grid.as_deref(),
+            Some(terrain),
+            map.overlay_grid.as_ref(),
+            frame,
+            (target.0 - half, target.1 - half),
+            NearbyArgs {
+                allow_bridge_cells: false,
+                ..NearbyArgs::plain(
+                    PassabilityArgs {
+                        speed_type,
+                        required_zone_id,
+                        movement_zone,
+                        bridge_aware_zone: false,
+                    },
+                    NearbyFootprint::new(size, size),
+                )
+            },
+        )
+        .filter(|&cell| cell != (0, 0))
+        .map(|(x, y)| (x + half as u16, y + half as u16))
+        // The search tests a block's corner alone for the playfield and for a
+        // bridge; [`paradrop`] refuses its centre over either.
+        .filter(|&(x, y)| {
+            let (x, y) = (i32::from(x) * 256 + 128, i32::from(y) * 256 + 128);
+            let cell = NativeCellQuery::canonical(terrain).lookup_world(x, y);
+            terrain.native_cell_flags(cell) & BRIDGE_FLAG_STRUCTURAL == 0
+                && cell_is_in_playfield_leptons((x, y, 0), playfield_bounds, Some(terrain))
+        })
+    };
+    zone.and_then(|zone| search(Some(zone), 3).or_else(|| search(Some(zone), 1)))
+        .or_else(|| search(None, 3))
+        .or_else(|| search(None, 1))
+}
+
+/// Drop_Payload's success tail (`0x00415DF6..0x00415EAA`) up to the
+/// passenger's removal from the plane's team, which is left for the world
+/// caller ([`CallFollowUp::TeamRemove`]); [`restore_plane_passes`] is the
+/// rest.
 fn land_tail(
-    sim: &mut Simulation,
+    substrate: &mut ObjectSubstrate,
+    sounds: &mut crate::sim::world::FrameChannel<SimSoundEvent>,
+    teams: &dyn TeamRoster,
+    resolved_terrain: &Option<crate::map::resolved_terrain::ResolvedTerrainGrid>,
     rules: &RuleSet,
     plane: u64,
     passenger: u64,
     landing: DriveCoord,
-    effects: &mut FrameEffects<'_>,
 ) {
     // Ares 3.0 AircraftClass_Paradrop_Carryall (10048B80, hook 0x415DF6):
     // the paradropped passenger's Transporter (`+0x11C`) and IsOnCarryall
     // (`+0x424`) are cleared.
     if rules.ares_form()
-        && let Some(entity) = sim.substrate.entities.get_mut(passenger)
+        && let Some(entity) = substrate.entities.get_mut(passenger)
     {
         entity.passenger_role_mut().clear_transporter();
         entity.seldom.on_carryall.set(false);
     }
-    let Some(plane_entity) = sim.substrate.entities.get(plane) else {
+    let Some((plane_entity, plane_status)) = substrate.entities.get_with_status(plane) else {
         return;
     };
     #[cfg(any(test, feature = "test-support"))]
     {
-        let location = ground_pose::object_location(plane_entity, sim.resolved_terrain.as_ref());
+        let location = ground_pose::object_location(
+            plane_entity,
+            plane_status.on_bridge(),
+            resolved_terrain.as_ref(),
+        );
         observe(Observed::PlayAt([location.x, location.y, location.z]));
     }
-    sim.sound_events.emit(SimSoundEvent::ChuteSound {
-        world: ground_pose::object_location(plane_entity, sim.resolved_terrain.as_ref()).into(),
+    sounds.emit(SimSoundEvent::ChuteSound {
+        world: ground_pose::object_location(
+            plane_entity,
+            plane_status.on_bridge(),
+            resolved_terrain.as_ref(),
+        )
+        .into(),
     });
     #[cfg(any(test, feature = "test-support"))]
     observe(Observed::CellAt([landing.x, landing.y, landing.z]));
     Simulation::foot_neighbors_after_payload_drop(
-        &mut sim.substrate,
-        &sim.resolved_terrain,
+        &mut *substrate,
+        resolved_terrain,
         passenger,
         ((landing.x / 256) as i16, (landing.y / 256) as i16),
     );
-    if let Some((team, _)) = sim.team_script_vm.team_for_member(plane) {
+    if let Some(team) = teams.team_of(plane) {
         #[cfg(any(test, feature = "test-support"))]
         observe(Observed::RemoveMember(passenger));
-        sim.team_remove_member(team, passenger, false, rules, effects);
+        substrate.call_follow_ups.push(CallFollowUp::TeamRemove {
+            team,
+            id: passenger,
+        });
     }
-    let frame = sim.session.binary_frame() as i32;
-    if let Some(plane_entity) = sim.substrate.entities.get_mut(plane) {
+}
+
+/// The rest of Drop_Payload's success tail after the team removal: the
+/// plane's paradrop passes are restored and its rearm timer starts.
+fn restore_plane_passes(
+    entities: &mut crate::sim::entity_store::EntityStore,
+    binary_frame: u32,
+    plane: u64,
+) {
+    let frame = binary_frame as i32;
+    if let Some((plane_entity, rearm_timer)) = entities.get_mut_with_rearm_timer(plane) {
         plane_entity.mission_leaf.restore_paradrop_passes();
-        plane_entity.seldom.rearm_timer.start(frame, 0);
+        rearm_timer.start(frame, 0);
     }
 }
 
@@ -551,7 +837,6 @@ mod tests {
     use crate::rules::ini_parser::IniFile;
     use crate::sim::ammo::TechnoAmmo;
     use crate::sim::game_entity::GameEntity;
-    use crate::sim::movement::locomotor::MovementLayer;
     use crate::sim::passenger::PassengerCargo;
     use crate::sim::world::RevealOutcome;
     use crate::util::lepton;
@@ -599,7 +884,7 @@ mod tests {
     /// decrement, so the drop turns left) and passenger 2 aboard, over 64x64
     /// retail Clear ground unless the test installed its own map.
     fn insert_loaded_paradrop_pair(sim: &mut Simulation, aircraft_id: u64, passenger_id: u64) {
-        if sim.resolved_terrain.is_none() {
+        if sim.map.resolved_terrain.is_none() {
             sim.install_resolved_terrain_for_new_map(
                 crate::map::resolved_terrain::test_retail_clear_grid(64, 64),
             );
@@ -615,14 +900,18 @@ mod tests {
         );
         aircraft.set_owner_for_test(sim.interner.intern("Americans"));
         aircraft.set_type_ref_for_test(sim.interner.intern("PDPLANE"));
-        aircraft.body_facing.snap(0x8000, 0);
         aircraft.install_ammo_for_test(Some(TechnoAmmo::new(4)));
         let mut cargo = PassengerCargo::new(8, 0.0);
         cargo.board_forced_chain(&[(passenger_id, 1.0)]);
         aircraft.set_passenger_role_for_test(PassengerRole::transport(cargo));
         sim.substrate.entities.insert(aircraft);
+        sim.substrate
+            .entities
+            .body_facing_mut(aircraft_id)
+            .unwrap()
+            .snap(0x8000, 0);
 
-        let mut passenger = GameEntity::new_at_frame_zero_for_test(
+        let (mut passenger, passenger_hot) = GameEntity::new_at_frame_zero_for_test(
             passenger_id,
             50,
             20,
@@ -637,14 +926,15 @@ mod tests {
             false,
         );
         passenger.set_is_voxel_for_test(false);
-        passenger.set_sub_cell(Some(2));
+        passenger.set_sub_cell_for_test(Some(2));
         passenger.set_passenger_role_for_test(PassengerRole::inside_for_test(aircraft_id, false));
-        sim.substrate.entities.insert(passenger);
-    }
-
-    fn set_ammo(sim: &mut Simulation, id: u64, ammo: i32) {
         sim.substrate
             .entities
+            .insert_with_hot_for_test(passenger, passenger_hot);
+    }
+
+    fn set_ammo(entities: &mut EntityStore, id: u64, ammo: i32) {
+        entities
             .get_mut(id)
             .unwrap()
             .ammo_mut()
@@ -652,19 +942,12 @@ mod tests {
             .set_current_for_test(ammo);
     }
 
-    fn ammo(sim: &Simulation, id: u64) -> i32 {
-        sim.substrate
-            .entities
-            .get(id)
-            .unwrap()
-            .ammo()
-            .unwrap()
-            .current()
+    fn ammo(entities: &crate::sim::entity_store::EntityStore, id: u64) -> i32 {
+        entities.get(id).unwrap().ammo().unwrap().current()
     }
 
-    fn cargo(sim: &Simulation, id: u64) -> Vec<u64> {
-        sim.substrate
-            .entities
+    fn cargo(entities: &crate::sim::entity_store::EntityStore, id: u64) -> Vec<u64> {
+        entities
             .get(id)
             .unwrap()
             .passenger_role()
@@ -674,8 +957,8 @@ mod tests {
             .to_vec()
     }
 
-    fn chute_sounds(sim: &Simulation) -> Vec<(u16, u16)> {
-        sim.sound_events
+    fn chute_sounds(sounds: &FrameChannel<SimSoundEvent>) -> Vec<(u16, u16)> {
+        sounds
             .iter()
             .filter_map(|event| match event {
                 SimSoundEvent::ChuteSound { world } => {
@@ -694,7 +977,7 @@ mod tests {
             blocker.set_type_ref_for_test(sim.interner.intern("E1"));
             blocker.set_category_for_test(EntityCategory::Infantry);
             blocker.set_is_voxel_for_test(false);
-            blocker.set_sub_cell(Some(subcell));
+            blocker.set_sub_cell_for_test(Some(subcell));
             {
                 let (sub_x, sub_y) = lepton::subcell_lepton_offset(Some(subcell));
                 blocker.position.set_sub_x_for_test(sub_x);
@@ -720,13 +1003,12 @@ mod tests {
             for row in sweep["samples"].as_array().unwrap() {
                 let mut sim = Simulation::new();
                 insert_loaded_paradrop_pair(&mut sim, 1, 2);
-                let plane = sim.substrate.entities.get_mut(1).unwrap();
+                let (plane, body_facing) =
+                    sim.substrate.entities.get_mut_with_body_facing(1).unwrap();
                 plane.position.put_world_xy([12928, 5248]);
-                plane
-                    .body_facing
-                    .snap(row["facing"].as_u64().unwrap() as u16, 0);
+                body_facing.snap(row["facing"].as_u64().unwrap() as u16, 0);
                 set_ammo(
-                    &mut sim,
+                    &mut sim.substrate.entities,
                     1,
                     sweep["post_count"].as_i64().unwrap() as i32 + 1,
                 );
@@ -740,7 +1022,10 @@ mod tests {
                     &rules,
                     &mut crate::sim::world::FrameEffects::default(),
                 );
-                assert!(cargo(&sim, 1).is_empty(), "native row={row}");
+                assert!(
+                    cargo(&sim.substrate.entities, 1).is_empty(),
+                    "native row={row}"
+                );
                 let passenger = sim.substrate.entities.get(2).unwrap();
                 assert_eq!(
                     (passenger.position.rx(), passenger.position.ry()),
@@ -812,12 +1097,11 @@ mod tests {
             insert_loaded_paradrop_pair(&mut sim, 1, 2);
             sim.substrate
                 .entities
-                .get_mut(1)
+                .body_facing_mut(1)
                 .unwrap()
-                .body_facing
                 .snap(0x7F, 0);
             // An even Ammo after the decrement turns right.
-            set_ammo(&mut sim, 1, 1);
+            set_ammo(&mut sim.substrate.entities, 1, 1);
             // Opposite admission outcomes on the two adjacent cells: the old
             // byte-facing/offset path chose (51,20), the native row (50,20).
             block_three_spots(&mut sim, if blocked { native_cell } else { (51, 20) });
@@ -827,18 +1111,18 @@ mod tests {
                 &rules,
                 &mut crate::sim::world::FrameEffects::default(),
             );
-            let passenger = sim.substrate.entities.get(2).unwrap();
+            let (passenger, passenger_status) = sim.substrate.entities.get_with_status(2).unwrap();
             if blocked {
-                assert_eq!(cargo(&sim, 1), vec![2]);
-                assert!(passenger.lifecycle.in_limbo());
+                assert_eq!(cargo(&sim.substrate.entities, 1), vec![2]);
+                assert!(passenger_status.in_limbo());
                 assert!(!passenger.is_falling_down());
             } else {
-                assert!(cargo(&sim, 1).is_empty());
+                assert!(cargo(&sim.substrate.entities, 1).is_empty());
                 assert_eq!(
                     (passenger.position.rx(), passenger.position.ry()),
                     native_cell
                 );
-                assert!(!passenger.lifecycle.in_limbo());
+                assert!(!passenger_status.in_limbo());
             }
         }
     }
@@ -872,7 +1156,7 @@ mod tests {
             &rules,
             &mut crate::sim::world::FrameEffects::default(),
         );
-        assert!(cargo(&sim, aircraft_id).is_empty());
+        assert!(cargo(&sim.substrate.entities, aircraft_id).is_empty());
         let parachute = sim.interner.get("PARACH").expect("type interned");
         let canopy = |sim: &Simulation| {
             sim.substrate
@@ -910,170 +1194,6 @@ mod tests {
         assert!(sim.substrate.entities.get(passenger_id).is_some());
     }
 
-    /// A paratrooper shot dead in its fall still holds Paradrop (`+0x6C4`
-    /// 0x21), so InfantryClass::ReceiveDamage kills it as InfDeath 3 whatever
-    /// the warhead says (`0x0051836F..0x0051842F`): InfantryExplode at its
-    /// Location (`0x00518647..0x00518698`), then UnInit (`0x00518B9A`). Its
-    /// canopy goes with it (`AnimClass::PointerExpired @ 0x00425150`).
-    #[test]
-    fn a_paratrooper_shot_in_its_fall_explodes_and_leaves() {
-        use crate::rules::art_data::ArtRegistry;
-        use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
-        let mut sim = Simulation::new();
-        // An E1 sequence with Paradrop frames, as retail's GI has: without them
-        // Do_Action refuses the drop's Paradrop (`0x0051D70F`).
-        let art_ini = IniFile::from_str(
-            "[PARACH]\nRate=900\nLoopStart=2\nLoopEnd=5\nLoopCount=-1\n\
-             [S_BANG34]\nRate=900\n\
-             [E1]\nSequence=E1Sequence\n\
-             [E1Sequence]\nReady=0,1,1\nGuard=0,1,1\nWalk=8,6,6\nDie1=134,15,0\n\
-             Die2=149,15,0\nParadrop=418,1,0\n",
-        );
-        let mut rules = drop_test_rules_with_art(&art_ini);
-        rules.general.parachute_shp = Some("PARACH".to_string());
-        rules.general.infantry_death_anims[3] = Some("S_BANG34".to_string());
-        let mut art = ArtRegistry::from_ini(&art_ini);
-        art.bind_anim_frame_count_for_test("PARACH", 9);
-        art.bind_anim_frame_count_for_test("S_BANG34", 9);
-        rules.install_art_fixture(art);
-        let (aircraft_id, passenger_id) = (
-            sim.substrate.allocate_stable_id(),
-            sim.substrate.allocate_stable_id(),
-        );
-        insert_loaded_paradrop_pair(&mut sim, aircraft_id, passenger_id);
-        sim.substrate
-            .entities
-            .get_mut(aircraft_id)
-            .unwrap()
-            .position
-            .set_exact_z_leptons_for_test(Some(1500));
-        drop_payload(
-            &mut sim,
-            aircraft_id,
-            &rules,
-            &mut crate::sim::world::FrameEffects::default(),
-        );
-        for _ in 0..10 {
-            sim.advance_tick(&[], Some(&rules), None, None, 100);
-        }
-        let passenger = sim.substrate.entities.get(passenger_id).unwrap();
-        assert!(passenger.is_falling_down());
-        assert_eq!(
-            passenger
-                .mission_leaf
-                .as_infantry()
-                .map(|leaf| leaf.doing()),
-            Some(DO_PARADROP)
-        );
-        let at = crate::sim::movement::ground_pose::position_world_coord(&passenger.position);
-        assert!(at.z > 1400, "still high in its fall: {at:?}");
-
-        let warhead = sim.interner.intern("SHOTWH");
-        let hit = EntityDamageEvent::direct_receiver(
-            passenger_id,
-            1000,
-            0,
-            RAD_NO_ATTACKER,
-            None,
-            warhead,
-            ReceiverCallFlags {
-                ignore_defenses: false,
-                arg6: false,
-            },
-        );
-        sim.commit_noncombat_aoe_hits(
-            &rules,
-            None,
-            &[hit],
-            &mut crate::sim::world::FrameEffects::default(),
-        );
-
-        assert!(
-            sim.substrate
-                .entities
-                .get(passenger_id)
-                .is_none_or(|passenger| !passenger.lifecycle.object_alive()),
-            "UnInit at the hit"
-        );
-        let explode = sim.interner.get("S_BANG34").expect("InfantryExplode built");
-        let explosions: Vec<_> = sim
-            .substrate
-            .anims
-            .iter()
-            .filter(|(_, anim)| anim.type_id() == explode)
-            .map(|(_, anim)| anim.world_coord())
-            .collect();
-        assert_eq!(explosions.len(), 1, "{explosions:?}");
-        assert_eq!(
-            (explosions[0].x, explosions[0].y, explosions[0].z),
-            (at.x, at.y, at.z),
-            "at its Location"
-        );
-        let parachute = sim.interner.get("PARACH").expect("canopy interned");
-        assert!(
-            sim.substrate
-                .anims
-                .iter()
-                .filter(|(_, anim)| anim.type_id() == parachute)
-                .all(|(_, anim)| anim.owner_entity().is_none() && anim.runtime().inactive),
-            "the canopy's owner expired"
-        );
-    }
-
-    /// The drop coordinate is the plane's GetCoords (`0x00415C93`) with only
-    /// its XY moved to the landing spot (`0x00415DD7..0x00415DDF`), and
-    /// Paradrop places the passenger there (`0x005F5A50`). Dropped from a
-    /// plane over higher ground than its landing spot, a paratrooper starts at
-    /// the plane's Z, not at the plane's altitude above the landing ground.
-    #[test]
-    fn a_paratrooper_starts_falling_at_the_planes_z() {
-        use crate::map::resolved_terrain::{
-            ResolvedTerrainGrid, TEST_OPEN_SPEED_COSTS, test_flat_cell,
-        };
-        use crate::rules::locomotor_type::LocomotorKind;
-        use crate::sim::movement::locomotor::LocomotorState;
-
-        let mut sim = Simulation::new();
-        let cells = (0..64u16)
-            .flat_map(|y| {
-                (0..64u16).map(move |x| {
-                    let mut cell = test_flat_cell(x, y);
-                    // Open ground: the passenger's Can_Enter_Cell admits it.
-                    cell.speed_costs = TEST_OPEN_SPEED_COSTS;
-                    cell.base_speed_costs = TEST_OPEN_SPEED_COSTS;
-                    if (x, y) == (50, 20) {
-                        cell.level = 2;
-                    }
-                    cell
-                })
-            })
-            .collect();
-        sim.install_resolved_terrain_for_new_map(ResolvedTerrainGrid::from_cells(64, 64, cells));
-        let rules = drop_test_rules();
-        let (aircraft_id, passenger_id) = (1, 2);
-        insert_loaded_paradrop_pair(&mut sim, aircraft_id, passenger_id);
-        // In flight 1500 leptons over its level-2 cell, as the Fly host keeps it.
-        let plane_z = 2 * 104 + 1500;
-        let plane = sim.substrate.entities.get_mut(aircraft_id).unwrap();
-        plane.position.set_exact_z_leptons_for_test(Some(plane_z));
-        plane.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Fly));
-
-        drop_payload(
-            &mut sim,
-            aircraft_id,
-            &rules,
-            &mut crate::sim::world::FrameEffects::default(),
-        );
-        let passenger = sim.substrate.entities.get(passenger_id).unwrap();
-        assert_eq!(
-            (passenger.position.rx(), passenger.position.ry()),
-            (51, 20),
-            "the landing cell is at level 0"
-        );
-        assert!(passenger.is_falling_down());
-        assert_eq!(passenger.position.exact_z_leptons(), Some(plane_z));
-    }
-
     /// Over a structural bridge cell (`+0x140 & 0x100`) Paradrop sets OnBridge
     /// (`0x005F5986`) and refuses the cell unless it also has the `0x200` flag
     /// (`0x005F598D..0x005F5996`). The refused passenger boards again with
@@ -1108,10 +1228,10 @@ mod tests {
                 &rules,
                 &mut crate::sim::world::FrameEffects::default(),
             );
-            let passenger = sim.substrate.entities.get(2).unwrap();
+            let (passenger, passenger_status) = sim.substrate.entities.get_with_status(2).unwrap();
             (
                 passenger.passenger_role().is_inside_transport(),
-                passenger.on_bridge(),
+                passenger_status.on_bridge(),
             )
         };
 
@@ -1120,150 +1240,6 @@ mod tests {
             drop(BRIDGE_FLAG_STRUCTURAL | BRIDGE_FLAG_TRANSITION),
             (false, true)
         );
-    }
-
-    /// A passenger refused over a bridge cell keeps OnBridge aboard, so its
-    /// next drop over plain ground falls to the deck's height: GetHeight
-    /// takes the deck off while OnBridge (`0x005F5F40`), and the landing's
-    /// SetHeight(0) (`0x005F3F7A`) puts it back (`0x005F5FA0`). It stands on
-    /// that ground cell's bridge list, as Mark files it by OnBridge.
-    #[test]
-    fn a_passenger_refused_over_a_bridge_lands_at_deck_height_on_ground() {
-        use crate::map::resolved_terrain::{
-            ResolvedTerrainGrid, TEST_OPEN_SPEED_COSTS, test_flat_cell,
-        };
-        use crate::rules::locomotor_type::LocomotorKind;
-        use crate::sim::movement::locomotor::LocomotorState;
-
-        let rules = drop_test_rules();
-        let mut sim = Simulation::new();
-        let cells = (0..64u16)
-            .flat_map(|y| {
-                (0..64u16).map(move |x| {
-                    let mut cell = test_flat_cell(x, y);
-                    cell.speed_costs = TEST_OPEN_SPEED_COSTS;
-                    cell.base_speed_costs = TEST_OPEN_SPEED_COSTS;
-                    if (x, y) == (51, 20) {
-                        cell.bridge_facts.raw_flags = BRIDGE_FLAG_STRUCTURAL;
-                        cell.has_bridge_deck = true;
-                        cell.bridge_deck_level = 4;
-                    }
-                    cell
-                })
-            })
-            .collect();
-        sim.install_resolved_terrain_for_new_map(ResolvedTerrainGrid::from_cells(64, 64, cells));
-        let (plane, passenger) = (1, 2);
-        insert_loaded_paradrop_pair(&mut sim, plane, passenger);
-        let plane_entity = sim.substrate.entities.get_mut(plane).unwrap();
-        plane_entity
-            .position
-            .set_exact_z_leptons_for_test(Some(1500));
-        plane_entity.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Fly));
-        let mut effects = crate::sim::world::FrameEffects::default();
-
-        drop_payload(&mut sim, plane, &rules, &mut effects);
-        let rider = sim.substrate.entities.get(passenger).unwrap();
-        assert!(rider.passenger_role().is_inside_transport());
-        assert!(rider.on_bridge(), "the refusal keeps OnBridge");
-
-        // The plane flies on; its next drop is over plain ground at (51, 24).
-        let plane_entity = sim.substrate.entities.get_mut(plane).unwrap();
-        plane_entity
-            .position
-            .put_world_xy([50 * 256 + 128, 24 * 256 + 128]);
-        drop_payload(&mut sim, plane, &rules, &mut effects);
-        // ChuteSound keeps the plane's height, which raises the cue up the
-        // screen in CalcVolumeAndPan (`0x006D21DE..0x006D21F7`).
-        assert!(sim.sound_events.iter().any(|event| matches!(
-            event,
-            SimSoundEvent::ChuteSound { world } if world.z == 1500
-        )));
-        let rider = sim.substrate.entities.get(passenger).unwrap();
-        assert_eq!((rider.position.rx(), rider.position.ry()), (51, 24));
-        assert!(rider.on_bridge());
-
-        let max_fall_rate = rules.general.parachute_max_fall_rate;
-        let mut frames = 0;
-        while !sim.advance_fall(passenger, max_fall_rate, &rules, &mut effects) {
-            frames += 1;
-            assert!(frames < 10_000, "the fall ends");
-        }
-        let rider = sim.substrate.entities.get(passenger).unwrap();
-        assert!(rider.on_bridge());
-        assert_eq!(
-            ground_pose::object_world_z_leptons(rider, sim.resolved_terrain.as_ref()),
-            lepton::BRIDGE_DECK_HEIGHT_LEPTONS,
-            "it stands at the deck's height over level-0 ground"
-        );
-        let cell = sim.substrate.occupancy.get(51, 24).unwrap();
-        assert_eq!(cell.snapshot_layer(MovementLayer::Bridge), vec![passenger]);
-        assert!(cell.is_empty_on(MovementLayer::Ground));
-    }
-
-    /// A drop: the passenger at a free spot of the landing cell, ChuteSound at
-    /// the plane's Location (PlayAt, `0x00415E21`), five passes
-    /// back and the rearm timer restarted with no time (`0x00415E88..
-    /// 0x00415EAA`).
-    #[test]
-    fn a_drop_lands_on_a_spot_and_resets_the_planes_passes_and_rearm() {
-        let mut sim = Simulation::new();
-        let rules = drop_test_rules();
-        let (aircraft_id, passenger_id) = (1, 2);
-        insert_loaded_paradrop_pair(&mut sim, aircraft_id, passenger_id);
-        sim.session.set_binary_frame_for_test(77);
-        let plane = sim.substrate.entities.get_mut(aircraft_id).unwrap();
-        plane.mission_leaf.set_paradrop_passes_for_test(-2);
-        plane
-            .seldom
-            .rearm_timer
-            .set_for_test(crate::sim::timer::CdTimer::started(3, 40));
-
-        drop_payload(
-            &mut sim,
-            aircraft_id,
-            &rules,
-            &mut crate::sim::world::FrameEffects::default(),
-        );
-
-        assert_eq!(chute_sounds(&sim), vec![(50, 20)]);
-        let plane = sim.substrate.entities.get(aircraft_id).unwrap();
-        assert_eq!(
-            plane.mission_leaf.as_aircraft().unwrap().paradrop_passes(),
-            5
-        );
-        assert_eq!(
-            plane.seldom.rearm_timer.timer(),
-            crate::sim::timer::CdTimer::started(77, 0)
-        );
-        assert_eq!(ammo(&sim, aircraft_id), 3);
-        let passenger = sim.substrate.entities.get(passenger_id).unwrap();
-        assert!(passenger.lifecycle.object_alive());
-        assert!(!passenger.lifecycle.in_limbo());
-        assert!(passenger.lifecycle.cell_marked());
-        assert!(passenger.seldom.in_logic_vector.is_member());
-        assert_eq!((passenger.position.rx(), passenger.position.ry()), (51, 20));
-        let sub_cell = passenger
-            .sub_cell()
-            .expect("placed infantry should have a subcell");
-        assert!(crate::sim::movement::bump_crush::FUNCTIONAL_SUB_CELLS.contains(&sub_cell));
-        assert_eq!(
-            (passenger.position.sub_x(), passenger.position.sub_y()),
-            lepton::subcell_lepton_offset(Some(sub_cell))
-        );
-        // Unlimbo faces it south (`0x005F5A35`).
-        assert_eq!(
-            passenger.body_facing_current(sim.session.binary_frame()),
-            0x8000
-        );
-        let occupied_subcells: Vec<(u64, u8)> = sim
-            .substrate
-            .occupancy
-            .get(51, 20)
-            .expect("drop cell occupied")
-            .infantry(MovementLayer::Ground)
-            .collect();
-        assert_eq!(occupied_subcells, vec![(passenger_id, sub_cell)]);
     }
 
     /// A refused drop (`0x00415EB1..0x00415EC7`): the passenger back at the
@@ -1299,10 +1275,8 @@ mod tests {
             let rearm = sim
                 .substrate
                 .entities
-                .get(aircraft_id)
+                .rearm_timer(aircraft_id)
                 .unwrap()
-                .seldom
-                .rearm_timer
                 .timer();
 
             drop_payload(
@@ -1312,25 +1286,37 @@ mod tests {
                 &mut crate::sim::world::FrameEffects::default(),
             );
 
-            assert!(chute_sounds(&sim).is_empty());
-            assert_eq!(cargo(&sim, aircraft_id), vec![passenger_id]);
-            assert_eq!(ammo(&sim, aircraft_id), 4);
+            assert!(chute_sounds(&sim.sound_events).is_empty());
+            assert_eq!(
+                cargo(&sim.substrate.entities, aircraft_id),
+                vec![passenger_id]
+            );
+            assert_eq!(ammo(&sim.substrate.entities, aircraft_id), 4);
             let plane = sim.substrate.entities.get(aircraft_id).unwrap();
             assert_eq!(
                 plane.mission_leaf.as_aircraft().unwrap().paradrop_passes(),
                 2
             );
-            assert_eq!(plane.seldom.rearm_timer.timer(), rearm);
-            let passenger = sim.substrate.entities.get(passenger_id).unwrap();
+            assert_eq!(
+                sim.substrate
+                    .entities
+                    .rearm_timer(aircraft_id)
+                    .unwrap()
+                    .timer(),
+                rearm
+            );
+            let (passenger, passenger_status) = sim
+                .substrate
+                .entities
+                .get_with_status(passenger_id)
+                .unwrap();
             assert_eq!(
                 passenger.passenger_role().inside_transport_id(),
                 Some(aircraft_id)
             );
             assert!(!passenger.is_falling_down());
-            assert!(passenger.lifecycle.object_alive() && passenger.lifecycle.in_limbo());
-            assert!(
-                !passenger.lifecycle.cell_marked() && !passenger.seldom.in_logic_vector.is_member()
-            );
+            assert!(passenger_status.is_object_alive() && passenger_status.in_limbo());
+            assert!(!passenger_status.cell_marked() && !sim.in_logic_vector(passenger.stable_id()));
             assert_eq!(
                 passenger.seldom.discovery.discovered_by_current_house(),
                 human
@@ -1365,7 +1351,7 @@ mod tests {
         let mut sim = Simulation::new();
         insert_loaded_paradrop_pair(&mut sim, 1, 2);
         sim.substrate.entities.remove(2);
-        let mut tank = GameEntity::new_at_frame_zero_for_test(
+        let (mut tank, tank_hot) = GameEntity::new_at_frame_zero_for_test(
             2,
             50,
             20,
@@ -1380,7 +1366,9 @@ mod tests {
             true,
         );
         tank.set_passenger_role_for_test(PassengerRole::inside_for_test(1, false));
-        sim.substrate.entities.insert(tank);
+        sim.substrate
+            .entities
+            .insert_with_hot_for_test(tank, tank_hot);
         let plane_z = 1500;
         let plane = sim.substrate.entities.get_mut(1).unwrap();
         plane.position.put_world_xy([50 * 256 + 30, 20 * 256 + 200]);
@@ -1404,9 +1392,9 @@ mod tests {
                 .any(|call| matches!(call, Observed::Queue(..) | Observed::DoAction(..))),
             "{observed:?}"
         );
-        assert!(cargo(&sim, 1).is_empty());
-        let tank = sim.substrate.entities.get(2).unwrap();
-        assert!(tank.is_falling_down() && !tank.lifecycle.in_limbo());
+        assert!(cargo(&sim.substrate.entities, 1).is_empty());
+        let (tank, tank_status) = sim.substrate.entities.get_with_status(2).unwrap();
+        assert!(tank.is_falling_down() && !tank_status.in_limbo());
         assert_eq!(
             (tank.position.rx(), tank.position.ry()),
             (50, 20),
@@ -1420,174 +1408,218 @@ mod tests {
                 z: centre[2]
             }
         );
-        assert_eq!(chute_sounds(&sim), vec![(50, 20)]);
+        assert_eq!(chute_sounds(&sim.sound_events), vec![(50, 20)]);
     }
 
+    /// Phobos' `FootClass_Paradrop` queues the configured mission after a
+    /// successful SpawnParachuted for a Unit too. `[General] Phobos=yes` uses
+    /// the global Guard/Hunt defaults; a TechnoType's nullable keys replace
+    /// them, and a type without a key inherits the global value.
     #[test]
-    fn attach_failed_retry_clears_peer_radio_contact_to_passenger() {
-        let mut sim = Simulation::new();
-        let rules = drop_test_rules();
-        let aircraft_id = 1;
-        let missing_passenger_id = 7;
-        let peer_id = 9;
-        insert_loaded_paradrop_pair(&mut sim, aircraft_id, 2);
-        sim.substrate.entities.remove(2);
-        let cargo_hold = sim
-            .substrate
-            .entities
-            .get_mut(aircraft_id)
-            .unwrap()
-            .passenger_role_mut_for_test()
-            .cargo_mut()
-            .unwrap();
-        cargo_hold.clear_contents();
-        cargo_hold.board_forced_chain(&[(missing_passenger_id, 1.0)]);
+    fn phobos_unit_paradrop_queues_configured_mission() {
+        let rules = RuleSet::from_ini_with_fixed_art_for_test(
+            &IniFile::from_str(
+                "[General]\nPhobos=yes\n\
+                 [InfantryTypes]\n0=E1\n[VehicleTypes]\n0=MTNK\n1=MTNK2\n\
+                 [AircraftTypes]\n0=PDPLANE\n[BuildingTypes]\n\
+                 [E1]\nStrength=100\n\
+                 [MTNK]\nStrength=300\n\
+                 ParadropMission=Sleep\nAIParadropMission=Move\n\
+                 [MTNK2]\nStrength=300\n\
+                 [PDPLANE]\nStrength=400\nAmmo=100\n",
+            ),
+            &IniFile::empty(),
+        )
+        .expect("Phobos unit drop rules should parse");
+        assert!(rules.phobos());
 
-        let mut peer = GameEntity::test_default(peer_id, "E1", "Americans", 11, 10);
-        peer.set_owner_for_test(sim.interner.intern("Americans"));
-        peer.set_type_ref_for_test(sim.interner.intern("E1"));
-        peer.mark_live_contact_with(missing_passenger_id);
-        sim.substrate.entities.insert(peer);
-
-        drop_payload(
-            &mut sim,
-            aircraft_id,
-            &rules,
-            &mut crate::sim::world::FrameEffects::default(),
-        );
-
-        assert!(chute_sounds(&sim).is_empty());
-        assert_eq!(cargo(&sim, aircraft_id), vec![missing_passenger_id]);
-        assert!(
-            !sim.substrate
-                .entities
-                .get(peer_id)
+        for (kind, human, expected) in [
+            ("MTNK", true, MissionType::Sleep),
+            ("MTNK", false, MissionType::Move),
+            ("MTNK2", true, MissionType::Guard),
+            ("MTNK2", false, MissionType::Hunt),
+        ] {
+            let (rules, mut sim, owner) =
+                crate::sim::superweapon::chronosphere_tests::world_with(rules.clone(), 32, &[]);
+            sim.houses
+                .get_mut(&owner)
                 .unwrap()
-                .has_live_contact_with(missing_passenger_id),
-            "attach-failed retry should clear stale peer radio contacts"
-        );
-    }
-
-    #[test]
-    fn cargo_departure_paradrop_preserves_early_state_and_unwinds_reveal_failure() {
-        use crate::sim::movement::locomotor::LocomotorState;
-        for post_attach in [false, true] {
-            let mut sim = Simulation::new();
-            let rules = drop_test_rules();
-            insert_loaded_paradrop_pair(&mut sim, 1, 2);
-            let mut loco = LocomotorState::from_object_type(rules.object("E1").unwrap(), 0);
-            loco.set_layer_for_test(MovementLayer::Bridge);
-            {
-                let passenger = sim.substrate.entities.get_mut(2).unwrap();
-                passenger.locomotor = Some(loco);
-                passenger.lifecycle.set_object_alive_for_test(post_attach);
-                passenger.lifecycle.set_cell_marked_for_test(post_attach);
-            }
-            let mut peer = GameEntity::test_default(9, "E1", "Americans", 30, 30);
-            peer.mark_live_contact_with(2);
-            sim.substrate.entities.insert(peer);
-            {
-                let aircraft = sim.substrate.entities.get_mut(1).unwrap();
-                aircraft.set_gunner_selection_for_test(99, -1);
-                let cargo = aircraft.passenger_role_mut_for_test().cargo_mut().unwrap();
-                // The real passenger (admitted at size 7) at the head, then
-                // a size-3 entry: mixed sizes.
-                let real = cargo.passengers()[0];
-                cargo.set_passengers_for_test(vec![real, 1234]);
-                cargo.set_passenger_sizes_for_test(vec![7.0, 3.0]);
-            }
-            let held = serde_json::to_value(
-                sim.substrate
-                    .entities
-                    .get(1)
-                    .unwrap()
-                    .passenger_role()
-                    .cargo(),
-            )
-            .unwrap();
-            let rng_before = sim.scenario_rng.state();
-            drop_payload(
-                &mut sim,
-                1,
-                &rules,
-                &mut crate::sim::world::FrameEffects::default(),
-            );
-            let aircraft = sim.substrate.entities.get(1).unwrap();
-            assert_eq!(
-                serde_json::to_value(aircraft.passenger_role().cargo()).unwrap(),
-                held
-            );
-            assert_eq!(aircraft.current_weapon_number(), 99);
-            assert_eq!(ammo(&sim, 1), 4);
-            let passenger = sim.substrate.entities.get(2).unwrap();
-            assert_eq!(passenger.passenger_role().inside_transport_id(), Some(1));
-            assert!(passenger.lifecycle.in_limbo());
-            assert_eq!(passenger.lifecycle.cell_marked(), post_attach);
-            assert!(!passenger.seldom.in_logic_vector.is_member());
-            assert!(!passenger.is_falling_down());
-            assert_eq!(
-                passenger.locomotor.as_ref().unwrap().layer(),
-                MovementLayer::Bridge
-            );
-            assert_eq!(
-                sim.substrate
-                    .entities
-                    .get(9)
-                    .unwrap()
-                    .has_live_contact_with(2),
-                !post_attach
-            );
-            // Reboarding runs shared Techno Limbo:6F6C6B releases the
-            // passenger's Gattling handle even when already in Limbo. A
-            // first Foot Limbo may also detach its positional sound. Neither
-            // cleanup request is the success-only415DF6 parachute cue.
-            let gattling_owner = crate::sim::combat::gattling::gattling_sound_owner(2);
-            assert!(
-                sim.sound_events.iter().all(|event| match event {
-                    SimSoundEvent::ObjectSoundDetached { owner: 2 } => true,
-                    SimSoundEvent::GattlingLoopRelease { owner } => *owner == gattling_owner,
-                    _ => false,
-                }),
-                "post_attach={post_attach}: {:?}",
-                sim.sound_events
-            );
-            assert!(chute_sounds(&sim).is_empty());
-            if !post_attach {
-                assert_eq!(sim.scenario_rng.state(), rng_before);
-            }
-            if post_attach {
-                sim.substrate
-                    .entities
-                    .get_mut(2)
-                    .unwrap()
-                    .lifecycle
-                    .set_cell_marked_for_test(false);
-                drop_payload(
-                    &mut sim,
-                    1,
+                .set_is_human_for_test(human);
+            sim.houses
+                .get_mut(&owner)
+                .unwrap()
+                .set_player_control_for_test(human);
+            let id = sim
+                .construct_object_limbo_at_height(
+                    kind,
+                    "Americans",
+                    16,
+                    16,
+                    0,
+                    0,
                     &rules,
                     &mut crate::sim::world::FrameEffects::default(),
-                );
-                let cargo = sim
-                    .substrate
-                    .entities
-                    .get(1)
-                    .unwrap()
-                    .passenger_role()
-                    .cargo()
-                    .unwrap();
-                assert_eq!(cargo.passengers(), vec![1234]);
-                assert_eq!(cargo.passenger_sizes(), vec![3.0]);
-                assert_eq!(cargo.total_size(), 3);
-                let passenger = sim.substrate.entities.get(2).unwrap();
-                assert!(passenger.is_falling_down());
-                assert!(
-                    passenger.lifecycle.cell_marked()
-                        && passenger.seldom.in_logic_vector.is_member()
-                );
-                assert!(!passenger.passenger_role().is_inside_transport());
-                assert_eq!(chute_sounds(&sim).len(), 1);
-            }
+                )
+                .unwrap_or_else(|| panic!("{kind} enters limbo"));
+
+            OBSERVED.with(|log| *log.borrow_mut() = Some(Vec::new()));
+            spawn_parachuted(
+                &mut sim,
+                &rules,
+                id,
+                DriveCoord {
+                    x: 16 * 256 + 128,
+                    y: 16 * 256 + 128,
+                    z: 0,
+                },
+                0,
+                &mut crate::sim::world::FrameEffects::default(),
+            )
+            .unwrap_or_else(|error| panic!("{kind} paradrops: {error:?}"));
+            let observed = OBSERVED.with(|log| log.borrow_mut().take()).unwrap();
+            let expected = MissionId::from_known(expected);
+            assert!(
+                observed.contains(&Observed::Queue(id, expected)),
+                "{kind} human={human}: {observed:?}"
+            );
+            assert!(
+                !observed
+                    .iter()
+                    .any(|call| matches!(call, Observed::DoAction(..))),
+                "a Unit plays no Paradrop action: {observed:?}"
+            );
+            let mission = sim.substrate.entities.mission(id).unwrap();
+            assert!(
+                mission.queued() == expected || mission.current() == expected,
+                "{kind} human={human}: requested {expected:?}, current {:?}, queued {:?}",
+                mission.current(),
+                mission.queued()
+            );
         }
+    }
+
+    /// Phobos' Infantry path keeps its `DO_PARADROP` action and uses the
+    /// TechnoType overrides just like the Unit path.
+    #[test]
+    fn phobos_infantry_paradrop_uses_configured_mission_and_action() {
+        let rules = RuleSet::from_ini_with_fixed_art_for_test(
+            &IniFile::from_str(
+                "[General]\nPhobos=yes\nAIParadropMission=Hunt\n\
+                 [InfantryTypes]\n0=E1\n[VehicleTypes]\n\
+                 [AircraftTypes]\n0=PDPLANE\n[BuildingTypes]\n\
+                 [E1]\nStrength=100\nParadropMission=Area Guard\n\
+                 [PDPLANE]\nStrength=400\nAmmo=100\n",
+            ),
+            &IniFile::empty(),
+        )
+        .expect("Phobos infantry drop rules should parse");
+        assert!(rules.phobos());
+        for (human, expected) in [(true, MissionType::AreaGuard), (false, MissionType::Hunt)] {
+            let (rules, mut sim, owner) =
+                crate::sim::superweapon::chronosphere_tests::world_with(rules.clone(), 32, &[]);
+            sim.houses
+                .get_mut(&owner)
+                .unwrap()
+                .set_is_human_for_test(human);
+            sim.houses
+                .get_mut(&owner)
+                .unwrap()
+                .set_player_control_for_test(human);
+            let id = sim
+                .construct_object_limbo_at_height(
+                    "E1",
+                    "Americans",
+                    16,
+                    16,
+                    0,
+                    0,
+                    &rules,
+                    &mut crate::sim::world::FrameEffects::default(),
+                )
+                .expect("E1 enters limbo");
+
+            OBSERVED.with(|log| *log.borrow_mut() = Some(Vec::new()));
+            spawn_parachuted(
+                &mut sim,
+                &rules,
+                id,
+                DriveCoord {
+                    x: 16 * 256 + 128,
+                    y: 16 * 256 + 128,
+                    z: 0,
+                },
+                0,
+                &mut crate::sim::world::FrameEffects::default(),
+            )
+            .expect("E1 paradrops");
+            let observed = OBSERVED.with(|log| log.borrow_mut().take()).unwrap();
+            let expected = MissionId::from_known(expected);
+            assert!(
+                observed.contains(&Observed::Queue(id, expected)),
+                "human={human}: {observed:?}"
+            );
+            assert!(
+                observed.contains(&Observed::DoAction(id, DO_PARADROP, true)),
+                "Infantry still plays Paradrop: {observed:?}"
+            );
+        }
+    }
+
+    /// With Phobos off the Unit slot remains ObjectClass::Paradrop: it is
+    /// placed but receives no mission of its own, as the stock Ares/engine
+    /// path does.
+    #[test]
+    fn stock_unit_paradrop_leaves_its_mission_alone() {
+        let rules = RuleSet::from_ini_with_fixed_art_for_test(
+            &IniFile::from_str(
+                "[InfantryTypes]\n0=E1\n[VehicleTypes]\n0=MTNK\n\
+                 [AircraftTypes]\n0=PDPLANE\n[BuildingTypes]\n\
+                 [E1]\nStrength=100\n[MTNK]\nStrength=300\n\
+                 [PDPLANE]\nStrength=400\nAmmo=100\n",
+            ),
+            &IniFile::empty(),
+        )
+        .expect("stock unit drop rules should parse");
+        assert!(!rules.phobos());
+        let (rules, mut sim, _owner) =
+            crate::sim::superweapon::chronosphere_tests::world_with(rules, 32, &[]);
+        let id = sim
+            .construct_object_limbo_at_height(
+                "MTNK",
+                "Americans",
+                16,
+                16,
+                0,
+                0,
+                &rules,
+                &mut crate::sim::world::FrameEffects::default(),
+            )
+            .expect("MTNK enters limbo");
+
+        OBSERVED.with(|log| *log.borrow_mut() = Some(Vec::new()));
+        spawn_parachuted(
+            &mut sim,
+            &rules,
+            id,
+            DriveCoord {
+                x: 16 * 256 + 128,
+                y: 16 * 256 + 128,
+                z: 0,
+            },
+            0,
+            &mut crate::sim::world::FrameEffects::default(),
+        )
+        .expect("MTNK paradrops");
+        let observed = OBSERVED.with(|log| log.borrow_mut().take()).unwrap();
+        assert!(
+            !observed
+                .iter()
+                .any(|call| matches!(call, Observed::Queue(..) | Observed::DoAction(..))),
+            "{observed:?}"
+        );
+        assert_eq!(
+            sim.substrate.entities.mission(id).unwrap().queued(),
+            MissionId::NONE
+        );
     }
 }

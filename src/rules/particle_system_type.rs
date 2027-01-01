@@ -50,6 +50,11 @@ pub enum ParticleSystemBehavesLike {
     /// Constructor and unrecognized/empty ReadINI result.
     #[default]
     Unknown = -1,
+    /// Firestorm 2.0's sixth name (`0x00707B34`): the system a Webby
+    /// warhead leaves in each cell it webs (docs/en/ts-webs.md). gamemd's table
+    /// stops at Railgun. Declared last so the saved variant order of the
+    /// others stays as it was.
+    Web = 5,
 }
 
 impl ParticleSystemBehavesLike {
@@ -61,9 +66,10 @@ impl ParticleSystemBehavesLike {
             Self::Fire,
             Self::Spark,
             Self::Railgun,
+            Self::Web,
         ]
         .into_iter()
-        .zip(["Smoke", "Gas", "Fire", "Spark", "Railgun"])
+        .zip(["Smoke", "Gas", "Fire", "Spark", "Railgun", "Web"])
         .find_map(|(behavior, name)| s.eq_ignore_ascii_case(name).then_some(behavior))
     }
 }
@@ -84,9 +90,16 @@ pub struct ParticleSystemType {
     pub image: String,
     /// Inherited `ObjectTypeClass::ReadINI @ 0x005F92D0` AlphaImage buffer
     /// (`+0x213`, `char[25]`), separate from the particle system's Image.
-    pub(crate) alpha_image: String,
+    pub alpha_image: String,
     /// System-level behavior dispatch — selects the per-tick spawn / AI branch.
     pub behaves_like: ParticleSystemBehavesLike,
+    /// Phobos `AdjustTargetCoordsOnRotation=` (default `true`). When `false`,
+    /// `ParticleSystemClass::AI_Fire @ 0x0062F9A0` skips the rotating-owner
+    /// block at `0x0062FA41..0x0062FBAF`: the system keeps its last location
+    /// and aim instead of moving to the owner's FLH along its body heading.
+    /// The skip also leaves the block's "aim swung" byte clear, so a Fire
+    /// system that skips it does not take the every-third-frame spawn cadence.
+    pub adjust_target_coords_on_rotation: bool,
 
     // ── Core spawn / lifetime ────────────────────────────────────────
     /// Resolved `HoldsWhat` reference (the particle this system spawns),
@@ -158,7 +171,7 @@ impl ParticleSystemType {
     ///
     /// `holds_what` keeps the constructor's unbound value (-1, `0x006440B3`):
     /// `RuleSet` resolves the ordered Rules processor's binding.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_ini_section(name: &str, section: &IniSection) -> Self {
         Self::from_read_state(name, section, Self::read_behavior(section), None)
     }
@@ -183,6 +196,9 @@ impl ParticleSystemType {
             image: section.read_name("Image", 0x19).unwrap_or(name).to_owned(),
             alpha_image: section.read_object_alpha_image(""),
             behaves_like,
+            adjust_target_coords_on_rotation: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_bool("AdjustTargetCoordsOnRotation", true)
+            }),
             holds_what,
             spawns: section.read_bool("Spawns", false),
             spawn_frames: section.read_int("SpawnFrames", 1),
@@ -284,6 +300,7 @@ mod tests {
         assert!(!pst.laser);
         assert!(!pst.one_frame_light);
         assert_eq!(pst.laser_color, [0, 0, 0]);
+        assert!(pst.adjust_target_coords_on_rotation);
         // The native constructor and unknown reader result are -1.
         assert_eq!(pst.behaves_like, ParticleSystemBehavesLike::Unknown);
     }

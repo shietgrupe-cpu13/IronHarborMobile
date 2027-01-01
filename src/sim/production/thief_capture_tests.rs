@@ -1,6 +1,7 @@
 use crate::map::entities::EntityCategory;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::components::NavTargetRef;
+use crate::sim::game_entity::GameEntityFixtures;
 use crate::sim::house_state::HouseState;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::world::{FrameEffects, Simulation};
@@ -74,13 +75,17 @@ fn thief_capture_normal_ai_changes_owner_and_retains_captor_type() {
         .position
         .set_sub_x_for_test(SimFixed::from_num(64));
     approach(&mut sim, &rules, actor, target);
+    let (actor_entity, actor_status) = sim.substrate.entities.get_with_status(actor).unwrap();
     let from = crate::sim::movement::ground_pose::object_get_coords(
-        sim.substrate.entities.get(actor).unwrap(),
-        sim.resolved_terrain.as_ref(),
+        actor_entity,
+        actor_status.on_bridge(),
+        sim.map.resolved_terrain.as_ref(),
     );
+    let (target_entity, target_status) = sim.substrate.entities.get_with_status(target).unwrap();
     let to = crate::sim::movement::ground_pose::object_get_coords(
-        sim.substrate.entities.get(target).unwrap(),
-        sim.resolved_terrain.as_ref(),
+        target_entity,
+        target_status.on_bridge(),
+        sim.map.resolved_terrain.as_ref(),
     );
     assert_eq!([to.x - from.x, to.y - from.y, to.z - from.z], [70, 0, 0]);
     let rng = sim.scenario_rng.state();
@@ -88,9 +93,9 @@ fn thief_capture_normal_ai_changes_owner_and_retains_captor_type() {
     sim.infantry_action_turn(actor, &rules, None, &mut FrameEffects::default())
         .unwrap();
 
-    let car = sim.substrate.entities.get(target).unwrap();
+    let (car, car_core) = sim.substrate.entities.get_with_core(target).unwrap();
     assert_eq!(sim.interner.resolve(car.owner()), "Americans");
-    assert_eq!(car.health.current(), 300);
+    assert_eq!(car_core.health().current(), 300);
     assert_eq!(
         car.seldom.capture_infantry_type_index.get(),
         rules
@@ -118,7 +123,15 @@ fn thief_capture_normal_ai_changes_owner_and_retains_captor_type() {
         0
     );
     assert!(super::check_build_limit(
-        &sim,
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.production,
+        &sim.session,
+        &sim.debug_tools,
+        &sim.houses,
+        &sim.trigger_runtime,
+        &sim.ext_modules,
         &rules,
         owner,
         rules.object("THIEF").unwrap(),
@@ -126,7 +139,8 @@ fn thief_capture_normal_ai_changes_owner_and_retains_captor_type() {
     if rules.ares_form() {
         assert_eq!(
             super::ares_owned_build_limit_count(
-                &sim,
+                &sim.substrate.entities,
+                &sim.interner,
                 &rules,
                 &sim.houses[&owner],
                 rules.object("THIEF").unwrap(),
@@ -136,7 +150,15 @@ fn thief_capture_normal_ai_changes_owner_and_retains_captor_type() {
     } else {
         assert_eq!(
             super::can_build(
-                &sim,
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.production,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                &sim.trigger_runtime,
+                &sim.ext_modules,
                 &rules,
                 owner,
                 rules.object("THIEF").unwrap(),
@@ -151,13 +173,27 @@ fn thief_capture_normal_ai_changes_owner_and_retains_captor_type() {
     // Under its limit again; Ares 10024F80 (hook 0x50B370) still wants a
     // usable factory, and this house owns none.
     assert_eq!(
-        super::check_build_limit(&sim, &rules, owner, rules.object("THIEF").unwrap()),
+        super::check_build_limit(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            &rules,
+            owner,
+            rules.object("THIEF").unwrap()
+        ),
         rules.ares_form()
     );
     if rules.ares_form() {
         assert_eq!(
             super::ares_owned_build_limit_count(
-                &sim,
+                &sim.substrate.entities,
+                &sim.interner,
                 &rules,
                 &sim.houses[&owner],
                 rules.object("THIEF").unwrap(),
@@ -167,7 +203,15 @@ fn thief_capture_normal_ai_changes_owner_and_retains_captor_type() {
     } else {
         assert_eq!(
             super::can_build(
-                &sim,
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.production,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                &sim.trigger_runtime,
+                &sim.ext_modules,
                 &rules,
                 owner,
                 rules.object("THIEF").unwrap(),
@@ -224,9 +268,11 @@ fn thief_capture_keeps_the_original_role_alliance_and_distance_gates() {
         .position
         .set_sub_x_for_test(SimFixed::from_num(122)); // Exactly 128 away.
     approach(&mut sim, &rules, actor, target);
+    let (target_entity, target_status) = sim.substrate.entities.get_with_status(target).unwrap();
     let to = crate::sim::movement::ground_pose::object_get_coords(
-        sim.substrate.entities.get(target).unwrap(),
-        sim.resolved_terrain.as_ref(),
+        target_entity,
+        target_status.on_bridge(),
+        sim.map.resolved_terrain.as_ref(),
     );
     let retained = DriveCoord {
         x: to.x + 128,
@@ -273,12 +319,13 @@ fn thief_capture_keeps_the_original_role_alliance_and_distance_gates() {
         ),
     );
     let actor_id = actor;
-    let actor = sim.substrate.entities.get(actor_id).unwrap();
+    let (actor, actor_status) = sim.substrate.entities.get_with_status(actor_id).unwrap();
     assert_eq!(
         crate::sim::movement::motion_query::destination(actor),
         Some(crate::sim::movement::ground_pose::object_get_coords(
             actor,
-            sim.resolved_terrain.as_ref()
+            actor_status.on_bridge(),
+            sim.map.resolved_terrain.as_ref()
         ),),
         "a stopped Teleport destination is Location, not NullCoord"
     );

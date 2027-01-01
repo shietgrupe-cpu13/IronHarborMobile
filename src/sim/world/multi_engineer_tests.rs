@@ -5,6 +5,7 @@
 use super::*;
 use crate::sim::components::{DriveCoord, NavTargetRef};
 use crate::sim::mission::MissionId;
+use crate::sim::movement::ground_pose::foot_set_location_marked;
 use crate::sim::scenario_session::ScenarioGameMode;
 
 /// A retail GAPOWR (Strength 750) owned by the human Americans, with the
@@ -44,7 +45,22 @@ fn enter(sim: &mut Simulation, rules: &RuleSet, building: u64) -> bool {
         .unwrap()
         .navigation
         .set_nav_com_for_test(Some(NavTargetRef::Object { id: building }));
-    sim.foot_set_location_marked(
+    foot_set_location_marked(
+        sim.playfield_bounds(),
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.session,
+        &sim.fog,
+        &mut sim.lifecycle_test_events,
+        &mut sim.houses,
+        &mut sim.map.zone_grid,
+        &mut sim.map.path_grid,
+        &sim.map.structure_navigation_cells,
+        &mut sim.map.resolved_terrain,
+        &mut sim.map.overlay_grid,
+        &mut sim.power_states,
+        &sim.trigger_runtime,
         engineer,
         DriveCoord {
             x: 10 * 256 + 128,
@@ -53,22 +69,18 @@ fn enter(sim: &mut Simulation, rules: &RuleSet, building: u64) -> bool {
         },
         rules,
         None,
-        &mut FrameEffects::default(),
     );
     let result = sim
         .infantry_per_cell_building_entry(engineer, rules, None, &mut FrameEffects::default())
         .unwrap();
     assert!(result.return_before_foot);
-    sim.substrate
-        .entities
-        .get(engineer)
-        .is_some_and(|engineer| engineer.is_object_alive())
+    sim.substrate.entities.is_object_alive(engineer)
 }
 
 fn health_and_owner(sim: &Simulation, building: u64) -> (i32, &str) {
-    let building = sim.substrate.entities.get(building).unwrap();
+    let (building, hot) = sim.substrate.entities.get_with_hot(building).unwrap();
     (
-        building.health.current(),
+        hot.health().current(),
         sim.interner.resolve(building.owner()),
     )
 }
@@ -104,9 +116,8 @@ fn multi_engineers_wear_a_hostile_building_to_its_red_line_then_capture_it() {
     let (mut sim, building) = scene(rules, ScenarioGameMode::Skirmish, true);
     sim.substrate
         .entities
-        .get_mut(building)
+        .health_mut_for_test(building)
         .unwrap()
-        .health
         .set_for_test(400);
     assert!(!enter(&mut sim, rules, building));
     assert_eq!(health_and_owner(&sim, building), (93, "Americans"));
@@ -177,4 +188,42 @@ fn multi_engineer_damage_matches_the_native_slice() {
             "{row}"
         );
     }
+}
+
+#[test]
+fn a_walking_engineer_reports_the_captured_building_to_its_commander() {
+    use crate::rules::vera_ai::AiProfile;
+    use crate::sim::arena_fixture::clear_ground_ini;
+    use crate::sim::house_state::HouseDifficulty;
+    let rules = &RuleSet::from_ini(&clear_ground_ini(
+        "[Countries]\n0=Americans\n1=Russians\n[Americans]\nSide=GDI\n[Russians]\nSide=Nod\n\
+         [InfantryTypes]\n0=ENGINEER\n[ENGINEER]\nEngineer=yes\nStrength=75\nSpeed=4\n\
+         [BuildingTypes]\n0=GAPOWR\n[GAPOWR]\nStrength=750\nCapturable=yes\nRepairable=yes\nCost=800\n",
+    )).unwrap();
+    let (mut sim, building) = scene(rules, ScenarioGameMode::Skirmish, false);
+    sim.intern_rule_type_ids(rules);
+    sim.resolve_type_handles(rules);
+    let ai = sim.interner.get("Russians").unwrap();
+    let other = sim.interner.get("Americans").unwrap();
+    let house = sim.houses.get_mut(&ai).unwrap();
+    house.set_difficulty_for_test(HouseDifficulty::Hard);
+    house.play_ai_profile(AiProfile::Adaptive, rules, 0, 0);
+    assert!(!enter(&mut sim, rules, building));
+    let pending = |sim: &Simulation| {
+        sim.houses[&ai]
+            .vera_commander()
+            .unwrap()
+            .army
+            .pending_sales
+            .contains_key(&building)
+    };
+    assert_eq!(sim.entities().get(building).unwrap().owner(), ai);
+    assert!(pending(&sim));
+
+    // The old decision must not survive the loss, even if this site
+    // is given back to the same house before the next decision.
+    sim.change_owner_with_rules(building, other, rules, None, &mut FrameEffects::default());
+    assert!(!pending(&sim));
+    sim.change_owner_with_rules(building, ai, rules, None, &mut FrameEffects::default());
+    assert!(!pending(&sim));
 }

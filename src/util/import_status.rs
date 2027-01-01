@@ -1,9 +1,9 @@
 //! Progress and outcome of an asset import, from the copying thread to the UI.
 //!
 //! The copy runs on the platform's own thread (only it can read a Storage Access
-//! Framework tree), while the dialog lives in the event loop. This is the one
-//! hand-off between them: the platform posts events, the card drains them on the
-//! frame it draws.
+//! Framework tree or ZIP), while the dialog lives in the event loop. This is the
+//! one hand-off between them: the platform posts events, the card drains them on
+//! the frame it draws.
 //!
 //! ## Dependency rules
 //! - Part of util/: no dependencies on game modules.
@@ -14,13 +14,13 @@ use std::sync::Mutex;
 /// One thing the import did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportEvent {
-    /// The copy started; its total size is not known up front for a SAF tree.
+    /// The copy started; its total size is not known up front for a SAF tree or
+    /// a ZIP stream.
     Started,
     /// Bytes copied so far.
     Progress(u64),
-    /// Every file was copied and the config was written; the path is the copy
-    /// the next launch will read.
-    Done(String),
+    /// The copy is complete and VERA.INI selects it for the next launch.
+    Done,
     /// The copy stopped, with what to tell the player.
     Failed(String),
     /// Cancellation finished and the temporary copy was removed.

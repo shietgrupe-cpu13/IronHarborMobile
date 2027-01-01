@@ -4,10 +4,12 @@
 use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::sim::combat::threat_range::ScanMission;
+use crate::sim::world::greatest_threat_represented;
+use crate::sim::world::intern_rule_type_ids;
 
 fn guard_pick(rules: &RuleSet) -> (Option<u64>, u64) {
     let mut sim = crate::sim::arena_fixture::rival_arena(rules, 1);
-    sim.intern_rule_type_ids(rules);
+    intern_rule_type_ids(&mut sim.interner, rules);
     sim.resolve_type_handles(rules);
     let gi = sim
         .spawn_object("E1", "Americans", 10, 10, 64, rules)
@@ -17,15 +19,40 @@ fn guard_pick(rules: &RuleSet) -> (Option<u64>, u64) {
         .expect("wounded Grizzly");
     // The player has seen both enemies: the campaign scan gate needs +0x41B.
     crate::sim::arena_fixture::discover(&mut sim, tank);
-    let target = sim.substrate.entities.get_mut(tank).unwrap();
-    target.health.set_for_test(target.health.current() / 2);
+    let target_health = sim.substrate.entities.health_mut_for_test(tank).unwrap();
+    target_health.set_for_test(target_health.current() / 2);
     let enemy_gi = sim
         .spawn_object("E1", "Russians", 12, 12, 64, rules)
         .expect("healthy enemy GI in the same scan ring");
     crate::sim::arena_fixture::discover(&mut sim, enemy_gi);
     (
-        sim.greatest_threat_represented(rules, None, gi, ScanMission::Guard, None)
-            .and_then(crate::sim::combat::TargetKind::object_id),
+        greatest_threat_represented(
+            sim.playfield_bounds(),
+            sim.playfield_size_height(),
+            &mut sim.substrate,
+            &sim.bombs,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.terrain_objects,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &sim.fog,
+            &sim.house_alliances,
+            &sim.active_wave_links,
+            &*sim.team_script_vm,
+            &sim.houses,
+            sim.map.zone_grid.as_ref(),
+            sim.map.path_grid.as_deref(),
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            &sim.power_states,
+            rules,
+            None,
+            gi,
+            ScanMission::Guard,
+            None,
+        )
+        .and_then(crate::sim::combat::TargetKind::object_id),
         tank,
     )
 }

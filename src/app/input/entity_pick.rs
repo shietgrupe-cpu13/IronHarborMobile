@@ -8,9 +8,12 @@
 //! ## Dependency rules
 //! - Part of the app layer — may depend on everything.
 
-use crate::app::types::HoverTargetKind;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::match_runtime::tactical_queries;
+use crate::app::types::{HoverTargetKind, PaintedAnchors, RadarContact, ScreenSpan};
 use crate::map::entities::EntityCategory;
-use crate::rules::ruleset::RuleSet;
+use crate::render::locomotor_visual::HighTerrainLift;
+use crate::rules::ruleset::{BuildingTypeSelectAdmission, RuleSet};
 use crate::sim::entity_store::EntityStore;
 use crate::sim::intern::InternedId;
 use crate::sim::occupancy::CellObjectMember;
@@ -19,8 +22,17 @@ use crate::sim::world::ControlProjection;
 
 /// Selection uses the last prepared presentation sample, not a temporary
 /// mutation of authoritative entities. Native callers/tests retain raw geometry.
-pub(crate) trait PickSource: Copy {
+/// Where an object is drawn is [`ScreenPickSource`]'s: the type selections
+/// that read no position take any source.
+pub trait PickSource: Copy {
     fn entities(&self) -> &EntityStore;
+    fn terrain(&self) -> Option<&crate::map::resolved_terrain::ResolvedTerrainGrid> {
+        None
+    }
+    /// Anchors of the units actually drawn, independent of camera motion.
+    fn painted_anchors(&self) -> Option<&PaintedAnchors> {
+        None
+    }
     /// Type facts are supplied by the live presentation view. Bare stores used
     /// for Tactical6DA380 fixtures have no rules and leave Display's gate open.
     fn type_invisible(&self, _entity: &crate::sim::game_entity::GameEntity) -> bool {
@@ -33,9 +45,6 @@ pub(crate) trait PickSource: Copy {
     fn invisible_in_game_building(&self, _entity: &crate::sim::game_entity::GameEntity) -> bool {
         false
     }
-    fn screen_position(&self, entity: &crate::sim::game_entity::GameEntity) -> (f32, f32) {
-        crate::render::locomotor_visual::screen_position(entity)
-    }
     /// The cell's ground-list head the point picker falls back to. A bare
     /// EntityStore has no cell lists.
     fn first_ground_cell_object(&self, _cell: (u16, u16)) -> Option<CellObjectMember> {
@@ -46,6 +55,12 @@ pub(crate) trait PickSource: Copy {
     /// EntityStore has neither.
     fn fog_of_war_cell_building(&self, _cell: (u16, u16)) -> Option<u64> {
         None
+    }
+    /// Whether `FogState::is_object_fogged` hides live buildings from `player`:
+    /// false for defeated houses and seated observers whose entire map is
+    /// revealed without FogOfWar concealment.
+    fn object_fog_active(&self, _player: InternedId) -> bool {
+        true
     }
     /// Has the presentation left this object out of the draw plan? No pick
     /// may find what is not drawn. Only VERA's translucent fog does this;
@@ -76,6 +91,18 @@ pub(crate) trait PickSource: Copy {
     fn selection_control(&self) -> Option<ControlProjection<'_>> {
         None
     }
+    /// Full runtime selectability check matching simulation selection gates
+    /// (limbo, warp-out, disguise concealment, mission-only, spawned aircraft).
+    /// Bare `EntityStore` fixtures without a simulation leave this open.
+    fn can_select_entity(&self, _stable_id: u64, _rules: &RuleSet) -> bool {
+        true
+    }
+    /// `VeinholeMonsterClass::Add_To_Selectables @ 0x6D4656`: the monster is
+    /// not a Cell occupier, so native scores it in the anchor pass from its
+    /// hole cell centre. Return `(Terrain id, projected anchor)`.
+    fn selectable_veinholes(&self) -> Vec<(u64, (f32, f32))> {
+        Vec::new()
+    }
 }
 impl PickSource for &EntityStore {
     fn entities(&self) -> &EntityStore {
@@ -83,7 +110,28 @@ impl PickSource for &EntityStore {
     }
 }
 
-pub(crate) trait PickWorld: PickSource {
+/// A [`PickSource`] that knows where its objects are drawn, as the point
+/// pick, the band and the double-click read it. In play that is the
+/// presented world ([`presented`]), which places buildings on high terrain
+/// as the player's `[graphics] high_terrain_building_lift` draws them; the
+/// bare stores of the tests place them as gamemd does.
+pub trait ScreenPickSource: PickSource {
+    /// A tag can still alter the selection before this input commits.
+    fn selection_may_change(&self) -> bool {
+        false
+    }
+
+    /// Where `entity` is drawn, in projected world pixels.
+    fn screen_position(&self, entity: &crate::sim::game_entity::GameEntity) -> (f32, f32);
+}
+#[cfg(any(test, feature = "test-support"))]
+impl ScreenPickSource for &EntityStore {
+    fn screen_position(&self, entity: &crate::sim::game_entity::GameEntity) -> (f32, f32) {
+        crate::render::locomotor_visual::screen_position(entity, HighTerrainLift::Native)
+    }
+}
+
+pub trait PickWorld: ScreenPickSource {
     fn simulation(&self) -> &crate::sim::world::Simulation;
     /// The rules the Ground draw order reads (`Simulation::ground_draw_order`).
     fn rules(&self) -> Option<&RuleSet> {
@@ -91,6 +139,9 @@ pub(crate) trait PickWorld: PickSource {
     }
 }
 impl PickSource for &crate::sim::world::Simulation {
+    fn terrain(&self) -> Option<&crate::map::resolved_terrain::ResolvedTerrainGrid> {
+        self.resolved_terrain()
+    }
     fn entities(&self) -> &EntityStore {
         crate::sim::world::Simulation::entities(self)
     }
@@ -107,10 +158,53 @@ impl PickSource for &crate::sim::world::Simulation {
             crate::sim::movement::locomotor::MovementLayer::Ground,
         )
     }
+    fn object_fog_active(&self, player: InternedId) -> bool {
+        !self.viewer_is_defeated(Some(player))
+    }
     fn selection_control(&self) -> Option<ControlProjection<'_>> {
         Some(self.control_projection())
     }
+    fn can_select_entity(&self, stable_id: u64, rules: &RuleSet) -> bool {
+        self.can_select_object(stable_id, rules)
+    }
+    fn selectable_veinholes(&self) -> Vec<(u64, (f32, f32))> {
+        self.terrain_objects()
+            .veinhole_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let object = self.terrain_objects().get(id)?;
+                let runtime = object.veinhole()?;
+                if runtime.dead {
+                    return None;
+                }
+                let coord = object.world_coord();
+                let (screen_x, screen_y) =
+                    crate::util::lepton::absolute_leptons_to_screen(coord.x, coord.y, coord.z);
+                // `Draw_It` selects at `drawpoint.Y + 49`, i.e. the cell
+                // anchor before the shape's 49 px lift. Terrain's draw point
+                // is that same anchor: world centre minus half a tile.
+                Some((
+                    id,
+                    (
+                        screen_x - crate::map::terrain::TILE_WIDTH / 2.0,
+                        screen_y - crate::map::terrain::TILE_HEIGHT / 2.0,
+                    ),
+                ))
+            })
+            .collect()
+    }
 }
+#[cfg(any(test, feature = "test-support"))]
+impl ScreenPickSource for &crate::sim::world::Simulation {
+    fn selection_may_change(&self) -> bool {
+        self.has_pending_selection_gesture()
+    }
+
+    fn screen_position(&self, entity: &crate::sim::game_entity::GameEntity) -> (f32, f32) {
+        crate::render::locomotor_visual::screen_position(entity, HighTerrainLift::Native)
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
 impl PickWorld for &crate::sim::world::Simulation {
     fn simulation(&self) -> &crate::sim::world::Simulation {
         self
@@ -118,20 +212,30 @@ impl PickWorld for &crate::sim::world::Simulation {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PresentedWorld<'a> {
+pub struct PresentedWorld<'a> {
     pub sim: &'a crate::sim::world::Simulation,
     pub rules: Option<&'a RuleSet>,
-    /// [`crate::app::presentation::instances::translucent_fog_viewer`].
+    pub painted_anchors: Option<&'a PaintedAnchors>,
+    /// [`crate::app::match_runtime::tactical_queries::translucent_fog_viewer_for`].
     pub translucent_viewer: Option<InternedId>,
+    /// Where buildings on high terrain are drawn, and so picked
+    /// ([`crate::app::config::Config::high_terrain_building_lift`]).
+    pub high_terrain: HighTerrainLift,
 }
 impl PickSource for PresentedWorld<'_> {
+    fn terrain(&self) -> Option<&crate::map::resolved_terrain::ResolvedTerrainGrid> {
+        self.sim.resolved_terrain()
+    }
+    fn painted_anchors(&self) -> Option<&PaintedAnchors> {
+        self.painted_anchors
+    }
     fn type_invisible(&self, entity: &crate::sim::game_entity::GameEntity) -> bool {
         self.rules
             .and_then(|rules| self.sim.object_type(entity.type_ref(), rules))
             .is_some_and(|object| object.invisible)
     }
     fn invisible_in_game_building(&self, entity: &crate::sim::game_entity::GameEntity) -> bool {
-        entity.category() == EntityCategory::Structure
+        entity.category().is_structure()
             && self
                 .rules
                 .and_then(|rules| self.sim.object_type(entity.type_ref(), rules))
@@ -140,28 +244,60 @@ impl PickSource for PresentedWorld<'_> {
     fn entities(&self) -> &EntityStore {
         self.sim.entities()
     }
-    fn screen_position(&self, entity: &crate::sim::game_entity::GameEntity) -> (f32, f32) {
-        let (x, y) = crate::render::locomotor_visual::screen_position(entity);
-        (x, y - f32::from(entity.ion_blast_lift_pixels()))
-    }
     fn first_ground_cell_object(&self, cell: (u16, u16)) -> Option<CellObjectMember> {
         self.sim.first_ground_cell_object(cell)
     }
     fn fog_of_war_cell_building(&self, cell: (u16, u16)) -> Option<u64> {
         PickSource::fog_of_war_cell_building(&self.sim, cell)
     }
+    fn object_fog_active(&self, player: InternedId) -> bool {
+        PickSource::object_fog_active(&self.sim, player)
+    }
     fn conceals(&self, entity: &crate::sim::game_entity::GameEntity) -> bool {
-        self.translucent_viewer.is_some_and(|viewer| {
-            crate::app::presentation::instances::translucent_fog_conceals(
-                self.sim,
-                viewer,
-                &entity.position,
-                entity.owner(),
-            )
-        })
+        let Some(viewer) = self.translucent_viewer else {
+            return false;
+        };
+        tactical_queries::translucent_fog_conceals_entity(self.sim, viewer, entity)
+            || (entity.category().is_structure()
+                && self
+                    .rules
+                    .and_then(|rules| self.sim.object_type(entity.type_ref(), rules))
+                    .and_then(|object| {
+                        tactical_queries::civilian_exterior_owner(self.sim, viewer, entity, object)
+                    })
+                    .is_some())
     }
     fn selection_control(&self) -> Option<ControlProjection<'_>> {
         Some(self.sim.control_projection())
+    }
+    fn can_select_entity(&self, stable_id: u64, rules: &RuleSet) -> bool {
+        self.sim.can_select_object(stable_id, rules)
+    }
+    fn selectable_veinholes(&self) -> Vec<(u64, (f32, f32))> {
+        PickSource::selectable_veinholes(&self.sim)
+    }
+}
+impl ScreenPickSource for PresentedWorld<'_> {
+    fn selection_may_change(&self) -> bool {
+        self.sim.has_pending_selection_gesture()
+    }
+
+    fn screen_position(&self, entity: &crate::sim::game_entity::GameEntity) -> (f32, f32) {
+        if let Some(&[x, y]) = self
+            .painted_anchors
+            .and_then(|drawn| drawn.units.get(&entity.stable_id()))
+        {
+            return (x, y);
+        }
+        let (x, y) = crate::render::locomotor_visual::screen_position(entity, self.high_terrain);
+        (
+            x,
+            y - f32::from(
+                self.sim
+                    .entities()
+                    .ion_blast_lift_pixels(entity.stable_id()),
+            ),
+        )
     }
 }
 impl PickWorld for PresentedWorld<'_> {
@@ -172,14 +308,25 @@ impl PickWorld for PresentedWorld<'_> {
         self.rules
     }
 }
-pub(crate) fn presented<'a>(
-    state: &'a crate::app::AppState,
+pub fn presented_for<'a>(
+    config: &'a crate::app::config::Config,
+    sim_runtime: &'a SimHost,
+    sandbox_full_visibility: bool,
+    painted_anchors: Option<&'a PaintedAnchors>,
+    rules: Option<&'a crate::rules::ruleset::RuleSet>,
     sim: &'a crate::sim::world::Simulation,
 ) -> PresentedWorld<'a> {
     PresentedWorld {
         sim,
-        rules: state.rules(),
-        translucent_viewer: crate::app::presentation::instances::translucent_fog_viewer(state, sim),
+        rules,
+        painted_anchors,
+        translucent_viewer: tactical_queries::translucent_fog_viewer_for(
+            config,
+            sandbox_full_visibility,
+            sim_runtime.local_player_owner(),
+            sim,
+        ),
+        high_terrain: config.high_terrain_building_lift(),
     }
 }
 
@@ -190,26 +337,18 @@ const PICK_DISTANCE_THRESHOLD: f32 = 200.0;
 /// The simulation's house table, as the picker needs it: owner → player state.
 type HouseStates = crate::sim::houses::Houses;
 
-/// Ordered calls into the native selection vector. `clear` runs first,
-/// `deselect` removes exact members without disturbing survivors, and `select`
-/// is consumed in source encounter order (the insertion policy is owned by the
-/// app selection ledger).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct SelectionMutation {
-    pub(crate) clear: bool,
-    pub(crate) deselect: Vec<u64>,
-    pub(crate) select: Vec<u64>,
-}
+use crate::sim::command::SelectionKind;
+pub use crate::sim::command::SelectionMutation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TypeSelectTapResult {
-    pub(crate) mutation: SelectionMutation,
-    pub(crate) outcome: crate::app::types::TypeSelectOutcome,
-    pub(crate) across_map: bool,
+pub struct TypeSelectTapResult {
+    pub mutation: SelectionMutation,
+    pub outcome: crate::app::types::TypeSelectOutcome,
+    pub across_map: bool,
 }
 
 /// EntityStore keys are monotonic object identities, hence creation order.
-pub(crate) fn map_entity_creation_order(entities: &EntityStore) -> Vec<u64> {
+pub fn map_entity_creation_order(entities: &EntityStore) -> Vec<u64> {
     entities.values().map(|entity| entity.stable_id()).collect()
 }
 
@@ -228,35 +367,34 @@ fn pick_distance_sq(dx: f32, dy: f32) -> f32 {
 /// the click. ProcessClickCoords692515 calls TacticalPick6DA380 once before
 /// passing that same identity to DetermineAction and LeftUp693271/69328B:
 /// a Techno classified for the local player, or a Terrain object.
-pub(crate) fn hover_object_at_point(
+pub fn hover_object_at_point(
     source: impl PickWorld,
     world_x: f32,
     world_y: f32,
     local_owner: &str,
     ignore_visibility: bool,
 ) -> Option<HoverObject> {
-    hover_object_in_frame(
+    tactical_hover_object_at_point(
         source,
-        None,
+        None::<std::iter::Empty<_>>,
         world_x,
         world_y,
         local_owner,
         ignore_visibility,
+        false,
     )
 }
 
-/// [`hover_object_at_point`], scoring only the objects whose span in `frame`
-/// lies near the point ([`may_pick`]), without reading the others. `frame`
-/// is captured from `source`'s world; the pick finds the same object.
-fn hover_object_in_frame(
+/// Pick from nearby spans in display order. Tooltips need just the
+/// object, including in an observer view with no player to classify it for.
+pub fn pick_object_with_spans<'a>(
     source: impl PickWorld,
-    frame: Option<&crate::app::presentation::frame::PresentationFrame>,
+    pick_spans: Option<impl Iterator<Item = (&'a u64, ScreenSpan)>>,
     world_x: f32,
     world_y: f32,
-    local_owner: &str,
+    viewer: Option<InternedId>,
     ignore_visibility: bool,
-) -> Option<HoverObject> {
-    use crate::app::presentation::display_members::ObjectKind;
+) -> Option<CellObjectMember> {
     let sim = source.simulation();
     let fog = (!ignore_visibility).then_some(sim.fog());
     let pick = |order: &mut dyn Iterator<Item = &u64>| {
@@ -264,32 +402,34 @@ fn hover_object_in_frame(
             source,
             order,
             fog,
-            sim.interner().get(local_owner),
+            viewer,
             world_x,
             world_y,
             sim.resolved_terrain(),
         )
     };
-    let picked = match frame {
-        Some(frame) => {
-            let picked = pick(
-                &mut frame
-                    .display_members(sim)
-                    .objects()
-                    .iter()
-                    .filter(|member| match member.kind {
-                        ObjectKind::Record { span, .. } => may_pick(span, world_x, world_y),
-                        ObjectKind::Bullet | ObjectKind::Debris => false,
-                    })
-                    .map(|member| &member.id),
-            );
+    match pick_spans {
+        Some(spans) => {
+            // A drawn unit may have moved beyond the span at its new position.
+            // Test the anchors on screen once, keeping the draw list's order
+            // for ties. Most cursor positions have no more than one candidate.
+            let nearby: Vec<u64> = source
+                .painted_anchors()
+                .into_iter()
+                .flat_map(|drawn| drawn.units.iter())
+                .filter_map(|(&id, &[x, y])| {
+                    (pick_distance_sq(x - world_x, y - world_y) < PICK_DISTANCE_THRESHOLD)
+                        .then_some(id)
+                })
+                .collect();
+            let picked = pick(&mut spans.filter_map(|(id, span)| {
+                (may_pick(span, world_x, world_y) || nearby.contains(id)).then_some(id)
+            }));
             // The cross-check picks again over every drawn object: debug
             // builds only.
             if cfg!(debug_assertions) {
-                let unfiltered = pick(
-                    &mut crate::app::presentation::instances::display_draw_ids(sim, source.rules())
-                        .iter(),
-                );
+                let unfiltered =
+                    pick(&mut tactical_queries::display_draw_ids(sim, source.rules()).iter());
                 assert_eq!(
                     picked, unfiltered,
                     "the pick's pre-filter passed by the object at {world_x}, {world_y}"
@@ -297,47 +437,15 @@ fn hover_object_in_frame(
             }
             picked
         }
-        None => pick(
-            &mut crate::app::presentation::instances::display_draw_ids(sim, source.rules()).iter(),
-        ),
-    };
-    let stable_id = match picked? {
-        CellObjectMember::Entity(id) => id,
-        CellObjectMember::Terrain(id) => return Some(HoverObject::Terrain(id)),
-    };
-    hover_object_by_id(sim, stable_id, local_owner)
+        None => pick(&mut tactical_queries::display_draw_ids(sim, source.rules()).iter()),
+    }
 }
 
 /// Whether an object whose span is `span` can win the pick at `x`, `y`: its
 /// pick point lies in the span, and `dx² + 0.5·dy² < 200`
 /// ([`PICK_DISTANCE_THRESHOLD`]) needs `|dx|` under 14.2 and `|dy|` under 20.
-fn may_pick(span: crate::app::presentation::display_members::ScreenSpan, x: f32, y: f32) -> bool {
+fn may_pick(span: ScreenSpan, x: f32, y: f32) -> bool {
     (span.x - x).abs() < 15.0 && y > span.top - 21.0 && y < span.bottom + 21.0
-}
-
-/// [`hover_object_at_point`] at the cursor for the local player: the one
-/// TacticalPick of a frame, whose target both the cursor's action and the
-/// hover health bar read. With the world home the frame is the home
-/// world's, so the pick asks only the objects near the cursor.
-pub(crate) fn cursor_hover_object(state: &crate::app::AppState) -> Option<HoverObject> {
-    let host = &state.match_state.sim_runtime;
-    let sim = &host.runtime()?.simulation;
-    let frame = (!host.is_lent()).then(|| host.frame()).flatten();
-    let owner = crate::app::input::commands::preferred_local_owner_name(state)?;
-    let (world_x, world_y) = crate::app::match_runtime::sim_tick::screen_point_to_world(
-        state,
-        state.match_state.input.cursor_x,
-        state.match_state.input.cursor_y,
-    );
-    tactical_hover_object_at_point(
-        presented(state, sim),
-        frame,
-        world_x,
-        world_y,
-        &owner,
-        state.match_state.sandbox_full_visibility,
-        crate::app::input::campaign_input::is_locked(state),
-    )
 }
 
 /// Live tactical hover admission, separate from raw geometric picking.
@@ -347,9 +455,9 @@ pub(crate) fn cursor_hover_object(state: &crate::app::AppState) -> Option<HoverO
 /// Native Display (0x004AAEEC) sets Techno+0x431 and Techno AI (0x006F9E65)
 /// clears it. This immediate suppression does not retain that old flag until
 /// its object's next AI visit; lock/pause transition timing remains a residual.
-fn tactical_hover_object_at_point(
+pub fn tactical_hover_object_at_point<'a>(
     source: impl PickWorld,
-    frame: Option<&crate::app::presentation::frame::PresentationFrame>,
+    pick_spans: Option<impl Iterator<Item = (&'a u64, ScreenSpan)>>,
     world_x: f32,
     world_y: f32,
     local_owner: &str,
@@ -359,25 +467,38 @@ fn tactical_hover_object_at_point(
     if input_locked {
         return None;
     }
-    hover_object_in_frame(
+    let sim = source.simulation();
+    // A radar contact stands over the shroud and the fog.
+    if let Some(painted) = source.painted_anchors()
+        && let Some(contact) =
+            painted.nearest_contact([world_x, world_y], painted.radar_contact_reach, |contact| {
+                contact.world
+            })
+    {
+        return Some(HoverObject::Contact(contact));
+    }
+    match pick_object_with_spans(
         source,
-        frame,
+        pick_spans,
         world_x,
         world_y,
-        local_owner,
+        sim.interner().get(local_owner),
         ignore_visibility,
-    )
+    )? {
+        CellObjectMember::Entity(id) => hover_object_by_id(sim, id, local_owner),
+        CellObjectMember::Terrain(id) => Some(HoverObject::Terrain(id)),
+    }
 }
 
 /// Classify an identity already picked by a retained input source (radar or
 /// tactical). Do not perform another geometric pick at its coordinates.
-pub(crate) fn hover_object_by_id(
+pub fn hover_object_by_id(
     sim: &crate::sim::world::Simulation,
     stable_id: u64,
     local_owner: &str,
 ) -> Option<HoverObject> {
     let entity = sim.entities().get(stable_id)?;
-    let is_structure = entity.category() == EntityCategory::Structure;
+    let is_structure = entity.category().is_structure();
     // What_Action asks the actor's house, here the local player's
     // (HouseClass::Is_Ally_ByObject4F9A90 at 7003C4).
     let is_friendly = crate::map::houses::is_allied_with(
@@ -399,7 +520,7 @@ pub(crate) fn hover_object_by_id(
 
 /// The Techno [`hover_object_at_point`] finds, for consumers that answer a
 /// Terrain object under the cursor as its cell.
-pub(crate) fn hover_target_at_point(
+pub fn hover_target_at_point(
     source: impl PickWorld,
     world_x: f32,
     world_y: f32,
@@ -411,37 +532,41 @@ pub(crate) fn hover_target_at_point(
 
 /// What [`hover_object_at_point`] found under the cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HoverObject {
+pub enum HoverObject {
     Techno(HoverTargetKindWithId),
+    /// VERA's radar contact of an enemy out of sight: a target for orders,
+    /// never selected and with nothing of the enemy itself shown.
+    Contact(RadarContact),
     /// A Terrain object, reached only through the clicked cell's list.
     Terrain(u64),
 }
 
 impl HoverObject {
-    pub(crate) fn techno(self) -> Option<HoverTargetKindWithId> {
+    pub fn techno(self) -> Option<HoverTargetKindWithId> {
         match self {
             Self::Techno(target) => Some(target),
-            Self::Terrain(_) => None,
+            Self::Contact(_) | Self::Terrain(_) => None,
         }
     }
 
     /// The object's id in the shared runtime-object namespace.
-    pub(crate) fn id(self) -> u64 {
+    pub fn id(self) -> u64 {
         match self {
             Self::Techno(target) => target.stable_id,
+            Self::Contact(contact) => contact.stable_id,
             Self::Terrain(id) => id,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HoverTargetKindWithId {
-    pub(crate) kind: HoverTargetKind,
-    pub(crate) stable_id: u64,
+pub struct HoverTargetKindWithId {
+    pub kind: HoverTargetKind,
+    pub stable_id: u64,
 }
 
-#[cfg(test)]
-pub(crate) fn compute_click_selection_snapshot(
+#[cfg(any(test, feature = "test-support"))]
+pub fn compute_click_selection_snapshot(
     entities: &EntityStore,
     encounter_order: &[u64],
     current_selection: &[u64],
@@ -453,7 +578,7 @@ pub(crate) fn compute_click_selection_snapshot(
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
 ) -> Option<SelectionMutation> {
-    compute_click_selection_snapshot_with_playfield(
+    compute_click_selection_snapshot_for_source(
         entities,
         encounter_order,
         current_selection,
@@ -464,13 +589,12 @@ pub(crate) fn compute_click_selection_snapshot(
         additive,
         rules,
         interner,
-        false,
         None,
     )
 }
 
-pub(crate) fn compute_click_selection_snapshot_with_playfield(
-    source: impl PickSource,
+pub fn compute_click_selection_snapshot_for_source(
+    source: impl ScreenPickSource,
     encounter_order: &[u64],
     current_selection: &[u64],
     fog: Option<&FogState>,
@@ -480,7 +604,6 @@ pub(crate) fn compute_click_selection_snapshot_with_playfield(
     additive: bool,
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
-    require_playfield_membership: bool,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> Option<SelectionMutation> {
     let entities = source.entities();
@@ -505,15 +628,17 @@ pub(crate) fn compute_click_selection_snapshot_with_playfield(
         };
     };
 
-    let picked = entities.get(picked_sid)?;
+    let (picked, picked_core) = entities.get_with_core(picked_sid)?;
     let type_str = interner.map_or("", |i| i.resolve(picked.type_ref()));
     // A nonempty selection delegates to WhatActionOnObject; its source/target
     // and modifier gates differ. Don't apply the no-selection leaf to that
     // path or forced/type selection.
     let player = local_owner.and_then(|owner| interner.and_then(|i| i.get(owner)));
+    let object_fog_active = player.is_none_or(|p| source.object_fog_active(p));
     let admitted = (!current_selection.is_empty()
-        || !no_selection_refuses_select(picked, fog, player))
-        && static_selection_gate(picked, type_str, rules, require_playfield_membership);
+        || !no_selection_refuses_select(picked, fog, player, object_fog_active))
+        && static_selection_gate(picked, picked_core, type_str, rules)
+        && rules.is_none_or(|rules| source.can_select_entity(picked_sid, rules));
     // A shift-click adds when the selection it is joining is the local player's,
     // whatever was clicked. The native toggle-select arm (action 8,
     // `cmp ebx, 8` at 0x004ABD24; the ordinary ACTION_SELECT arm at
@@ -552,21 +677,29 @@ pub(crate) fn compute_click_selection_snapshot_with_playfield(
     // both production call sites always pass a resolved owner and interner.
     let selection_is_local =
         first_selected_is_players(source, current_selection, local_owner, interner);
+    let kind = if additive && admitted && source.selection_may_change() {
+        SelectionKind::Toggle
+    } else {
+        SelectionKind::Direct
+    };
 
     if !additive || current_selection.is_empty() || !selection_is_local {
-        return Some(SelectionMutation {
+        return admitted.then(|| SelectionMutation {
+            kind,
             clear: true,
-            select: admitted.then_some(picked_sid).into_iter().collect(),
+            select: vec![picked_sid],
             ..Default::default()
         });
     }
     if current_selection.contains(&picked_sid) {
         Some(SelectionMutation {
+            kind,
             deselect: vec![picked_sid],
             ..Default::default()
         })
     } else {
         admitted.then(|| SelectionMutation {
+            kind,
             select: vec![picked_sid],
             ..Default::default()
         })
@@ -622,8 +755,8 @@ fn first_selected_is_players(
 /// `UnitClass::DrawIt`, `InfantryClass::DrawIt` (its two draw paths),
 /// `AircraftClass::Draw_It` and the VeinholeMonster's draw (`0x0074D558`,
 /// Tiberian Sun content). Nothing outside a draw routine registers an object.
-pub(crate) fn band_rect_contains_drawn_object(
-    source: impl PickSource,
+pub fn band_rect_contains_drawn_object(
+    source: impl ScreenPickSource,
     encounter_order: &[u64],
     min_x: f32,
     min_y: f32,
@@ -632,17 +765,17 @@ pub(crate) fn band_rect_contains_drawn_object(
 ) -> bool {
     let entities = source.entities();
     encounter_order.iter().any(|id| {
-        let Some(entity) = entities.get(*id) else {
+        let Some((entity, status)) = entities.get_with_status(*id) else {
             return false;
         };
-        if !entity.lifecycle.object_alive() || entity.lifecycle.in_limbo() {
+        if !status.is_object_alive() || status.in_limbo() {
             return false;
         }
         let (sx, sy) = source.screen_position(entity);
         if !(sx >= min_x && sx <= max_x && sy >= min_y && sy <= max_y) {
             return false;
         }
-        if entity.category() == EntityCategory::Structure {
+        if entity.category().is_structure() {
             // Bulk-registered, shroud or no shroud, frozen in fog or not:
             // AppendVisibleBuildingSelectables 0x006D9CE0 tests only +0x90,
             // +0x74 and InvisibleInGame (Type+0x1701, 0x006D9D5E..0x006D9D6C).
@@ -670,12 +803,16 @@ pub(crate) fn band_rect_contains_drawn_object(
 /// TypeInvisible (`+0xC9A`, `0x0069256B..0x0069257F`) after the scan; that
 /// gate is applied after the winner below. Building's InvisibleInGame can
 /// derive this byte too. Tooltips retain their separately repeated gate.
-pub(crate) fn pick_admits_object(
+pub fn pick_admits_object(
     entity: &crate::sim::game_entity::GameEntity,
+    status: crate::sim::entity_store::HotStatus,
     fog: Option<&FogState>,
     player: Option<InternedId>,
 ) -> bool {
-    if !entity.lifecycle.object_alive() || entity.lifecycle.in_limbo() {
+    if entity.kratos_ae_stats().deselect {
+        return false;
+    }
+    if !status.is_object_alive() || status.in_limbo() {
         return false;
     }
     let (Some(fog), Some(player)) = (fog, player) else {
@@ -684,15 +821,12 @@ pub(crate) fn pick_admits_object(
     //6DA3FF reads retained Techno+41A. Its owner classifies this at
     // InitManagers6F3F43 and ChangeOwner70173B; save/load preserves the byte.
     entity.seldom.discovery.owned_by_current_house()
-        || !entity
-            .cloak
-            .as_ref()
-            .is_some_and(|cloak| cloak.is_fully_cloaked())
+        || !entity.cloak().is_some_and(|cloak| cloak.is_fully_cloaked())
         || fog.senses_object_for_house(player, entity)
 }
 
 /// Would the local player see this object drawn right now? Presentation's
-/// screen-selection rule ([`crate::app::presentation::instances::object_shown_to_local_owner`]).
+/// screen-selection rule ([`crate::app::match_runtime::tactical_queries::object_shown_to_local_owner`]).
 ///
 /// Deliberately distinct from the eligibility gate's visibility tail: with no
 /// fog state at all (the sandbox full-visibility switch) everything is drawn,
@@ -703,12 +837,13 @@ fn is_drawn_for_local_owner(
     entity_owner: &str,
     entity: &crate::sim::game_entity::GameEntity,
     local_owner_id: Option<InternedId>,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> bool {
     let Some((fog, alliances)) = fog else {
         // Sandbox full visibility: everything is drawn.
         return true;
     };
-    crate::app::presentation::instances::object_shown_to_local_owner(
+    crate::app::match_runtime::tactical_queries::object_shown_to_local_owner(
         local_owner,
         local_owner_id,
         fog,
@@ -716,6 +851,7 @@ fn is_drawn_for_local_owner(
         &entity.position,
         entity_owner,
         false,
+        terrain,
     )
 }
 
@@ -730,8 +866,8 @@ fn is_drawn_for_local_owner(
 /// A rectangle that caught something but nothing eligible — a box over an enemy
 /// patrol, say — returns an empty list, because the native clear runs before the
 /// per-object filter does.
-#[cfg(test)]
-pub(crate) fn compute_box_selection_snapshot(
+#[cfg(any(test, feature = "test-support"))]
+pub fn compute_box_selection_snapshot(
     entities: &EntityStore,
     preflight_order: &[u64],
     encounter_order: &[u64],
@@ -747,7 +883,7 @@ pub(crate) fn compute_box_selection_snapshot(
     houses: Option<&HouseStates>,
     interner: Option<&crate::sim::intern::StringInterner>,
 ) -> Option<SelectionMutation> {
-    compute_box_selection_snapshot_with_playfield(
+    compute_box_selection_snapshot_for_source(
         entities,
         preflight_order,
         encounter_order,
@@ -762,12 +898,11 @@ pub(crate) fn compute_box_selection_snapshot(
         rules,
         houses,
         interner,
-        false,
     )
 }
 
-pub(crate) fn compute_box_selection_snapshot_with_playfield(
-    source: impl PickSource,
+pub fn compute_box_selection_snapshot_for_source(
+    source: impl ScreenPickSource,
     preflight_order: &[u64],
     encounter_order: &[u64],
     current_selection: &[u64],
@@ -781,12 +916,11 @@ pub(crate) fn compute_box_selection_snapshot_with_playfield(
     rules: Option<&RuleSet>,
     houses: Option<&HouseStates>,
     interner: Option<&crate::sim::intern::StringInterner>,
-    require_playfield_membership: bool,
 ) -> Option<SelectionMutation> {
     if !band_rect_contains_drawn_object(source, preflight_order, min_x, min_y, max_x, max_y) {
         return None;
     }
-    let candidates = entities_in_rect(
+    let mut candidates = entities_in_rect(
         source,
         encounter_order,
         fog.map(|(fog, _)| fog),
@@ -798,32 +932,24 @@ pub(crate) fn compute_box_selection_snapshot_with_playfield(
         rules,
         houses,
         interner,
-        require_playfield_membership,
     );
-    if additive {
-        // The native band callback only ever calls Select — there is no Deselect
-        // anywhere on this path, and the shift branch merely skips the clear. So
-        // a shift drag across units already in the group keeps them.
-        let candidates: Vec<u64> = candidates
-            .into_iter()
-            .filter(|sid| !current_selection.contains(sid))
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        return Some(SelectionMutation {
-            select: candidates,
-            ..Default::default()
-        });
+    // A shift band only adds. With pending callbacks, a predicted member
+    // may still need its own attempt after those callbacks finish.
+    if additive && !source.selection_may_change() {
+        candidates.retain(|id| !current_selection.contains(id));
+    }
+    if additive && candidates.is_empty() {
+        return None;
     }
     Some(SelectionMutation {
-        clear: true,
+        clear: !additive,
         select: candidates,
+        kind: SelectionKind::Band,
         ..Default::default()
     })
 }
 
-pub(crate) fn compute_type_select_tap_with_playfield(
+pub fn compute_type_select_tap(
     source: impl PickSource,
     screen_order: &[u64],
     map_order: &[u64],
@@ -832,8 +958,8 @@ pub(crate) fn compute_type_select_tap_with_playfield(
     local_owner: Option<&str>,
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
+    ifv_type_select: bool,
     across_map: bool,
-    require_playfield_membership: bool,
 ) -> TypeSelectTapResult {
     let entities = source.entities();
     let control = source.selection_control();
@@ -855,7 +981,7 @@ pub(crate) fn compute_type_select_tap_with_playfield(
         let Some(entity) = entities.get(id) else {
             continue;
         };
-        push_type_select_entity_seeds(&mut seeds, entity, rules, interner);
+        push_type_select_entity_seeds(&mut seeds, entity, rules, interner, ifv_type_select);
     }
     if seeds.is_empty() {
         // `TypeSelectCommand::ExecuteTap @ 0x00732950` has no seedless return:
@@ -879,16 +1005,12 @@ pub(crate) fn compute_type_select_tap_with_playfield(
             local_owner,
             rules,
             interner,
+            ifv_type_select,
             true,
-            require_playfield_membership,
         );
         if visible.iter().any(|id| !selected.contains(id)) {
             mutation.select.extend(type_select_final_admissions(
-                entities,
-                &visible,
-                rules,
-                interner,
-                require_playfield_membership,
+                entities, &visible, rules, interner,
             ));
             return TypeSelectTapResult {
                 mutation,
@@ -907,15 +1029,14 @@ pub(crate) fn compute_type_select_tap_with_playfield(
         local_owner,
         rules,
         interner,
+        ifv_type_select,
         false,
-        require_playfield_membership,
     );
     mutation.select.extend(type_select_final_admissions(
         entities,
         &map_candidates,
         rules,
         interner,
-        require_playfield_membership,
     ));
     TypeSelectTapResult {
         mutation,
@@ -928,11 +1049,78 @@ pub(crate) fn compute_type_select_tap_with_playfield(
 /// IDMatches732C30 ->1004A490, click/band4ABD6C..4ABE58 ->10041760 and
 /// PlayerOwnedAliveAndNamed7327AA ->10041CD0. The rules owner provides the
 /// same key for all these callers; ownership, scope and admission stay here.
-type TypeSelectionSeed = (InternedId, EntityCategory);
+///
+/// A Gunner's Phobos `GetGunnerID` is the extra group its current weapon mode
+/// contributes. It is resolved when the seed is made so the selection pass
+/// compares labels without looking up the type again.
+#[derive(Debug, Clone)]
+struct TypeSelectionSeed {
+    type_ref: InternedId,
+    category: EntityCategory,
+    ifv_group: Option<Box<str>>,
+}
 
-fn type_selection_matches(
-    left: TypeSelectionSeed,
-    right: TypeSelectionSeed,
+/// The selected or banded seeds and the Gunner groups they contributed.
+/// Phobos `IFVGroups` gates a candidate Gunner only when at least one
+/// selected object contributed a group; a non-Gunner candidate is never
+/// filtered by that layer.
+struct TypeSelectionCriteria {
+    seeds: Vec<TypeSelectionSeed>,
+    ifv_groups: Vec<Box<str>>,
+}
+
+impl TypeSelectionCriteria {
+    fn from_seeds(seeds: &[TypeSelectionSeed]) -> Self {
+        let mut ifv_groups: Vec<Box<str>> = Vec::new();
+        for group in seeds.iter().filter_map(|seed| seed.ifv_group.as_deref()) {
+            if !ifv_groups
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(group))
+            {
+                ifv_groups.push(group.into());
+            }
+        }
+        Self {
+            seeds: seeds.to_vec(),
+            ifv_groups,
+        }
+    }
+
+    fn matches(
+        &self,
+        candidate: &TypeSelectionSeed,
+        rules: Option<&RuleSet>,
+        interner: Option<&crate::sim::intern::StringInterner>,
+    ) -> bool {
+        if !self
+            .seeds
+            .iter()
+            .any(|seed| base_type_selection_matches(seed, candidate, rules, interner))
+        {
+            return false;
+        }
+        let Some(group) = candidate.ifv_group.as_deref() else {
+            return true;
+        };
+        if self.ifv_groups.is_empty() {
+            return true;
+        }
+        // `TechnoClass_IDMatches` compares the candidate's current-mode group
+        // against the operation's whole `IFVGroups` set, after the base match.
+        if self
+            .ifv_groups
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(group))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn base_type_selection_matches(
+    left: &TypeSelectionSeed,
+    right: &TypeSelectionSeed,
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
 ) -> bool {
@@ -940,12 +1128,59 @@ fn type_selection_matches(
         && rules.ares()
     {
         return rules
-            .type_selection_key(left.1.into(), interner.resolve(left.0))
+            .type_selection_key(left.category.into(), interner.resolve(left.type_ref))
             .eq_ignore_ascii_case(
-                rules.type_selection_key(right.1.into(), interner.resolve(right.0)),
+                rules.type_selection_key(right.category.into(), interner.resolve(right.type_ref)),
             );
     }
-    left.0 == right.0
+    left.type_ref == right.type_ref
+}
+
+fn same_type_selection_seed(
+    left: &TypeSelectionSeed,
+    right: &TypeSelectionSeed,
+    rules: Option<&RuleSet>,
+    interner: Option<&crate::sim::intern::StringInterner>,
+) -> bool {
+    if !base_type_selection_matches(left, right, rules, interner) {
+        return false;
+    }
+    match (left.ifv_group.as_deref(), right.ifv_group.as_deref()) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn entity_ifv_group(
+    entity: &crate::sim::game_entity::GameEntity,
+    rules: Option<&RuleSet>,
+    interner: Option<&crate::sim::intern::StringInterner>,
+    ifv_type_select: bool,
+) -> Option<Box<str>> {
+    let rules = rules?;
+    let interner = interner?;
+    rules
+        .ifv_selection_group(
+            entity.category().into(),
+            interner.resolve(entity.type_ref()),
+            entity.current_weapon_number(),
+            ifv_type_select,
+        )
+        .map(|group| group.into_owned().into_boxed_str())
+}
+
+fn entity_type_selection_seed(
+    entity: &crate::sim::game_entity::GameEntity,
+    rules: Option<&RuleSet>,
+    interner: Option<&crate::sim::intern::StringInterner>,
+    ifv_type_select: bool,
+) -> TypeSelectionSeed {
+    TypeSelectionSeed {
+        type_ref: entity.type_ref(),
+        category: entity.category(),
+        ifv_group: entity_ifv_group(entity, rules, interner, ifv_type_select),
+    }
 }
 
 fn push_type_select_seed(
@@ -956,13 +1191,13 @@ fn push_type_select_seed(
 ) {
     if !seeds
         .iter()
-        .any(|&existing| type_selection_matches(existing, seed, rules, interner))
+        .any(|existing| same_type_selection_seed(existing, &seed, rules, interner))
     {
         seeds.push(seed);
     }
 }
 
-/// One object's TypeSelect seeds: its exact `(type, category)` and, while
+/// One object's TypeSelect seeds: its exact type and, while
 /// `General/TypeSelectUseDeploy` admits it, the types it deploys into and
 /// undeploys into (`TypeSelectCommand::ExecuteTap @ 0x00732950` seeds the walk
 /// this way). Shared by the T tap and VERA's right-click-orders double-click.
@@ -971,11 +1206,12 @@ fn push_type_select_entity_seeds(
     entity: &crate::sim::game_entity::GameEntity,
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
+    ifv_type_select: bool,
 ) {
     let own = interner.map_or("", |i| i.resolve(entity.type_ref()));
     push_type_select_seed(
         seeds,
-        (entity.type_ref(), entity.category()),
+        entity_type_selection_seed(entity, rules, interner, ifv_type_select),
         rules,
         interner,
     );
@@ -987,7 +1223,11 @@ fn push_type_select_entity_seeds(
         {
             push_type_select_seed(
                 seeds,
-                (type_ref, EntityCategory::Structure),
+                TypeSelectionSeed {
+                    type_ref,
+                    category: EntityCategory::Structure,
+                    ifv_group: None,
+                },
                 rules,
                 interner,
             );
@@ -995,7 +1235,16 @@ fn push_type_select_entity_seeds(
         if let Some(undeploys_into) = object.undeploys_into.as_deref()
             && let Some(type_ref) = interner.and_then(|i| i.get(undeploys_into))
         {
-            push_type_select_seed(seeds, (type_ref, EntityCategory::Unit), rules, interner);
+            push_type_select_seed(
+                seeds,
+                TypeSelectionSeed {
+                    type_ref,
+                    category: EntityCategory::Unit,
+                    ifv_group: None,
+                },
+                rules,
+                interner,
+            );
         }
     }
 }
@@ -1009,41 +1258,55 @@ fn type_select_candidates(
     local_owner: Option<&str>,
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
+    ifv_type_select: bool,
     screen_only: bool,
-    require_playfield_membership: bool,
 ) -> Vec<u64> {
     let entities = source.entities();
+    let criteria = TypeSelectionCriteria::from_seeds(seeds);
     let local_owner_id = local_owner.and_then(|owner| interner.and_then(|i| i.get(owner)));
     source_order
         .iter()
         .filter_map(|id| {
-            let entity = entities.get(*id)?;
+            let (entity, status) = entities.get_with_status(*id)?;
             let owner = interner.map_or("", |i| i.resolve(entity.owner()));
             let type_id = interner.map_or("", |i| i.resolve(entity.type_ref()));
-            if !entity.lifecycle.object_alive()
+            let candidate = entity_type_selection_seed(entity, rules, interner, ifv_type_select);
+            if !status.is_object_alive()
                 || !type_select_owner_admits(control, local_owner, entity, interner)
-                || !seeds.iter().any(|&seed| {
-                    type_selection_matches(
-                        seed,
-                        (entity.type_ref(), entity.category()),
-                        rules,
-                        interner,
-                    )
-                })
+                || !criteria.matches(&candidate, rules, interner)
                 || (screen_only
-                    && entity.category() != EntityCategory::Structure
-                    && !is_drawn_for_local_owner(fog, local_owner, owner, entity, local_owner_id))
+                    && !entity.category().is_structure()
+                    && !is_drawn_for_local_owner(
+                        fog,
+                        local_owner,
+                        owner,
+                        entity,
+                        local_owner_id,
+                        source.terrain(),
+                    ))
             {
                 return None;
             }
-            let dynamic = selection_dynamic_prefix(entity, entities, rules, interner)
-                && type_is_selectable(type_id, rules)
-                && (!require_playfield_membership || entity.in_playfield());
-            // The ID match's independent building arm (732C61..732C83)
-            // admits UndeploysInto even when the dynamic virtual refuses it.
-            let structure_admission = entity.category() == EntityCategory::Structure
-                && rules.is_some_and(|rules| rules.structure_type_selectable(type_id));
-            (dynamic || structure_admission).then_some(*id)
+            // The native ID match admits a structure through CanBeSelectedNow
+            // (its type query, then the TechnoClass checks) or through the
+            // independent UndeploysInto arm; RA2's ID-only match has neither
+            // check.
+            let admitted = if entity.category().is_structure()
+                && let Some(rules) = rules
+            {
+                match rules.building_type_select_admission(type_id) {
+                    BuildingTypeSelectAdmission::Unconditional => true,
+                    BuildingTypeSelectAdmission::CanBeSelectedNow => {
+                        selection_techno_prefix(entity, entities, Some(rules))
+                            && type_is_selectable(type_id, Some(rules))
+                    }
+                    BuildingTypeSelectAdmission::Refused => false,
+                }
+            } else {
+                selection_dynamic_prefix(entity, entities, rules, interner)
+                    && type_is_selectable(type_id, rules)
+            };
+            admitted.then_some(*id)
         })
         .collect()
 }
@@ -1074,21 +1337,20 @@ fn type_select_final_admissions(
     candidates: &[u64],
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
-    require_playfield_membership: bool,
 ) -> Vec<u64> {
     candidates
         .iter()
         .copied()
         .filter(|id| {
-            entities.get(*id).is_some_and(|entity| {
+            entities.get_with_core(*id).is_some_and(|(entity, core)| {
                 let type_id = interner.map_or("", |i| i.resolve(entity.type_ref()));
-                static_selection_gate(entity, type_id, rules, require_playfield_membership)
+                static_selection_gate(entity, core, type_id, rules)
             })
         })
         .collect()
 }
 
-pub(crate) fn compute_type_select_click_mutation_with_playfield(
+pub fn compute_type_select_click_mutation(
     source: impl PickSource,
     scope_order: &[u64],
     current_selection: &[u64],
@@ -1097,12 +1359,18 @@ pub(crate) fn compute_type_select_click_mutation_with_playfield(
     local_owner: Option<&str>,
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
-    require_playfield_membership: bool,
+    ifv_type_select: bool,
 ) -> SelectionMutation {
-    let Some(clicked) = source.entities().get(clicked_id) else {
+    let Some((clicked, clicked_core)) = source.entities().get_with_core(clicked_id) else {
         return SelectionMutation::default();
     };
-    let clicked_type = (clicked.type_ref(), clicked.category());
+    let clicked_type_str = interner.map_or("", |i| i.resolve(clicked.type_ref()));
+    if !static_selection_gate(clicked, clicked_core, clicked_type_str, rules)
+        || !rules.is_none_or(|rules| source.can_select_entity(clicked_id, rules))
+    {
+        return SelectionMutation::default();
+    }
+    let clicked_type = entity_type_selection_seed(clicked, rules, interner, ifv_type_select);
     let control = source.selection_control();
     let additive = additive
         && (current_selection.is_empty()
@@ -1113,12 +1381,12 @@ pub(crate) fn compute_type_select_click_mutation_with_playfield(
                 source,
                 control.as_ref(),
                 scope_order,
-                clicked_type,
+                clicked_type.clone(),
                 local_owner,
                 rules,
                 interner,
+                ifv_type_select,
                 false,
-                require_playfield_membership,
             )
             .into_iter()
             .filter(|id| current_selection.contains(id))
@@ -1136,8 +1404,8 @@ pub(crate) fn compute_type_select_click_mutation_with_playfield(
             local_owner,
             rules,
             interner,
+            ifv_type_select,
             true,
-            require_playfield_membership,
         ),
         ..Default::default()
     }
@@ -1154,8 +1422,8 @@ pub(crate) fn compute_type_select_click_mutation_with_playfield(
 /// on-screen member keeps just that member selected, where the T tap would
 /// widen the scope to the whole map. VERA-only, reached only under the
 /// `RightClickOrders` option.
-pub(crate) fn compute_double_click_type_select_with_playfield(
-    source: impl PickSource,
+pub fn compute_double_click_type_select(
+    source: impl ScreenPickSource,
     click_order: &[u64],
     screen_order: &[u64],
     fog: Option<(&FogState, &crate::map::houses::HouseAllianceMap)>,
@@ -1164,7 +1432,7 @@ pub(crate) fn compute_double_click_type_select_with_playfield(
     world_y: f32,
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
-    require_playfield_membership: bool,
+    ifv_type_select: bool,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> Option<SelectionMutation> {
     let clicked_id = pick_entity_at_point(
@@ -1179,16 +1447,16 @@ pub(crate) fn compute_double_click_type_select_with_playfield(
     )?;
     let entities = source.entities();
     let control = source.selection_control();
-    let clicked = entities.get(clicked_id)?;
+    let (clicked, clicked_core) = entities.get_with_core(clicked_id)?;
     if !type_select_owner_admits(control.as_ref(), local_owner, clicked, interner) {
         return None;
     }
     let type_id = interner.map_or("", |i| i.resolve(clicked.type_ref()));
-    if !static_selection_gate(clicked, type_id, rules, require_playfield_membership) {
+    if !static_selection_gate(clicked, clicked_core, type_id, rules) {
         return None;
     }
     let mut seeds = Vec::new();
-    push_type_select_entity_seeds(&mut seeds, clicked, rules, interner);
+    push_type_select_entity_seeds(&mut seeds, clicked, rules, interner, ifv_type_select);
     let visible = type_select_candidates(
         source,
         control.as_ref(),
@@ -1198,16 +1466,10 @@ pub(crate) fn compute_double_click_type_select_with_playfield(
         local_owner,
         rules,
         interner,
+        ifv_type_select,
         true,
-        require_playfield_membership,
     );
-    let select = type_select_final_admissions(
-        entities,
-        &visible,
-        rules,
-        interner,
-        require_playfield_membership,
-    );
+    let select = type_select_final_admissions(entities, &visible, rules, interner);
     if select.is_empty() {
         // Never let a double-click select less than its first click would.
         return None;
@@ -1219,8 +1481,8 @@ pub(crate) fn compute_double_click_type_select_with_playfield(
     })
 }
 
-pub(crate) fn compute_type_select_box_mutation_with_playfield(
-    source: impl PickSource,
+pub fn compute_type_select_box_mutation(
+    source: impl ScreenPickSource,
     screen_order: &[u64],
     scope_order: &[u64],
     current_selection: &[u64],
@@ -1233,16 +1495,16 @@ pub(crate) fn compute_type_select_box_mutation_with_playfield(
     additive: bool,
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
-    require_playfield_membership: bool,
+    ifv_type_select: bool,
 ) -> SelectionMutation {
     let entities = source.entities();
     let mut represented_types = Vec::new();
     for &id in screen_order {
-        let Some(entity) = entities.get(id) else {
+        let Some((entity, status)) = entities.get_with_status(id) else {
             continue;
         };
         let (sx, sy) = source.screen_position(entity);
-        if !entity.lifecycle.object_alive()
+        if !status.is_object_alive()
             || sx < min_x
             || sx > max_x
             || sy < min_y
@@ -1253,16 +1515,16 @@ pub(crate) fn compute_type_select_box_mutation_with_playfield(
         }
         push_type_select_seed(
             &mut represented_types,
-            (entity.type_ref(), entity.category()),
+            entity_type_selection_seed(entity, rules, interner, ifv_type_select),
             rules,
             interner,
         );
     }
 
     let control = source.selection_control();
-    let mut select = Vec::new();
+    let mut groups = Vec::with_capacity(represented_types.len());
     for type_ref in represented_types {
-        select.extend(matching_type_group(
+        let group = matching_type_group(
             source,
             control.as_ref(),
             scope_order,
@@ -1270,14 +1532,30 @@ pub(crate) fn compute_type_select_box_mutation_with_playfield(
             local_owner,
             rules,
             interner,
+            ifv_type_select,
             true,
-            require_playfield_membership,
-        ));
+        );
+        groups.push(group);
     }
-    select.retain(|id| !additive || !current_selection.contains(id));
+    // Choose the group before suppressing already-selected members. A shift
+    // drag spanning the same army should not add the radars it just skipped.
+    troops_before_radars(&mut groups, entities, rules, interner);
+    let mut select = Vec::new();
+    let mut starts = Vec::new();
+    let skip_selected = additive && !source.selection_may_change();
+    for mut group in groups {
+        if skip_selected {
+            group.retain(|id| !current_selection.contains(id));
+        }
+        if !group.is_empty() && !select.is_empty() {
+            starts.push(select.len() as u32);
+        }
+        select.extend(group);
+    }
     SelectionMutation {
         clear: !additive,
         select,
+        kind: SelectionKind::TypeBand { starts },
         ..Default::default()
     }
 }
@@ -1290,25 +1568,22 @@ fn matching_type_group(
     local_owner: Option<&str>,
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
+    ifv_type_select: bool,
     selecting: bool,
-    require_playfield_membership: bool,
 ) -> Vec<u64> {
+    let criteria = TypeSelectionCriteria::from_seeds(std::slice::from_ref(&type_ref));
     source_order
         .iter()
         .filter_map(|id| {
-            let entity = source.entities().get(*id)?;
+            let (entity, core) = source.entities().get_with_core(*id)?;
+            let status = core.status();
             let type_id = interner.map_or("", |i| i.resolve(entity.type_ref()));
-            if !entity.lifecycle.object_alive()
-                || entity.lifecycle.in_limbo()
-                || !type_selection_matches(
-                    (entity.type_ref(), entity.category()),
-                    type_ref,
-                    rules,
-                    interner,
-                )
+            let candidate = entity_type_selection_seed(entity, rules, interner, ifv_type_select);
+            if !status.is_object_alive()
+                || status.in_limbo()
+                || !criteria.matches(&candidate, rules, interner)
                 || !type_select_owner_admits(control, local_owner, entity, interner)
-                || (selecting
-                    && !static_selection_gate(entity, type_id, rules, require_playfield_membership))
+                || (selecting && !static_selection_gate(entity, core, type_id, rules))
             {
                 return None;
             }
@@ -1318,7 +1593,7 @@ fn matching_type_group(
 }
 
 fn entities_in_rect(
-    source: impl PickSource,
+    source: impl ScreenPickSource,
     encounter_order: &[u64],
     _fog: Option<&FogState>,
     local_owner: Option<&str>,
@@ -1329,14 +1604,13 @@ fn entities_in_rect(
     rules: Option<&RuleSet>,
     _houses: Option<&HouseStates>,
     interner: Option<&crate::sim::intern::StringInterner>,
-    require_playfield_membership: bool,
 ) -> Vec<u64> {
     let entities = source.entities();
     let control = source.selection_control();
-    encounter_order
+    let covered: Vec<u64> = encounter_order
         .iter()
         .filter_map(|entity| {
-            let entity = entities.get(*entity)?;
+            let (entity, core) = entities.get_with_core(*entity)?;
             // Rectangle first, the way the native walk does it: the per-object
             // filter only runs for objects the box actually covers.
             let (sx, sy) = source.screen_position(entity);
@@ -1350,9 +1624,9 @@ fn entities_in_rect(
                 local_owner,
                 owner_str,
                 entity,
+                core,
                 type_str,
                 rules,
-                require_playfield_membership,
             ) {
                 return None;
             }
@@ -1361,10 +1635,103 @@ fn entities_in_rect(
             }
             Some(entity.stable_id())
         })
-        .collect()
+        .collect();
+    let mut covered = units_over_buildings(covered, entities, rules);
+    troops_before_radars(std::slice::from_mut(&mut covered), entities, rules, interner);
+    covered
 }
 
-/// Shared prefix of Techno6FC030, used by band, TypeSelect and N/M.
+/// Room to drag an army past a scout without taking it off watch. Only
+/// admitted mobile candidates count. Preserve encounter order and type
+/// boundaries, and allow a box containing just arrays to pick all of them.
+fn troops_before_radars(
+    groups: &mut [Vec<u64>],
+    entities: &EntityStore,
+    rules: Option<&RuleSet>,
+    interner: Option<&crate::sim::intern::StringInterner>,
+) {
+    let Some((rules, interner)) = rules.zip(interner) else {
+        return;
+    };
+    let radar = |id: &u64| {
+        let actor = entities.get(*id)?;
+        if actor.category().is_structure() {
+            return None;
+        }
+        Some(actor.category().is_unit()
+            && interner.object_type(actor.type_ref(), rules)
+                .is_some_and(|kind| kind.is_directional_radar()))
+    };
+    let mut found = (false, false);
+    for id in groups.iter().flatten() {
+        match radar(id) {
+            Some(true) => found.0 = true,
+            Some(false) => found.1 = true,
+            None => continue,
+        }
+        if found == (true, true) {
+            break;
+        }
+    }
+    if found == (true, true) {
+        for group in groups {
+            group.retain(|id| radar(id) != Some(true));
+        }
+    }
+}
+
+/// VERA `PerFactoryQueues=yes` (docs/en/multi-factory-production.md):
+/// a box that covers any unit selects only the units, so dragging over an
+/// army near the base never picks up the factories.
+fn units_over_buildings(
+    mut covered: Vec<u64>,
+    entities: &EntityStore,
+    rules: Option<&RuleSet>,
+) -> Vec<u64> {
+    let structure = |id: &u64| {
+        entities
+            .get(*id)
+            .is_some_and(|entity| entity.category().is_structure())
+    };
+    if rules.is_some_and(|rules| rules.general.per_factory_queues)
+        && covered.iter().any(|id| !structure(id))
+    {
+        covered.retain(|id| !structure(id));
+    }
+    covered
+}
+
+/// Building type query (`0x00465D40`, overridden by Ares `MassSelectable=`)
+/// followed by the shared TechnoClass prefix (`0x006FC030`). Used by band
+/// selection, N/M and the type-select paths that do not take the
+/// `CanBeSelectedNow` or `UndeploysInto` admission arms.
+pub fn selection_dynamic_prefix(
+    entity: &crate::sim::game_entity::GameEntity,
+    entities: &EntityStore,
+    rules: Option<&RuleSet>,
+    interner: Option<&crate::sim::intern::StringInterner>,
+) -> bool {
+    // BuildingClass::CanBeSelectedNow459C00 calls the existing type query
+    // Is1x1WithUndeploy465D40 before the shared Techno6FC030 prefix below.
+    let building = entity.category().is_structure();
+    // Ares 3.0 10013CF0 (hook 0x00459C03): `MassSelectable=` overrides
+    // that answer ([`ObjectType::band_selectable`]).
+    if building
+        && !rules
+            .zip(interner)
+            .and_then(|(rules, interner)| rules.object(interner.resolve(entity.type_ref())))
+            .is_some_and(|object| {
+                object
+                    .band_selectable_in(rules.is_some_and(|rules| rules.general.per_factory_queues))
+            })
+    {
+        return false;
+    }
+    selection_techno_prefix(entity, entities, rules)
+}
+
+/// The TechnoClass checks (`0x006FC030`) after any building type query
+/// (`0x00465D40`), shared by band selection, type selection and N/M.
 /// Its final virtual+138 call belongs to `Simulation::object_is_selectable`.
 /// N/M invokes that owner during its candidate walk; every selection mutation
 /// invokes it at final admission. The older band/type candidate builders lack
@@ -1372,8 +1739,10 @@ fn entities_in_rect(
 /// until their held migration resumes.
 ///
 /// A single click reaches an object through a shorter chain than a band box
-/// does: only the band path asks `CanBeSelectedNow`, which refuses an object
-/// that is enslaved, powered down, linked into a bunker, or radio-docked on a
+/// does: a direct click does not ask `CanBeSelectedNow`, while the band and N/M
+/// candidate paths apply this check to every object and type selection applies
+/// it to native `CanBeSelectedNow` buildings. The check refuses an object that
+/// is enslaved, powered down, linked into a bunker, or radio-docked on a
 /// building. The docked clause is the one players feel — it keeps the miner
 /// unloading on the refinery pad out of a box dragged across the base, while a
 /// direct click on that same miner still selects it.
@@ -1404,28 +1773,27 @@ fn entities_in_rect(
 /// Center (`GameEntity::deactivated`, owned by `sim::powered_unit`), never
 /// raised by an infantry deploy toggle or an ordinary MCV deploy: a GI in its
 /// deploy animation stays band-selectable.
-pub(crate) fn selection_dynamic_prefix(
+///
+/// The docked clause is YR's (`0x006FC05D..0x006FC07E`, CellClass::GetBuilding
+/// `0x0047C520` on the object's cell). RA2 mode admits the docked object:
+/// game.exe has no Techno6FC030 counterpart, and its band callback
+/// (`0x0049C3F0`) asks the object's selectability (vt+0x130, `0x005D54B0`
+/// for a Unit) and then selects it (`0x006C91C0`), neither with a docked
+/// test, so a tank parked on a Service Depot joins a box selection.
+fn selection_techno_prefix(
     entity: &crate::sim::game_entity::GameEntity,
     entities: &EntityStore,
     rules: Option<&RuleSet>,
-    interner: Option<&crate::sim::intern::StringInterner>,
 ) -> bool {
-    // BuildingClass::CanBeSelectedNow459C00 calls the existing type query
-    // Is1x1WithUndeploy465D40 before the shared Techno6FC030 prefix below.
-    let building = entity.category() == EntityCategory::Structure;
-    // Ares 3.0 10013CF0 (hook 0x00459C03): `MassSelectable=` overrides
-    // that answer ([`ObjectType::band_selectable`]).
-    if building
-        && !rules
-            .zip(interner)
-            .and_then(|(rules, interner)| rules.object(interner.resolve(entity.type_ref())))
-            .is_some_and(|object| object.band_selectable())
-    {
+    // Kratos Deselect (`TechnoClass::Select` hook `OnSelect_Deselect`): an
+    // active `Select.Disable` refuses every selection admission.
+    if entity.kratos_ae_stats().deselect {
         return false;
     }
-    if entity.seldom.slave.owner().is_some() || entity.deactivated.is_offline() {
+    if entity.seldom.slave.owner().is_some() || entities.is_offline(entity.stable_id()) {
         return false;
     }
+    let building = entity.category().is_structure();
     let bunker_linked = if building {
         entity.bunker.occupant().is_some()
     } else {
@@ -1434,7 +1802,12 @@ pub(crate) fn selection_dynamic_prefix(
     if bunker_linked {
         return false;
     }
-    if entity.seldom.tether.partner().is_some()
+    // YR's docked test (0x006FC05D..0x006FC07E). RA2's band callback
+    // (game.exe 0x0049C3F0) has none: a docked object standing on a
+    // building still joins the box.
+    let ra2_admits_docked = rules.is_some_and(|rules| rules.ra2());
+    if !ra2_admits_docked
+        && entity.seldom.tether.partner().is_some()
         && building_covers_cell(entities, entity.position.rx(), entity.position.ry())
     {
         return false;
@@ -1445,16 +1818,18 @@ pub(crate) fn selection_dynamic_prefix(
 /// Techno virtual+64, original6F32D0. Discovery is retained +41B, not the
 /// current fog tile or viewport. House50B6F0 owns campaign/current-house policy.
 /// This gate does not read Alive, Foot+6AD or Techno+270; later virtuals do.
-pub(crate) fn is_local_player_selectable_object(
+pub fn is_local_player_selectable_object(
     interner: &crate::sim::intern::StringInterner,
     control: &ControlProjection<'_>,
     rules: Option<&RuleSet>,
     entity: &crate::sim::game_entity::GameEntity,
+    status: crate::sim::entity_store::HotStatus,
+    health: crate::sim::combat::Health,
 ) -> bool {
-    entity.health.current() > 0
-        && !entity.lifecycle.in_limbo()
-        && entity.in_playfield()
-        && entity.category() != EntityCategory::Structure
+    health.is_alive()
+        && !status.in_limbo()
+        && status.in_playfield()
+        && !entity.category().is_structure()
         && entity.seldom.discovery.discovered_by_current_house()
         && type_is_selectable(interner.resolve(entity.type_ref()), rules)
         && control.can_order(entity.owner())
@@ -1472,10 +1847,10 @@ pub(crate) fn is_local_player_selectable_object(
 /// Read the existing marked-footprint owner. Bounding rectangles must not hide
 /// tethered units standing in a hole of an Ares custom foundation.
 fn building_covers_cell(entities: &EntityStore, rx: u16, ry: u16) -> bool {
-    entities.values().any(|candidate| {
-        if candidate.category() != EntityCategory::Structure
-            || candidate.lifecycle.in_limbo()
-            || !candidate.lifecycle.object_alive()
+    entities.values_with_status().any(|(candidate, status)| {
+        if !candidate.category().is_structure()
+            || status.in_limbo()
+            || !status.is_object_alive()
         {
             return false;
         }
@@ -1485,8 +1860,8 @@ fn building_covers_cell(entities: &EntityStore, rx: u16, ry: u16) -> bool {
 
 /// The entity [`pick_object_at_point`] finds; a Terrain object counts as no
 /// entity.
-pub(crate) fn pick_entity_at_point<'a>(
-    source: impl PickSource,
+pub fn pick_entity_at_point<'a>(
+    source: impl ScreenPickSource,
     encounter_order: impl IntoIterator<Item = &'a u64>,
     fog: Option<&FogState>,
     local_owner: Option<&str>,
@@ -1533,8 +1908,8 @@ pub(crate) fn pick_entity_at_point<'a>(
 /// Residual: the anchor pass scores only entities. Native also scores a
 /// registered Terrain object whose type has `IsVeinhole=` (`+0x2B4`);
 /// VERA reaches one only through its cell.
-pub(crate) fn pick_object_at_point<'a>(
-    source: impl PickSource,
+pub fn pick_object_at_point<'a>(
+    source: impl ScreenPickSource,
     encounter_order: impl IntoIterator<Item = &'a u64>,
     fog: Option<&FogState>,
     player: Option<InternedId>,
@@ -1548,25 +1923,26 @@ pub(crate) fn pick_object_at_point<'a>(
         crate::app::match_runtime::sim_tick::world_point_to_cell(world_x, world_y, cells);
     if let (Some(fog), Some(player)) = (fog, player) {
         let (rx, ry) = click_cell;
-        if crate::app::presentation::instances::cell_visibility_for_local_owner(
+        if crate::app::match_runtime::tactical_queries::cell_visibility_for_local_owner(
             Some(player),
             Some(fog),
             rx,
             ry,
             false,
             terrain,
-        ) == crate::app::presentation::instances::CellVisibilityState::Shrouded
-            || source
-                .fog_of_war_cell_building(click_cell)
-                .is_some_and(|building| fog.is_object_fogged(player, building))
+        ) == crate::app::match_runtime::tactical_queries::CellVisibilityState::Shrouded
+            || (source.object_fog_active(player)
+                && source
+                    .fog_of_war_cell_building(click_cell)
+                    .is_some_and(|building| fog.is_object_fogged(player, building)))
         {
             return None;
         }
     }
-    let mut best: Option<(u64, i32)> = None;
+    let mut best: Option<(CellObjectMember, i32)> = None;
 
     for &stable_id in encounter_order {
-        let Some(entity) = entities.get(stable_id) else {
+        let Some((entity, status)) = entities.get_with_status(stable_id) else {
             continue;
         };
         // Native6DA380 tests lifecycle/cloak after the clicked Cell gate;
@@ -1578,26 +1954,37 @@ pub(crate) fn pick_object_at_point<'a>(
         let distance = pick_distance_sq(sx - world_x, sy - world_y) as i32;
         if distance < PICK_DISTANCE_THRESHOLD as i32
             && best.is_none_or(|(_, best_distance)| distance < best_distance)
-            && pick_admits_object(entity, fog, player)
+            && pick_admits_object(entity, status, fog, player)
             && !source.conceals(entity)
             && !source.invisible_in_game_building(entity)
         {
-            best = Some((entity.stable_id(), distance));
+            best = Some((CellObjectMember::Entity(entity.stable_id()), distance));
         }
     }
 
-    let picked = if let Some((stable_id, _)) = best {
-        Some(CellObjectMember::Entity(stable_id))
-    } else {
-        match source.first_ground_cell_object(click_cell)? {
+    // `VeinholeMonsterClass::Add_To_Selectables @ 0x6D4656` registers the
+    // monster's hole anchor even though no Cell list contains it. The first
+    // monster on a distance tie wins, matching the registration order.
+    for (id, (sx, sy)) in source.selectable_veinholes() {
+        let distance = pick_distance_sq(sx - world_x, sy - world_y) as i32;
+        if distance < PICK_DISTANCE_THRESHOLD as i32
+            && best.is_none_or(|(_, best_distance)| distance < best_distance)
+        {
+            best = Some((CellObjectMember::Terrain(id), distance));
+        }
+    }
+
+    let picked = match best {
+        Some((member, _)) => Some(member),
+        None => match source.first_ground_cell_object(click_cell)? {
             CellObjectMember::Entity(id) => entities
-                .get(id)
-                .filter(|entity| {
-                    pick_admits_object(entity, fog, player) && !source.conceals(entity)
+                .get_with_status(id)
+                .filter(|(entity, status)| {
+                    pick_admits_object(entity, *status, fog, player) && !source.conceals(entity)
                 })
                 .map(|_| CellObjectMember::Entity(id)),
             terrain => Some(terrain),
-        }
+        },
     }?;
     // DisplayClass::ProcessClickCoords @0x00692300, 0x0069252D..0x00692585:
     // after Tactical::PickObjectAtScreenPoint6DA380 and its cell fallback,
@@ -1625,7 +2012,7 @@ fn faded_out_unsensed(
     fog: Option<&FogState>,
     player: Option<InternedId>,
 ) -> bool {
-    entity.category() == EntityCategory::Structure
+    entity.category().is_structure()
         && entity.building_cloak_stage() == 15
         && fog
             .zip(player)
@@ -1638,12 +2025,14 @@ fn faded_out_unsensed(
 /// retains `+0x3D4` (`0x00692762..0x00692778`). The click and the cursor
 /// share this leaf. A fogged building's own cell already picks nothing; this
 /// reaches the one picked through its anchor from a neighbouring cell.
-pub(crate) fn no_selection_refuses_select(
+pub fn no_selection_refuses_select(
     entity: &crate::sim::game_entity::GameEntity,
     fog: Option<&FogState>,
     player: Option<InternedId>,
+    object_fog_active: bool,
 ) -> bool {
-    (entity.category() == EntityCategory::Structure
+    (object_fog_active
+        && entity.category().is_structure()
         && fog
             .zip(player)
             .is_some_and(|(fog, player)| fog.is_object_fogged(player, entity.stable_id())))
@@ -1651,28 +2040,29 @@ pub(crate) fn no_selection_refuses_select(
 }
 
 /// Final object admission shared by selection callers. Ownership and the
-/// band/TypeSelect dynamic virtual are caller gates: an ordinary discovered
-/// nonlocal click may reach this gate, the band collects the candidates whose
-/// House `IsHumanPlayer` admits ([ControlProjection::can_order]), and
-/// TypeSelect collects only exact-local candidates. Newly selected objects
-/// still have to be alive, present, statically selectable, and outside
-/// active warp-out.
+/// band/TypeSelect dynamic gates are applied by callers: an ordinary discovered
+/// nonlocal click may reach this gate, the band collects candidates the player
+/// can order ([ControlProjection::can_order]), and TypeSelect collects
+/// selectable local candidates. Newly selected objects must be alive, present,
+/// statically selectable, and outside active warp-out.
+///
+/// Playfield membership is intentionally not checked here: retail click,
+/// band-box, and type-selection all admit objects whose origin cell lies
+/// outside the inner playfield rect (such as buildings placed along the right
+/// map border). Only next/previous-object cycling checks playfield membership
+/// (see [`is_local_player_selectable_object`]).
 fn static_selection_gate(
     entity: &crate::sim::game_entity::GameEntity,
+    core: crate::sim::entity_store::HotCore,
     entity_type: &str,
     rules: Option<&RuleSet>,
-    require_playfield_membership: bool,
 ) -> bool {
-    entity.lifecycle.object_alive()
-        // `0x006F32D3`: no Health — a crashing aircraft falls alive at 0.
-        && entity.health.current() > 0
-        && !entity.lifecycle.in_limbo()
-        && !entity.is_warped_out()
-        // The mouse/type caller's aggregate admission includes +0x3D5.
-        // This helper is not the complete virtual+64; see its owner above.
-        // The app supplies the live MapClass authority gate;
-        // headless selection fixtures leave it disabled.
-        && (!require_playfield_membership || entity.in_playfield())
+    let status = core.status();
+    status.is_object_alive()
+        && core.is_alive()
+        && !status.in_limbo()
+        && !status.is_warped_out()
+        && entity.module_selectable()
         && type_is_selectable(entity_type, rules)
 }
 
@@ -1680,25 +2070,25 @@ fn type_is_selectable(entity_type: &str, rules: Option<&RuleSet>) -> bool {
     rules.is_none_or(|r| r.object(entity_type).is_none_or(|obj| obj.selectable))
 }
 
-/// The band callback `0x004AC2B0` in VERA's order: the owning House's
-/// `IsHumanPlayer` (`0x004AC2BE`, see [ControlProjection::can_order])
-/// and then the static admission. A world without a local player keeps the
-/// band open to every owner, as the headless fixtures always have; a source
-/// without a house table falls back to exact local-owner identity.
+/// Band-box selection filter: the owning house must be player-orderable
+/// ([ControlProjection::can_order]) and pass [`static_selection_gate`]. A world
+/// without a local player keeps the band open to every owner, as headless
+/// fixtures expect; a source without a house table falls back to exact
+/// local-owner identity.
 fn is_local_band_candidate(
     control: Option<&ControlProjection<'_>>,
     local_owner: Option<&str>,
     entity_owner: &str,
     entity: &crate::sim::game_entity::GameEntity,
+    core: crate::sim::entity_store::HotCore,
     entity_type: &str,
     rules: Option<&RuleSet>,
-    require_playfield_membership: bool,
 ) -> bool {
     local_owner.is_none_or(|local| {
         control
             .map(|control| control.can_order(entity.owner()))
             .unwrap_or_else(|| entity_owner.eq_ignore_ascii_case(local))
-    }) && static_selection_gate(entity, entity_type, rules, require_playfield_membership)
+    }) && static_selection_gate(entity, core, entity_type, rules)
 }
 
 #[cfg(all(test, tests_app_input_d_z))]
@@ -1726,96 +2116,16 @@ mod band_owner_tests;
 mod double_click_tests;
 
 #[cfg(all(test, tests_app_input_d_z))]
+#[path = "entity_pick_ra2_docked_tests.rs"]
+mod ra2_docked_tests;
+
+#[cfg(all(test, tests_app_input_d_z))]
 mod tests {
     use super::*;
 
     use crate::sim::combat::Health;
     use crate::sim::game_entity::GameEntity;
     use crate::sim::intern::StringInterner;
-
-    #[test]
-    fn locked_tactical_hover_cannot_repick_health_bars() {
-        use crate::app::presentation::ui_overlays::{health_bar_drawable, health_hover_target};
-        use crate::rules::ini_parser::IniFile;
-        use crate::sim::world::Simulation;
-
-        let rules = RuleSet::from_ini(&IniFile::from_str(
-            "[BuildingTypes]\n0=VISIBLE\n[VISIBLE]\nStrength=100\n",
-        ))
-        .unwrap();
-        let mut sim = Simulation::new();
-        sim.resolve_type_handles(&rules);
-        let first = sim
-            .spawn_object("VISIBLE", "Player", 10, 10, 0, &rules)
-            .unwrap();
-        let second = sim
-            .spawn_object("VISIBLE", "Player", 20, 20, 0, &rules)
-            .unwrap();
-        // The frame's records answer for its local player.
-        let player = sim.interner().get("Player");
-        sim.session_mut_for_test()
-            .set_current_house_for_test(player);
-        let frame = |sim: &Simulation| {
-            crate::app::presentation::frame::PresentationFrame::of_test(sim, &rules)
-        };
-        let point = |sim: &Simulation, id| {
-            crate::render::locomotor_visual::screen_position(sim.entities().get(id).unwrap())
-        };
-        let pick = |sim: &Simulation, id| {
-            let (x, y) = point(sim, id);
-            tactical_hover_object_at_point(
-                sim,
-                Some(&frame(sim)),
-                x,
-                y,
-                "Player",
-                true,
-                sim.session().input_locked(),
-            )
-        };
-        assert_eq!(health_hover_target(pick(&sim, first)), Some(first));
-        sim.session_mut_for_test().set_input_locked_for_test(true);
-        assert_eq!(pick(&sim, first), None);
-        assert_eq!(
-            pick(&sim, second),
-            None,
-            "hidden pointer cannot acquire another object"
-        );
-        assert!(!health_bar_drawable(
-            &sim,
-            frame(&sim).object(second).unwrap(),
-            health_hover_target(pick(&sim, second)),
-            Some("Player"),
-            rules.ares(),
-        ));
-        sim.entity_mut_for_test(first)
-            .unwrap()
-            .seldom
-            .selection
-            .set_selected_for_test(true);
-        assert!(
-            health_bar_drawable(
-                &sim,
-                frame(&sim).object(first).unwrap(),
-                health_hover_target(pick(&sim, first)),
-                Some("Player"),
-                rules.ares(),
-            ),
-            "the lock removes hover, not selected health bars"
-        );
-        let (x, y) = point(&sim, second);
-        assert_eq!(
-            health_hover_target(hover_object_at_point(&sim, x, y, "Player", true)),
-            Some(second),
-            "non-input geometric picking remains available",
-        );
-        sim.session_mut_for_test().set_input_locked_for_test(false);
-        assert_eq!(
-            health_hover_target(pick(&sim, second)),
-            Some(second),
-            "unlock uses the current point"
-        );
-    }
 
     fn item83_entity(
         id: u64,
@@ -1825,8 +2135,8 @@ mod tests {
         type_ref: InternedId,
         category: EntityCategory,
         selected: bool,
-    ) -> GameEntity {
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+    ) -> (GameEntity, crate::sim::entity_store::HotRow) {
+        let (entity, mut hot) = GameEntity::new_at_frame_for_test(
             id,
             rx,
             ry,
@@ -1838,12 +2148,17 @@ mod tests {
             category,
             0,
             5,
-            category == EntityCategory::Aircraft,
+            category.is_aircraft(),
+            0,
         );
-        entity.lifecycle.set_object_alive_for_test(true);
-        entity.lifecycle.set_in_limbo_for_test(false);
-        entity.seldom.selection.set_selected_for_test(selected);
-        entity
+        hot.status_mut_for_test()
+            .lifecycle_mut_for_test()
+            .set_object_alive_for_test(true);
+        hot.status_mut_for_test()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
+        hot.set_selected_for_test(selected);
+        (entity, hot)
     }
 
     /// The pick asks its admission tests only of an object near enough to
@@ -1866,28 +2181,30 @@ mod tests {
                 false
             }
         }
+        impl ScreenPickSource for Counting<'_> {
+            fn screen_position(&self, entity: &GameEntity) -> (f32, f32) {
+                crate::render::locomotor_visual::screen_position(entity, HighTerrainLift::Native)
+            }
+        }
 
         let mut sim = Simulation::new();
         let viewer = sim.intern("viewer");
         let typ = sim.intern("INIT");
         for (id, rx) in [(1, 10), (2, 30), (3, 50)] {
-            sim.entities_mut_for_test().insert(item83_entity(
-                id,
-                rx,
-                10,
-                viewer,
-                typ,
-                EntityCategory::Infantry,
-                false,
-            ));
+            let (entity, hot) =
+                item83_entity(id, rx, 10, viewer, typ, EntityCategory::Infantry, false);
+            sim.entities_mut_for_test()
+                .insert_with_hot_for_test(entity, hot);
         }
         let asked = std::cell::Cell::new(0);
         let source = Counting {
             sim: &sim,
             asked: &asked,
         };
-        let (x, y) =
-            crate::render::locomotor_visual::screen_position(sim.entities().get(1).unwrap());
+        let (x, y) = crate::render::locomotor_visual::screen_position(
+            sim.entities().get(1).unwrap(),
+            HighTerrainLift::Native,
+        );
         assert_eq!(
             pick_object_at_point(source, &[1, 2, 3], None, None, x, y, None),
             Some(CellObjectMember::Entity(1))
@@ -1911,6 +2228,8 @@ mod tests {
             fn entities(&self) -> &EntityStore {
                 self.sim.entities()
             }
+        }
+        impl ScreenPickSource for Registrations<'_> {
             fn screen_position(&self, entity: &GameEntity) -> (f32, f32) {
                 self.points[entity.stable_id() as usize - 1]
             }
@@ -1927,15 +2246,10 @@ mod tests {
             let viewer = sim.intern("viewer");
             let typ = sim.intern("INIT");
             for id in [1, 2] {
-                sim.entities_mut_for_test().insert(item83_entity(
-                    id,
-                    10,
-                    10,
-                    viewer,
-                    typ,
-                    EntityCategory::Infantry,
-                    false,
-                ));
+                let (entity, hot) =
+                    item83_entity(id, 10, 10, viewer, typ, EntityCategory::Infantry, false);
+                sim.entities_mut_for_test()
+                    .insert_with_hot_for_test(entity, hot);
             }
             let order: Vec<_> = row["registration_order"]
                 .as_array()
@@ -1982,294 +2296,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cell_fallback_keeps_the_post_pick_cloak_gate() {
-        use crate::sim::cloak_disguise::CloakRuntime;
-        use crate::sim::world::Simulation;
-
-        let mut sim = Simulation::new();
-        let viewer = sim.intern("viewer");
-        let other = sim.intern("other");
-        let typ = sim.intern("GAPOWR");
-        *sim.fog_mut_for_test() = FogState::new(32, 32);
-        sim.fog_mut_for_test().reveal_all_for_owner(viewer);
-        let mut building = item83_entity(1, 10, 10, other, typ, EntityCategory::Structure, false);
-        building.cloak = Some(Box::new(CloakRuntime::new(0)));
-        let (x, y) = crate::render::locomotor_visual::screen_position(&building);
-        sim.entities_mut_for_test().insert(building);
-        sim.occupancy_mut().add(
-            10,
-            10,
-            1,
-            crate::sim::movement::locomotor::MovementLayer::Ground,
-            None,
-            crate::sim::occupancy::CellListInsertion::AppendBuilding,
-        );
-        sim.resubmit_entity_display_for_test(1);
-        // Outside the tracked-anchor ellipse but inside this foundation.
-        // ProcessClickCoords692529..69257F repeats the cloak gate after the
-        // chosen fallback; sharing the picker must preserve hover's refusal.
-        for (cloak_state, expected) in [(0, Some(1)), (2, None)] {
-            sim.entity_mut_for_test(1)
-                .unwrap()
-                .cloak
-                .as_mut()
-                .unwrap()
-                .set_state_for_test(cloak_state);
-            assert_eq!(
-                pick_entity_at_point(
-                    &sim,
-                    &[1],
-                    Some(sim.fog()),
-                    Some("viewer"),
-                    x + 20.,
-                    y,
-                    Some(sim.interner()),
-                    None,
-                ),
-                expected
-            );
-            assert_eq!(
-                hover_target_at_point(&sim, x + 20., y, "viewer", false)
-                    .map(|hover| hover.stable_id),
-                expected
-            );
-        }
-    }
-
-    /// Under FogOfWar, ProcessClickCoords skips the pick on a cell whose
-    /// Building is frozen in fog (`0x006924A4..0x006924FA`); the fog flag
-    /// alone, without the Scenario FogOfWar bit, does not. From a neighbouring
-    /// cell the anchor ellipse still finds it, and with nothing selected
-    /// DetermineAction refuses to select it (`0x0069274C..0x00692760`). The
-    /// band preflight registers it whatever the fog mode (`0x006D9CE0`).
-    #[test]
-    fn a_building_frozen_in_fog_of_war_refuses_the_pick_on_its_cell() {
-        use crate::sim::world::Simulation;
-
-        let mut sim = Simulation::new();
-        let viewer = sim.intern("viewer");
-        let other = sim.intern("other");
-        let typ = sim.intern("GAPOWR");
-        *sim.fog_mut_for_test() = FogState::new(32, 32);
-        // Explored, out of current sight: translucent fog conceals it.
-        for rx in 8..14 {
-            for ry in 8..14 {
-                sim.fog_mut_for_test()
-                    .set_ground_bits_for_test(viewer, rx, ry, 0x08);
-            }
-        }
-        let building = item83_entity(1, 10, 10, other, typ, EntityCategory::Structure, false);
-        let (x, y) = crate::render::locomotor_visual::screen_position(&building);
-        sim.entities_mut_for_test().insert(building);
-        sim.occupancy_mut().add(
-            10,
-            10,
-            1,
-            crate::sim::movement::locomotor::MovementLayer::Ground,
-            None,
-            crate::sim::occupancy::CellListInsertion::AppendBuilding,
-        );
-        sim.resubmit_entity_display_for_test(1);
-        for (fog_of_war, fogged) in [(true, false), (true, true), (false, true)] {
-            sim.session_mut_for_test()
-                .game_options_mut_for_test()
-                .fog_of_war = fog_of_war;
-            sim.fog_mut_for_test()
-                .set_object_fogged_for_test(viewer, 1, fogged);
-            let case = format!("fog_of_war={fog_of_war} fogged={fogged}");
-            // On the anchor and beyond the ellipse on the same foundation.
-            for point_x in [x, x + 20.] {
-                assert_eq!(
-                    hover_target_at_point(&sim, point_x, y, "viewer", false)
-                        .map(|hover| hover.stable_id),
-                    (!(fog_of_war && fogged)).then_some(1),
-                    "{case} x={point_x}"
-                );
-            }
-            // Inside the ellipse, on the cell below the foundation.
-            let below = (x, y + 18.);
-            assert_eq!(
-                hover_target_at_point(&sim, below.0, below.1, "viewer", false)
-                    .map(|hover| hover.stable_id),
-                Some(1),
-                "{case}"
-            );
-            let click = compute_click_selection_snapshot_with_playfield(
-                &sim,
-                &[1],
-                &[],
-                Some(sim.fog()),
-                Some("viewer"),
-                below.0,
-                below.1,
-                false,
-                None,
-                Some(sim.interner()),
-                false,
-                None,
-            )
-            .unwrap();
-            assert_eq!(
-                click.select,
-                if fogged { vec![] } else { vec![1] },
-                "{case}"
-            );
-            for translucent_viewer in [None, Some(viewer)] {
-                let source = PresentedWorld {
-                    sim: &sim,
-                    rules: None,
-                    translucent_viewer,
-                };
-                let (bx, by) = source.screen_position(sim.entities().get(1).unwrap());
-                assert!(
-                    band_rect_contains_drawn_object(
-                        source,
-                        &[1],
-                        bx - 1.,
-                        by - 1.,
-                        bx + 1.,
-                        by + 1.
-                    ),
-                    "{case} {translucent_viewer:?}"
-                );
-            }
-        }
-    }
-
-    /// Draw plan, screen selection and pickers share one visibility rule
-    /// (#617): own and allied units always show; an enemy shows in current
-    /// sight, and never under a hostile gap. On explored ground out of sight,
-    /// VERA's translucent fog with FogOfWar takes an enemy out of the draw
-    /// plan, so no point pick, band preflight or type-select box finds it;
-    /// the retail fog keeps it pickable, as native does
-    /// (`0x006924A4..0x006924FA`). A hostile gap hides an enemy from the point
-    /// pick only: AddSelectable (`0x006D9EF0`) tests no shroud, so the band
-    /// box and the type-select box still catch it.
-    #[test]
-    fn translucent_fog_hides_from_the_pickers_what_it_hides_from_the_draw_plan() {
-        use crate::app::presentation::instances::{
-            TacticalEntityPurpose, tactical_entity_admission, translucent_fog_conceals,
-        };
-        use crate::sim::world::Simulation;
-
-        let mut sim = Simulation::new();
-        let viewer = sim.intern("Americans");
-        let ally = sim.intern("British");
-        let enemy = sim.intern("Russians");
-        let typ = sim.intern("MTNK");
-        // The viewer's House, whose objects the T key's owner test admits.
-        sim.houses_mut_for_test()
-            .register(crate::sim::house_state::HouseState::new(
-                viewer, 0, None, true, 0, 10,
-            ));
-        sim.session_mut_for_test()
-            .game_options_mut_for_test()
-            .fog_of_war = true;
-        sim.house_alliances_mut_for_test()
-            .insert("AMERICANS".into(), ["BRITISH".into()].into());
-        *sim.fog_mut_for_test() = FogState::new(40, 16);
-        // Explored, out of current sight, except the seen enemy's cell; a
-        // hostile gap then covers the last enemy.
-        for rx in 8..30 {
-            for ry in 8..12 {
-                sim.fog_mut_for_test()
-                    .set_ground_bits_for_test(viewer, rx, ry, 0x08);
-            }
-        }
-        sim.fog_mut_for_test()
-            .mark_visible_for_owner(viewer, 21, 10);
-        let (alliances, interner) = (sim.house_alliances().clone(), sim.interner().clone());
-        crate::sim::vision::apply_gap_generators(
-            sim.fog_mut_for_test(),
-            &alliances,
-            &[(enemy, 25, 10, 1)],
-            &interner,
-        );
-        // (id, cell x, owner, shown by retail fog, shown by translucent fog)
-        let cases = [
-            (1, 9, viewer, true, true),
-            (2, 13, ally, true, true),
-            (3, 17, enemy, true, false),
-            (4, 21, enemy, true, true),
-            (5, 25, enemy, false, false),
-        ];
-        for &(id, rx, owner, ..) in &cases {
-            sim.entities_mut_for_test().insert(item83_entity(
-                id,
-                rx,
-                10,
-                owner,
-                typ,
-                EntityCategory::Unit,
-                false,
-            ));
-            sim.resubmit_entity_display_for_test(id);
-        }
-        let all: Vec<u64> = cases.iter().map(|case| case.0).collect();
-        let frame = crate::app::presentation::frame::PresentationFrame::of_test(
-            &sim,
-            RuleSet::empty_for_test(),
-        );
-        for (id, _, _, retail, translucent) in cases {
-            let entity = sim.entities().get(id).unwrap();
-            assert_eq!(
-                !translucent_fog_conceals(&sim, viewer, &entity.position, entity.owner()),
-                translucent
-            );
-            let screen_selected = tactical_entity_admission(
-                TacticalEntityPurpose::ScreenSelection,
-                frame.object(id).unwrap(),
-                Some(viewer),
-                sim.fog(),
-                false,
-                0,
-                0,
-                Default::default(),
-            )
-            .is_some();
-            assert!(screen_selected, "{id}");
-            for (translucent_viewer, shown) in [(None, retail), (Some(viewer), translucent)] {
-                let caught = translucent_viewer.is_none() || translucent;
-                let source = PresentedWorld {
-                    sim: &sim,
-                    rules: None,
-                    translucent_viewer,
-                };
-                let case = format!("{id} {translucent_viewer:?}");
-                let (x, y) = source.screen_position(entity);
-                let picked = hover_target_at_point(source, x, y, "Americans", false)
-                    .map(|hover| hover.stable_id);
-                assert_eq!(picked, shown.then_some(id), "{case}");
-                let band =
-                    band_rect_contains_drawn_object(source, &[id], x - 1., y - 1., x + 1., y + 1.);
-                assert_eq!(band, caught, "{case}");
-                // An MTNK in the box selects the viewer's own MTNKs.
-                let typed = compute_type_select_box_mutation_with_playfield(
-                    source,
-                    &[id],
-                    &all,
-                    &[],
-                    None,
-                    Some("Americans"),
-                    x - 1.,
-                    y - 1.,
-                    x + 1.,
-                    y + 1.,
-                    false,
-                    None,
-                    Some(sim.interner()),
-                    false,
-                );
-                assert_eq!(
-                    typed.select,
-                    if caught { vec![1] } else { vec![] },
-                    "{case}"
-                );
-            }
-        }
-    }
-
     /// With no registered object near the point, the pick is the head of the
     /// clicked cell's ground list (`0x006DA4B8..0x006DA4FB`): a unit standing
     /// beyond the ellipse, ahead of the building whose foundation it stands
@@ -2286,7 +2312,7 @@ mod tests {
         let enemy = sim.intern("enemy");
         let tank = sim.intern("HTNK");
         for (id, owner) in [(1, me), (2, enemy)] {
-            sim.entities_mut_for_test().insert(item83_entity(
+            let (entity, hot) = item83_entity(
                 id,
                 10 + id as u16,
                 10,
@@ -2294,10 +2320,12 @@ mod tests {
                 tank,
                 EntityCategory::Unit,
                 false,
-            ));
+            );
+            sim.entities_mut_for_test()
+                .insert_with_hot_for_test(entity, hot);
         }
         for selection in [&[][..], &[2]] {
-            let tap = compute_type_select_tap_with_playfield(
+            let tap = compute_type_select_tap(
                 sim.entities(),
                 &[1, 2],
                 &[1, 2],
@@ -2314,40 +2342,49 @@ mod tests {
         }
     }
 
-    /// Asked with its frame, the pick scores only the objects near the
-    /// point: one just inside the ellipse across or up and down is still
-    /// picked, and one just outside it is not, as without the frame.
     #[test]
-    fn the_frame_pick_keeps_an_object_just_inside_the_ellipse() {
-        use crate::app::presentation::frame::PresentationFrame;
-        use crate::sim::world::Simulation;
-
-        let mut sim = Simulation::new();
+    fn a_moving_unit_remains_selectable_at_its_painted_anchor() {
+        let mut sim = crate::sim::world::Simulation::new();
         let viewer = sim.intern("viewer");
         let typ = sim.intern("HTNK");
-        let unit = item83_entity(1, 10, 10, viewer, typ, EntityCategory::Unit, false);
-        let (x, y) = crate::render::locomotor_visual::screen_position(&unit);
-        sim.entities_mut_for_test().insert(unit);
+        let (unit, hot) = item83_entity(1, 10, 10, viewer, typ, EntityCategory::Unit, false);
+        let (x, y) =
+            crate::render::locomotor_visual::screen_position(&unit, HighTerrainLift::Native);
+        sim.entities_mut_for_test()
+            .insert_with_hot_for_test(unit, hot);
         sim.resubmit_entity_display_for_test(1);
-        let frame = PresentationFrame::of_test(&sim, RuleSet::empty_for_test());
-        let picked = |frame, dx: f32, dy: f32| {
-            hover_object_in_frame(&sim, frame, x + dx, y + dy, "viewer", true)
-                .and_then(HoverObject::techno)
-                .map(|hover| hover.stable_id)
+        let mut drawn = PaintedAnchors::default();
+        drawn.units.insert(1, [x + 48.0, y]);
+        let world = PresentedWorld {
+            sim: &sim,
+            rules: None,
+            painted_anchors: Some(&drawn),
+            translucent_viewer: None,
+            high_terrain: HighTerrainLift::Native,
         };
-        // 14.1² is 198.8 and 0.5·19.9² is 198.0, under 200; 14.2² is 201.6
-        // and 0.5·20² is 200.
-        for (dx, dy, found) in [
-            (14.1, 0., Some(1)),
-            (-14.1, 0., Some(1)),
-            (0., 19.9, Some(1)),
-            (0., -19.9, Some(1)),
-            (14.2, 0., None),
-            (0., -20., None),
-        ] {
-            assert_eq!(picked(Some(&frame), dx, dy), found, "{dx}, {dy}");
-            assert_eq!(picked(None, dx, dy), found, "{dx}, {dy}");
-        }
+        let span = ScreenSpan {
+            x,
+            top: y,
+            bottom: y,
+        };
+        let pick = |pixel| {
+            tactical_hover_object_at_point(
+                world,
+                Some(std::iter::once((&1, span))),
+                pixel,
+                y,
+                "viewer",
+                true,
+                false,
+            )
+        };
+        assert_eq!(
+            pick(x + 48.0)
+                .and_then(|hit| hit.techno())
+                .map(|hit| hit.stable_id),
+            Some(1)
+        );
+        assert_eq!(pick(x), None);
     }
 
     #[test]
@@ -2361,10 +2398,12 @@ mod tests {
         let viewer = sim.intern("viewer");
         let typ = sim.intern("HTNK");
         let building_type = sim.intern("GAPOWR");
-        let unit = item83_entity(1, 10, 10, viewer, typ, EntityCategory::Unit, false);
-        let (x, y) = crate::render::locomotor_visual::screen_position(&unit);
-        sim.entities_mut_for_test().insert(unit);
-        sim.entities_mut_for_test().insert(item83_entity(
+        let (unit, unit_hot) = item83_entity(1, 10, 10, viewer, typ, EntityCategory::Unit, false);
+        let (x, y) =
+            crate::render::locomotor_visual::screen_position(&unit, HighTerrainLift::Native);
+        sim.entities_mut_for_test()
+            .insert_with_hot_for_test(unit, unit_hot);
+        let (bldg, bldg_hot) = item83_entity(
             2,
             9,
             9,
@@ -2372,7 +2411,9 @@ mod tests {
             building_type,
             EntityCategory::Structure,
             false,
-        ));
+        );
+        sim.entities_mut_for_test()
+            .insert_with_hot_for_test(bldg, bldg_hot);
         for (id, insertion) in [
             (2, CellListInsertion::AppendBuilding),
             (1, CellListInsertion::PrependNonBuilding),
@@ -2422,69 +2463,31 @@ mod tests {
     }
 
     #[test]
-    fn both_pointer_queries_use_retained_local_ownership_for_cloak_admission() {
-        use crate::sim::cloak_disguise::CloakRuntime;
+    fn a_veinhole_is_picked_from_its_anchor_outside_the_cell_list() {
+        use crate::sim::terrain_object::TerrainObjectState;
+        use crate::sim::veinhole::VeinholeRuntime;
         use crate::sim::world::Simulation;
 
-        //6DA3FF and69252D read retained Techno+41A, independently of the
-        // current owner pointer. These explicit retained-byte controls cover
-        // the reader, not a claim that each prior has a natural producer.
-        for (same_owner, retained_owned, sensed, cloak_state, admitted) in [
-            (false, true, false, 2, true),
-            (true, false, false, 2, false),
-            (false, false, true, 2, true),
-            (false, false, false, 2, false),
-            (false, false, false, 0, true),
-        ] {
-            let mut sim = Simulation::new();
-            let viewer = sim.intern("viewer");
-            let other = sim.intern("other");
-            let typ = sim.intern("HTNK");
-            sim.session_mut_for_test()
-                .set_current_house_for_test(Some(viewer));
-            *sim.fog_mut_for_test() = FogState::new(32, 32);
-            sim.fog_mut_for_test()
-                .reveal_cells_for_owner(viewer, [(10, 10)]);
-            if sensed {
-                sim.fog_mut_for_test().increment_sensor_at(viewer, 10, 10);
-            }
-            let owner = if same_owner { viewer } else { other };
-            let mut entity = item83_entity(1, 10, 10, owner, typ, EntityCategory::Unit, false);
-            entity
-                .seldom
-                .discovery
-                .set_owned_by_current_house_for_test(retained_owned);
-            let mut cloak = CloakRuntime::new(0);
-            cloak.set_state_for_test(cloak_state);
-            entity.cloak = Some(Box::new(cloak));
-            let world = crate::render::locomotor_visual::screen_position(&entity);
-            sim.entities_mut_for_test().insert(entity);
-            sim.resubmit_entity_display_for_test(1);
-            let order =
-                crate::app::presentation::instances::tactical_entity_encounter_order(&sim, None);
-
-            let expected = admitted.then_some(1);
-            assert_eq!(
-                pick_entity_at_point(
-                    sim.entities(),
-                    &order,
-                    Some(sim.fog()),
-                    Some("viewer"),
-                    world.0,
-                    world.1,
-                    Some(sim.interner()),
-                    None,
-                ),
-                expected,
-                "pointer: owner equality{same_owner}, retained{retained_owned}, sensor{sensed}, cloak{cloak_state}"
-            );
-            assert_eq!(
-                hover_target_at_point(&sim, world.0, world.1, "viewer", false)
-                    .map(|target| target.stable_id),
-                expected,
-                "hover: owner equality{same_owner}, retained{retained_owned}, sensor{sensed}, cloak{cloak_state}"
-            );
-        }
+        let mut sim = Simulation::new();
+        let type_ref = sim.intern("VEINTREE");
+        let viewer = sim.intern("viewer");
+        let mut state = TerrainObjectState::for_test(50, type_ref, 12, 12);
+        let coord = state.world_coord();
+        state.set_veinhole_for_test(VeinholeRuntime::new((12, 12), 100));
+        sim.terrain_objects_mut_for_test()
+            .objects_mut_for_test()
+            .insert(50, state);
+        let (x, y) = crate::util::lepton::absolute_leptons_to_screen(coord.x, coord.y, coord.z);
+        let x = x - crate::map::terrain::TILE_WIDTH / 2.0;
+        let y = y - crate::map::terrain::TILE_HEIGHT / 2.0;
+        assert_eq!(
+            pick_object_at_point(&sim, &[] as &[u64], None, Some(viewer), x, y, None),
+            Some(CellObjectMember::Terrain(50))
+        );
+        assert!(
+            !sim.terrain_objects().cell_index().contains_key(&(12, 12)),
+            "the hole is not a Cell occupier"
+        );
     }
 
     #[test]
@@ -2498,13 +2501,14 @@ mod tests {
         let type_ref = interner.intern("PLANE");
         for row in rows {
             let mut entities = EntityStore::new();
-            let mut plane =
+            let (mut plane, plane_hot) =
                 item83_entity(1, 10, 10, owner, type_ref, EntityCategory::Aircraft, false);
             if row["mission_only"].as_bool().unwrap() {
                 plane.seldom.mission_only.mark();
             }
-            let (x, y) = crate::render::locomotor_visual::screen_position(&plane);
-            entities.insert(plane);
+            let (x, y) =
+                crate::render::locomotor_visual::screen_position(&plane, HighTerrainLift::Native);
+            entities.insert_with_hot_for_test(plane, plane_hot);
             let result = compute_click_selection_snapshot(
                 &entities,
                 &[1],
@@ -2516,9 +2520,12 @@ mod tests {
                 false,
                 None,
                 Some(&interner),
-            )
-            .unwrap();
-            assert_eq!(!result.select.is_empty(), row["click_action"] == 7, "{row}");
+            );
+            assert_eq!(
+                result.is_some_and(|m| !m.select.is_empty()),
+                row["click_action"] == 7,
+                "{row}"
+            );
         }
     }
 
@@ -2548,7 +2555,7 @@ mod tests {
         let bunker_type = sim.intern("NATBNK");
         let mut at = |id, type_ref, category, coords: &serde_json::Value| {
             let xyz: [i32; 3] = std::array::from_fn(|i| coords[i].as_i64().unwrap() as i32);
-            let mut entity = item83_entity(
+            let (mut entity, mut hot) = item83_entity(
                 id,
                 (xyz[0] / 256) as u16,
                 (xyz[1] / 256) as u16,
@@ -2564,8 +2571,9 @@ mod tests {
                 .position
                 .set_sub_y_for_test(SimFixed::from_num(xyz[1] % 256));
             entity.position.set_exact_z_leptons_for_test(Some(xyz[2]));
-            entity.set_in_playfield(true);
-            sim.entities_mut_for_test().insert(entity);
+            hot.status_mut_for_test().set_in_playfield_for_test(true);
+            sim.entities_mut_for_test()
+                .insert_with_hot_for_test(entity, hot);
         };
         at(
             2,
@@ -2611,19 +2619,23 @@ mod tests {
         // The native ForceTrack head is supplied as a parked pose here; this
         // checks its input consumers, not Drive Process completion/rendering.
         let native_position = sim.entities().get(1).unwrap().position;
-        let point =
-            crate::render::locomotor_visual::screen_position(sim.entities().get(1).unwrap());
+        let point = crate::render::locomotor_visual::screen_position(
+            sim.entities().get(1).unwrap(),
+            HighTerrainLift::Native,
+        );
         assert_eq!(pick(&sim, point), Some(1));
         sim.entity_mut_for_test(1).unwrap().position = sim.entities().get(2).unwrap().position;
-        let old_point =
-            crate::render::locomotor_visual::screen_position(sim.entities().get(1).unwrap());
+        let old_point = crate::render::locomotor_visual::screen_position(
+            sim.entities().get(1).unwrap(),
+            HighTerrainLift::Native,
+        );
         assert_eq!(
             pick(&sim, old_point),
             Some(2),
             "raw-location overlap reproduces the wrong pick"
         );
         sim.entity_mut_for_test(1).unwrap().position = native_position;
-        let selection = compute_click_selection_snapshot_with_playfield(
+        let selection = compute_click_selection_snapshot_for_source(
             sim.entities(),
             &[2, 1],
             &[],
@@ -2634,7 +2646,6 @@ mod tests {
             false,
             Some(&retail.rules),
             Some(sim.interner()),
-            true,
             sim.resolved_terrain(),
         )
         .unwrap();
@@ -2650,9 +2661,332 @@ mod tests {
         let tank = sim.entities().get(1).unwrap();
         assert_eq!(tank.bunker.link().installed_in(), Some(2));
         assert_eq!(
-            tank.attack_target.target(),
+            sim.entities().attack_target_of(1),
             Some(crate::sim::combat::TargetKind::Entity(3))
         );
         assert_eq!(sim.entities().get(2).unwrap().bunker.occupant(), Some(1));
+    }
+
+    #[test]
+    fn edge_building_outside_playfield_bounds_remains_selectable_by_click_box_and_type_select() {
+        use crate::map::resolved_terrain::test_flat_ground_grid;
+        use crate::rules::art_data::ArtRegistry;
+        use crate::rules::ini_parser::IniFile;
+        use crate::rules::native_processing::RulesLayerStack;
+        use crate::sim::cell_rect::PlayfieldBounds;
+        use crate::sim::house_state::HouseState;
+        use crate::sim::scenario_session::ScenarioGameMode;
+        use crate::sim::world::Simulation;
+
+        let art = IniFile::from_str("[CACABT]\nFoundation=2x2\n");
+        let processed = RulesLayerStack::new(IniFile::from_str(
+            "[BuildingTypes]\n0=CACABT\n\
+             [VehicleTypes]\n0=HTNK\n\
+             [CACABT]\nStrength=600\nSelectable=yes\n\
+             [HTNK]\nStrength=300\nSelectable=yes\nSpeed=4\n\
+             Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+        ))
+        .process_with_fixed_art(&art)
+        .expect("processed rules");
+        let mut rules = RuleSet::from_processed_rules(&processed).expect("rules");
+        rules.install_art_data(ArtRegistry::from_ini(&art));
+
+        let mut sim = Simulation::new();
+        let width = 32u16;
+        let height = 32u16;
+        sim.install_resolved_terrain_for_new_map(test_flat_ground_grid(width));
+        let bounds = PlayfieldBounds::from_raw_local_size(
+            i32::from(width),
+            i32::from(height),
+            [2, 2, 12, 12],
+        );
+        sim.set_playfield_bounds_for_test(Some(bounds));
+
+        let local = sim.intern("Americans");
+        let neutral = sim.intern("Neutral");
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(local));
+        sim.session_mut_for_test()
+            .set_game_mode(ScenarioGameMode::Skirmish);
+        sim.houses_mut_for_test()
+            .register(HouseState::new(local, 0, None, true, 0, 10));
+        let mut neutral_house = HouseState::new(neutral, 1, None, false, 0, 10);
+        neutral_house.set_multiplay_passive_for_test(true);
+        sim.houses_mut_for_test().register(neutral_house);
+
+        // Pick three separated border origins outside LocalSize whose SW
+        // footprint cell (rx, ry + 1) lies inside LocalSize.
+        let mut edge_origins: Vec<(u16, u16)> = Vec::new();
+        for y in 2..(height - 3) {
+            for x in 2..(width - 3) {
+                let origin_in = crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+                    (i32::from(x), i32::from(y)),
+                    Some(bounds),
+                    sim.resolved_terrain(),
+                );
+                let inner_in = crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+                    (i32::from(x), i32::from(y + 1)),
+                    Some(bounds),
+                    sim.resolved_terrain(),
+                );
+                if !origin_in
+                    && inner_in
+                    && edge_origins
+                        .iter()
+                        .all(|&(ox, oy)| x.abs_diff(ox) >= 3 || y.abs_diff(oy) >= 3)
+                {
+                    edge_origins.push((x, y));
+                }
+            }
+        }
+        assert!(
+            edge_origins.len() >= 3,
+            "map border must have at least 3 separated straddling origins, found {edge_origins:?}"
+        );
+        let (bx, by) = edge_origins[0];
+        let (nbx, nby) = edge_origins[1];
+        let (ux, uy) = edge_origins[2];
+
+        // 1. Player-owned (e.g. garrisoned) edge building with in_playfield == false.
+        let building_id = sim
+            .with_object_placement_scope(|sim| {
+                sim.spawn_object("CACABT", "Americans", bx, by, 0, &rules)
+            })
+            .expect("spawn player edge building");
+        assert!(
+            !sim.entities().in_playfield(building_id),
+            "building origin at ({bx}, {by}) must be outside LocalSize"
+        );
+        let encounter =
+            crate::app::match_runtime::tactical_queries::tactical_entity_encounter_order(
+                &sim,
+                Some(&rules),
+            );
+        assert!(encounter.contains(&building_id));
+
+        // Clicking either the building's anchor or its in-playfield footprint cell selects it.
+        let (anchor_x, anchor_y) = crate::render::locomotor_visual::screen_position(
+            sim.entities().get(building_id).unwrap(),
+            HighTerrainLift::Native,
+        );
+        let (fx, fy) = crate::map::terrain::iso_to_screen(bx, by + 1, 0);
+        let footprint_click = (
+            fx + crate::map::terrain::TILE_WIDTH / 2.0,
+            fy + crate::map::terrain::TILE_HEIGHT / 2.0,
+        );
+        for (label, (wx, wy)) in [
+            ("anchor", (anchor_x, anchor_y)),
+            ("in-playfield footprint", footprint_click),
+        ] {
+            let mutation = compute_click_selection_snapshot_for_source(
+                &sim,
+                &encounter,
+                &[],
+                None,
+                Some("Americans"),
+                wx,
+                wy,
+                false,
+                Some(&rules),
+                Some(sim.interner()),
+                sim.resolved_terrain(),
+            )
+            .unwrap_or_else(|| panic!("expected click selection on {label}"));
+            assert_eq!(
+                mutation.select,
+                vec![building_id],
+                "edge building must be click-selectable at {label}"
+            );
+            assert!(sim.can_select_object(building_id, &rules));
+            assert!(sim.techno_select_admits(building_id));
+        }
+
+        // 2. Discovered neutral edge building (ungarrisoned civilian structure).
+        let neutral_building_id = sim
+            .with_object_placement_scope(|sim| {
+                sim.spawn_object("CACABT", "Neutral", nbx, nby, 0, &rules)
+            })
+            .expect("spawn neutral edge building");
+        assert!(!sim.entities().in_playfield(neutral_building_id));
+        let encounter =
+            crate::app::match_runtime::tactical_queries::tactical_entity_encounter_order(
+                &sim,
+                Some(&rules),
+            );
+        let (nx, ny) = crate::render::locomotor_visual::screen_position(
+            sim.entities().get(neutral_building_id).unwrap(),
+            HighTerrainLift::Native,
+        );
+        let neutral_click = compute_click_selection_snapshot_for_source(
+            &sim,
+            &encounter,
+            &[],
+            None,
+            Some("Americans"),
+            nx,
+            ny,
+            false,
+            Some(&rules),
+            Some(sim.interner()),
+            sim.resolved_terrain(),
+        )
+        .expect("neutral edge building click selection");
+        assert_eq!(neutral_click.select, vec![neutral_building_id]);
+        assert!(sim.can_select_object(neutral_building_id, &rules));
+        assert!(sim.techno_select_admits(neutral_building_id));
+
+        // 3. Edge mobile unit outside LocalSize: selectable by click, band-box, and
+        //    type-select, while Next/Prev object navigation still requires playfield membership.
+        let unit_id = sim
+            .with_object_placement_scope(|sim| {
+                sim.spawn_object("HTNK", "Americans", ux, uy, 0, &rules)
+            })
+            .expect("spawn edge tank");
+        assert!(!sim.entities().in_playfield(unit_id));
+        let encounter =
+            crate::app::match_runtime::tactical_queries::tactical_entity_encounter_order(
+                &sim,
+                Some(&rules),
+            );
+        let (unit_sx, unit_sy) = crate::render::locomotor_visual::screen_position(
+            sim.entities().get(unit_id).unwrap(),
+            HighTerrainLift::Native,
+        );
+        let box_sel = compute_box_selection_snapshot_for_source(
+            &sim,
+            &encounter,
+            &encounter,
+            &[],
+            None,
+            Some("Americans"),
+            unit_sx - 20.0,
+            unit_sy - 20.0,
+            unit_sx + 20.0,
+            unit_sy + 20.0,
+            false,
+            Some(&rules),
+            Some(sim.houses()),
+            Some(sim.interner()),
+        )
+        .expect("band-box over edge unit");
+        assert_eq!(box_sel.select, vec![unit_id]);
+
+        let tap = compute_type_select_tap(
+            &sim,
+            &encounter,
+            &encounter,
+            &[unit_id],
+            None,
+            Some("Americans"),
+            Some(&rules),
+            Some(sim.interner()),
+            false,
+            true,
+        );
+        assert_eq!(tap.mutation.select, vec![unit_id]);
+
+        let dbl = compute_double_click_type_select(
+            &sim,
+            &encounter,
+            &encounter,
+            None,
+            Some("Americans"),
+            unit_sx,
+            unit_sy,
+            Some(&rules),
+            Some(sim.interner()),
+            false,
+            sim.resolved_terrain(),
+        )
+        .expect("double-click edge unit");
+        assert_eq!(dbl.select, vec![unit_id]);
+
+        // Next/Prev object cycling still honors playfield membership.
+        let (unit_entity, unit_core) = sim.entities().get_with_core(unit_id).unwrap();
+        let control = sim.control_projection();
+        assert!(
+            !is_local_player_selectable_object(
+                sim.interner(),
+                &control,
+                Some(&rules),
+                unit_entity,
+                unit_core.status(),
+                unit_core.health(),
+            ),
+            "next/previous object cycling must still reject objects outside the playfield"
+        );
+    }
+
+    #[test]
+    fn clicking_unselectable_object_preserves_existing_selection_and_type_select_click() {
+        use crate::rules::ini_parser::IniFile;
+        use crate::sim::house_state::HouseState;
+        use crate::sim::world::Simulation;
+
+        let ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[Countries]\n0=Americans\n[VehicleTypes]\n0=TANK\n1=PROP\n\
+             [TANK]\nStrength=300\nSpeed=6\nSelectable=yes\n\
+             [PROP]\nStrength=300\nSpeed=6\nSelectable=no\n",
+        );
+        let rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &IniFile::empty()).unwrap();
+        let mut sim = Simulation::with_seed(7);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        let owner = sim.intern("Americans");
+        sim.houses_mut_for_test()
+            .register(HouseState::new(owner, 0, None, true, 1000, 10));
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(owner));
+
+        let tank = sim.spawn_object("TANK", "Americans", 10, 10, 0, &rules).unwrap();
+        let unselectable = sim.spawn_object("PROP", "Americans", 14, 10, 0, &rules).unwrap();
+        let warped = sim.spawn_object("TANK", "Americans", 18, 10, 0, &rules).unwrap();
+        sim.entities_mut_for_test()
+            .status_mut_for_test(warped)
+            .unwrap()
+            .set_warped_out_for_test(true);
+
+        let order = [tank, unselectable, warped];
+        for blocked in [unselectable, warped] {
+            let (wx, wy) = crate::render::locomotor_visual::screen_position(
+                sim.entities().get(blocked).unwrap(),
+                HighTerrainLift::Native,
+            );
+            let click = compute_click_selection_snapshot_for_source(
+                &sim,
+                &order,
+                &[tank],
+                None,
+                Some("Americans"),
+                wx,
+                wy,
+                false,
+                Some(&rules),
+                Some(sim.interner()),
+                sim.resolved_terrain(),
+            );
+            assert_eq!(
+                click, None,
+                "clicking unselectable entity {blocked} must not wipe current selection"
+            );
+
+            let type_click = compute_type_select_click_mutation(
+                &sim,
+                &order,
+                &[tank],
+                blocked,
+                false,
+                Some("Americans"),
+                Some(&rules),
+                Some(sim.interner()),
+                false,
+            );
+            assert_eq!(
+                type_click,
+                SelectionMutation::default(),
+                "type-select click on unselectable entity {blocked} must not wipe current selection"
+            );
+        }
     }
 }

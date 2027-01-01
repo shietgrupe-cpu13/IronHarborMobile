@@ -19,17 +19,37 @@
 #   SPEED=N          GameSpeed setting (default 2, 30 frames a second; 0 is 60)
 #   SLOW=K           source K plays as a slow PC: SLOW_DRAW_MS (default 0) more
 #                    per drawn picture and SLOW_TICK_MS (default 0) more per
-#                    simulation tick (VERA20K_SPAWN_SLOW_DRAW_MS / _TICK_MS)
+#                    simulation tick (VERA20K_SPAWN_SLOW_DRAW_MS / _TICK_MS),
+#                    and/or by SLOW_PLAN (VERA20K_SPAWN_SLOW_PLAN):
+#                    "second:draw_ms:tick_ms[:ms],..." milliseconds more per
+#                    frame pass and per simulation tick (and per tick outside
+#                    its reported cost), linear between points from the
+#                    match's start; tick delays of both add up
+#   SCREEN_HZ=N      every client draws an always changing picture for a screen
+#                    that refreshes N times a second, with VSync
+#                    (VERA20K_SPAWN_SCREEN_HZ); a hidden window waits for none
 #   AI=N             N computer houses after the humans (relay: PLAYERS=1 allowed)
+#   BOTS=A,B         bot module files that play the first computers ([HouseBots])
+#   STARTS=A,B,...   each source's start (-2 none); humans on one start share its House
+#   TEAMS=A,B,...    each source's team, then each computer's
+#   TAKEOVER=on      Computer Takeover; relay: every player may come back
+#   RETURN=S         relay, TAKEOVER=on: S seconds after the game of KILL=K, or
+#                    else of LEAVER, has ended, that source comes back as from
+#                    the launcher's Reconnect to Match and presses Leave BOUND
+#                    seconds into its second game (OUT/pK/stdout-back.log)
 #   ALONE=on         relay, PLAYERS=1: a certificate the relay orders alone
 #   WATCHERS=N       relay: N watchers (OUT/w0..), started WATCH_AFTER seconds
-#                    (default 0) after p0's match appears (docs/spawn.md "Watching")
+#                    (default 0) after p0's match appears (docs/en/spawn.md "Watching")
 #   RELAY_PORT=P     relay: loopback UDP port (default 5000)
 #   SERVICE_PORT=P   relay: the mock match API's port (default 8787)
 #   GATEWAY_PORT=P   browser: the WebSocket gateway's port (default 8788)
 #   PAGE_PORT=P      browser: the test pages' port (default 8000)
 #   SIM_THREAD=V     browser, --threads package: the pages' simulation worker
 #                    (1, always; default 0), or one value per source: always,0
+#   BROWSERS=S,T     browser: only these sources are pages; the others are
+#                    desktop clients in the same match (a mixed room)
+#   MOD=FOLDER       every player plays this mod folder (copied into each
+#                    player's Mods; pages import it)
 # Scripted actions use the spawn-only VERA20K_SPAWN_LEAVE_AFTER_SECONDS and
 # VERA20K_SPAWN_RESIGN_AFTER_SECONDS switches. Logs land in OUT_DIR.
 set -eu
@@ -45,7 +65,11 @@ kill_target=${KILL:-none}
 bound=${BOUND:-60}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 bin=${VERA20K_BIN:-$(ls -t "$root"/target/owned-worktrees/*/fast/vera20k 2>/dev/null | head -n 1)}
-[ "$mode" = browser ] || [ -x "$bin" ] || { echo "build first: python3 -m tools.cargo_run -- build --profile fast -p vera20k --bin vera20k" >&2; exit 2; }
+browsers=${BROWSERS:-}
+# Whether any desktop client plays: not in an all-browser run.
+desktop=yes
+[ "$mode" = browser ] && [ -z "$browsers" ] && desktop=no
+[ "$desktop" = no ] || [ -x "$bin" ] || { echo "build first: python3 -m tools.cargo_run -- build --profile fast -p vera20k --bin vera20k" >&2; exit 2; }
 pids=""
 cleanup() {
   for pid in $pids; do kill "$pid" 2>/dev/null || true; done
@@ -54,10 +78,15 @@ trap cleanup EXIT INT TERM
 extra="--players $players"
 [ -n "${SPECTATORS:-}" ] && extra="$extra --spectators $SPECTATORS"
 [ -n "${AI:-}" ] && extra="$extra --ai $AI"
+[ -n "${BOTS:-}" ] && extra="$extra --bots $BOTS"
 [ "${ALONE:-}" = on ] && extra="$extra --alone on"
 [ -n "${SPEED:-}" ] && extra="$extra --speed $SPEED"
+[ -n "${STARTS:-}" ] && extra="$extra --starts $STARTS"
+[ -n "${TEAMS:-}" ] && extra="$extra --teams $TEAMS"
+[ -n "${TAKEOVER:-}" ] && extra="$extra --takeover $TAKEOVER"
 watchers=${WATCHERS:-0}
 [ "$watchers" -gt 0 ] && extra="$extra --watchers $watchers"
+[ -n "${MOD:-}" ] && extra="$extra --mod $MOD"
 
 relay_pid=""
 relay_port=${RELAY_PORT:-5000}
@@ -102,15 +131,25 @@ if [ "$mode" = browser ]; then
   pids="$pids $!"
   until curl -s -o /dev/null "http://127.0.0.1:$gateway_port/"; do sleep 0.2; done
   status=0
-  node "$root/tools/spawn/browser.mjs" --out "$out" --dist "${VERA20K_WASM_DIST:-$root/target/wasm-dist}" \
-    --ra2 "$ra2" --port "$page_port" --leave "$act" --bound "$bound" --timeout "$limit" || status=$?
-  [ -f "$out/results.json" ] && cat "$out/results.json"
-  exit "$status"
+  set -- --out "$out" --dist "${VERA20K_WASM_DIST:-$root/target/wasm-dist}" \
+    --ra2 "$ra2" --port "$page_port" --leave "$act" --bound "$bound" --timeout "$limit"
+  [ -n "${MOD:-}" ] && set -- "$@" --mod "$MOD"
+  if [ -z "$browsers" ]; then
+    node "$root/tools/spawn/browser.mjs" "$@" || status=$?
+    [ -f "$out/results.json" ] && cat "$out/results.json"
+    exit "$status"
+  fi
+  # A mixed room: the pages run beside the desktop clients started below.
+  node "$root/tools/spawn/browser.mjs" "$@" --sources "$browsers" > "$out/browsers.log" 2>&1 &
+  pages=$!
+  pids="$pids $pages"
 fi
 
+is_page() { case ",$browsers," in *",$1,"*) true ;; *) false ;; esac; }
 clients=""
 source=0
 while [ "$source" -lt "$players" ]; do
+  if is_page "$source"; then source=$((source + 1)); continue; fi
   hooks="VERA20K_SPAWN_LEAVE_AFTER_SECONDS=$((act + bound))"
   if [ "$source" = "$resign" ]; then
     hooks="$hooks VERA20K_SPAWN_RESIGN_AFTER_SECONDS=$act"
@@ -118,9 +157,15 @@ while [ "$source" -lt "$players" ]; do
     hooks="VERA20K_SPAWN_LEAVE_AFTER_SECONDS=$act"
   fi
   if [ "$source" = "${SLOW:-none}" ]; then
-    hooks="$hooks VERA20K_SPAWN_SLOW_DRAW_MS=${SLOW_DRAW_MS:-0} VERA20K_SPAWN_SLOW_TICK_MS=${SLOW_TICK_MS:-0}"
+    hooks="$hooks VERA20K_SPAWN_SLOW_DRAW_MS=${SLOW_DRAW_MS:-0} VERA20K_SPAWN_SLOW_TICK_MS=${SLOW_TICK_MS:-0} VERA20K_SPAWN_SLOW_PLAN=${SLOW_PLAN:-0:0:0}"
+  fi
+  if [ -n "${SCREEN_HZ:-}" ]; then
+    hooks="$hooks VERA20K_SPAWN_SCREEN_HZ=$SCREEN_HZ"
   fi
   rm -f "$out/p$source/spawn_result.json"
+  if [ -d "$out/p$source/rejoin" ]; then
+    hooks="$hooks VERA20K_REJOIN_DIRECTORY=rejoin"
+  fi
   # VERA20K_SPAWN_HIDDEN_WINDOW=1: invisible window, no Dock/menu bar entry.
   # shellcheck disable=SC2086
   (cd "$out/p$source" && exec env VERA20K_SPAWN_HIDDEN_WINDOW=1 $hooks "$bin" -SPAWN -WIN > stdout.log 2>&1) &
@@ -172,8 +217,26 @@ if [ "$kill_target" != none ]; then
   pids="$pids $!"
 fi
 
+returner=""
+if [ -n "${RETURN:-}" ]; then
+  back=$leaver
+  [ "$kill_target" = none ] || back=$kill_target
+  eval "gone=\$client_$back"
+  (
+    while kill -0 "$gone" 2>/dev/null; do sleep 0.5; done
+    sleep "$RETURN"
+    curl -sf "http://127.0.0.1:$service_port/return?source=$back" > /dev/null
+    cd "$out/p$back"
+    exec env VERA20K_SPAWN_HIDDEN_WINDOW=1 VERA20K_REJOIN_DIRECTORY=rejoin \
+      VERA20K_SPAWN_LEAVE_AFTER_SECONDS="$bound" "$bin" -SPAWN -WIN > stdout-back.log 2>&1
+  ) &
+  returner=$!
+  pids="$pids $returner"
+fi
+
 source=0
 for pid in $clients; do
+  while is_page "$source"; do source=$((source + 1)); done
   while kill -0 "$pid" 2>/dev/null; do
     [ "$(date +%s)" -lt "$deadline" ] || { echo "timeout after ${limit}s" >&2; exit 1; }
     sleep 1
@@ -183,6 +246,21 @@ for pid in $clients; do
   echo "exit status $status" >> "$out/p$source/stdout.log"
   source=$((source + 1))
 done
+if [ -n "$returner" ]; then
+  while kill -0 "$returner" 2>/dev/null; do
+    [ "$(date +%s)" -lt "$deadline" ] || { echo "timeout after ${limit}s" >&2; exit 1; }
+    sleep 1
+  done
+  status=0
+  wait "$returner" || status=$?
+  echo "exit status $status" >> "$out/p$back/stdout-back.log"
+  echo "== p$back came back"; tail -n 1 "$out/p$back/stdout-back.log"
+fi
+if [ -n "$browsers" ]; then
+  status=0
+  wait "$pages" || status=$?
+  echo "== pages ($browsers): exit status $status"; tail -n 3 "$out/browsers.log"
+fi
 index=0
 for pid in $watcher_clients; do
   while kill -0 "$pid" 2>/dev/null; do
@@ -198,8 +276,10 @@ for pid in $watcher_clients; do
 done
 source=0
 while [ "$source" -lt "$players" ]; do
-  echo "== p$source"; tail -n 1 "$out/p$source/stdout.log"
-  [ -f "$out/p$source/spawn_result.json" ] && cat "$out/p$source/spawn_result.json" && echo
+  if ! is_page "$source"; then
+    echo "== p$source"; tail -n 1 "$out/p$source/stdout.log"
+    [ -f "$out/p$source/spawn_result.json" ] && cat "$out/p$source/spawn_result.json" && echo
+  fi
   source=$((source + 1))
 done
 [ -f "$out/kill.log" ] && cat "$out/kill.log"

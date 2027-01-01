@@ -5,11 +5,12 @@
 use std::collections::HashMap;
 
 use crate::rules::ares_prerequisites::GenericPrerequisite;
-use crate::rules::object_type::{ObjectCategory, ObjectType};
+use crate::rules::object_type::{AircraftEdgeMode, ObjectCategory, ObjectType};
 use crate::rules::particle_system_type::{ParticleSystemType, ParticleSystemTypeId};
 use crate::rules::particle_type::{ParticleType, ParticleTypeId};
 use crate::rules::prerequisite::{Prerequisite, PrerequisiteGroup};
 use crate::rules::projectile_type::ProjectileType;
+use crate::rules::ruleset::HouseCostFactorSource;
 use crate::rules::superweapon_type::SuperWeaponType;
 use crate::rules::terrain_object_type::TerrainObjectType;
 use crate::rules::voxel_anim_type::{VoxelAnimType, VoxelAnimTypeId};
@@ -96,7 +97,7 @@ impl RuleSet {
     /// Native can construct those from >24-byte factory inputs. If the last
     /// native match is one of these unrepresentable identities, return None;
     /// never redirect the mutation to an earlier/global broad-lookup winner.
-    pub(crate) fn native_techno_type_exact(&self, id: &str) -> Option<&ObjectType> {
+    pub fn native_techno_type_exact(&self, id: &str) -> Option<&ObjectType> {
         self.native_techno_type_order
             .iter()
             .rev()
@@ -109,7 +110,7 @@ impl RuleSet {
     /// `none` or `<none>` (CCINIClass::IsBlank 10003950), the first type of
     /// the same TechnoType array whose ID matches ignoring ASCII case
     /// (`strcmpi`). An unrepresentable first match answers None, as above.
-    pub(crate) fn ares_find_techno_type(&self, id: &str) -> Option<&ObjectType> {
+    pub fn ares_find_techno_type(&self, id: &str) -> Option<&ObjectType> {
         if crate::rules::ini_parser::is_native_none_type_name(id) {
             return None;
         }
@@ -130,7 +131,7 @@ impl RuleSet {
 
     /// This set as a distinct set: a test's copy of a shared retail load.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn with_fresh_serial(mut self) -> Self {
+    pub fn with_fresh_serial(mut self) -> Self {
         self.serial = next_rule_set_serial();
         self.resolve_handles();
         self.rebuild_sound_names();
@@ -151,12 +152,23 @@ impl RuleSet {
         self.type_handle(id).map(|h| self.object_by_handle(h))
     }
 
+    /// Test-only mutable view of one type, for fixtures that start from retail
+    /// rules and enable a Phobos key without rewriting a whole INI layer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn object_mut_for_test(&mut self, id: &str) -> Option<&mut ObjectType> {
+        let handle = self.type_handle(id)?;
+        self.object_list.get_mut(handle.0 as usize)
+    }
+
     /// Cameo10034E75/10034F3F and SPECIAL_PLACE10038EB9 use the same
     /// retained flag. Expose the fact without exporting mutable SWExt state.
     pub fn super_weapon_uses_ai_targeting(&self, id: &str) -> bool {
         if self.ares {
             self.super_weapon_target_policy(id)
                 .is_some_and(|policy| policy.use_ai_targeting())
+        } else if self.phobos {
+            self.super_weapon(id)
+                .is_some_and(|sw| sw.phobos_use_ai_targeting())
         } else {
             false
         }
@@ -164,7 +176,7 @@ impl RuleSet {
 
     /// The ordered SWTypeExt targeting fields of an Ares GenericWarhead or
     /// UnitDelivery type. Stock types keep their retail dispatch owners.
-    pub(crate) fn super_weapon_target_policy(
+    pub fn super_weapon_target_policy(
         &self,
         id: &str,
     ) -> Option<crate::rules::superweapon_targeting::AresSuperWeaponTargetingState> {
@@ -177,7 +189,7 @@ impl RuleSet {
 
     /// `Type == Rules+0x498` (`[General] PrismType=`, `0x0044B2F8`). Ares
     /// asks the type's `PrismForwarding=` instead (`rules::ares_prism_forwarding`).
-    pub(crate) fn is_prism_type(&self, object: &ObjectType) -> bool {
+    pub fn is_prism_type(&self, object: &ObjectType) -> bool {
         self.general
             .prism_type
             .as_deref()
@@ -239,7 +251,7 @@ impl RuleSet {
     /// PauseFrames + TiltFrames (SpawnManagerClass_CTOR_CustomMissile
     /// 10061320, Update_CustomMissile 100613A0, Update_CustomMissile2
     /// 100613C0).
-    pub(crate) fn spawn_missile_wait_frames(&self, type_name: &str) -> Option<u32> {
+    pub fn spawn_missile_wait_frames(&self, type_name: &str) -> Option<u32> {
         if self.ares
             && let Some(block) = self
                 .ares_missile(type_name)
@@ -261,20 +273,40 @@ impl RuleSet {
             .missile()
     }
 
+    /// The effective Phobos edge mode for aircraft `id`: its own
+    /// `SpawnFromEdge` / `RetreatToEdge`, else the matching `[General]` key.
+    /// With Phobos off this is always `Owner`, the stock choice.
+    pub fn aircraft_edge_mode(&self, id: &str, retreat: bool) -> AircraftEdgeMode {
+        if !self.phobos() {
+            return AircraftEdgeMode::Owner;
+        }
+        let global = if retreat {
+            self.general.aircraft_retreat_to_edge
+        } else {
+            self.general.aircraft_spawn_from_edge
+        };
+        let per_type = self
+            .object_in_category(ObjectCategory::Aircraft, id)
+            .and_then(|object| {
+                if retreat {
+                    object.retreat_to_edge
+                } else {
+                    object.spawn_from_edge
+                }
+            });
+        per_type.unwrap_or(global)
+    }
+
     /// Resolve one name within a specific native TechnoType registry.
     /// Category plus case-insensitive ID is the stable analogue of the
     /// category-distinct pointer retained by native TaskForce entries.
-    pub(crate) fn object_in_category(
-        &self,
-        category: ObjectCategory,
-        id: &str,
-    ) -> Option<&ObjectType> {
+    pub fn object_in_category(&self, category: ObjectCategory, id: &str) -> Option<&ObjectType> {
         self.type_handle_in_category(category, id)
             .map(|handle| self.object_by_handle(handle))
     }
 
     /// The handle of the object [`Self::object_in_category`] answers.
-    pub(crate) fn type_handle_in_category(
+    pub fn type_handle_in_category(
         &self,
         category: ObjectCategory,
         id: &str,
@@ -285,8 +317,8 @@ impl RuleSet {
     /// The computer's base defense candidates of a House's side
     /// (`HouseTypeClass+0xBC`): Allied for side 0, Soviet for 1, Third for any
     /// other (`0x00507BCA..0x00507BFA`).
-    pub(crate) fn base_defense_types(&self, side_index: i32) -> &[String] {
-        if self.ares
+    pub fn base_defense_types(&self, side_index: i32) -> &[String] {
+        if (self.ares || side_index >= 3)
             && let Some(types) = self.side_base_defenses(side_index)
         {
             return types;
@@ -302,7 +334,7 @@ impl RuleSet {
     /// the index `ObjectType::base_plan_type_index` and BasePlan nodes hold).
     /// `None` for a negative index, one past the array, or a registered name
     /// without a section.
-    pub(crate) fn building_type_at(&self, index: i32) -> Option<&ObjectType> {
+    pub fn building_type_at(&self, index: i32) -> Option<&ObjectType> {
         self.type_array_at(ObjectCategory::Building, index)
     }
 
@@ -310,7 +342,7 @@ impl RuleSet {
     /// registry only, matching
     /// `BuildingTypeClass__FindIndexByName @ 0x0045E7B0` used by
     /// `FUN_0042EBE0`, and return its ordered index.
-    pub(crate) fn building_type_index(&self, id: &str) -> Option<i32> {
+    pub fn building_type_index(&self, id: &str) -> Option<i32> {
         self.type_array_index(ObjectCategory::Building, id)
     }
 
@@ -318,7 +350,7 @@ impl RuleSet {
     /// `0xA8E34C`, `UnitTypeClass::Array` `0xA83CE4`, `AircraftTypeClass::
     /// Array` `0xA8B21C`, `BuildingTypeClass::Array` `0xA83C6C`), in index
     /// order: the registry's first spelling of each identity.
-    pub(crate) fn type_array_ids(&self, category: ObjectCategory) -> &[String] {
+    pub fn type_array_ids(&self, category: ObjectCategory) -> &[String] {
         match category {
             ObjectCategory::Infantry => &self.infantry_ids,
             ObjectCategory::Vehicle => &self.vehicle_ids,
@@ -330,11 +362,7 @@ impl RuleSet {
     /// The type at native array index `index` of `category`'s array; `None`
     /// for a negative index, one past the array, or a registered name
     /// without a section.
-    pub(crate) fn type_array_at(
-        &self,
-        category: ObjectCategory,
-        index: i32,
-    ) -> Option<&ObjectType> {
+    pub fn type_array_at(&self, category: ObjectCategory, index: i32) -> Option<&ObjectType> {
         let id = self
             .type_array_ids(category)
             .get(usize::try_from(index).ok()?)?;
@@ -362,7 +390,7 @@ impl RuleSet {
     /// Resolve a TaskForce member through the exact native family order used
     /// by `gamemd.exe 0x004C4EF0`: Infantry, Unit, then Aircraft. BuildingType
     /// is never searched.
-    pub(crate) fn task_force_member_object(&self, id: &str) -> Option<&ObjectType> {
+    pub fn task_force_member_object(&self, id: &str) -> Option<&ObjectType> {
         let key = upper_name_key(id);
         [
             ObjectCategory::Infantry,
@@ -376,7 +404,7 @@ impl RuleSet {
     /// Resolve AITrigger token 6 through the exact native family order used
     /// by `gamemd.exe 0x0041F77D..0x0041F7E4`: Infantry, Unit, Aircraft,
     /// then Building.
-    pub(crate) fn ai_trigger_object(&self, id: &str) -> Option<&ObjectType> {
+    pub fn ai_trigger_object(&self, id: &str) -> Option<&ObjectType> {
         let key = upper_name_key(id);
         [
             ObjectCategory::Infantry,
@@ -393,7 +421,7 @@ impl RuleSet {
     /// type is later rejected as `Unsellable=`.
     pub fn first_building_type_for_overlay(
         &self,
-        overlay_id: u8,
+        overlay_id: crate::rules::overlay_types::OverlayId,
         overlays: &crate::rules::overlay_types::OverlayTypeRegistry,
     ) -> Option<&ObjectType> {
         self.object_list.iter().find(|object| {
@@ -419,6 +447,21 @@ impl RuleSet {
     /// cost, clamping only that arm at zero (`0x0045EE47..0x0045EE50`).
     /// Native comparison: `tools/spatial_oracle/cost_of`.
     pub fn cost_of(&self, object: &ObjectType, house: Option<&HouseCostFactors>) -> i32 {
+        self.cost_of_with(
+            object,
+            house.map(|factors| factors as &dyn HouseCostFactorSource),
+        )
+    }
+
+    /// [`Self::cost_of`] with an object-aware factor source: a BuildingType
+    /// override prices its bundled PadAircraft and FreeUnit through the
+    /// source again, so each nested type gets its own restricted-plant
+    /// factor (`0x0045EDD0` calls the nested type's `Cost_Of`).
+    pub fn cost_of_with(
+        &self,
+        object: &ObjectType,
+        house: Option<&dyn HouseCostFactorSource>,
+    ) -> i32 {
         let cost = self.adjusted_cost(object, house);
         if object.category != ObjectCategory::Building {
             return cost;
@@ -441,18 +484,26 @@ impl RuleSet {
     }
 
     /// `0x00711F00` over the type's virtual `+0xAC` cost ([`Self::type_cost`]).
-    fn adjusted_cost(&self, object: &ObjectType, house: Option<&HouseCostFactors>) -> i32 {
+    fn adjusted_cost(&self, object: &ObjectType, house: Option<&dyn HouseCostFactorSource>) -> i32 {
         let cost = self.type_cost(object);
-        if self.ares {
-            house.map_or(cost, |house| {
-                house.ares_adjust(
-                    cost,
-                    object.factor_slot(),
-                    object.ares_production().factory_plant_multiplier(),
-                )
-            })
+        let Some(factors) = house.map(|house| house.factors_for(object)) else {
+            return cost;
+        };
+        // NPATCH (#2960): dolphins and squids are Organic VehicleTypes, and
+        // an industrial plant no longer discounts them. Keep the country's
+        // own Cost*Mult.
+        let organic_vehicle =
+            self.npatch_fixes() && object.category == ObjectCategory::Vehicle && object.organic;
+        if organic_vehicle {
+            factors.country_adjust(cost, object.factor_slot())
+        } else if self.ares {
+            factors.ares_adjust(
+                cost,
+                object.factor_slot(),
+                object.ares_production().factory_plant_multiplier(),
+            )
         } else {
-            house.map_or(cost, |house| house.adjust(cost, object.factor_slot()))
+            factors.adjust(cost, object.factor_slot())
         }
     }
 
@@ -486,7 +537,7 @@ impl RuleSet {
 
     /// BuildingType virtual `+0xAC` value. Wall sale invokes and discards it;
     /// receiver anger uses the same authority.
-    pub(crate) fn building_actual_cost(&self, object: &ObjectType) -> i32 {
+    pub fn building_actual_cost(&self, object: &ObjectType) -> i32 {
         let mut value = object.cost;
         if let Some((first, second)) = self.bundled_pad_aircraft(object) {
             value = value.wrapping_sub(first.cost.wrapping_add(second.cost) / 2);
@@ -528,20 +579,62 @@ impl RuleSet {
         Self::lookup_ci(&self.weapons, id).copied()
     }
 
+    /// Weapon `id`'s position in this set's weapons, in the order the native
+    /// Weapon family allocated them: the Weapon ID Wasm extension modules
+    /// see (RFC 0001 appendix 8.1; provisional numbering).
+    pub fn weapon_index(&self, id: &str) -> Option<u32> {
+        self.weapon_handle(id).map(|handle| handle.0)
+    }
+
+    /// Weapon `id` as this set resolves it, for [`Self::resolved_weapon`].
+    pub fn resolve_weapon(&self, id: &str) -> ResolvedWeapon {
+        ResolvedWeapon {
+            rules_serial: self.serial,
+            handle: self.weapon_handle(id),
+        }
+    }
+
+    /// The weapon at [`Self::weapon_index`] `index`.
+    #[inline]
+    pub fn weapon_at(&self, index: u32) -> Option<&WeaponType> {
+        self.weapon_types.get(index as usize)
+    }
+
+    /// Warhead `id`'s position in this set's warheads, as
+    /// [`Self::weapon_index`] numbers weapons.
+    pub fn warhead_index(&self, id: &str) -> Option<u32> {
+        self.warhead_handle(id).map(|handle| handle.0)
+    }
+
+    /// The warhead at [`Self::warhead_index`] `index`.
+    #[inline]
+    pub fn warhead_at(&self, index: u32) -> Option<&WarheadType> {
+        self.warhead_types.get(index as usize)
+    }
+
+    /// Projectile `id`'s position in this set's projectiles (their handle
+    /// order, which follows the weapons that name them): the Projectile ID
+    /// Wasm extension modules see (RFC 0001 appendix 8.1; provisional).
+    pub fn projectile_index(&self, id: &str) -> Option<u32> {
+        self.projectile_handle(id).map(|handle| handle.0)
+    }
+
+    /// The projectile at [`Self::projectile_index`] `index`.
+    #[inline]
+    pub fn projectile_at(&self, index: u32) -> Option<&ProjectileType> {
+        self.projectile_types.get(index as usize)
+    }
+
     /// The weapon `handle` names in this set, which made it.
     #[inline]
-    pub(crate) fn weapon_by_handle(&self, handle: WeaponHandle) -> &WeaponType {
+    pub fn weapon_by_handle(&self, handle: WeaponHandle) -> &WeaponType {
         &self.weapon_types[handle.0 as usize]
     }
 
     /// [`Self::weapon`] of `id`, through `resolved` when this set resolved
     /// it from `id`; debug builds compare the handle with the name's.
     #[inline]
-    pub(crate) fn resolved_weapon(
-        &self,
-        id: &str,
-        resolved: ResolvedWeapon,
-    ) -> Option<&WeaponType> {
+    pub fn resolved_weapon(&self, id: &str, resolved: ResolvedWeapon) -> Option<&WeaponType> {
         if resolved.rules_serial != self.serial {
             return self.weapon(id);
         }
@@ -629,7 +722,7 @@ impl RuleSet {
     /// [`Self::warhead`] answers for it, through the handle this set
     /// resolved; debug builds compare it with the name's.
     #[inline]
-    pub(crate) fn radiation_site_warhead(&self) -> Option<&WarheadType> {
+    pub fn radiation_site_warhead(&self) -> Option<&WarheadType> {
         debug_assert!(
             !crate::util::debug_checks::live_read_check_enabled()
                 || self.radiation_site_warhead == self.warhead_handle(&self.radiation.site_warhead),
@@ -655,7 +748,7 @@ impl RuleSet {
     /// `object`'s `DebrisTypes=` as `[VoxelAnims]` types, in list order,
     /// `None` for a name none has: the ids this set resolved when it holds
     /// `object`, else each name looked up.
-    pub(crate) fn object_debris_types<'a>(
+    pub fn object_debris_types<'a>(
         &self,
         object: &'a ObjectType,
     ) -> std::borrow::Cow<'a, [Option<VoxelAnimTypeId>]> {
@@ -664,7 +757,7 @@ impl RuleSet {
 
     /// `warhead`'s `DebrisTypes=`, as [`Self::object_debris_types`] reads a
     /// type's.
-    pub(crate) fn warhead_debris_types<'a>(
+    pub fn warhead_debris_types<'a>(
         &self,
         warhead: &'a WarheadType,
     ) -> std::borrow::Cow<'a, [Option<VoxelAnimTypeId>]> {
@@ -711,20 +804,36 @@ impl RuleSet {
     }
 
     /// The handle of the warhead [`Self::warhead`] answers for `id`.
-    pub(crate) fn warhead_handle(&self, id: &str) -> Option<WarheadHandle> {
+    pub fn warhead_handle(&self, id: &str) -> Option<WarheadHandle> {
         Self::lookup_ci(&self.warheads, id).copied()
     }
 
     /// The warhead `handle` names in this set, which made it.
-    pub(crate) fn warhead_by_handle(&self, handle: WarheadHandle) -> &WarheadType {
+    #[inline]
+    pub fn warhead_by_handle(&self, handle: WarheadHandle) -> &WarheadType {
         &self.warhead_types[handle.0 as usize]
     }
 
     /// The warhead [`Self::warhead`] answers for `id`, to rewrite. Its
     /// handle stays the same, so the weapons' resolved parts stay current.
-    pub(super) fn warhead_mut(&mut self, id: &str) -> Option<&mut WarheadType> {
+    pub fn warhead_mut(&mut self, id: &str) -> Option<&mut WarheadType> {
         let handle = self.warhead_handle(id)?;
         Some(&mut self.warhead_types[handle.0 as usize])
+    }
+
+    /// Handle of `weapon`'s `Warhead=`, using the pre-resolved handle when
+    /// `weapon` belongs to this `RuleSet`.
+    #[inline]
+    pub fn weapon_warhead_handle(&self, weapon: &WeaponType) -> Option<WarheadHandle> {
+        let parts = weapon.parts();
+        if parts.rules_serial == self.serial {
+            parts.warhead
+        } else {
+            weapon
+                .warhead
+                .as_deref()
+                .and_then(|id| self.warhead_handle(id))
+        }
     }
 
     /// [`Self::warhead`] of `weapon`'s `Warhead=`, through the handle this
@@ -759,18 +868,19 @@ impl RuleSet {
     }
 
     /// The handle of the projectile [`Self::projectile`] answers for `id`.
-    pub(crate) fn projectile_handle(&self, id: &str) -> Option<ProjectileHandle> {
+    pub fn projectile_handle(&self, id: &str) -> Option<ProjectileHandle> {
         Self::lookup_ci(&self.projectiles, id).copied()
     }
 
     /// The projectile `handle` names in this set, which made it.
-    pub(crate) fn projectile_by_handle(&self, handle: ProjectileHandle) -> &ProjectileType {
+    #[inline]
+    pub fn projectile_by_handle(&self, handle: ProjectileHandle) -> &ProjectileType {
         &self.projectile_types[handle.0 as usize]
     }
 
     /// The projectile [`Self::projectile`] answers for `id`, to rewrite. Its
     /// handle stays the same, so the weapons' resolved parts stay current.
-    pub(super) fn projectile_mut(&mut self, id: &str) -> Option<&mut ProjectileType> {
+    pub fn projectile_mut(&mut self, id: &str) -> Option<&mut ProjectileType> {
         let handle = self.projectile_handle(id)?;
         Some(&mut self.projectile_types[handle.0 as usize])
     }
@@ -843,9 +953,8 @@ impl RuleSet {
     }
 
     /// Whether Phobos plays in this game: its Rules layers or map hold a key
-    /// of a Phobos piece that runs in every build, or the build has the
-    /// `phobos` feature (`rules::phobos_switch`). Sim and presentation read
-    /// this one answer.
+    /// of a Phobos piece that runs in every build, or `[General] Phobos=yes`
+    /// (`rules::phobos_switch`). Sim and presentation read this one answer.
     #[inline]
     pub fn phobos(&self) -> bool {
         self.phobos
@@ -864,6 +973,28 @@ impl RuleSet {
     #[inline]
     pub fn ra2(&self) -> bool {
         self.ra2
+    }
+
+    /// The harvester's short ore-scan ring in leptons: `[General]
+    /// TiberiumShortScan=`, or in RA2 Mode `[AI] TiberiumNearScan=`, which
+    /// game.exe's Mission_Harvest reads in its place (`0x00702988..`).
+    pub fn tiberium_short_scan(&self) -> i32 {
+        if self.ra2 {
+            self.tiberium_near_scan
+        } else {
+            self.general.tiberium_short_scan
+        }
+    }
+
+    /// The harvester's long ore-scan ring in leptons: `[General]
+    /// TiberiumLongScan=`, or in RA2 Mode `[AI] TiberiumFarScan=`
+    /// (`0x0070270C`, `0x007027E9`).
+    pub fn tiberium_long_scan(&self) -> i32 {
+        if self.ra2 {
+            self.tiberium_far_scan
+        } else {
+            self.general.tiberium_long_scan
+        }
     }
 
     /// Whether this game's Rules were read the Ares way
@@ -928,7 +1059,7 @@ impl RuleSet {
     /// Techno705D70 reads this type's actual DF0 group, not DD0 text or
     /// another type's success. The immutable asset owner qualifies and
     /// returns the retained name for a producer to freeze on its animation.
-    pub(crate) fn loaded_custom_palette_name(&self, object: &ObjectType) -> Option<&str> {
+    pub fn loaded_custom_palette_name(&self, object: &ObjectType) -> Option<&str> {
         self.effect_assets
             .loaded_extra_building_palette_name(object.custom_palette_name()?)
     }
@@ -958,7 +1089,7 @@ impl RuleSet {
     /// fresh missing data. Explicit Image does not fall back to type ID.
     /// Stock reload equivalence is bounded by the retail Image census; arbitrary
     /// image-changing reload history remains an open producer contract.
-    pub(crate) fn building_launch_height(&self, object: &ObjectType) -> i32 {
+    pub fn building_launch_height(&self, object: &ObjectType) -> i32 {
         self.art_registry
             .get(&object.image)
             .map_or(2, |art| art.height)
@@ -995,7 +1126,7 @@ impl RuleSet {
         Self::lookup_ci(&self.super_weapons, id)
     }
 
-    pub(crate) fn super_weapon_metadata(
+    pub fn super_weapon_metadata(
         &self,
         id: &str,
     ) -> Option<&crate::rules::superweapon_type::AresSuperWeaponMetadata> {
@@ -1004,16 +1135,21 @@ impl RuleSet {
         })
     }
 
-    /// The Phobos techno gates for a superweapon, if the capability is
-    /// compiled in and the type was registered.
-    #[cfg(feature = "phobos")]
-    pub(crate) fn phobos_super_weapon_metadata(
+    /// The Phobos `SWTypeExt` metadata for a registered superweapon.
+    pub fn phobos_super_weapon_metadata(
         &self,
         id: &str,
-    ) -> Option<&crate::rules::superweapon_type::PhobosSuperWeaponAvailability> {
+    ) -> Option<&crate::rules::phobos_superweapon::PhobosSuperWeaponMetadata> {
         crate::util::native_string::with_ascii_uppercase(id, |key| {
             self.phobos_super_weapon_metadata.get(key)
         })
+    }
+
+    /// The dropship loadout settings under VERA's and Phobos's names
+    /// ([`crate::rules::phobos_dropship_loadout`]); the Phobos names count only
+    /// while Phobos plays.
+    pub fn dropship_loadout(&self) -> &crate::rules::phobos_dropship_loadout::DropshipLoadoutRules {
+        &self.dropship_loadout
     }
 
     /// The `[GlobalControls]` parallel AI queue switches (Phobos extension).
@@ -1065,6 +1201,82 @@ impl RuleSet {
         &self.particle_system_types[id.0 as usize]
     }
 
+    /// Phobos `[ParticleSystemType] AdjustTargetCoordsOnRotation=` — whether
+    /// `AI_Fire`'s rotating-owner block (`0x0062FA41..0x0062FBAF`) runs. The
+    /// hook at `0x0062FA41` skips it only when the key says `no`; a stock game
+    /// keeps the native block.
+    #[inline]
+    pub fn particle_system_adjust_target_coords_on_rotation(
+        &self,
+        id: ParticleSystemTypeId,
+    ) -> bool {
+        if self.phobos() {
+            self.particle_system_type(id)
+                .adjust_target_coords_on_rotation
+        } else {
+            true
+        }
+    }
+
+    /// Phobos `[ParticleType] Gas.MaxDriftSpeed=` — the absolute limit the gas
+    /// AI (`0x0062BE30`) clamps each horizontal drift word to. Stock gamemd
+    /// clamps to `-2..=2`; the hook reads the particle type's value instead.
+    #[inline]
+    pub fn particle_gas_max_drift_speed(&self, id: ParticleTypeId) -> i32 {
+        if self.phobos() {
+            self.particle_type(id).gas_max_drift_speed
+        } else {
+            2
+        }
+    }
+
+    /// Whether a particle system of type `id` changes nothing but its own
+    /// picture, so a producer that keeps no hold on it may run it as a
+    /// presentation object (`Simulation::spawn_effect_particle_system`).
+    /// VERA-only.
+    ///
+    /// Such a type has `BehavesLike=Smoke` or `Spark`, whose system and
+    /// particle AI read the world but write nothing in it beyond the system
+    /// itself and a light the picture shows. `Gas`, `Fire` and the Firestorm
+    /// `Web` damage or web what they reach, and `Railgun` and an unknown
+    /// behaviour are refused. It has no `AlphaImage=`, whose glow the
+    /// simulation keeps and saves. Every particle type its `HoldsWhat=`
+    /// names, and each `NextParticle=` after that, has `BehavesLike=Smoke` or
+    /// `Spark` too, `Damage=0`, no `Warhead=`, no `AlphaImage=`, and no Ares
+    /// `DamageRange=`. A chain that comes back to a type it passed ends there.
+    pub fn particle_system_presentation_only(&self, id: ParticleSystemTypeId) -> bool {
+        use crate::rules::particle_system_type::ParticleSystemBehavesLike as System;
+        use crate::rules::particle_type::ParticleBehavesLike as Particle;
+        let Some(system) = self.particle_system_types.get(id.0 as usize) else {
+            return false;
+        };
+        if !matches!(system.behaves_like, System::Smoke | System::Spark)
+            || !system.alpha_image.is_empty()
+        {
+            return false;
+        }
+        let mut next = system.holds_what;
+        // A chain that has not ended after visiting every type repeats one.
+        for _ in 0..self.particle_types.len() {
+            let Some(id) = next else {
+                return true;
+            };
+            let Some(particle) = self.particle_types.get(id.0 as usize) else {
+                return false;
+            };
+            if !matches!(particle.behaves_like, Particle::Smoke | Particle::Spark)
+                || particle.damage != 0
+                || particle.warhead.is_some()
+                || !particle.alpha_image.is_empty()
+                || particle.ares_damage_range.bits() & !(1 << 63) != 0
+            {
+                return false;
+            }
+            next = particle.next_particle;
+        }
+        true
+    }
+
     /// Resolve an ordinal in the native ParticleSystemType registry A83D6C.
     pub fn particle_system_type_id_by_index(&self, index: i32) -> Option<ParticleSystemTypeId> {
         let index = usize::try_from(index).ok()?;
@@ -1099,7 +1311,7 @@ impl RuleSet {
     }
 
     /// [`Self::voxel_anim_type`], or `None` for an id these rules do not hold.
-    pub(crate) fn find_voxel_anim_type(&self, id: VoxelAnimTypeId) -> Option<&VoxelAnimType> {
+    pub fn find_voxel_anim_type(&self, id: VoxelAnimTypeId) -> Option<&VoxelAnimType> {
         self.voxel_anim_types.get(id.0 as usize)
     }
 
@@ -1128,14 +1340,11 @@ impl RuleSet {
     }
 
     /// `group`'s `[General] Prerequisite*` list.
-    pub(crate) fn prerequisite_list(&self, group: PrerequisiteGroup) -> &[Prerequisite] {
+    pub fn prerequisite_list(&self, group: PrerequisiteGroup) -> &[Prerequisite] {
         &self.prerequisite_lists[group.index()]
     }
 
-    pub(crate) fn ares_prerequisite_group(
-        &self,
-        entry: Prerequisite,
-    ) -> Option<&GenericPrerequisite> {
+    pub fn ares_prerequisite_group(&self, entry: Prerequisite) -> Option<&GenericPrerequisite> {
         self.ares_prerequisites
             .as_ref()?
             .group(entry.group_index()?)
@@ -1146,11 +1355,7 @@ impl RuleSet {
     /// finish loading before these checks. Retain an immutable O(1) membership
     /// projection, rather than scanning every group for each live object.
     /// Original cache/live-reread limits: rules_oracle/ares_prerequisites.md.
-    pub(crate) fn is_ares_prerequisite_alternate(
-        &self,
-        category: ObjectCategory,
-        id: &str,
-    ) -> bool {
+    pub fn is_ares_prerequisite_alternate(&self, category: ObjectCategory, id: &str) -> bool {
         self.object_category_index
             .get(category, id)
             .is_some_and(|handle| self.ares_prerequisite_alternates.contains(&handle))
@@ -1164,6 +1369,35 @@ impl RuleSet {
         let free_unit = obj.free_unit.as_deref()?;
         let resolved = self.object(free_unit)?;
         Some(resolved.id.as_str())
+    }
+
+    /// The 256ths-of-a-circle direction a produced aircraft takes. Phobos'
+    /// `PoseDir.Production` overrides stock `PoseDir` while Phobos plays;
+    /// `[General] Phobos=no` keeps the stock byte. Phobos' `GetLandingDir`
+    /// truncates the value to a byte (`& 0xFF`), which the cast does.
+    pub fn pose_dir_production(&self) -> u8 {
+        if self.phobos() {
+            self.general
+                .pose_dir_production_override
+                .unwrap_or(self.general.pose_dir) as u8
+        } else {
+            self.general.pose_dir as u8
+        }
+    }
+
+    /// The 256ths-of-a-circle default direction of a field landing. Phobos'
+    /// `PoseDir.Field` overrides `PoseDir * 32` while Phobos plays; a stock
+    /// game keeps the eight-way `PoseDir` conversion, whose low byte and
+    /// `<< 8` are the same 16-bit facing as stock's `Landing_Direction() << 13`.
+    pub fn pose_dir_field(&self) -> u8 {
+        let pose_dir = if self.phobos() {
+            self.general
+                .pose_dir_field_override
+                .unwrap_or_else(|| self.general.pose_dir.wrapping_mul(32))
+        } else {
+            self.general.pose_dir.wrapping_mul(32)
+        };
+        pose_dir as u8
     }
 
     /// Whether a harvester type may dock at a specific structure according to Dock=.
@@ -1189,13 +1423,13 @@ impl RuleSet {
     }
 
     /// Total number of weapons.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn weapon_count(&self) -> usize {
         self.weapons.len()
     }
 
     /// Total number of warheads.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn warhead_count(&self) -> usize {
         self.warheads.len()
     }

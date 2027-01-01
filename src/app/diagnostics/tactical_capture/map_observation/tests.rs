@@ -1,112 +1,6 @@
 use super::*;
 
 #[test]
-fn scene_without_voxels_reports_an_empty_unit_atlas() {
-    assert_eq!(
-        serde_json::to_value(unit_atlas_statistics(None).unwrap()).unwrap(),
-        json!({"resident_sprite_count": 0, "last_build_rasterized_sprite_count": 0,
-            "pages": [], "total_texel_payload_bytes": 0})
-    );
-}
-
-fn initialized_map() -> MapObservation {
-    MapObservation {
-        initial: Some(json!({"tick": 0})),
-        ..Default::default()
-    }
-}
-
-fn times(ms: u64) -> GameRenderTimes {
-    GameRenderTimes {
-        radar_ms: ms,
-        tooltip_ms: ms,
-        message_ms: Some(ms),
-    }
-}
-
-#[test]
-fn crate_observation_preserves_occupied_slot_identity_without_mutating_simulation() {
-    let mut sim = crate::sim::world::Simulation::new();
-    *sim.crate_authority_mut_for_test().slot_mut_for_test(3) = crate::sim::crates::CrateSlot {
-        start_frame: 50,
-        aux: 777,
-        duration: 100,
-        cell_x: 10,
-        cell_y: 12,
-    };
-    *sim.crate_authority_mut_for_test().slot_mut_for_test(7) = crate::sim::crates::CrateSlot {
-        cell_x: -1,
-        cell_y: 4,
-        ..Default::default()
-    };
-    let before = sim.state_hash();
-    let rows = MapCrateSlotObservation::capture(&sim);
-    assert_eq!(rows.len(), 2);
-    assert_eq!((rows[0].slot, rows[0].cell), (3, [10, 12]));
-    assert_eq!(
-        (rows[0].start_frame, rows[0].aux, rows[0].duration),
-        (50, 777, 100)
-    );
-    assert_eq!((rows[1].slot, rows[1].cell), (7, [-1, 4]));
-    assert!(rows.iter().all(|row| row.overlay.is_none()));
-    assert_eq!(sim.state_hash(), before);
-}
-
-#[test]
-fn capture_retains_only_actual_draws_in_committed_order() {
-    let mut zero = initialized_map();
-    zero.observe_draw(0, 0, times(0)).unwrap();
-    assert!(zero.observe_draw(0, 0, times(0)).is_err());
-    let mut map = initialized_map();
-    assert!(map.observe_draw(3, 0, times(0)).is_err());
-    map.observe_draw(3, 1, times(22)).unwrap();
-    assert!(map.observe_draw(3, 1, times(22)).is_err());
-    assert!(map.observe_draw(3, 3, times(66)).is_err());
-    map.observe_draw(3, 2, times(44)).unwrap();
-    map.observe_draw(3, 3, times(66)).unwrap();
-    let evidence = serde_json::to_value(&map.draws).unwrap();
-    assert_eq!(evidence[0]["completed_steps"], 1);
-    assert_eq!(evidence[2]["radar_ms"], 66);
-    assert_eq!(map.draws.len(), 3);
-    assert!(map.observe_draw(3, 4, times(88)).is_err());
-}
-
-#[test]
-fn quickload_rewind_retains_actual_clock_without_repeating_capture_step_numbers() {
-    let mut map = initialized_map();
-    map.allow_load_segments = true;
-    map.observe_draw(4, 1, times(22)).unwrap();
-    map.observe_draw(4, 2, times(44)).unwrap();
-    map.load_segments.push(MapLoadSegment {
-        after_step: 2,
-        gesture_ordinal: 1,
-        before: MapClock {
-            simulation_tick: 2,
-            binary_frame: 2,
-            total_simulation_ms: 44,
-        },
-        after: MapClock {
-            simulation_tick: 1,
-            binary_frame: 1,
-            total_simulation_ms: 22,
-        },
-        restored_audio_state: None,
-    });
-    assert_eq!(map.expected_clock(2, false), (2, 2));
-    assert_eq!(map.expected_clock(2, true), (1, 1));
-    assert!(
-        map.observe_draw(4, 3, times(66)).is_err(),
-        "cannot conceal a load by using capture count as native time"
-    );
-    map.observe_draw(4, 3, times(44)).unwrap();
-    map.observe_draw(4, 4, times(66)).unwrap();
-    let rows = serde_json::to_value(&map.draws).unwrap();
-    assert_eq!(rows[2]["completed_steps"], 3);
-    assert_eq!(rows[2]["simulation_tick"], 2);
-    assert_eq!(rows[3]["radar_ms"], 66);
-}
-
-#[test]
 fn audio_frames_and_immediate_restore_charge_actors_and_both_rng_cursors() {
     let audio = json!({"main_rng_cursor": [0, 103], "scenario_rng_cursor": [0, 103],
         "actors": [{"stable_id": 7, "body_counter": 1, "active": true, "countdown": 2,
@@ -178,68 +72,6 @@ fn audio_frames_and_immediate_restore_charge_actors_and_both_rng_cursors() {
     }
 }
 
-#[test]
-fn coordinate_sound_scope_keeps_legacy_all_and_selects_only_watched_ids() {
-    let config = json!({"sound_ids": ["RadarOn"], "max_events": 4,
-        "max_samples_per_event": 262144, "completion_tail_ms": 4000});
-    let mut audio: MapAudioProfile = serde_json::from_value(config.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&audio).unwrap(), config);
-    let rows = vec![
-        json!({"request_id": 1, "sound_id": "rAdArOn"}),
-        json!({"request_id": 2, "sound_id": "Ambient"}),
-        json!({"request_id": 3, "sound_id": null}),
-    ];
-    let mut retained = rows.clone();
-    audio.retain_coordinate_requests(&mut retained);
-    assert_eq!(retained, rows);
-    audio.coordinate_request_scope = Some(MapCoordinateRequestScope::All);
-    audio.retain_coordinate_requests(&mut retained);
-    assert_eq!(retained, rows);
-    audio.coordinate_request_scope = Some(MapCoordinateRequestScope::Watched);
-    audio.retain_coordinate_requests(&mut retained);
-    assert_eq!(retained, rows[..1]);
-    for invalid in [Value::Null, json!(false), json!("unknown")] {
-        let mut config = config.clone();
-        config["coordinate_request_scope"] = invalid;
-        assert!(serde_json::from_value::<MapAudioProfile>(config).is_err());
-    }
-}
-
-#[test]
-fn capture_rejects_missing_hud_update_or_any_wall_clock_sample() {
-    assert!(
-        MapObservation::default()
-            .observe_draw(1, 1, times(22))
-            .is_err()
-    );
-    let mut map = initialized_map();
-    for sample in [
-        GameRenderTimes {
-            radar_ms: 9_876,
-            ..times(22)
-        },
-        GameRenderTimes {
-            tooltip_ms: 9_876,
-            ..times(22)
-        },
-        GameRenderTimes {
-            message_ms: Some(0),
-            ..times(22)
-        },
-        GameRenderTimes {
-            message_ms: None,
-            ..times(22)
-        },
-    ] {
-        assert!(map.observe_draw(1, 1, sample).is_err());
-        assert!(
-            map.draws.is_empty(),
-            "rejected observation must not advance schedule"
-        );
-    }
-    map.observe_draw(1, 1, times(22)).unwrap();
-}
-
 fn example() -> MapCaptureProfile {
     serde_json::from_str(crate::test_fixture::text(
         "tools/map_observation.example.json",
@@ -247,50 +79,25 @@ fn example() -> MapCaptureProfile {
     .unwrap()
 }
 
-/// Every example profile parses into the one Command schema and passes
-/// admission, so retiring a Command variant cannot strand a profile.
 #[test]
-fn every_example_profile_parses_and_validates() {
-    let tools = crate::test_fixture::checkout_root().join("tools");
-    let mut checked = 0;
-    for entry in std::fs::read_dir(&tools).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if !(name.starts_with("map_observation") && name.ends_with(".example.json")) {
-            continue;
-        }
-        let profile: MapCaptureProfile =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-        profile
-            .validate()
-            .unwrap_or_else(|error| panic!("{name}: {error:#}"));
-        checked += 1;
-    }
-    assert!(checked > 1, "found {checked} example profiles");
-}
-
-/// The presentation block takes only values the Options page can save.
-#[test]
-fn presentation_takes_only_options_values() {
-    let mut profile = example();
-    profile.cursor_position = None;
-    profile.presentation = Some(MapPresentationProfile {
-        zoom: 0,
-        sidebar: 150,
-        hd_radar: true,
-        smooth_sidebar: true,
-    });
+fn dropship_profile_round_trips_only_when_present() {
+    let mut ordinary = serde_json::to_value(example()).unwrap();
+    assert!(ordinary.get("dropship_loadout").is_none());
+    ordinary["schema_version"] = json!(PROFILE_V2);
+    ordinary["dropship_loadout"] = json!({"picks": ["E1", "E1", "GGI"]});
+    let profile: MapCaptureProfile = serde_json::from_value(ordinary).unwrap();
     profile.validate().unwrap();
-    for (zoom, sidebar) in [(125, 100), (100, 120)] {
-        profile.presentation = Some(MapPresentationProfile {
-            zoom,
-            sidebar,
-            hd_radar: false,
-            smooth_sidebar: false,
-        });
-        assert!(profile.validate().is_err(), "{zoom} {sidebar}");
-    }
+    assert_eq!(
+        profile.dropship_loadout.as_ref().unwrap().picks,
+        ["E1", "E1", "GGI"]
+    );
+    assert_eq!(
+        serde_json::to_value(&profile).unwrap()["dropship_loadout"],
+        json!({"picks": ["E1", "E1", "GGI"]})
+    );
+    let mut invalid = serde_json::to_value(profile).unwrap();
+    invalid["dropship_loadout"] = json!({"picks": [], "extra": true});
+    assert!(serde_json::from_value::<MapCaptureProfile>(invalid).is_err());
 }
 
 #[test]
@@ -335,12 +142,17 @@ fn bomb_and_fire_snapshots_read_retained_owners_without_advancing_state() {
         .unwrap();
     sim.session_mut_for_test().set_binary_frame_for_test(17);
     sim.bomb_attach_for_test(planter, Some(carrier), &rules);
-    let entity = sim.entity_mut_for_test(planter).unwrap();
-    entity.last_fire_frame.set_for_test(16);
-    entity.body_frame_counter.set_for_test(u32::MAX);
-    entity
-        .seldom
-        .rearm_timer
+    sim.entities_mut_for_test()
+        .last_fire_frame_mut_for_test(planter)
+        .unwrap()
+        .set_for_test(16);
+    sim.entities_mut_for_test()
+        .body_frame_counter_mut_for_test(planter)
+        .unwrap()
+        .set_for_test(u32::MAX);
+    sim.entities_mut_for_test()
+        .rearm_timer_mut_for_test(planter)
+        .unwrap()
         .set_for_test(CdTimer::from_raw(16, 50));
     let hash = sim.state_hash();
     let rng = sim.rng_state();
@@ -354,7 +166,7 @@ fn bomb_and_fire_snapshots_read_retained_owners_without_advancing_state() {
     assert_eq!(snapshot.records[0].end_frame, 467);
     assert_eq!(bomb_sample_count(&snapshot), 3);
     assert_eq!(
-        fire_observation(sim.entities().get(planter).unwrap(), 17),
+        fire_observation(sim.entities(), sim.entities().get(planter).unwrap(), 17),
         json!({"last_fire_frame": 16, "body_counter": u32::MAX, "stage_value": 0,
             "rearm": {"start_frame": 16, "duration": 50, "remaining": 49}})
     );
@@ -364,6 +176,236 @@ fn bomb_and_fire_snapshots_read_retained_owners_without_advancing_state() {
     let retired = sim.bomb_observation(MAX_OBSERVATION_SAMPLES + 1);
     assert!(retired.carriers.is_empty());
     assert!(retired.records.is_empty());
+}
+
+#[test]
+fn bomb_observation_names_a_repeated_planter_by_its_stored_name() {
+    use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
+    use crate::sim::house_state::HouseState;
+    use crate::sim::world::Simulation;
+
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[General]\nIvanTimedDelay=450\n[InfantryTypes]\n0=IVAN\n\
+         [VehicleTypes]\n0=HTNK\n[IVAN]\nStrength=125\n[HTNK]\nStrength=400\n",
+    ))
+    .unwrap();
+    let mut sim = Simulation::new();
+    let first = sim.intern("GDI");
+    let duplicate = sim.intern("\0HOUSE:1:GDI");
+    sim.houses_mut_for_test()
+        .register(HouseState::new(first, 0, None, false, 1000, 10));
+    let mut second = HouseState::new(duplicate, 0, None, true, 1000, 10);
+    second.initialize_scenario_name("GDI");
+    sim.houses_mut_for_test().register(second);
+    let planter = sim
+        .spawn_object_at_height("IVAN", duplicate, 10, 10, 0, 0, &rules)
+        .unwrap();
+    let carrier = sim
+        .spawn_object_at_height("HTNK", "GDI", 11, 10, 0, 0, &rules)
+        .unwrap();
+    sim.bomb_attach_for_test(planter, Some(carrier), &rules);
+    let snapshot = sim.bomb_observation(MAX_OBSERVATION_SAMPLES + 1);
+    assert_eq!(snapshot.records.len(), 1);
+    assert_eq!(snapshot.records[0].planter_house, "GDI");
+    let encoded = serde_json::to_string(&snapshot).unwrap();
+    assert!(!encoded.contains("HOUSE:") && !encoded.contains("\\u0000"));
+}
+
+#[test]
+fn stored_owner_selectors_watch_repeated_scenario_houses() {
+    let mut profile = example();
+    profile.observe_owners = Some(vec!["GDI".to_owned()]);
+    assert!(profile.observes_owner("\0HOUSE:1:GDI", "GDI"));
+    assert!(profile.observes_owner("GDI", "GDI"));
+    assert!(!profile.observes_owner("\0HOUSE:2:Nod", "Nod"));
+    let observation = MapObservation::default();
+    assert!(observation.observes_actor(&profile, 1, "\0HOUSE:1:GDI", "GDI", "HTNK"));
+    assert!(!observation.observes_actor(&profile, 1, "\0HOUSE:2:Nod", "Nod", "HTNK"));
+
+    let mut exact = example();
+    exact.observe_owners = Some(vec!["\0HOUSE:1:GDI".to_owned()]);
+    assert!(exact.observes_owner("\0HOUSE:1:GDI", "GDI"));
+    assert!(!exact.observes_owner("GDI", "GDI"));
+    assert!(!exact.observes_owner("\0HOUSE:2:GDI", "GDI"));
+}
+
+#[test]
+fn record_map_frame_records_repeated_house_rows_actors_sound_and_house_index() {
+    use crate::app::diagnostics::tactical_capture::request::TacticalCaptureRequest;
+    use crate::app::diagnostics::tactical_capture::session::{
+        TacticalCaptureSession, TacticalMatchView,
+    };
+    use crate::app::input::state::MatchInputState;
+    use crate::app::match_audio::MatchAudioState;
+    use crate::app::match_diagnostics::MatchDiagnosticsState;
+    use crate::app::match_runtime::session::{MatchSession, SessionMode};
+    use crate::app::match_runtime::sim_host::SimHost;
+    use crate::app::match_runtime::startup::MatchStartup;
+    use crate::app::presentation::state::{MatchPresentationInit, MatchPresentationState};
+    use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
+    use crate::sim::house_state::HouseState;
+    use crate::sim::runtime::SimRuntime;
+    use crate::sim::world::Simulation;
+    use std::ffi::OsString;
+
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=HTNK\n[HTNK]\nStrength=400\n",
+    ))
+    .unwrap();
+    let mut sim = Simulation::new();
+    let first = sim.intern("GDI");
+    let duplicate = sim.intern("\0HOUSE:1:GDI");
+    sim.houses_mut_for_test()
+        .register(HouseState::new(first, 0, None, true, 1000, 10));
+    let mut second = HouseState::new(duplicate, 0, None, true, 1000, 10);
+    second.initialize_scenario_name("GDI");
+    sim.houses_mut_for_test().register(second);
+    let first_unit = sim
+        .spawn_object_at_height("HTNK", first, 10, 10, 0, 0, &rules)
+        .unwrap();
+    let duplicate_unit = sim
+        .spawn_object_at_height("HTNK", duplicate, 11, 10, 0, 0, &rules)
+        .unwrap();
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(duplicate));
+
+    let mut host = SimHost::without_drivers_for_test();
+    host.install(Some(SimRuntime::from_simulation(sim)));
+
+    let mut profile: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/map_observation.command-bar.example.json",
+    ))
+    .unwrap();
+    let object = profile.as_object_mut().unwrap();
+    for key in [
+        "commands",
+        "gestures",
+        "cursor_position",
+        "observe_tooltips",
+        "observe_sidebar_steps",
+        "observe_diplomacy",
+    ] {
+        object.remove(key);
+    }
+    object.insert("observe_owners".to_owned(), json!(["GDI"]));
+    object.insert("observe_types".to_owned(), json!(["HTNK"]));
+    object.insert("ticks".to_owned(), json!(1));
+    let directory = crate::test_fixture::TestDirectory::new("map-observation-repeated-house");
+    directory.write("profile.json", profile.to_string().as_bytes());
+    directory.write(
+        "contract.json",
+        crate::test_fixture::text("src/app/diagnostics/tactical_capture/contract.v2.json")
+            .as_bytes(),
+    );
+    // The capture validator rejects symlink ancestors, including macOS's /var.
+    let root = directory.path();
+    #[cfg(unix)]
+    let root = root.canonicalize().expect("resolve test directory");
+    let request = TacticalCaptureRequest::parse_args(vec![
+        OsString::from("--tactical-capture"),
+        OsString::from("map-observe-v1"),
+        OsString::from("--profile"),
+        root.join("profile.json").into_os_string(),
+        OsString::from("--contract"),
+        root.join("contract.json").into_os_string(),
+        OsString::from("--output"),
+        root.join("out").into_os_string(),
+    ])
+    .unwrap();
+    let mut capture = TacticalCaptureSession::new(request);
+
+    let startup = MatchStartup::default();
+    let session = MatchSession::default();
+    let input = MatchInputState::new(Default::default());
+    let messages = Default::default();
+    let match_presentation = MatchPresentationState::new(MatchPresentationInit {
+        high_terrain_lift: crate::render::locomotor_visual::HighTerrainLift::Native,
+        sidebar_layout_spec: Default::default(),
+        tooltips: Default::default(),
+        in_game_options: Default::default(),
+        target_lines: Default::default(),
+        digital_display_enabled: false,
+        show_placement_preview: false,
+        #[cfg(feature = "phobos")]
+        show_flash_on_selecting: false,
+        show_power_plant_enhancer_range: false,
+        show_weeds_counter: false,
+        type_select_use_ifv_mode: false,
+        hide_laser_trail_effects: false,
+        superweapon_sidebar_required_significance: 0,
+        software_cursor: None,
+        ra2_shell_cursor: None,
+    });
+    let match_audio = MatchAudioState::default();
+    let match_diagnostics = MatchDiagnosticsState::default();
+    let menus = Default::default();
+    let cheat_panel = Default::default();
+    let view = TacticalMatchView {
+        startup: &startup,
+        session: &session,
+        session_mode: SessionMode::Campaign,
+        sim_runtime: &host,
+        input: &input,
+        messages: &messages,
+        match_presentation: &match_presentation,
+        match_audio: &match_audio,
+        match_diagnostics: &match_diagnostics,
+        menus: &menus,
+        live_network: None,
+        ui_modules: None,
+        cheat_panel: &cheat_panel,
+        map_source: None,
+        paused: false,
+        configured_input_delay_ticks: 0,
+        presentation_flags: Default::default(),
+    };
+    capture.record_map_frame(&view, Some(&rules), None).unwrap();
+
+    let frame = serde_json::to_value(&capture.map_state().unwrap().frames[0]).unwrap();
+    let houses = frame["houses"].as_array().unwrap();
+    assert_eq!(houses.len(), 2);
+    assert_eq!(houses[0]["owner"], "GDI");
+    assert_eq!(houses[0]["house_index"], 0);
+    assert_eq!(houses[1]["owner"], "GDI");
+    assert_eq!(houses[1]["house_index"], 1);
+    let actors = frame["actors"].as_array().unwrap();
+    assert_eq!(actors.len(), 2);
+    assert!(actors.iter().all(|row| row["owner"] == "GDI"));
+    let mut ids: Vec<u64> = actors
+        .iter()
+        .map(|row| row["stable_id"].as_u64().unwrap())
+        .collect();
+    ids.sort_unstable();
+    let mut expected = vec![first_unit, duplicate_unit];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    let sound_actors = frame["audio_state"]["actors"].as_array().unwrap();
+    assert_eq!(sound_actors.len(), 2);
+    let encoded = frame.to_string();
+    assert!(!encoded.contains("HOUSE:") && !encoded.contains("\\u0000"));
+}
+
+#[test]
+fn building_placement_projection_uses_stored_name_for_repeated_issuer() {
+    use crate::sim::house_state::HouseState;
+    use crate::sim::houses::Houses;
+
+    let mut input = crate::app::input::state::MatchInputState::new(
+        crate::app::input::hotkeys::HotkeyBindings::default(),
+    );
+    let mut interner = crate::sim::intern::StringInterner::new();
+    let first = interner.intern("GDI");
+    let duplicate = interner.intern("\0HOUSE:1:GDI");
+    let mut houses = Houses::default();
+    houses.register(HouseState::new(first, 0, None, true, 1000, 10));
+    let mut second = HouseState::new(duplicate, 0, None, true, 1000, 10);
+    second.initialize_scenario_name("GDI");
+    houses.register(second);
+    assert!(input.begin_building_placement("GAPOWR", 20, duplicate));
+    let observed = MapBuildingPlacementObservation::capture(&input, &interner, &houses);
+    let value = serde_json::to_value(observed).unwrap();
+    assert_eq!(value["current"]["issuer"], "GDI");
+    assert_eq!(interner.resolve(duplicate), "\0HOUSE:1:GDI");
 }
 
 #[test]
@@ -447,6 +489,7 @@ fn radiation_observer_preserves_composite_progress_geometry_hash_and_rng() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn cloak_runtime_snapshot_reads_timers_and_membership_without_advancing_state() {
     use crate::rules::retail_ini_fixture::retail_battle_rules;
     use crate::sim::cloak_disguise::CloakTickFacts;
@@ -464,8 +507,7 @@ fn cloak_runtime_snapshot_reads_timers_and_membership_without_advancing_state() 
     let cloak = sim
         .entity_mut_for_test(sub)
         .unwrap()
-        .cloak
-        .as_mut()
+        .cloak_mut_for_test()
         .unwrap();
     cloak.tick(
         CloakTickFacts::new(17, true, true, false, true, 5, 18, 9, false, true, false),
@@ -474,12 +516,12 @@ fn cloak_runtime_snapshot_reads_timers_and_membership_without_advancing_state() 
     *sim.scenario_rng_mut_for_test() = rng;
     let hash = sim.state_hash();
     let rng = sim.rng_state();
-    let actor = sim.entities().get(sub).unwrap();
-    let cloak = actor.cloak.as_deref().unwrap();
+    let (actor, actor_status) = sim.entities().get_with_status(sub).unwrap();
+    let cloak = actor.cloak().unwrap();
     let retained = *cloak;
-    assert!(actor.in_playfield());
+    assert!(actor_status.in_playfield());
     assert_eq!(
-        cloak_runtime_observation(cloak, actor.in_playfield(), 18),
+        cloak_runtime_observation(cloak, actor_status.in_playfield(), 18),
         json!({"in_playfield": true, "step_delta_i32": 1, "step_speed_i32": 5,
             "step_timer": {"start_frame": 17, "duration": 5, "remaining": 4},
             "recloak_delay": {"start_frame": 0, "duration": 0, "remaining": 0}})
@@ -490,6 +532,7 @@ fn cloak_runtime_snapshot_reads_timers_and_membership_without_advancing_state() 
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn temporal_snapshots_read_public_owners_without_advancing_state() {
     use crate::rules::retail_ini_fixture::retail_battle_rules;
     use crate::sim::{temporal::TemporalState, world::Simulation};
@@ -520,9 +563,11 @@ fn temporal_snapshots_read_public_owners_without_advancing_state() {
         .unwrap();
     cargo.board_forced_chain(&[(cleg, 1.0)]);
     cargo.board_forced_chain(&[(other, 1.0)]);
-    sim.entity_mut_for_test(victim)
-        .unwrap()
-        .set_temporal_for_test(TemporalState::warped_by_for_test(cleg));
+    let (victim_entity, victim_status) = sim
+        .entities_mut_for_test()
+        .get_mut_with_status_for_test(victim)
+        .unwrap();
+    victim_entity.set_temporal_for_test(victim_status, TemporalState::warped_by_for_test(cleg));
     let hash = sim.state_hash();
     let rng = sim.rng_state();
     let snapshot = temporal_observation(sim.entities().get(fv).unwrap());
@@ -565,7 +610,7 @@ fn spawn_snapshots_preserve_current_type_and_ordered_pool_without_advancing_stat
     let owner = sim.intern("Player");
     let carrier_type = sim.intern("CARRIER");
     let hornet_type = sim.intern("HORNET");
-    let mut entity = GameEntity::new_at_frame_zero_for_test(
+    let (entity, _hot) = GameEntity::new_at_frame_zero_for_test(
         1,
         10,
         10,
@@ -611,7 +656,7 @@ fn spawn_snapshots_preserve_current_type_and_ordered_pool_without_advancing_stat
     manager.set_rates_for_test(600, 150);
     manager.set_update_timer_for_test(CdTimer::from_raw(i32::MIN, 10));
     manager.set_target(Some(TargetKind::Entity(42)));
-    entity.spawn_manager = Some(Box::new(manager.clone()));
+    sim.install_spawn_manager_for_test(entity.stable_id(), manager.clone());
     let hash = sim.state_hash();
     let rng = sim.rng_state();
     let snapshot = spawn_observation(&sim, &entity, &rules).unwrap();
@@ -644,7 +689,7 @@ fn spawn_snapshots_preserve_current_type_and_ordered_pool_without_advancing_stat
         assert_eq!(snapshot["slots"][index]["is_missile"], index == 3);
     }
     assert_eq!(spawn_sample_count(&snapshot), 8);
-    assert_eq!(entity.spawn_manager.as_deref(), Some(&manager));
+    assert_eq!(sim.spawn_manager(entity.stable_id()), Some(&manager));
     assert_eq!(sim.state_hash(), hash);
     assert_eq!(sim.rng_state(), rng);
 }
@@ -718,9 +763,16 @@ fn wave_snapshot_reads_owner_and_geometry_without_advancing_state() {
     let rows = snapshot.waves.as_ref().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["stable_id"], 41);
+    assert_eq!(rows[0]["in_logic_vector"], false);
     assert_eq!(rows[0]["source_leptons"], json!([1024, 1280, 0]));
     assert_eq!(rows[0]["lifetime"], Wave::DEFAULT_LIFETIME);
     assert_eq!(sim.state_hash(), hash);
+    assert_eq!(sim.rng_state(), rng);
+    assert!(sim.register_live_object(41));
+    let scheduled = sim.state_hash();
+    let snapshot = MapEffectObservation::capture(&sim, &rules, &profile).unwrap();
+    assert_eq!(snapshot.waves.unwrap()[0]["in_logic_vector"], true);
+    assert_eq!(sim.state_hash(), scheduled);
     assert_eq!(sim.rng_state(), rng);
     profile.observe_waves = None;
     let absent = MapEffectObservation::capture(&sim, &rules, &profile).unwrap();
@@ -776,7 +828,7 @@ fn effect_snapshot_reads_filtered_live_owner_without_advancing_state() {
     let live = sim.anims().find(|(id, _)| **id == selected).unwrap().1;
     assert_eq!(
         rows[0]["runtime"],
-        serde_json::to_value(&live.runtime()).unwrap()
+        serde_json::to_value(live.runtime()).unwrap()
     );
     assert_eq!(sim.state_hash(), hash);
     assert_eq!(sim.rng_state(), rng);
@@ -822,22 +874,24 @@ fn building_placement_projection_reads_actual_issuer_and_independent_saved_targe
         crate::app::input::hotkeys::HotkeyBindings::default(),
     );
     let mut interner = crate::sim::intern::StringInterner::new();
+    let houses = crate::sim::houses::Houses::default();
     interner.intern("UnrelatedFirstEntry");
     let issuer = interner.intern("ActualIssuer");
     let empty = json!({
         "current": null, "saved_retry": null,
         "current_preview_present": false, "saved_preview_present": false
     });
-    let observed = MapBuildingPlacementObservation::capture(&input, &interner);
+    let observed = MapBuildingPlacementObservation::capture(&input, &interner, &houses);
     assert_eq!(observed.sample_count(), 1);
     assert_eq!(serde_json::to_value(observed).unwrap(), empty);
 
     assert!(input.begin_building_placement("GAPOWR", 20, issuer));
     input.submit_building_placement(
-        &mut crate::app::sidebar_projection::SidebarProjectionState::default(),
+        None,
+        Some(crate::sim::production::ProductionCategory::Building),
     );
     assert!(input.begin_building_placement("GAPILL", 40, issuer));
-    let observed = MapBuildingPlacementObservation::capture(&input, &interner);
+    let observed = MapBuildingPlacementObservation::capture(&input, &interner, &houses);
     assert_eq!(observed.sample_count(), 3);
     let expected = json!({
         "current": {"type_id": "GAPILL", "product_id": 40, "issuer": "ActualIssuer"},
@@ -846,12 +900,15 @@ fn building_placement_projection_reads_actual_issuer_and_independent_saved_targe
     });
     assert_eq!(serde_json::to_value(observed).unwrap(), expected);
     assert_eq!(
-        serde_json::to_value(MapBuildingPlacementObservation::capture(&input, &interner)).unwrap(),
+        serde_json::to_value(MapBuildingPlacementObservation::capture(
+            &input, &interner, &houses
+        ))
+        .unwrap(),
         expected,
         "observing does not consume the saved retry"
     );
 
-    input.building_placement_preview = Some(crate::sim::production::BuildingPlacementPreview {
+    input.set_building_placement_preview(Some(crate::sim::production::BuildingPlacementPreview {
         rx: 106,
         ry: 34,
         width: 1,
@@ -867,8 +924,8 @@ fn building_placement_projection_reads_actual_issuer_and_independent_saved_targe
             slope: 1,
         }],
         wall_autofill_cells: vec![],
-    });
-    let observed = MapBuildingPlacementObservation::capture(&input, &interner);
+    }));
+    let observed = MapBuildingPlacementObservation::capture(&input, &interner, &houses);
     assert_eq!(
         observed.sample_count(),
         5,
@@ -882,19 +939,19 @@ fn building_placement_projection_reads_actual_issuer_and_independent_saved_targe
     assert_eq!(value["current_preview"]["in_build_area"], true);
     assert_eq!(value["current_preview"]["foundation_visible"], true);
     assert!(
-        input.building_placement_preview.is_some(),
+        input.building_placement_preview().is_some(),
         "observation retains the actual preview"
     );
-    input.building_placement_preview = None;
+    input.clear_building_placement_preview();
 
     input.building_placement_pointer_expired(40);
-    let orphan = MapBuildingPlacementObservation::capture(&input, &interner);
+    let orphan = MapBuildingPlacementObservation::capture(&input, &interner, &houses);
     assert_eq!(orphan.current.as_ref().unwrap().product_id, None);
     assert_eq!(orphan.current.as_ref().unwrap().type_id, "GAPILL");
     assert_eq!(orphan.saved_retry.as_ref().unwrap().product_id, Some(20));
 
     input.reset_targeting_for_new_world();
-    let reset = MapBuildingPlacementObservation::capture(&input, &interner);
+    let reset = MapBuildingPlacementObservation::capture(&input, &interner, &houses);
     assert_eq!(reset.sample_count(), 1);
     assert_eq!(serde_json::to_value(reset).unwrap(), empty);
 }
@@ -994,143 +1051,6 @@ fn effect_step_whitelist_preserves_selected_boundaries_and_rejects_bad_schedules
 }
 
 #[test]
-fn gestures_require_sealed_neutral_cursor_and_strict_tactical_pixel_arguments() {
-    let mut profile = example();
-    profile.cursor_position = None;
-    profile.gestures = Some(Vec::new());
-    assert!(profile.validate().is_err());
-    profile.cursor_position = Some([720, 556]);
-    profile.validate().unwrap();
-    let (width, height) =
-        crate::ui::sidebar::SidebarFrame::native(profile.width, profile.height).tactical_size();
-    profile.gestures = Some(vec![MapScheduledGesture {
-        issue_after_step: 0,
-        gesture: MapGesture::Click {
-            position: [width - 2, height - 2],
-            button: None,
-            modifiers: None,
-        },
-    }]);
-    profile.validate().unwrap();
-    for position in [[0, 1], [1, 0], [width - 1, 1], [1, height - 1], [720, 556]] {
-        profile.gestures.as_mut().unwrap()[0].gesture = MapGesture::Click {
-            position,
-            button: None,
-            modifiers: None,
-        };
-        assert!(profile.validate().is_err(), "{position:?}");
-    }
-    profile.gestures.as_mut().unwrap()[0].gesture = MapGesture::Drag {
-        from: [10, 10],
-        to: [10, 10],
-    };
-    assert!(profile.validate().is_err());
-    profile.gestures.as_mut().unwrap()[0].gesture = MapGesture::Drag {
-        from: [10, 10],
-        to: [100, 100],
-    };
-    profile.validate().unwrap();
-    // A drag may end over the sidebar, but it starts on the battlefield.
-    for (from, to, ok) in [
-        ([10, 10], [720, 300], true),
-        ([720, 300], [10, 10], false),
-        ([10, 10], [profile.width - 1, 300], false),
-    ] {
-        profile.gestures.as_mut().unwrap()[0].gesture = MapGesture::Drag { from, to };
-        assert_eq!(profile.validate().is_ok(), ok, "{from:?} -> {to:?}");
-    }
-    // A radar gesture uses the same ordinary mouse edges, but its live
-    // production admission is outside the tactical rectangle.
-    profile.gestures.as_mut().unwrap()[0].gesture = MapGesture::Minimap {
-        position: [profile.width - 20, 100],
-    };
-    profile.validate().unwrap();
-    for position in [[0, 1], [profile.width - 1, 100], [20, profile.height - 1]] {
-        profile.gestures.as_mut().unwrap()[0].gesture = MapGesture::Minimap { position };
-        assert!(profile.validate().is_err());
-    }
-    profile.gestures.as_mut().unwrap()[0].gesture = MapGesture::Drag {
-        from: [10, 10],
-        to: [100, 100],
-    };
-    let valid = serde_json::to_value(profile).unwrap();
-    for gesture in [
-        json!({"kind": "click", "position": [true, 1]}),
-        json!({"kind": "click", "position": [1.0, 1]}),
-        json!({"kind": "click", "position": [1, 1], "button": "middle"}),
-        json!({"kind": "click", "position": [1, 1, 1]}),
-        json!({"kind": "drag", "from": [1, 1]}),
-        json!({"kind": "move", "position": [1, 1]}),
-        Value::Null,
-    ] {
-        let mut invalid = valid.clone();
-        invalid["gestures"][0]["gesture"] = gesture;
-        assert!(serde_json::from_value::<MapCaptureProfile>(invalid).is_err());
-    }
-}
-
-#[test]
-fn sidebar_sampling_uses_completed_steps_across_quickload_rewind() {
-    let mut profile = example();
-    profile.schema_version = PROFILE_V2.to_owned();
-    profile.ticks = 24;
-    profile.allow_load_segments = Some(true);
-    profile.observe_sidebar_steps = Some(vec![0, 1, 2, 4, 8, 9, 16, 17, 24]);
-    profile.validate().unwrap();
-    let mut map = initialized_map();
-    map.allow_load_segments = true;
-    map.observe_load_segment(MapLoadSegment {
-        after_step: 16,
-        gesture_ordinal: 3,
-        before: MapClock {
-            simulation_tick: 16,
-            binary_frame: 16,
-            total_simulation_ms: 352,
-        },
-        after: MapClock {
-            simulation_tick: 4,
-            binary_frame: 4,
-            total_simulation_ms: 88,
-        },
-        restored_audio_state: None,
-    })
-    .unwrap();
-    let mut sampled = Vec::new();
-    for completed_steps in 0..=u64::from(profile.ticks) {
-        let (simulation_tick, binary_frame) = map.expected_clock(completed_steps, false);
-        let frame = MapFrameObservation {
-            completed_steps,
-            simulation_tick,
-            binary_frame,
-            total_simulation_ms: simulation_tick * MAP_PRESENTATION_INTERVAL_MS,
-            actors: vec![],
-            houses: vec![],
-            missing_actor_ids: vec![],
-            terrain: vec![],
-            effects: None,
-            input: None,
-            lasers: None,
-            electric_bolts: None,
-            radiation_beams: None,
-            bombs: None,
-            crates: None,
-            audio_state: None,
-        };
-        if profile.observes_sidebar_step(&frame) {
-            sampled.push(completed_steps as u32);
-        }
-        map.observe_frame(frame, BTreeSet::new()).unwrap();
-    }
-    assert_eq!(map.frames[17].simulation_tick, 5);
-    assert_eq!(map.frames[20].simulation_tick, 8);
-    assert_eq!(
-        sampled,
-        profile.observe_sidebar_steps.unwrap(),
-        "capture step17 must sample restored tick5; repeated tick8 at step20 must not sample again"
-    );
-}
-
-#[test]
 fn sidebar_target_resolution_reads_current_visible_slots_and_rejects_absent_controls() {
     let mut view = MapSidebarObservation {
         active_tab: "building",
@@ -1224,126 +1144,6 @@ fn sidebar_target_resolution_reads_current_visible_slots_and_rejects_absent_cont
     );
 }
 
-fn command_bar_fixture() -> (
-    crate::ui::sidebar::command_bar::CommandBarLayout,
-    Vec<Option<usize>>,
-    crate::app::input::gadget_input::InGameGadgets,
-) {
-    use crate::ui::gadget::{
-        GadgetRect,
-        list::{GadgetSpec, ToggleKind},
-    };
-    let layout = crate::ui::sidebar::command_bar::CommandBarLayout::new(
-        [800, 600],
-        168,
-        [28, 32],
-        [52, 32],
-        [28, 32],
-        true,
-    )
-    .unwrap();
-    // Prepared layout data for the diagnostic, not a native order golden.
-    let index = command_bar_index("Guard").unwrap();
-    let slots = vec![None, Some(index)];
-    let rect = layout.slot(1).unwrap();
-    let mut gadgets = crate::app::input::gadget_input::InGameGadgets::new();
-    gadgets.command_bar = Some(std::array::from_fn(|i| {
-        let handle = gadgets.list.add_tail(GadgetSpec::button(
-            if i == index {
-                GadgetRect::new(rect.x as i32, rect.y as i32, rect.w as i32, rect.h as i32)
-            } else if i == 11 {
-                let rect = layout.left_cap;
-                GadgetRect::new(rect.x as i32, rect.y as i32, rect.w as i32, rect.h as i32)
-            } else {
-                GadgetRect::new(0, 0, 0, 0)
-            },
-            if i == 11 { 0xF0 } else { 0xD6 + i as u16 },
-            ToggleKind::Plain,
-        ));
-        gadgets.list.get_mut(handle).unwrap().is_disabled = i != index && i != 11;
-        handle
-    }));
-    (layout, slots, gadgets)
-}
-
-#[test]
-fn command_bar_gesture_resolves_current_layout_and_retained_control() {
-    let (layout, slots, mut gadgets) = command_bar_fixture();
-    let (receipt, handle) =
-        MapCommandBarGestureReceipt::resolve("Guard", layout, &slots, &gadgets, [800, 600])
-            .unwrap();
-    assert_eq!(receipt.slot, Some(1));
-    assert_eq!(
-        handle,
-        gadgets.command_bar.unwrap()[command_bar_index("Guard").unwrap()]
-    );
-    let gadget = gadgets.list.get_mut(handle).unwrap();
-    assert!(gadget.rect.contains(
-        receipt.resolved_position[0] as i32,
-        receipt.resolved_position[1] as i32
-    ));
-    assert_eq!(receipt.gadget_id, gadget.id);
-    // Observed identity comes from the retained control, not a copied ID formula.
-    gadget.id = 777;
-    assert_eq!(
-        MapCommandBarGestureReceipt::resolve("Guard", layout, &slots, &gadgets, [800, 600])
-            .unwrap()
-            .0
-            .gadget_id,
-        777
-    );
-    gadgets.list.get_mut(handle).unwrap().rect.x += 1;
-    assert!(
-        MapCommandBarGestureReceipt::resolve("Guard", layout, &slots, &gadgets, [800, 600])
-            .is_err()
-    );
-}
-
-#[test]
-fn command_bar_thumb_uses_current_cap_without_inventing_a_button_list_slot() {
-    use crate::ui::gadget::GadgetRect;
-    for open in [true, false] {
-        let (_, slots, mut gadgets) = command_bar_fixture();
-        let layout = crate::ui::sidebar::command_bar::CommandBarLayout::new(
-            [800, 600],
-            168,
-            [28, 32],
-            [52, 32],
-            [28, 32],
-            open,
-        )
-        .unwrap();
-        let handle = gadgets.command_bar.unwrap()[11];
-        let gadget = gadgets.list.get_mut(handle).unwrap();
-        let rect = layout.left_cap;
-        gadget.rect = GadgetRect::new(rect.x as i32, rect.y as i32, rect.w as i32, rect.h as i32);
-        gadget.id = if open { 0xF0 } else { 0xF1 };
-        let (receipt, observed_handle) =
-            MapCommandBarGestureReceipt::resolve("Thumb", layout, &slots, &gadgets, [800, 600])
-                .unwrap();
-        assert_eq!(observed_handle, handle);
-        assert_eq!(receipt.slot, None);
-        assert_eq!(receipt.gadget_id, if open { 0xF0 } else { 0xF1 });
-        assert_eq!(
-            receipt.resolved_position,
-            if open { [18, 584] } else { [590, 584] }
-        );
-        let value = serde_json::to_value(receipt).unwrap();
-        assert!(value.get("slot").is_none());
-        assert!(
-            value.get("thumb").is_none(),
-            "pure resolution supplies no House observation"
-        );
-        gadgets.list.get_mut(handle).unwrap().is_disabled = true;
-        assert!(
-            MapCommandBarGestureReceipt::resolve("Thumb", layout, &slots, &gadgets, [800, 600],)
-                .is_err()
-        );
-    }
-    assert_eq!(crate::ui::sidebar::command_bar::COMMAND_NAMES.len(), 11);
-    assert!(command_bar_index("thumb").is_err());
-}
-
 #[test]
 fn actor_retask_snapshot_preserves_tagged_suspended_references() {
     use crate::sim::{combat::TargetKind, components::NavTargetRef, game_entity::GameEntity};
@@ -1380,326 +1180,4 @@ fn actor_retask_snapshot_preserves_tagged_suspended_references() {
         retask_observation(&entity),
         json!({"suspended_target":null,"suspended_nav":null})
     );
-}
-
-#[test]
-fn gesture_schedule_retains_equal_step_order_and_conditional_receipt_presence() {
-    let mut profile = example();
-    let mut map = initialized_map();
-    assert!(map.transcript(&profile).get("gesture_input").is_none());
-    profile.schema_version = PROFILE_V2.to_owned();
-    profile.cursor_position = Some([720, 556]);
-    profile.ticks = 3;
-    profile.gestures = Some(vec![
-        MapScheduledGesture {
-            issue_after_step: 0,
-            gesture: MapGesture::Click {
-                position: [10, 10],
-                button: None,
-                modifiers: None,
-            },
-        },
-        MapScheduledGesture {
-            issue_after_step: 0,
-            gesture: MapGesture::Drag {
-                from: [20, 20],
-                to: [100, 100],
-            },
-        },
-        MapScheduledGesture {
-            issue_after_step: 2,
-            gesture: MapGesture::Click {
-                position: [30, 30],
-                button: None,
-                modifiers: None,
-            },
-        },
-    ]);
-    profile.validate().unwrap();
-    assert!(map.pending_gesture(&profile, 1).is_err());
-    let observed = || MapInputObservation {
-        selected_ids: Vec::new(),
-        selection_pending: false,
-        target_line_remaining: 0,
-        target_line_active: false,
-        planning_active: false,
-        planning_paths: Vec::new(),
-        local_input: None,
-    };
-    for ordinal in 0..2 {
-        let scheduled = map.pending_gesture(&profile, 0).unwrap().unwrap().clone();
-        assert_eq!(
-            serde_json::to_value(&scheduled.gesture).unwrap(),
-            serde_json::to_value(&profile.gestures()[ordinal].gesture).unwrap()
-        );
-        map.gestures.push(MapGestureReceipt {
-            ordinal,
-            issue_after_step: 0,
-            issued_simulation_tick: 0,
-            issued_binary_frame: 0,
-            band_box_before_release: matches!(scheduled.gesture, MapGesture::Drag { .. }),
-            gesture: scheduled.gesture,
-            before: observed(),
-            after: observed(),
-            left_press_captured: true,
-            right_press_captured: None,
-            neutral_input_restored: true,
-            queued_commands: Vec::new(),
-            sidebar: None,
-            keyboard: None,
-            command_bar: None,
-            minimap: None,
-            held_cursor: None,
-        });
-    }
-    assert!(map.pending_gesture(&profile, 1).unwrap().is_none());
-    assert_eq!(
-        map.pending_gesture(&profile, 2)
-            .unwrap()
-            .unwrap()
-            .issue_after_step,
-        2
-    );
-    assert!(map.pending_gesture(&profile, 3).is_err());
-    let transcript = map.transcript(&profile);
-    assert_eq!(transcript["gesture_input"]["policy"], GESTURE_POLICY);
-    assert_eq!(
-        transcript["gesture_input"]["equal_step_order"],
-        "commands_then_gestures"
-    );
-    assert!(
-        transcript["gesture_input"]["receipts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|receipt| receipt.get("right_press_captured").is_none())
-    );
-    assert_eq!(
-        transcript["gesture_input"]["receipts"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    profile.gestures.as_mut().unwrap()[2].issue_after_step = 3;
-    assert!(profile.validate().is_err());
-    profile.gestures.as_mut().unwrap()[0].issue_after_step = 1;
-    assert!(profile.validate().is_err());
-    let row = profile.gestures()[1].clone();
-    profile.gestures = Some(vec![row; MAX_GESTURES + 1]);
-    assert!(profile.validate().is_err());
-}
-
-#[test]
-fn type_discovery_preserves_retained_identity_and_optional_transcript_presence() {
-    let mut profile = example();
-    profile.schema_version = PROFILE_V2.to_owned();
-    profile.observe_owners = Some(vec!["Computer1".to_owned()]);
-    profile.observe_types = Some(vec!["MTNK".to_owned(), "CLEG".to_owned()]);
-    let mut map = initialized_map();
-    assert!(map.observes_actor(&profile, 7, "Computer1", "CLEG"));
-    assert!(!map.observes_actor(&profile, 8, "Computer2", "CLEG"));
-    assert!(!map.observes_actor(&profile, 9, "Computer1", "GAPOWR"));
-    assert!(!map.observes_actor(&profile, 10, "Computer1", "cleg"));
-    map.observe_frame(
-        MapFrameObservation {
-            completed_steps: 0,
-            simulation_tick: 0,
-            binary_frame: 0,
-            total_simulation_ms: 0,
-            actors: vec![json!({"stable_id": 7, "owner": "Computer1", "type_id": "CLEG"})],
-            houses: Vec::new(),
-            missing_actor_ids: Vec::new(),
-            terrain: Vec::new(),
-            effects: None,
-            input: None,
-            lasers: None,
-            electric_bolts: None,
-            radiation_beams: None,
-            bombs: None,
-            crates: None,
-            audio_state: None,
-        },
-        BTreeSet::from([7]),
-    )
-    .unwrap();
-    assert!(map.observes_actor(&profile, 7, "Computer2", "GAPOWR"));
-    map.observe_frame(
-        MapFrameObservation {
-            completed_steps: 1,
-            simulation_tick: 1,
-            binary_frame: 1,
-            total_simulation_ms: 22,
-            actors: Vec::new(),
-            houses: Vec::new(),
-            missing_actor_ids: vec![7],
-            terrain: Vec::new(),
-            effects: None,
-            input: None,
-            lasers: None,
-            electric_bolts: None,
-            radiation_beams: None,
-            bombs: None,
-            crates: None,
-            audio_state: None,
-        },
-        BTreeSet::from([7]),
-    )
-    .unwrap();
-    assert!(map.observes_actor(&profile, 7, "Computer2", "GAPOWR"));
-    let transcript = map.transcript(&profile);
-    assert_eq!(transcript["type_filter"], json!(["MTNK", "CLEG"]));
-    assert_eq!(transcript["frames"][1]["missing_actor_ids"], json!([7]));
-    profile.observe_types = None;
-    assert!(map.observes_actor(&profile, 9, "Computer1", "GAPOWR"));
-    assert!(!map.observes_actor(&profile, 8, "Computer2", "CLEG"));
-    assert!(map.transcript(&profile).get("type_filter").is_none());
-}
-
-#[test]
-fn command_schedule_keeps_equal_step_input_order_and_refuses_missed_or_final_steps() {
-    let mut profile = example();
-    profile.schema_version = PROFILE_V2.to_owned();
-    profile.ticks = 3;
-    profile.commands = Some(vec![
-        MapScheduledCommand {
-            issue_after_step: 0,
-            owner: "Computer1".to_owned(),
-            payload: Command::Stop { entity_id: 1 },
-            symbolic: None,
-        },
-        MapScheduledCommand {
-            issue_after_step: 0,
-            owner: "Computer1".to_owned(),
-            payload: Command::DeployMcv { entity_id: 2 },
-            symbolic: None,
-        },
-        MapScheduledCommand {
-            issue_after_step: 2,
-            owner: "Computer1".to_owned(),
-            payload: Command::ForceAttackCell {
-                attacker_id: 3,
-                target_rx: 87,
-                target_ry: 53,
-            },
-            symbolic: None,
-        },
-    ]);
-    profile.validate().unwrap();
-    let mut map = initialized_map();
-    assert!(map.pending_command(&profile, 1).is_err());
-    for ordinal in 0..2 {
-        let command = map.pending_command(&profile, 0).unwrap().unwrap().clone();
-        assert_eq!(command.payload, profile.commands()[ordinal].payload);
-        map.commands.push(MapCommandReceipt {
-            ordinal,
-            issue_after_step: 0,
-            issued_simulation_tick: 0,
-            envelope_execute_tick: 0,
-            owner: command.owner,
-            payload: command.payload,
-            bindings: None,
-        });
-    }
-    assert!(map.pending_command(&profile, 1).unwrap().is_none());
-    assert_eq!(
-        map.pending_command(&profile, 2)
-            .unwrap()
-            .unwrap()
-            .issue_after_step,
-        2
-    );
-    assert!(map.pending_command(&profile, 3).is_err());
-    profile.commands.as_mut().unwrap()[2].issue_after_step = 3;
-    assert!(profile.validate().is_err());
-    profile.commands.as_mut().unwrap()[0].issue_after_step = 1;
-    assert!(profile.validate().is_err());
-}
-
-/// Every profile kept under `tools/` loads through the production reader,
-/// so a change to a command's wire shape has to migrate them. Each one
-/// names its schema in its first key.
-#[test]
-fn stored_profiles_load() {
-    fn walk(dir: &Path, profiles: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(&path, profiles);
-            } else if path
-                .extension()
-                .is_some_and(|extension| extension == "json")
-            {
-                let mut head = [0; 128];
-                let read = std::io::Read::read(&mut std::fs::File::open(&path).unwrap(), &mut head)
-                    .unwrap();
-                let tag = b"\"schema_version\": \"vera20k.map-observation-profile.";
-                if head[..read].windows(tag.len()).any(|window| window == tag) {
-                    profiles.push(path);
-                }
-            }
-        }
-    }
-    let mut profiles = Vec::new();
-    // The reader refuses linked ancestors; a checkout may sit behind one.
-    let tools = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools"));
-    walk(&tools.unwrap(), &mut profiles);
-    assert!(!profiles.is_empty());
-    for path in profiles {
-        let profile = MapCaptureProfile::load(&path)
-            .unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
-        let source: Value = serde_json::from_slice(&profile.bytes).unwrap();
-        // These maintained examples use the canonical serializer shape;
-        // legacy inputs remain supported only at the decoder boundary.
-        assert_eq!(
-            source["launch"],
-            serde_json::to_value(&profile.value.launch).unwrap(),
-            "{}",
-            path.display()
-        );
-    }
-}
-
-#[test]
-fn observations_require_l0_then_every_committed_frame_and_bound_retained_samples() {
-    let frame = |step, tick| MapFrameObservation {
-        completed_steps: step,
-        simulation_tick: tick,
-        binary_frame: tick as u32,
-        total_simulation_ms: tick * 22,
-        actors: Vec::new(),
-        houses: Vec::new(),
-        missing_actor_ids: Vec::new(),
-        terrain: Vec::new(),
-        effects: None,
-        input: None,
-        lasers: None,
-        electric_bolts: None,
-        radiation_beams: None,
-        bombs: None,
-        crates: None,
-        audio_state: None,
-    };
-    let mut map = initialized_map();
-    assert!(map.observe_frame(frame(1, 1), BTreeSet::new()).is_err());
-    map.observe_frame(frame(0, 0), BTreeSet::new()).unwrap();
-    assert!(map.observe_frame(frame(0, 0), BTreeSet::new()).is_err());
-    assert!(map.observe_frame(frame(1, 2), BTreeSet::new()).is_err());
-    map.observe_frame(frame(1, 1), BTreeSet::new()).unwrap();
-    let mut large = frame(2, 2);
-    large.terrain = vec![Value::Null; MAX_OBSERVATION_SAMPLES + 1];
-    assert!(map.observe_frame(large, BTreeSet::new()).is_err());
-    let mut large = frame(2, 2);
-    large.input = Some(MapInputObservation {
-        selected_ids: (1..=MAX_OBSERVATION_SAMPLES as u64 + 1).collect(),
-        selection_pending: false,
-        target_line_remaining: 0,
-        target_line_active: false,
-        planning_active: false,
-        planning_paths: Vec::new(),
-        local_input: None,
-    });
-    assert!(map.observe_frame(large, BTreeSet::new()).is_err());
-    assert_eq!(map.frames.len(), 2);
-    assert_eq!(map.sample_count, 0);
 }

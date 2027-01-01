@@ -65,6 +65,7 @@ fn native_e2_category_gates(phase_name: &str, ares: bool) -> Vec<ProductionCateg
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn pending_first_e2_right_holds_one_real_head_then_resumes_its_paid_exit() {
     for ares_way in [false, true] {
         let _ares = crate::rules::ares_switch::read_ares_way(ares_way);
@@ -81,7 +82,10 @@ fn pending_first_e2_right_holds_one_real_head_then_resumes_its_paid_exit() {
             let left = press_cameo(&mut fixture, "E2", SidebarTab::Infantry, CameoPress::Left);
             assert_eq!(left.order, Some(CameoOrder::Produce));
             assert_eq!(
-                fixture.projection.cameo_request(e2),
+                fixture
+                    .projection
+                    .model
+                    .cameo_request(ProductionCategory::Infantry.build_type(e2)),
                 Some(CameoRequestState::Started)
             );
             assert!(
@@ -104,7 +108,10 @@ fn pending_first_e2_right_holds_one_real_head_then_resumes_its_paid_exit() {
             assert!(right.sound);
             assert_eq!(right.eva, Some(sidebar_eva::EVA_ON_HOLD));
             assert_eq!(
-                fixture.projection.cameo_request(e2),
+                fixture
+                    .projection
+                    .model
+                    .cameo_request(ProductionCategory::Infantry.build_type(e2)),
                 Some(CameoRequestState::Held)
             );
             let pending = refresh_fixture_sidebar(&mut fixture, SidebarTab::Infantry);
@@ -149,15 +156,19 @@ fn pending_first_e2_right_holds_one_real_head_then_resumes_its_paid_exit() {
             assert!(factory.suspended && !factory.is_running());
             assert_eq!(factory.progress, 0);
             assert!(factory.queue.is_empty());
-            assert!(fixture.sim.entities().get(held_id).unwrap().in_limbo());
+            assert!(fixture.sim.entities().in_limbo(held_id));
             assert_eq!(
-                fixture.projection.cameo_request(e2),
+                fixture
+                    .projection
+                    .model
+                    .cameo_request(ProductionCategory::Infantry.build_type(e2)),
                 Some(CameoRequestState::Held),
                 "linking preserves the pending HOLD request"
             );
             assert_eq!(
                 fixture
                     .projection
+                    .model
                     .saved_order()
                     .unwrap()
                     .prediction_categories(),
@@ -196,12 +207,16 @@ fn pending_first_e2_right_holds_one_real_head_then_resumes_its_paid_exit() {
             let resume = press_cameo(&mut fixture, "E2", SidebarTab::Infantry, CameoPress::Left);
             assert_eq!(resume.order, Some(CameoOrder::Produce));
             assert_eq!(
-                fixture.projection.cameo_request(e2),
+                fixture
+                    .projection
+                    .model
+                    .cameo_request(ProductionCategory::Infantry.build_type(e2)),
                 Some(CameoRequestState::Started)
             );
             assert_eq!(
                 fixture
                     .projection
+                    .model
                     .saved_order()
                     .unwrap()
                     .prediction_categories(),
@@ -232,8 +247,8 @@ fn pending_first_e2_right_holds_one_real_head_then_resumes_its_paid_exit() {
                 if fixture
                     .sim
                     .entities()
-                    .get(held_id)
-                    .is_some_and(|entity| !entity.in_limbo())
+                    .status(held_id)
+                    .is_some_and(|status| !status.in_limbo())
                 {
                     delivered = true;
                     break;
@@ -259,7 +274,13 @@ fn pending_first_e2_right_holds_one_real_head_then_resumes_its_paid_exit() {
                 production::queue_view_for_owner(&fixture.sim, &fixture.rules, "Russians")
                     .is_empty()
             );
-            assert_eq!(fixture.projection.cameo_request(e2), None);
+            assert_eq!(
+                fixture
+                    .projection
+                    .model
+                    .cameo_request(ProductionCategory::Infantry.build_type(e2)),
+                None
+            );
             let sidebar = refresh_fixture_sidebar(&mut fixture, SidebarTab::Infantry);
             let cameo = sidebar
                 .items
@@ -268,10 +289,11 @@ fn pending_first_e2_right_holds_one_real_head_then_resumes_its_paid_exit() {
                 .unwrap();
             assert!(!cameo.is_on_hold && !cameo.is_ready && !cameo.is_building_this_type);
             assert_eq!(cameo.queued_count, 0);
-            let delivered = fixture.sim.entities().get(held_id).unwrap();
+            let (delivered, delivered_core) =
+                fixture.sim.entities().get_with_core(held_id).unwrap();
             assert_eq!(delivered.type_ref(), e2);
             assert_eq!(delivered.owner(), owner);
-            assert!(delivered.is_alive());
+            assert!(delivered_core.is_alive());
             assert_eq!(
                 fixture
                     .sim
@@ -324,6 +346,7 @@ fn held_e2_resume_suppresses_a_vehicle_pending_request_before_dispatch() {
     assert!(
         fixture
             .projection
+            .model
             .saved_order()
             .unwrap()
             .prediction_categories()
@@ -333,7 +356,13 @@ fn held_e2_resume_suppresses_a_vehicle_pending_request_before_dispatch() {
     assert_eq!(resumed.order, Some(CameoOrder::Produce));
     let vehicle = press_cameo(&mut fixture, "HTNK", SidebarTab::Vehicle, CameoPress::Left);
     assert_eq!(vehicle.order, Some(CameoOrder::Produce));
-    assert_eq!(fixture.projection.cameo_request(htnk), None);
+    assert_eq!(
+        fixture
+            .projection
+            .model
+            .cameo_request(ProductionCategory::Vehicle.build_type(htnk)),
+        None
+    );
     let right = press_cameo(
         &mut fixture,
         "HTNK",
@@ -373,7 +402,10 @@ fn busy_infantry_left_and_queued_right_do_not_hold_the_current_head() {
     );
     assert_eq!(queued_left.order, Some(CameoOrder::Produce));
     assert_eq!(
-        fixture.projection.cameo_request(flakt),
+        fixture
+            .projection
+            .model
+            .cameo_request(ProductionCategory::Vehicle.build_type(flakt)),
         None,
         "a busy-category request has no pending-first flag"
     );

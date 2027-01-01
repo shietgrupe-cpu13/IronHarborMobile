@@ -10,7 +10,7 @@
 //! routing still needs its own tests/comparison.
 //!
 //! Run explicitly on a machine with a wgpu adapter:
-//! `cargo test -p vera20k --lib render::depth_gpu_tests:: -- --ignored`
+//! `cargo test -p vera20k-render --lib render::depth_gpu_tests:: -- --ignored`
 
 use std::mem::size_of;
 use std::time::Duration;
@@ -21,18 +21,16 @@ use super::batch::{CameraUniform, SpriteInstance};
 use super::draw_state::DrawState;
 use super::frame_readback::PendingTextureReadback;
 use super::gpu::block_on;
-use super::native_z::{
-    Z_GRADIENT_ZSHAPE_CLIP_FLAG, Z_GRADIENT_ZSHAPE_FLAG, ZGradient, zshape_skip_overshoot,
-};
+use super::native_z::{Z_GRADIENT_ZSHAPE_FLAG, ZGradient};
 
-const SIDE: u32 = 8;
+pub const SIDE: u32 = 8;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
-const RED: [u8; 4] = [255, 0, 0, 255];
-const GREEN: [u8; 4] = [0, 255, 0, 255];
-const BLUE: [u8; 4] = [0, 0, 255, 255];
+pub const RED: [u8; 4] = [255, 0, 0, 255];
+pub const GREEN: [u8; 4] = [0, 255, 0, 255];
+pub const BLUE: [u8; 4] = [0, 0, 255, 255];
 
 #[derive(Clone, Copy, Debug)]
-enum Shader {
+pub enum Shader {
     Batch,
     Terrain,
     SpriteRead,
@@ -45,7 +43,7 @@ impl Shader {
         use super::tactical_shader::{sprite_source, world_source};
         match self {
             Self::Batch => sprite_source(include_str!("batch_shader.wgsl")),
-            Self::Terrain => world_source(include_str!("zdepth_shader.wgsl")),
+            Self::Terrain => world_source(super::batch::ZDEPTH_SHADER),
             Self::SpriteRead | Self::SpriteWrite => {
                 sprite_source(include_str!("zsprite_shader.wgsl"))
             }
@@ -59,9 +57,9 @@ impl Shader {
 }
 
 #[derive(Clone)]
-struct Layer {
+pub struct Layer {
     shader: Shader,
-    instance: SpriteInstance,
+    pub instance: SpriteInstance,
     rgba: Vec<u8>,
     z_bytes: Vec<u8>,
     source_size: [u32; 2],
@@ -73,10 +71,13 @@ struct Layer {
     /// A palette-indexed SHP page: these palette rows take the colour binding
     /// in place of `rgba`, and the instance's `source_palette` picks the row.
     palette_rows: Option<Vec<u8>>,
+    /// `rgba` is a tile page's HD twin: twice `source_size`, premultiplied,
+    /// and sampled linearly.
+    twin: bool,
 }
 
 impl Layer {
-    fn solid(shader: Shader, rgba: [u8; 4], z_adjust: f32) -> Self {
+    pub fn solid(shader: Shader, rgba: [u8; 4], z_adjust: f32) -> Self {
         Self {
             shader,
             instance: SpriteInstance {
@@ -97,23 +98,24 @@ impl Layer {
             skip_rows: Vec::new(),
             palette_override: None,
             palette_rows: None,
+            twin: false,
         }
     }
 
-    fn hole(&mut self, x: u32, y: u32) {
+    pub fn hole(&mut self, x: u32, y: u32) {
         let pixel = (y * self.source_size[0] + x) as usize;
         self.rgba[pixel * 4 + 3] = 0;
         self.indices[pixel] = 0;
     }
 }
 
-struct Gpu {
+pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
 
 impl Gpu {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -142,6 +144,7 @@ impl Gpu {
             .create_texture_with_data(
                 &self.queue,
                 &wgpu::TextureDescriptor {
+                    texture_binding_view_dimension: None,
                     label: Some("Depth test source"),
                     size: extent(size),
                     mip_level_count: 1,
@@ -157,7 +160,7 @@ impl Gpu {
             .create_view(&Default::default())
     }
 
-    fn render(&self, layers: &[Layer]) -> Vec<[u8; 4]> {
+    pub fn render(&self, layers: &[Layer]) -> Vec<[u8; 4]> {
         self.render_sized(layers, [SIDE; 2])
     }
 
@@ -180,15 +183,25 @@ impl Gpu {
 
                     native_z_origin_y: 0.0,
                     native_z_pan: 0.0,
+                    subpixel_offset: [0.0; 2],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+        let depth_pages = self.texture(wgpu::TextureFormat::R32Uint, &[0; 4], [1, 1]);
         let (neutral_a, neutral_a_uniform) =
             super::shroud_buffer::neutral_gpu_source(&self.device, &self.queue);
+        let neutral_smooth =
+            super::smooth_lightmap::neutral_gpu_source(&self.device, &self.queue);
         let sampler = self
             .device
             .create_sampler(&wgpu::SamplerDescriptor::default());
+        let linear = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let color = self.device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("Depth test output"),
             size: extent(size),
             mip_level_count: 1,
@@ -199,6 +212,7 @@ impl Gpu {
             view_formats: &[],
         });
         let depth = self.device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("Depth test shared Z"),
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -268,25 +282,44 @@ impl Gpu {
                     multiview_mask: None,
                     cache: None,
                 });
+            let voxel = matches!(layer.shader, Shader::Voxel);
+            let mut camera_entries = vec![
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&neutral_a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: neutral_a_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&neutral_smooth.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&neutral_smooth.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: neutral_smooth.uniform.as_entire_binding(),
+                },
+            ];
+            if voxel {
+                camera_entries.push(wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&depth_pages),
+                });
+            }
             let camera_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Depth test camera group"),
                 layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: camera.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&neutral_a),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: neutral_a_uniform.as_entire_binding(),
-                    },
-                ],
+                entries: &camera_entries,
             });
-            let voxel = matches!(layer.shader, Shader::Voxel);
             let color_source = if voxel {
                 self.texture(
                     wgpu::TextureFormat::R8Uint,
@@ -308,7 +341,7 @@ impl Gpu {
                         wgpu::TextureFormat::Rgba8UnormSrgb
                     },
                     &layer.rgba,
-                    layer.source_size,
+                    layer.source_size.map(|side| side << u32::from(layer.twin)),
                 )
             };
             let z_source = self.texture(
@@ -316,20 +349,51 @@ impl Gpu {
                 &layer.z_bytes,
                 layer.source_size,
             );
+            // A voxel page's HD indices (`sprite_voxel_shader.wgsl`): none,
+            // the 1x1 placeholder production binds where a page has no HD.
+            let voxel_hd = self.texture(wgpu::TextureFormat::R8Uint, &[0], [1, 1]);
             let mut texture_entries = vec![wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(&color_source),
             }];
-            if !voxel {
-                texture_entries.push(wgpu::BindGroupEntry {
+            texture_entries.push(if voxel {
+                wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                });
-            }
-            if matches!(layer.shader, Shader::Terrain) {
+                    resource: wgpu::BindingResource::TextureView(&voxel_hd),
+                }
+            } else {
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(if layer.twin {
+                        &linear
+                    } else {
+                        &sampler
+                    }),
+                }
+            });
+            let terrain_mip_placeholder = matches!(layer.shader, Shader::Terrain).then(|| {
+                (
+                    self.texture(wgpu::TextureFormat::Rgba8Unorm, &[0; 4], [1, 1]),
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("Depth test zdepth mip uniform"),
+                            contents: bytemuck::cast_slice(&[0.0f32; 4]),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        }),
+                )
+            });
+            if let Some((mip_view, mip_uniform)) = &terrain_mip_placeholder {
                 texture_entries.push(wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&z_source),
+                });
+                texture_entries.push(wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(mip_view),
+                });
+                texture_entries.push(wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: mip_uniform.as_entire_binding(),
                 });
             }
             // The actual indexed shader takes non-remap byte 33 from the
@@ -382,6 +446,25 @@ impl Gpu {
                 texture_entries.push(wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(index_source),
+                });
+            }
+            // The SHP blitters' page also binds a picture HD binding's house
+            // layer and house ramps (`sprite_source.wgsl`): the placeholders an
+            // ordinary page binds.
+            let hd_placeholders = index_source.is_some().then(|| {
+                (
+                    self.texture(wgpu::TextureFormat::Rg8Unorm, &[0; 2], [1, 1]),
+                    self.texture(wgpu::TextureFormat::Rgba8Unorm, &[0; 4], [1, 1]),
+                )
+            });
+            if let Some((house, low_page)) = &hd_placeholders {
+                texture_entries.push(wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(house),
+                });
+                texture_entries.push(wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(low_page),
                 });
             }
             let texture_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -497,6 +580,7 @@ fn extent(size: [u32; 2]) -> wgpu::Extent3d {
 
 fn color_descriptor(size: [u32; 2]) -> wgpu::TextureDescriptor<'static> {
     wgpu::TextureDescriptor {
+        texture_binding_view_dimension: None,
         label: None,
         size: extent(size),
         mip_level_count: 1,
@@ -508,734 +592,131 @@ fn color_descriptor(size: [u32; 2]) -> wgpu::TextureDescriptor<'static> {
     }
 }
 
-fn cliff_depth_lanes() -> Layer {
-    let mut terrain = Layer::solid(Shader::Terrain, RED, -31.0);
-    // Native TMP ground rows: 31, 30, 19, 18, 10, 9, 8, 31.
-    for row in terrain.z_bytes.as_chunks_mut::<{ SIDE as usize }>().0 {
-        row.copy_from_slice(&[0, 1, 12, 13, 21, 22, 23, 0]);
-    }
-    terrain
-}
-
-/// A 20x24 TMP whose columns repeat ten ground rows, Z 32768 less 5..23.
-fn staggered_depth_lanes() -> Layer {
-    let mut terrain = Layer::solid(Shader::Terrain, RED, -40.0);
-    terrain.source_size = [20, 24];
-    terrain.instance.size = [20.0, 24.0];
-    terrain.rgba = RED.repeat(20 * 24);
-    terrain.z_bytes = (0..20 * 24)
-        .map(|pixel| 40 - [5, 10, 11, 12, 18, 19, 20, 21, 22, 23][pixel % 10])
-        .collect();
-    terrain
-}
-
 #[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn cliff_contributions_change_shp_and_indexed_voxel_admission_at_exact_boundaries() {
+#[ignore = "requires a wgpu adapter"]
+fn building_depth_mask_trims_the_extent_without_moving_the_draw_point() {
     let gpu = Gpu::new();
-    // FootClass::GetZAdjustment 0x004DAFC0 contributes +10/+20 on the
-    // reached cliff-neighbor branch. These are additions to a deliberately
-    // chosen base -20, not complete Foot Z adjustments or native goldens.
-    // The vertical gradient's quantization gives row-3 ground rows 30, 18,
-    // and 9. Paired TMP lanes straddle each boundary and include equality.
-    let cases = [
-        (0.0, [RED, RED, BLUE, BLUE, BLUE, BLUE, BLUE, BLUE]),
-        (10.0, [RED, RED, RED, RED, BLUE, BLUE, BLUE, BLUE]),
-        (20.0, [RED, RED, RED, RED, RED, RED, BLUE, BLUE]),
-    ];
-    for shader in [Shader::SpriteRead, Shader::Voxel] {
-        for (cliff_term, expected) in cases {
-            let mut terrain = cliff_depth_lanes();
-            terrain.hole(7, 3);
-            let mut unit = Layer::solid(shader, BLUE, -20.0 + cliff_term);
-            unit.instance.z_gradient = ZGradient::Vertical as u32;
-            let pixels = gpu.render(&[terrain, unit]);
-            for x in 0..SIDE {
-                assert_eq!(
-                    pixels[(3 * SIDE + x) as usize],
-                    expected[x as usize],
-                    "{shader:?}, cliff contribution +{cliff_term}, lane {x}: strict equality, front/behind, or TMP hole changed"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn indexed_voxel_palette_remap_zero_holes_and_read_only_depth_reach_actual_shader() {
-    let gpu = Gpu::new();
-    let mut voxel = Layer::solid(Shader::Voxel, BLUE, -12.0);
-    voxel.instance.draw_state.remap_row = 1;
-    voxel.indices[(3 * SIDE + 4) as usize] = 16;
-    voxel.hole(3, 3);
-    let pixels = gpu.render(&[Layer::solid(Shader::Terrain, RED, -8.0), voxel]);
-    assert_eq!(
-        pixels[(3 * SIDE + 3) as usize],
-        RED,
-        "index zero must discard"
-    );
-    assert_eq!(
-        pixels[(3 * SIDE + 4) as usize],
-        GREEN,
-        "house ramp row was ignored"
-    );
-    assert_eq!(
-        pixels[(3 * SIDE + 5) as usize],
-        BLUE,
-        "ordinary palette byte was ignored"
-    );
-
-    // VXL_CacheBlit 0x00707480 reaches read-only leaf 0x00497FD0. A
-    // nearer indexed draw must not block the later intermediate SHP draw.
-    let pixels = gpu.render(&[
-        Layer::solid(Shader::Terrain, RED, -8.0),
-        Layer::solid(Shader::Voxel, GREEN, -24.0),
-        Layer::solid(Shader::SpriteRead, BLUE, -12.0),
-    ]);
-    assert!(
-        pixels.iter().all(|pixel| *pixel == BLUE),
-        "indexed VXL wrote shared Z"
-    );
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn cliff_voxel_hull_turret_and_barrel_use_the_shared_composite_seed() {
-    let gpu = Gpu::new();
-    // Native composite cache blit 0x0073B140 seeds one bounding rectangle.
-    // Deliberately unequal layer bounds catch accidentally using a turret's
-    // or barrel's local height after adding the shared cliff contribution.
-    let bounds = [
-        ([0.0, 2.0], [8.0, 6.0]),
-        ([1.0, 0.0], [6.0, 5.0]),
-        ([3.0, 1.0], [2.0, 3.0]),
-    ];
-    for cliff_term in [10.0, 20.0] {
-        let mut full = Layer::solid(Shader::Voxel, BLUE, -20.0 + cliff_term);
-        full.instance.z_gradient = ZGradient::Vertical as u32;
-        let baseline = gpu.render(&[cliff_depth_lanes(), full.clone()]);
-        let mut layers = vec![cliff_depth_lanes()];
-        for (position, size) in bounds {
-            let mut part = full.clone();
-            part.instance.position = position;
-            part.instance.size = size;
-            part.instance.zshape_origin = [0.0, SIDE as f32];
-            layers.push(part);
-        }
-        let actual = gpu.render(&layers);
-        for y in 0..SIDE {
-            for x in 0..SIDE {
-                let covered = bounds.iter().any(|(position, size)| {
-                    x as f32 >= position[0]
-                        && (x as f32) < position[0] + size[0]
-                        && y as f32 >= position[1]
-                        && (y as f32) < position[1] + size[1]
-                });
-                let pixel = (y * SIDE + x) as usize;
-                let expected = if covered { baseline[pixel] } else { RED };
-                assert_eq!(
-                    actual[pixel], expected,
-                    "shared composite +{cliff_term} at ({x},{y})"
-                );
-            }
-        }
-        // Sensitivity control: these bounds must visibly distinguish the
-        // shared seed from the old per-layer fallback, not compare empty art.
-        for layer in &mut layers[1..] {
-            layer.instance.zshape_origin = [0.0; 2];
-        }
-        assert_ne!(
-            gpu.render(&layers),
-            actual,
-            "fixture missed local-seed regression at +{cliff_term}"
-        );
-    }
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn turreted_shp_body_and_turret_take_the_voxel_composites_depth() {
-    use super::native_z::pack_voxel_z_gradient;
-
-    // A turreted SHP Unit draws its body and turret into the Unit composite
-    // and blits it once (0x0073B140, called at 0x0073CDDB), as a voxel body
-    // does: each SHP part decides depth as the voxel composite on the shared
-    // rectangle does at that pixel.
-    let gpu = Gpu::new();
-    let composite = pack_voxel_z_gradient(ZGradient::Vertical, false);
-    let mut voxel = Layer::solid(Shader::Voxel, BLUE, -10.0);
-    voxel.instance.z_gradient = composite;
-    let baseline = gpu.render(&[cliff_depth_lanes(), voxel]);
-    let bounds = [([0.0, 2.0], [8.0, 6.0]), ([1.0, 0.0], [6.0, 5.0])];
-    let mut layers = vec![cliff_depth_lanes()];
-    for (position, size) in bounds {
-        let mut part = Layer::solid(Shader::SpriteRead, BLUE, -10.0);
-        part.instance.position = position;
-        part.instance.size = size;
-        part.instance.z_gradient = composite;
-        part.instance.zshape_origin = [0.0, SIDE as f32];
-        layers.push(part);
-    }
-    let actual = gpu.render(&layers);
-    for y in 0..SIDE {
-        for x in 0..SIDE {
-            let covered = bounds.iter().any(|(position, size)| {
-                (position[0]..position[0] + size[0]).contains(&(x as f32))
-                    && (position[1]..position[1] + size[1]).contains(&(y as f32))
-            });
-            let pixel = (y * SIDE + x) as usize;
-            let expected = if covered { baseline[pixel] } else { RED };
-            assert_eq!(actual[pixel], expected, "at ({x},{y})");
-        }
-    }
-    // Each part seeding from its own frame, as a lone SHP draw does, differs.
-    for layer in &mut layers[1..] {
-        layer.instance.z_gradient = ZGradient::Vertical as u32;
-    }
-    assert_ne!(gpu.render(&layers), actual, "fixture missed per-part seeds");
-}
-
-fn indexed_bridge_test_layer(position: [f32; 2], size: [u32; 2], index: u8) -> Layer {
-    let mut layer = Layer::solid(Shader::Voxel, BLUE, 0.0);
-    layer.instance.position = position;
-    layer.instance.size = [size[0] as f32, size[1] as f32];
-    layer.instance.draw_state.remap_row = 1;
-    layer.source_size = size;
-    layer.indices = vec![index; (size[0] * size[1]) as usize];
-    layer.rgba = BLUE.repeat((size[0] * size[1]) as usize);
-    layer.z_bytes = vec![0; (size[0] * size[1]) as usize];
-    layer
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn bridge_split_shared_parts_match_two_clipped_indexed_composite_blits() {
-    use super::native_z::pack_voxel_z_gradient;
-
-    let gpu = Gpu::new();
-    let size = [20, 24];
-    let terrain = staggered_depth_lanes();
-
-    // Native contract: one 20x32 rectangle at y=-4; original split y=12.
-    // Tactical clipping leaves upper y=0/h=12 and lower y=12/h=8. These
-    // explicitly authored reference rectangles do not call the new helper.
-    // Reference texels first compose opaque palette indices, then undergo
-    // the two actual production shader blits. This is a Rust GPU regression,
-    // not a gamemd image golden or a claim about translucent composition.
-    let mut parts = vec![
-        indexed_bridge_test_layer([0.0, -2.0], [20, 30], 33),
-        indexed_bridge_test_layer([2.0, -4.0], [12, 24], 16),
-        indexed_bridge_test_layer([8.0, 3.0], [3, 25], 33),
-    ];
-    parts[0].hole(0, 8); // uncovered hole at world (0,6)
-    parts[1].hole(1, 9); // turret hole reveals hull at world (3,5)
-    parts[2].hole(1, 13);
-
-    let mut assembled = indexed_bridge_test_layer([0.0, -4.0], [20, 32], 0);
-    for part in &parts {
-        for y in 0..part.source_size[1] {
-            for x in 0..part.source_size[0] {
-                let byte = part.indices[(y * part.source_size[0] + x) as usize];
-                if byte != 0 {
-                    let dest_x = part.instance.position[0] as i32 + x as i32;
-                    let dest_y = part.instance.position[1] as i32 + y as i32 + 4;
-                    assembled.indices[(dest_y * 20 + dest_x) as usize] = byte;
+    for extended in [true, false] {
+        for (dx, dy) in [(2_i32, 1_i32), (-2, -1), (0, 0), (0, 8), (9, 0)] {
+            let mut body = Layer::solid(Shader::SpriteWrite, BLUE, -1.0);
+            body.instance.z_gradient = super::native_z::pack_building_z_gradient(true, extended)
+                | super::native_z::shp_frame_flag(extended);
+            body.instance.zshape_origin = [dx as f32, dy as f32];
+            body.z_bytes.fill(128);
+            body.hole(2, 1);
+            let pixels = gpu.render(&[body]);
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    // Compressed rows keep the original sprite origin. Raw
+                    // frames start with the intersected source rectangle.
+                    let source = if extended {
+                        (x, y)
+                    } else {
+                        (x + dx.max(0) as u32, y + dy.max(0) as u32)
+                    };
+                    let draws = x + dx.unsigned_abs() < SIDE
+                        && y + dy.unsigned_abs() < SIDE
+                        && source != (2, 1);
+                    assert_eq!(
+                        pixels[(y * SIDE + x) as usize],
+                        if draws { BLUE } else { [0, 0, 0, 255] },
+                        "extended={extended}, mask offset ({dx},{dy}), pixel ({x},{y})"
+                    );
                 }
             }
         }
     }
-    let mut upper = assembled.clone();
-    upper.instance.position = [0.0, 0.0];
-    upper.instance.size = [20.0, 12.0];
-    upper.instance.uv_origin = [0.0, 4.0 / 32.0];
-    upper.instance.uv_size = [1.0, 12.0 / 32.0];
-    upper.instance.zshape_origin = [0.0, 12.0];
-    upper.instance.z_adjust = -5.0;
-    upper.instance.z_gradient = ZGradient::Flat as u32;
-    let mut lower = assembled;
-    lower.instance.position = [0.0, 12.0];
-    lower.instance.size = [20.0, 8.0];
-    lower.instance.uv_origin = [0.0, 16.0 / 32.0];
-    lower.instance.uv_size = [1.0, 8.0 / 32.0];
-    lower.instance.zshape_origin = [12.0, 8.0];
-    lower.instance.z_gradient = ZGradient::Vertical as u32;
-    let expected = gpu.render_sized(&[terrain.clone(), upper, lower], size);
-
-    for part in &mut parts {
-        part.instance.z_gradient = pack_voxel_z_gradient(ZGradient::Vertical, true);
-        part.instance.zshape_origin = [-4.0, 32.0];
-        part.instance.draw_state.fx_params[3] = 20.0;
-    }
-    let mut draws = vec![terrain];
-    draws.extend(parts);
-    let actual = gpu.render_sized(&draws, size);
-    assert_eq!(
-        actual, expected,
-        "shared split differs from composite-first two blits"
-    );
-    // Upper row 6 has native ground row 11; lower row 12 has 22. Terrain
-    // lanes straddle these values, so equality must reject, not tie-paint.
-    assert_eq!(actual[6 * 20 + 1], BLUE);
-    assert_eq!(actual[6 * 20 + 2], RED);
-    assert_eq!(actual[6 * 20 + 3], RED);
-    assert_eq!(actual[12 * 20 + 7], GREEN);
-    assert_eq!(actual[12 * 20 + 8], RED);
-    assert_eq!(actual[12 * 20 + 9], RED);
-    assert_eq!(actual[12 * 20 + 17], BLUE, "bottom strip lost full width");
-    assert_eq!(actual[6 * 20], RED, "index zero did not expose terrain");
-    assert!(actual[20 * 20..].iter().all(|pixel| *pixel == RED));
-
-    let mut control = draws.clone();
-    for part in &mut control[1..] {
-        part.instance.z_gradient = ZGradient::Vertical as u32;
-    }
-    assert_ne!(
-        gpu.render_sized(&control, size),
-        actual,
-        "fixture missed absent split"
-    );
-    for part in &mut control[1..] {
-        part.instance.z_gradient = pack_voxel_z_gradient(ZGradient::Vertical, true);
-        part.instance.zshape_origin = [part.instance.position[1], part.instance.size[1]];
-    }
-    assert_ne!(
-        gpu.render_sized(&control, size),
-        actual,
-        "fixture missed per-part boundary"
-    );
-    for part in &mut control[1..] {
-        part.instance.zshape_origin = [-4.0, 32.0];
-        part.instance.draw_state.fx_params[3] = 0.0;
-    }
-    assert_ne!(
-        gpu.render_sized(&control, size),
-        actual,
-        "fixture missed clipped seed/height"
-    );
 }
 
 #[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn bridge_split_height_threshold_and_zoom_keep_original_quad_sampling() {
-    use super::native_z::pack_voxel_z_gradient;
+fn yard_pad_shift_matches_the_production_sprite_shader() {
+    use super::native_z::Z_GRADIENT_YARD_PAD_SHIFT;
 
-    let gpu = Gpu::new();
-    let mut unit = indexed_bridge_test_layer([2.0, 2.0], [20, 16], 33);
-    unit.instance.zshape_origin = [2.0, 16.0];
-    unit.instance.z_gradient = pack_voxel_z_gradient(ZGradient::Moderate, false);
-    let mut terrain = Layer::solid(Shader::Terrain, RED, -10.0);
-    terrain.instance.size = [30.0, 40.0];
-    let ordinary = gpu.render_sized(&[terrain.clone(), unit.clone()], [30, 40]);
-    unit.instance.z_gradient = pack_voxel_z_gradient(ZGradient::Moderate, true);
-    assert_eq!(
-        gpu.render_sized(&[terrain.clone(), unit], [30, 40]),
-        ordinary,
-        "height16 must retain fallback gradient"
-    );
-    let mut seventeen = indexed_bridge_test_layer([2.0, 2.0], [20, 17], 33);
-    seventeen.instance.zshape_origin = [2.0, 17.0];
-    seventeen.instance.z_gradient = pack_voxel_z_gradient(ZGradient::Moderate, false);
-    let ordinary = gpu.render_sized(&[terrain.clone(), seventeen.clone()], [30, 40]);
-    seventeen.instance.z_gradient = pack_voxel_z_gradient(ZGradient::Moderate, true);
-    assert_ne!(
-        gpu.render_sized(&[terrain, seventeen], [30, 40]),
-        ordinary,
-        "height17 must select the two regions"
-    );
-
-    // With clear depth, every opaque texel passes both gradients. Toggling
-    // the split must leave full-quad UV sampling unchanged at non-native
-    // zoom: no new padded/cropped edge at the internal 16-row boundary.
-    let mut tall = indexed_bridge_test_layer([2.0, 2.0], [20, 28], 33);
-    tall.instance.zshape_origin = [2.0, 28.0];
-    for y in 0..28 {
-        for x in 0..20 {
-            tall.indices[(y * 20 + x) as usize] = if (x + y) % 5 == 0 {
-                0
-            } else if y % 2 == 0 {
-                16
-            } else {
-                33
-            };
-        }
-    }
-    let size = [48, 64];
-    for zoom in [0.75, 1.25, 2.0] {
-        tall.instance.z_gradient = pack_voxel_z_gradient(ZGradient::Vertical, false);
-        let ordinary = gpu.render_sized_zoom(&[tall.clone()], size, zoom);
-        tall.instance.z_gradient = pack_voxel_z_gradient(ZGradient::Vertical, true);
-        let split = gpu.render_sized_zoom(&[tall.clone()], size, zoom);
-        let mut mismatches = split
-            .iter()
-            .zip(&ordinary)
-            .enumerate()
-            .filter(|(_, (split, ordinary))| split != ordinary)
-            .map(|(index, (split, ordinary))| {
-                (
-                    index % size[0] as usize,
-                    index / size[0] as usize,
-                    *split,
-                    *ordinary,
-                )
-            });
-        let first = mismatches.next();
-        let count = usize::from(first.is_some()) + mismatches.count();
-        assert_eq!(
-            count, 0,
-            "split changed palette sampling at zoom {zoom}; first (x,y,split,ordinary)={first:?}"
-        );
-    }
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn bridge_direct_shp_unit_uses_whole_body_flat_fudge_even_below_split_height() {
-    // Stock SQD reaches direct SHP 0x73CE0D, not composite 0x73B140.
-    // The caller's a7=-16 adds to FootZ and DrawSHP's -2 wrapper term;
-    // the caller also selects gradient0 for the entire frame, with no h>16
-    // test. Isolate that production-shader transport on an eight-row frame.
-    let gpu = Gpu::new();
-    let mut ordinary = Layer::solid(Shader::SpriteRead, BLUE, -2.0);
-    ordinary.instance.z_gradient = ZGradient::Vertical as u32;
-    let baseline = gpu.render(&[cliff_depth_lanes(), ordinary.clone()]);
-    ordinary.instance.z_adjust -= 16.0;
-    ordinary.instance.z_gradient = ZGradient::Flat as u32;
-    let actual = gpu.render(&[cliff_depth_lanes(), ordinary]);
-    assert_eq!(
-        &actual[3 * SIDE as usize..4 * SIDE as usize],
-        &[RED, RED, BLUE, BLUE, BLUE, BLUE, BLUE, RED]
-    );
-    assert_ne!(
-        actual, baseline,
-        "fixture missed whole-body direct-SHP branch"
-    );
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn unsplit_voxel_body_seeds_from_its_view_clipped_bottom() {
-    use super::native_z::pack_voxel_z_gradient;
-
-    // Bit_Blit clips an unsplit composite's rectangle to the view before it
-    // seeds (0x00437461, 0x004374BB..0x004375A7): a body running 12 rows past
-    // a 20-row view walks Z as if its bottom row were the view's last.
-    let gpu = Gpu::new();
-    let size = [20, 24];
-    let terrain = staggered_depth_lanes();
-
-    let mut cut = indexed_bridge_test_layer([0.0, 4.0], [20, 16], 33);
-    cut.instance.zshape_origin = [4.0, 16.0];
-    cut.instance.z_gradient = ZGradient::Vertical as u32;
-    let expected = gpu.render_sized(&[terrain.clone(), cut], size);
-
-    let mut body = indexed_bridge_test_layer([0.0, 4.0], [20, 28], 33);
-    body.instance.zshape_origin = [4.0, 28.0];
-    body.instance.z_gradient = pack_voxel_z_gradient(ZGradient::Vertical, false);
-    body.instance.draw_state.fx_params[3] = 20.0;
-    let actual = gpu.render_sized(&[terrain.clone(), body.clone()], size);
-    assert_eq!(actual, expected, "unsplit body ignored the view clip");
-
-    body.instance.z_gradient = ZGradient::Vertical as u32;
-    assert_ne!(
-        gpu.render_sized(&[terrain, body], size),
-        actual,
-        "fixture missed the clipped seed"
-    );
-}
-
-/// Bit_Blit clips a raw SHP frame to the view before it seeds either
-/// gradient kind (0x00437461, 0x0043751A, 0x0043754A). The RLE walker seeds
-/// a top-seeded entry from the clipped top (0x00437BAB), entry 2 from the
-/// whole rectangle (0x00437C39).
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn shp_frames_seed_from_their_view_clipped_rows() {
-    use super::native_z::Z_GRADIENT_RAW_FRAME_FLAG;
-
-    // A 20-row view over a 24-row target; the frames start 3 rows above it.
-    let gpu = Gpu::new();
-    let visible = 20 * 20;
-    let render = |top: f32, height: u32, z_gradient: u32| {
-        let mut frame = Layer::solid(Shader::SpriteRead, BLUE, 0.0);
-        frame.instance.position = [0.0, top];
-        frame.instance.size = [20.0, height as f32];
-        frame.instance.z_gradient = z_gradient;
-        frame.instance.draw_state.fx_params[3] = 20.0;
-        frame.source_size = [20, height];
-        frame.rgba = BLUE.repeat((20 * height) as usize);
-        frame.z_bytes = vec![0; (20 * height) as usize];
-        frame.indices = vec![33; (20 * height) as usize];
-        let mut pixels = gpu.render_sized(&[staggered_depth_lanes(), frame], [20, 24]);
-        pixels.truncate(visible);
-        pixels
-    };
-
-    let vertical = ZGradient::Vertical as u32;
-    let raw = render(-3.0, 31, vertical | Z_GRADIENT_RAW_FRAME_FLAG);
-    assert_eq!(raw, render(0.0, 20, vertical), "raw frame seeded unclipped");
-    assert_ne!(
-        render(-3.0, 31, vertical),
-        raw,
-        "RLE entry 2 seeded from the clipped rows"
-    );
-    let moderate = ZGradient::Moderate as u32;
-    assert_eq!(
-        render(-3.0, 23, moderate),
-        render(0.0, 20, moderate),
-        "RLE top-seeded frame seeded above the view"
-    );
-}
-
-#[test]
-#[ignore = "requires installed stock YR assets and a wgpu adapter; run explicitly"]
-fn stock_cliff_decoder_and_terrain_instances_occlude_shp_and_indexed_voxels() {
-    use std::collections::HashSet;
-    use std::path::PathBuf;
-
-    use crate::assets::asset_manager::{AssetManager, MediaArchiveMode};
-    use crate::map::terrain::{TerrainCell, TerrainGrid, TilePlacement};
-    use crate::map::theater::{TileKey, load_theater, load_tile_images};
-
-    let asset_root = std::env::var_os("RA2_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            crate::util::config::GameConfig::load()
-                .expect("stock test requires RA2_DIR or config.toml")
-                .paths
-                .ra2_dir
-        });
-    let mut assets = AssetManager::new(&asset_root, MediaArchiveMode::STOCK_DIGITAL)
-        .expect("load installed YR archive stack");
-    let theater = load_theater(&mut assets, "TEMPERATE").expect("activate stock temperate assets");
-    let tile_id = (0..theater.lookup.len())
-        .find(|index| {
-            theater
-                .lookup
-                .filename(*index as i32)
-                .is_some_and(|name| name.eq_ignore_ascii_case("cliff01.tem"))
-        })
-        .expect("stock theater must resolve cliff01.tem") as u16;
-    let key = TileKey {
-        tile_id,
-        sub_tile: 2,
-        variant: 0,
-    };
-    let mut images = load_tile_images(
-        &assets,
-        &theater.lookup,
-        &theater.iso_palette,
-        &HashSet::from([key]),
-    );
-    let tile = images
-        .remove(&key)
-        .expect("production decoder must load cliff01.tem sub-tile 2");
-    // Retail fixture inspected 2026-09-08: ra2.mix -> isotemp.mix,
-    // CLI entry 0x37FBE2D9, 14456-byte TMP. This case loads through the
-    // runtime theater search, not the tool's catalog-only fallback.
-    assert_eq!(
-        (tile.width, tile.height, tile.offset_x, tile.offset_y),
-        (60, 60, 0, -30)
-    );
-    let samples = [(30u32, 53u32, 6u8), (36, 47, 12), (58, 29, 15)];
-    for (x, y, depth) in samples {
-        let pixel = (y * tile.width + x) as usize;
-        assert_eq!(
-            tile.depth[pixel], depth,
-            "stock cliff depth fixture at ({x},{y}) changed"
-        );
-        assert_eq!(tile.rgba[pixel * 4 + 3], 255, "stock sample must be opaque");
-    }
-    assert_eq!(
-        tile.rgba[3], 0,
-        "stock tile corner must remain a transparent hole"
-    );
-    let placement = TilePlacement {
-        uv_origin: [0.0; 2],
-        uv_size: [1.0; 2],
-        pixel_size: [tile.width as f32, tile.height as f32],
-        draw_offset: [tile.offset_x as f32, tile.offset_y as f32],
-    };
-    let grid = TerrainGrid {
-        cells: vec![TerrainCell {
-            screen_x: 0.0,
-            screen_y: 30.0,
-            tile_id,
-            sub_tile: 2,
-            z: 0,
-            rx: 1,
-            ry: 1,
-            variant: 0,
-            tint: [1.0; 3],
-            radar_left: [0; 3],
-            radar_right: [0; 3],
-        }],
-        world_width: 60.0,
-        world_height: 256.0,
-        origin_x: 0.0,
-        origin_y: -100.0,
-        bridge_middle_tiles: None,
-        deformation_tiles: Vec::new(),
-    };
-    let lookup = |id, sub, variant| {
-        assert_eq!((id, sub, variant), (tile_id, 2, 0));
-        Some(placement)
-    };
-    let mut instances = super::terrain_instances::build_visible_instances(
-        &grid,
-        None,
-        0.0,
-        0.0,
-        60.0,
-        60.0,
-        Some(&lookup),
-        None,
-        Vec::new(),
+    // Check the instance/shader contract even on machines without an adapter.
+    let source = Shader::SpriteWrite.source();
+    let source =
+        format!("{source}\nconst_assert Z_GRADIENT_YARD_PAD_SHIFT == {Z_GRADIENT_YARD_PAD_SHIFT}u;");
+    let module = naga::front::wgsl::parse_str(&source)
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
     )
-    .normal;
-    assert_eq!(instances.len(), 1);
-    let mut cliff = Layer::solid(Shader::Terrain, RED, 0.0);
-    cliff.instance = instances.remove(0);
-    cliff.rgba = tile.rgba;
-    cliff.z_bytes = tile.depth;
-    cliff.source_size = [tile.width, tile.height];
+    .validate(&module)
+    .expect("validate the assembled SHP shader");
+}
 
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn yard_pad_beats_the_cliff_without_covering_its_animation_or_nearer_units() {
     let gpu = Gpu::new();
-    let background = gpu.render_sized(std::slice::from_ref(&cliff), [60; 2]);
-    // A 60-row vertical sprite with base -1, plus the isolated cliff term.
-    // At the three retail sample pixels, expected visibility is respectively
-    // [front, behind, behind], [front, front, behind], [front, front, front].
-    // Expected colors come from the actual terrain readback, preserving its
-    // stock palette rather than substituting a colored depth-only rectangle.
-    for shader in [Shader::SpriteRead, Shader::Voxel] {
-        for (cliff_term, admitted) in [
-            (0.0, [true, true, true]),
-            (10.0, [false, true, true]),
-            (20.0, [false, false, true]),
-        ] {
-            let mut unit = Layer::solid(shader, BLUE, -1.0 + cliff_term);
-            unit.instance.size = [60.0; 2];
-            unit.instance.z_gradient = ZGradient::Vertical as u32;
-            let pixels = gpu.render_sized(&[cliff.clone(), unit], [60; 2]);
-            for ((x, y, _), visible) in samples.into_iter().zip(admitted) {
-                let pixel = (y * 60 + x) as usize;
-                assert_ne!(
-                    background[pixel], BLUE,
-                    "stock color must distinguish unit admission"
-                );
-                let expected = if visible { BLUE } else { background[pixel] };
-                assert_eq!(
-                    pixels[pixel], expected,
-                    "stock cliff {shader:?} +{cliff_term} at ({x},{y})"
-                );
-            }
+    for fixed in [false, true] {
+        let mut yard = Layer::solid(Shader::SpriteWrite, BLUE, -2.0);
+        yard.instance.z_gradient = super::native_z::pack_building_z_gradient(true, true);
+        // The eight-row body starts at -9 relative to the default depth.
+        // Recessed corners lose to a cliff at -6. A raised detail at -13
+        // must keep its depth against an animation at -14.
+        yard.z_bytes.fill(128 - 14);
+        yard.z_bytes[1] = 128 + 4;
+        yard.z_bytes[2] = 128 + 4;
+        let cliff = Layer::solid(Shader::Terrain, RED, -6.0);
+        let mut layers = vec![cliff, yard.clone()];
+        if fixed {
+            // Only the left half of this eight-pixel mask meets the cliff.
+            yard.shader = Shader::SpriteRead;
+            yard.instance.z_gradient |= 1 << (super::native_z::Z_GRADIENT_YARD_PAD_SHIFT + 4);
+            layers.push(yard);
+        }
+        let mut front = Layer::solid(Shader::SpriteRead, GREEN, -14.0);
+        front.hole(0, 0);
+        front.hole(2, 0);
+        front.hole(3, 0);
+        front.hole(4, 0);
+        let mut behind_detail = Layer::solid(Shader::SpriteRead, RED, -11.0);
+        behind_detail.hole(0, 0);
+        behind_detail.hole(4, 0);
+        behind_detail.hole(3, 0);
+        // This unit beats the cliff but would lose to the corrected corner
+        // if the overlay wrote its own depth.
+        let mut unit = Layer::solid(Shader::SpriteRead, GREEN, -8.0);
+        for x in [0, 1, 2, 4] {
+            unit.hole(x, 0);
+        }
+        layers.extend([behind_detail, front, unit]);
+        let pixels = gpu.render(&layers);
+        assert_eq!(pixels[0], if fixed { BLUE } else { RED }, "pad corner");
+        assert_eq!(pixels[1], GREEN, "animation over the body");
+        assert_eq!(pixels[2], BLUE, "raised detail");
+        assert_eq!(pixels[3], GREEN, "unit in front of the corner");
+        assert_eq!(pixels[4], RED, "unaffected side");
+    }
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn a_clipped_roof_uses_the_shorter_depth_seed_and_original_mask_address() {
+    let gpu = Gpu::new();
+    let mut body = Layer::solid(Shader::SpriteWrite, BLUE, -1.0);
+    body.instance.z_gradient = super::native_z::pack_building_z_gradient(true, true);
+    body.instance.zshape_origin = [2.0, 1.0];
+    body.z_bytes.fill(128);
+    body.z_bytes[0] = 129;
+    body.z_bytes[SIDE as usize - 1] = 129;
+    // The overlap is seven rows high. At adjustment -1 the seed is
+    // DEFAULT_Z - 7. Only a positive depth byte beats terrain at that depth.
+    let pixels = gpu.render(&[Layer::solid(Shader::Terrain, RED, -7.0), body]);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            // Column one on row two reads the last byte of the first
+            // mask row. Pixels before the start of the mask stay neutral.
+            let closer = matches!((x, y), (2, 1) | (1, 2));
             assert_eq!(
-                pixels[0], BLUE,
-                "stock cliff hole wrote depth for {shader:?} +{cliff_term}"
+                pixels[(y * SIDE + x) as usize],
+                if closer { BLUE } else { RED },
+                "depth at ({x},{y})"
             );
         }
     }
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn terrain_and_building_depth_hide_only_behind_pixels_and_preserve_holes() {
-    let gpu = Gpu::new();
-    // The terrain depth here represents native ground row 8; flat SHP with
-    // z_adjust=0 is behind it. This fixture is deliberately below the depth
-    // axis clamp and samples interior pixels (no raster-edge ambiguity).
-    let mut terrain = Layer::solid(Shader::Terrain, RED, -16.0);
-    terrain.z_bytes.fill(8);
-    // The far lane represents row 0, allowing the sprite through. This makes
-    // admission depend on the sampled TMP Z byte, not just instance depth.
-    for y in 0..SIDE {
-        terrain.z_bytes[(y * SIDE + 5) as usize] = 16;
-    }
-    terrain.hole(3, 3);
-    let behind = Layer::solid(Shader::SpriteRead, BLUE, 0.0);
-    let pixels = gpu.render(&[terrain, behind]);
-    assert_eq!(
-        pixels[(3 * SIDE + 3) as usize],
-        BLUE,
-        "terrain alpha hole wrote depth"
-    );
-    assert_eq!(
-        pixels[(3 * SIDE + 4) as usize],
-        RED,
-        "behind sprite passed terrain Z"
-    );
-    assert_eq!(
-        pixels[(3 * SIDE + 5) as usize],
-        BLUE,
-        "TMP per-pixel depth byte was ignored"
-    );
-
-    // A nearer read-only sprite may change color, but must not prevent a
-    // later, intermediate-depth sprite from drawing (native unit blitters
-    // 0x494B60/0x497FD0 test existing Z without writing it).
-    let pixels = gpu.render(&[
-        Layer::solid(Shader::Terrain, RED, -8.0),
-        Layer::solid(Shader::SpriteRead, GREEN, -24.0),
-        Layer::solid(Shader::SpriteRead, BLUE, -12.0),
-    ]);
-    assert!(
-        pixels.iter().all(|pixel| *pixel == BLUE),
-        "read-only sprite wrote Z or front sprite was rejected"
-    );
-
-    let mut building = Layer::solid(Shader::SpriteWrite, GREEN, -24.0);
-    building.hole(3, 3);
-    let pixels = gpu.render(&[
-        Layer::solid(Shader::Terrain, RED, -8.0),
-        building,
-        Layer::solid(Shader::SpriteRead, BLUE, -12.0),
-    ]);
-    assert_eq!(
-        pixels[(3 * SIDE + 3) as usize],
-        BLUE,
-        "building alpha hole wrote depth"
-    );
-    assert_eq!(
-        pixels[(3 * SIDE + 4) as usize],
-        GREEN,
-        "building did not write Z"
-    );
-
-    // Equality differs between TMP and SHP: terrain can replace equal Z,
-    // while a sprite at the same native row must fail the strict test.
-    let pixels = gpu.render(&[
-        Layer::solid(Shader::Terrain, RED, -8.0),
-        Layer::solid(Shader::Terrain, GREEN, -8.0),
-        Layer::solid(Shader::SpriteRead, BLUE, -5.0),
-    ]);
-    assert_eq!(
-        pixels[(3 * SIDE + 3) as usize],
-        GREEN,
-        "equal sprite depth must fail after equal terrain depth passes"
-    );
-}
-
-/// The Z leaves compare the signed candidate (0x00497FD0, 0x00494B60): one
-/// above 65535 never draws, even over empty Z, and a negative one always
-/// does, whatever its low 16 bits.
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn sprite_candidates_outside_the_stored_word_compare_signed() {
-    let gpu = Gpu::new();
-    // Flat rows at seed 32768: z = 32768 + z_adjust - row.
-    let pixels = gpu.render(&[Layer::solid(Shader::SpriteRead, BLUE, 40_000.0)]);
-    assert!(
-        pixels.iter().all(|pixel| *pixel == [0, 0, 0, 255]),
-        "a candidate above 65535 drew through its low 16 bits"
-    );
-    let pixels = gpu.render(&[
-        Layer::solid(Shader::SpriteWrite, RED, -32_668.0),
-        Layer::solid(Shader::SpriteRead, BLUE, -32_800.0),
-    ]);
-    assert!(
-        pixels.iter().all(|pixel| *pixel == BLUE),
-        "a negative candidate was refused over stored Z near 100"
-    );
 }
 
 #[test]
@@ -1285,166 +766,6 @@ fn shaped_sprites_use_original_gradient_seed() {
 
 #[test]
 #[ignore = "requires a wgpu adapter; run explicitly"]
-fn building_zshape_uses_constant_raw_seed_and_signed_shape_bytes() {
-    let gpu = Gpu::new();
-    // CC_Draw_Shape 0x437C39..0x437C72 / 0x437E67..0x437EA7:
-    // BUILDNGZ takes the raw seed DEFAULT_Z-height-screen_top+1+z_adjust,
-    // then subtracts the signed shape byte. It does not walk the gradient.
-    // Eight rows at top 0/height 8/z_adjust 0 have a constant ground row 7.
-    let mut building = Layer::solid(Shader::SpriteWrite, BLUE, 0.0);
-    building.instance.z_gradient = ZGradient::Vertical as u32 | Z_GRADIENT_ZSHAPE_FLAG;
-    building.z_bytes.fill(128);
-    for y in 0..SIDE {
-        building.z_bytes[(y * SIDE + 1) as usize] = 129;
-        building.z_bytes[(y * SIDE + 6) as usize] = 127;
-    }
-    let pixels = gpu.render(&[Layer::solid(Shader::Terrain, RED, -7.0), building]);
-    for y in 0..SIDE {
-        assert_eq!(
-            pixels[(y * SIDE + 1) as usize],
-            BLUE,
-            "+1 zshape lane must be nearer at every row {y}"
-        );
-        assert_eq!(
-            pixels[(y * SIDE + 3) as usize],
-            RED,
-            "neutral zshape lane must fail equality at every row {y}"
-        );
-        assert_eq!(
-            pixels[(y * SIDE + 6) as usize],
-            RED,
-            "-1 zshape lane must be farther at every row {y}"
-        );
-    }
-}
-
-/// The RLE ZReadWrite leaf (0x004990E0) skips the columns left of the view a
-/// token at a time (0x00499141..0x00499154). A skip ending inside a
-/// transparent run moves dest, Z and A on to the run's end
-/// (0x0049915D..0x0049918F) but not the z-shape pointer, which drawn pixels
-/// and later runs advance (0x00499234, 0x004991C7): the rest of the row reads
-/// its shape that many columns back, by the skip table's byte for the row.
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn building_zshape_trails_a_left_edge_skip_that_ends_inside_a_run() {
-    let gpu = Gpu::new();
-    // `width` source columns, `clear` of them transparent from column 0, the
-    // view's left edge `skip` columns in, and the +1 shape lane at `lane`.
-    // A 1-row body's raw seed equals the flat terrain's Z, so only the +1
-    // lane draws.
-    let render = |width: u32, clear: u32, skip: u32, lane: std::ops::Range<u32>| {
-        let mut terrain = Layer::solid(Shader::Terrain, RED, 0.0);
-        terrain.source_size = [width, 1];
-        terrain.instance.size = [width as f32, 1.0];
-        terrain.rgba = RED.repeat(width as usize);
-        terrain.z_bytes = vec![0; width as usize];
-        let mut building = Layer::solid(Shader::SpriteWrite, BLUE, 0.0);
-        building.instance.position = [-(skip as f32), 0.0];
-        building.instance.size = [width as f32, 1.0];
-        building.instance.zshape_origin = building.instance.position;
-        building.instance.z_gradient = ZGradient::Vertical as u32 | Z_GRADIENT_ZSHAPE_FLAG;
-        building.source_size = [width, 1];
-        building.rgba = BLUE.repeat(width as usize);
-        building.indices = vec![33; width as usize];
-        building.z_bytes = vec![128; width as usize];
-        for x in 0..clear {
-            building.hole(x, 0);
-        }
-        // Slot 1 of the skip table holds the row's overshoot.
-        building.skip_rows = vec![zshape_skip_overshoot(&building.indices, skip as usize)];
-        building.instance.draw_state.fx_params[3] = 1.0;
-        for x in lane {
-            building.z_bytes[x as usize] = 129;
-        }
-        let pixels = gpu.render_sized(&[terrain, building], [width, 1]);
-        // The source columns that drew.
-        (0..width)
-            .filter(|&column| pixels[column as usize] == BLUE)
-            .map(|column| column + skip)
-            .collect::<Vec<_>>()
-    };
-
-    // A 4-column run cut 2 in: source columns 4 and 5 take shape 2 and 3.
-    assert_eq!(render(8, 4, 2, 2..4), [4, 5]);
-    // A 300-column run encodes as 255 + 45: the skip ends 245 short of the
-    // first token's end, so source column 300 takes shape column 55.
-    assert_eq!(render(320, 300, 10, 55..57), [300, 301]);
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn second_shape_clips_color_and_depth_and_seeds_from_intersected_bottom() {
-    let gpu = Gpu::new();
-    // A shape at (2,-2) intersects the 8x8 stored body at x=2..7, y=0..5.
-    // These are synthetic regression fixtures for the binary-derived shape
-    // intersection contract, not native-executed parity goldens.
-    let clipped = |extended: bool| {
-        let mut body = Layer::solid(Shader::SpriteWrite, BLUE, 0.0);
-        body.instance.zshape_origin = [2.0, -2.0];
-        body.instance.z_gradient = ZGradient::Vertical as u32
-            | Z_GRADIENT_ZSHAPE_CLIP_FLAG
-            | if extended { Z_GRADIENT_ZSHAPE_FLAG } else { 0 };
-        body.z_bytes.fill(128);
-        body
-    };
-
-    // The intersected bottom is row 6, giving extended raw-seed ground row 5.
-    // At equality only the signed +1 lane (shape x=1 -> world x=3) can pass.
-    let mut body = clipped(true);
-    for y in 0..SIDE {
-        body.z_bytes[(y * SIDE + 1) as usize] = 129;
-    }
-    let pixels = gpu.render(&[Layer::solid(Shader::Terrain, RED, -5.0), body]);
-    for y in 0..SIDE {
-        for x in 0..SIDE {
-            let expected = if x == 3 && y < 6 { BLUE } else { RED };
-            assert_eq!(
-                pixels[(y * SIDE + x) as usize],
-                expected,
-                "extended shape intersection/seed at ({x},{y})"
-            );
-        }
-    }
-
-    // Raw SHP uses the ordinary vertical gradient after intersection. For
-    // the six-row rect, the first three rows have ground row 6, the next
-    // three row 5. Shape bytes must not be subtracted on this dispatch.
-    let mut raw = clipped(false);
-    raw.z_bytes.fill(255);
-    let pixels = gpu.render(&[Layer::solid(Shader::Terrain, RED, -5.0), raw]);
-    for y in 0..SIDE {
-        for x in 0..SIDE {
-            let expected = if x >= 2 && y < 3 { BLUE } else { RED };
-            assert_eq!(
-                pixels[(y * SIDE + x) as usize],
-                expected,
-                "raw frame must clip, keep ordinary gradient, and ignore shape byte at ({x},{y})"
-            );
-        }
-    }
-
-    // Probe depth separately: an intermediate-depth terrain draw replaces
-    // the background outside the shape, but cannot replace its opaque body.
-    // A discarded color fragment must not leave an invisible depth blocker.
-    let pixels = gpu.render(&[
-        Layer::solid(Shader::Terrain, RED, 0.0),
-        clipped(true),
-        Layer::solid(Shader::Terrain, GREEN, -4.0),
-    ]);
-    for y in 0..SIDE {
-        for x in 0..SIDE {
-            let expected = if x >= 2 && y < 6 { BLUE } else { GREEN };
-            assert_eq!(
-                pixels[(y * SIDE + x) as usize],
-                expected,
-                "shape-outside fragment wrote depth at ({x},{y})"
-            );
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
 fn depth_sprite_preserves_batch_tint_and_opacity() {
     let gpu = Gpu::new();
     let mut ordinary = Layer::solid(Shader::Batch, [120, 160, 200, 255], -8.0);
@@ -1474,6 +795,52 @@ fn depth_sprite_preserves_batch_tint_and_opacity() {
         baseline
             .iter()
             .all(|pixel| pixel[0] > 10 && pixel[1] > 10 && pixel[2] > 10)
+    );
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter; run explicitly"]
+fn composite_rect_flag_uses_zshape_origin_without_view_clip() {
+    use super::native_z::{
+        DEFAULT_Z, Z_GRADIENT_COMPOSITE_RECT_FLAG, pack_voxel_z_gradient, pack_z_gradient,
+        sprite_row_z,
+    };
+
+    let gpu = Gpu::new();
+    let probe_y = 6u32;
+    let probe_index = (probe_y * SIDE + 4) as usize;
+    let z_composite = sprite_row_z(ZGradient::Vertical, 2, 20, 0, probe_y as i32 - 2);
+    let z_padded = sprite_row_z(ZGradient::Vertical, 0, SIDE as i32, 0, probe_y as i32);
+    assert!(z_composite + 1 < z_padded);
+    let background = Layer::solid(Shader::Terrain, RED, (z_composite + 1 - DEFAULT_Z) as f32);
+
+    let render_with_gradient = |z_gradient: u32| {
+        let mut sprite = Layer::solid(Shader::SpriteRead, BLUE, 0.0);
+        sprite.instance.z_gradient = z_gradient;
+        sprite.instance.zshape_origin = [2.0, 20.0];
+        sprite.instance.draw_state = DrawState {
+            fx_params: [1.0, 0.0, 1.0, 5.0],
+            ..Default::default()
+        };
+        gpu.render(&[background.clone(), sprite])[probe_index]
+    };
+
+    // Unclipped composite rect seeds from zshape_origin and ignores view height 5.
+    assert_eq!(
+        render_with_gradient(
+            pack_z_gradient(ZGradient::Vertical, false) | Z_GRADIENT_COMPOSITE_RECT_FLAG
+        ),
+        BLUE
+    );
+    // Without the composite rect flag, zsprite_shader falls back to the padded quad.
+    assert_eq!(
+        render_with_gradient(pack_z_gradient(ZGradient::Vertical, false)),
+        RED
+    );
+    // With the view-clip flag, fragments at y = 6 are clipped by view height 5.
+    assert_eq!(
+        render_with_gradient(pack_voxel_z_gradient(ZGradient::Vertical, false)),
+        RED
     );
 }
 
@@ -1719,9 +1086,898 @@ fn indexed_shp_pages_draw_the_pixels_their_rgba_pages_drew() {
     }
 }
 
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn indexed_shp_zoom_out_filters_in_linear_light_without_bleed() {
+    // Indexed SHP sprites (buildings, animations, infantry) must stay pixel-exact
+    // at 100% zoom, average in linear light below 100% (50%, 25%, and 12.5% with
+    // the rotated 4x4 grid avoiding stripe/checkerboard parity lock), preserve
+    // crisp index-0 cutouts, and never bleed across a 0-padding slot boundary.
+    let gpu = Gpu::new();
+    const ATLAS_W: u32 = 64;
+    const ATLAS_H: u32 = 32;
+    const SLOT_W: u32 = 32;
+    const SLOT_H: u32 = 32;
+    const CUTOUT_ROWS: u32 = 4;
+
+    // Row 1 (decoy): solid green; Row 2 (active): index 1 = black, 2 = white, 3 = magenta.
+    let mut rows = vec![0u8; 2 * 256 * 4];
+    for i in 0..256 {
+        let base = i * 4;
+        rows[base..base + 4].copy_from_slice(&[0, 255, 0, 255]);
+    }
+    let row2 = 256 * 4;
+    rows[row2 + 4..row2 + 8].copy_from_slice(&[0, 0, 0, 255]);
+    rows[row2 + 8..row2 + 12].copy_from_slice(&[255, 255, 255, 255]);
+    rows[row2 + 12..row2 + 16].copy_from_slice(&[255, 0, 255, 255]);
+
+    for (pattern_name, is_stripes) in [("checkerboard", false), ("vertical_stripes", true)] {
+        let mut indices = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
+        for y in 0..ATLAS_H {
+            for x in 0..ATLAS_W {
+                let idx = (y * ATLAS_W + x) as usize;
+                if x < SLOT_W {
+                    if y < CUTOUT_ROWS {
+                        indices[idx] = 0;
+                    } else if is_stripes {
+                        indices[idx] = if x % 2 == 0 { 1 } else { 2 };
+                    } else {
+                        indices[idx] = if (x + y) % 2 == 0 { 1 } else { 2 };
+                    }
+                } else {
+                    // Adjacent sprite packed with 0-pixel padding: bright magenta.
+                    indices[idx] = 3;
+                }
+            }
+        }
+
+        let make_layer = |shader: Shader| {
+            let mut layer = Layer::solid(shader, RED, 0.0);
+            layer.indices = indices.clone();
+            layer.source_size = [ATLAS_W, ATLAS_H];
+            layer.z_bytes = vec![0; (ATLAS_W * ATLAS_H) as usize];
+            layer.palette_rows = Some(rows.clone());
+            layer.instance.source_palette = 2;
+            layer.instance.uv_origin = [0.0, 0.0];
+            layer.instance.uv_size = [SLOT_W as f32 / ATLAS_W as f32, 1.0];
+            layer.instance.size = [SLOT_W as f32, SLOT_H as f32];
+            layer
+        };
+
+        let mut backdrop = Layer::solid(Shader::Batch, BLUE, 0.0);
+        backdrop.instance.size = [SLOT_W as f32, SLOT_H as f32];
+
+        for shader in [Shader::Batch, Shader::SpriteRead, Shader::SpriteWrite] {
+            // 100% zoom: exact cutout (revealing blue backdrop) and exact 0/255 pattern.
+            let exact = gpu.render_sized_zoom(
+                &[backdrop.clone(), make_layer(shader)],
+                [SLOT_W, SLOT_H],
+                1.0,
+            );
+            for y in 0..SLOT_H {
+                for x in 0..SLOT_W {
+                    let px = exact[(y * SLOT_W + x) as usize];
+                    if y < CUTOUT_ROWS {
+                        assert_eq!(px, BLUE, "{pattern_name} {shader:?} 100% cutout ({x},{y})");
+                    } else {
+                        let expect = if is_stripes {
+                            if x % 2 == 0 { 0 } else { 255 }
+                        } else if (x + y) % 2 == 0 {
+                            0
+                        } else {
+                            255
+                        };
+                        assert_eq!(
+                            px,
+                            [expect, expect, expect, 255],
+                            "{pattern_name} {shader:?} 100% pixel ({x},{y})"
+                        );
+                    }
+                }
+            }
+
+            // 50%, 25%, and 12.5% zoom: smooth linear-light average (~188),
+            // crisp cutout at y=0 (at 50%/25%), and zero magenta bleed on the right edge.
+            for (zoom, out_size, check_cutout_y0) in [
+                (0.5_f32, [SLOT_W / 2, SLOT_H / 2], true),
+                (0.25_f32, [SLOT_W / 4, SLOT_H / 4], true),
+                (0.125_f32, [SLOT_W / 8, SLOT_H / 8], false),
+            ] {
+                let drawn = gpu.render_sized_zoom(
+                    &[backdrop.clone(), make_layer(shader)],
+                    out_size,
+                    zoom,
+                );
+                if check_cutout_y0 {
+                    for x in 0..out_size[0] {
+                        assert_eq!(
+                            drawn[x as usize], BLUE,
+                            "{pattern_name} {shader:?} zoom {zoom} cutout row ({x},0)"
+                        );
+                    }
+                }
+                let start_y = ((CUTOUT_ROWS as f32 * zoom).ceil() as u32).max(1);
+                for y in start_y..out_size[1] {
+                    for x in 0..out_size[0] {
+                        let px = drawn[(y * out_size[0] + x) as usize];
+                        assert_eq!(
+                            px[3], 255,
+                            "{pattern_name} {shader:?} zoom {zoom} solid ({x},{y})"
+                        );
+                        // Linear-light 50/50 mix of 0 and 255 is srgb_encode(0.5) ≈ 188.
+                        assert!(
+                            (183..=193).contains(&px[0])
+                                && (183..=193).contains(&px[1])
+                                && (183..=193).contains(&px[2]),
+                            "{pattern_name} {shader:?} zoom {zoom} expected linear-light ~188 at ({x},{y}), got {px:?}"
+                        );
+                        // Neutral grey proves zero magenta bleed from adjacent slot
+                        // and zero green bleed from decoy palette row 1.
+                        assert!(
+                            px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1,
+                            "{pattern_name} {shader:?} zoom {zoom} bleed detected at ({x},{y}): {px:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Non-dyadic odd dimensions (37x29), horizontally flipped uv_size (< 0),
+    // and fractional zooms (0.75, 1/2.3) stay smooth, neutral, and bleed-free.
+    const ODD_W: u32 = 37;
+    const ODD_H: u32 = 29;
+    let mut odd_indices = vec![3u8; (ATLAS_W * ATLAS_H) as usize];
+    for y in 0..ODD_H {
+        for x in 0..ODD_W {
+            odd_indices[(y * ATLAS_W + x) as usize] = if (x + y) % 2 == 0 { 1 } else { 2 };
+        }
+    }
+    let mut odd_layer = Layer::solid(Shader::SpriteWrite, RED, 0.0);
+    odd_layer.indices = odd_indices;
+    odd_layer.source_size = [ATLAS_W, ATLAS_H];
+    odd_layer.z_bytes = vec![0; (ATLAS_W * ATLAS_H) as usize];
+    odd_layer.palette_rows = Some(rows);
+    odd_layer.instance.source_palette = 2;
+    odd_layer.instance.uv_origin = [ODD_W as f32 / ATLAS_W as f32, 0.0];
+    odd_layer.instance.uv_size = [-(ODD_W as f32) / ATLAS_W as f32, ODD_H as f32 / ATLAS_H as f32];
+    odd_layer.instance.size = [ODD_W as f32, ODD_H as f32];
+
+    for (zoom, out_size) in [
+        (0.75_f32, [28u32, 22]),
+        (0.5_f32, [19u32, 15]),
+        (1.0_f32 / 2.3, [16u32, 13]),
+    ] {
+        let drawn = gpu.render_sized_zoom(&[odd_layer.clone()], out_size, zoom);
+        // Check interior pixels away from clipped outer half-pixel edges.
+        for y in 1..out_size[1] - 1 {
+            for x in 1..out_size[0] - 1 {
+                let px = drawn[(y * out_size[0] + x) as usize];
+                assert!(
+                    px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1,
+                    "odd flipped zoom {zoom} bleed at ({x},{y}): {px:?}"
+                );
+                // Smoothly filtered away from pure 0/255 aliasing.
+                assert!(
+                    (120..=230).contains(&px[0]),
+                    "odd flipped zoom {zoom} expected filtered grey at ({x},{y}), got {px:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn voxel_zoom_out_filters_in_linear_light_with_house_ramps_and_no_bleed() {
+    // Voxel units (`sprite_voxel_shader.wgsl`) must stay pixel-exact at >=100%
+    // zoom (and inside zoom slack), filter smoothly in linear light below 100%
+    // (50%, 25%, 12.5%) for both palette indices and house-color ramps without
+    // bleeding across 0-padding slot boundaries, and keep shadows and sinking
+    // waterline clips intact.
+    let gpu = Gpu::new();
+    const ATLAS_W: u32 = 64;
+    const ATLAS_H: u32 = 32;
+    const SLOT_X: u32 = 16;
+    const SLOT_W: u32 = 32;
+    const SLOT_H: u32 = 32;
+    const CUTOUT_ROWS: u32 = 4;
+    const BLACK_IDX: u8 = 33;
+    const WHITE_IDX: u8 = 34;
+    const MAGENTA_IDX: u8 = 35;
+    const HOUSE_IDX: u8 = 16;
+
+    let mut palette = vec![0u8; 256 * 4];
+    palette[usize::from(BLACK_IDX) * 4..usize::from(BLACK_IDX) * 4 + 4]
+        .copy_from_slice(&[0, 0, 0, 255]);
+    palette[usize::from(WHITE_IDX) * 4..usize::from(WHITE_IDX) * 4 + 4]
+        .copy_from_slice(&[255, 255, 255, 255]);
+    palette[usize::from(MAGENTA_IDX) * 4..usize::from(MAGENTA_IDX) * 4 + 4]
+        .copy_from_slice(&[255, 0, 255, 255]);
+
+    let mut backdrop = Layer::solid(Shader::Batch, BLUE, 0.0);
+    backdrop.instance.size = [SLOT_W as f32, SLOT_H as f32];
+
+    for (pattern_name, is_stripes) in [("checkerboard", false), ("vertical_stripes", true)] {
+        let mut indices = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
+        for y in 0..ATLAS_H {
+            for x in 0..ATLAS_W {
+                let idx = (y * ATLAS_W + x) as usize;
+                if (SLOT_X..SLOT_X + SLOT_W).contains(&x) {
+                    let lx = x - SLOT_X;
+                    if y < CUTOUT_ROWS {
+                        indices[idx] = 0;
+                    } else if is_stripes {
+                        indices[idx] = if lx % 2 == 0 { BLACK_IDX } else { WHITE_IDX };
+                    } else {
+                        indices[idx] = if (lx + y) % 2 == 0 {
+                            BLACK_IDX
+                        } else {
+                            WHITE_IDX
+                        };
+                    }
+                } else {
+                    // Adjacent voxel poses packed with 0-pixel padding on BOTH sides: bright magenta.
+                    indices[idx] = MAGENTA_IDX;
+                }
+            }
+        }
+
+        let mut voxel = Layer::solid(Shader::Voxel, RED, 0.0);
+        voxel.indices = indices;
+        voxel.z_bytes = vec![0; (ATLAS_W * ATLAS_H) as usize];
+        voxel.source_size = [ATLAS_W, ATLAS_H];
+        voxel.palette_override = Some(palette.clone());
+        voxel.instance.uv_origin = [SLOT_X as f32 / ATLAS_W as f32, 0.0];
+        voxel.instance.uv_size = [SLOT_W as f32 / ATLAS_W as f32, 1.0];
+        voxel.instance.size = [SLOT_W as f32, SLOT_H as f32];
+
+        // 1. 100% zoom and slack stay pixel-exact with crisp cutout.
+        for zoom in [1.0_f32, 1.0 - 5e-5] {
+            let exact = gpu.render_sized_zoom(
+                &[backdrop.clone(), voxel.clone()],
+                [SLOT_W, SLOT_H],
+                zoom,
+            );
+            for y in 0..SLOT_H {
+                for x in 0..SLOT_W {
+                    let px = exact[(y * SLOT_W + x) as usize];
+                    if y < CUTOUT_ROWS {
+                        assert_eq!(px, BLUE, "{pattern_name} zoom {zoom} cutout ({x},{y})");
+                    } else {
+                        let expect = if is_stripes {
+                            if x % 2 == 0 { 0 } else { 255 }
+                        } else if (x + y) % 2 == 0 {
+                            0
+                        } else {
+                            255
+                        };
+                        assert_eq!(
+                            px,
+                            [expect, expect, expect, 255],
+                            "{pattern_name} zoom {zoom} pixel ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. 200% zoom stays pixel-exact 2x2 blocks.
+        let zoom2 = gpu.render_sized_zoom(
+            &[backdrop.clone(), voxel.clone()],
+            [SLOT_W * 2, SLOT_H * 2],
+            2.0,
+        );
+        let row = (CUTOUT_ROWS * 2) as usize;
+        let p0 = zoom2[row * (SLOT_W * 2) as usize];
+        let p1 = zoom2[row * (SLOT_W * 2) as usize + 1];
+        let p2 = zoom2[row * (SLOT_W * 2) as usize + 2];
+        assert_eq!(p0, [0, 0, 0, 255]);
+        assert_eq!(p1, [0, 0, 0, 255]);
+        assert_eq!(p2, [255, 255, 255, 255]);
+
+        // 3. 50%, 25%, and 12.5% zoom: smooth linear-light average (~188),
+        // crisp cutout, and zero magenta bleed across BOTH left and right slot
+        // boundaries (including a shifted quad whose right edge crosses SLOT_X + SLOT_W).
+        let mut shifted_voxel = voxel.clone();
+        shifted_voxel.instance.position = [1.0, 0.0];
+        for (zoom, out_size, check_cutout_y0) in [
+            (0.5_f32, [SLOT_W / 2, SLOT_H / 2], true),
+            (0.25_f32, [SLOT_W / 4, SLOT_H / 4], true),
+            (0.125_f32, [SLOT_W / 8, SLOT_H / 8], false),
+        ] {
+            let drawn =
+                gpu.render_sized_zoom(&[backdrop.clone(), voxel.clone()], out_size, zoom);
+            if check_cutout_y0 {
+                for x in 0..out_size[0] {
+                    assert_eq!(
+                        drawn[x as usize], BLUE,
+                        "{pattern_name} zoom {zoom} cutout ({x},0)"
+                    );
+                }
+            }
+            let start_y = ((CUTOUT_ROWS as f32 * zoom).ceil() as u32).max(1);
+            for y in start_y..out_size[1] {
+                for x in 0..out_size[0] {
+                    let px = drawn[(y * out_size[0] + x) as usize];
+                    assert!(
+                        (183..=193).contains(&px[0])
+                            && (183..=193).contains(&px[1])
+                            && (183..=193).contains(&px[2]),
+                        "{pattern_name} zoom {zoom} expected linear-light ~188 at ({x},{y}), got {px:?}"
+                    );
+                    assert!(
+                        px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1,
+                        "{pattern_name} zoom {zoom} bleed at ({x},{y}): {px:?}"
+                    );
+                }
+            }
+
+            // Shifted right-boundary straddle check: every drawn pixel stays neutral.
+            let shifted_out =
+                gpu.render_sized_zoom(&[shifted_voxel.clone()], [out_size[0] + 1, out_size[1]], zoom);
+            for y in start_y..out_size[1] {
+                for x in 0..=out_size[0] {
+                    let px = shifted_out[(y * (out_size[0] + 1) + x) as usize];
+                    if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                        assert!(
+                            px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1,
+                            "{pattern_name} shifted zoom {zoom} right-edge bleed at ({x},{y}): {px:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. House-color ramp mixing (index 16 on remap_row 1 = GREEN, decoy row 0 = RED)
+    // alternating with black hull (index 33): blends in linear light to [0, ~188, 0]
+    // across 3x3 (50%), 5x5 (25%), and 4x4 rotated grid (12.5%) branches.
+    let mut house_indices = vec![0u8; (SLOT_W * SLOT_H) as usize];
+    for y in 0..SLOT_H {
+        for x in 0..SLOT_W {
+            house_indices[(y * SLOT_W + x) as usize] =
+                if (x + y) % 2 == 0 { BLACK_IDX } else { HOUSE_IDX };
+        }
+    }
+    let mut house_voxel = Layer::solid(Shader::Voxel, [0, 0, 0, 255], 0.0);
+    house_voxel.indices = house_indices;
+    house_voxel.z_bytes = vec![0; (SLOT_W * SLOT_H) as usize];
+    house_voxel.source_size = [SLOT_W, SLOT_H];
+    house_voxel.instance.size = [SLOT_W as f32, SLOT_H as f32];
+    house_voxel.instance.draw_state.remap_row = 1;
+    house_voxel.instance.source_palette = 0;
+
+    for (zoom, out_size) in [
+        (0.5_f32, [SLOT_W / 2, SLOT_H / 2]),
+        (0.25_f32, [SLOT_W / 4, SLOT_H / 4]),
+        (0.125_f32, [SLOT_W / 8, SLOT_H / 8]),
+    ] {
+        let drawn = gpu.render_sized_zoom(&[house_voxel.clone()], out_size, zoom);
+        for y in 0..out_size[1] {
+            for x in 0..out_size[0] {
+                let px = drawn[(y * out_size[0] + x) as usize];
+                assert_eq!(px[0], 0, "house zoom {zoom} leaked decoy red row at ({x},{y}): {px:?}");
+                assert!(
+                    (183..=193).contains(&px[1]),
+                    "house zoom {zoom} expected green ~188 at ({x},{y}), got {px:?}"
+                );
+                assert_eq!(px[2], 0, "house zoom {zoom} blue channel at ({x},{y}): {px:?}");
+            }
+        }
+    }
+
+    // 5. Odd non-dyadic dimensions (37x29), horizontally flipped uv_size (< 0),
+    // and fractional zooms (0.75, 0.5, 1/2.3) stay smooth, neutral, and bleed-free
+    // across EVERY drawn pixel including x=0 and y=out_size[1]-1 (whose unclamped
+    // footprints cross the adjacent magenta border at x=37 and y=29).
+    const ODD_W: u32 = 37;
+    const ODD_H: u32 = 29;
+    let mut odd_indices = vec![MAGENTA_IDX; (ATLAS_W * ATLAS_H) as usize];
+    for y in 0..ODD_H {
+        for x in 0..ODD_W {
+            odd_indices[(y * ATLAS_W + x) as usize] =
+                if (x + y) % 2 == 0 { BLACK_IDX } else { WHITE_IDX };
+        }
+    }
+    let mut odd_voxel = Layer::solid(Shader::Voxel, RED, 0.0);
+    odd_voxel.indices = odd_indices;
+    odd_voxel.z_bytes = vec![0; (ATLAS_W * ATLAS_H) as usize];
+    odd_voxel.source_size = [ATLAS_W, ATLAS_H];
+    odd_voxel.palette_override = Some(palette.clone());
+    odd_voxel.instance.uv_origin = [ODD_W as f32 / ATLAS_W as f32, 0.0];
+    odd_voxel.instance.uv_size = [
+        -(ODD_W as f32) / ATLAS_W as f32,
+        ODD_H as f32 / ATLAS_H as f32,
+    ];
+    odd_voxel.instance.size = [ODD_W as f32, ODD_H as f32];
+
+    for (zoom, out_size) in [
+        (0.75_f32, [28u32, 22]),
+        (0.5_f32, [19u32, 15]),
+        (1.0_f32 / 2.3, [16u32, 13]),
+    ] {
+        let drawn = gpu.render_sized_zoom(&[odd_voxel.clone()], out_size, zoom);
+        for y in 0..out_size[1] {
+            for x in 0..out_size[0] {
+                let px = drawn[(y * out_size[0] + x) as usize];
+                assert!(
+                    px[0].abs_diff(px[1]) <= 1 && px[1].abs_diff(px[2]) <= 1,
+                    "odd flipped voxel zoom {zoom} bleed at ({x},{y}): {px:?}"
+                );
+                if (1..out_size[1] - 1).contains(&y) && (1..out_size[0] - 1).contains(&x) {
+                    assert!(
+                        (120..=230).contains(&px[0]),
+                        "odd flipped voxel zoom {zoom} expected filtered grey at ({x},{y}), got {px:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 6. Ground shadow stencil (fx_flags = 64) stays dark stencil over backdrop
+    // and sinking waterline clip (fx_flags = 128) cleanly clips below sinking_row.
+    let mut shadow_voxel = house_voxel.clone();
+    shadow_voxel.instance.draw_state.fx_flags = 64;
+    let shadow_out = gpu.render_sized_zoom(
+        &[backdrop.clone(), shadow_voxel],
+        [SLOT_W / 2, SLOT_H / 2],
+        0.5,
+    );
+    let mid = shadow_out[(8 * (SLOT_W / 2) + 8) as usize];
+    assert_eq!(mid[0], 0);
+    assert_eq!(mid[1], 0);
+    assert!(
+        (115..=140).contains(&mid[2]),
+        "expected shadow-halved blue backdrop (~128), got {mid:?}"
+    );
+
+    let mut sink_voxel = Layer::solid(Shader::Voxel, RED, 0.0);
+    sink_voxel.indices = (0..SLOT_W * SLOT_H)
+        .map(|i| {
+            let x = i % SLOT_W;
+            let y = i / SLOT_W;
+            if (x + y) % 2 == 0 {
+                BLACK_IDX
+            } else {
+                WHITE_IDX
+            }
+        })
+        .collect();
+    sink_voxel.source_size = [SLOT_W, SLOT_H];
+    sink_voxel.z_bytes = vec![0; (SLOT_W * SLOT_H) as usize];
+    sink_voxel.palette_override = Some(palette);
+    sink_voxel.instance.size = [SLOT_W as f32, SLOT_H as f32];
+    sink_voxel.instance.draw_state.fx_flags = 128;
+    sink_voxel.instance.draw_state.sinking_row = 16.0;
+    let sink_out = gpu.render_sized_zoom(
+        &[backdrop, sink_voxel],
+        [SLOT_W / 2, SLOT_H / 2],
+        0.5,
+    );
+    let above = sink_out[(4 * (SLOT_W / 2) + 8) as usize];
+    let below = sink_out[(12 * (SLOT_W / 2) + 8) as usize];
+    assert!(
+        (183..=193).contains(&above[0]) && above[0].abs_diff(above[2]) <= 1,
+        "above waterline expected filtered grey ~188, got {above:?}"
+    );
+    assert_eq!(below, BLUE, "below waterline must discard to backdrop");
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn zoomed_out_continuous_lighting_removes_rgb565_banding_and_preserves_emissives() {
+    use super::palette_light::PaletteLight;
+
+    let gpu = Gpu::new();
+
+    // 1. Smooth 0..255 horizontal ramp through terrain, SHP, and voxel shaders
+    // with native PaletteLight:
+    // - At 100% zoom, RGB565 quantization limits a 256-pixel red ramp to <= 32
+    //   distinct red byte levels.
+    // - At 50% zoom, continuous float lighting removes RGB565 banding (> 100
+    //   distinct red levels across 128 pixels).
+    const RAMP_W: u32 = 256;
+    const RAMP_H: u32 = 4;
+    let mut ramp_rgba = Vec::with_capacity((RAMP_W * RAMP_H * 4) as usize);
+    let mut ramp_indices = Vec::with_capacity((RAMP_W * RAMP_H) as usize);
+    let mut ramp_pal = vec![0u8; 256 * 4];
+    for i in 0..256usize {
+        ramp_pal[i * 4..i * 4 + 4].copy_from_slice(&[i as u8, i as u8, i as u8, 255]);
+    }
+    for _y in 0..RAMP_H {
+        for x in 0..RAMP_W {
+            let v = x as u8;
+            ramp_rgba.extend_from_slice(&[v, v, v, 255]);
+            ramp_indices.push(v.max(1));
+        }
+    }
+    let neutral_light = PaletteLight::new([1000; 3], 53, 1000, false);
+
+    let make_ramp_layer = |shader: Shader| {
+        let mut layer = Layer::solid(shader, RED, 0.0);
+        layer.rgba = ramp_rgba.clone();
+        layer.indices = ramp_indices.clone();
+        layer.z_bytes = vec![0; (RAMP_W * RAMP_H) as usize];
+        layer.source_size = [RAMP_W, RAMP_H];
+        layer.instance.size = [RAMP_W as f32, RAMP_H as f32];
+        layer.instance.palette_light = neutral_light;
+        if matches!(shader, Shader::SpriteWrite) {
+            layer.palette_rows = Some(ramp_pal.clone());
+            layer.instance.source_palette = 1;
+        } else if matches!(shader, Shader::Voxel) {
+            layer.palette_override = Some(ramp_pal.clone());
+        }
+        layer
+    };
+
+    for shader in [Shader::Terrain, Shader::SpriteWrite, Shader::Voxel] {
+        let out_100 = gpu.render_sized_zoom(&[make_ramp_layer(shader)], [RAMP_W, RAMP_H], 1.0);
+        let distinct_100: std::collections::HashSet<u8> =
+            out_100[RAMP_W as usize..2 * RAMP_W as usize]
+                .iter()
+                .map(|p| p[0])
+                .collect();
+        assert!(
+            distinct_100.len() <= 32,
+            "{shader:?} 100% zoom must retain RGB565 quantization (got {} red levels)",
+            distinct_100.len()
+        );
+
+        let out_50 =
+            gpu.render_sized_zoom(&[make_ramp_layer(shader)], [RAMP_W / 2, RAMP_H / 2], 0.5);
+        let distinct_50: std::collections::HashSet<u8> =
+            out_50[0..(RAMP_W / 2) as usize].iter().map(|p| p[0]).collect();
+        assert!(
+            distinct_50.len() >= 100,
+            "{shader:?} 50% zoom must be band-free (got only {} red levels)",
+            distinct_50.len()
+        );
+    }
+
+    // 2. Footprint-aware full-bright (indices 240..=254) preservation on a
+    // night-lit building (SHP) and unit (Voxel): alternating glowing yellow
+    // window (index 244, RGB 255,255,0) and dark brick (index 33, RGB 100,100,100)
+    // under dark blue-tinted night ambient ([300, 300, 450], color_scheme = true).
+    // Without per-tap emissive separation, zoomed-out pixels strobe between
+    // all-bright and all-dark depending on whether the center pixel lands on
+    // index 244 or 33.
+    const SIDE_E: u32 = 32;
+    const BRICK_IDX: u8 = 33;
+    const WINDOW_IDX: u8 = 244;
+    let mut pal = vec![0u8; 256 * 4];
+    pal[usize::from(BRICK_IDX) * 4..usize::from(BRICK_IDX) * 4 + 4]
+        .copy_from_slice(&[100, 100, 100, 255]);
+    pal[usize::from(WINDOW_IDX) * 4..usize::from(WINDOW_IDX) * 4 + 4]
+        .copy_from_slice(&[255, 255, 0, 255]);
+    let mut checker = vec![0u8; (SIDE_E * SIDE_E) as usize];
+    for y in 0..SIDE_E {
+        for x in 0..SIDE_E {
+            checker[(y * SIDE_E + x) as usize] =
+                if (x + y) % 2 == 0 { BRICK_IDX } else { WINDOW_IDX };
+        }
+    }
+
+    let night_scheme = PaletteLight::new([300, 300, 450], 53, 1000, true);
+    let night_plain = PaletteLight::new([300, 300, 450], 53, 1000, false);
+
+    // Expected 50/50 linear mix of full-bright yellow (1,1,0) and night-lit
+    // brick (100/255 * [0.3, 0.3, 0.45]):
+    //   lin_norm = srgb_decode([0.1176, 0.1176, 0.1765]) ≈ [0.013, 0.013, 0.026]
+    //   lin_fb   = [1.0, 1.0, 0.0]
+    //   mix 50%  ≈ [0.506, 0.506, 0.013] -> srgb_encode ≈ [189, 189, 30].
+    for shader in [Shader::SpriteWrite, Shader::Voxel] {
+        let make_emissive = |pl: PaletteLight| {
+            let mut layer = Layer::solid(shader, RED, 0.0);
+            layer.indices = checker.clone();
+            layer.z_bytes = vec![0; (SIDE_E * SIDE_E) as usize];
+            layer.source_size = [SIDE_E, SIDE_E];
+            layer.instance.size = [SIDE_E as f32, SIDE_E as f32];
+            layer.instance.palette_light = pl;
+            if matches!(shader, Shader::SpriteWrite) {
+                layer.palette_rows = Some(pal.clone());
+                layer.instance.source_palette = 1;
+            } else {
+                layer.palette_override = Some(pal.clone());
+            }
+            layer
+        };
+
+        // At 100% zoom, window stays full-bright yellow and brick stays dark night grey.
+        let at_100 = gpu.render_sized_zoom(&[make_emissive(night_scheme)], [SIDE_E, SIDE_E], 1.0);
+        let brick_100 = at_100[0];
+        let win_100 = at_100[1];
+        assert!(brick_100[0] < 45 && brick_100[1] < 45, "{shader:?} 100% brick {brick_100:?}");
+        assert!(win_100[0] >= 248 && win_100[1] >= 248 && win_100[2] == 0, "{shader:?} 100% win {win_100:?}");
+
+        // Below 100% zoom (50%, 25%, 12.5%), every pixel converges steadily to
+        // the exact 50/50 linear mix (~[189, 189, 30]) with zero strobing.
+        for (zoom, out_size) in [
+            (0.5_f32, [SIDE_E / 2, SIDE_E / 2]),
+            (0.25_f32, [SIDE_E / 4, SIDE_E / 4]),
+            (0.125_f32, [SIDE_E / 8, SIDE_E / 8]),
+        ] {
+            let drawn =
+                gpu.render_sized_zoom(&[make_emissive(night_scheme)], out_size, zoom);
+            for y in 0..out_size[1] {
+                for x in 0..out_size[0] {
+                    let px = drawn[(y * out_size[0] + x) as usize];
+                    assert!(
+                        (182..=196).contains(&px[0])
+                            && (182..=196).contains(&px[1])
+                            && (22..=40).contains(&px[2]),
+                        "{shader:?} color_scheme zoom {zoom} expected steady emissive mix ~[189,189,30] at ({x},{y}), got {px:?}"
+                    );
+                }
+            }
+        }
+
+        // Without color_scheme (`false`), index 244 is NOT full-bright: the
+        // night tint dims yellow too (R/G drop well below 100 at 50% zoom).
+        let plain_50 =
+            gpu.render_sized_zoom(&[make_emissive(night_plain)], [SIDE_E / 2, SIDE_E / 2], 0.5);
+        let px = plain_50[(4 * (SIDE_E / 2) + 4) as usize];
+        assert!(
+            px[0] < 75 && px[1] < 75,
+            "{shader:?} non-color_scheme zoom 0.5 must darken index 244, got {px:?}"
+        );
+
+        // Colour-word OR tint (e.g. Iron Curtain/berserk) stays on exact packed path below 100%.
+        let tinted = night_scheme.with_colour_word(0xF800); // full red OR bits
+        let tinted_50 =
+            gpu.render_sized_zoom(&[make_emissive(tinted)], [SIDE_E / 2, SIDE_E / 2], 0.5);
+        let tpx = tinted_50[(4 * (SIDE_E / 2) + 4) as usize];
+        assert!(
+            tpx[0] >= 248,
+            "{shader:?} colour-word OR below 100% must preserve full red, got {tpx:?}"
+        );
+    }
+}
+
+/// Fractional zoom-in (`1.5x`) applies sharp bilinear filtering to indexed SHP
+/// and 1x voxel units with crisp texel interiors, smooth linear-light seams,
+/// zero atlas-slot bleed, and exact `2.0x` nearest parity. Deep zoom-out
+/// (`< 40%`) subtly boosts house-colour indices (`16..=31`) under
+/// `color_scheme = true` without shifting `50%`, `color_scheme = false`, or
+/// solid house-colour patches.
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn fractional_zoom_in_sharp_bilinear_and_deep_zoom_house_color_readability() {
+    use super::atlas_mips::{linear_to_srgb_u8, srgb_decode_channel};
+    use super::palette_light::PaletteLight;
+
+    let gpu = Gpu::new();
+
+    // 1. Fractional 1.5x sharp bilinear on SHP and 1x Voxel inside an interior
+    // atlas slot surrounded by magenta neighbors.
+    const ATLAS_W: u32 = 64;
+    const ATLAS_H: u32 = 32;
+    const SLOT_X: u32 = 16;
+    const SLOT_W: u32 = 32;
+    const SLOT_H: u32 = 32;
+    const DARK_IDX: u8 = 1;
+    const BRIGHT_IDX: u8 = 2;
+    const MAGENTA_IDX: u8 = 3;
+    const STEEL_IDX: u8 = 33;
+    const HOUSE_IDX: u8 = 20;
+    const EMISSIVE_IDX: u8 = 240;
+
+    let mut pal = vec![0u8; 256 * 4];
+    pal[usize::from(DARK_IDX) * 4..usize::from(DARK_IDX) * 4 + 4]
+        .copy_from_slice(&[40, 40, 40, 255]);
+    pal[usize::from(BRIGHT_IDX) * 4..usize::from(BRIGHT_IDX) * 4 + 4]
+        .copy_from_slice(&[220, 220, 220, 255]);
+    pal[usize::from(MAGENTA_IDX) * 4..usize::from(MAGENTA_IDX) * 4 + 4]
+        .copy_from_slice(&[255, 0, 255, 255]);
+    pal[usize::from(STEEL_IDX) * 4..usize::from(STEEL_IDX) * 4 + 4]
+        .copy_from_slice(&[40, 40, 40, 255]);
+    pal[usize::from(HOUSE_IDX) * 4..usize::from(HOUSE_IDX) * 4 + 4]
+        .copy_from_slice(&[255, 0, 0, 255]);
+    pal[usize::from(EMISSIVE_IDX) * 4..usize::from(EMISSIVE_IDX) * 4 + 4]
+        .copy_from_slice(&[255, 255, 0, 255]);
+
+    let mut stripe_indices = vec![MAGENTA_IDX; (ATLAS_W * ATLAS_H) as usize];
+    for y in 0..SLOT_H {
+        for x in 0..SLOT_W {
+            stripe_indices[(y * ATLAS_W + SLOT_X + x) as usize] =
+                if x % 2 == 0 { BRIGHT_IDX } else { DARK_IDX };
+        }
+    }
+    let expected_mid = linear_to_srgb_u8(
+        0.5 * (srgb_decode_channel(220.0 / 255.0) + srgb_decode_channel(40.0 / 255.0)),
+    );
+
+    for shader in [Shader::SpriteWrite, Shader::Voxel] {
+        let mut layer = Layer::solid(shader, RED, 0.0);
+        layer.indices = stripe_indices.clone();
+        layer.z_bytes = vec![0; (ATLAS_W * ATLAS_H) as usize];
+        layer.source_size = [ATLAS_W, ATLAS_H];
+        layer.instance.uv_origin = [SLOT_X as f32 / ATLAS_W as f32, 0.0];
+        layer.instance.uv_size = [SLOT_W as f32 / ATLAS_W as f32, 1.0];
+        layer.instance.size = [SLOT_W as f32, SLOT_H as f32];
+        if matches!(shader, Shader::SpriteWrite) {
+            layer.palette_rows = Some(pal.clone());
+            layer.instance.source_palette = 1;
+        } else {
+            layer.palette_override = Some(pal.clone());
+        }
+
+        // At 1.5x zoom (48x48): interiors stay exact (220 / 40), 1px seam blends
+        // to ~164 in linear light, and zero magenta bleeds across slot edges.
+        let out_150 = gpu.render_sized_zoom(&[layer.clone()], [48, 48], 1.5);
+        for px in &out_150 {
+            assert!(
+                px[0].abs_diff(px[1]) <= 2 && px[1].abs_diff(px[2]) <= 2,
+                "{shader:?} 1.5x leaked magenta neighbor: {px:?}"
+            );
+        }
+        let row = 24 * 48;
+        for k in 1..15usize {
+            let p0 = out_150[row + k * 3];
+            let p1 = out_150[row + k * 3 + 1];
+            let p2 = out_150[row + k * 3 + 2];
+            assert!(p0[0].abs_diff(220) <= 2, "{shader:?} 1.5x bright interior {p0:?}");
+            assert!(
+                p1[0].abs_diff(expected_mid) <= 6,
+                "{shader:?} 1.5x seam expected ~{expected_mid}, got {p1:?}"
+            );
+            assert!(p2[0].abs_diff(40) <= 2, "{shader:?} 1.5x dark interior {p2:?}");
+        }
+
+        // At exact integer 2.0x zoom (64x64): bit-exact 2px nearest stripes.
+        let out_200 = gpu.render_sized_zoom(&[layer], [64, 64], 2.0);
+        let row2 = 32 * 64;
+        assert_eq!(out_200[row2 + 4][0], 220);
+        assert_eq!(out_200[row2 + 5][0], 220);
+        assert_eq!(out_200[row2 + 6][0], 40);
+        assert_eq!(out_200[row2 + 7][0], 40);
+    }
+
+    // 2. Fractional 1.5x sharp bilinear across an emissive (`240..=254`) vs
+    // ambient-lit seam under dark night ambient lighting (`color_scheme = true`)
+    // must keep glowing windows full-bright and adjacent walls dark without
+    // cross-class lighting jumps.
+    let mut night_window = vec![DARK_IDX; (SLOT_W * SLOT_H) as usize];
+    for y in 0..SLOT_H {
+        for x in (SLOT_W / 2 - 1)..(SLOT_W / 2 + 1) {
+            night_window[(y * SLOT_W + x) as usize] = EMISSIVE_IDX;
+        }
+    }
+    let night_light = PaletteLight::color_scheme([250, 250, 350], 1000);
+    for shader in [Shader::SpriteWrite, Shader::Voxel] {
+        let mut layer = Layer::solid(shader, RED, 0.0);
+        layer.indices = night_window.clone();
+        layer.z_bytes = vec![0; (SLOT_W * SLOT_H) as usize];
+        layer.source_size = [SLOT_W, SLOT_H];
+        layer.instance.size = [SLOT_W as f32, SLOT_H as f32];
+        layer.instance.palette_light = night_light;
+        if matches!(shader, Shader::SpriteWrite) {
+            layer.palette_rows = Some(pal.clone());
+            layer.instance.source_palette = 1;
+        } else {
+            layer.palette_override = Some(pal.clone());
+            layer.instance.draw_state.remap_row = 1;
+            layer.instance.source_palette = 0;
+        }
+        let out_night = gpu.render_sized_zoom(&[layer], [48, 48], 1.5);
+        let row = 24 * 48;
+        let mut saw_emissive = 0usize;
+        let mut saw_wall = 0usize;
+        for x in 12..36usize {
+            let px = out_night[row + x];
+            let is_pure_emissive = px[0] >= 248 && px[1] >= 248 && px[2] <= 8;
+            let is_dark_wall = px[0] <= 24 && px[1] <= 24 && px[2] <= 32;
+            assert!(
+                is_pure_emissive || is_dark_wall,
+                "{shader:?} 1.5x night emissive seam leaked across lighting classes at x={x}: {px:?}"
+            );
+            if is_pure_emissive {
+                saw_emissive += 1;
+            } else {
+                saw_wall += 1;
+            }
+        }
+        assert!(
+            saw_emissive >= 2 && saw_wall >= 10,
+            "{shader:?} 1.5x night test missed emissive ({saw_emissive}) or wall ({saw_wall}) pixels"
+        );
+    }
+
+    // 3. Deep-zoom subtle house-colour readability boost (`< 40%` zoom) on
+    // `color_scheme = true` SHP and remapped Voxel (`remap_row != 0`) sprites
+    // with alternating steel (33) and house pixels (20); `NO_REMAP` voxels
+    // (`remap_row == 0`) stay unbiased.
+    let mut house_mix = vec![0u8; (SLOT_W * SLOT_H) as usize];
+    for y in 0..SLOT_H {
+        for x in 0..SLOT_W {
+            house_mix[(y * SLOT_W + x) as usize] =
+                if (x + y).is_multiple_of(2) { STEEL_IDX } else { HOUSE_IDX };
+        }
+    }
+    let solid_house = vec![HOUSE_IDX; (SLOT_W * SLOT_H) as usize];
+    let scheme_light = PaletteLight::color_scheme([1000; 3], 1000);
+    let plain_light = PaletteLight::new([1000; 3], 53, 1000, false);
+
+    for shader in [Shader::SpriteWrite, Shader::Voxel] {
+        let make_layer = |indices: Vec<u8>, pl: PaletteLight, remap_row: u32| {
+            let mut layer = Layer::solid(shader, RED, 0.0);
+            layer.indices = indices;
+            layer.z_bytes = vec![0; (SLOT_W * SLOT_H) as usize];
+            layer.source_size = [SLOT_W, SLOT_H];
+            layer.instance.size = [SLOT_W as f32, SLOT_H as f32];
+            layer.instance.palette_light = pl;
+            if matches!(shader, Shader::SpriteWrite) {
+                layer.palette_rows = Some(pal.clone());
+                layer.instance.source_palette = 1;
+            } else {
+                // `palette_override` mirrors indices 16..32 into house_ramp rows 0 and 1.
+                layer.palette_override = Some(pal.clone());
+                layer.instance.draw_state.remap_row = remap_row;
+                layer.instance.source_palette = 0;
+            }
+            layer
+        };
+
+        let at_50 = gpu.render_sized_zoom(
+            &[make_layer(house_mix.clone(), scheme_light, 1)],
+            [SLOT_W / 2, SLOT_H / 2],
+            0.5,
+        )[8 * 16 + 8];
+        let at_25 = gpu.render_sized_zoom(
+            &[make_layer(house_mix.clone(), scheme_light, 1)],
+            [SLOT_W / 4, SLOT_H / 4],
+            0.25,
+        )[4 * 8 + 4];
+        let at_125 = gpu.render_sized_zoom(
+            &[make_layer(house_mix.clone(), scheme_light, 1)],
+            [SLOT_W / 8, SLOT_H / 8],
+            0.125,
+        )[2 * 4 + 2];
+        let plain_125 = gpu.render_sized_zoom(
+            &[make_layer(house_mix.clone(), plain_light, 1)],
+            [SLOT_W / 8, SLOT_H / 8],
+            0.125,
+        )[2 * 4 + 2];
+        let solid_125 = gpu.render_sized_zoom(
+            &[make_layer(solid_house.clone(), scheme_light, 1)],
+            [SLOT_W / 8, SLOT_H / 8],
+            0.125,
+        )[2 * 4 + 2];
+
+        assert!(
+            at_25[0] > at_50[0] + 4 && at_125[0] >= at_25[0],
+            "{shader:?} expected deep-zoom house red boost: 50%={at_50:?}, 25%={at_25:?}, 12.5%={at_125:?}"
+        );
+        assert!(
+            at_125[0] > plain_125[0] + 5,
+            "{shader:?} non-color_scheme should stay unbiased: scheme={at_125:?}, plain={plain_125:?}"
+        );
+        assert!(
+            solid_125[0] >= 250 && solid_125[1] <= 2 && solid_125[2] <= 2,
+            "{shader:?} solid house patch must stay exact pure red: {solid_125:?}"
+        );
+        if matches!(shader, Shader::Voxel) {
+            let no_remap_50 = gpu.render_sized_zoom(
+                &[make_layer(house_mix.clone(), scheme_light, 0)],
+                [SLOT_W / 2, SLOT_H / 2],
+                0.5,
+            )[8 * 16 + 8];
+            let no_remap_125 = gpu.render_sized_zoom(
+                &[make_layer(house_mix.clone(), scheme_light, 0)],
+                [SLOT_W / 8, SLOT_H / 8],
+                0.125,
+            )[2 * 4 + 2];
+            assert!(
+                no_remap_125[0].abs_diff(no_remap_50[0]) <= 3,
+                "NO_REMAP (remap_row=0) voxel should stay unbiased at 12.5%: 50%={no_remap_50:?}, 12.5%={no_remap_125:?}"
+            );
+        }
+    }
+}
+
 /// Offscreen consumer seam for app-layer tests of production lighting inputs.
 /// Uses the ordinary terrain WGSL and real TMP pixels; no CPU color substitute.
-pub(crate) fn render_terrain_lighting_probe(
+pub fn render_terrain_lighting_probe(
     tile: &crate::map::theater::TileImage,
     instance: SpriteInstance,
 ) -> Vec<[u8; 4]> {
@@ -1735,84 +1991,104 @@ pub(crate) fn render_terrain_lighting_probe(
         skip_rows: Vec::new(),
         palette_override: None,
         palette_rows: None,
+        twin: false,
     };
     Gpu::new().render_sized(&[layer], [tile.width, tile.height])
 }
 
 #[test]
-#[ignore = "requires a wgpu adapter; run explicitly"]
-fn bunker_front_wall_interleaves_with_indexed_voxel_without_writing_z() {
-    use super::tactical_draw_plan::{RenderZPolicy, SpriteEncoding};
-    use crate::app::presentation::render::draw_plan_lowering::{
-        NativeDisplayOrder, ObjectPieceInstance, ObjectTexture, OwnedPlannedObject,
-        lower_ground_object_instances,
-    };
-    let native: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
-        "tools/spatial_oracle/building_slot_replacement.display.json",
-    ))
-    .unwrap();
-    let ids = [11, 20, 10]; // back wall, tank, front wall; deliberately not id order.
-    let ordered: Vec<_> = native["orders"][0]["order"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| ids[value.as_u64().unwrap() as usize])
-        .collect();
-    let order = NativeDisplayOrder::new(&ordered);
-    let gpu = Gpu::new();
-    // Synthetic texels and seed isolate the production GPU's read-only
-    // SHP/VXL compositing. These are not stock NATBNK/LTNK pixel goldens.
-    let back = Layer::solid(Shader::SpriteRead, RED, -12.0);
-    let tank = Layer::solid(Shader::Voxel, BLUE, -24.0);
-    let mut front = Layer::solid(Shader::SpriteRead, GREEN, -12.0);
-    for y in 0..SIDE / 2 {
-        for x in 0..SIDE {
-            front.hole(x, y);
-        }
-    }
-    let layers = [back, tank, front];
-    let planned: Vec<_> = [2usize, 0, 1]
-        .into_iter()
-        .map(|index| {
-            let encoding = if index == 1 {
-                SpriteEncoding::Voxel
-            } else {
-                SpriteEncoding::Plain
-            };
-            OwnedPlannedObject::object(
-                order.object_draw(ids[index], encoding).unwrap(),
-                vec![ObjectPieceInstance {
-                    target: if index == 1 {
-                        ObjectTexture::UnitAtlasPage(0)
-                    } else {
-                        ObjectTexture::ShpPage(index)
-                    },
-                    render_z: RenderZPolicy::ReadOnly,
-                    instance: layers[index].instance,
-                }],
-            )
+#[ignore = "requires a wgpu adapter"]
+fn broken_ice_shows_the_same_lit_sea_as_an_open_tile() {
+    // Left slot is the old dark opening with one bright piece of ice.
+    // Right slot has two water colours to catch an offset atlas sample.
+    let mut layer = Layer::solid(Shader::Terrain, BLUE, 0.0);
+    layer.source_size = [120, 30];
+    layer.z_bytes = vec![0; 120 * 30];
+    layer.rgba = (0..30)
+        .flat_map(|_| {
+            (0..120).flat_map(|x| match x {
+                44 => [220, 235, 244, 255],
+                0..60 => [13, 20, 33, 255],
+                60..90 => [22, 57, 108, 255],
+                _ => [39, 90, 144, 255],
+            })
         })
         .collect();
-    let lowered = lower_ground_object_instances(planned);
-    assert_eq!(lowered.owners, ordered);
-    let submitted: Vec<_> = lowered
-        .owners
-        .iter()
-        .map(|id| layers[ids.iter().position(|candidate| candidate == id).unwrap()].clone())
-        .collect();
-    let pixels = gpu.render(&submitted);
-    for y in 0..SIDE {
-        for x in 0..SIDE {
+    layer.instance.size = [60., 30.];
+    layer.instance.uv_size = [0.5, 1.];
+    layer.instance.tint = [0.8, 0.9, 1.0];
+    layer.instance.zshape_origin = [-1.; 2];
+    let gpu = Gpu::new();
+    let draw = |layer| gpu.render_sized(&[layer], [60, 30]);
+    let mut sea = layer.clone();
+    sea.instance.uv_origin = [0.5, 0.];
+    let reference = draw(sea);
+    let at = |x: usize| 15 * 60 + x;
+    assert_ne!(reference[at(29)], reference[at(30)]);
+    // Nine neighbours, with only the centre wet. The high bit preserves
+    // the painted rim of a single break, unlike a through channel.
+    layer.instance.draw_state.remap_row = (1 << 31) | (16 << 9) | (511 ^ 16);
+    layer.instance.draw_state.fx_flags = 32768 + 1;
+    let hole = draw(layer);
+    for x in [23, 29, 30, 31] {
+        assert_eq!(hole[at(x)], reference[at(x)]);
+    }
+    assert_ne!(hole[at(44)], reference[at(44)]);
+}
+
+/// A tile's HD twin covers exactly the target pixels its 1x page covers at
+/// every zoom-in, so the tiles that meet at a corner leave no hole there,
+/// and takes no colour from the next slot of the atlas.
+#[test]
+#[ignore = "requires a wgpu adapter; run explicitly"]
+fn a_tiles_hd_twin_keeps_its_1x_cutout_at_every_zoom_in() {
+    const ATLAS: [u32; 2] = [72, 40];
+    const SLOT: [u32; 2] = [4, 4];
+    const TILE: [u32; 2] = [60, 29];
+    // The tile diamond: rows of 4, 8 .. 60 .. 8, 4 pixels.
+    let inside = |x: u32, y: u32| {
+        let half = 2 * (y.min(28 - y) + 1);
+        (30 - half..30 + half).contains(&x)
+    };
+    let page = |scale: u32| -> Vec<u8> {
+        (0..ATLAS[1] * scale)
+            .flat_map(|y| (0..ATLAS[0] * scale).map(move |x| [x / scale, y / scale]))
+            .flat_map(|[x, y]| {
+                let local = [x.wrapping_sub(SLOT[0]), y.wrapping_sub(SLOT[1])];
+                if local[0] >= TILE[0] || local[1] >= TILE[1] {
+                    GREEN
+                } else if inside(local[0], local[1]) {
+                    RED
+                } else {
+                    [0; 4]
+                }
+            })
+            .collect()
+    };
+    let layer = |twin: bool| {
+        let mut layer = Layer::solid(Shader::Terrain, RED, 0.0);
+        layer.source_size = ATLAS;
+        layer.z_bytes = vec![0; (ATLAS[0] * ATLAS[1]) as usize];
+        layer.rgba = page(1 << u32::from(twin));
+        layer.twin = twin;
+        layer.instance.position = [3.0, 2.0];
+        layer.instance.size = TILE.map(|side| side as f32);
+        layer.instance.uv_origin = [0, 1].map(|i| SLOT[i] as f32 / ATLAS[i] as f32);
+        layer.instance.uv_size = [0, 1].map(|i| TILE[i] as f32 / ATLAS[i] as f32);
+        layer
+    };
+    let gpu = Gpu::new();
+    for zoom in [1.0, 1.1, 1.25, 1.5, 1.9, 2.0] {
+        let [low, high] =
+            [false, true].map(|twin| gpu.render_sized_zoom(&[layer(twin)], [140, 72], zoom));
+        assert!(low.iter().any(|pixel| pixel[0] > 0), "zoom {zoom}: drawn");
+        for (at, (low, high)) in low.iter().zip(&high).enumerate() {
+            let place = (at % 140, at / 140);
+            assert_eq!(low[0] > 0, high[0] > 0, "zoom {zoom} at {place:?}: cutout");
             assert_eq!(
-                pixels[(y * SIDE + x) as usize],
-                if y < SIDE / 2 { BLUE } else { GREEN },
-                "wall must cover hull only where its source texel exists: ({x},{y})"
+                high[1], 0,
+                "zoom {zoom} at {place:?}: the next slot's colour"
             );
         }
     }
-    let wrong = gpu.render(&[layers[0].clone(), layers[2].clone(), layers[1].clone()]);
-    assert!(
-        wrong.iter().all(|pixel| *pixel == BLUE),
-        "negative control: submitting both walls before the tank reproduces the uncovered hull"
-    );
 }

@@ -1,9 +1,9 @@
 //! Large state the presentation copy of the world keeps in step with the live
-//! world by copying only what changed (docs/sim-thread.md).
+//! world by copying only what changed (docs/en/sim-thread.md).
 //!
 //! Drawing reads its own copy of the world, never the live one: the live
-//! world and the copy share no storage. A copy of the whole terrain each tick
-//! would cost too much, so these containers record what a write changed, and
+//! world and the copy share only immutable chunks. Copying all the terrain
+//! each tick would cost too much, so these containers record changes and
 //! [`Synced::sync_into`] / [`ChunkedVec::sync_into`] bring the one copy last
 //! synced from them up to date by copying only that:
 //!
@@ -18,8 +18,9 @@
 //! type changes a value: equality, hashing and serialization are those of the
 //! content, and a clone is a full, independent value.
 
-use std::iter::Flatten;
+use std::iter::FlatMap;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A process-unique id for a synced container, so a source can tell the copy
@@ -188,30 +189,80 @@ impl<T> DerefMut for DerivedCache<T> {
 /// write costs the copy little, large enough that the change marks stay few.
 pub const CHUNK: usize = 256;
 
+/// Frequently written grids, including per-player visibility, own their
+/// blocks outright and reuse the destination's allocation on every sync.
+pub type ChunkedVec<T> = CellBlocks<T, Vec<T>>;
+
+/// Large, mostly static cells share each block until a writer touches it.
+pub type SharedChunks<T> = CellBlocks<T, Arc<Vec<T>>>;
+
+/// Storage policy for a single block. Keep reads and writes monomorphized
+/// so updating visibility does not pay for terrain's reference counting.
+pub trait CellBlock<T>: Clone + From<Vec<T>> {
+    fn cells(&self) -> &[T];
+    fn writable(&mut self) -> &mut Vec<T>;
+}
+
+impl<T: Clone> CellBlock<T> for Vec<T> {
+    #[inline]
+    fn cells(&self) -> &[T] {
+        self
+    }
+    #[inline]
+    fn writable(&mut self) -> &mut Vec<T> {
+        self
+    }
+}
+
+impl<T: Clone> CellBlock<T> for Arc<Vec<T>> {
+    #[inline]
+    fn cells(&self) -> &[T] {
+        self
+    }
+    #[inline]
+    fn writable(&mut self) -> &mut Vec<T> {
+        Arc::make_mut(self)
+    }
+}
+
+pub type CellIter<'a, T, B> = FlatMap<std::slice::Iter<'a, B>, &'a [T], fn(&'a B) -> &'a [T]>;
+pub type CellIterMut<'a, T, B> =
+    FlatMap<std::slice::IterMut<'a, B>, &'a mut [T], fn(&'a mut B) -> &'a mut [T]>;
+
 /// A vector whose presentation copy takes only the chunks of [`CHUNK`]
 /// elements a write touched.
 #[derive(Default)]
-pub struct ChunkedVec<T> {
-    chunks: Vec<Vec<T>>,
+pub struct CellBlocks<T, B> {
+    chunks: Vec<B>,
+    element: std::marker::PhantomData<T>,
     len: usize,
     /// One bit per chunk written since the last sync.
     changed: Vec<u64>,
     /// The chunk layout changed since the last sync (a push, a resize).
     reshaped: bool,
+    /// Monotonic write counter bumped on every mutable cell/layout access.
+    writes: u64,
     mark: SyncMark,
 }
 
-impl<T: Clone> ChunkedVec<T> {
+impl<T: Clone, B: CellBlock<T>> CellBlocks<T, B> {
     pub fn new() -> Self {
         Self {
             chunks: Vec::new(),
+            element: std::marker::PhantomData,
             len: 0,
             changed: Vec::new(),
             reshaped: true,
+            writes: 0,
             mark: SyncMark::new(),
         }
     }
 
+    pub fn writes(&self) -> u64 {
+        self.writes
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -220,12 +271,14 @@ impl<T: Clone> ChunkedVec<T> {
         self.len == 0
     }
 
+    #[inline]
     pub fn get(&self, index: usize) -> Option<&T> {
-        (index < self.len).then(|| &self.chunks[index / CHUNK][index % CHUNK])
+        (index < self.len).then(|| &self.chunks[index / CHUNK].cells()[index % CHUNK])
     }
 
     #[inline]
     fn note(&mut self, chunk: usize) {
+        self.writes = self.writes.wrapping_add(1);
         let word = chunk / 64;
         if word >= self.changed.len() {
             self.changed.resize(word + 1, 0);
@@ -234,6 +287,7 @@ impl<T: Clone> ChunkedVec<T> {
     }
 
     fn note_all(&mut self) {
+        self.writes = self.writes.wrapping_add(1);
         self.reshaped = true;
     }
 
@@ -242,35 +296,38 @@ impl<T: Clone> ChunkedVec<T> {
             return None;
         }
         self.note(index / CHUNK);
-        Some(&mut self.chunks[index / CHUNK][index % CHUNK])
+        Some(&mut self.chunks[index / CHUNK].writable()[index % CHUNK])
     }
 
     pub fn push(&mut self, value: T) {
         if self.len % CHUNK == 0 {
-            self.chunks.push(Vec::with_capacity(CHUNK));
+            self.chunks.push(Vec::with_capacity(CHUNK).into());
         }
         self.chunks
             .last_mut()
             .expect("a chunk for the push")
+            .writable()
             .push(value);
         self.len += 1;
         self.note_all();
     }
 
-    pub fn iter(&self) -> Flatten<std::slice::Iter<'_, Vec<T>>> {
-        self.chunks.iter().flatten()
+    pub fn iter(&self) -> CellIter<'_, T, B> {
+        self.chunks.iter().flat_map(|chunk| chunk.cells())
     }
 
     /// Every element mutably; the copy takes every chunk again.
-    pub fn iter_mut(&mut self) -> Flatten<std::slice::IterMut<'_, Vec<T>>> {
+    pub fn iter_mut(&mut self) -> CellIterMut<'_, T, B> {
         self.note_all();
-        self.chunks.iter_mut().flatten()
+        self.chunks
+            .iter_mut()
+            .flat_map(|chunk| chunk.writable().as_mut_slice())
     }
 
     /// Set every element to `value`.
     pub fn fill(&mut self, value: T) {
         for chunk in &mut self.chunks {
-            chunk.fill(value.clone());
+            chunk.writable().fill(value.clone());
         }
         self.note_all();
     }
@@ -278,7 +335,7 @@ impl<T: Clone> ChunkedVec<T> {
     pub fn to_vec(&self) -> Vec<T> {
         let mut out = Vec::with_capacity(self.len);
         for chunk in &self.chunks {
-            out.extend_from_slice(chunk);
+            out.extend_from_slice(chunk.cells());
         }
         out
     }
@@ -289,7 +346,7 @@ impl<T: Clone> ChunkedVec<T> {
         let mut left = len;
         while left > 0 {
             let take = left.min(CHUNK);
-            chunks.push(vec![value.clone(); take]);
+            chunks.push(vec![value.clone(); take].into());
             left -= take;
         }
         Self {
@@ -303,9 +360,21 @@ impl<T: Clone> ChunkedVec<T> {
     /// chunks written since the last sync into it, or all of it when it is
     /// another copy or the layout changed.
     pub fn sync_into(&mut self, mirror: &mut Self) {
+        self.sync_into_ranges(mirror, |_| {});
+    }
+
+    /// Like [`Self::sync_into`], invoking `on_range` for each element range
+    /// copied into `mirror` (`0..len` on full sync, each dirty chunk's range on
+    /// incremental sync, and never when nothing changed).
+    pub fn sync_into_ranges(
+        &mut self,
+        mirror: &mut Self,
+        mut on_range: impl FnMut(std::ops::Range<usize>),
+    ) {
         if self.reshaped || !self.mark.knows(&mirror.mark) {
             mirror.chunks.clone_from(&self.chunks);
             mirror.len = self.len;
+            on_range(0..self.len);
         } else {
             for (word, bits) in self.changed.iter().enumerate() {
                 let mut bits = *bits;
@@ -313,6 +382,9 @@ impl<T: Clone> ChunkedVec<T> {
                     let chunk = word * 64 + bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     mirror.chunks[chunk].clone_from(&self.chunks[chunk]);
+                    let start = chunk * CHUNK;
+                    let end = (start + mirror.chunks[chunk].cells().len()).min(self.len);
+                    on_range(start..end);
                 }
             }
         }
@@ -322,7 +394,7 @@ impl<T: Clone> ChunkedVec<T> {
     }
 }
 
-impl<T: Clone> From<Vec<T>> for ChunkedVec<T> {
+impl<T: Clone, B: CellBlock<T>> From<Vec<T>> for CellBlocks<T, B> {
     fn from(values: Vec<T>) -> Self {
         let len = values.len();
         let mut chunks = Vec::with_capacity(len.div_ceil(CHUNK));
@@ -332,7 +404,7 @@ impl<T: Clone> From<Vec<T>> for ChunkedVec<T> {
             if chunk.is_empty() {
                 break;
             }
-            chunks.push(chunk);
+            chunks.push(chunk.into());
         }
         Self {
             chunks,
@@ -342,14 +414,14 @@ impl<T: Clone> From<Vec<T>> for ChunkedVec<T> {
     }
 }
 
-impl<T: Clone> FromIterator<T> for ChunkedVec<T> {
+impl<T: Clone, B: CellBlock<T>> FromIterator<T> for CellBlocks<T, B> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         iter.into_iter().collect::<Vec<T>>().into()
     }
 }
 
 /// A clone is a full, independent vector that has synced nothing.
-impl<T: Clone> Clone for ChunkedVec<T> {
+impl<T: Clone, B: CellBlock<T>> Clone for CellBlocks<T, B> {
     fn clone(&self) -> Self {
         Self {
             chunks: self.chunks.clone(),
@@ -359,53 +431,54 @@ impl<T: Clone> Clone for ChunkedVec<T> {
     }
 }
 
-impl<T: Clone> Index<usize> for ChunkedVec<T> {
+impl<T: Clone, B: CellBlock<T>> Index<usize> for CellBlocks<T, B> {
     type Output = T;
 
+    #[inline]
     fn index(&self, index: usize) -> &T {
         self.get(index).expect("chunked index in range")
     }
 }
 
-impl<T: Clone> IndexMut<usize> for ChunkedVec<T> {
+impl<T: Clone, B: CellBlock<T>> IndexMut<usize> for CellBlocks<T, B> {
     fn index_mut(&mut self, index: usize) -> &mut T {
         self.get_mut(index).expect("chunked index in range")
     }
 }
 
-impl<T: Clone + PartialEq> PartialEq for ChunkedVec<T> {
+impl<T: Clone + PartialEq, B: CellBlock<T>> PartialEq for CellBlocks<T, B> {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len && self.iter().eq(other.iter())
     }
 }
 
-impl<T: Clone + Eq> Eq for ChunkedVec<T> {}
+impl<T: Clone + Eq, B: CellBlock<T>> Eq for CellBlocks<T, B> {}
 
-impl<T: Clone + PartialEq> PartialEq<[T]> for ChunkedVec<T> {
+impl<T: Clone + PartialEq, B: CellBlock<T>> PartialEq<[T]> for CellBlocks<T, B> {
     fn eq(&self, other: &[T]) -> bool {
         self.len == other.len() && self.iter().eq(other.iter())
     }
 }
 
-impl<T: Clone + PartialEq> PartialEq<Vec<T>> for ChunkedVec<T> {
+impl<T: Clone + PartialEq, B: CellBlock<T>> PartialEq<Vec<T>> for CellBlocks<T, B> {
     fn eq(&self, other: &Vec<T>) -> bool {
         *self == other[..]
     }
 }
 
-impl<T: Clone + PartialEq, const N: usize> PartialEq<[T; N]> for ChunkedVec<T> {
+impl<T: Clone + PartialEq, B: CellBlock<T>, const N: usize> PartialEq<[T; N]> for CellBlocks<T, B> {
     fn eq(&self, other: &[T; N]) -> bool {
         *self == other[..]
     }
 }
 
-impl<T: Clone + PartialEq> PartialEq<Vec<T>> for &ChunkedVec<T> {
+impl<T: Clone + PartialEq, B: CellBlock<T>> PartialEq<Vec<T>> for &CellBlocks<T, B> {
     fn eq(&self, other: &Vec<T>) -> bool {
         **self == other[..]
     }
 }
 
-impl<T: Clone + PartialEq> PartialEq<[T]> for &ChunkedVec<T> {
+impl<T: Clone + PartialEq, B: CellBlock<T>> PartialEq<[T]> for &CellBlocks<T, B> {
     fn eq(&self, other: &[T]) -> bool {
         **self == *other
     }
@@ -413,19 +486,19 @@ impl<T: Clone + PartialEq> PartialEq<[T]> for &ChunkedVec<T> {
 
 /// Hashes exactly as the `Vec<T>` it stands for: the length, then one
 /// `hash_slice` of every element in order.
-impl<T: Clone + std::hash::Hash> std::hash::Hash for ChunkedVec<T> {
+impl<T: Clone + std::hash::Hash, B: CellBlock<T>> std::hash::Hash for CellBlocks<T, B> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.to_vec().hash(state);
     }
 }
 
-impl<T: Clone + std::fmt::Debug> std::fmt::Debug for ChunkedVec<T> {
+impl<T: Clone + std::fmt::Debug, B: CellBlock<T>> std::fmt::Debug for CellBlocks<T, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
 }
 
-impl<T: Clone + serde::Serialize> serde::Serialize for ChunkedVec<T> {
+impl<T: Clone + serde::Serialize, B: CellBlock<T>> serde::Serialize for CellBlocks<T, B> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // A known length, as a Vec gives: bincode needs it up front.
         use serde::ser::SerializeSeq;
@@ -437,24 +510,26 @@ impl<T: Clone + serde::Serialize> serde::Serialize for ChunkedVec<T> {
     }
 }
 
-impl<'de, T: Clone + serde::Deserialize<'de>> serde::Deserialize<'de> for ChunkedVec<T> {
+impl<'de, T: Clone + serde::Deserialize<'de>, B: CellBlock<T>> serde::Deserialize<'de>
+    for CellBlocks<T, B>
+{
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Vec::<T>::deserialize(deserializer).map(Self::from)
     }
 }
 
-impl<'a, T: Clone> IntoIterator for &'a mut ChunkedVec<T> {
+impl<'a, T: Clone, B: CellBlock<T>> IntoIterator for &'a mut CellBlocks<T, B> {
     type Item = &'a mut T;
-    type IntoIter = Flatten<std::slice::IterMut<'a, Vec<T>>>;
+    type IntoIter = CellIterMut<'a, T, B>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
     }
 }
 
-impl<'a, T: Clone> IntoIterator for &'a ChunkedVec<T> {
+impl<'a, T: Clone, B: CellBlock<T>> IntoIterator for &'a CellBlocks<T, B> {
     type Item = &'a T;
-    type IntoIter = Flatten<std::slice::Iter<'a, Vec<T>>>;
+    type IntoIter = CellIter<'a, T, B>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -464,6 +539,34 @@ impl<'a, T: Clone> IntoIterator for &'a ChunkedVec<T> {
 #[cfg(all(test, tests_util))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_blocks_detach_on_write_and_resync_without_mutating_older_views() {
+        let mut live: SharedChunks<u32> = (0..(CHUNK * 2 + 1) as u32).collect();
+        let initial = live.clone();
+        let mut mirror = SharedChunks::new();
+        live.sync_into(&mut mirror);
+        for i in 0..3 {
+            assert!(Arc::ptr_eq(&initial.chunks[i], &mirror.chunks[i]));
+        }
+        live[CHUNK + 1] = 7;
+        assert!(!Arc::ptr_eq(&live.chunks[1], &initial.chunks[1]));
+        assert!(Arc::ptr_eq(&live.chunks[0], &initial.chunks[0]));
+        assert_eq!(mirror[CHUNK + 1], (CHUNK + 1) as u32);
+        live.sync_into(&mut mirror);
+        assert!(Arc::ptr_eq(&live.chunks[1], &mirror.chunks[1]));
+        *mirror.iter_mut().next().unwrap() = 11;
+        assert_eq!(live[0], 0);
+        assert!(Arc::ptr_eq(&live.chunks[2], &mirror.chunks[2]));
+        live.push(42);
+        live.sync_into(&mut mirror);
+        assert_eq!(live, mirror);
+        assert_eq!(initial.len(), CHUNK * 2 + 1);
+        mirror.fill(99);
+        assert_eq!(live[CHUNK + 1], 7);
+        assert_eq!(initial[CHUNK + 1], (CHUNK + 1) as u32);
+        assert_eq!(live[CHUNK * 2 + 1], 42);
+    }
 
     #[test]
     fn a_sync_copies_only_the_chunks_written_since_the_last() {

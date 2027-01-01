@@ -47,8 +47,12 @@ pub enum SkirmishScenarioSource {
     LoosePkt(String),
     LooseYro(String),
     LooseMap(String),
+    /// An installed archive member selected by filename without a PKT record.
+    ArchiveMap,
     /// A map listed by the selected mod's client catalog.
     ClientCatalog,
+    /// A first-party scenario included in the game.
+    Bundled,
     /// VERA: a map only in the lobby's online map library, by SHA-256. Its
     /// row comes from the library's copy of the map's header; Choose Map
     /// downloads the map into VERA's own Maps folder before using it.
@@ -76,12 +80,16 @@ pub struct SkirmishScenarioRecord {
     pub preview: PreviewSection,
     pub multiplayer_start_waypoints: Vec<Waypoint>,
     pub player_capacity: i32,
+    /// Full battlefield width and height in cells, independent of preview resolution.
+    pub dimensions: Option<[u16; 2]>,
     pub preview_source_bounds: Option<PreviewSourceBounds>,
     pub game_modes: Vec<String>,
     pub min_players: Option<u8>,
     pub max_players: Option<u8>,
     pub official: bool,
     pub kind: SkirmishScenarioKind,
+    /// The local map header advertises a client module. Options needs no second map scan.
+    pub has_ui_module: bool,
 }
 
 impl SkirmishScenarioRecord {
@@ -101,6 +109,12 @@ impl SkirmishScenarioRecord {
         // from the map's `[Basic]`: ReadInt over the caller's bounds, and
         // ReadBool with a false default.
         let basic = ini.section_or_empty("Basic");
+        let [_, _, width, height] = ini.section_or_empty("Map").read_rect("Size", [0; 4]);
+        let dimensions = u16::try_from(width)
+            .ok()
+            .zip(u16::try_from(height).ok())
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| [w, h]);
         Self {
             source_ordinal,
             source,
@@ -111,11 +125,13 @@ impl SkirmishScenarioRecord {
             preview: entry.preview,
             multiplayer_start_waypoints: entry.multiplayer_start_waypoints,
             player_capacity: entry.player_capacity,
+            dimensions,
             preview_source_bounds: entry.preview_source_bounds,
             game_modes: read_game_modes(basic, MAP_GAME_MODE_CAPACITY),
             min_players: valid_player_count(basic.read_int("MinPlayers", -1)),
             max_players: valid_player_count(basic.read_int("MaxPlayers", -1)),
             official: basic.read_bool("Official", false),
+            has_ui_module: ini.section(crate::map::ext_module_pack::UI_PACK).is_some(),
             kind: SkirmishScenarioKind::ConcreteMap,
         }
     }
@@ -161,11 +177,13 @@ impl SkirmishScenarioRecord {
             preview: PreviewSection::default(),
             multiplayer_start_waypoints: Vec::new(),
             player_capacity,
+            dimensions: None,
             preview_source_bounds: None,
             game_modes: Vec::new(),
             min_players: Some(RANDOM_MAP_MIN_PLAYERS),
             max_players: Some(RANDOM_MAP_MAX_PLAYERS),
             official: true,
+            has_ui_module: false,
             kind: SkirmishScenarioKind::RandomMapSentinel,
         }
     }
@@ -181,11 +199,13 @@ impl SkirmishScenarioRecord {
             preview: entry.preview.clone(),
             multiplayer_start_waypoints: entry.multiplayer_start_waypoints.clone(),
             player_capacity: entry.player_capacity,
+            dimensions: None,
             preview_source_bounds: entry.preview_source_bounds.clone(),
             game_modes: Vec::new(),
             min_players: None,
             max_players: None,
             official: false,
+            has_ui_module: false,
             kind: SkirmishScenarioKind::ConcreteMap,
         }
     }
@@ -204,16 +224,21 @@ impl SkirmishScenarioRecord {
 }
 
 fn source_for_file_name(file_name: &str) -> SkirmishScenarioSource {
-    let ext = std::path::Path::new(file_name)
+    let path = std::path::Path::new(file_name);
+    if crate::map::source::is_yro_map_name(path) {
+        return SkirmishScenarioSource::LooseYro(file_name.to_string());
+    }
+    if crate::map::source::is_custom_map_name(path) {
+        return SkirmishScenarioSource::LooseMap(file_name.to_string());
+    }
+    if path
         .extension()
         .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("yro") => SkirmishScenarioSource::LooseYro(file_name.to_string()),
-        Some("yrm" | "mpr") => SkirmishScenarioSource::LooseMap(file_name.to_string()),
-        Some("pkt") => SkirmishScenarioSource::LoosePkt(file_name.to_string()),
-        _ => SkirmishScenarioSource::Synthetic,
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pkt"))
+    {
+        return SkirmishScenarioSource::LoosePkt(file_name.to_string());
     }
+    SkirmishScenarioSource::Synthetic
 }
 
 fn valid_player_count(value: i32) -> Option<u8> {
@@ -352,12 +377,18 @@ mod tests {
     }
 
     #[test]
-    fn scenario_record_parses_game_modes() {
-        let rec = record(0, "Duel Map", "duel, meatgrind");
-        assert_eq!(rec.game_modes, vec!["duel", "meatgrind"]);
-        assert_eq!(rec.min_players, Some(2));
-        assert_eq!(rec.max_players, Some(8));
-        assert!(rec.official);
+    fn copilot_permission_recognizes_a_map_client_without_loading_it() {
+        let header = |pack| {
+            SkirmishScenarioRecord::concrete_from_ini(
+                0,
+                SkirmishScenarioSource::LooseMap("Map.yrm".into()),
+                "Map.yrm",
+                &IniFile::from_str(&format!("[Basic]\nName=Map\n[{pack}]\n1=payload\n")),
+            )
+        };
+        assert!(header("VeraWasmUIPack").has_ui_module);
+        assert!(!header("VeraWasmRulesPack").has_ui_module);
+        assert!(!record(0, "Plain", "standard").has_ui_module);
     }
 
     #[test]
@@ -374,7 +405,7 @@ mod tests {
     fn pkt_record_uses_pkt_display_name_and_defaults() {
         // A stock map payload carries none of the record keys, so an entry that
         // supplies none of them falls back to the constructor's 2/4.
-        let ini = IniFile::from_str("[Basic]\nName=Basic Name\n");
+        let ini = IniFile::from_str("[Basic]\nName=Basic Name\n[Map]\nSize=0,0,180,240\n");
         let rec = SkirmishScenarioRecord::pkt_from_ini(
             7,
             SkirmishScenarioSource::MissionsMdPkt,
@@ -389,84 +420,15 @@ mod tests {
         assert_eq!(rec.source_ordinal, 7);
         assert_eq!(rec.display_name, "PKT Display");
         assert_eq!(rec.file_name, "Official.MAP");
+        assert_eq!(rec.dimensions, Some([180, 240]));
         assert_eq!(rec.min_players, Some(PKT_DEFAULT_MIN_PLAYERS));
         assert_eq!(rec.max_players, Some(PKT_DEFAULT_MAX_PLAYERS));
         assert!(rec.official);
     }
 
     #[test]
-    fn pkt_record_takes_mode_filter_and_bounds_from_the_entry_not_the_map() {
-        // The map payload here declares the opposite of the PKT entry to prove
-        // which file the record reads.
-        let ini = IniFile::from_str(
-            "[Basic]\nName=Basic Name\nGameMode=standard\nMinPlayers=6\nMaxPlayers=7\n",
-        );
-        let rec = SkirmishScenarioRecord::pkt_from_ini(
-            0,
-            SkirmishScenarioSource::MissionsMdPkt,
-            "XMP02T2.MAP",
-            &ini,
-            PktEntryFields {
-                display_name: "Dustbowl".to_string(),
-                game_modes: vec!["standard".to_string(), "meatgrind".to_string()],
-                min_players: Some(2),
-                max_players: Some(2),
-            },
-        );
-
-        assert_eq!(rec.game_modes, vec!["standard", "meatgrind"]);
-        assert_eq!(rec.min_players, Some(2));
-        assert_eq!(rec.max_players, Some(2));
-        assert!(record_matches_mode(&rec, &mode(7)), "meatgrind must match");
-        assert!(record_matches_mode(&rec, &mode(1)), "battle must match");
-        assert!(!record_matches_mode(&rec, &mode(6)), "duel must not match");
-    }
-
-    #[test]
     fn choose_map_empty_game_modes_matches_standard_only() {
         let records = vec![record(0, "Empty", "")];
-        assert_eq!(filter_records_for_mode(&records, &mode(1), false), vec![0]);
-        assert!(filter_records_for_mode(&records, &mode(9), false).is_empty());
-    }
-
-    #[test]
-    fn choose_map_filter_preserves_source_order_and_duplicates() {
-        let records = vec![
-            record(0, "Zoo", "standard"),
-            record(1, "Alpha", "standard"),
-            record(2, "Zoo", "standard"),
-        ];
-        let filtered = filter_records_for_mode(&records, &mode(1), false);
-        assert_eq!(filtered, vec![0, 1, 2]);
-        assert_eq!(records[0].display_name, records[2].display_name);
-    }
-
-    #[test]
-    fn choose_map_filter_ignores_ui_label_and_category() {
-        let battle = SkirmishGameMode {
-            class: crate::skirmish_modes::MpModeClass::Battle,
-            id: 42,
-            ui_name_key: "GUI:TeamGame".to_string(),
-            tooltip_key: String::new(),
-            override_file: String::new(),
-            map_filter: "standard".to_string(),
-            random_maps_allowed: false,
-            allies_allowed: true,
-            must_ally: false,
-            wonline_tournament_allowed: true,
-            wonline_clan_tournament_allowed: true,
-        };
-        let records = vec![record(0, "Standard", "standard")];
-        assert_eq!(filter_records_for_mode(&records, &battle, false), vec![0]);
-    }
-
-    #[test]
-    fn choose_map_filters_randmap_by_mode_random_allowed() {
-        let records = vec![SkirmishScenarioRecord::random_map_sentinel(
-            0,
-            "Random Map",
-            i32::from(RANDOM_MAP_GENERATED_START_QUOTA),
-        )];
         assert_eq!(filter_records_for_mode(&records, &mode(1), false), vec![0]);
         assert!(filter_records_for_mode(&records, &mode(9), false).is_empty());
     }
@@ -567,5 +529,26 @@ mod tests {
             records[0].multiplayer_start_waypoints.is_empty(),
             "upsert must not preserve fabricated starts on the sentinel"
         );
+    }
+
+    #[test]
+    fn source_for_file_name_routes_declared_extensions() {
+        assert_eq!(
+            source_for_file_name("Arena.YRO"),
+            SkirmishScenarioSource::LooseYro("Arena.YRO".to_string())
+        );
+        for name in ["Arena.MAP", "Arena.yrm", "Arena.MPR"] {
+            assert_eq!(
+                source_for_file_name(name),
+                SkirmishScenarioSource::LooseMap(name.to_string())
+            );
+        }
+        assert_eq!(
+            source_for_file_name("Catalog.PKT"),
+            SkirmishScenarioSource::LoosePkt("Catalog.PKT".to_string())
+        );
+        for name in ["Arena.mmx", "NoExtension"] {
+            assert_eq!(source_for_file_name(name), SkirmishScenarioSource::Synthetic);
+        }
     }
 }

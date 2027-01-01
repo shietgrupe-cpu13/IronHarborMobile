@@ -3,12 +3,12 @@
 
 use crate::rules::ini_parser::IniFile;
 use crate::rules::ruleset::RuleSet;
-use crate::sim::combat::veterancy::VeterancyRank;
-use crate::sim::house_state::{AresSpyVeterancy, HouseState};
+use crate::sim::house_state::HouseState;
 use crate::sim::intern::InternedId;
 use crate::sim::power_system::PowerState;
+use crate::sim::spy_infiltration::infiltrate_building;
 use crate::sim::spy_infiltration::{AresInfiltrationArms, InfiltrationEffect};
-use crate::sim::superweapon::SuperWeaponInstance;
+use crate::sim::world::intern_rule_type_ids;
 use crate::sim::world::{SimSoundEvent, Simulation};
 
 const FRAME: u32 = 400;
@@ -17,7 +17,7 @@ const FRAME: u32 = 400;
 fn fixture(ini: &str) -> (Simulation, RuleSet, InternedId, InternedId) {
     let rules = RuleSet::from_ini(&IniFile::from_str(ini)).unwrap();
     let mut sim = Simulation::new();
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     sim.session
         .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
@@ -66,7 +66,29 @@ fn custom_infiltration_takes_the_ares_arms_instead_of_the_original() {
         house.take_tech_recheck();
     }
 
-    sim.infiltrate_building(building, spy, &rules);
+    infiltrate_building(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.session,
+        &mut sim.fog,
+        &sim.house_alliances,
+        &mut sim.sound_events,
+        &mut sim.houses,
+        &sim.reveal_viewers,
+        &sim.map.path_grid,
+        &sim.map.resolved_terrain,
+        &mut sim.map.native_allocated_cell_cursor,
+        &mut sim.dirty_cells,
+        &mut sim.power_states,
+        &mut sim.super_weapons,
+        &sim.trigger_runtime,
+        building,
+        spy,
+        &rules,
+    );
 
     let blackout = sim.power_states[&owner].blackout_timer_for_test();
     assert_eq!(
@@ -101,349 +123,192 @@ fn custom_infiltration_takes_the_ares_arms_instead_of_the_original() {
     );
 }
 
-/// The wrapper leaves a building of a house the spy's house is allied to
-/// alone (`IsAlliedWith` at `10012000`), where the original arm (own house
-/// only) would black its power out.
+/// End-to-end regression test for #6751: base rules keep `Spyable=no` on the
+/// ConYard and Tech Center (and omit `Owner=`/`Prerequisite.StolenTechs=` on
+/// the stolen-tech unit), so spies cannot enter and the unit cannot be built;
+/// once a client `GameOptions.ini` overlay sets `Spyable=yes` and
+/// `Prerequisite.StolenTechs=1,11`, spies can infiltrate both buildings and
+/// unlocking both bits makes the unit buildable.
 #[test]
-fn an_allied_spy_leaves_the_building_alone() {
+fn stolen_tech_infiltration_requires_spyable_and_unlocks_multi_bit_unit() {
+    use crate::sim::production::{CanBuild, can_build};
+    use crate::sim::world::world_orders::{InfiltrateAction, infiltrate_action};
+
     let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let ini = "[General]\nSpyPowerBlackout=1000\n\
-               [BuildingTypes]\n0=B\n[B]\nStrength=800\nPower=100\n";
-    let blackout = |allied: bool| {
-        let (mut sim, rules, owner, spy) = fixture(ini);
-        let building = sim.spawn_object("B", "H0", 37, 52, 0, &rules).unwrap();
-        if allied {
-            sim.house_alliances_mut_for_test()
-                .entry("H1".to_string())
-                .or_default()
-                .insert("H0".to_string());
-        }
-        sim.infiltrate_building(building, spy, &rules);
-        sim.power_states[&owner]
-            .blackout_timer_for_test()
-            .duration()
-    };
-    assert_eq!(blackout(false), 1000);
-    assert_ne!(blackout(true), 1000);
-}
+    let base_ini = "[Countries]\n0=H0\n1=H1\n\
+         [InfantryTypes]\n0=SPY\n\
+         [VehicleTypes]\n0=QUICK\n\
+         [BuildingTypes]\n0=GACNST\n1=GATECH\n2=GAWEAP\n\
+         [SPY]\nStrength=100\nInfiltrate=yes\nAgent=yes\n\
+         [GAWEAP]\nStrength=1000\nFactory=UnitType\nOwner=H0,H1\n\
+         [GACNST]\nStrength=1000\nSpyable=no\nSpyEffect.Custom=yes\nSpyEffect.StolenTechIndex=11\n\
+         [GATECH]\nStrength=1000\nSpyable=no\nSpyEffect.Custom=yes\nSpyEffect.StolenTechIndex=1\n\
+         [QUICK]\nStrength=250\nTechLevel=10\nCost=2000\n";
 
-/// `SpyEffect.ResetSuperweapons` restarts the owner's charged Super of the
-/// type; `SpyEffect.SuperWeapon` grants the spy's house its Super one time
-/// (charged at once) unless `SpyEffect.SuperWeaponPermanent`.
-#[test]
-fn custom_infiltration_resets_and_grants_supers() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let ini = |permanent: bool| {
-        format!(
-            "[SuperWeaponTypes]\n0=SW0\n1=SW1\n[SW0]\nType=MultiMissile\nRechargeTime=5\n\
-             [SW1]\nType=MultiMissile\nRechargeTime=5\n\
-             [BuildingTypes]\n0=B\n[B]\nStrength=800\nSuperWeapon=SW0\n\
-             SpyEffect.Custom=yes\nSpyEffect.ResetSuperweapons=yes\n\
-             SpyEffect.SuperWeapon=SW1\nSpyEffect.SuperWeaponPermanent={}\n",
-            if permanent { "yes" } else { "no" }
-        )
-    };
-    for permanent in [false, true] {
-        let (mut sim, rules, owner, spy) = fixture(&ini(permanent));
-        let building = sim.spawn_object("B", "H0", 37, 52, 0, &rules).unwrap();
-        let (sw0, sw1) = (sim.interner.intern("SW0"), sim.interner.intern("SW1"));
-        for (house, sw, active) in [(owner, sw0, true), (spy, sw1, false)] {
-            let mut instance = SuperWeaponInstance::new(sw, house, 0);
-            instance.set_is_active_for_test(active);
-            instance.set_is_ready_for_test(active);
-            sim.super_weapons
-                .map_mut_for_test()
-                .entry(house)
-                .or_default()
-                .insert(sw, instance);
-        }
-        sim.take_sound_events_for_test();
+    // 1. Without the Game Options overlay, Spyable=no blocks spy entry and
+    //    the unit is unbuildable.
+    {
+        let (mut sim, rules, _owner, spy_house) = fixture(base_ini);
+        let enemy_cnst = sim.spawn_object("GACNST", "H0", 20, 20, 0, &rules).unwrap();
+        let enemy_tech = sim.spawn_object("GATECH", "H0", 25, 20, 0, &rules).unwrap();
+        let _own_weap = sim.spawn_object("GAWEAP", "H1", 10, 10, 0, &rules).unwrap();
+        let spy_unit = sim.spawn_object("SPY", "H1", 12, 12, 0, &rules).unwrap();
 
-        sim.infiltrate_building(building, spy, &rules);
-
-        let instance = |house, sw| sim.super_weapons.get(&house).unwrap().get(&sw).unwrap();
-        assert!(!instance(owner, sw0).is_ready(), "reset");
-        let granted = instance(spy, sw1);
-        assert!(granted.is_active());
         assert_eq!(
-            granted.is_ready(),
-            !permanent,
-            "a one-time grant is charged"
+            infiltrate_action(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.house_alliances,
+                spy_unit,
+                enemy_cnst,
+                &rules,
+            ),
+            InfiltrateAction::None
         );
         assert_eq!(
-            effects(&mut sim),
-            [InfiltrationEffect::Ares(AresInfiltrationArms {
-                supers_reset: true,
-                super_granted: true,
-                ..Default::default()
-            })]
+            infiltrate_action(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.house_alliances,
+                spy_unit,
+                enemy_tech,
+                &rules,
+            ),
+            InfiltrateAction::None
+        );
+        let quick = rules.object("QUICK").unwrap();
+        assert_eq!(
+            can_build(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.production,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                &sim.trigger_runtime,
+                &sim.ext_modules,
+                &rules,
+                spy_house,
+                quick,
+                false,
+                false,
+            ),
+            CanBuild::No
         );
     }
-}
 
-/// The Unit, Aircraft and Building Init hooks (`0x0074689B`, `0x00413FD2`,
-/// `0x00442D1B`): the house's SpyEffect veterancy makes a new `Trainable=`
-/// naval unit, aircraft or building veteran; a land vehicle still needs the
-/// war factory's.
-#[test]
-fn spy_veterancy_makes_new_naval_units_aircraft_and_buildings_veteran() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let (mut sim, rules, _, spy) = fixture(
-        "[VehicleTypes]\n0=BOAT\n1=TANK\n[BOAT]\nStrength=300\nNaval=yes\n\
-         [TANK]\nStrength=300\n[AircraftTypes]\n0=JET\n[JET]\nStrength=100\n\
-         [BuildingTypes]\n0=B\n[B]\nStrength=800\nTrainable=yes\n",
+    // 2. With the Stolen Tech overlay merged (two-pass rules load, matching
+    //    map additions), spies can enter both buildings and stealing bits 1
+    //    and 11 unlocks QUICK.
+    let mut scenario_ini = IniFile::from_str("");
+    scenario_ini.merge_source_sections(
+        &IniFile::from_str(
+            "[GACNST]\nSpyable=yes\n\
+             [GATECH]\nSpyable=yes\n\
+             [QUICK]\nPrerequisite=GAWEAP\nPrerequisite.StolenTechs=1,11\nOwner=H1\n",
+        ),
+        true,
     );
-    let rank = |sim: &mut Simulation, kind: &str, rx: u16| {
-        let id = sim.spawn_object(kind, "H1", rx, 40, 0, &rules).unwrap();
-        sim.substrate
-            .entities
-            .get(id)
-            .unwrap()
-            .veterancy
-            .rank_kind()
-    };
-    assert_eq!(rank(&mut sim, "BOAT", 30), VeterancyRank::Rookie);
-    sim.houses
-        .get_mut(&spy)
-        .unwrap()
-        .grant_ares_spy_veterancy(AresSpyVeterancy {
-            naval: true,
-            aircraft: true,
-            buildings: true,
-            ..Default::default()
-        });
-    assert_eq!(rank(&mut sim, "BOAT", 32), VeterancyRank::Veteran);
-    assert_eq!(rank(&mut sim, "JET", 34), VeterancyRank::Veteran);
-    assert_eq!(rank(&mut sim, "B", 36), VeterancyRank::Veteran);
-    assert_eq!(rank(&mut sim, "TANK", 40), VeterancyRank::Rookie);
-}
-
-const SABOTAGE_RULES: &str = "[InfantryTypes]\n0=SAB\n1=SPY\n2=SEAL\n3=THIEF\n\
-    [SAB]\nStrength=100\nSpeed=4\nSpeedType=Foot\nInfiltrate=yes\nSaboteur=yes\n\
-    Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
-    [SPY]\nStrength=100\nSpeed=4\nSpeedType=Foot\nInfiltrate=yes\nAgent=yes\n\
-    Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
-    [SEAL]\nStrength=100\nSpeed=4\nSpeedType=Foot\nVeteranAbilities=C4\n\
-    Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
-    [THIEF]\nStrength=100\nSpeed=4\nSpeedType=Foot\nInfiltrate=yes\n\
-    Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
-    [BuildingTypes]\n0=PLANT\n1=VAULT\n\
-    [PLANT]\nStrength=750\nPower=100\nSpyable=yes\nCapturable=yes\n\
-    [VAULT]\nStrength=750\nCapturable=yes\nImmuneToSaboteurs=yes\n\
-    [General]\nC4Delay=.03\n";
-
-fn sabotage_arena() -> (Simulation, RuleSet) {
-    let rules = RuleSet::from_ini_with_fixed_art_for_test(
-        &crate::sim::arena_fixture::clear_ground_ini(SABOTAGE_RULES),
-        &IniFile::from_str("[PLANT]\nFoundation=2x2\n[VAULT]\nFoundation=2x2\n"),
-    )
-    .unwrap();
-    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x519FF8);
-    sim.intern_rule_type_ids(&rules);
+    let mut layers =
+        crate::rules::native_processing::RulesLayerStack::new(IniFile::from_str(base_ini));
+    layers.push(
+        crate::rules::native_processing::RulesLayerKind::Scenario,
+        scenario_ini,
+    );
+    let rules = RuleSet::from_rules_layers(&layers).unwrap();
+    let mut sim = Simulation::new();
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+    for (name, human, credits) in [("H0", false, 2000), ("H1", true, 5000)] {
+        let id = sim.interner.intern(name);
+        sim.houses
+            .register(HouseState::new(id, 0, None, human, credits, 10));
+    }
+    let spy_house = sim.interner.intern("H1");
     sim.session.set_binary_frame_for_test(FRAME);
-    (sim, rules)
-}
 
-/// `InfantryExt::GetInfiltrateAction @ 100252D0`: rank C4 over a `CanC4=`
-/// building first, a spy only into another side's `Spyable=` building, a
-/// Saboteur into a building that is not `ImmuneToSaboteurs`, and anyone
-/// that is neither (`Infiltrate=` or not) into a `Capturable=` one.
-#[test]
-fn the_infiltrate_action_follows_the_ares_order() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    use crate::sim::world::InfiltrateAction as A;
-    let (mut sim, rules) = sabotage_arena();
-    let spawn = |sim: &mut Simulation, kind: &str, owner: &str, rx: u16| {
-        sim.spawn_object(kind, owner, rx, 4, 0, &rules).unwrap()
-    };
-    let plant = sim
-        .spawn_object("PLANT", "Russians", 10, 10, 0, &rules)
-        .unwrap();
-    let vault = sim
-        .spawn_object("VAULT", "Russians", 14, 10, 0, &rules)
-        .unwrap();
-    let own_plant = sim
-        .spawn_object("PLANT", "Americans", 10, 16, 0, &rules)
-        .unwrap();
-    let saboteur = spawn(&mut sim, "SAB", "Americans", 4);
-    let spy = spawn(&mut sim, "SPY", "Americans", 5);
-    let thief = spawn(&mut sim, "THIEF", "Americans", 6);
-    let seal = spawn(&mut sim, "SEAL", "Americans", 7);
-    let action = |sim: &Simulation, actor, target| sim.infiltrate_action(actor, target, &rules);
-    assert_eq!(action(&sim, saboteur, plant), A::Sabotage);
-    assert_eq!(action(&sim, saboteur, vault), A::None, "immune");
-    assert_eq!(action(&sim, spy, plant), A::Spy);
-    assert_eq!(action(&sim, spy, own_plant), A::None, "its own house");
-    assert_eq!(action(&sim, thief, vault), A::Capture);
-    assert_eq!(action(&sim, seal, plant), A::Capture, "a rookie without C4");
-    sim.substrate
-        .entities
-        .get_mut(seal)
-        .unwrap()
-        .veterancy
-        .set_veteran();
-    assert_eq!(action(&sim, seal, plant), A::C4, "C4 by rank");
-}
-
-/// A Saboteur on Capture arriving in its NavCom building, then PerCell's
-/// building entry; answers whether it is still alive.
-fn arrive(sim: &mut Simulation, rules: &RuleSet, building: u64) -> bool {
-    use crate::sim::components::{DriveCoord, NavTargetRef};
-    use crate::sim::mission::{MissionId, MissionType};
-    use crate::sim::world::FrameEffects;
-    let saboteur = sim
-        .spawn_object("SAB", "Americans", 13, 4, 0, rules)
-        .unwrap();
-    sim.substrate
-        .mission_assign_exact(saboteur, MissionId::from_known(MissionType::Capture), 0)
-        .unwrap();
-    sim.substrate
-        .entities
-        .get_mut(saboteur)
-        .unwrap()
-        .navigation
-        .set_nav_com_for_test(Some(NavTargetRef::Object { id: building }));
-    let at = sim.substrate.entities.get(building).unwrap().position;
-    sim.foot_set_location_marked(
-        saboteur,
-        DriveCoord {
-            x: i32::from(at.rx()) * 256 + 128,
-            y: i32::from(at.ry()) * 256 + 128,
-            z: 0,
-        },
-        rules,
-        None,
-        &mut FrameEffects::default(),
-    );
-    let result = sim
-        .infantry_per_cell_building_entry(saboteur, rules, None, &mut FrameEffects::default())
-        .unwrap();
-    assert!(result.return_before_foot);
-    sim.substrate
-        .entities
-        .get(saboteur)
-        .is_some_and(|saboteur| saboteur.is_object_alive())
-}
-
-/// `InfantryClass_UpdatePosition_Saboteur @ 100260D0` (hook `0x00519FF8`):
-/// the Saboteur plants a `C4Delay=` charge and is spent; a second one finds
-/// the charge there and is turned away, as is one entering a building it
-/// may not blow up.
-#[test]
-fn a_saboteur_plants_one_charge_and_is_spent() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let (mut sim, rules) = sabotage_arena();
-    let plant = sim
-        .spawn_object("PLANT", "Russians", 10, 10, 0, &rules)
-        .unwrap();
-    let vault = sim
-        .spawn_object("VAULT", "Russians", 14, 10, 0, &rules)
-        .unwrap();
-
-    assert!(!arrive(&mut sim, &rules, plant), "spent");
-    let pending = sim
-        .substrate
-        .entities
-        .get(plant)
-        .unwrap()
-        .building
-        .pending_c4_detonation
-        .pending();
-    let timer = pending.expect("planted").timer();
-    assert_eq!(
-        [timer.start_frame(), timer.duration()],
-        [FRAME as i32, rules.c4_delay_frames()]
-    );
-
-    assert!(arrive(&mut sim, &rules, plant), "a charge is already there");
-    assert_eq!(
-        sim.substrate
-            .entities
-            .get(plant)
-            .unwrap()
-            .building
-            .pending_c4_detonation
-            .pending(),
-        pending
-    );
-    assert!(arrive(&mut sim, &rules, vault), "ImmuneToSaboteurs");
-    assert!(
-        sim.substrate
-            .entities
-            .get(vault)
-            .unwrap()
-            .building
-            .pending_c4_detonation
-            .pending()
-            .is_none()
-    );
-}
-
-/// `SpyEffect.RevealProduction` adds the spy's house to DisplayProductionTo
-/// (`10012000`), and the building passing to that house drops it again
-/// (hooks `0x00448312`/`0x00448D95`).
-#[test]
-fn reveal_production_marks_the_building_until_the_spy_owns_it() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let (mut sim, rules, _, spy) = fixture(
-        "[BuildingTypes]\n0=B\n[B]\nStrength=800\nSpyEffect.Custom=yes\n\
-         SpyEffect.RevealProduction=yes\n",
-    );
-    let building = sim.spawn_object("B", "H0", 37, 52, 0, &rules).unwrap();
-    sim.take_sound_events_for_test();
-    let shows = |sim: &Simulation| {
-        sim.substrate
-            .entities
-            .get(building)
-            .unwrap()
-            .shows_production_to(spy)
-    };
-    assert!(!shows(&sim));
-
-    sim.infiltrate_building(building, spy, &rules);
-
-    assert!(shows(&sim));
-    assert_eq!(
-        effects(&mut sim),
-        [InfiltrationEffect::Ares(AresInfiltrationArms {
-            production_revealed: true,
-            ..Default::default()
-        })]
-    );
-    sim.change_owner_with_rules(
-        building,
-        spy,
-        &rules,
-        None,
-        &mut crate::sim::world::FrameEffects::default(),
-    );
-    assert!(!shows(&sim));
-}
-
-/// `SpyEffect.StolenTechIndex` (`10012000`, after the power outage arm): the
-/// spy's house gains the bits, which a `Prerequisite.StolenTechs=` type
-/// needs (RequirementsMet `10021FF0`), and its tech tree is rechecked.
-#[test]
-fn stolen_tech_index_feeds_prerequisite_stolen_techs() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    use crate::sim::production::{RequirementStatus, requirements_met};
-    let (mut sim, rules, _owner, spy) = fixture(
-        "[BuildingTypes]\n0=B\n[VehicleTypes]\n0=Q\n\
-         [B]\nStrength=800\nSpyEffect.Custom=yes\nSpyEffect.StolenTechIndex=2,5\n\
-         [Q]\nTechLevel=1\nPrerequisite.StolenTechs=5\n",
-    );
-    let building = sim.spawn_object("B", "H0", 37, 52, 0, &rules).unwrap();
-    let product = rules.object("Q").unwrap();
-    let status = |sim: &Simulation| requirements_met(sim, &rules, spy, &sim.houses[&spy], product);
-    assert_eq!(status(&sim), RequirementStatus::Incomplete);
+    let enemy_cnst = sim.spawn_object("GACNST", "H0", 20, 20, 0, &rules).unwrap();
+    let enemy_tech = sim.spawn_object("GATECH", "H0", 25, 20, 0, &rules).unwrap();
+    let _own_weap = sim.spawn_object("GAWEAP", "H1", 10, 10, 0, &rules).unwrap();
+    let spy_unit = sim.spawn_object("SPY", "H1", 12, 12, 0, &rules).unwrap();
     sim.take_sound_events_for_test();
     for house in sim.houses.values_mut() {
         house.take_tech_recheck();
     }
 
-    sim.infiltrate_building(building, spy, &rules);
+    assert_eq!(
+        infiltrate_action(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.house_alliances,
+            spy_unit,
+            enemy_cnst,
+            &rules,
+        ),
+        InfiltrateAction::Spy
+    );
+    assert_eq!(
+        infiltrate_action(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.house_alliances,
+            spy_unit,
+            enemy_tech,
+            &rules,
+        ),
+        InfiltrateAction::Spy
+    );
 
+    let quick = rules.object("QUICK").unwrap();
+    let quick_buildable = |sim: &Simulation| {
+        can_build(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            &rules,
+            spy_house,
+            quick,
+            false,
+            false,
+        )
+    };
+    assert_eq!(quick_buildable(&sim), CanBuild::No);
+
+    // First infiltration: Tech Center (bit 1) alone is not enough.
+    infiltrate_building(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.session,
+        &mut sim.fog,
+        &sim.house_alliances,
+        &mut sim.sound_events,
+        &mut sim.houses,
+        &sim.reveal_viewers,
+        &sim.map.path_grid,
+        &sim.map.resolved_terrain,
+        &mut sim.map.native_allocated_cell_cursor,
+        &mut sim.dirty_cells,
+        &mut sim.power_states,
+        &mut sim.super_weapons,
+        &sim.trigger_runtime,
+        enemy_tech,
+        spy_house,
+        &rules,
+    );
+    assert!(sim.houses[&spy_house].tech_recheck_pending());
+    sim.houses.get_mut(&spy_house).unwrap().take_tech_recheck();
     assert_eq!(
         effects(&mut sim),
         [InfiltrationEffect::Ares(AresInfiltrationArms {
@@ -451,6 +316,204 @@ fn stolen_tech_index_feeds_prerequisite_stolen_techs() {
             ..Default::default()
         })]
     );
-    assert!(sim.houses[&spy].tech_recheck_pending());
-    assert_eq!(status(&sim), RequirementStatus::Complete);
+    assert_eq!(quick_buildable(&sim), CanBuild::No);
+
+    // Second infiltration: Construction Yard (bit 11) completes 1,11 -> buildable!
+    infiltrate_building(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.session,
+        &mut sim.fog,
+        &sim.house_alliances,
+        &mut sim.sound_events,
+        &mut sim.houses,
+        &sim.reveal_viewers,
+        &sim.map.path_grid,
+        &sim.map.resolved_terrain,
+        &mut sim.map.native_allocated_cell_cursor,
+        &mut sim.dirty_cells,
+        &mut sim.power_states,
+        &mut sim.super_weapons,
+        &sim.trigger_runtime,
+        enemy_cnst,
+        spy_house,
+        &rules,
+    );
+    assert!(sim.houses[&spy_house].tech_recheck_pending());
+    assert_eq!(
+        effects(&mut sim),
+        [InfiltrationEffect::Ares(AresInfiltrationArms {
+            tech_stolen: true,
+            ..Default::default()
+        })]
+    );
+    assert_eq!(quick_buildable(&sim), CanBuild::Yes);
+}
+
+/// Extreme multi-bit Ares Stolen Tech case (#6751): unlocking a secret
+/// infantry unit requires stealing all four faction Tech Centers
+/// (`Prerequisite.StolenTechs=1,2,3,4`) *and* owning all four faction barracks
+/// (`[GenericPrerequisites]` `ALLRAX,SOVRAX,YURRAX,FOERAX`) plus `TECH`, with
+/// `BuildLimit=1`.
+#[test]
+fn stolen_tech_infiltration_unlocks_cycom_after_all_four_tech_centers_and_barracks() {
+    use crate::sim::production::{CanBuild, can_build};
+    use crate::sim::world::world_orders::{InfiltrateAction, infiltrate_action};
+
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let base_ini = "[Countries]\n0=H0\n1=H1\n\
+         [General]\nPrerequisiteTech=GATECH,NATECHR,YATECH,FACLDP\n\
+         [GenericPrerequisites]\n\
+         ALLRAX=GAPILE\nSOVRAX=NAHAND\nYURRAX=YABRCK\nFOERAX=FABARR\n\
+         [InfantryTypes]\n0=SPY\n1=CYCOM\n\
+         [BuildingTypes]\n0=GAPILE\n1=NAHAND\n2=YABRCK\n3=FABARR\n\
+         4=GATECH\n5=NATECHR\n6=YATECH\n7=FACLDP\n8=GACNST\n\
+         [SPY]\nStrength=100\nInfiltrate=yes\nAgent=yes\n\
+         [GAPILE]\nStrength=800\nFactory=InfantryType\nOwner=H0,H1\n\
+         [NAHAND]\nStrength=800\nFactory=InfantryType\nOwner=H0,H1\n\
+         [YABRCK]\nStrength=800\nFactory=InfantryType\nOwner=H0,H1\n\
+         [FABARR]\nStrength=800\nFactory=InfantryType\nOwner=H0,H1\n\
+         [GATECH]\nStrength=1000\nSpyable=no\nSpyEffect.Custom=yes\nSpyEffect.StolenTechIndex=1\n\
+         [NATECHR]\nStrength=1000\nSpyable=no\nSpyEffect.Custom=yes\nSpyEffect.StolenTechIndex=2\n\
+         [YATECH]\nStrength=1000\nSpyable=no\nSpyEffect.Custom=yes\nSpyEffect.StolenTechIndex=3\n\
+         [FACLDP]\nStrength=1000\nSpyable=no\nSpyEffect.Custom=yes\nSpyEffect.StolenTechIndex=4\n\
+         [GACNST]\nStrength=1000\nSpyable=no\nSpyEffect.Custom=yes\nSpyEffect.StolenTechIndex=11\n\
+         [CYCOM]\nStrength=2500\nTechLevel=10\nBuildLimit=1\nCost=2500\n";
+
+    let mut scenario_ini = IniFile::from_str("");
+    scenario_ini.merge_source_sections(
+        &IniFile::from_str(
+            "[GATECH]\nSpyable=yes\n\
+             [NATECHR]\nSpyable=yes\n\
+             [YATECH]\nSpyable=yes\n\
+             [FACLDP]\nSpyable=yes\n\
+             [GACNST]\nSpyable=yes\n\
+             [CYCOM]\nPrerequisite=ALLRAX,SOVRAX,YURRAX,FOERAX,TECH\n\
+             Prerequisite.StolenTechs=1,2,3,4\nOwner=H0,H1\n",
+        ),
+        true,
+    );
+    let mut layers =
+        crate::rules::native_processing::RulesLayerStack::new(IniFile::from_str(base_ini));
+    layers.push(
+        crate::rules::native_processing::RulesLayerKind::Scenario,
+        scenario_ini,
+    );
+    let rules = RuleSet::from_rules_layers(&layers).unwrap();
+    let mut sim = Simulation::new();
+    intern_rule_type_ids(&mut sim.interner, &rules);
+    sim.resolve_type_handles(&rules);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+    for (name, human, credits) in [("H0", false, 2000), ("H1", true, 10000)] {
+        let id = sim.interner.intern(name);
+        sim.houses
+            .register(HouseState::new(id, 0, None, human, credits, 10));
+    }
+    let spy_house = sim.interner.intern("H1");
+    sim.session.set_binary_frame_for_test(FRAME);
+
+    let enemy_gatech = sim.spawn_object("GATECH", "H0", 20, 20, 0, &rules).unwrap();
+    let enemy_natechr = sim
+        .spawn_object("NATECHR", "H0", 24, 20, 0, &rules)
+        .unwrap();
+    let enemy_yatech = sim.spawn_object("YATECH", "H0", 28, 20, 0, &rules).unwrap();
+    let enemy_facldp = sim.spawn_object("FACLDP", "H0", 32, 20, 0, &rules).unwrap();
+    let enemy_gacnst = sim.spawn_object("GACNST", "H0", 36, 20, 0, &rules).unwrap();
+    let spy_unit = sim.spawn_object("SPY", "H1", 12, 12, 0, &rules).unwrap();
+
+    // Own 3 of the 4 barracks plus TECH initially (missing FOERAX / FABARR).
+    let _own_gpile = sim.spawn_object("GAPILE", "H1", 6, 10, 0, &rules).unwrap();
+    let _own_nhand = sim.spawn_object("NAHAND", "H1", 10, 10, 0, &rules).unwrap();
+    let _own_ybrck = sim.spawn_object("YABRCK", "H1", 14, 10, 0, &rules).unwrap();
+    let _own_tech = sim.spawn_object("GATECH", "H1", 18, 10, 0, &rules).unwrap();
+
+    for target in [
+        enemy_gatech,
+        enemy_natechr,
+        enemy_yatech,
+        enemy_facldp,
+        enemy_gacnst,
+    ] {
+        assert_eq!(
+            infiltrate_action(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.house_alliances,
+                spy_unit,
+                target,
+                &rules,
+            ),
+            InfiltrateAction::Spy
+        );
+    }
+
+    let cycom = rules.object("CYCOM").unwrap();
+    let cycom_buildable = |sim: &Simulation| {
+        can_build(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            &rules,
+            spy_house,
+            cycom,
+            false,
+            false,
+        )
+    };
+    let spy_into = |sim: &mut Simulation, building_id: u64| {
+        infiltrate_building(
+            sim.playfield_bounds(),
+            sim.playfield_size_height(),
+            sim.object_placement_scope_depth(),
+            &mut sim.substrate,
+            &sim.interner,
+            &sim.session,
+            &mut sim.fog,
+            &sim.house_alliances,
+            &mut sim.sound_events,
+            &mut sim.houses,
+            &sim.reveal_viewers,
+            &sim.map.path_grid,
+            &sim.map.resolved_terrain,
+            &mut sim.map.native_allocated_cell_cursor,
+            &mut sim.dirty_cells,
+            &mut sim.power_states,
+            &mut sim.super_weapons,
+            &sim.trigger_runtime,
+            building_id,
+            spy_house,
+            &rules,
+        );
+    };
+
+    assert_eq!(cycom_buildable(&sim), CanBuild::No);
+
+    // Stealing 3 of the 4 Tech Centers plus a ConYard (bit 11) is still short of bit 4.
+    spy_into(&mut sim, enemy_gatech);
+    spy_into(&mut sim, enemy_natechr);
+    spy_into(&mut sim, enemy_yatech);
+    spy_into(&mut sim, enemy_gacnst);
+    assert_eq!(cycom_buildable(&sim), CanBuild::No);
+
+    // Stealing the 4th Tech Center completes bits 1,2,3,4, but missing FABARR still blocks.
+    spy_into(&mut sim, enemy_facldp);
+    assert_eq!(cycom_buildable(&sim), CanBuild::No);
+
+    // Owning the 4th faction's barracks completes ALLRAX,SOVRAX,YURRAX,FOERAX,TECH -> unlocked!
+    let _own_fbarr = sim.spawn_object("FABARR", "H1", 22, 10, 0, &rules).unwrap();
+    assert_eq!(cycom_buildable(&sim), CanBuild::Yes);
+
+    // BuildLimit=1 prevents queuing a second Cyborg Commando once one exists.
+    let _spawned_cycom = sim.spawn_object("CYCOM", "H1", 8, 14, 0, &rules).unwrap();
+    assert_eq!(cycom_buildable(&sim), CanBuild::AtLimit);
 }

@@ -6,34 +6,101 @@ fn corpus() -> &'static Value {
     crate::test_fixture::json("tools/spatial_oracle/object_health.json")
 }
 
-/// The scalar and callback-mutation comparisons call the same Object body as
+/// The scalar and callback-mutation comparisons run the same Object body as
 /// production. This adapter supplies only storage and explicitly observed sinks.
 struct LocalHealthHost<'a, F> {
-    entity: &'a mut GameEntity,
+    health: &'a mut Health,
+    status: &'a mut crate::sim::entity_store::HotStatus,
     strength: &'a Cell<i32>,
+    npatch: bool,
     callback: F,
 }
 
-impl<F: FnMut(&mut GameEntity, HealthCallback)> ObjectHealthHost for LocalHealthHost<'_, F> {
-    fn object(&self) -> Option<&GameEntity> {
-        Some(self.entity)
+/// One hit as the receiver runs it: admission, the Health write, then each
+/// call the hit asks for, made before the next is asked.
+fn receive<F: FnMut(&mut Health, &mut crate::sim::entity_store::HotStatus, HealthCallback)>(
+    host: &mut LocalHealthHost<'_, F>,
+    packet: &mut i32,
+    strength: i32,
+    admitted: bool,
+    building_no_c4: bool,
+    condition_red: f64,
+    source_present: bool,
+    ares: bool,
+) -> DamageState {
+    let Some(mut hit) = ObjectHit::admit(Some(*host.health), *packet, admitted, building_no_c4)
+    else {
+        return DamageState::Unaffected;
+    };
+    let facts = HitFacts {
+        strength,
+        condition_red,
+        source_present,
+        ares,
+        npatch_fixes: host.npatch,
+        suppress_attacked_tags: false,
+    };
+    for alive in [true, false] {
+        assert_an_unheard_hit_answers_as_its_calls_do(
+            *host.health,
+            *packet,
+            building_no_c4,
+            host.strength.get(),
+            alive,
+            &facts,
+        );
     }
+    let mut calls = commit(&mut hit, host.health, &facts);
+    *packet = hit.packet();
+    while let Some(call) = calls.next(LiveObject {
+        health: Some(host.health.current()),
+        alive: host.status.is_object_alive(),
+        strength: Some(host.strength.get()),
+    }) {
+        (host.callback)(host.health, host.status, call);
+    }
+    calls.result()
+}
 
-    fn object_mut(&mut self) -> Option<&mut GameEntity> {
-        Some(self.entity)
+/// The receiver asks for no calls when no Tag or module listens to a hit that
+/// leaves Health above 0. Its answer is then the one those calls would end
+/// with, had none of them changed anything.
+fn assert_an_unheard_hit_answers_as_its_calls_do(
+    health: Health,
+    packet: i32,
+    building_no_c4: bool,
+    strength: i32,
+    alive: bool,
+    facts: &HitFacts,
+) {
+    let commit_again = || {
+        let mut health = health;
+        let mut hit = ObjectHit::admit(Some(health), packet, true, building_no_c4)
+            .expect("the hit was admitted");
+        let calls = commit(&mut hit, &mut health, facts);
+        (calls, health.current())
+    };
+    let (quiet, _) = commit_again();
+    if !quiet.only_for_listeners() {
+        return;
     }
-
-    fn current_strength(&self) -> Option<i32> {
-        Some(self.strength.get())
+    let (mut heard, health) = commit_again();
+    while let Some(call) = heard.next(LiveObject {
+        health: Some(health),
+        alive,
+        strength: Some(strength),
+    }) {
+        assert!(
+            matches!(call, HealthCallback::Tag { .. }),
+            "only Tags hear of a hit that leaves {health} Health, got {call:?}"
+        );
     }
-
-    fn invoke(&mut self, callback: HealthCallback) {
-        (self.callback)(self.entity, callback);
-    }
+    assert_eq!(quiet.unheard(alive), heard.result());
 }
 
 fn observe_virtual(
-    entity: &mut GameEntity,
+    health: &mut Health,
+    status: &mut crate::sim::entity_store::HotStatus,
     callback: HealthCallback,
     mode: &str,
     kill_argument: i64,
@@ -56,8 +123,8 @@ fn observe_virtual(
         HealthCallback::Destroy => 1,
         HealthCallback::Tag { .. } => unreachable!(),
     };
-    let before = entity.health.current();
-    let alive_before = u8::from(entity.lifecycle.object_alive());
+    let before = health.current();
+    let alive_before = u8::from(status.is_object_alive());
     let mutation = match (callback, mode) {
         (HealthCallback::Changed, "heal_zero") => Some(0),
         (HealthCallback::Changed, "heal_negative") => Some(-17),
@@ -67,9 +134,9 @@ fn observe_virtual(
         _ => None,
     };
     let mut writes = Vec::new();
-    if let Some(health) = mutation {
-        entity.health.set_for_test(health);
-        writes.push(json!({"field":"actual", "value":health}));
+    if let Some(hp) = mutation {
+        health.set_for_test(hp);
+        writes.push(json!({"field":"actual", "value":hp}));
     }
     if matches!(
         (callback, mode),
@@ -77,12 +144,14 @@ fn observe_virtual(
             | (HealthCallback::Destroy, "destroy_clear_alive")
             | (HealthCallback::Kill, "kill_clear_alive")
     ) {
-        entity.lifecycle.set_object_alive_for_test(false);
+        status
+            .lifecycle_mut_for_test()
+            .set_object_alive_for_test(false);
         writes.push(json!({"field":"alive", "value":0}));
     }
     callbacks.push(json!({"slot":slot,"argument":argument,"health_before":before,
-                    "alive_before":alive_before,"supplied_writes":writes,"health_after":entity.health.current(),
-                    "alive_after":u8::from(entity.lifecycle.object_alive())}));
+                    "alive_before":alive_before,"supplied_writes":writes,"health_after":health.current(),
+                    "alive_after":u8::from(status.is_object_alive())}));
 }
 
 #[test]
@@ -95,22 +164,21 @@ fn actual_signed_object_commit_matches_original_packet_results_and_callbacks() {
         for row in rows {
             let input = &row["input"];
             let output = &row["output"];
-            let mut entity = GameEntity::test_default(1, "X", "Americans", 2, 2);
-            entity
-                .health
-                .set_for_test(input["current"].as_i64().unwrap() as i32);
-            entity
-                .lifecycle
+            let mut health = Health::new(input["current"].as_i64().unwrap() as i32);
+            let mut status = crate::sim::entity_store::HotStatus::default();
+            status
+                .lifecycle_mut_for_test()
                 .set_object_alive_for_test(input["alive"] == 1);
-            entity.estimated_health =
-                crate::sim::estimated_health::EstimatedHealth::from_raw(-987654321);
             let mut packet = input["damage"].as_i64().unwrap() as i32;
             let admitted = packet != 0;
             let mut callbacks = Vec::new();
             let strength = Cell::new(input["strength"].as_i64().unwrap() as i32);
-            let callback = |entity: &mut GameEntity, callback: HealthCallback| {
+            let callback = |health: &mut Health,
+                            status: &mut crate::sim::entity_store::HotStatus,
+                            callback: HealthCallback| {
                 observe_virtual(
-                    entity,
+                    health,
+                    status,
                     callback,
                     input["callback"].as_str().unwrap(),
                     0,
@@ -118,11 +186,13 @@ fn actual_signed_object_commit_matches_original_packet_results_and_callbacks() {
                 );
             };
             let mut host = LocalHealthHost {
-                entity: &mut entity,
+                health: &mut health,
+                status: &mut status,
                 strength: &strength,
+                npatch: false,
                 callback,
             };
-            let result = commit(
+            let result = receive(
                 &mut host,
                 &mut packet,
                 strength.get(),
@@ -134,11 +204,10 @@ fn actual_signed_object_commit_matches_original_packet_results_and_callbacks() {
             );
             drop(host);
             assert_eq!(
-                entity.health.current(),
+                health.current(),
                 output["actual"].as_i64().unwrap() as i32,
                 "{input}"
             );
-            assert_eq!(entity.estimated_health.get(), -987654321, "{input}");
             assert_eq!(
                 packet,
                 output["damage_packet"].as_i64().unwrap() as i32,
@@ -150,7 +219,7 @@ fn actual_signed_object_commit_matches_original_packet_results_and_callbacks() {
                 "{input}"
             );
             assert_eq!(
-                u8::from(entity.lifecycle.object_alive()),
+                u8::from(status.is_object_alive()),
                 output["alive"].as_u64().unwrap() as u8,
                 "{input}"
             );
@@ -186,14 +255,24 @@ fn receiver_commit_keeps_negative_heal_on_exact_zero_techno_tail_and_wide_hits()
         (-17, 1, true, -17, DamageState::Unaffected, false, false),
     ] {
         let mut world = crate::sim::world::Simulation::new();
-        let mut entity = GameEntity::test_default(1, "X", "Americans", 2, 2);
+        let mut entity =
+            crate::sim::game_entity::GameEntity::test_default(1, "X", "Americans", 2, 2);
         entity.set_type_ref_for_test(interner.intern("X"));
         entity.set_owner_for_test(interner.intern("Americans"));
-        entity.health.set_for_test(hp);
-        entity.lifecycle.set_object_alive_for_test(alive);
-        entity.estimated_health = crate::sim::estimated_health::EstimatedHealth::from_raw(-123);
         world.interner = interner.clone();
         world.substrate.entities.insert(entity);
+        {
+            let (_, mut hot) = world.substrate.entities.hot_slot_mut_for_test(1).unwrap();
+            hot.health_mut().set_for_test(hp);
+            hot.status_mut()
+                .lifecycle_mut_for_test()
+                .set_object_alive_for_test(alive);
+        }
+        *world
+            .substrate
+            .entities
+            .estimated_health_mut_for_test(1)
+            .unwrap() = crate::sim::estimated_health::EstimatedHealth::from_raw(-123);
         let event =
             EntityDamageEvent::area(1, damage, 0, super::super::RAD_NO_ATTACKER, None, warhead);
         let outcome = DamageOutcome {
@@ -204,6 +283,7 @@ fn receiver_commit_keeps_negative_heal_on_exact_zero_techno_tail_and_wide_hits()
             psychedelic_value: None,
             invulnerability_impact_damage: None,
             reached_survivor_postlude: true,
+            accepted: true,
         };
         let resolved = ResolvedReceiveDamage {
             outcome,
@@ -218,22 +298,18 @@ fn receiver_commit_keeps_negative_heal_on_exact_zero_techno_tail_and_wide_hits()
             &mut world,
             &rules,
             Some(resolved),
+            None,
             &mut crate::sim::world::FrameEffects::default(),
+            None,
             false,
         )
         .unwrap();
         assert_eq!(
-            world.substrate.entities.get(1).unwrap().health.current(),
+            world.substrate.entities.health(1).unwrap().current(),
             expected
         );
         assert_eq!(
-            world
-                .substrate
-                .entities
-                .get(1)
-                .unwrap()
-                .estimated_health
-                .get(),
+            world.substrate.entities.estimated_health(1).unwrap().get(),
             -123
         );
         assert_eq!(receipt.state, expected_state);
@@ -270,6 +346,54 @@ fn is_full_matches_the_masked_ratio_compare() {
             assert_eq!(health.is_full(strength), native, "{health:?} / {strength}");
         }
     }
+}
+
+/// NPatch #2968 (NPExt bug-fix changelog item 65): a hit landing exactly on
+/// `strength >> 1` is the yellow crossing, and the next hit from that boundary
+/// does not cross it again, so the yellow Tags (39 with a source, 42) run once.
+#[test]
+fn npatch_exact_yellow_hit_crosses_once() {
+    let strength = Cell::new(100);
+    let mut health = Health::new(100);
+    let mut status = crate::sim::entity_store::HotStatus::default();
+    status
+        .lifecycle_mut_for_test()
+        .set_object_alive_for_test(true);
+    let mut results = Vec::new();
+    let mut yellow_tags = Vec::new();
+    for damage in [50, 10] {
+        let mut host = LocalHealthHost {
+            health: &mut health,
+            status: &mut status,
+            strength: &strength,
+            npatch: true,
+            callback: |_: &mut Health,
+                       _: &mut crate::sim::entity_store::HotStatus,
+                       callback: HealthCallback| {
+                if let HealthCallback::Tag {
+                    kind: kind @ (39 | 42),
+                    ..
+                } = callback
+                {
+                    yellow_tags.push(kind);
+                }
+            },
+        };
+        let mut packet = damage;
+        results.push(receive(
+            &mut host,
+            &mut packet,
+            strength.get(),
+            true,
+            false,
+            0.25,
+            true,
+            false,
+        ));
+    }
+    assert_eq!(results, [DamageState::Yellow, DamageState::Damaged]);
+    assert_eq!(yellow_tags, [39, 42]);
+    assert_eq!(health.current(), 40);
 }
 
 #[path = "object_health_trigger_tests.rs"]

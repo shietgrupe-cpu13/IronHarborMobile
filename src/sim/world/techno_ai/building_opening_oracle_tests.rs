@@ -5,12 +5,18 @@
 use super::*;
 use crate::map::resolved_terrain::test_flat_ground_grid;
 use crate::rules::ini_parser::IniFile;
+use crate::sim::anim_class::anim_absolute_coord;
 use crate::sim::components::BuildingUp;
+use crate::sim::game_entity::EntityStoreFixtures;
+use crate::sim::game_entity::GameEntityFixtures;
 use crate::sim::house_state::HouseState;
 use crate::sim::native_identity::NativeUniqueIdCursor;
 use crate::sim::radio::{RadioMessage, RadioPayload, transmit, transmit_to_contact};
 use crate::sim::rng::{SimRng, trace_draws};
 use crate::sim::world::PlacementEvidence;
+use crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::world_spawn::spawn_object_limbo_at_height;
 use serde_json::{Value, json};
 
 fn corpus() -> &'static Value {
@@ -26,14 +32,29 @@ fn rng_digest(hex: String) -> String {
 }
 
 fn prior_building(sim: &mut Simulation, rules: &RuleSet, name: &str, x: u16, y: u16) -> u64 {
-    let id = sim
-        .spawn_object_limbo_at_height(name, "Americans", x, y, 0, 0, rules)
-        .unwrap();
+    let id = spawn_object_limbo_at_height(
+        &mut sim.substrate,
+        &mut sim.interner,
+        &sim.session,
+        &sim.object_placement_scope,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.houses,
+        &mut sim.planning,
+        name,
+        "Americans",
+        x,
+        y,
+        0,
+        0,
+        rules,
+    )
+    .unwrap();
     // The original joined corpus supplies admitted actors with6E4=0 and
     // excludes Unlimbo/discovery. The Unlimbo queues Construction, so its
     // discovery cannot run Grand_Opening; restore the supplied constructor
     // MissionCom before the join.
-    let prior_mission = sim.substrate.entities.get(id).unwrap().mission.clone();
+    let prior_mission = sim.substrate.entities.mission(id).unwrap();
     assert!(
         sim.reveal_constructed_object_at_height(
             id,
@@ -47,7 +68,7 @@ fn prior_building(sim: &mut Simulation, rules: &RuleSet, name: &str, x: u16, y: 
         )
         .is_some()
     );
-    sim.substrate.entities.get_mut(id).unwrap().mission = prior_mission;
+    *sim.substrate.entities.mission_mut_for_test(id).unwrap() = prior_mission;
     id
 }
 
@@ -58,7 +79,17 @@ fn joined_fixture(rules: &RuleSet, row: &Value) -> (Simulation, u64) {
     let mut sim = Simulation::new();
     // The joined original fixture stores3 at GameOptionsClass0xA8EB60.
     sim.session.game_options_mut_for_test().game_speed = 3;
-    sim.install_resolved_terrain_for_new_map(test_flat_ground_grid(24));
+    install_resolved_terrain_for_new_map(
+        &mut sim.terrain_objects,
+        &mut sim.houses,
+        &mut sim.movement_pass_cache,
+        &mut sim.map.resolved_terrain,
+        &mut sim.map.shared_cell_dummy,
+        &mut sim.map.real_cell_bridge_flags_0x1180,
+        &mut sim.map.dynamic_terrain_cells,
+        &mut sim.map.ice_cracks,
+        test_flat_ground_grid(24),
+    );
     crate::sim::arena_fixture::supply_native_map(&mut sim);
     let owner = sim.interner.intern("Americans");
     let mut house = HouseState::new(owner, 0, Some(owner), route == "player", 5000, 10);
@@ -67,8 +98,9 @@ fn joined_fixture(rules: &RuleSet, row: &Value) -> (Simulation, u64) {
     let id = prior_building(&mut sim, rules, name, 6, 9);
     let yard = prior_building(&mut sim, rules, "GACNST", 12, 12);
     {
-        let entity = sim.substrate.entities.get_mut(yard).unwrap();
-        entity.finish_building_construction_for_test();
+        let (entity, mut hot) = sim.substrate.entities.hot_slot_mut_for_test(yard).unwrap();
+        let (stage, mission) = hot.stage_and_mission_mut();
+        entity.finish_building_construction_for_test(stage, mission);
         entity.building_art.set_actually_placed_for_test(true);
         entity.building.building_last_operational.set_for_test(true);
     }
@@ -88,9 +120,8 @@ fn joined_fixture(rules: &RuleSet, row: &Value) -> (Simulation, u64) {
     if let Some(health) = input["health"].as_i64() {
         sim.substrate
             .entities
-            .get_mut(id)
+            .health_mut_for_test(id)
             .unwrap()
-            .health
             .set_for_test(health as i32);
     }
     let control = rules.buildup_control(name);
@@ -113,9 +144,7 @@ fn joined_fixture(rules: &RuleSet, row: &Value) -> (Simulation, u64) {
     }
     sim.substrate
         .entities
-        .get_mut(id)
-        .unwrap()
-        .install_building_up(entry, 0);
+        .install_building_up_for_test(id, entry, 0);
     if route == "player" {
         transmit(
             &mut sim,
@@ -138,24 +167,23 @@ fn joined_fixture(rules: &RuleSet, row: &Value) -> (Simulation, u64) {
 }
 
 fn assert_joined_frame(sim: &Simulation, id: u64, frame: &Value, context: &str) {
-    let entity = sim.substrate.entities.get(id).unwrap();
-    let stage = entity.native_stage();
+    let (entity, hot) = sim.substrate.entities.get_with_hot(id).unwrap();
+    let stage = hot.stage();
+    let mission = hot.mission();
     let building = json!({
         "bstate": entity.building_body_state().unwrap(),
         "done": entity.building_ready_latch(),
-        "mission": entity.mission.current().raw(),
-        "queued": entity.mission.queued().raw(),
+        "mission": mission.current().raw(),
+        "queued": mission.queued().raw(),
         "rate": stage.rate(),
         "stage": stage.value(),
-        "status": entity.mission.handler_state(),
+        "status": mission.handler_state(),
         "timer": [stage.timer().start_frame(), stage.timer().duration()],
     });
     assert_eq!(building, frame["building"], "{context}: building");
+    let body_facing = hot.body_facing();
     assert_eq!(
-        json!([
-            entity.body_facing.destination(),
-            entity.body_facing.start_word(),
-        ]),
+        json!([body_facing.destination(), body_facing.start_word(),]),
         frame["body_facing"],
         "{context}: both native FacingClass words"
     );
@@ -175,7 +203,7 @@ fn assert_joined_frame(sim: &Simulation, id: u64, frame: &Value, context: &str) 
         "{context}: operational sample"
     );
     // The middle native dword is unused timer storage, not logical state.
-    let timer = entity.mission.dispatch_timer();
+    let timer = mission.dispatch_timer();
     assert_eq!(
         [i64::from(timer.start_frame()), i64::from(timer.delay())],
         [
@@ -236,7 +264,13 @@ fn assert_joined_frame(sim: &Simulation, id: u64, frame: &Value, context: &str) 
             expected["z_adjust"].as_i64().unwrap(),
             "{context}: Z adjustment"
         );
-        let coord = sim.anim_absolute_coord(anim.stable_id()).unwrap();
+        let coord = anim_absolute_coord(
+            &sim.substrate.entities,
+            &sim.substrate.anims,
+            sim.map.resolved_terrain.as_ref(),
+            anim.stable_id(),
+        )
+        .unwrap();
         assert_eq!(
             json!([coord.x, coord.y, coord.z]),
             expected["location"],
@@ -467,21 +501,40 @@ fn stock_opening_matches_original_building_and_same_pass_anim_visits() {
                         // Techno common AI, repair and factory AI. Full object
                         // integration is checked by construction_tests and the
                         // separate normal-match production capture.
-                        sim.visit_building_operational(
+                        sim.visit_building_operational_for_test(
                             stable_id,
                             rules,
                             None,
                             &mut crate::sim::world::FrameEffects::default(),
                         );
-                        update_animation(sim, stable_id, rules);
-                        ready_commence(&sim.session, &mut sim.substrate, stable_id, true);
-                        dispatch(
-                            sim,
+                        update_animation(
+                            sim.object_placement_scope_depth(),
+                            &mut sim.substrate,
+                            &mut sim.interner,
+                            &sim.building_upgrade_art_names,
+                            &mut sim.terrain_objects,
+                            &sim.ore_growth_config,
+                            &mut sim.ore_growth_state,
+                            &sim.session,
+                            &mut sim.scenario_rng,
+                            &mut sim.native_unique_ids,
+                            &mut sim.fog,
+                            &mut sim.lifecycle_test_events,
+                            &mut sim.sound_events,
+                            &mut sim.projectiles,
+                            &mut sim.waves,
+                            &sim.houses,
+                            &mut sim.expiry_listeners,
+                            &mut sim.map,
+                            &mut sim.dirty_cells,
+                            &sim.power_states,
+                            &sim.super_weapons,
+                            &mut sim.alpha_shapes,
                             stable_id,
                             rules,
-                            &mut ObjectAiCtx::default(),
-                            &mut false,
                         );
+                        ready_commence(&sim.session, &mut sim.substrate, stable_id, true);
+                        dispatch(sim, stable_id, rules, &mut ObjectAiCtx::default());
                         ready_commence(&sim.session, &mut sim.substrate, stable_id, false);
                         apply_queued_body(&sim.session, &mut sim.substrate, stable_id);
                     }
@@ -553,7 +606,17 @@ fn place_selects_the_original_house_order_and_primary_factory() {
         )))
         .unwrap();
         let mut sim = Simulation::new();
-        sim.install_resolved_terrain_for_new_map(test_flat_ground_grid(24));
+        install_resolved_terrain_for_new_map(
+            &mut sim.terrain_objects,
+            &mut sim.houses,
+            &mut sim.movement_pass_cache,
+            &mut sim.map.resolved_terrain,
+            &mut sim.map.shared_cell_dummy,
+            &mut sim.map.real_cell_bridge_flags_0x1180,
+            &mut sim.map.dynamic_terrain_cells,
+            &mut sim.map.ice_cracks,
+            test_flat_ground_grid(24),
+        );
         crate::sim::arena_fixture::supply_native_map(&mut sim);
         let owner = sim.interner.intern("Americans");
         sim.houses
@@ -565,9 +628,7 @@ fn place_selects_the_original_house_order_and_primary_factory() {
         for id in ids {
             sim.substrate
                 .entities
-                .get_mut(id)
-                .unwrap()
-                .finish_building_construction_for_test();
+                .finish_building_construction_for_test(id);
             sim.production.clear_primary_factory(id);
         }
         (sim, rules, owner, ids)
@@ -575,23 +636,25 @@ fn place_selects_the_original_house_order_and_primary_factory() {
     for row in controls["find"].as_array().unwrap() {
         let (mut sim, rules, owner, ids) = fixture(row["naval"] == 1);
         for (index, id) in ids.into_iter().enumerate() {
-            let entity = sim.substrate.entities.get_mut(id).unwrap();
+            let (entity, mut hot) = sim.substrate.entities.hot_slot_mut_for_test(id).unwrap();
             // These controls supply flags and House insertion order. They
             // compare FindFactory, not the separate Limbo/sale producers.
-            entity
-                .lifecycle
+            hot.status_mut()
+                .lifecycle_mut_for_test()
                 .set_in_limbo_for_test(row["limbo"][index] == 1);
             match row["selling"][index].as_u64().unwrap() {
                 1 => {
                     queue_entity_mission_deferred(
                         entity,
+                        hot.mission_mut(),
                         MissionId::from_known(MissionType::Selling),
                     );
-                    commence_entity_mission(entity, 0);
+                    commence_entity_mission(entity, hot.mission_mut(), 0);
                 }
                 2 => {
                     queue_entity_mission_deferred(
                         entity,
+                        hot.mission_mut(),
                         MissionId::from_known(MissionType::Selling),
                     );
                 }
@@ -609,7 +672,15 @@ fn place_selects_the_original_house_order_and_primary_factory() {
             .map(|index| ids[index]);
         assert_eq!(
             find_factory(
-                &sim,
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.production,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                &sim.trigger_runtime,
+                &sim.ext_modules,
                 &rules,
                 owner,
                 rules.object("GAPOWR").unwrap(),
@@ -632,7 +703,15 @@ fn place_selects_the_original_house_order_and_primary_factory() {
         // 0x00448142..0x00448150 returns whether this building's own
         // +3D3 changed.
         let before = sim.production.is_primary_factory(ids[index]);
-        initialize_factory_primary(&mut sim, &rules, ids[index]);
+        initialize_factory_primary(
+            sim.playfield_bounds(),
+            &sim.substrate.entities,
+            &sim.interner,
+            &mut sim.production,
+            &mut sim.houses,
+            &rules,
+            ids[index],
+        );
         let after = sim.production.is_primary_factory(ids[index]);
         assert_eq!(
             u8::from(before != after),

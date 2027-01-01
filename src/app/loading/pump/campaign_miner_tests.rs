@@ -98,7 +98,7 @@ fn load_campaign(
         initial,
         context,
         rules_prefix: mut prepared_rules_prefix,
-    } = request.prepare_initial(initial).unwrap();
+    } = *request.prepare_initial(initial).unwrap();
     let dummy = process.shared_cell_dummy.clone();
     let (rules, cache, audio) = process.native_rules_mut_with_tile_cache();
     let mut result = init::load_map_from_initial(
@@ -144,8 +144,8 @@ fn dispatch(runtime: &mut crate::sim::runtime::SimRuntime, miner: u64) -> Option
                 &mut crate::sim::world::FrameEffects::default(),
             )
             .unwrap();
-        let entity = runtime.simulation.entities().get(miner).unwrap();
-        if entity.mission.dispatch_timer().delay() != 0 {
+        let (entity, hot) = runtime.simulation.entities().get_with_hot(miner).unwrap();
+        if hot.mission().dispatch_timer().delay() != 0 {
             return match entity.navigation.nav_com() {
                 Some(NavTargetRef::Cell { rx, ry }) => Some((rx, ry)),
                 None => None,

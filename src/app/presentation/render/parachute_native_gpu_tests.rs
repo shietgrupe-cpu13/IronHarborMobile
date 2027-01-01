@@ -28,7 +28,6 @@ use crate::render::sprite_atlas::{
 use crate::render::tactical_draw_plan::RenderZPolicy;
 use crate::render::terrain_draw::TerrainDrawRenderer;
 use crate::render::terrain_draw_gpu_tests::{Gpu, camera, clear, encoded, seed_depth_grid};
-use crate::render::voxel_image_cache::VoxelImageCache;
 use crate::rules::effect_asset_catalog::tolerant_anim_class_roots;
 use crate::rules::house_colors::HouseColorIndex;
 use crate::rules::ruleset::RuleSet;
@@ -221,18 +220,16 @@ impl Scene {
             false,
         );
         let order = NativeDisplayOrder::from_world(&sim, None);
-        let voxel_images = RefCell::new(VoxelImageCache::default());
-        let zshape_skips = std::cell::RefCell::default();
         let mut parents = PlannedObjects::default();
         build_shp_instances_from_inputs(
             &ShpInputs {
+                motion: None,
+                diagnostics: None,
                 runtime: &self.runtime,
                 frame: &presented,
                 atlas: Some(atlas),
                 overlay_atlas: None,
                 unit_atlas: None,
-                voxel_images: &voxel_images,
-                zshape_skips: &zshape_skips,
                 depth_tested_images: None,
                 camera: vera_camera(),
                 render_size: SIZE,
@@ -240,7 +237,6 @@ impl Scene {
                 building_viewport: crate::app::presentation::render::tactical_world_viewport(
                     vera_camera(),
                     CLIP,
-                    None,
                 ),
                 axis: DepthAxis::NONE,
                 local_owner: Some(OWNER),
@@ -267,6 +263,7 @@ impl Scene {
         let detail = RefCell::new(detail);
         let hidden = Default::default();
         let input = DisplayEffectInputs {
+            unit_motion: None,
             sim,
             frame: &presented,
             rules: &self.runtime.resources.rules,
@@ -383,6 +380,7 @@ fn retail_parachute_actual_emitter_matches_original_component_planes() {
                 &gpu.queue,
                 &batch,
                 scene.runtime.simulation.entities(),
+                false,
                 &assets,
                 &theater.unit_palette,
                 "tem",

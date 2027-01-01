@@ -6,7 +6,7 @@
 //! shared atlas. Layout does not depend on the draw scale, so one cached
 //! layout serves every scale.
 //!
-//! One font stack, all of it drawn in whole pixels as GAME.FNT is:
+//! Classic uses GAME.FNT before the bundled fallback fonts:
 //! - GAME.FNT itself, as an outline font of pixel squares ([`fnt_font`]),
 //!   with its missing letters drawn in its style ([`fnt_fill`]); without the
 //!   game's files, those drawn letters alone.
@@ -16,18 +16,24 @@
 //!   starts, the others the first time text needs one ([`web_fonts`]). An
 //!   installer's build reads those others from the languages folder.
 //!
-//! Every glyph, GAME.FNT's own too, draws as hard pixels on the line's native
+//! In Classic, every glyph draws as hard pixels on the line's native
 //! grid ([`pixels`]), so a glyph off that grid, squeezed narrower or shrunk
 //! still lights whole pixels.
+//! Noto prefers the bundled faces and rasterizes their coverage at display size.
+//! While VERA's HD art draws the interface ([`crate::render::hd_switch::interface`])
+//! Classic text drawn larger than native has smooth outlines instead ([`smooth`]):
+//! the same letters in the same places.
 //!
 //! Presentation only: nothing here reaches the simulation.
 
 mod atlas;
 mod fnt_fill;
-pub(crate) mod fnt_font;
-pub(crate) mod fonts;
+pub mod fnt_font;
+pub mod fonts;
+mod letters;
 mod pixels;
-pub(crate) mod web_fonts;
+mod smooth;
+pub mod web_fonts;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -41,7 +47,7 @@ use parley::{
 
 use crate::render::batch::{BatchRenderer, BatchTexture, SpriteInstance};
 
-pub(crate) use atlas::SUBPIXEL_STEPS;
+pub use atlas::SUBPIXEL_STEPS;
 use atlas::{GlyphAtlas, GlyphKey, SIZE_STEPS};
 use fonts::{BASELINE, CJK_WEIGHT, LATIN_WEIGHT, LATIN_WIDTH_PERCENT, OTHER_WEIGHT, TextClass};
 
@@ -73,53 +79,48 @@ impl Fit {
     fn width(self) -> f32 {
         FIT_STEPS[usize::from(self.0)]
     }
-
-    /// Each width the steps narrow text to, as designed first.
-    fn widths() -> impl Iterator<Item = f32> {
-        FIT_STEPS.into_iter()
-    }
 }
 
 /// One positioned glyph of a shaped line, in native pixels.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ShapedGlyph {
+pub struct ShapedGlyph {
     font: u16,
     coords: u16,
-    pub(crate) id: u16,
+    pub id: u16,
     /// Pen position from the line's left edge.
-    pub(crate) x: f32,
+    pub x: f32,
     /// Offset from the baseline, y down.
-    pub(crate) y: f32,
-    pub(crate) size: f32,
+    pub y: f32,
+    pub size: f32,
     /// Byte offset of the glyph's cluster in the shaped text.
-    pub(crate) cluster: u32,
+    pub cluster: u32,
     /// GAME.FNT's missing-glyph stand-in: no font has the character.
-    pub(crate) missing: bool,
+    pub missing: bool,
 }
 
 /// One line of shaped text.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ShapedLine {
+pub struct ShapedLine {
     /// Byte range in the shaped text, without the trailing whitespace a wrap
     /// broke after.
-    pub(crate) start: usize,
-    pub(crate) end: usize,
+    pub start: usize,
+    pub end: usize,
     /// Advance without trailing whitespace, native pixels.
-    pub(crate) width: f32,
+    pub width: f32,
     /// The paragraph runs right to left.
-    pub(crate) rtl: bool,
+    pub rtl: bool,
     /// A word too long for the line was split at its end.
-    pub(crate) split: bool,
-    pub(crate) glyphs: Vec<ShapedGlyph>,
+    pub split: bool,
+    pub glyphs: Vec<ShapedGlyph>,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ShapedText {
-    pub(crate) lines: Vec<ShapedLine>,
+pub struct ShapedText {
+    pub lines: Vec<ShapedLine>,
 }
 
 impl ShapedText {
-    pub(crate) fn width(&self) -> f32 {
+    pub fn width(&self) -> f32 {
         self.lines.iter().map(|line| line.width).fold(0.0, f32::max)
     }
 }
@@ -133,10 +134,13 @@ struct FontSlot {
     /// native grid: glyph 0 is native's missing-glyph stand-in. The bundled
     /// fonts' glyphs draw through [`pixels`] instead.
     original: bool,
+    /// Narrow faces have a compact shaping table. The actual glyph comes
+    /// from these pixel rectangles on its first atlas miss.
+    narrow: Option<(Arc<fnt_font::FaceSource>, f32)>,
 }
 
 /// The engine: fonts, cached layouts and the glyph atlas.
-pub(crate) struct TextEngine {
+pub struct TextEngine {
     fonts: FontContext,
     layout_cx: LayoutContext<()>,
     scale_cx: swash::scale::ScaleContext,
@@ -157,9 +161,13 @@ pub(crate) struct TextEngine {
     /// GAME.FNT's family at each width a [`Fit`] narrows to, as designed
     /// first ([`fnt_font`]).
     original_families: Vec<(f32, String)>,
+    original_source: Option<Arc<fnt_font::FaceSource>>,
     /// GAME.FNT's slot and the glyph each of its code points draws with.
     original_slot: Option<u16>,
-    layouts: HashMap<(u32, Fit), HashMap<String, Arc<ShapedText>>>,
+    noto: bool,
+    /// Whether the last frame's text had smooth outlines for VERA's HD art.
+    hd: bool,
+    layouts: HashMap<(u32, Fit, bool), HashMap<String, Arc<ShapedText>>>,
     cached_layouts: usize,
     atlas: GlyphAtlas,
     /// The interface language, so CJK text takes its region's glyph forms
@@ -177,7 +185,7 @@ const LAYOUT_CACHE_LIMIT: usize = 8192;
 
 /// How many fonts the browser build has fetched ([`web_fonts`]): text drawn
 /// before one arrived may draw differently after.
-pub(crate) fn fetched_fonts() -> usize {
+pub fn fetched_fonts() -> usize {
     web_fonts::arrivals()
 }
 
@@ -192,7 +200,11 @@ fn original_family(families: &[(f32, String)], fit: Fit) -> Option<&str> {
 }
 
 impl TextEngine {
-    pub(crate) fn new(gpu: Option<(&wgpu::Device, &wgpu::Queue, &BatchRenderer)>) -> Self {
+    pub fn new(gpu: Option<(&wgpu::Device, &wgpu::Queue, &BatchRenderer)>) -> Self {
+        #[cfg(target_os = "android")]
+        if fonts::map_picture() {
+            return Self::with_fonts(gpu, [], None);
+        }
         Self::with_fonts(gpu, fonts::bundled(), crate::i18n::installed_language_dir())
     }
 
@@ -224,7 +236,10 @@ impl TextEngine {
             arrivals_seen: 0,
             font_folder,
             original_families: Vec::new(),
+            original_source: None,
             original_slot: None,
+            noto: false,
+            hd: false,
             layouts: HashMap::new(),
             cached_layouts: 0,
             atlas: GlyphAtlas::new(gpu),
@@ -282,7 +297,7 @@ impl TextEngine {
         for c in text.chars() {
             if let Some(place) = web_fonts::owner(c)
                 && self.unfetched.iter().any(|&(waiting, _)| waiting == place)
-                && !self.original_draws(c)
+                && (self.noto || !self.original_draws(c))
             {
                 web_fonts::fetch(place, self.font_folder.as_deref());
             }
@@ -301,7 +316,7 @@ impl TextEngine {
     /// The engine without GAME.FNT (no game files yet, or a damaged
     /// archive): the letters it lacks, drawn in its style ([`fnt_fill`]),
     /// stand in for all of its own.
-    pub(crate) fn without_fnt(gpu: Option<(&wgpu::Device, &wgpu::Queue, &BatchRenderer)>) -> Self {
+    pub fn without_fnt(gpu: Option<(&wgpu::Device, &wgpu::Queue, &BatchRenderer)>) -> Self {
         use crate::render::bit_font::{BITMAP_ROWS, CELL_HEIGHT};
         let mut engine = Self::new(gpu);
         engine.set_original_font(fnt_font::FntFont::build(
@@ -328,6 +343,7 @@ impl TextEngine {
                     index,
                     baseline_shift,
                     original,
+                    narrow: None,
                 });
                 self.slot_of.insert((blob.id(), index), slot);
             }
@@ -336,17 +352,38 @@ impl TextEngine {
     }
 
     /// Put GAME.FNT ahead of the bundled fonts.
-    pub(crate) fn set_original_font(&mut self, font: fnt_font::FntFont) {
+    pub fn set_original_font(&mut self, font: fnt_font::FntFont) {
         let first_slot = self.slots.len() as u16;
         self.original_families.clear();
-        for (width, data) in font.faces {
-            let families = self.register(Blob::new(Arc::new(data)), 0.0, true);
-            if let Some(family) = families.into_iter().next() {
-                self.original_families.push((width, family));
-            }
-        }
+        self.original_source = Some(Arc::new(font.source));
+        self.ensure_original_width(Fit::NONE);
         self.original_slot = (usize::from(first_slot) < self.slots.len()).then_some(first_slot);
         self.clear_layouts();
+    }
+
+    /// The full-width face owns the original slot. Narrow faces use the
+    /// same glyph order and rounding, and only occupy slots once requested.
+    fn ensure_original_width(&mut self, fit: Fit) {
+        let Some(source) = &self.original_source else {
+            return;
+        };
+        let width = fit.width();
+        if self.original_families.iter().any(|&(w, _)| w == width) {
+            return;
+        }
+        let narrow = (fit != Fit::NONE).then(|| (Arc::clone(source), width));
+        let data = source.face(width, narrow.is_some());
+        let first = self.slots.len();
+        let families = self.register(Blob::new(Arc::new(data)), 0.0, true);
+        for slot in &mut self.slots[first..] {
+            slot.narrow = narrow.clone();
+        }
+        if let Some(family) = families.into_iter().next() {
+            self.original_families.push((width, family));
+            if self.original_families.len() == FIT_STEPS.len() {
+                self.original_source = None;
+            }
+        }
     }
 
     /// Read the interface language (`i18n::interface_language`) again when
@@ -377,24 +414,56 @@ impl TextEngine {
         self.cached_layouts = 0;
     }
 
-    pub(crate) fn atlas_texture(&self) -> Option<&BatchTexture> {
+    pub fn set_noto(&mut self, enabled: bool) {
+        if self.noto != enabled {
+            self.noto = enabled;
+            self.clear_layouts();
+        }
+    }
+
+    pub fn uses_noto(&self) -> bool {
+        self.noto
+    }
+
+    pub fn atlas_texture(&self) -> Option<&BatchTexture> {
         self.atlas.texture()
     }
 
-    pub(crate) fn begin_frame(&mut self, gpu: Option<(&wgpu::Device, &BatchRenderer)>) {
+    pub fn atlas_epoch(&self) -> std::sync::Weak<()> {
+        self.atlas.epoch()
+    }
+
+    pub fn begin_frame(&mut self, gpu: Option<(&wgpu::Device, &BatchRenderer)>) {
+        // Batches kept from the frames before hold the other glyphs.
+        let hd = crate::render::hd_switch::interface();
+        if std::mem::replace(&mut self.hd, hd) != hd {
+            self.atlas.renew_epoch();
+        }
         self.atlas.begin_frame(gpu);
     }
 
     /// Shape `text` at `fit`, wrapping at `max_width` native pixels (0: one
     /// line per paragraph). Cached.
-    pub(crate) fn shape(&mut self, text: &str, max_width: u32, fit: Fit) -> Arc<ShapedText> {
+    #[cfg(test)]
+    pub fn shape(&mut self, text: &str, max_width: u32, fit: Fit) -> Arc<ShapedText> {
+        self.shape_weighted(text, max_width, fit, false)
+    }
+
+    pub fn shape_weighted(
+        &mut self,
+        text: &str,
+        max_width: u32,
+        fit: Fit,
+        bold: bool,
+    ) -> Arc<ShapedText> {
+        let bold = self.noto && bold;
         self.follow_interface_language();
         if !self.unfetched.is_empty() {
             self.add_fetched_fonts();
         }
         if let Some(shaped) = self
             .layouts
-            .get(&(max_width, fit))
+            .get(&(max_width, fit, bold))
             .and_then(|layouts| layouts.get(text))
         {
             return Arc::clone(shaped);
@@ -404,20 +473,23 @@ impl TextEngine {
             // A font read from the languages folder has already come.
             self.add_fetched_fonts();
         }
+        if !text.is_empty() && fit != Fit::NONE {
+            self.ensure_original_width(fit);
+        }
         crate::render::text_audit::laid_out(text);
-        let shaped = Arc::new(self.shape_uncached(text, max_width, fit));
+        let shaped = Arc::new(self.shape_uncached(text, max_width, fit, bold));
         if self.cached_layouts >= LAYOUT_CACHE_LIMIT {
             self.clear_layouts();
         }
         self.cached_layouts += 1;
         self.layouts
-            .entry((max_width, fit))
+            .entry((max_width, fit, bold))
             .or_default()
             .insert(text.to_owned(), Arc::clone(&shaped));
         shaped
     }
 
-    fn shape_uncached(&mut self, text: &str, max_width: u32, fit: Fit) -> ShapedText {
+    fn shape_uncached(&mut self, text: &str, max_width: u32, fit: Fit, bold: bool) -> ShapedText {
         let mut lines = Vec::new();
         for (start, end) in paragraphs(text) {
             let paragraph = &text[start..end];
@@ -430,10 +502,10 @@ impl TextEngine {
                 continue;
             }
             if max_width == 0 && paragraph.contains('\t') {
-                lines.push(self.shape_tabbed(paragraph, start, fit));
+                lines.push(self.shape_tabbed(paragraph, start, fit, bold));
             } else {
                 let paragraph = paragraph.replace('\t', " ");
-                self.shape_paragraph(&paragraph, start, max_width, fit, &mut lines);
+                self.shape_paragraph(&paragraph, start, max_width, fit, bold, &mut lines);
             }
         }
         ShapedText { lines }
@@ -441,7 +513,7 @@ impl TextEngine {
 
     /// GAME.FNT's tab stops: every [`crate::render::bit_font::TAB_WIDTH`]
     /// pixels from the line start.
-    fn shape_tabbed(&mut self, paragraph: &str, start: usize, fit: Fit) -> ShapedLine {
+    fn shape_tabbed(&mut self, paragraph: &str, start: usize, fit: Fit, bold: bool) -> ShapedLine {
         let tab = crate::render::bit_font::TAB_WIDTH as f32;
         let mut line = ShapedLine {
             start,
@@ -461,7 +533,7 @@ impl TextEngine {
                 continue;
             }
             let mut segment_lines = Vec::new();
-            self.shape_paragraph(segment, offset, 0, fit, &mut segment_lines);
+            self.shape_paragraph(segment, offset, 0, fit, bold, &mut segment_lines);
             for segment_line in segment_lines {
                 line.rtl |= segment_line.rtl;
                 line.glyphs
@@ -485,17 +557,23 @@ impl TextEngine {
         base: usize,
         max_width: u32,
         fit: Fit,
+        bold: bool,
         lines: &mut Vec<ShapedLine>,
     ) {
         let mut stack: Vec<FontFamilyName<'_>> = Vec::with_capacity(self.bundled_stack.len() + 1);
-        if let Some(family) = original_family(&self.original_families, fit) {
-            stack.push(FontFamilyName::Named(Cow::Borrowed(family)));
+        let original = original_family(&self.original_families, fit)
+            .map(|family| FontFamilyName::Named(Cow::Borrowed(family)));
+        if !self.noto {
+            stack.extend(original.clone());
         }
         stack.extend(
             self.bundled_stack
                 .iter()
                 .map(|(_, family)| FontFamilyName::Named(Cow::Borrowed(family.as_str()))),
         );
+        if self.noto {
+            stack.extend(original);
+        }
         let locale = self
             .locale
             .as_deref()
@@ -513,9 +591,16 @@ impl TextEngine {
             &stack,
         ))));
         builder.push_default(StyleProperty::FontSize(TextClass::Latin.size()));
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(LATIN_WEIGHT)));
+        // Noto Sans has a real 700 weight. CJK continues to use its regular
+        // face below so dense ideographs keep their open counters.
+        let (weight, width) = if self.noto {
+            (if bold { 700.0 } else { 400.0 }, 100.0)
+        } else {
+            (LATIN_WEIGHT, LATIN_WIDTH_PERCENT)
+        };
+        builder.push_default(StyleProperty::FontWeight(FontWeight::new(weight)));
         builder.push_default(StyleProperty::FontWidth(FontWidth::from_percentage(
-            LATIN_WIDTH_PERCENT * fit.width(),
+            width * fit.width(),
         )));
         builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
         builder.push_default(StyleProperty::Locale(locale));
@@ -615,7 +700,7 @@ impl TextEngine {
     /// Emit `line`'s glyphs with its left edge at `origin` (device pixels,
     /// the top of the line) and every native pixel `scale` device pixels.
     /// `tint` picks each glyph's colour, or `None` to leave it out.
-    pub(crate) fn emit_line(
+    pub fn emit_line(
         &mut self,
         line: &ShapedLine,
         origin: [f32; 2],
@@ -630,14 +715,20 @@ impl TextEngine {
             // A glyph draws on the line's native pixel grid: its pen's whole
             // native pixel places it, and the rest of the pen position goes
             // into which pixels it lights.
-            let (x, phase_x) = split_phase(glyph.x);
-            let (y, phase_y) = split_phase(BASELINE + slot.baseline_shift + glyph.y);
+            let baseline = BASELINE + slot.baseline_shift + glyph.y;
+            let (x, y, phase) = if self.noto && !slot.original {
+                (glyph.x, baseline, 0)
+            } else {
+                let (x, phase_x) = split_phase(glyph.x);
+                let (y, phase_y) = split_phase(baseline);
+                (x, y, phase_x | phase_y << 4)
+            };
             if let Some(instance) = self.place_glyph(
                 glyph.font,
                 glyph.coords,
                 glyph.id,
                 glyph.size * scale,
-                (glyph.size, phase_x | phase_y << 4),
+                (glyph.size, phase),
                 [origin[0] + x * scale, origin[1] + y * scale],
                 depth,
                 color,
@@ -662,10 +753,13 @@ impl TextEngine {
         tint: [f32; 3],
     ) -> Option<SpriteInstance> {
         let (whole_x, subpixel) = split_subpixel(pen[0]);
+        let smooth = self.noto && !self.slots[usize::from(font)].original;
         let key = GlyphKey {
             font,
             coords,
             glyph: id,
+            smooth,
+            hd: !smooth && pixel_size > native_size * 1.01 && crate::render::hd_switch::interface(),
             size: (pixel_size * SIZE_STEPS).round() as u32,
             subpixel,
             native: (native_size * SIZE_STEPS).round() as u32,
@@ -704,8 +798,43 @@ impl TextEngine {
     /// `key`'s native pixels scaled to its size ([`pixels`]) and where they
     /// hang from the pen, or `None` for a glyph with no pixels.
     fn render_glyph(&mut self, key: GlyphKey) -> Option<RasterGlyph> {
+        // GAME.FNT's faces hold the same glyphs, each narrowed to a width: a
+        // smooth one is the glyph as designed, squeezed.
         let slot = &self.slots[usize::from(key.font)];
-        let font = swash::FontRef::from_index(slot.data.as_ref(), slot.index as usize)?;
+        let designed = self
+            .original_slot
+            .zip(slot.narrow.as_ref().map(|&(_, width)| width))
+            .filter(|_| key.hd);
+        let (font_slot, width) = designed.unwrap_or((key.font, 1.0));
+        let slot = &self.slots[usize::from(font_slot)];
+        let narrow;
+        let (font, glyph) = if let Some((source, width)) = &slot.narrow {
+            narrow = source.raster_face(*width, key.glyph)?;
+            (swash::FontRef::from_index(&narrow, 0)?, 0)
+        } else {
+            (
+                swash::FontRef::from_index(slot.data.as_ref(), slot.index as usize)?,
+                key.glyph,
+            )
+        };
+        let subpixel = f32::from(key.subpixel) / f32::from(SUBPIXEL_STEPS);
+        if key.smooth {
+            use swash::scale::{Render, Source};
+            let mut scaler = self
+                .scale_cx
+                .builder(font)
+                .size(key.size as f32 / SIZE_STEPS)
+                .normalized_coords(self.coords[usize::from(key.coords)].iter())
+                .build();
+            let image = Render::new(&[Source::Outline])
+                .offset(swash::zeno::Vector::new(subpixel, 0.0))
+                .render(&mut scaler, glyph)?;
+            return Some(RasterGlyph {
+                size: [image.placement.width, image.placement.height],
+                offset: [image.placement.left, -image.placement.top],
+                alpha: image.data,
+            });
+        }
         let mut scaler = self
             .scale_cx
             .builder(font)
@@ -713,20 +842,32 @@ impl TextEngine {
             .normalized_coords(self.coords[usize::from(key.coords)].iter())
             .build();
         let phase = [key.phase & 0xF, key.phase >> 4].map(|p| f32::from(p) / PHASE_STEPS);
-        let lit = pixels::of_outline(&scaler.scale_outline(key.glyph)?, phase);
-        let subpixel = f32::from(key.subpixel) / f32::from(SUBPIXEL_STEPS);
-        pixels::scaled(&lit, key.size as f32 / key.native as f32, subpixel)
+        let outline = scaler.scale_outline(glyph)?;
+        let scale = key.size as f32 / key.native as f32;
+        if key.hd {
+            let letter = if slot.original {
+                let mut letter = smooth::letter(&pixels::of_outline(&outline, [0.0; 2]));
+                if key.native == (fonts::LATIN_SIZE * SIZE_STEPS).round() as u32 {
+                    smooth::sharpen_tops(&mut letter, scale);
+                }
+                letter
+            } else {
+                pixels::segments(&outline)
+            };
+            return smooth::filled(&smooth::scaled(letter, width, phase, scale, subpixel));
+        }
+        pixels::scaled(&pixels::of_outline(&outline, phase), scale, subpixel)
     }
 
     /// GAME.FNT's outline font's slot.
     #[cfg(test)]
-    pub(crate) fn original_slot(&self) -> Option<u16> {
+    pub fn original_slot(&self) -> Option<u16> {
         self.original_slot
     }
 
     /// Draw GAME.FNT glyph `id` with its pen at `pen` (device pixels: left
     /// edge, top of the line), every font pixel `scale` device pixels.
-    pub(crate) fn place_original_glyph(
+    pub fn place_original_glyph(
         &mut self,
         id: u16,
         cjk: bool,
@@ -828,30 +969,6 @@ fn paragraphs(text: &str) -> Vec<(usize, usize)> {
 #[cfg(all(test, tests_render_s_z))]
 mod tests {
     use super::*;
-    use crate::assets::fnt_file::FntFile;
-
-    /// A 4-row FNT with 'A' (3 wide: `.#.`, `###`, `#.#`, `...`) on a row-3
-    /// baseline, and nothing else.
-    fn tiny_fnt() -> FntFile {
-        const HEADER: usize = 4 + 6 * 4;
-        const TABLE: usize = 65536 * 2;
-        const STRIDE: usize = 1 + 4;
-        let mut data = vec![0u8; HEADER + TABLE + STRIDE];
-        data[..4].copy_from_slice(&0x546E_6F66u32.to_le_bytes());
-        for (i, field) in [20u32, 1, 4, 5, 1, STRIDE as u32].iter().enumerate() {
-            data[4 + i * 4..8 + i * 4].copy_from_slice(&field.to_le_bytes());
-        }
-        let off = HEADER + usize::from(b'A') * 2;
-        data[off..off + 2].copy_from_slice(&1u16.to_le_bytes());
-        data[HEADER + TABLE..].copy_from_slice(&[3, 0b0100_0000, 0b1110_0000, 0b1010_0000, 0]);
-        FntFile::from_bytes(&data).expect("synthetic FNT parses")
-    }
-
-    fn engine_with_tiny_fnt() -> TextEngine {
-        let mut engine = TextEngine::new(None);
-        engine.set_original_font(fnt_font::FntFont::build(&tiny_fnt(), 3, None));
-        engine
-    }
 
     /// Alpha of an `w` x `h` canvas after drawing `text` at (2, 0): the
     /// glyph quads the engine emits, filled from its atlas texel for pixel.
@@ -1029,6 +1146,7 @@ mod tests {
     /// Without the game's files, text still draws in GAME.FNT's style: every
     /// letter as [`fnt_fill`] draws the ones it lacks, in whole pixels.
     #[test]
+    #[ignore = "slow; CI runs it"]
     fn without_game_fnt_text_draws_in_its_style() {
         let mut engine = TextEngine::without_fnt(None);
         let text = "Import the game files: 1.001";
@@ -1041,23 +1159,107 @@ mod tests {
     }
 
     #[test]
-    fn bundled_fonts_cover_the_scripts_they_ship_for() {
+    fn original_font_builds_each_width_on_demand_in_any_order() {
+        let mut engine = TextEngine::without_fnt(None);
+        let original = engine.original_slot();
+        assert_eq!(engine.original_families.len(), 1);
+        let label = "Units ready";
+        let plain = engine.shape(label, 0, Fit::NONE);
+        let tight = engine.shape(label, 0, Fit::TIGHTEST);
+        assert_eq!(engine.original_families.len(), 2);
+        assert!(engine.original_source.is_some());
+        let again = engine.shape(label, 0, Fit::TIGHTEST);
+        assert!(Arc::ptr_eq(&tight, &again));
+        let middle = engine.shape(label, 0, Fit::NONE.tighter().unwrap());
+        assert!(tight.width() < middle.width() && middle.width() < plain.width());
+        assert_eq!(engine.original_slot(), original);
+        assert_eq!(engine.original_families.len(), FIT_STEPS.len());
+        assert!(engine.original_source.is_none());
+    }
+
+    #[test]
+    fn narrow_faces_match_complete_contours_for_layout_and_raster() {
+        let mut compact = TextEngine::without_fnt(None);
+        let mut reference = TextEngine::without_fnt(None);
+        let source = reference.original_source.take().unwrap();
+        for fit in [Fit::NONE.tighter().unwrap(), Fit::TIGHTEST] {
+            let width = fit.width();
+            let data = source.face(width, false);
+            let families = reference.register(Blob::new(Arc::new(data)), 0.0, true);
+            reference
+                .original_families
+                .push((width, families[0].clone()));
+            for text in ["Ready 12 / West", "Ünità 1: ÁÉ Ç", "ABC 12 研究"] {
+                let a = compact.shape(text, 58, fit);
+                let b = reference.shape(text, 58, fit);
+                assert_eq!(a.width(), b.width());
+                assert_eq!(a.lines.len(), b.lines.len());
+                for (left, right) in a.lines.iter().zip(&b.lines) {
+                    assert_eq!((left.start, left.end), (right.start, right.end));
+                    let positions = |line: &ShapedLine| {
+                        line.glyphs
+                            .iter()
+                            .map(|g| (g.id, g.x, g.y))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(positions(left), positions(right));
+                }
+                for scale in [1.0, 1.25, 2.0] {
+                    assert_eq!(
+                        draw_fit(&mut compact, text, fit, scale, 420, 60),
+                        draw_fit(&mut reference, text, fit, scale, 420, 60)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hd_narrow_face_smooths_from_the_designed_glyph() {
+        let mut engine = TextEngine::without_fnt(None);
+        // Request the tightest face before the middle one so slot order does
+        // not match FIT_STEPS.
+        let tight = engine.shape("R", 0, Fit::TIGHTEST);
+        let plain = engine.shape("R", 0, Fit::NONE);
+        let key = |glyph: &ShapedGlyph| GlyphKey {
+            font: glyph.font,
+            coords: glyph.coords,
+            glyph: glyph.id,
+            smooth: false,
+            hd: true,
+            size: (glyph.size * 2.0 * SIZE_STEPS).round() as u32,
+            subpixel: 0,
+            native: (glyph.size * SIZE_STEPS).round() as u32,
+            phase: 0,
+        };
+        let tight_glyph = engine
+            .render_glyph(key(&tight.lines[0].glyphs[0]))
+            .expect("smooth narrow glyph");
+        let plain_glyph = engine
+            .render_glyph(key(&plain.lines[0].glyphs[0]))
+            .expect("smooth full-width glyph");
+        assert!(tight_glyph.size[0] < plain_glyph.size[0]);
+        assert!(tight_glyph.alpha.iter().any(|&a| (1..255).contains(&a)));
+    }
+
+    #[test]
+    fn noto_bold_uses_a_real_latin_weight_and_keeps_cjk_regular() {
         let mut engine = TextEngine::new(None);
-        for text in [
-            "Hello, Привет, Γειά σου, Xin chào",
-            "简体中文 繁體中文 日本語のかなカナ 한국어",
-            "مرحبا שלום नमस्ते হ্যালো สวัสดี வணக்கம் ສະບາຍດີ ជំរាបសួរ",
-            "ಹಲೋ ഹലോ నమస్కారం ਸਤ ਸ੍ਰੀ ਅਕਾਲ નમસ્તે ନମସ୍କାର ආයුබෝවන් မင်္ဂလာပါ Բարեւ გამარჯობა ሰላም",
-        ] {
-            let shaped = engine.shape(text, 0, Fit::NONE);
-            let missing: Vec<u32> = shaped.lines[0]
+        engine.set_noto(true);
+        let label = "Save 鍵盤";
+        let regular = engine.shape_weighted(label, 0, Fit::NONE, false);
+        let bold = engine.shape_weighted(label, 0, Fit::NONE, true);
+        let signature = |shaped: &ShapedText, cjk| {
+            shaped.lines[0]
                 .glyphs
                 .iter()
-                .filter(|g| g.id == 0)
-                .map(|g| g.cluster)
-                .collect();
-            assert!(missing.is_empty(), "{text}: no glyph at bytes {missing:?}");
-        }
+                .filter(|glyph| (glyph.cluster >= 5) == cjk)
+                .map(|glyph| (glyph.font, glyph.id, glyph.coords))
+                .collect::<Vec<_>>()
+        };
+        assert!(!signature(&regular, true).is_empty());
+        assert_eq!(signature(&regular, true), signature(&bold, true));
+        assert_ne!(signature(&regular, false), signature(&bold, false));
     }
 
     #[test]
@@ -1206,77 +1408,5 @@ mod tests {
             assert_eq!(&text[pair[0].end..pair[1].start], " ");
         }
         assert_eq!(shaped.lines.last().unwrap().end, text.len());
-    }
-
-    /// The bundled fonts with `file`'s bytes held back, as the browser build
-    /// holds them, and its place and bytes.
-    fn waiting_for(file: &str) -> ([fonts::BundledFont; 21], usize, &'static [u8]) {
-        let mut bundled = fonts::bundled();
-        let place = bundled.iter().position(|font| font.file == file).unwrap();
-        let data = bundled[place].data.take().unwrap();
-        (bundled, place, data)
-    }
-
-    /// A font fetched for text draws it once it arrives, in its place in the
-    /// fallback order.
-    #[test]
-    fn a_fetched_font_draws_the_text_that_asked_for_it() {
-        let (bundled, thai, data) = waiting_for("NotoSansThai-VF.ttf");
-        let mut engine = TextEngine::with_fonts(None, bundled, None);
-        let text = "สวัสดี";
-        let before = engine.shape(text, 0, Fit::NONE);
-        assert!(web_fonts::asked_for(thai));
-        assert!(before.lines[0].glyphs.iter().all(|glyph| glyph.id == 0));
-
-        web_fonts::arrive_for_test(thai, data.to_vec());
-        let after = engine.shape(text, 0, Fit::NONE);
-        assert!(after.lines[0].glyphs.iter().all(|glyph| glyph.id != 0));
-        let places: Vec<usize> = engine
-            .bundled_stack
-            .iter()
-            .map(|&(place, _)| place)
-            .collect();
-        assert!(places.contains(&thai) && places.is_sorted(), "{places:?}");
-    }
-
-    /// A font in the languages folder draws the text that needs it at once,
-    /// and one deleted from the folder leaves its characters undrawn.
-    #[test]
-    fn a_font_in_the_languages_folder_draws_the_text_that_needs_it() {
-        let folder = std::env::temp_dir().join(format!("vera-font-folder-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let (mut bundled, _, data) = waiting_for("NotoSansHebrew-VF.ttf");
-        std::fs::write(folder.join("NotoSansHebrew-VF.ttf"), data).unwrap();
-        let georgian = bundled
-            .iter()
-            .position(|font| font.file == "NotoSansGeorgian-VF.ttf")
-            .unwrap();
-        bundled[georgian].data = None;
-        let mut engine = TextEngine::with_fonts(None, bundled, Some(folder.clone()));
-
-        let drawn = engine.shape("שלום", 0, Fit::NONE);
-        assert!(drawn.lines[0].glyphs.iter().all(|glyph| glyph.id != 0));
-        let undrawn = engine.shape("გამარჯობა", 0, Fit::NONE);
-        assert!(web_fonts::asked_for(georgian));
-        assert!(undrawn.lines[0].glyphs.iter().all(|glyph| glyph.id == 0));
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
-
-    /// Hanzi GAME.FNT draws, its own or drawn in its style, fetch no font.
-    #[test]
-    fn characters_game_fnt_draws_fetch_nothing() {
-        use crate::render::bit_font::{BITMAP_ROWS, CELL_HEIGHT};
-        let (bundled, cjk, _) = waiting_for("NotoSansCJKsc-Regular.otf");
-        let mut engine = TextEngine::with_fonts(None, bundled, None);
-        engine.set_original_font(fnt_font::FntFont::build(
-            &FntFile::blank(CELL_HEIGHT, BITMAP_ROWS),
-            BASELINE as u32,
-            None,
-        ));
-        // Retail GAME.FNT lacks 语, which VERA draws in its style.
-        engine.shape("语", 0, Fit::NONE);
-        assert!(!web_fonts::asked_for(cjk));
-        engine.shape("的", 0, Fit::NONE);
-        assert!(web_fonts::asked_for(cjk));
     }
 }

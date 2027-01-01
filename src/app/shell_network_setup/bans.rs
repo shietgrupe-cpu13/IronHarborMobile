@@ -3,17 +3,19 @@
 //! choice becomes Random, and the host's Random draw passes banned countries
 //! over. The ban on building types is the simulation's (`can_build`).
 
-use crate::app::AppState;
+use crate::app::match_runtime::session::MatchSession;
 use crate::rules::ruleset::CountryIdx;
 use crate::sim::game_options::RoomBans;
 use crate::skirmish_launch::{LaunchCountry, SkirmishLocalSlot};
 
 /// Every `[Countries]` entry `bans` takes from the players. None in
 /// Cooperative, whose campaign decides the countries.
-pub(crate) fn banned_countries(state: &AppState, bans: RoomBans) -> Vec<LaunchCountry> {
-    let Some(rules) = state
-        .rules()
-        .filter(|_| !bans.is_empty() && !super::cooperative::current(state))
+pub fn banned_countries(
+    session: &MatchSession,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    bans: RoomBans,
+) -> Vec<LaunchCountry> {
+    let Some(rules) = rules.filter(|_| !bans.is_empty() && !super::cooperative::current(session))
     else {
         return Vec::new();
     };
@@ -26,26 +28,30 @@ pub(crate) fn banned_countries(state: &AppState, bans: RoomBans) -> Vec<LaunchCo
 }
 
 /// The room's current bans.
-fn room_bans(state: &AppState) -> RoomBans {
-    state
-        .match_state
-        .session
+fn room_bans(session: &MatchSession) -> RoomBans {
+    session
         .network_setup()
         .map_or_else(RoomBans::default, |launch| launch.options.bans)
 }
 
 /// A joining or choosing player asking for a banned country gets Random.
-pub(super) fn admit_slot(state: &AppState, slot: &mut SkirmishLocalSlot) {
-    if !slot.country_random && banned_countries(state, room_bans(state)).contains(&slot.country) {
+pub(super) fn admit_slot(
+    session: &MatchSession,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    slot: &mut SkirmishLocalSlot,
+) {
+    if !slot.country_random
+        && banned_countries(session, rules, room_bans(session)).contains(&slot.country)
+    {
         slot.country_random = true;
     }
 }
 
 /// After the host bans a country, every row playing it goes to Random.
-pub(super) fn clear_banned_rows(state: &mut AppState) -> anyhow::Result<()> {
-    let banned = banned_countries(state, room_bans(state));
-    state
-        .match_state
-        .session
-        .random_for_network_countries(|country| banned.contains(&country))
+pub(super) fn clear_banned_rows(
+    session: &mut MatchSession,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+) -> anyhow::Result<()> {
+    let banned = banned_countries(session, rules, room_bans(session));
+    session.random_for_network_countries(|country| banned.contains(&country))
 }

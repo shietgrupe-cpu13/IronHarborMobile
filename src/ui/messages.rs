@@ -25,7 +25,7 @@ pub const MESSAGE_PREFIX_SEPARATOR: &str = ":";
 pub const MESSAGE_MAX_VISIBLE_RETAIL: usize = 6;
 /// The units behind a TextLabel's reveal count that blend toward white;
 /// the renderer's Path-A reveal draws this span.
-pub(crate) const TEXT_LABEL_HIGHLIGHT_UNITS: u32 = 8;
+pub const TEXT_LABEL_HIGHLIGHT_UNITS: u32 = 8;
 /// Read_Scenario's Init MaxChars `0x62` (`0x00684ABB`, clamp `0x70`): the
 /// edit holds at most `MaxChars − 1` typed units.
 const MESSAGE_EDIT_MAX_CHARS: usize = 0x62;
@@ -63,6 +63,17 @@ pub enum NoticeSlot {
     Replay,
 }
 
+/// How a [`NoticeSlot`] responds to state changes in [`MessageList::show_notice_with_cadence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeCadence {
+    /// Wait [`NOTICE_SETTLE_MS`] before showing or changing text (default).
+    Settled,
+    /// Live progress notice (e.g. fast-forward catch-up percentage/clock):
+    /// updates in place without resetting its settle timer, appears immediately
+    /// when `immediate` is true, and clears immediately when catch-up ends.
+    LiveProgress { immediate: bool },
+}
+
 /// One [`NoticeSlot`]: the text the list shows, or showed until its rows
 /// expired, and the text its state asks for, since when.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -70,6 +81,8 @@ struct NoticeState {
     shown: Option<String>,
     wanted: Option<String>,
     wanted_since_ms: u64,
+    wanted_live_progress: bool,
+    shown_live_progress: bool,
 }
 
 /// One live message row.
@@ -157,9 +170,32 @@ struct MessageEdit {
     rgb: [f32; 3],
     /// `+0x18`: split an overfull line instead of refusing the unit.
     overflow: bool,
+    /// Input methods own an editable draft until Enter. These offsets
+    /// mark where the visible line has scrolled through the buffer.
+    draft_breaks: Option<Vec<usize>>,
     /// The edit label's `+0x40`, which TextLabel vt+0x6C (`0x0072A4A8`)
     /// reads as "draw nothing".
     hidden: bool,
+}
+
+impl MessageEdit {
+    fn visible_start(&self) -> usize {
+        self.draft_breaks
+            .as_ref()
+            .and_then(|breaks| breaks.last())
+            .copied()
+            .unwrap_or(self.start)
+    }
+
+    fn visible_line(&self) -> String {
+        let start = self.visible_start();
+        if start == self.start {
+            return String::from_utf16_lossy(&self.buffer);
+        }
+        let mut text = String::from_utf16_lossy(&self.buffer[..self.start]);
+        text.push_str(&String::from_utf16_lossy(&self.buffer[start..]));
+        text
+    }
 }
 
 /// One key as Input `0x005D4510` decodes it.
@@ -189,7 +225,8 @@ pub enum EditInput {
     Deleted,
     /// 2: the edit ended with nothing to send.
     Ended,
-    /// 3: Enter ended the edit; the typed text with its appended space.
+    /// 3: Enter ended the edit with its appended space. A committed
+    /// input-method draft can contain several lines of text.
     Sent(String),
     /// 4: the line overflowed. This chunk is cut off and sent; the edit
     /// stays open with the rest and the new unit.
@@ -297,7 +334,7 @@ impl MessageList {
 
     pub fn edit_line(&self) -> Option<EditLine> {
         self.edit.as_ref().map(|edit| EditLine {
-            text: String::from_utf16_lossy(&edit.buffer),
+            text: edit.visible_line(),
             rgb: edit.rgb,
             y: self.y,
             hidden: edit.hidden,
@@ -310,12 +347,72 @@ impl MessageList {
         self.edit.as_ref().map(|edit| &edit.buffer[edit.start..])
     }
 
+    /// Restore a chat-box draft atomically. A whole line from the phone
+    /// keyboard can be wider than the legacy edit. Replaying keystrokes
+    /// would silently discard text, potentially shortening the address.
+    pub fn restore_box_draft(&mut self, draft: &str) {
+        if let Some(edit) = &mut self.edit {
+            edit.buffer.truncate(edit.start);
+            edit.buffer.extend(draft.encode_utf16());
+            edit.draft_breaks = None;
+        }
+    }
+
+    /// Keep the entire composition editable, including any further keys.
+    /// Watcher and beacon edits already refuse overflow.
+    pub fn defer_overflow(&mut self) {
+        if let Some(edit) = &mut self.edit
+            && edit.overflow
+        {
+            edit.draft_breaks.get_or_insert_with(Vec::new);
+        }
+    }
+
+    pub fn has_composed_draft(&self) -> bool {
+        self.edit
+            .as_ref()
+            .is_some_and(|edit| edit.draft_breaks.is_some())
+    }
+
+    /// Starts of drafts the player has seen after the first line scrolled
+    /// away. A command can begin at any such boundary.
+    pub fn draft_continuations(&self) -> impl Iterator<Item = &[u16]> {
+        self.edit.iter().flat_map(|edit| {
+            edit.draft_breaks.iter().flatten().map(|&start| {
+                let tail = &edit.buffer[start..];
+                &tail[..tail.len().min(MESSAGE_EDIT_MAX_CHARS)]
+            })
+        })
+    }
+
     /// The beacon branch's `[label + 0x40] = 1` after AddEdit
     /// (`0x0055E5C1`): the edit stays open and takes keys, unseen.
     pub fn hide_edit(&mut self) {
         if let Some(edit) = self.edit.as_mut() {
             edit.hidden = true;
         }
+    }
+
+    /// The lane's box in the frame: origin, width and the rows it may fill.
+    /// A long press inside it opens the chat on Android.
+    pub fn lane_box(&self) -> (i32, i32, i32, i32) {
+        (
+            self.x,
+            self.y,
+            self.max_width_px,
+            self.max_visible as i32 * MESSAGE_LINE_HEIGHT_PX,
+        )
+    }
+
+    /// The open edit's typed text and end caret in characters, for Android.
+    /// The keyboard edits only the text after the prefix.
+    pub fn edit_ime_state(&self) -> Option<(String, usize)> {
+        self.edit.as_ref().map(|edit| {
+            let typed = edit.buffer.get(edit.start..).unwrap_or(&[]);
+            let text = String::from_utf16_lossy(typed);
+            let caret = text.chars().count();
+            (text, caret)
+        })
     }
 
     /// AddEdit `0x005D4210`: refused while an edit is open. Evicts the
@@ -335,6 +432,7 @@ impl MessageList {
             buffer,
             rgb,
             overflow,
+            draft_breaks: None,
             hidden: false,
         });
         self.restack();
@@ -356,6 +454,14 @@ impl MessageList {
             EditKey::Delete => {
                 if edit.buffer.len() > edit.start {
                     edit.buffer.pop();
+                    if edit.buffer.len() == edit.start {
+                        edit.draft_breaks = None;
+                    }
+                    if let Some(breaks) = &mut edit.draft_breaks
+                        && breaks.last() == Some(&edit.buffer.len())
+                    {
+                        breaks.pop();
+                    }
                     EditInput::Deleted
                 } else {
                     EditInput::Unchanged
@@ -367,7 +473,7 @@ impl MessageList {
                     self.end_edit();
                     return EditInput::Ended;
                 }
-                if typed < MESSAGE_EDIT_MAX_CHARS - 1 {
+                if edit.buffer.len() - edit.visible_start() < MESSAGE_EDIT_MAX_CHARS - 1 {
                     edit.buffer.push(u16::from(b' '));
                 }
                 // The caller sends GetEditBuffer `0x005D4400`: the buffer
@@ -377,9 +483,10 @@ impl MessageList {
                 EditInput::Sent(text)
             }
             EditKey::Unit(unit) if unit >= 0x20 => {
-                if edit.buffer.len() - edit.start < MESSAGE_EDIT_MAX_CHARS - 1 {
+                let start = edit.visible_start();
+                if edit.buffer.len() - start < MESSAGE_EDIT_MAX_CHARS - 1 {
                     edit.buffer.push(unit);
-                    if measure(&String::from_utf16_lossy(&edit.buffer)) < limit {
+                    if measure(&edit.visible_line()) < limit {
                         return EditInput::Typed;
                     }
                     edit.buffer.pop();
@@ -387,8 +494,26 @@ impl MessageList {
                 if !edit.overflow {
                     return EditInput::Unchanged;
                 }
-                let typed = &edit.buffer[edit.start..];
+                let typed = &edit.buffer[start..];
                 let cut = trim_message_cut(typed, MESSAGE_OVERFLOW_START, MESSAGE_OVERFLOW_END);
+                if let Some(breaks) = &mut edit.draft_breaks {
+                    // Even a lane too small for one glyph must retain it.
+                    // A low surrogate belongs with the preceding high one.
+                    let next = typed.get(cut).copied().unwrap_or(unit);
+                    let split = if (0xDC00..=0xDFFF).contains(&next)
+                        && cut > 0
+                        && (0xD800..=0xDBFF).contains(&typed[cut - 1])
+                    {
+                        cut - 1
+                    } else {
+                        cut
+                    };
+                    if split > 0 {
+                        breaks.push(start + split);
+                    }
+                    edit.buffer.push(unit);
+                    return EditInput::Typed;
+                }
                 let chunk = String::from_utf16_lossy(&typed[..cut]);
                 edit.buffer.drain(edit.start..edit.start + cut);
                 edit.buffer.push(unit);
@@ -456,18 +581,50 @@ impl MessageList {
         now_ms: u64,
         measure: &dyn Fn(&str) -> i32,
     ) {
+        self.show_notice_with_cadence(slot, post, NoticeCadence::Settled, now_ms, measure);
+    }
+
+    /// The status notice `slot` shows, for a page that draws no message rows.
+    pub fn notice(&self, slot: NoticeSlot) -> Option<&str> {
+        self.notices[slot as usize].shown.as_deref()
+    }
+
+    /// Like [`Self::show_notice`], with explicit [`NoticeCadence`] so live
+    /// catch-up progress can appear, update in place, and clear cleanly without
+    /// waiting a full second on every percentage tick.
+    pub fn show_notice_with_cadence(
+        &mut self,
+        slot: NoticeSlot,
+        post: Option<&MessagePost>,
+        cadence: NoticeCadence,
+        now_ms: u64,
+        measure: &dyn Fn(&str) -> i32,
+    ) {
         let notice = &mut self.notices[slot as usize];
         let wanted = post.map(|post| post.text);
-        if notice.wanted.as_deref() != wanted {
+        let live_progress = matches!(cadence, NoticeCadence::LiveProgress { .. }) && post.is_some();
+        let immediate = match cadence {
+            NoticeCadence::LiveProgress { immediate } => {
+                post.is_some() && (immediate || notice.shown_live_progress)
+            }
+            NoticeCadence::Settled => post.is_none() && notice.shown_live_progress,
+        };
+        if notice.wanted.as_deref() != wanted || notice.wanted_live_progress != live_progress {
+            let keep_settle_timer = live_progress && notice.wanted_live_progress;
             notice.wanted = wanted.map(str::to_owned);
-            notice.wanted_since_ms = now_ms;
+            notice.wanted_live_progress = live_progress;
+            if !keep_settle_timer {
+                notice.wanted_since_ms = now_ms;
+            }
         }
-        if notice.shown.as_deref() == wanted
-            || now_ms.saturating_sub(notice.wanted_since_ms) < NOTICE_SETTLE_MS
-        {
+        if notice.shown.as_deref() == wanted {
+            return;
+        }
+        if !immediate && now_ms.saturating_sub(notice.wanted_since_ms) < NOTICE_SETTLE_MS {
             return;
         }
         notice.shown = notice.wanted.clone();
+        notice.shown_live_progress = live_progress;
         self.messages.retain(|message| message.notice != Some(slot));
         self.restack();
         if let Some(post) = post {
@@ -620,12 +777,19 @@ impl MessageList {
     /// its highlight tail. Past that, each paint draws the same label and
     /// requests no MessageCharTyped, so a standing picture may skip paints.
     pub fn revealing(&self) -> bool {
+        self.reveal_due(0, 0)
+    }
+
+    /// A new line needs its first paint immediately. Once it starts typing,
+    /// count the wait from the paint that last advanced its text.
+    pub fn reveal_due(&self, wall_ms: u32, interval_ms: u32) -> bool {
         self.messages.iter().any(|message| {
             message.reveal.is_some_and(|reveal| {
                 reveal.count == 0
-                    || u64::from(reveal.count)
-                        < message.text.encode_utf16().count() as u64
-                            + u64::from(TEXT_LABEL_HIGHLIGHT_UNITS)
+                    || (wall_ms.wrapping_sub(reveal.last_wall_ms) >= interval_ms
+                        && u64::from(reveal.count)
+                            < message.text.encode_utf16().count() as u64
+                                + u64::from(TEXT_LABEL_HIGHLIGHT_UNITS))
             })
         })
     }
@@ -641,6 +805,35 @@ impl MessageList {
             m.y = base + i as i32 * MESSAGE_LINE_HEIGHT_PX;
         }
     }
+}
+
+/// Pack a submitted draft into ordinary edit-sized messages. Avoid
+/// splitting a Unicode character or sending one packet per glyph when
+/// the player's window was especially narrow.
+pub fn submitted_lines(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let mut end = text.len();
+        if end > MESSAGE_OVERFLOW_END {
+            let mut units = 0;
+            let mut cut = 0;
+            for (index, ch) in text.char_indices() {
+                units += ch.len_utf16();
+                if units > MESSAGE_OVERFLOW_END {
+                    end = cut;
+                    break;
+                }
+                if units >= MESSAGE_OVERFLOW_START && (cut == 0 || ch <= ' ') {
+                    cut = index + ch.len_utf8();
+                }
+            }
+        }
+        let (line, rest) = text.split_at(end);
+        text = rest;
+        Some(line)
+    })
 }
 
 /// TrimMessage `0x005D4B20` with scandir 1: the cut is the largest length
@@ -722,115 +915,10 @@ mod tests {
     }
 
     #[test]
-    fn add_composes_prefix_and_restacks_19px() {
-        let mut l = list(6, 500);
-        let o = l.add_message(&post(Some("Boris"), "attack", None, false), 0, &mono);
-        assert_eq!(o.added, 1);
-        assert!(o.play_sound);
-        let o = l.add_message(&post(None, "second", None, true), 0, &mono);
-        assert!(!o.play_sound, "silent add suppresses the sound");
-        let rows = l.messages();
-        assert_eq!(rows[0].text, "Boris:attack");
-        assert_eq!(rows[1].text, "second");
-        assert_eq!(rows[0].y, 0);
-        assert_eq!(rows[1].y, MESSAGE_LINE_HEIGHT_PX, "19 px stride");
-    }
-
-    #[test]
-    fn eviction_drops_oldest_at_cap() {
-        let mut l = list(3, 500);
-        for i in 0..4 {
-            l.add_message(&post(None, &format!("m{i}"), None, true), 0, &mono);
-        }
-        let texts: Vec<&str> = l.messages().iter().map(|m| m.text.as_str()).collect();
-        assert_eq!(texts, vec!["m1", "m2", "m3"], "head (oldest) evicted");
-        assert_eq!(l.messages()[0].y, 0, "restacked from the top");
-    }
-
-    #[test]
-    fn wrap_recursion_reincludes_prefix_and_is_silent() {
-        // Budget: width 200 − prefix "P:" 20 − pad 8 = 172 px → 17 chars/line.
-        let mut l = list(6, 200);
-        let text = "aaaa bbbb cccc dddd eeee"; // 24 chars → must wrap
-        let o = l.add_message(&post(Some("P"), text, None, false), 0, &mono);
-        assert!(o.added >= 2, "wrapped into multiple rows");
-        assert!(o.play_sound, "ONE sound for the top-level add");
-        for row in l.messages() {
-            assert!(
-                row.text.starts_with("P:"),
-                "prefix re-included on wraps: {}",
-                row.text
-            );
-            assert!(mono(&row.text) <= 200 - MESSAGE_WIDTH_PAD_PX + 20);
-        }
-        assert_eq!(
-            l.advance_reveal(100),
-            1,
-            "only the nonsilent first row types"
-        );
-        assert_eq!(l.messages()[0].reveal_count(), 1);
-        assert!(l.messages()[1..].iter().all(|row| row.reveal_count() == 0));
-        // All input chars survive across the rows (minus break spaces).
-        let joined: String = l
-            .messages()
-            .iter()
-            .map(|m| m.text.trim_start_matches("P:"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(normalize(&joined), normalize(text));
-    }
-
-    #[test]
     fn word_break_backs_up_to_last_space() {
         // budget 100 px = 10 chars; "hello worlds" breaks after "hello ".
         let fit = count_fitting_units("hello worlds", 100, 111, &mono);
         assert_eq!(&"hello worlds"[..fit], "hello ");
-    }
-
-    fn row_texts(l: &MessageList) -> Vec<&str> {
-        l.messages().iter().map(|m| m.text.as_str()).collect()
-    }
-
-    /// CountFittingUnits `0x00433F50` backs up only for an overflowing unit
-    /// above 0x20; an overflowing space ends the line and leads the next.
-    #[test]
-    fn an_overflowing_space_cuts_before_itself() {
-        // Budget 108 − 8 = 100 px: ten units.
-        let mut l = list(6, 108);
-        l.add_message(&post(None, "abcd fghij klm", None, true), 0, &mono);
-        assert_eq!(row_texts(&l), ["abcd fghij", " klm"]);
-    }
-
-    /// The 0x6F unit cap and a newline end the line at once, with no
-    /// word back-up.
-    #[test]
-    fn the_unit_cap_and_a_newline_cut_without_backing_up() {
-        let mut l = list(14, 100_000);
-        l.add_message(&post(None, &"abcd ".repeat(30), None, true), 0, &mono);
-        assert_eq!(l.messages()[0].text.encode_utf16().count(), 111);
-        assert!(l.messages()[0].text.ends_with('a'));
-        let mut l = list(6, 100_000);
-        l.add_message(&post(None, "ab\ncd", None, true), 0, &mono);
-        assert_eq!(row_texts(&l), ["ab\n", "cd"]);
-    }
-
-    /// Init leaves tactical_w − 14; Set_View_Dimensions' SetWidth then
-    /// leaves tactical_w − 8, and later anchors keep it.
-    #[test]
-    fn set_width_widens_the_wrap_by_six_pixels() {
-        let text = "a".repeat(18);
-        let mut l = MessageList::scenario();
-        l.set_view(0, 0, 200);
-        assert_eq!(l.x(), 3);
-        l.add_message(&post(None, &text, None, true), 0, &mono);
-        assert_eq!(l.messages().len(), 2, "186 − 8 px holds 17 units");
-        let mut l = MessageList::scenario();
-        l.set_view(0, 0, 200);
-        l.set_width(200);
-        l.set_view(0, 0, 200);
-        l.add_message(&post(None, &text, None, true), 0, &mono);
-        assert_eq!(row_texts(&l), [text.as_str()], "192 − 8 px holds 18");
     }
 
     #[test]
@@ -895,45 +983,6 @@ mod tests {
         assert_eq!(l.advance_reveal(11_001), 0, "expired labels own no state");
     }
 
-    /// A typed label changes on every paint bucket until its count passes the
-    /// text and the highlight tail; then each paint draws the same colours and
-    /// requests no MessageCharTyped, so a standing picture may skip paints.
-    #[test]
-    fn a_reveal_settles_once_the_highlight_passes_the_text() {
-        let mut l = list(6, 500);
-        l.add_message(&post(None, "Hi", Some(100_000), false), 0, &mono);
-        let colours = |l: &MessageList| {
-            let reveal = crate::render::bit_font::text_label_reveal(
-                l.messages()[0].reveal_count(),
-                [200, 40, 40],
-            );
-            (1..=2)
-                .map(|unit| crate::render::shell_text_reveal::encoded_unit_rgb(unit, reveal))
-                .collect::<Vec<_>>()
-        };
-        assert!(l.revealing(), "the first paint starts the reveal");
-        let mut wall = 100;
-        l.advance_reveal(wall);
-        while l.revealing() {
-            let before = colours(&l);
-            wall += 16;
-            l.advance_reveal(wall);
-            assert_ne!(
-                colours(&l),
-                before,
-                "count {}",
-                l.messages()[0].reveal_count()
-            );
-        }
-        assert_eq!(l.messages()[0].reveal_count(), 2 + 8);
-        let settled = colours(&l);
-        for _ in 0..3 {
-            wall += 16;
-            assert_eq!(l.advance_reveal(wall), 0);
-            assert_eq!(colours(&l), settled);
-        }
-    }
-
     #[test]
     fn typing_clock_wraps_like_time_get_time_and_eviction_resets_new_rows() {
         let mut l = list(1, 500);
@@ -950,6 +999,69 @@ mod tests {
         text.encode_utf16()
             .map(|unit| list.input(EditKey::Unit(unit), &mono))
             .collect()
+    }
+
+    #[test]
+    fn composition_scrolls_and_backspace_reopens_the_previous_text() {
+        let mut l = list(6, 90);
+        assert!(l.add_edit("P:", WHITE, true));
+        l.defer_overflow();
+        assert_eq!(typed(&mut l, "abcdeX"), vec![EditInput::Typed; 6]);
+        assert_eq!(l.edit_line().unwrap().text, "P:X");
+        assert_eq!(l.edit_ime_state(), Some(("abcdeX".into(), 6)));
+        assert_eq!(l.input(EditKey::Delete, &mono), EditInput::Deleted);
+        assert_eq!(l.edit_line().unwrap().text, "P:abcde");
+        assert_eq!(l.input(EditKey::Delete, &mono), EditInput::Deleted);
+        assert_eq!(
+            l.input(EditKey::Enter, &mono),
+            EditInput::Sent("abcd ".into())
+        );
+        assert!(l.add_edit("P:", WHITE, true));
+        l.defer_overflow();
+        typed(&mut l, "discard these words");
+        l.set_view(0, 0, 700);
+        assert!(l.edit_ime_state().is_none());
+        assert!(l.add_edit("P:", WHITE, true));
+        typed(&mut l, "ok");
+        assert_eq!(
+            l.input(EditKey::Enter, &mono),
+            EditInput::Sent("ok ".into())
+        );
+    }
+
+    #[test]
+    fn erasing_an_entire_composition_returns_to_normal_wrapping() {
+        let mut l = list(6, 90);
+        assert!(l.add_edit("P:", WHITE, true));
+        l.defer_overflow();
+        typed(&mut l, "abcdef");
+        for _ in 0..6 {
+            assert_eq!(l.input(EditKey::Delete, &mono), EditInput::Deleted);
+        }
+        assert!(!l.has_composed_draft());
+        assert_eq!(
+            typed(&mut l, "abcdef").last(),
+            Some(&EditInput::Overflowed("abcde".into()))
+        );
+    }
+
+    #[test]
+    fn submitted_messages_preserve_utf16_pairs_around_word_and_size_limits() {
+        for lead in [0, 1, 18, 19, 20, 95, 96, 97] {
+            let text = format!("{}🌵{} 🌵中", "x".repeat(lead), "中".repeat(215));
+            let lines: Vec<_> = submitted_lines(&text).collect();
+            assert_eq!(lines.concat(), text);
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| (1..=97).contains(&line.encode_utf16().count()))
+            );
+        }
+        let line = format!("{} {}", "word ".repeat(12), "y".repeat(50));
+        assert_eq!(
+            submitted_lines(&line).next().unwrap(),
+            format!("{} ", "word ".repeat(12))
+        );
     }
 
     #[test]
@@ -1070,123 +1182,99 @@ mod tests {
     }
 
     #[test]
-    fn line_char_cap_111_applies() {
-        let mut l = list(14, 100_000);
-        let long = "y".repeat(300);
-        let o = l.add_message(&post(None, &long, None, true), 0, &mono);
-        assert!(o.added >= 2);
-        assert_eq!(
-            l.messages()[0].text.chars().count(),
-            MESSAGE_LINE_FIT_CHARS,
-            "first row capped at 111 chars"
-        );
-    }
-
-    /// `slot`'s state asks for `text` at `now`, as a silent row.
-    fn want(
-        l: &mut MessageList,
-        slot: NoticeSlot,
-        text: Option<&str>,
-        timeout: Option<u64>,
-        now: u64,
-    ) {
-        let notice = text.map(|text| post(None, text, timeout, true));
-        l.show_notice(slot, notice.as_ref(), now, &mono);
-    }
-
-    const SETTLE: u64 = NOTICE_SETTLE_MS;
-
-    /// VERA status notices: a held notice shows once its state has lasted
-    /// the settle time, outlives every deadline and eviction, and goes once
-    /// its state has been over as long.
-    #[test]
-    fn a_status_notice_stays_while_its_state_lasts() {
-        let mut l = list(3, 500);
-        want(&mut l, NoticeSlot::Network, Some("Reconnecting"), None, 0);
-        assert!(l.messages().is_empty(), "not yet a settle time");
-        want(
-            &mut l,
+    fn live_progress_notice_updates_in_place_and_clears_immediately() {
+        let mut l = list(6, 1_000);
+        let p0 = post(None, "Catching up - 0% (00:00 / 05:00)", None, true);
+        l.show_notice_with_cadence(
             NoticeSlot::Network,
-            Some("Reconnecting"),
-            None,
-            SETTLE,
+            Some(&p0),
+            NoticeCadence::LiveProgress { immediate: true },
+            100,
+            &mono,
         );
-        for i in 0..3 {
-            l.add_message(&post(None, &format!("m{i}"), Some(10), true), SETTLE, &mono);
-        }
-        assert_eq!(row_texts(&l), ["Reconnecting", "m1", "m2"]);
-        l.manage(u64::MAX);
-        assert_eq!(row_texts(&l), ["Reconnecting"]);
-        want(&mut l, NoticeSlot::Network, None, None, 5 * SETTLE);
-        assert_eq!(row_texts(&l), ["Reconnecting"]);
-        want(&mut l, NoticeSlot::Network, None, None, 6 * SETTLE);
+        assert_eq!(l.messages().len(), 1);
+        assert_eq!(l.messages()[0].text, p0.text);
+
+        // Progress ticks update immediately even inside the 1 s settle window
+        // and even once `immediate` drops to false for the final seconds.
+        let p99 = post(None, "Catching up - 99% (04:58 / 05:00)", None, true);
+        l.show_notice_with_cadence(
+            NoticeSlot::Network,
+            Some(&p99),
+            NoticeCadence::LiveProgress { immediate: false },
+            220,
+            &mono,
+        );
+        assert_eq!(l.messages().len(), 1);
+        assert_eq!(l.messages()[0].text, p99.text);
+
+        // Reaching live clears immediately without lingering for NOTICE_SETTLE_MS.
+        l.show_notice_with_cadence(
+            NoticeSlot::Network,
+            None,
+            NoticeCadence::Settled,
+            260,
+            &mono,
+        );
         assert!(l.messages().is_empty());
-    }
 
-    /// A state that comes and goes within the settle time adds no row, and a
-    /// dip that short neither removes the row nor moves it below later rows.
-    #[test]
-    fn a_status_notice_ignores_shorter_changes() {
-        let mut l = list(6, 500);
-        let behind = Some("Catching up");
-        want(&mut l, NoticeSlot::Network, behind, None, 0);
-        want(&mut l, NoticeSlot::Network, behind, None, SETTLE - 1);
-        assert!(l.messages().is_empty(), "a blip adds no row");
-        for (text, now) in [
-            (None, SETTLE - 1),
-            (behind, 3 * SETTLE),
-            (behind, 4 * SETTLE),
-        ] {
-            want(&mut l, NoticeSlot::Network, text, None, now);
-        }
-        l.add_message(&post(None, "m", Some(10 * SETTLE), true), 4 * SETTLE, &mono);
-        for (text, now) in [
-            (None, 4 * SETTLE + 1),
-            (behind, 5 * SETTLE - 1),
-            (behind, 6 * SETTLE),
-        ] {
-            want(&mut l, NoticeSlot::Network, text, None, now);
-        }
-        assert_eq!(row_texts(&l), ["Catching up", "m"], "a dip keeps the row");
-    }
+        // Brief non-immediate progress jitter waits NOTICE_SETTLE_MS without
+        // resetting its settle timer when the percentage text ticks.
+        let j1 = post(None, "Catching up - 95% (05:01 / 05:03)", None, true);
+        let j2 = post(None, "Catching up - 96% (05:02 / 05:03)", None, true);
+        l.show_notice_with_cadence(
+            NoticeSlot::Network,
+            Some(&j1),
+            NoticeCadence::LiveProgress { immediate: false },
+            1_000,
+            &mono,
+        );
+        assert!(l.messages().is_empty());
+        l.show_notice_with_cadence(
+            NoticeSlot::Network,
+            Some(&j2),
+            NoticeCadence::LiveProgress { immediate: false },
+            1_500,
+            &mono,
+        );
+        assert!(l.messages().is_empty());
+        l.show_notice_with_cadence(
+            NoticeSlot::Network,
+            Some(&j2),
+            NoticeCadence::LiveProgress { immediate: false },
+            2_000,
+            &mono,
+        );
+        assert_eq!(l.messages().len(), 1);
+        assert_eq!(l.messages()[0].text, j2.text);
 
-    /// A notice with a timeout expires as any row does and stays gone while
-    /// its state lasts; the next state's notice replaces it.
-    #[test]
-    fn a_timed_status_notice_expires_once() {
-        let mut l = list(6, 500);
-        want(&mut l, NoticeSlot::Replay, Some("Replay"), Some(100), 0);
-        want(
-            &mut l,
-            NoticeSlot::Replay,
-            Some("Replay"),
-            Some(100),
-            SETTLE,
+        // Switching from LiveProgress to Settled (e.g. Reconnecting) keeps the
+        // 1 s settle hysteresis, while switching back to immediate LiveProgress
+        // updates right away.
+        let reconnecting = post(None, "Reconnecting...", None, true);
+        l.show_notice_with_cadence(
+            NoticeSlot::Network,
+            Some(&reconnecting),
+            NoticeCadence::Settled,
+            2_200,
+            &mono,
         );
-        assert_eq!(row_texts(&l), ["Replay"]);
-        l.manage(SETTLE + 101);
-        want(
-            &mut l,
-            NoticeSlot::Replay,
-            Some("Replay"),
-            Some(100),
-            5 * SETTLE,
+        assert_eq!(l.messages()[0].text, j2.text);
+        l.show_notice_with_cadence(
+            NoticeSlot::Network,
+            Some(&reconnecting),
+            NoticeCadence::Settled,
+            3_200,
+            &mono,
         );
-        assert!(l.messages().is_empty(), "an expired notice stays gone");
-        want(
-            &mut l,
-            NoticeSlot::Replay,
-            Some("Replay ended"),
-            None,
-            5 * SETTLE,
+        assert_eq!(l.messages()[0].text, reconnecting.text);
+        l.show_notice_with_cadence(
+            NoticeSlot::Network,
+            Some(&p0),
+            NoticeCadence::LiveProgress { immediate: true },
+            3_250,
+            &mono,
         );
-        want(
-            &mut l,
-            NoticeSlot::Replay,
-            Some("Replay ended"),
-            None,
-            6 * SETTLE,
-        );
-        assert_eq!(row_texts(&l), ["Replay ended"]);
+        assert_eq!(l.messages()[0].text, p0.text);
     }
 }

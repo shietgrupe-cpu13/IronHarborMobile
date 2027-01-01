@@ -10,11 +10,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::map::playfield::{lepton_to_packed_cell_component, rect_playfield_corners};
-#[cfg(any(test, feature = "test-support"))]
-use crate::map::resolved_terrain::SharedCellDummySnapshot;
+use crate::map::playfield::rect_playfield_corners;
 use crate::map::resolved_terrain::{
-    OverlayPassability, ResolvedTerrainCell, ResolvedTerrainGrid, SharedCellDummy, zone_class,
+    OverlayPassability, ResolvedTerrainGrid, SharedCellDummy, zone_class,
 };
 use crate::rules::locomotor_type::{MovementZone, SpeedType};
 use crate::rules::terrain_rules::{LandType, SpeedCostProfile};
@@ -31,151 +29,17 @@ pub use crate::map::cell_index::{CELL_ROW_STRIDE, MAX_CELL_INDEX, cell_linear_in
 pub(crate) use crate::map::cell_index::{canonical_cell_coord, packed_cell_coord};
 pub use crate::map::playfield::PlayfieldBounds;
 
-/// A non-null cell reference — `Real` for an in-range, present cell, or `Dummy`
-/// viewing the one live fallback CellClass identity after an out-of-range /
-/// missing lookup.
-///
-/// Never the absence of a value: the engine's coord→cell lookup returns a
-/// non-null dummy that stores the requested coord and lets the caller keep
-/// dispatching on it. Coordinate writes do not reconstruct or clear its
-/// independently persistent level/slope state.
-#[derive(Debug, Clone)]
-pub enum CellRef<'a> {
-    Real(&'a ResolvedTerrainCell),
-    Dummy { cell: SharedCellDummy },
-}
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::sim::sim_geo::cell_is_in_playfield_geometry_only;
+pub use crate::sim::sim_geo::{
+    CellRef, NativeStartBounds, canonical_cell_ref, cell_is_in_playfield_height_aware,
+    cell_is_in_playfield_height_aware_in_query, cell_is_in_playfield_leptons,
+    cell_is_in_playfield_leptons_in_query, clamp_cell_to_playfield, get_cellclass_fallback,
+    get_cellclass_fallback_leptons, get_cellclass_in_query, native_cell_ref,
+    retained_cell_is_in_playfield,
+};
 
-// `ResolvedTerrainCell` is not `PartialEq`; compare `Real` by pointer identity
-// (same backing cell) and `Dummy` by the process-global CellClass identity.
-impl PartialEq for CellRef<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (CellRef::Real(a), CellRef::Real(b)) => std::ptr::eq(*a, *b),
-            (CellRef::Dummy { cell: a }, CellRef::Dummy { cell: b }) => a.same_identity(b),
-            _ => false,
-        }
-    }
-}
-impl Eq for CellRef<'_> {}
-
-impl CellRef<'_> {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn dummy_snapshot(&self) -> Option<SharedCellDummySnapshot> {
-        match self {
-            CellRef::Real(_) => None,
-            CellRef::Dummy { cell } => Some(cell.snapshot()),
-        }
-    }
-
-    /// `CellClass+0x11B`, the signed level of the real cell or of the shared
-    /// dummy the stamping lookup selected.
-    pub(crate) fn signed_level(&self) -> i8 {
-        match self {
-            CellRef::Real(cell) => cell.level as i8,
-            CellRef::Dummy { cell } => cell.snapshot().level,
-        }
-    }
-
-    /// Live `CellClass+0x140 & 0x1180` view for consumers that must inspect
-    /// the same real-or-dummy result selected by the stamping lookup.
-    pub(crate) fn bridge_flags_0x1180(&self) -> u32 {
-        match self {
-            CellRef::Real(cell) => {
-                cell.bridge_facts.raw_flags
-                    & crate::map::bridge_facts::MODELED_CELLCLASS_BRIDGE_FLAG_MASK
-            }
-            CellRef::Dummy { cell } => cell.bridge_flags_0x1180(),
-        }
-    }
-}
-
-fn detached_dummy(x: i32, y: i32) -> SharedCellDummy {
-    let dummy = SharedCellDummy::fresh();
-    dummy.stamp_coord(x, y);
-    dummy
-}
-
-/// Engine `Get_CellClass`: coord → cell via the fixed stride; an out-of-range or
-/// missing cell returns `CellRef::Dummy` viewing the packed requested coord and
-/// preserved shared fallback bytes (NOT `(0,0)`, NOT `None`). The width-based
-/// `PathGrid`/`ResolvedTerrainGrid` index stays as the cache; this is the
-/// never-null parity lookup. Components are not checked separately: any valid
-/// linear index aliases its canonical 512-wide slot.
-pub fn get_cellclass_fallback<'a>(
-    terrain: Option<&'a ResolvedTerrainGrid>,
-    x: i32,
-    y: i32,
-) -> CellRef<'a> {
-    let (x, y) = packed_cell_coord(x, y);
-    let Some(terrain) = terrain else {
-        return CellRef::Dummy {
-            cell: detached_dummy(x, y),
-        };
-    };
-    let query = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-    native_cell_ref(&query, query.lookup((x as i16, y as i16)))
-}
-
-/// The view of one identity a Map lookup returned through `query`.
-pub(crate) fn native_cell_ref<'a>(
-    query: &crate::map::resolved_terrain::NativeCellQuery<'a>,
-    cell: crate::map::cell_index::NativeCellIdentity,
-) -> CellRef<'a> {
-    match cell {
-        crate::map::cell_index::NativeCellIdentity::Real(index) => {
-            CellRef::Real(&query.terrain().cells()[index])
-        }
-        crate::map::cell_index::NativeCellIdentity::Dummy => CellRef::Dummy {
-            cell: query.dummy(),
-        },
-    }
-}
-
-/// The view of `cell`, an identity the canonical lookup on `terrain` returned.
-pub(crate) fn canonical_cell_ref(
-    terrain: &ResolvedTerrainGrid,
-    cell: crate::map::cell_index::NativeCellIdentity,
-) -> CellRef<'_> {
-    native_cell_ref(
-        &crate::map::resolved_terrain::NativeCellQuery::canonical(terrain),
-        cell,
-    )
-}
-
-pub(crate) fn get_cellclass_in_query<'a>(
-    terrain: Option<&'a ResolvedTerrainGrid>,
-    x: i32,
-    y: i32,
-    query: Option<&crate::map::resolved_terrain::NativeCellQuery<'a>>,
-) -> CellRef<'a> {
-    let Some(query) = query else {
-        return get_cellclass_fallback(terrain, x, y);
-    };
-    debug_assert!(terrain.is_some_and(|terrain| std::ptr::eq(terrain, query.terrain())));
-    native_cell_ref(query, query.lookup((x as i16, y as i16)))
-}
-
-/// Engine world/lepton coordinate lookup, `MapClass::Get_CellClass @
-/// 0x00565730`, as a [`CellRef`] view of the one port,
-/// [`NativeCellQuery::lookup_world`](crate::map::resolved_terrain::NativeCellQuery::lookup_world):
-/// full signed-i32 `/256` quotients and wrapping fixed-stride index
-/// arithmetic. A real slot leaves the shared dummy untouched, while either an
-/// invalid slot or a null entry stamps the converted packed coordinate before
-/// returning the dummy.
-pub fn get_cellclass_fallback_leptons<'a>(
-    terrain: Option<&'a ResolvedTerrainGrid>,
-    x_leptons: i32,
-    y_leptons: i32,
-) -> CellRef<'a> {
-    let Some(terrain) = terrain else {
-        let (x, y) = packed_cell_coord(x_leptons / 256, y_leptons / 256);
-        return CellRef::Dummy {
-            cell: detached_dummy(x, y),
-        };
-    };
-    let query = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-    native_cell_ref(&query, query.lookup_world(x_leptons, y_leptons))
-}
+pub use crate::sim::cell_rect_state::{CellSpreadOffsets, MAX_CELL_SPREAD, cell_spread_offsets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellRect {
@@ -189,7 +53,7 @@ pub struct CellRect {
 /// in native order: `(SpeedType, ignoreInfantry, ignoreVehicles, zone,
 /// MovementZone, level, isBridge)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CellPassabilityArgs {
+pub struct CellPassabilityArgs {
     pub speed_type: SpeedType,
     pub ignore_infantry: bool,
     pub ignore_vehicles: bool,
@@ -205,7 +69,7 @@ pub(crate) struct CellPassabilityArgs {
 
 /// The live map [`check_cell_passability`] reads through one CellClass.
 #[derive(Clone, Copy)]
-pub(crate) struct CellPassabilityMap<'a> {
+pub struct CellPassabilityMap<'a> {
     /// The CellClass array. `None` only before Fill, when every CellClass
     /// still holds constructor defaults (pre-Fill `Gather_Start_Positions`).
     pub terrain: Option<&'a ResolvedTerrainGrid>,
@@ -221,24 +85,27 @@ pub(crate) struct CellPassabilityMap<'a> {
     pub listed_occupancy: Option<&'a OccupancyGrid>,
 }
 
-impl crate::sim::world::Simulation {
-    /// The live map's cells, overlays, zones and raw occupation planes, for
-    /// [`check_cell_passability`] on a cell from the canonical lookup.
-    pub(crate) fn cell_passability_map(&self) -> CellPassabilityMap<'_> {
-        CellPassabilityMap {
-            terrain: self.resolved_terrain.as_ref(),
-            overlays: self.overlay_grid.as_ref(),
-            zones: self.zone_grid.as_ref(),
-            native_cells: None,
-            raw_occupation: Some(&self.substrate.raw_cell_occupation),
-            listed_occupancy: None,
-        }
+/// The live map's cells, overlays, zones and raw occupation planes, for
+/// [`check_cell_passability`] on a cell from the canonical lookup.
+pub fn cell_passability_map<'w>(
+    raw_occupation: &'w RawCellOccupationGrid,
+    zone_grid: Option<&'w ZoneGrid>,
+    terrain: Option<&'w ResolvedTerrainGrid>,
+    overlays: Option<&'w OverlayGrid>,
+) -> CellPassabilityMap<'w> {
+    CellPassabilityMap {
+        terrain,
+        overlays,
+        zones: zone_grid,
+        native_cells: None,
+        raw_occupation: Some(raw_occupation),
+        listed_occupancy: None,
     }
 }
 
 /// Deterministic result of `CellClass::CheckCellPassability @ 0x004834A0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IsClearToMoveResult {
+pub enum IsClearToMoveResult {
     /// Winged returns before CellClass selects a terrain or occupation plane.
     ClearWinged,
     Clear {
@@ -255,7 +122,7 @@ pub(crate) enum IsClearToMoveResult {
 
 impl IsClearToMoveResult {
     /// Whether `0x004834A0` returns true.
-    pub(crate) fn admits(self) -> bool {
+    pub fn admits(self) -> bool {
         matches!(self, Self::ClearWinged | Self::Clear { .. })
     }
 }
@@ -271,7 +138,7 @@ impl IsClearToMoveResult {
 ///   byte, or refuses (`0x004834E1..0x00483552`); the ignore arguments mask
 ///   it with `0xE0`/`0x5F` and any bit left refuses (`0x00483558..0x00483572`);
 /// - the land half reads the cell ([`CellLand`], `0x0048357D..0x004835F4`).
-pub(crate) fn check_cell_passability(
+pub fn check_cell_passability(
     cell: &CellRef<'_>,
     args: CellPassabilityArgs,
     map: &CellPassabilityMap<'_>,
@@ -332,6 +199,24 @@ pub(crate) fn check_cell_passability(
     let has_bridge =
         cell.bridge_flags_0x1180() & crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL != 0;
     let requested_level = args.level.filter(|&level| level != -1);
+    // Phobos (`CellClass_IsClearToMove_BridgeEdges`, `0x004834E5`): the deck
+    // of a bridge cell units cannot drive onto, the lane without 0x200.
+    if args.is_bridge
+        && has_bridge
+        && requested_level
+            .is_none_or(|level| level == base_level + BRIDGE_DECK_HEIGHT_LEVELS as i16)
+        && map
+            .terrain
+            .is_some_and(ResolvedTerrainGrid::refuses_deck_edges)
+    {
+        let flags = match cell {
+            CellRef::Real(cell) => cell.bridge_flags(),
+            CellRef::Dummy { cell } => cell.raw_flags(),
+        };
+        if flags & crate::map::bridge_facts::BRIDGE_FLAG_TRANSITION == 0 {
+            return IsClearToMoveResult::LevelMismatch;
+        }
+    }
     let fixed_deck_level = if has_bridge && requested_level.is_some() {
         canonical.and_then(|coord| map.terrain?.corrected_high_bridge_deck_level(coord))
     } else {
@@ -534,7 +419,7 @@ impl CellRect {
 
 /// Native CellRect scan: x outer, y inner, wrapping endpoints and signed
 /// comparisons. Returning false from `visit` stops at the first failed cell.
-pub(crate) fn scan_cell_rect(rect: CellRect, mut visit: impl FnMut(i32, i32) -> bool) -> bool {
+pub fn scan_cell_rect(rect: CellRect, mut visit: impl FnMut(i32, i32) -> bool) -> bool {
     let end_x = rect.x.wrapping_add(rect.width);
     let end_y = rect.y.wrapping_add(rect.height);
     let mut x = rect.x;
@@ -668,7 +553,7 @@ fn resolve_reservation_cell(
     }
 }
 
-pub(crate) fn resolve_reservation_real_cell(
+pub fn resolve_reservation_real_cell(
     terrain: Option<&ResolvedTerrainGrid>,
     x: i32,
     y: i32,
@@ -763,7 +648,7 @@ impl CellReservationGrid {
         mask != 0 && self.raw_mask(terrain, x, y) & mask != 0
     }
 
-    pub(crate) fn reserve_rect(
+    pub fn reserve_rect(
         &mut self,
         terrain: Option<&ResolvedTerrainGrid>,
         rect: CellRect,
@@ -775,7 +660,7 @@ impl CellReservationGrid {
         });
     }
 
-    pub(crate) fn clear_rect(
+    pub fn clear_rect(
         &mut self,
         terrain: Option<&ResolvedTerrainGrid>,
         rect: CellRect,
@@ -820,7 +705,7 @@ impl CellReservationGrid {
         result
     }
 
-    pub(crate) fn entries(&self) -> impl ExactSizeIterator<Item = (u16, u16, u128)> + '_ {
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = (u16, u16, u128)> + '_ {
         self.masks.iter().map(|(&(rx, ry), &mask)| (rx, ry, mask))
     }
 
@@ -828,7 +713,7 @@ impl CellReservationGrid {
         self.dummy_mask
     }
 
-    pub(crate) fn restore_saved_dummy_mask(&mut self, mask: u128) {
+    pub fn restore_saved_dummy_mask(&mut self, mask: u128) {
         self.dummy_mask = mask;
     }
 
@@ -838,7 +723,7 @@ impl CellReservationGrid {
     /// `MapClass::Resize @ 0x00565C10` reconstructs the fixed dummy through
     /// `CellClass::Constructor @ 0x0047BBF0`, whose write at `0x0047BC76`
     /// clears `CellClass+0xDC`.
-    pub(crate) fn reconstruct_dummy_for_map_resize(&mut self) {
+    pub fn reconstruct_dummy_for_map_resize(&mut self) {
         self.dummy_mask = 0;
     }
 }
@@ -883,7 +768,7 @@ pub fn check_passability_rect(ctx: CellRectPassabilityContext<'_>) -> bool {
 
 /// Native rectangle query with the caller's live +124/+128 planes. Legacy
 /// callers without this authority retain their declared list projection.
-pub(crate) fn check_passability_rect_with_raw_occupation(
+pub fn check_passability_rect_with_raw_occupation(
     ctx: CellRectPassabilityContext<'_>,
     raw: Option<&RawCellOccupationGrid>,
 ) -> bool {
@@ -1052,42 +937,11 @@ fn rect_is_in_playfield_height_aware(
         .all(|cell| cell_is_in_playfield_height_aware(cell, Some(bounds), terrain))
 }
 
-/// Explicit mode-zero `MapClass::IsCellInPlayfield @ 0x00578460` seam.
-/// No CellClass lookup or dummy state is touched.
-#[cfg(any(test, feature = "test-support"))]
-pub fn cell_is_in_playfield_geometry_only(cell: (i32, i32), bounds: PlayfieldBounds) -> bool {
-    bounds.contains_geometry_packed(cell.0, cell.1)
-}
-
-/// Explicit mode-one `MapClass::IsCellInPlayfield @ 0x00578460` seam.
-/// Missing configured bounds reject; active native callers do not replace the
-/// playfield diamond with a terrain rectangle or unconditional success.
-pub fn cell_is_in_playfield_height_aware(
-    cell: (i32, i32),
-    bounds: Option<PlayfieldBounds>,
-    terrain: Option<&ResolvedTerrainGrid>,
-) -> bool {
-    cell_is_in_playfield_height_aware_in_query(cell, bounds, terrain, None)
-}
-
-/// Map578540 mode1 reads an already-retained Cell pointer. Unlike578460,
-/// it does not look up the coordinates or stamp the shared dummy again.
-pub fn retained_cell_is_in_playfield(
-    cell: crate::map::cell_index::NativeCellIdentity,
-    bounds: Option<PlayfieldBounds>,
-    cells: &crate::map::resolved_terrain::NativeCellQuery<'_>,
-) -> bool {
-    let Some(bounds) = bounds else { return false };
-    let coord = cells.coord(cell);
-    let (level, slope) = cells.ground_fields(cell);
-    bounds.contains_height_aware_packed(i32::from(coord.0), i32::from(coord.1), level as i8, slope)
-}
-
 /// The native ground lists while GameActive(A8E9A0) is set. An absent
 /// projection means the caller is in the inactive loading/teardown phase;
 /// ScenarioSession.started is a different native byte.
 #[derive(Clone, Copy)]
-pub(crate) struct BurrowingContents<'a> {
+pub struct BurrowingContents<'a> {
     pub occupancy: &'a OccupancyGrid,
     pub terrain_objects: &'a BTreeMap<(u16, u16), u64>,
 }
@@ -1096,7 +950,7 @@ pub(crate) struct BurrowingContents<'a> {
 /// survives nested queries: this leaf never resolves its coordinate again.
 /// Outside the playfield succeeds immediately; invalid signed tile indices
 /// skip only the tile permission, not slope, bridge or active ground lists.
-pub(crate) fn cell_allows_burrowing(
+pub fn cell_allows_burrowing(
     cells: &crate::map::resolved_terrain::NativeCellQuery<'_>,
     cell: crate::map::cell_index::NativeCellIdentity,
     bounds: Option<PlayfieldBounds>,
@@ -1127,121 +981,6 @@ pub(crate) fn cell_allows_burrowing(
     true
 }
 
-pub(crate) fn cell_is_in_playfield_height_aware_in_query(
-    cell: (i32, i32),
-    bounds: Option<PlayfieldBounds>,
-    terrain: Option<&ResolvedTerrainGrid>,
-    query: Option<&crate::map::resolved_terrain::NativeCellQuery<'_>>,
-) -> bool {
-    let Some(bounds) = bounds else {
-        return false;
-    };
-    let (x, y) = packed_cell_coord(cell.0, cell.1);
-    let (level, slope) = match get_cellclass_in_query(terrain, x, y, query) {
-        CellRef::Real(cell) => (cell.level as i8, cell.slope_type),
-        CellRef::Dummy { cell } => {
-            let snapshot = cell.snapshot();
-            (snapshot.level, snapshot.slope_type)
-        }
-    };
-    bounds.contains_height_aware_packed(x, y, level, slope)
-}
-
-/// `MapClass::Clamp_To_Playfield @ 0x00586E50`, used by House501AC0 before
-/// Find_Nearby_Cell. Correct the two side edges once, then move both components
-/// inward until the original height-aware membership query accepts them.
-///
-/// Side correction retains full wrapping i32 coordinates; each Cell lookup,
-/// membership call and the result use packed signed i16 components. Every miss
-/// stamps the same live Dummy. Bounds must describe a nonempty native playfield:
-/// the original loop supplies no fallback for an impossible diamond.
-/// Native comparisons: `tools/spatial_oracle/house_cell_clamp.{py,json}` (75
-/// sparse-map rows, including signed levels/slopes and final Dummy coordinates).
-pub(crate) fn clamp_cell_to_playfield<'a>(
-    cell: (i32, i32),
-    bounds: PlayfieldBounds,
-    terrain: Option<&'a ResolvedTerrainGrid>,
-    query: Option<&crate::map::resolved_terrain::NativeCellQuery<'a>>,
-) -> (i32, i32) {
-    let (mut x, mut y) = packed_cell_coord(cell.0, cell.1);
-    let right = bounds
-        .off_104
-        .wrapping_add(bounds.off_fc)
-        .wrapping_mul(2)
-        .wrapping_sub(bounds.base);
-    if x.wrapping_sub(y) >= right {
-        let correction = 1_i32
-            .wrapping_sub(bounds.off_fc)
-            .wrapping_sub(bounds.off_104)
-            .wrapping_mul(2)
-            .wrapping_sub(y)
-            .wrapping_add(bounds.base)
-            .wrapping_add(x)
-            / 2;
-        x = x.wrapping_sub(correction);
-        y = y.wrapping_add(correction);
-    } else if y.wrapping_sub(x) >= bounds.base.wrapping_sub(bounds.off_fc.wrapping_mul(2)) {
-        let correction = bounds
-            .off_fc
-            .wrapping_mul(2)
-            .wrapping_add(2)
-            .wrapping_sub(bounds.base)
-            .wrapping_sub(x)
-            .wrapping_add(y)
-            / 2;
-        y = y.wrapping_sub(correction);
-        x = x.wrapping_add(correction);
-    }
-
-    let (level, slope) = match get_cellclass_in_query(terrain, x, y, query) {
-        CellRef::Real(cell) => (cell.level as i8, cell.slope_type),
-        CellRef::Dummy { cell } => {
-            let snapshot = cell.snapshot();
-            (snapshot.level, snapshot.slope_type)
-        }
-    };
-    let sum = x.wrapping_add(y);
-    let height = bounds.slope_adjusted_height(sum, level, slope);
-    let low = bounds
-        .base
-        .wrapping_add(bounds.off_100.wrapping_mul(2))
-        .wrapping_add(height);
-    let high = bounds
-        .base
-        .wrapping_add(2)
-        .wrapping_add(bounds.off_108.wrapping_add(bounds.off_100).wrapping_mul(2))
-        .wrapping_add(height);
-    let step = if sum <= low {
-        1
-    } else if sum > high {
-        -1
-    } else {
-        return packed_cell_coord(x, y);
-    };
-    loop {
-        x = x.wrapping_add(step);
-        y = y.wrapping_add(step);
-        if cell_is_in_playfield_height_aware_in_query((x, y), Some(bounds), terrain, query) {
-            return packed_cell_coord(x, y);
-        }
-    }
-}
-
-/// Forced-mode-one signed-lepton wrapper from
-/// `MapClass::IsCoordInPlayfield @ 0x005785F0`. Division by 256 truncates
-/// toward zero, the quotients truncate to signed i16, and z is ignored.
-pub fn cell_is_in_playfield_leptons(
-    coord: (i32, i32, i32),
-    bounds: Option<PlayfieldBounds>,
-    terrain: Option<&ResolvedTerrainGrid>,
-) -> bool {
-    let cell = (
-        lepton_to_packed_cell_component(coord.0),
-        lepton_to_packed_cell_component(coord.1),
-    );
-    cell_is_in_playfield_height_aware(cell, bounds, terrain)
-}
-
 /// One bit per House id, the low seven bits of a non-negative argument, where
 /// native takes the low five of its 32-bit word. `-1` reserves nothing; the
 /// other negative arguments are native's own sentinels and keep the native
@@ -1256,99 +995,19 @@ fn reservation_mask(reservation_arg: i32) -> u128 {
     }
 }
 
-#[cfg(all(test, tests_sim_c_g))]
+#[cfg(all(test, tests_sim_world))]
 #[path = "cell_rect_clamp_tests.rs"]
 mod clamp_tests;
 
-/// YRpp `CellSpreadEnumerator` (`Helpers/Enumerators.h`): cell offsets from
-/// the center outward, ring by ring, clamped to its `Max` of 0x100. Ring 1 is
-/// `(0,0), (-1,-1), (0,-1), (1,-1), (-1,0), (1,0), (-1,1), (0,1), (1,1)`.
-pub fn cell_spread_offsets(spread: usize) -> Vec<(i16, i16)> {
-    /// `CellSpreadEnumerator::Max`.
-    const MAX_SPREAD: usize = 0x100;
-    let spread = spread.min(MAX_SPREAD);
-    let mut curspread: usize = 0;
-    let mut current = (0i16, 0i16);
-    let mut has_two = true;
-    let mut had_two = true;
-    let mut cells = Vec::with_capacity(spread * 4 + 1);
-    loop {
-        if curspread > spread {
-            return cells;
-        }
-        cells.push(current);
-        if current == (0, 0) || (current.0 == 1 && current.1 == curspread as i16) {
-            curspread += 1;
-            current = (-1, -(curspread as i16));
-            has_two = true;
-            had_two = true;
-            continue;
-        }
-        if has_two {
-            current.0 += 1;
-            has_two = current.0 == 0;
-            continue;
-        }
-        if current.0 < 0 {
-            current.0 = -current.0;
-            has_two = had_two;
-            continue;
-        }
-        current.1 += 1;
-        let change_sign = current.1 > 0;
-        if change_sign {
-            current.1 = -current.1;
-        }
-        current.0 = (curspread as i16 + current.1)
-            .wrapping_mul(-2)
-            .wrapping_sub(1);
-        let diff = current.0 - current.1;
-        has_two = diff >= 0;
-        had_two = has_two;
-        if diff == -1 {
-            current.0 += 1;
-        } else if diff < 0 {
-            current.0 = current
-                .1
-                .wrapping_neg()
-                .wrapping_div(2)
-                .wrapping_sub(curspread as i16);
-        }
-        if change_sign {
-            current.1 = -current.1;
-        }
-    }
-}
-
-#[cfg(all(test, tests_sim_c_g))]
+#[cfg(all(test, tests_sim_world))]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL;
-    use crate::map::map_file::MapHeader;
     use crate::map::resolved_terrain::test_retail_clear_speed_costs;
-    use crate::rules::overlay_types::OverlayTypeRegistry;
-    use crate::rules::terrain_rules::{SpeedCostProfile, TerrainRules};
+    use crate::rules::terrain_rules::SpeedCostProfile;
     use crate::sim::occupancy::CellListInsertion;
-    use crate::sim::pathfinding::PathGrid;
-    use crate::sim::pathfinding::zone_map::ZoneGrid;
 
     include!("cell_rect_native_tests.rs");
-
-    fn map_header_with_rects(size: (i32, i32), local: [i32; 4]) -> MapHeader {
-        MapHeader {
-            theater: "TEMPERATE".to_string(),
-            fill: "Clear".to_string(),
-            level: 0,
-            width: size.0 as u32,
-            height: size.1 as u32,
-            local_left: local[0] as u32,
-            local_top: local[1] as u32,
-            local_width: local[2] as u32,
-            local_height: local[3] as u32,
-        }
-    }
 
     fn clear_land() -> CellLand {
         CellLand {
@@ -1576,38 +1235,6 @@ mod tests {
         );
     }
 
-    /// A 3x3 grid of retail Clear cells whose centre carries `overlay`,
-    /// written by the production overlay attribute writer, with the retail
-    /// land rows and overlay types bound as a loaded scenario binds them.
-    fn retail_overlay_scene(overlay: &str) -> Option<(ResolvedTerrainGrid, OverlayGrid, u8)> {
-        let ini = crate::rules::retail_ini_fixture::retail_ini("rulesmd.ini")?;
-        let rules = TerrainRules::from_ini(&ini);
-        let registry = OverlayTypeRegistry::from_ini(&ini, None);
-        let clear = rules
-            .semantics_for_land_type(LandType::Clear.as_index())
-            .unwrap()
-            .speed_costs;
-        let mut terrain =
-            crate::map::resolved_terrain::test_grid(3, 3, |rx, ry| ResolvedTerrainCell {
-                speed_costs: clear,
-                base_speed_costs: clear,
-                ..crate::map::resolved_terrain::test_clear_cell(rx, ry)
-            });
-        terrain.set_land_speed_rules_for_test(&rules);
-        terrain.set_overlay_types_for_test(&registry);
-        let id = registry.id_for_name(overlay).unwrap();
-        let mut overlays = OverlayGrid::new(3, 3);
-        overlays.place_overlay(1, 1, id, 0);
-        crate::sim::overlay_grid::recalc_overlay_passability(
-            &mut overlays,
-            &mut terrain,
-            &registry,
-            1,
-            1,
-        );
-        Some((terrain, overlays, id))
-    }
-
     fn mover(speed_type: SpeedType, movement_zone: MovementZone) -> CellPassabilityArgs {
         CellPassabilityArgs {
             speed_type,
@@ -1620,160 +1247,10 @@ mod tests {
         }
     }
 
-    /// Retail sandbags (`[GASAND]` `Wall=yes`, `Crushable=yes`) reduce to
-    /// zone class Crushable, but `0x004834A0` reads the overlay type itself
-    /// through `+0x44`: the wall refuses Infantry and Normal (`0x004835CA`),
-    /// admits Crusher, AmphibiousCrusher on `+0x22D` (`0x004835BB`),
-    /// Destroyer, InfantryDestroyer (`0x004835A2..0x004835AC`) and CrusherAll
-    /// (`0x004835C5`). The non-crushable `[GAWALL]` refuses a Crusher.
-    #[test]
-    fn crushable_wall_admits_only_crushers_and_destroyers() {
-        use IsClearToMoveResult::{Clear, WallBlocked};
-        use MovementZone::*;
-        let ground = Clear {
-            selected_layer: MovementLayer::Ground,
-        };
-        for (overlay, cases) in [
-            (
-                "GASAND",
-                vec![
-                    (SpeedType::Foot, Infantry, WallBlocked),
-                    (SpeedType::Track, Normal, WallBlocked),
-                    (SpeedType::Wheel, Normal, WallBlocked),
-                    (SpeedType::Track, Crusher, ground),
-                    (SpeedType::Amphibious, AmphibiousCrusher, ground),
-                    (SpeedType::Track, Destroyer, ground),
-                    (SpeedType::Foot, InfantryDestroyer, ground),
-                    (SpeedType::Track, CrusherAll, ground),
-                ],
-            ),
-            (
-                "GAWALL",
-                vec![
-                    (SpeedType::Foot, Infantry, WallBlocked),
-                    (SpeedType::Track, Crusher, WallBlocked),
-                    (SpeedType::Track, Destroyer, ground),
-                ],
-            ),
-        ] {
-            let Some((terrain, overlays, _)) = retail_overlay_scene(overlay) else {
-                return;
-            };
-            let map = CellPassabilityMap {
-                terrain: Some(&terrain),
-                overlays: Some(&overlays),
-                zones: None,
-                native_cells: None,
-                raw_occupation: None,
-                listed_occupancy: None,
-            };
-            let cell = CellRef::Real(terrain.cell(1, 1).unwrap());
-            for (speed_type, movement_zone, expected) in cases {
-                assert_eq!(
-                    check_cell_passability(&cell, mover(speed_type, movement_zone), &map),
-                    expected,
-                    "{overlay} {speed_type:?} {movement_zone:?}"
-                );
-            }
-            // The passability rectangle reads the same cell.
-            let mut ctx = clear_passability_context(CellRect::single(1, 1), Some(&terrain));
-            ctx.overlay_grid = Some(&overlays);
-            ctx.speed_type = SpeedType::Foot;
-            ctx.movement_zone = Infantry;
-            assert!(!check_passability_rect(ctx), "{overlay} rectangle");
-        }
-    }
-
-    /// A wall the mover passes switches to the Clear row (`0x004835D3`)
-    /// before the 0.0 test (`0x004835DE..0x004835F4`). Retail Clear gives
-    /// Float 0%, so a Destroyer-zone Float mover stays off a wall while
-    /// Track and Hover pass. The Dummy's own Water row (Float 100%, Track
-    /// 0%) is not read once its wall passes. A Land the rules lack reads 0.0.
-    #[test]
-    fn passed_wall_takes_the_clear_row_cost() {
-        use IsClearToMoveResult::{Clear, LandBlocked};
-        let Some((terrain, overlays, wall)) = retail_overlay_scene("GAWALL") else {
-            return;
-        };
-        let ground = Clear {
-            selected_layer: MovementLayer::Ground,
-        };
-        let map = CellPassabilityMap {
-            terrain: Some(&terrain),
-            overlays: Some(&overlays),
-            zones: None,
-            native_cells: None,
-            raw_occupation: None,
-            listed_occupancy: None,
-        };
-        let real = CellRef::Real(terrain.cell(1, 1).unwrap());
-        let dummy = terrain.shared_cell_dummy();
-        dummy.test_set_land_type(i32::from(LandType::Water.as_index()));
-        dummy.write_overlay_identity_state(i32::from(wall), 0);
-        let dummy = CellRef::Dummy { cell: dummy };
-        for (name, cell) in [("real", &real), ("dummy", &dummy)] {
-            for (speed_type, expected) in [
-                (SpeedType::Float, LandBlocked),
-                (SpeedType::Track, ground),
-                (SpeedType::Hover, ground),
-            ] {
-                assert_eq!(
-                    check_cell_passability(cell, mover(speed_type, MovementZone::Destroyer), &map),
-                    expected,
-                    "{name} {speed_type:?}"
-                );
-            }
-        }
-
-        let CellRef::Dummy { cell } = &dummy else {
-            unreachable!()
-        };
-        cell.write_overlay_identity_state(-1, 0);
-        for (land, speed_type, expected) in [
-            (LandType::Water, SpeedType::Float, ground),
-            (LandType::Water, SpeedType::Track, LandBlocked),
-        ] {
-            cell.test_set_land_type(i32::from(land.as_index()));
-            assert_eq!(
-                check_cell_passability(&dummy, mover(speed_type, MovementZone::Normal), &map),
-                expected,
-                "{land:?} {speed_type:?}"
-            );
-        }
-        cell.test_set_land_type(99);
-        assert_eq!(
-            check_cell_passability(&dummy, mover(SpeedType::Track, MovementZone::Normal), &map),
-            LandBlocked,
-            "an absent row is 0.0"
-        );
-    }
-
     /// Clear cells carrying the retail Clear row, with the grid's rule rows
     /// bound as a loaded scenario binds them.
     fn flat_terrain(width: u16, height: u16) -> ResolvedTerrainGrid {
         crate::map::resolved_terrain::test_retail_clear_grid(width, height)
-    }
-
-    fn assert_dummy(cell: CellRef<'_>, coord: (i32, i32), level: i8, slope_type: u8) {
-        assert_eq!(
-            cell.dummy_snapshot(),
-            Some(SharedCellDummySnapshot {
-                coord,
-                level,
-                slope_type,
-                bridge_flags_0x1180: 0,
-            })
-        );
-    }
-
-    fn wide_test_playfield() -> PlayfieldBounds {
-        PlayfieldBounds {
-            base: 0,
-            off_fc: -1_000,
-            off_100: -1_000,
-            off_104: 2_000,
-            off_108: 2_000,
-        }
     }
 
     fn clear_passability_context<'a>(
@@ -1796,129 +1273,35 @@ mod tests {
         }
     }
 
-    fn clear_occupancy_context<'a>(
-        rect: CellRect,
-        terrain: Option<&'a ResolvedTerrainGrid>,
-    ) -> CellRectOccupancyContext<'a> {
-        CellRectOccupancyContext {
-            native_cells: None,
-            rect,
-            reservation_arg: -1,
-            reservations: None,
-            occupancy: None,
-            terrain_object_cells: None,
-            resolved_terrain: terrain,
-            overlay_grid: None,
-            playfield_bounds: Some(wide_test_playfield()),
+    #[test]
+    fn phobos_refuses_only_the_deck_of_a_bridge_cell_without_0x200() {
+        let mut terrain = flat_terrain(4, 4);
+        let cell = 2 * 4 + 2;
+        terrain.cells_mut_for_test()[cell].level = 2;
+        for (refuses, flags, level, is_bridge, speed_type, admits) in [
+            (true, 0x100, None, true, SpeedType::Track, false),
+            (true, 0x100, Some(6), true, SpeedType::Track, false),
+            (true, 0x100, Some(2), true, SpeedType::Track, true),
+            (true, 0x100, None, false, SpeedType::Track, true),
+            (true, 0x100, None, true, SpeedType::Winged, true),
+            (true, 0x300, None, true, SpeedType::Track, true),
+            (true, 0x300, Some(6), true, SpeedType::Track, true),
+            (true, 0, None, true, SpeedType::Track, true),
+            (false, 0x100, None, true, SpeedType::Track, true),
+            (false, 0x100, Some(6), true, SpeedType::Track, true),
+        ] {
+            terrain.cells_mut_for_test()[cell].bridge_facts.raw_flags = flags;
+            terrain.bind_deck_edge_rule(refuses);
+            let mut ctx = clear_passability_context(CellRect::single(2, 2), Some(&terrain));
+            ctx.required_height_or_level = level;
+            ctx.bridge_aware_zone = is_bridge;
+            ctx.speed_type = speed_type;
+            assert_eq!(
+                check_passability_rect(ctx),
+                admits,
+                "{refuses} {flags:#x} {level:?} {is_bridge} {speed_type:?}"
+            );
         }
-    }
-
-    fn square_zone_grid(terrain: &ResolvedTerrainGrid) -> ZoneGrid {
-        assert_eq!(terrain.width(), terrain.height());
-        ZoneGrid::build_with_terrain(
-            &PathGrid::from_resolved_terrain(terrain),
-            terrain,
-            &[],
-            terrain.width(),
-            terrain.height(),
-        )
-    }
-
-    #[test]
-    fn gsi_04_01_missing_cell_ignores_real_grid_overlay_and_object_projections() {
-        let mut terrain = flat_terrain(1, 1);
-        terrain.test_set_native_allocated_cells(&[]);
-        let mut overlays = OverlayGrid::new(1, 1);
-        overlays.place_overlay(0, 0, 7, 0);
-
-        let mut passability = clear_passability_context(CellRect::single(0, 0), Some(&terrain));
-        passability.reject_any_overlay = true;
-        passability.overlay_grid = Some(&overlays);
-        assert!(
-            check_passability_rect(passability),
-            "dummy +0x44 has constructor-default no-overlay state"
-        );
-
-        let terrain_objects = BTreeMap::from([((0, 0), 88)]);
-        let mut occupancy = clear_occupancy_context(CellRect::single(0, 0), Some(&terrain));
-        occupancy.terrain_object_cells = Some(&terrain_objects);
-        occupancy.overlay_grid = Some(&overlays);
-        assert!(
-            check_occupancy_rect(occupancy),
-            "the dummy owns neither the real slot's ground list nor its +0x44 overlay"
-        );
-        assert_eq!(terrain.dummy_cell_requested_coord(), (0, 0));
-    }
-
-    #[test]
-    fn gsi_04_01_passability_scan_is_x_outer_y_inner_and_first_failure_stops() {
-        let terrain = flat_terrain(1, 2);
-        let mut overlays = OverlayGrid::new(1, 2);
-        overlays.place_overlay(0, 1, 7, 0);
-        let mut ctx = clear_passability_context(CellRect::new(-1, 0, 2, 3), Some(&terrain));
-        ctx.reject_any_overlay = true;
-        ctx.overlay_grid = Some(&overlays);
-
-        assert!(!check_passability_rect(ctx));
-        assert_eq!(
-            terrain.dummy_cell_requested_coord(),
-            (-1, 2),
-            "the real (0,1) overlay stops before the later (0,2) miss"
-        );
-
-        assert!(check_passability_rect(clear_passability_context(
-            CellRect::new(2, 3, 2, 2),
-            Some(&terrain),
-        )));
-        assert_eq!(
-            terrain.dummy_cell_requested_coord(),
-            (3, 4),
-            "a clear scan visits (2,3),(2,4),(3,3),(3,4)"
-        );
-    }
-
-    #[test]
-    fn gsi_04_01_occupancy_lookup_precedes_terrain_object_blocker() {
-        let terrain = flat_terrain(1, 1);
-        let terrain_objects = BTreeMap::from([((0, 0), 88)]);
-        let mut ctx = clear_occupancy_context(CellRect::new(-1, 0, 3, 1), Some(&terrain));
-        ctx.terrain_object_cells = Some(&terrain_objects);
-
-        assert!(!check_occupancy_rect(ctx));
-        assert_eq!(
-            terrain.dummy_cell_requested_coord(),
-            (-1, 0),
-            "lookup of the first miss precedes the real terrain-object blocker, which stops before (1,0)"
-        );
-    }
-
-    #[test]
-    fn gsi_04_01_occupancy_clear_scan_leaves_se_playfield_corner_as_last_writer() {
-        let terrain = flat_terrain(1, 1);
-
-        assert!(check_occupancy_rect(clear_occupancy_context(
-            CellRect::new(100, 100, 0, 0),
-            Some(&terrain),
-        )));
-        assert_eq!(
-            terrain.dummy_cell_requested_coord(),
-            (99, 99),
-            "zero-size corners are NW (100,100), NE (99,100), SW (100,99), SE (99,99)"
-        );
-    }
-
-    #[test]
-    fn gsi_04_01_occupancy_failed_nw_playfield_corner_short_circuits() {
-        let terrain = flat_terrain(1, 1);
-        let mut ctx = clear_occupancy_context(CellRect::new(6, 6, 0, 0), Some(&terrain));
-        ctx.playfield_bounds = Some(diamond_bounds());
-
-        assert!(!check_occupancy_rect(ctx));
-        assert_eq!(
-            terrain.dummy_cell_requested_coord(),
-            (6, 6),
-            "failed NW must stop before the distinct decremented corners"
-        );
     }
 
     #[test]
@@ -2022,175 +1405,6 @@ mod tests {
     }
 
     #[test]
-    fn gsi_04_01_cellrect_nonbridge_zone_uses_resolved_cell_canonical_coord() {
-        let terrain = flat_terrain(2, 2);
-        let mut zone_grid = square_zone_grid(&terrain);
-        {
-            let base = zone_grid.base_topology_mut_for_test();
-            *base.movement_classes_mut_for_test() = vec![0; 4];
-            *base.zone_ids_mut_for_test() = vec![2, 3, 4, 5];
-            let row = MovementZone::Normal.matrix_row().unwrap();
-            base.raw_zone_ids_by_row_mut_for_test()[row].resize(6, 0);
-            base.raw_zone_ids_by_row_mut_for_test()[row][0] = 10;
-            base.raw_zone_ids_by_row_mut_for_test()[row][4] = 44;
-        }
-        let _ = get_cellclass_fallback(Some(&terrain), -1, 0);
-
-        let mut ctx = clear_passability_context(CellRect::single(512, 0), Some(&terrain));
-        ctx.zone_grid = Some(&zone_grid);
-        ctx.required_zone_id = Some(44);
-        assert!(
-            check_passability_rect(ctx),
-            "packed (512,0) resolves backing slot 512, whose stored coordinate is (0,1)"
-        );
-        assert_eq!(
-            terrain.dummy_cell_requested_coord(),
-            (-1, 0),
-            "the real fixed-stride alias and nested non-bridge GetZoneID do not stamp the dummy"
-        );
-    }
-
-    #[test]
-    fn gsi_04_01_cellrect_dummy_routes_raw_nonbridge_zone_without_restamping() {
-        let mut terrain = flat_terrain(2, 2);
-        let mut zone_grid = square_zone_grid(&terrain);
-        {
-            let base = zone_grid.base_topology_mut_for_test();
-            *base.movement_classes_mut_for_test() = vec![0; 4];
-            *base.zone_ids_mut_for_test() = vec![2, 3, 4, 5];
-            let row = MovementZone::Normal.matrix_row().unwrap();
-            base.raw_zone_ids_by_row_mut_for_test()[row].resize(6, 0);
-            base.raw_zone_ids_by_row_mut_for_test()[row][3] = 77;
-        }
-        terrain.test_set_native_allocated_cells(&[(0, 0)]);
-
-        let check = |required_zone_id, zone_grid: &ZoneGrid| {
-            let mut ctx = clear_passability_context(CellRect::single(1, 0), Some(&terrain));
-            ctx.zone_grid = Some(zone_grid);
-            ctx.required_zone_id = Some(required_zone_id);
-            check_passability_rect(ctx)
-        };
-
-        assert!(check(77, &zone_grid));
-        assert_eq!(terrain.dummy_cell_requested_coord(), (1, 0));
-        assert!(!check(78, &zone_grid));
-        assert_eq!(terrain.dummy_cell_requested_coord(), (1, 0));
-
-        let row = MovementZone::Normal.matrix_row().unwrap();
-        zone_grid
-            .base_topology_mut_for_test()
-            .raw_zone_ids_by_row_mut_for_test()[row][3] = 1;
-        assert!(
-            !check(77, &zone_grid),
-            "raw reserved label 1 stays distinct"
-        );
-        assert_eq!(terrain.dummy_cell_requested_coord(), (1, 0));
-        zone_grid
-            .base_topology_mut_for_test()
-            .raw_zone_ids_by_row_mut_for_test()[row][3] =
-            u16::MAX as crate::sim::pathfinding::zone_map::ZoneId;
-        assert!(!check(77, &zone_grid), "raw 0xffff stays distinct");
-        assert_eq!(
-            terrain.dummy_cell_requested_coord(),
-            (1, 0),
-            "non-bridge GetZoneID performs no second CellClass lookup or dummy write"
-        );
-    }
-
-    #[test]
-    fn gsi_04_01_bridge_required_zone_uses_raw_labels_and_missing_record_dword() {
-        let mut terrain = flat_terrain(2, 2);
-        let mut zone_grid = square_zone_grid(&terrain);
-        let cluster = zone_grid
-            .base_topology_mut_for_test()
-            .zone_ids_mut_for_test()[0] as usize;
-        let row = MovementZone::Normal.matrix_row().unwrap();
-        zone_grid
-            .base_topology_mut_for_test()
-            .raw_zone_ids_by_row_mut_for_test()[row]
-            .resize(cluster + 1, 0);
-        zone_grid
-            .base_topology_mut_for_test()
-            .raw_zone_ids_by_row_mut_for_test()[row][cluster] = 91;
-        let check = |terrain: &ResolvedTerrainGrid, zones: &ZoneGrid, required, bridge| {
-            let mut ctx = clear_passability_context(CellRect::single(0, 0), Some(terrain));
-            ctx.zone_grid = Some(zones);
-            ctx.required_zone_id = Some(required);
-            ctx.bridge_aware_zone = bridge;
-            check_passability_rect(ctx)
-        };
-        //4834A0 always forwards the bridge flag to56D230; a nonstructural
-        //Cell still returns its raw row, without the flattened-map projection.
-        assert!(check(&terrain, &zone_grid, 91, true));
-        assert!(!check(&terrain, &zone_grid, 92, true));
-        zone_grid
-            .base_topology_mut_for_test()
-            .raw_zone_ids_by_row_mut_for_test()[row][cluster] =
-            u16::MAX as crate::sim::pathfinding::zone_map::ZoneId;
-        assert!(check(&terrain, &zone_grid, 0xFFFF, true));
-        terrain.cells_mut_for_test()[0].bridge_facts.raw_flags = BRIDGE_FLAG_STRUCTURAL;
-        assert_eq!(
-            zone_grid.get_zone_id_native(&terrain, (0, 0), MovementZone::Normal, true),
-            Some(u32::MAX)
-        );
-        assert!(
-            !check(&terrain, &zone_grid, 0xFFFF, true),
-            "missing record DWORDFFFFFFFF is not raw WORDFFFF"
-        );
-        assert!(
-            check(&terrain, &zone_grid, 0xFFFF, false),
-            "literal false bypasses the structural record query"
-        );
-    }
-
-    #[test]
-    fn cellrect_passability_bridge_bits_are_not_occupancy_rect_blockers() {
-        let mut terrain = flat_terrain(1, 1);
-        terrain.cells_mut_for_test()[0].bridge_facts.raw_flags = BRIDGE_FLAG_STRUCTURAL;
-        terrain.cells_mut_for_test()[0].has_bridge_deck = true;
-        terrain.cells_mut_for_test()[0].bridge_walkable = true;
-        terrain.cells_mut_for_test()[0].bridge_deck_level = 4;
-        let mut occupancy = OccupancyGrid::new();
-        occupancy.add(
-            0,
-            0,
-            10,
-            MovementLayer::Bridge,
-            None,
-            CellListInsertion::PrependNonBuilding,
-        );
-
-        let passability = CellRectPassabilityContext {
-            native_cells: None,
-            rect: CellRect::single(0, 0),
-            speed_type: SpeedType::Track,
-            required_zone_id: None,
-            movement_zone: MovementZone::Normal,
-            required_height_or_level: None,
-            bridge_aware_zone: true,
-            reject_any_overlay: false,
-            resolved_terrain: Some(&terrain),
-            overlay_grid: None,
-            occupancy: Some(&occupancy),
-            zone_grid: None,
-        };
-        assert!(!check_passability_rect(passability));
-
-        let occupancy_rect = CellRectOccupancyContext {
-            native_cells: None,
-            rect: CellRect::single(0, 0),
-            reservation_arg: -1,
-            reservations: None,
-            occupancy: Some(&occupancy),
-            terrain_object_cells: None,
-            resolved_terrain: Some(&terrain),
-            overlay_grid: None,
-            playfield_bounds: Some(wide_test_playfield()),
-        };
-        assert!(check_occupancy_rect(occupancy_rect));
-    }
-
-    #[test]
     fn gsi_04_01_lookup_allocation_probe_has_no_dummy_side_effect() {
         let mut terrain = flat_terrain(512, 2);
         terrain.test_set_native_allocated_cells(&[(0, 0), (511, 0)]);
@@ -2205,84 +1419,6 @@ mod tests {
         assert!(!terrain.cellclass_allocation_probe(-1, 0));
         assert_eq!(terrain.dummy_cell_requested_coord(), (-3, 0));
         assert_eq!(terrain.dummy_cell_level_slope(), (-4, 9));
-    }
-
-    #[test]
-    fn gsi_04_01_shared_dummy_ref_and_grid_clone_retain_live_identity() {
-        let terrain = flat_terrain(1, 1);
-        terrain.test_set_dummy_cell_level_slope(-6, 11);
-        let miss_a = get_cellclass_fallback(Some(&terrain), -1, 0);
-        let real = get_cellclass_fallback(Some(&terrain), 0, 0);
-
-        let cloned = terrain.clone();
-        assert_eq!(cloned.dummy_cell_requested_coord(), (-1, 0));
-        assert_eq!(cloned.dummy_cell_level_slope(), (-6, 11));
-        let miss_b = get_cellclass_fallback(Some(&cloned), -2, 0);
-        assert_eq!(miss_a, miss_b, "both misses return one CellClass identity");
-        assert_dummy(miss_a, (-2, 0), -6, 11);
-        assert_eq!(cloned.dummy_cell_requested_coord(), (-2, 0));
-        assert_eq!(terrain.dummy_cell_requested_coord(), (-2, 0));
-        assert_eq!(cloned.dummy_cell_level_slope(), (-6, 11));
-        assert_eq!(terrain.dummy_cell_level_slope(), (-6, 11));
-        assert_eq!(
-            real,
-            CellRef::Real(terrain.cell(0, 0).expect("allocated cell stays stable"))
-        );
-
-        let reconstructed = flat_terrain(1, 1);
-        assert!(
-            !terrain
-                .shared_cell_dummy()
-                .same_identity(&reconstructed.shared_cell_dummy())
-        );
-        assert_eq!(reconstructed.dummy_cell_requested_coord(), (0, 0));
-        assert_eq!(reconstructed.dummy_cell_level_slope(), (0, 0));
-    }
-
-    #[test]
-    fn playfield_rect_wrapper_matches_native_corner_contract() {
-        let terrain = flat_terrain(512, 2);
-
-        // Only the low word of each requested component reaches the native
-        // lookup: 0xFFFF is -1, so (-1,1) aliases canonical (511,0).
-        assert_eq!(cell_linear_index(0xFFFF, 1), Some(511));
-        assert_eq!(cell_linear_index(0x1_0000, 0), Some(0));
-        assert_eq!(
-            get_cellclass_fallback(Some(&terrain), 0xFFFF, 1),
-            CellRef::Real(terrain.cell(511, 0).expect("canonical index 511"))
-        );
-        assert_dummy(
-            get_cellclass_fallback(Some(&flat_terrain(2, 1)), 0xFFFF, 0),
-            (-1, 0),
-            0,
-            0,
-        );
-
-        // Far corners use x+width-1/y+height-1, then truncate each component
-        // to its stored word, without saturating at the i32 or i16 boundary.
-        assert_eq!(
-            rect_playfield_corners(i32::from(i16::MAX), i32::from(i16::MIN), 2, 0),
-            [
-                (i32::from(i16::MAX), i32::from(i16::MIN)),
-                (i32::from(i16::MIN), i32::from(i16::MIN)),
-                (i32::from(i16::MAX), i32::from(i16::MAX)),
-                (i32::from(i16::MIN), i32::from(i16::MAX)),
-            ]
-        );
-        assert!(rect_is_in_playfield_height_aware(
-            CellRect::new(7, 6, 0x1_0001, 1),
-            Some(diamond_bounds()),
-            None,
-        ));
-        assert_eq!(
-            rect_playfield_corners(7, 6, -1, -2),
-            [(7, 6), (5, 6), (7, 3), (5, 3)]
-        );
-        assert!(!rect_is_in_playfield_height_aware(
-            CellRect::new(7, 6, -1, -2),
-            Some(diamond_bounds()),
-            None,
-        ));
     }
 
     #[test]
@@ -2328,167 +1464,6 @@ mod tests {
     }
 
     #[test]
-    fn gsi_04_05_reservation_masks_aliases_dummy_and_neighbors_are_native_shaped() {
-        assert_eq!(reservation_mask(-1), 0);
-        assert_eq!(reservation_mask(-2), 1 << 30);
-        // VERA: House ids past the native word keep their own bit instead of
-        // aliasing bit 0/31.
-        assert_eq!(reservation_mask(32), 1u128 << 32);
-        assert_eq!(reservation_mask(63), 1u128 << 63);
-
-        let mut grid = CellReservationGrid::new();
-        grid.reserve(None, -1, 1, 32);
-        assert_eq!(grid.raw_mask(None, 511, 0), 1u128 << 32);
-        grid.reserve(None, 512, 0, 1);
-        assert_eq!(grid.raw_mask(None, 0, 1), 2);
-
-        grid.reserve(None, -1, 0, 3);
-        assert_eq!(grid.raw_mask(None, -512, 0), 1 << 3);
-        assert_eq!(grid.dummy_mask(), 1 << 3);
-        grid.clear(None, -513, 0, 3);
-        assert_eq!(grid.dummy_mask(), 0, "every invalid lookup shares +0xDC");
-
-        let mut neighbors = CellReservationGrid::new();
-        neighbors.reserve(None, 10, 10, 4);
-        assert_eq!(
-            neighbors.house_reservation_neighbor_mask(None, 9, 9, 4),
-            u32::MAX
-        );
-        assert_eq!(
-            neighbors.house_reservation_neighbor_mask(None, 10, 10, 4),
-            0
-        );
-        for (dx, dy) in [
-            (0, -1),
-            (1, -1),
-            (1, 0),
-            (1, 1),
-            (0, 1),
-            (-1, 1),
-            (-1, 0),
-            (-1, -1),
-        ] {
-            neighbors.reserve(None, 10 + dx, 10 + dy, 4);
-        }
-        assert_eq!(
-            neighbors.house_reservation_neighbor_mask(None, 10, 10, 4),
-            0xff
-        );
-    }
-
-    #[test]
-    fn gsi_04_05_reservation_lookups_stamp_dummy_but_real_alias_does_not() {
-        let mut terrain = flat_terrain(512, 2);
-        terrain.test_set_native_allocated_cells(&[(0, 0), (511, 0)]);
-        let mut grid = CellReservationGrid::new();
-
-        grid.reserve(Some(&terrain), -2, 0, 3);
-        assert_eq!(terrain.dummy_cell_requested_coord(), (-2, 0));
-        assert_eq!(grid.dummy_mask(), 1 << 3);
-
-        assert_eq!(grid.raw_mask(Some(&terrain), -3, 0), 1 << 3);
-        assert_eq!(terrain.dummy_cell_requested_coord(), (-3, 0));
-        grid.clear(Some(&terrain), -4, 0, 3);
-        assert_eq!(terrain.dummy_cell_requested_coord(), (-4, 0));
-        assert_eq!(grid.dummy_mask(), 0);
-
-        grid.reserve(Some(&terrain), -1, 1, 4);
-        assert_eq!(grid.raw_mask(Some(&terrain), 511, 0), 1 << 4);
-        assert_eq!(
-            terrain.dummy_cell_requested_coord(),
-            (-4, 0),
-            "the fixed-stride real alias must not stamp the shared dummy"
-        );
-    }
-
-    #[test]
-    fn gsi_04_05_neighbor_mask_dummy_center_rolls_and_real_hits_preserve_origin() {
-        let mut all_dummy = flat_terrain(1, 1);
-        all_dummy.test_set_native_allocated_cells(&[]);
-        let mut grid = CellReservationGrid::new();
-        grid.reserve(Some(&all_dummy), -1, 0, 0);
-        assert_eq!(
-            grid.house_reservation_neighbor_mask(Some(&all_dummy), -1, 0, 0),
-            0xff
-        );
-        assert_eq!(
-            all_dummy.dummy_cell_requested_coord(),
-            (-1, 0),
-            "each miss moves the shared center used by the next direction"
-        );
-
-        let mut with_real_hits = flat_terrain(3, 1);
-        with_real_hits.test_set_native_allocated_cells(&[(0, 0), (2, 0)]);
-        let mut mixed = CellReservationGrid::new();
-        mixed.reserve(Some(&with_real_hits), -1, 0, 0);
-        assert_eq!(
-            mixed.house_reservation_neighbor_mask(Some(&with_real_hits), -1, 0, 0),
-            0xaf,
-            "the real S and W hits lack the owner bit"
-        );
-        assert_eq!(
-            with_real_hits.dummy_cell_requested_coord(),
-            (0, -1),
-            "real hits do not stamp and therefore preserve the rolling dummy origin"
-        );
-    }
-
-    #[test]
-    fn gsi_04_01_resize_reconstruction_clears_only_dummy_reservation() {
-        let mut grid = CellReservationGrid::new();
-        grid.reserve(None, 3, 4, 2);
-        grid.reserve(None, -1, 0, 5);
-
-        grid.reconstruct_dummy_for_map_resize();
-
-        assert_eq!(grid.raw_mask(None, 3, 4), 1 << 2);
-        assert_eq!(grid.dummy_mask(), 0);
-    }
-
-    #[test]
-    fn gsi_04_05_reservation_valid_unallocated_slots_share_dummy_but_allocated_alias_is_real() {
-        let mut terrain = flat_terrain(3, 1);
-        terrain.test_set_native_allocated_cells(&[(0, 0)]);
-        assert!(terrain.cell(0, 0).is_some());
-        assert!(terrain.cell(1, 0).is_none());
-        assert!(terrain.cell(2, 0).is_none());
-
-        let mut grid = CellReservationGrid::new();
-        grid.reserve(Some(&terrain), 1, 0, 6);
-        assert_eq!(grid.raw_mask(Some(&terrain), 2, 0), 1 << 6);
-        assert!(grid.has_reservation(Some(&terrain), 2, 0, 6));
-        assert_eq!(
-            grid.house_reservation_neighbor_mask(Some(&terrain), 2, 0, 6),
-            0xff,
-            "the center and all null neighbors dereference the shared dummy"
-        );
-        assert!(!check_occupancy_rect(CellRectOccupancyContext {
-            native_cells: None,
-            rect: CellRect::single(2, 0),
-            reservation_arg: 6,
-            reservations: Some(&grid),
-            occupancy: None,
-            terrain_object_cells: None,
-            resolved_terrain: Some(&terrain),
-            overlay_grid: None,
-            playfield_bounds: None,
-        }));
-
-        grid.reserve(Some(&terrain), 0, 0, 7);
-        assert_eq!(grid.raw_mask(Some(&terrain), 0, 0), 1 << 7);
-        assert_eq!(grid.raw_mask(Some(&terrain), 1, 0), 1 << 6);
-        grid.clear(Some(&terrain), 2, 0, 6);
-        assert_eq!(grid.raw_mask(Some(&terrain), 1, 0), 0);
-        assert_eq!(grid.raw_mask(Some(&terrain), 0, 0), 1 << 7);
-
-        let alias_terrain = flat_terrain(512, 1);
-        let mut aliases = CellReservationGrid::new();
-        aliases.reserve(Some(&alias_terrain), -1, 1, 0);
-        assert_eq!(aliases.raw_mask(Some(&alias_terrain), 511, 0), 1);
-        assert_eq!(aliases.dummy_mask(), 0);
-    }
-
-    #[test]
     fn gsi_04_05_reservation_rect_scan_wraps_and_empty_rects_still_test_corners() {
         let mut visited = Vec::new();
         assert!(scan_cell_rect(CellRect::new(i32::MAX, 0, 2, 1), |x, y| {
@@ -2508,103 +1483,5 @@ mod tests {
         assert!(!check_occupancy_rect(occupancy_with_bounds(CellRect::new(
             7, 6, -1, -1
         ))));
-    }
-
-    #[test]
-    fn gsi_04_05_reservation_checkoccupancy_first_blocker_order_is_exact() {
-        let mut terrain = flat_terrain(1, 1);
-        terrain.cells_mut_for_test()[0].zone_type = zone_class::WATER;
-        terrain.cells_mut_for_test()[0].slope_type = 2;
-        let mut reservations = CellReservationGrid::new();
-        reservations.reserve(Some(&terrain), 0, 0, 0);
-        let mut overlays = OverlayGrid::new(1, 1);
-        overlays.place_overlay(0, 0, 7, 0);
-        let mut terrain_objects = BTreeMap::new();
-        terrain_objects.insert((0, 0), 88);
-        let mut occupancy = OccupancyGrid::new();
-        occupancy.add(
-            0,
-            0,
-            1,
-            MovementLayer::Ground,
-            None,
-            CellListInsertion::AppendBuilding,
-        );
-
-        macro_rules! blocker {
-            () => {
-                occupancy_blocker_at(
-                    &CellRectOccupancyContext {
-                        native_cells: None,
-                        rect: CellRect::single(0, 0),
-                        reservation_arg: 0,
-                        reservations: Some(&reservations),
-                        occupancy: Some(&occupancy),
-                        terrain_object_cells: Some(&terrain_objects),
-                        resolved_terrain: Some(&terrain),
-                        overlay_grid: Some(&overlays),
-                        playfield_bounds: None,
-                    },
-                    0,
-                    0,
-                    reservation_mask(0),
-                )
-            };
-        }
-
-        assert_eq!(blocker!(), Some(OccupancyBlocker::TerrainObject));
-        terrain_objects.clear();
-        assert_eq!(blocker!(), Some(OccupancyBlocker::Reservation));
-        reservations.clear(Some(&terrain), 0, 0, 0);
-        assert_eq!(blocker!(), Some(OccupancyBlocker::Overlay));
-        overlays.clear_overlay(0, 0);
-        assert_eq!(blocker!(), Some(OccupancyBlocker::ZoneType));
-        terrain.cells_mut_for_test()[0].zone_type = zone_class::GROUND;
-        assert_eq!(blocker!(), Some(OccupancyBlocker::Slope));
-        terrain.cells_mut_for_test()[0].slope_type = 0;
-        assert_eq!(blocker!(), Some(OccupancyBlocker::Building));
-    }
-
-    #[test]
-    fn gsi_04_05_reservation_checkoccupancy_ignores_deck_buildings_and_ground_units() {
-        let terrain = flat_terrain(2, 1);
-        let mut occupancy = OccupancyGrid::new();
-        occupancy.add(
-            0,
-            0,
-            1,
-            MovementLayer::Bridge,
-            None,
-            CellListInsertion::AppendBuilding,
-        );
-        occupancy.add(
-            1,
-            0,
-            2,
-            MovementLayer::Ground,
-            None,
-            CellListInsertion::PrependNonBuilding,
-        );
-        for x in 0..=1 {
-            assert_eq!(
-                occupancy_blocker_at(
-                    &CellRectOccupancyContext {
-                        native_cells: None,
-                        rect: CellRect::single(x, 0),
-                        reservation_arg: -1,
-                        reservations: None,
-                        occupancy: Some(&occupancy),
-                        terrain_object_cells: None,
-                        resolved_terrain: Some(&terrain),
-                        overlay_grid: None,
-                        playfield_bounds: None,
-                    },
-                    i32::from(x),
-                    0,
-                    0,
-                ),
-                None
-            );
-        }
     }
 }

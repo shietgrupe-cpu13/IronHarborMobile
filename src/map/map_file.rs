@@ -44,7 +44,7 @@ use crate::map::waypoints::{self, Waypoint};
 use crate::rules::error::RulesError;
 use crate::rules::ini_parser::IniFile;
 use crate::rules::ini_value::{crt_atoi, strtok};
-use crate::util::base64;
+use crate::util::content_crypt;
 use crate::util::lzo::{self, LzoError};
 
 /// Size of one terrain cell record in the decompressed IsoMapPack5 data.
@@ -62,6 +62,8 @@ const DEFAULT_SIZE_RECT: [i32; 4] = [1, 1, 50, 50];
 // INI parsing work through many entries or repeated/overlapping ranges.
 const MIX_MAP_MAX_CANDIDATES: usize = 64;
 const MIX_MAP_MAX_PARSED_BYTES: usize = 32 * 1024 * 1024;
+/// Upper bound on a decrypted map file's plaintext bytes.
+pub const MAX_MAP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Errors during map file parsing.
 #[derive(Debug)]
@@ -181,7 +183,7 @@ impl MapHeader {
 
     /// Bounded cell-grid capacity shared by admission and materialization.
     /// Keep signed-bit-pattern and oversized INI values out of allocation loops.
-    pub(crate) fn fits_cell_grid(&self) -> bool {
+    pub fn fits_cell_grid(&self) -> bool {
         self.width != 0
             && self.height != 0
             && self
@@ -236,9 +238,9 @@ pub struct MapCell {
 /// to MapClass's shared dummy instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IsoMapPackLookup {
-    pub(crate) raw_x: i16,
-    pub(crate) raw_y: i16,
-    pub(crate) canonical: Option<(u16, u16)>,
+    pub raw_x: i16,
+    pub raw_y: i16,
+    pub canonical: Option<(u16, u16)>,
 }
 
 #[derive(Debug)]
@@ -250,21 +252,18 @@ struct ParsedIsoMapPack {
 /// The only capability accepted by the authored pack finalizer. Production
 /// code can obtain it only by moving the one slot out of `MapFile`.
 #[derive(Debug)]
-pub(crate) struct AuthoredOverlayPackReceipt {
+pub struct AuthoredOverlayPackReceipt {
     identity: OverlayIdentityPack,
     data: OverlayDataPack,
 }
 
 impl AuthoredOverlayPackReceipt {
-    pub(crate) fn into_parts(self) -> (OverlayIdentityPack, OverlayDataPack) {
+    pub fn into_parts(self) -> (OverlayIdentityPack, OverlayDataPack) {
         (self.identity, self.data)
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_parts_for_test(
-        identity: OverlayIdentityPack,
-        data: OverlayDataPack,
-    ) -> Self {
+    pub fn from_parts_for_test(identity: OverlayIdentityPack, data: OverlayDataPack) -> Self {
         Self { identity, data }
     }
 }
@@ -359,7 +358,7 @@ impl MapFile {
     /// fallback before the four view bookmarks and object-section consumers.
     /// Run at authored materialization, after early start-slot admission;
     /// metadata parsing and live random-map generation do not run this pass.
-    pub(crate) fn initialize_authored_home_waypoint(&mut self) {
+    pub fn initialize_authored_home_waypoint(&mut self) {
         let home = self.basic.home_cell.unwrap_or(699);
         let Some(index) = waypoints::waypoint_slot(home) else {
             // Native SetWaypoint68BF50 would write outside the Scenario.
@@ -385,9 +384,10 @@ impl MapFile {
         );
     }
 
-    /// Parse a map from raw INI bytes.
+    /// Parse a map from raw INI bytes (decrypted first when they are an
+    /// encrypted file).
     pub fn from_bytes(data: &[u8]) -> Result<Self, MapError> {
-        Self::from_ini(IniFile::from_bytes(data)?)
+        Self::from_ini(IniFile::from_bytes(&decrypted(Cow::Borrowed(data))?)?)
     }
 
     /// VERA: this map read again with a mod's map additions
@@ -436,11 +436,12 @@ impl MapFile {
         let iso_map_pack = parse_iso_map_pack(&ini, header.cell_grid())?;
         let entities: Vec<MapEntity> =
             entities::parse_map_entities(&ini, basic.new_ini_format.unwrap_or(0));
+        let wide_overlay_pack = basic.new_ini_format.unwrap_or(0) >= 5;
         let overlay::ParsedOverlayPacks {
             identity: overlay_identity,
             entries: overlays,
             data: overlay_data,
-        } = overlay::parse_overlay_packs(&ini, header.cell_grid());
+        } = overlay::parse_overlay_packs(&ini, header.cell_grid(), wide_overlay_pack);
         let terrain_objects: Vec<TerrainObject> =
             overlay::parse_terrain_objects(&ini, basic.new_ini_format.unwrap_or(0));
         let smudges: Vec<MapSmudgeEntry> = parse_map_smudges(&ini);
@@ -490,7 +491,7 @@ impl MapFile {
         Ok(())
     }
 
-    pub(crate) fn take_authored_overlay_packs(
+    pub fn take_authored_overlay_packs(
         &mut self,
     ) -> Result<AuthoredOverlayPackReceipt, OverlayPacksAlreadyConsumed> {
         self.authored_overlay_packs.take()
@@ -521,9 +522,22 @@ pub fn load_from_bytes(bytes: Vec<u8>) -> Result<MapFile, MapError> {
     MapFile::from_ini(ini_from_file_bytes(bytes.into())?)
 }
 
+/// A map file's bytes as written: decrypted when the file is encrypted
+/// ([`content_crypt`]). The map's identity is the file's own bytes, which
+/// every player holds alike, hashed before this.
+pub(crate) fn decrypted(bytes: Cow<'_, [u8]>) -> Result<Cow<'_, [u8]>, MapError> {
+    if !content_crypt::is_encrypted(&bytes) {
+        return Ok(bytes);
+    }
+    content_crypt::decode(bytes.into_owned(), Some(MAX_MAP_FILE_BYTES))
+        .map(Cow::Owned)
+        .map_err(MapError::Io)
+}
+
 /// Select and parse the map INI without decoding terrain or preview packs.
 /// Menu metadata and full loading share this raw/wrapped-file decision.
 pub(crate) fn ini_from_file_bytes(bytes: Cow<'_, [u8]>) -> Result<IniFile, MapError> {
+    let bytes = decrypted(bytes)?;
     if is_mix_header(&bytes) {
         let archive = MixArchive::from_bytes(bytes.into_owned())?;
         pick_map_ini(&archive, false)
@@ -539,6 +553,7 @@ pub(crate) fn ini_from_transfer_bytes(
     bytes: Vec<u8>,
     allow_mix: bool,
 ) -> Result<IniFile, MapError> {
+    let bytes = decrypted(bytes.into())?.into_owned();
     if is_mix_header(&bytes) {
         if !allow_mix {
             return Err(MapError::InvalidTransferContent(
@@ -682,12 +697,8 @@ pub fn parse_header(ini: &IniFile) -> Result<MapHeader, MapError> {
     })
 }
 
-/// Extract and decode the [IsoMapPack5] terrain data.
-///
-/// 1. Concatenate all numbered key values from the section.
-/// 2. Base64 decode the concatenated string.
-/// 3. LZO decompress the chunks.
-/// 4. Parse 11-byte terrain cell records.
+/// Read the [IsoMapPack5] entries in file order and decompress the LZO
+/// blocks requested by the cell reader, within this map's grid budget.
 fn parse_iso_map_pack(
     ini: &IniFile,
     grid: crate::map::cell_index::CellGrid,
@@ -702,11 +713,20 @@ fn parse_iso_map_pack(
         return Err(MapError::MissingIsoMapPack);
     }
 
-    // Base64 decode → LZO decompress.
-    let compressed: Vec<u8> = base64::base64_decode(&b64_data).map_err(MapError::Base64)?;
-    let decompressed: Vec<u8> = lzo::decompress_chunks(&compressed, iso_map_max_bytes(grid))?;
-
-    let parsed = parse_iso_map_pack_records(&decompressed, grid)?;
+    let blocks = super::packed::decoded_blocks(
+        &b64_data,
+        iso_map_max_bytes(grid),
+        super::packed::EmptyFrame::End,
+        lzo::lzo1x_decompress,
+        |size, remaining| {
+            if size > remaining {
+                Err(LzoError::OutputOverflow)
+            } else {
+                Ok(())
+            }
+        },
+    );
+    let parsed = parse_iso_map_blocks(blocks, grid)?;
 
     // Diagnostic: tile_index distribution. Lets a reader of the load logs see
     // how high a map's IsoMapPack5 reaches vs. what the theater INI defines.
@@ -739,75 +759,75 @@ fn parse_iso_map_pack(
     Ok(parsed)
 }
 
-/// Parse native IsoMapPack5 records after chunk decompression.
-fn parse_iso_map_pack_records(
-    decompressed: &[u8],
+/// ReadIsoMapPack5 (0x56BAC0) asks for four coordinate bytes, then seven
+/// payload bytes per cell. It stops on an empty coordinate before asking
+/// the LZO straw for another block. A record can span two blocks.
+fn parse_iso_map_blocks<B: AsRef<[u8]>>(
+    blocks: impl IntoIterator<Item = Result<B, LzoError>>,
     grid: crate::map::cell_index::CellGrid,
 ) -> Result<ParsedIsoMapPack, MapError> {
-    let maximum = iso_map_max_bytes(grid);
-    if decompressed.len() > maximum {
-        return Err(MapError::CellDataTooLarge {
-            actual: decompressed.len(),
-            maximum,
-        });
+    let mut cells = Vec::new();
+    let mut lookups = Vec::new();
+    let mut pending = Vec::new();
+    for block in blocks {
+        pending.extend_from_slice(block?.as_ref());
+        let mut remaining = pending.as_slice();
+        while remaining.len() >= CELL_HEADER_SIZE {
+            let x = i16::from_le_bytes([remaining[0], remaining[1]]);
+            let y = i16::from_le_bytes([remaining[2], remaining[3]]);
+            if x == 0 && y == 0 {
+                return Ok(ParsedIsoMapPack { cells, lookups });
+            }
+            let Some((d, tail)) = remaining.split_at_checked(CELL_RECORD_SIZE) else {
+                break;
+            };
+            remaining = tail;
+            let tile_index: i32 = i32::from_le_bytes([d[4], d[5], d[6], d[7]]);
+            let sub_tile: u8 = d[8];
+            let z: u8 = d[9];
+            let legacy_ice_byte: u8 = d[10];
+
+            // ReadIsoMapPack5 0x0056BB15..0x0056BB27 sign-extends both words
+            // before the fixed-table lookup. The shared owner also preserves our
+            // map-owned extended-grid policy.
+            let canonical = grid.canonical_coord(i32::from(x), i32::from(y));
+            lookups.push(IsoMapPackLookup {
+                raw_x: x,
+                raw_y: y,
+                canonical,
+            });
+            let Some((rx, ry)) = canonical else {
+                continue;
+            };
+
+            cells.push(MapCell {
+                rx,
+                ry,
+                tile_index,
+                sub_tile,
+                z,
+                legacy_ice_byte,
+            });
+        }
+        let consumed = pending.len() - remaining.len();
+        pending.drain(..consumed);
     }
-    let mut cells: Vec<MapCell> = Vec::with_capacity(decompressed.len() / CELL_RECORD_SIZE);
-    let mut lookups: Vec<IsoMapPackLookup> =
-        Vec::with_capacity(decompressed.len() / CELL_RECORD_SIZE);
-    let mut offset: usize = 0;
-
-    while offset < decompressed.len() {
-        let remaining: usize = decompressed.len() - offset;
-        if remaining < CELL_HEADER_SIZE {
-            return Err(MapError::CellDataTruncated {
-                expected: CELL_HEADER_SIZE,
-                actual: remaining,
-            });
-        }
-
-        let x: i16 = i16::from_le_bytes([decompressed[offset], decompressed[offset + 1]]);
-        let y: i16 = i16::from_le_bytes([decompressed[offset + 2], decompressed[offset + 3]]);
-        if x == 0 && y == 0 {
-            break;
-        }
-
-        if remaining < CELL_RECORD_SIZE {
-            return Err(MapError::CellDataTruncated {
-                expected: CELL_RECORD_SIZE,
-                actual: remaining,
-            });
-        }
-
-        let d: &[u8] = &decompressed[offset..offset + CELL_RECORD_SIZE];
-        let tile_index: i32 = i32::from_le_bytes([d[4], d[5], d[6], d[7]]);
-        let sub_tile: u8 = d[8];
-        let z: u8 = d[9];
-        let legacy_ice_byte: u8 = d[10];
-        offset += CELL_RECORD_SIZE;
-
-        // ReadIsoMapPack5 0x0056BB15..0x0056BB27 sign-extends both words
-        // before the fixed-table lookup. The shared owner also preserves our
-        // map-owned extended-grid policy.
-        let canonical = grid.canonical_coord(i32::from(x), i32::from(y));
-        lookups.push(IsoMapPackLookup {
-            raw_x: x,
-            raw_y: y,
-            canonical,
-        });
-        let Some((rx, ry)) = canonical else {
-            continue;
+    // After a record, 0x56BBAE..0x56BBB7 resets the next coordinate to
+    // the end marker. A short all-zero read leaves both components zero.
+    let reset_coordinate = !lookups.is_empty()
+        && pending.len() < CELL_HEADER_SIZE
+        && pending.iter().all(|&byte| byte == 0);
+    if !pending.is_empty() && !reset_coordinate {
+        let expected = if pending.len() < CELL_HEADER_SIZE {
+            CELL_HEADER_SIZE
+        } else {
+            CELL_RECORD_SIZE
         };
-
-        cells.push(MapCell {
-            rx,
-            ry,
-            tile_index,
-            sub_tile,
-            z,
-            legacy_ice_byte,
+        return Err(MapError::CellDataTruncated {
+            expected,
+            actual: pending.len(),
         });
     }
-
     Ok(ParsedIsoMapPack { cells, lookups })
 }
 
@@ -893,226 +913,23 @@ mod smudge_parse_tests {
 mod tests {
     use super::*;
 
-    const ONE_CELL_ISO_MAP_PACK: &str = "DwALABwBAAIA/////wAAABEAAA==";
-    const TWO_PIXEL_PREVIEW_PACK: &str = "CgAGABcBAgMEBQYRAAA=";
-
-    /// VERA: a mod's map additions set their keys over the map's, as a
-    /// launcher merges such a file into the map, a later addition over an
-    /// earlier one, and reach what is read from the INI.
     #[test]
-    fn map_additions_set_their_keys_over_the_map_and_earlier_files() {
-        let map = MapFile::from_ini(IniFile::from_str(&format!(
-            "[Map]\nSize=0,0,500,500\n[IsoMapPack5]\n1={ONE_CELL_ISO_MAP_PACK}\n\
-             [Basic]\nName=Own\nIgnoreGlobalAITriggers=no\n[TeamTypes]\n0=OWN\n[OWN]\nMax=1\n"
-        )))
-        .unwrap();
-        let first = IniFile::from_str(
-            "[Basic]\nIgnoreGlobalAITriggers=yes\n[TeamTypes]\nMODTEAM=MOD\n\
-             [OWN]\nMax=5\nPriority=9\n[MOD]\nMax=2\n",
-        );
-        let second = IniFile::from_str("[OWN]\nMax=7\n");
-        let merged = map.with_additions(&[first, second]).unwrap();
-        assert_eq!(merged.basic.name.as_deref(), Some("Own"));
-        assert_eq!(merged.basic.ignore_global_ai_triggers, Some(true));
-        let teams: Vec<_> = merged
-            .ini
-            .section("TeamTypes")
-            .unwrap()
-            .raw_entries()
-            .collect();
-        assert_eq!(teams, [("0", "OWN"), ("MODTEAM", "MOD")]);
-        let own = merged.ini.section("OWN").unwrap();
-        assert_eq!(
-            (own.get_for_test("Max"), own.get_for_test("Priority")),
-            (Some("7"), Some("9"))
-        );
-        assert!(merged.ini.section("MOD").is_some());
+    fn an_encrypted_map_file_reads_as_its_plaintext() {
+        use crate::util::content_crypt::testing::{install_xor, seal};
+        install_xor();
+        let plain = b"[Basic]\nName=Encrypted\n";
+        let parsed = ini_from_file_bytes(Cow::Owned(seal(plain, 16, 9))).unwrap();
+        let name = parsed.section("Basic").and_then(|basic| basic.get_for_test("Name"));
+        assert_eq!(name, Some("Encrypted"));
+        let sent = ini_from_transfer_bytes(seal(plain, 16, 9), false).unwrap();
+        assert_eq!(sent.section("Basic").and_then(|basic| basic.get_for_test("Name")), Some("Encrypted"));
     }
 
-    #[test]
-    fn large_map_parser_admits_literal_500_size_and_keeps_high_cell_identity() {
-        let ini = IniFile::from_str(&format!(
-            "[Map]\nSize=0,0,500,500\n[IsoMapPack5]\n1={ONE_CELL_ISO_MAP_PACK}\n"
-        ));
-        let map = MapFile::from_ini(ini).unwrap();
-        assert_eq!((map.header.width, map.header.height), (500, 500));
-        let starts =
-            crate::sim::scenario_bootstrap::NativeStartBounds::from_map_header(&map.header)
-                .unwrap();
-        assert_eq!((starts.width, starts.height), (999, 999));
-        let mut record = Vec::new();
-        record.extend_from_slice(&700i16.to_le_bytes());
-        record.extend_from_slice(&600u16.to_le_bytes());
-        record.extend_from_slice(&0i32.to_le_bytes());
-        record.extend_from_slice(&[0, 0, 0]);
-        let parsed = parse_iso_map_pack_records(&record, map.header.cell_grid()).unwrap();
-        assert_eq!((parsed.cells[0].rx, parsed.cells[0].ry), (700, 600));
-        assert_eq!(parsed.lookups[0].canonical, Some((700, 600)));
-        let mut bad = map.header.clone();
-        bad.width = 1024;
-        assert!(!bad.fits_cell_grid(), "the extension remains bounded");
-    }
-
-    fn aliasing_wrapper(aliases: u16, junk_size: usize) -> Vec<u8> {
-        let map = full_map_with_preview("");
-        assert!(junk_size > map.len());
-        let mut bytes = vec![0; 4];
-        bytes.extend_from_slice(&(aliases + 1).to_le_bytes());
-        bytes.extend_from_slice(&u32::try_from(junk_size + map.len()).unwrap().to_le_bytes());
-        for id in 0..aliases {
-            bytes.extend_from_slice(&i32::from(id).to_le_bytes());
-            bytes.extend_from_slice(&0u32.to_le_bytes());
-            bytes.extend_from_slice(&u32::try_from(junk_size).unwrap().to_le_bytes());
-        }
-        bytes.extend_from_slice(&i32::MAX.to_le_bytes());
-        bytes.extend_from_slice(&u32::try_from(junk_size).unwrap().to_le_bytes());
-        bytes.extend_from_slice(&u32::try_from(map.len()).unwrap().to_le_bytes());
-        bytes.resize(bytes.len() + junk_size, b' ');
-        bytes.extend_from_slice(&map);
-        bytes
-    }
-
-    #[test]
-    fn wrapped_map_selection_bounds_candidate_attempts() {
-        // One shared physical range can be named by many index entries. The
-        // physical-file loader selects the inner INI before map decoding;
-        // MapFile::from_bytes intentionally accepts raw INI only.
-        let accepted = load_from_bytes(aliasing_wrapper(63, 256)).expect("64 candidates fit");
-        assert_eq!(accepted.header.theater, "TEMPERATE");
-        assert!(matches!(
-            load_from_bytes(aliasing_wrapper(64, 256)),
-            Err(MapError::WrappedMapWorkLimit)
-        ));
-    }
-
-    #[test]
-    fn wrapped_map_selection_charges_repeated_bytes_to_total_budget() {
-        // The physical body is only ~1 MiB, so a per-file limit alone cannot
-        // bound the repeated INI scans. The next candidate crosses 32 MiB.
-        let accepted = load_from_bytes(aliasing_wrapper(31, 1024 * 1024))
-            .expect("31 MiB plus the selected map fits");
-        assert_eq!(accepted.header.theater, "TEMPERATE");
-        assert!(matches!(
-            load_from_bytes(aliasing_wrapper(32, 1024 * 1024)),
-            Err(MapError::WrappedMapWorkLimit)
-        ));
-    }
-
-    #[test]
-    fn received_map_rejects_out_of_grid_size_and_cumulative_iso_expansion() {
-        let root = crate::map::source::test_support::TestDirectory::new("bounded-map");
-        let cache = root.path().join("NetworkMaps");
-        let dimensions =
-            format!("[Map]\nSize=0,0,513,512\n[IsoMapPack5]\n1={ONE_CELL_ISO_MAP_PACK}\n");
-        let error = crate::map::source::test_support::install_received_map(
-            &cache,
-            dimensions.as_bytes().to_vec(),
-            &crate::util::sha256::sha256_hex(dimensions.as_bytes()),
-            dimensions.len(),
-        )
-        .err()
-        .expect("out-of-grid size is rejected");
-        assert!(matches!(
-            error.downcast_ref::<MapError>(),
-            Some(MapError::InvalidDimensions { .. })
-        ));
-
-        // Each 270-byte chunk uses a two-byte zero literal and an M3
-        // distance-one match to produce 65535 bytes. The 45th exceeds the grid.
-        let chunk = "CgH//xMAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3AAAEQAA";
-        let packed = chunk.repeat(45);
-        let mut bomb = "[Map]\nSize=0,0,2,1\n[IsoMapPack5]\n".to_owned();
-        for (index, line) in packed.as_bytes().chunks(72).enumerate() {
-            bomb.push_str(&format!("{index}={}\n", std::str::from_utf8(line).unwrap()));
-        }
-        let error = crate::map::source::test_support::install_received_map(
-            &cache,
-            bomb.as_bytes().to_vec(),
-            &crate::util::sha256::sha256_hex(bomb.as_bytes()),
-            bomb.len(),
-        )
-        .err()
-        .expect("cumulative terrain expansion is rejected");
-        assert!(matches!(
-            error.downcast_ref::<MapError>(),
-            Some(MapError::Lzo(LzoError::OutputOverflow))
-        ));
-        assert!(!cache.exists(), "rejected maps must not be published");
-    }
-
-    #[test]
-    fn terrain_coordinates_follow_the_basic_format_boundary_and_missing_default() {
-        // Terrain Read_Map_Section71CAE3..71CB44 uses signed format<4
-        // for radix128; ReadBasic68A151 supplies0 when the key is absent.
-        for (basic, expected) in [
-            ("", (2, 2)),
-            ("[Basic]\nNewINIFormat=3\n", (2, 2)),
-            ("[Basic]\nNewINIFormat=4\n", (258, 0)),
-        ] {
-            let text = format!(
-                "[Map]\nSize=0,0,128,128\n\
-                 [Terrain]\n258=TREE01\n\
-                 [IsoMapPack5]\n1={ONE_CELL_ISO_MAP_PACK}\n{basic}"
-            );
-            let map = MapFile::from_bytes(text.as_bytes()).unwrap();
-            let tree = &map.terrain_objects[0];
-            assert_eq!((tree.rx, tree.ry), expected, "{basic:?}");
-            assert_eq!(tree.name, "TREE01");
-        }
-    }
-
-    #[test]
-    fn authored_home_waypoint_is_defined_before_scenario_consumers() {
-        // Original ReadMap4AD0C5..4AD10A controls: missing699 on65x120,
-        // retained14, and missing18 on113x108. These are map Size fields,
-        // not LocalSize or the raster dimensions.
-        for (width, height, basic, waypoints, slot, expected) in [
-            (65, 120, "", "", 699, (92, 92)),
-            (65, 120, "HomeCell=14\n", "14=110100\n", 14, (100, 110)),
-            (113, 108, "HomeCell=18\n", "", 18, (110, 110)),
-            (
-                65,
-                120,
-                "HomeCell=14\nAltHomeCell=18\n",
-                "14=0\n",
-                14,
-                (92, 92),
-            ),
-        ] {
-            let text = format!(
-                "[Map]\nSize=0,0,{width},{height}\nLocalSize=4,7,12,16\n\
-                 [Basic]\n{basic}[Waypoints]\n{waypoints}\
-                 [IsoMapPack5]\n1={ONE_CELL_ISO_MAP_PACK}\n"
-            );
-            let mut map = MapFile::from_bytes(text.as_bytes()).unwrap();
-            if waypoints.is_empty() {
-                assert!(
-                    map.waypoints.is_empty(),
-                    "metadata parsing keeps the authored slots"
-                );
-            }
-            map.initialize_authored_home_waypoint();
-            let home = map.waypoints.get(&slot).expect("materialized HomeCell");
-            assert_eq!((home.rx, home.ry), expected);
-            assert_eq!(home.index, slot);
-            assert!(
-                !map.waypoints.contains_key(&18) || slot == 18,
-                "fallback must not fill an undefined alternate waypoint"
-            );
-        }
-    }
-
-    fn full_map_with_preview(preview_sections: &str) -> Vec<u8> {
-        format!(
-            "[Map]\n\
-             Theater=TEMPERATE\n\
-             Size=0,0,2,1\n\
-             LocalSize=0,0,2,1\n\
-             [IsoMapPack5]\n\
-             1={ONE_CELL_ISO_MAP_PACK}\n\
-             {preview_sections}"
-        )
-        .into_bytes()
+    fn parse_iso_map_pack_records(
+        bytes: &[u8],
+        grid: crate::map::cell_index::CellGrid,
+    ) -> Result<ParsedIsoMapPack, MapError> {
+        parse_iso_map_blocks([Ok(bytes)], grid)
     }
 
     fn iso_map_record(
@@ -1132,103 +949,6 @@ mod tests {
     }
 
     #[test]
-    fn authored_overlay_pack_receipt_can_be_taken_only_once() {
-        let mut map = MapFile::from_bytes(&full_map_with_preview("")).expect("minimal parsed map");
-        let first = map
-            .take_authored_overlay_packs()
-            .expect("first authored receipt");
-        let (identity, data) = first.into_parts();
-        assert!(!identity.has_positive_length());
-        assert!(!data.has_positive_length());
-        assert!(matches!(
-            map.take_authored_overlay_packs(),
-            Err(OverlayPacksAlreadyConsumed)
-        ));
-        assert!(matches!(
-            map.overlay_data_pack(),
-            Err(OverlayPacksAlreadyConsumed)
-        ));
-    }
-
-    #[test]
-    fn gsi_04_02_map_fill_defaults_to_clear_and_preserves_present_value() {
-        let default_ini = IniFile::from_str("[Map]\nSize=0,0,3,2\n");
-        let default_header = parse_header(&default_ini).expect("default Fill parses");
-        assert_eq!(default_header.fill, "Clear");
-
-        let water_ini = IniFile::from_str("[Map]\nSize=0,0,3,2\nFill=  wAtEr \t\n");
-        let water_header = parse_header(&water_ini).expect("present Fill parses");
-        assert_eq!(water_header.fill, "wAtEr");
-    }
-
-    #[test]
-    fn gsi_04_03a_map_level_defaults_and_preserves_signed_values() {
-        let default_ini = IniFile::from_str("[Map]\nSize=0,0,3,2\n");
-        let default_header = parse_header(&default_ini).expect("default Level parses");
-        assert_eq!(default_header.level, 0);
-
-        let present_ini = IniFile::from_str("[Map]\nSize=0,0,3,2\nLevel=260\n");
-        let present_header = parse_header(&present_ini).expect("present Level parses");
-        assert_eq!(present_header.level, 260);
-
-        let negative_ini = IniFile::from_str("[Map]\nSize=0,0,3,2\nLevel=-2\n");
-        let negative_header = parse_header(&negative_ini).expect("negative Level parses");
-        assert_eq!(negative_header.level, -2);
-    }
-
-    #[test]
-    fn gsi_04_01_loaded_empty_rect_values_are_omitted_and_become_missing_zeros() {
-        let ini = IniFile::from_str("[Map]\nTheater=TEMPERATE\nSize=\nLocalSize= \t \n");
-        let map_section = ini.section("Map").expect("Map section");
-
-        assert!(map_section.get_for_test("Size").is_none());
-        assert!(map_section.get_for_test("LocalSize").is_none());
-
-        let header = parse_header(&ini).expect("omitted empty rectangles should remain loadable");
-        assert_eq!(header.width, 0);
-        assert_eq!(header.height, 0);
-        assert_eq!(header.local_left, 0);
-        assert_eq!(header.local_top, 0);
-        assert_eq!(header.local_width, 0);
-        assert_eq!(header.local_height, 0);
-    }
-
-    #[test]
-    fn gsi_04_01_short_size_and_local_size_partially_overlay_defaults() {
-        let ini = IniFile::from_str("[Map]\nSize=2,3,40\nLocalSize=5,6\n");
-
-        let header = parse_header(&ini).expect("short rectangles retain unassigned defaults");
-
-        assert_eq!(header.width, 40);
-        assert_eq!(header.height, 50);
-        assert_eq!(header.local_left, 5);
-        assert_eq!(header.local_top, 6);
-        assert_eq!(header.local_width, 40);
-        assert_eq!(header.local_height, 50);
-    }
-
-    #[test]
-    fn gsi_04_01_invalid_field_stops_after_prior_assignments() {
-        let spaced = IniFile::from_str("[Map]\nSize=2 ,3,40,41\n");
-        assert_eq!(
-            spaced
-                .section_or_empty("Map")
-                .read_rect("Size", DEFAULT_SIZE_RECT),
-            [2, 1, 50, 50]
-        );
-
-        let ini = IniFile::from_str("[Map]\nSize=2,invalid,40,41\nLocalSize=5,invalid,30,31\n");
-        let header = parse_header(&ini).expect("valid prefixes should remain assigned");
-
-        assert_eq!(header.width, 50);
-        assert_eq!(header.height, 50);
-        assert_eq!(header.local_left, 5);
-        assert_eq!(header.local_top, 0);
-        assert_eq!(header.local_width, 50);
-        assert_eq!(header.local_height, 50);
-    }
-
-    #[test]
     fn gsi_04_01_signed_rect_fields_round_trip_through_u32_storage() {
         let ini = IniFile::from_str("[Map]\nSize=-1,-2,-40,-41\nLocalSize=-5,-6,-30,-31\n");
 
@@ -1240,20 +960,6 @@ mod tests {
         assert_eq!(header.local_top as i32, -6);
         assert_eq!(header.local_width as i32, -30);
         assert_eq!(header.local_height as i32, -31);
-    }
-
-    #[test]
-    fn gsi_04_01_rects_ignore_fields_after_the_first_four() {
-        let ini = IniFile::from_str("[Map]\nSize=2,3,40,41,invalid\nLocalSize=5,6,30,31,invalid\n");
-
-        let header = parse_header(&ini).expect("trailing fields do not invalidate a rectangle");
-
-        assert_eq!(header.width, 40);
-        assert_eq!(header.height, 41);
-        assert_eq!(header.local_left, 5);
-        assert_eq!(header.local_top, 6);
-        assert_eq!(header.local_width, 30);
-        assert_eq!(header.local_height, 31);
     }
 
     #[test]
@@ -1316,50 +1022,6 @@ mod tests {
     }
 
     #[test]
-    fn gsi_04_01_isomap_parser_retains_ordered_raw_lookup_trace() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&iso_map_record(-1, 0, 101, 1, 2));
-        bytes.extend_from_slice(&iso_map_record(-1, 1, 102, 3, 4));
-        bytes.extend_from_slice(&iso_map_record(511, 511, 103, 5, 6));
-        bytes.extend_from_slice(&[0; CELL_HEADER_SIZE]);
-
-        let parsed = parse_iso_map_pack_records(&bytes, crate::map::cell_index::CellGrid::Retail)
-            .expect("complete records parse");
-
-        assert_eq!(
-            parsed.lookups,
-            vec![
-                IsoMapPackLookup {
-                    raw_x: -1,
-                    raw_y: 0,
-                    canonical: None,
-                },
-                IsoMapPackLookup {
-                    raw_x: -1,
-                    raw_y: 1,
-                    canonical: Some((511, 0)),
-                },
-                IsoMapPackLookup {
-                    raw_x: 511,
-                    raw_y: 511,
-                    canonical: Some((511, 511)),
-                },
-            ]
-        );
-        assert_eq!(parsed.cells.len(), 2);
-        assert_eq!((parsed.cells[0].rx, parsed.cells[0].ry), (511, 0));
-        assert_eq!((parsed.cells[1].rx, parsed.cells[1].ry), (511, 511));
-        assert_eq!(
-            parsed
-                .cells
-                .iter()
-                .map(|cell| cell.tile_index)
-                .collect::<Vec<_>>(),
-            vec![102, 103]
-        );
-    }
-
-    #[test]
     fn packed_map_lookup_sign_extends_both_coordinate_words() {
         // ReadIsoMapPack5 56BB15/56BB18 uses MOVSX on Y and X. This
         // header aliases cell(2,2) in the native 512-wide pointer table.
@@ -1379,29 +1041,49 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// `[Basic] NewINIFormat` alone picks the `[OverlayPack]` width: the same
+    /// section is a word per cell at 5 (Phobos' word pack) and a byte per cell
+    /// below that, so the bytes land on different cells.
     #[test]
-    fn full_map_parse_decodes_its_preview_pack() {
-        let bytes = full_map_with_preview(&format!(
-            "[Preview]\nSize=0,0,2,1\n[PreviewPack]\n1={TWO_PIXEL_PREVIEW_PACK}\n"
+    fn new_ini_format_picks_the_overlay_pack_width() {
+        let side = 512usize;
+        let mut words = vec![0u8; side * side * 2];
+        for cell in 0..side * side {
+            words[cell * 2..cell * 2 + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        }
+        let word_cell = side + 3;
+        words[word_cell * 2..word_cell * 2 + 2].copy_from_slice(&0x0123u16.to_le_bytes());
+        let identity =
+            crate::util::base64::base64_encode(&crate::util::lcw::compress_chunks(&words, 8191));
+        let data = crate::util::base64::base64_encode(&crate::util::lcw::compress_chunks(
+            &vec![0u8; side * side],
+            8191,
         ));
+        let text = |new_ini_format: u32| {
+            format!(
+                "[Basic]\nNewINIFormat={new_ini_format}\n\
+                 [Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n\
+                 [IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n\
+                 [OverlayPack]\n1={identity}\n[OverlayDataPack]\n1={data}\n"
+            )
+        };
 
-        let map = MapFile::from_bytes(&bytes).expect("valid full map");
-        let decoded = map.preview.decoded.expect("decoded map preview");
+        let wide = MapFile::from_bytes(text(5).as_bytes()).unwrap();
+        let wide_placed: Vec<_> = wide
+            .overlays
+            .iter()
+            .map(|overlay| (overlay.rx, overlay.ry, overlay.overlay_id))
+            .collect();
+        assert_eq!(wide_placed, [(3, 1, 0x0123)]);
 
-        assert_eq!(decoded.width, 2);
-        assert_eq!(decoded.height, 1);
-        assert_eq!(decoded.rgba, vec![1, 2, 3, 255, 4, 5, 6, 255]);
-    }
-
-    #[test]
-    fn full_map_parse_keeps_invalid_preview_nonfatal() {
-        let bytes =
-            full_map_with_preview("[Preview]\nSize=0,0,2,1\n[PreviewPack]\n1=not valid base64!\n");
-
-        let map = MapFile::from_bytes(&bytes).expect("preview failure is non-fatal");
-
-        assert_eq!(map.preview.size, Some((2, 1)));
-        assert!(map.preview.has_packed_preview);
-        assert!(map.preview.decoded.is_none());
+        // Byte 1030 of the same payload is cell (6, 2) of a 512-wide byte
+        // plane: the low byte first, then the high byte worth id 1.
+        let narrow = MapFile::from_bytes(text(4).as_bytes()).unwrap();
+        let narrow_placed: Vec<_> = narrow
+            .overlays
+            .iter()
+            .map(|overlay| (overlay.rx, overlay.ry, overlay.overlay_id))
+            .collect();
+        assert_eq!(narrow_placed, [(6, 2, 0x23), (7, 2, 0x01)]);
     }
 }

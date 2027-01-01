@@ -1,17 +1,18 @@
-//! The Mods page's New Mod: a mod folder that starts as the original game's
-//! main INI files, for the player to change. VERA-only; gamemd has no Mods
-//! folder. Each copy is the file the game folder gives with no mod in use,
-//! from an archive or loose, so an unchanged New Mod plays as the original
-//! game, and deleting its folder takes it away again (docs/modding.md).
+//! Make Your Own in Add Mod's box: a mod folder that starts as the original
+//! game's main INI files, for the player to change. VERA-only; gamemd has no
+//! Mods folder. Each copy is the file the game folder gives with no mod in
+//! use, from an archive or loose, so an unchanged new mod plays as the
+//! original game, and deleting its folder takes it away again
+//! (docs/en/modding.md).
 //!
 //! The Mods folder and its list are `app::mods`'; this only adds a folder.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// The files New Mod copies, by the names the game reads them under: the
+/// The files a new mod copies, by the names the game reads them under: the
 /// rules, the art, the AI, the sounds, EVA's voice and the music.
-pub(crate) const COPIED: [&str; 6] = [
+pub const COPIED: [&str; 6] = [
     "rulesmd.ini",
     "artmd.ini",
     "aimd.ini",
@@ -20,10 +21,10 @@ pub(crate) const COPIED: [&str; 6] = [
     "thememd.ini",
 ];
 
-/// The files New Mod writes for the player to fill in, every key commented
+/// The files a new mod gets for the player to fill in, every key commented
 /// out so that each changes nothing until the player takes a `;` away.
 const STARTERS: [(&str, &str); 2] = [
-    // Every metadata line `util::mod_definition::ModDefinition` reads, so the folder's name stays the
+    // Every metadata line `assets::mod_definition::ModDefinition` reads, so the folder's name stays the
     // mod's name until the player gives it one.
     (
         "mod.ini",
@@ -37,14 +38,14 @@ const STARTERS: [(&str, &str); 2] = [
          ;Terms=What others may do with your work.\r\n",
     ),
     // `ui::match_layout`: with no `[Layouts]` every side keeps the original
-    // interface. The example is docs/interface-layout.md's own.
+    // interface. The example is docs/en/interface-layout.md's own.
     (
         "veraui.ini",
         "; The match screen's layout for this mod. While every line here starts\r\n\
          ; with ; the game shows the original layout.\r\n\
          ;\r\n\
          ; The guide explains every part and key, and has a full sample:\r\n\
-         ; https://github.com/YuriPlanet/vera20k/blob/main/docs/interface-layout.md\r\n\
+         ; https://github.com/YuriPlanet/vera20k/blob/main/docs/en/interface-layout.md\r\n\
          ;\r\n\
          ; To try it, take away the ; at the start of the lines below. Every side\r\n\
          ; then gets the sidebar on the left and the command bar on top.\r\n\
@@ -63,17 +64,17 @@ const STARTERS: [(&str, &str); 2] = [
 /// The name a translation that is no plain folder name gives way to.
 const FALLBACK_NAME: &str = "New Mod";
 
-/// How many folders of one name New Mod numbers before it gives up.
+/// How many folders of one name [`make`] numbers before it gives up.
 const MOST_OF_A_NAME: u32 = 99;
 
-/// The folder New Mod made.
+/// The folder [`make`] made.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Made {
+pub struct Made {
     /// Its name in `Mods`.
-    pub(crate) folder: String,
-    pub(crate) dir: PathBuf,
+    pub folder: String,
+    pub dir: PathBuf,
     /// The files of [`COPIED`] that the game gave.
-    pub(crate) copied: Vec<&'static str>,
+    pub copied: Vec<&'static str>,
 }
 
 /// Make a folder in `mods_dir` named `name`, or `name 2`, `name 3` and on
@@ -81,7 +82,7 @@ pub(crate) struct Made {
 /// [`COPIED`] that `original` gives, with the [`STARTERS`] to fill in. Never writes
 /// into a folder or over a file that was there; on a failure it takes away
 /// what it wrote.
-pub(crate) fn make(
+pub fn make(
     mods_dir: &Path,
     name: &str,
     original: impl Fn(&str) -> Option<Vec<u8>>,
@@ -104,7 +105,7 @@ pub(crate) fn make(
                 Err(error) => Some(Err(error)),
             }
         })
-        .unwrap_or_else(|| Err(io::Error::other("every New Mod name is taken")))?;
+        .unwrap_or_else(|| Err(io::Error::other("every name for a new mod is taken")))?;
     let mut copied = Vec::new();
     let filled = (|| {
         for file in COPIED {
@@ -113,13 +114,13 @@ pub(crate) fn make(
                     write_new(&dir.join(file), &bytes)?;
                     copied.push(file);
                 }
-                None => log::warn!("New Mod: the game has no {file}"),
+                None => log::warn!("New mod: the game has no {file}"),
             }
         }
         if copied.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "the game gave none of the files New Mod copies",
+                "the game gave none of the files a new mod copies",
             ));
         }
         STARTERS
@@ -143,7 +144,7 @@ pub(crate) fn make(
 
 /// `name` when it can be one folder's name on every system, else
 /// [`FALLBACK_NAME`].
-fn plain_name(name: &str) -> &str {
+pub fn plain_name(name: &str) -> &str {
     let name = name.trim();
     let plain = !name.is_empty()
         && !name.starts_with('.')
@@ -160,7 +161,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .write_all(bytes)
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_frontend_pages))]
 mod tests {
     use super::*;
 
@@ -170,20 +171,16 @@ mod tests {
             std::env::temp_dir().join(format!("vera-new-mod-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Mods")).unwrap();
-        let config = format!(
-            "[paths]\nra2_dir = '{}'\nsettings_dir = '{}'\n",
-            root.join("game").display(),
-            root.display()
-        );
-        std::fs::write(root.join("config.toml"), config).unwrap();
+        let config = "[Paths]\nGameDir=game\n";
+        std::fs::write(root.join("VERA.INI"), config).unwrap();
         let paths = crate::util::config::GameConfig::load_from(&root, &root.join("vera20k"))
             .unwrap()
             .paths;
         (root, paths)
     }
 
-    /// A game that gives the rules and the art, and nothing else New Mod asks
-    /// for.
+    /// A game that gives the rules and the art, and nothing else [`make`]
+    /// asks for.
     fn original(file: &str) -> Option<Vec<u8>> {
         match file {
             "rulesmd.ini" => Some(b"[General]\r\n".to_vec()),
@@ -234,7 +231,7 @@ mod tests {
         use crate::ui::match_layout::MatchLayoutFile;
         let (_, text) = STARTERS[1];
         let as_written = MatchLayoutFile::from_bytes(text.as_bytes());
-        assert!(as_written.for_side(Some("GDI")).is_none());
+        assert!(as_written.for_side(Some("GDI"), true).is_none());
         assert!(as_written.problems().is_empty());
         let uncommented: String = text
             .lines()
@@ -245,12 +242,13 @@ mod tests {
             .flat_map(|line| [line, "\n"])
             .collect();
         let example = MatchLayoutFile::from_bytes(uncommented.as_bytes());
-        assert!(example.for_side(Some("GDI")).is_some());
+        assert!(example.for_side(Some("GDI"), true).is_some());
         assert!(example.problems().is_empty(), "{:?}", example.problems());
     }
 
     /// A game that gives none of the files leaves no folder behind, and a
-    /// translated name that is no plain folder name gives way to New Mod.
+    /// translated name that is no plain folder name gives way to
+    /// [`FALLBACK_NAME`].
     #[test]
     fn new_mod_leaves_nothing_when_the_game_gives_nothing() {
         let (root, paths) = settings("nothing");

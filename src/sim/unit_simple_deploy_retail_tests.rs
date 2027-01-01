@@ -5,9 +5,11 @@ use super::*;
 use crate::map::resolved_terrain::{ResolvedTerrainCell, test_grid};
 use crate::rules::terrain_rules::LandType;
 use crate::sim::command::{Command, CommandEnvelope};
+use crate::sim::find_nearby_cell::techno_nearby_location;
 use crate::sim::house_state::HouseState;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::scenario_session::ScenarioGameMode;
+use crate::sim::world::intern_rule_type_ids;
 
 const START: (u16, u16) = (48, 56);
 
@@ -20,9 +22,15 @@ fn frame(sim: &mut Simulation, rules: &RuleSet) {
 }
 
 fn altitude(sim: &Simulation, id: u64) -> i32 {
+    let (entity, status) = sim
+        .substrate
+        .entities
+        .get_with_status(id)
+        .expect("live stock SCHP");
     crate::sim::movement::air_movement::current_fly_height(
-        sim.substrate.entities.get(id).expect("live stock SCHP"),
-        sim.resolved_terrain.as_ref(),
+        entity,
+        status.on_bridge(),
+        sim.map.resolved_terrain.as_ref(),
     )
 }
 
@@ -44,16 +52,16 @@ fn until(
         sim.session.binary_frame(),
         sim.substrate
             .entities
-            .values()
-            .map(|e| (
+            .iter_with_hot()
+            .map(|(_, e, hot)| (
                 sim.interner.resolve(e.type_ref()),
                 e.position,
-                e.mission.current(),
+                hot.mission().current(),
                 e.is_fully_deployed(),
                 e.unit_deploying(),
                 e.landing_for_deploy(),
                 e.navigation.nav_com(),
-                e.attack_target.target()
+                hot.attack_target().target()
             ))
             .collect::<Vec<_>>()
     );
@@ -107,7 +115,7 @@ fn scene(extra_clear: bool) -> Option<(Simulation, RuleSet, u64)> {
     );
     assert!(!clear.speed_costs.hover.unwrap().is_zero());
     let mut sim = Simulation::with_seed(0x739d62);
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     sim.session
         .set_game_mode(ScenarioGameMode::from_legacy_nonzero(true));
@@ -124,7 +132,7 @@ fn scene(extra_clear: bool) -> Option<(Simulation, RuleSet, u64)> {
     sim.session
         .set_current_house_for_test(sim.interner.get("Russians"));
     sim.fog = crate::sim::vision::FogState::new(96, 96);
-    sim.overlay_grid = Some(OverlayGrid::new(96, 96));
+    sim.map.overlay_grid = Some(OverlayGrid::new(96, 96));
     let clear_cells = [START, (84, 84), (86, 86), (88, 84)];
     sim.install_resolved_terrain_for_new_map(test_grid(96, 96, |x, y| {
         let is_clear = clear_cells.contains(&(x, y)) || (extra_clear && (x, y) == (49, 56));
@@ -264,8 +272,8 @@ fn deployed(extra_clear: bool) -> Option<(Simulation, RuleSet, u64, u64)> {
             .is_none()
     });
     assert!(sim.anim(forward).is_none());
-    let e = sim.substrate.entities.get(id).unwrap();
-    assert!(e.lifecycle.object_alive() && !e.lifecycle.in_limbo());
+    let (e, status) = sim.substrate.entities.get_with_status(id).unwrap();
+    assert!(status.is_object_alive() && !status.in_limbo());
     assert_eq!(altitude(&sim, id), 0);
     assert_eq!(
         sim.substrate
@@ -275,8 +283,24 @@ fn deployed(extra_clear: bool) -> Option<(Simulation, RuleSet, u64, u64)> {
         0x20
     );
     assert_eq!(e.navigation.nav_com(), None);
-    assert_eq!(e.attack_target.target(), None);
-    let nearby = sim.techno_nearby_location(id, Some(id), &rules);
+    assert_eq!(sim.substrate.entities.attack_target_of(id), None);
+    let nearby = techno_nearby_location(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        &sim.substrate.occupancy,
+        &sim.substrate.raw_cell_occupation,
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.terrain_objects,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        sim.session.binary_frame(),
+        id,
+        Some(id),
+        &rules,
+    );
     assert_eq!(
         nearby.is_some(),
         extra_clear,
@@ -318,15 +342,15 @@ fn assert_reverse_lifts(extra_clear: bool) {
         |sim| {
             let e = sim.substrate.entities.get(id).unwrap();
             assert_eq!(
-                e.attack_target.target(),
+                sim.substrate.entities.attack_target_of(id),
                 None,
                 "Guard must not mask the missing handoff"
             );
             !e.is_fully_deployed() && !e.unit_deploying()
         },
     );
-    let e = sim.substrate.entities.get(id).unwrap();
-    assert!(e.lifecycle.object_alive() && !e.lifecycle.in_limbo());
+    let (e, status) = sim.substrate.entities.get_with_status(id).unwrap();
+    assert!(status.is_object_alive() && !status.in_limbo());
     assert!(sim.houses.values().all(|house| !house.is_defeated()));
     let jumpjet = e.locomotor.as_ref().unwrap().jumpjet_runtime().unwrap();
     eprintln!(
@@ -345,26 +369,11 @@ fn assert_reverse_lifts(extra_clear: bool) {
         120,
         "positive height after reverse completion",
         |sim| {
-            assert_eq!(
-                sim.substrate
-                    .entities
-                    .get(id)
-                    .unwrap()
-                    .attack_target
-                    .target(),
-                None
-            );
+            assert_eq!(sim.substrate.entities.attack_target_of(id), None);
             altitude(sim, id) > 0
         },
     );
-    assert!(
-        sim.substrate
-            .entities
-            .get(id)
-            .unwrap()
-            .lifecycle
-            .object_alive()
-    );
+    assert!(sim.substrate.entities.is_object_alive(id));
 }
 
 #[test]

@@ -15,44 +15,56 @@
 //! Depends on `sim/`, `rules/`, `map/` only — never render/ui/audio/net.
 
 use crate::map::entities::EntityCategory;
-use crate::rules::locomotor_type::{MovementZone, SpeedType};
+use crate::rules::locomotor_type::{LocomotorKind, MovementZone, SpeedType};
 use crate::rules::ruleset::RuleSet;
+use crate::sim::aircraft::carryall::is_carryall;
+use crate::sim::ares_firestorm::FirestormHouses;
+use crate::sim::ares_tunnel::AresTunnels;
+use crate::sim::ares_tunnel::ares_tunnel_type;
+use crate::sim::cell_kernel::nearest_cell_object;
+use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::components::DriveCoord;
+use crate::sim::entity_store::EntityStore;
+use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
 use crate::sim::game_entity::GameEntity;
+use crate::sim::house_diplomacy::HouseAlliances;
+use crate::sim::houses::Houses;
+use crate::sim::intern::StringInterner;
 use crate::sim::mission::authority::LiveReadyInputProvider;
+use crate::sim::mission::authority::mission_queue_exact;
+use crate::sim::mission::retask::queue_order_mission;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement::bump_crush;
+use crate::sim::movement::foot_mark::foot_pick_up;
+use crate::sim::movement::foot_mark::foot_place_down;
 use crate::sim::movement::infantry_entry::InfantryEntryArgs;
+use crate::sim::movement::locomotion::power::locomotor_power_off;
 use crate::sim::movement::locomotor::MovementLayer;
+use crate::sim::occupancy::OccupancyGrid;
+use crate::sim::occupancy::RawCellOccupationGrid;
+use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::passenger::{
     DepartureFailure, DepartureRoute, depart_cargo_head, exit_cell_position,
-    reveal_unloaded_passenger,
+    release_unloading_passenger,
 };
+use crate::sim::pathfinding::PathGrid;
 use crate::sim::pathfinding::passability::LandType;
 use crate::sim::rng::SimRng;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::teams::TeamRoster;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::vision::FogState;
 use crate::sim::world::ObjectSubstrate;
-use crate::sim::world::{FrameEffects, PlacementEvidence, SimSoundEvent, Simulation};
+use crate::sim::world::gated::DebugTools;
+use crate::sim::world::terrain_cell_level;
+use crate::sim::world::unlimbo_class_entry;
+use crate::sim::world::{
+    FrameChannel, FrameEffects, PlacementEvidence, SimSoundEvent, Simulation, UninitContext,
+    WorldMap,
+};
 use crate::util::direction::DIRECTION_DELTAS;
 use crate::util::direction_tables::{dir_from_facing16, round_facing16_to_8};
-
-/// `UnitClass+0x6E4`: the passengers a transport's Unload keeps aboard.
-/// `UnitClass::Mission_Unload @ 0x0073D630` state 0 writes it
-/// (`0x0073D830`/`0x0073D83C`: a `TurretCount > 0` transport keeps one unless
-/// it carries exactly one) and state 3's `cargo > keep` gate reads it
-/// (`0x0073D8C3`). Zero for every other object; hashed only when non-zero.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub(crate) struct UnloadKeep {
-    count: u32,
-}
-
-impl UnloadKeep {
-    /// The passengers kept aboard.
-    pub(crate) const fn count(self) -> u32 {
-        self.count
-    }
-}
 
 /// `DAT_008458D0`: `[4, 5, 6, 7, 0, 1, 2, 3]` — the octant the transport
 /// turns to so that its REAR faces the chosen exit cell.
@@ -80,7 +92,7 @@ const WAIT_MOVING_FRAMES: i32 = 10;
 /// `ftol([Unload] Rate × 900) + RandomRanged(0, 2)` on the Scenario stream
 /// (`Random__RandomRanged` at `0x0073E2B0` on `*(0x00A8B230)+0x218`). The
 /// base is computed FIRST and consumes no RNG; the draw follows.
-fn unload_epilogue(
+pub(crate) fn unload_epilogue(
     scenario_rng: &mut SimRng,
     substrate: &ObjectSubstrate,
     rules: &RuleSet,
@@ -92,11 +104,12 @@ fn unload_epilogue(
 /// Whether this entity's type takes the transport branch of the Unit Unload
 /// handler (`Type+0x5E0 Passengers > 0`, gate at `0x0073D6EC`).
 pub(crate) fn is_vehicle_transport_type(
-    sim: &Simulation,
+    interner: &StringInterner,
     entity: &GameEntity,
     rules: &RuleSet,
 ) -> bool {
-    sim.object_type(entity.type_ref(), rules)
+    interner
+        .object_type(entity.type_ref(), rules)
         .is_some_and(|obj| obj.passengers > 0)
 }
 
@@ -109,33 +122,43 @@ fn cell_from(base: (u16, u16), delta: (i32, i32)) -> Option<(u16, u16)> {
 
 /// Object `0x005F5F00` for `object`: its current cell's signed level, plus
 /// four on a bridge. Without map cells, 0.
-fn object_cell_height(sim: &Simulation, object: &GameEntity) -> i32 {
-    sim.resolved_terrain.as_ref().map_or(0, |terrain| {
+fn object_cell_height(
+    resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    object: &GameEntity,
+    status: crate::sim::entity_store::HotStatus,
+) -> i32 {
+    resolved_terrain.map_or(0, |terrain| {
         let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
         crate::sim::movement::ground_pose::query_object_cell_height(
             &cells,
             crate::sim::movement::ground_pose::position_world_coord(&object.position),
-            object.on_bridge(),
+            status.on_bridge(),
         )
     })
 }
 
 /// Terrain level of a cell for the reveal Z, or the transport's own Z.
-fn cell_level_or(sim: &Simulation, cell: (u16, u16), fallback: u8) -> u8 {
-    sim.terrain_cell_level(cell.0, cell.1).unwrap_or(fallback)
+fn cell_level_or(
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    cell: (u16, u16),
+    fallback: u8,
+) -> u8 {
+    terrain_cell_level(terrain, cell.0, cell.1).unwrap_or(fallback)
 }
 
 /// The scans' skip of an accepted exit cell (Mission_Unload `0x0073D9EB`,
 /// `CellClass+0x140 & 0x100`, the structural bridge flag). VERA also asks
 /// the PathGrid, whose flag adds decks without that bit
 /// (`project_terrain_path_cell`).
-fn cell_has_structural_bridge(sim: &Simulation, cell: (u16, u16)) -> bool {
-    sim.path_grid()
+fn cell_has_structural_bridge(
+    path_grid: Option<&PathGrid>,
+    resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    cell: (u16, u16),
+) -> bool {
+    path_grid
         .and_then(|grid| grid.cell(cell.0, cell.1))
         .is_some_and(|c| c.has_structural_bridge())
-        || sim
-            .resolved_terrain
-            .as_ref()
+        || resolved_terrain
             .and_then(|terrain| terrain.cell(cell.0, cell.1))
             .is_some_and(|c| c.bridge_facts.has_structural_bridge())
 }
@@ -152,11 +175,16 @@ fn cell_has_structural_bridge(sim: &Simulation, cell: (u16, u16)) -> bool {
 ///
 /// Without map cells no cell is open.
 fn octant_cell_open(
-    sim: &Simulation,
+    occupancy: &OccupancyGrid,
+    raw_occupation: &RawCellOccupationGrid,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    alliances: &HouseAlliances,
+    resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     cell: (u16, u16),
     transport_owner: crate::sim::intern::InternedId,
 ) -> bool {
-    let Some(terrain) = sim.resolved_terrain.as_ref() else {
+    let Some(terrain) = resolved_terrain else {
         return false;
     };
     let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
@@ -168,19 +196,16 @@ fn octant_cell_open(
     {
         return false;
     }
-    let raw = sim.substrate.raw_cell_occupation.bits_at(
+    let raw = raw_occupation.bits_at(
         crate::sim::occupancy::RawCellKey::from_native(terrain, native),
         MovementLayer::Ground,
     );
     if raw & 0xE0 != 0 || raw & 0x1F == 0x1F {
         return false;
     }
-    sim.nearest_cell_object(cell, MovementLayer::Ground, None)
-        .and_then(|id| sim.substrate.entities.get(id))
-        .is_none_or(|object| {
-            sim.house_alliances
-                .is_allied(&sim.interner, transport_owner, object.owner())
-        })
+    nearest_cell_object(occupancy, entities, cell, MovementLayer::Ground, None)
+        .and_then(|id| entities.get(id))
+        .is_none_or(|object| alliances.is_allied(interner, transport_owner, object.owner()))
 }
 
 /// `FUN_00740B60` with a NULL passenger: score the eight neighbour cells and
@@ -200,18 +225,40 @@ fn octant_cell_open(
 /// The `UnitType+0xC94` (`IsTrain=`) override that returns the current facing
 /// octant instead (`0x00740DC5`) is not represented: no stock YR unit sets
 /// the key and it is not parsed.
-fn pick_exit_octant(sim: &Simulation, entity: &GameEntity) -> Option<((u16, u16), usize)> {
+pub(crate) fn pick_exit_octant(
+    occupancy: &OccupancyGrid,
+    raw_occupation: &RawCellOccupationGrid,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    alliances: &HouseAlliances,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    binary_frame: u32,
+    entity: &GameEntity,
+) -> Option<((u16, u16), usize)> {
     let owner = entity.owner();
     let base = (entity.position.rx(), entity.position.ry());
     // `0x00740B9F..BAD`: the body's `Current()` (`+0x388`), full 16 bits.
-    let facing16 = entity.body_facing_current(sim.session.binary_frame());
+    let facing16 = entities
+        .body_facing_current(entity.stable_id(), binary_frame)
+        .unwrap_or(0);
     let rear16 = facing16.wrapping_add(0x7FFF);
     let rear8 = i32::from(round_facing16_to_8(rear16) as i8);
 
     let mut best_score: i32 = -1;
     let mut best_octant: usize = 0;
     for (octant, &delta) in DIRECTION_DELTAS.iter().enumerate() {
-        let open = cell_from(base, delta).is_some_and(|cell| octant_cell_open(sim, cell, owner));
+        let open = cell_from(base, delta).is_some_and(|cell| {
+            octant_cell_open(
+                occupancy,
+                raw_occupation,
+                entities,
+                interner,
+                alliances,
+                terrain,
+                cell,
+                owner,
+            )
+        });
         let mut score: i32 = if open { 0x80 } else { -0x80 };
         let dir8 = i32::from(((octant as u32) << 5) as u8 as i8);
         score -= (dir8 - rear8).abs();
@@ -231,7 +278,7 @@ fn pick_exit_octant(sim: &Simulation, entity: &GameEntity) -> Option<((u16, u16)
 }
 
 /// The passenger's own `Can_Enter_Cell` (vtable `+0x1AC`,
-/// [`Simulation::foot_can_enter`]) at one exit-scan cell, called with no
+/// [`EntryReadContext::foot_can_enter`]) at one exit-scan cell, called with no
 /// previous cell and mode 1; zero is "may enter". Mode 1 changes no answer
 /// ([`EntryQueryMode`](crate::sim::movement::infantry_entry::EntryQueryMode)).
 /// The scans pass:
@@ -244,24 +291,77 @@ fn pick_exit_octant(sim: &Simulation, entity: &GameEntity) -> Option<((u16, u16)
 ///
 /// Without map cells no cell is open.
 fn passenger_can_enter(
-    sim: &Simulation,
+    playfield_bounds: Option<PlayfieldBounds>,
+    object_placement_scope_depth: u32,
+    occupancy: &OccupancyGrid,
+    raw_occupation: &RawCellOccupationGrid,
+    entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    overlays: Option<&OverlayGrid>,
+    ares_firestorm: &FirestormHouses,
     rules: &RuleSet,
     passenger_id: u64,
     cell: (u16, u16),
     args: InfantryEntryArgs,
 ) -> bool {
-    let Some(terrain) = sim.resolved_terrain.as_ref() else {
+    let Some(terrain) = resolved_terrain else {
         return false;
     };
     let cell = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain)
         .lookup((cell.0 as i16, cell.1 as i16));
-    sim.foot_can_enter(passenger_id, cell, args, rules)
-        .is_ok_and(|code| code == 0)
+    crate::sim::world::entry_reads(
+        playfield_bounds,
+        object_placement_scope_depth,
+        occupancy,
+        raw_occupation,
+        entities,
+        slave_managers,
+        interner,
+        terrain_objects,
+        session,
+        debug_tools,
+        fog,
+        alliances,
+        teams,
+        houses,
+        resolved_terrain,
+        overlays,
+        ares_firestorm,
+        rules,
+    )
+    .foot_can_enter(passenger_id, cell, args)
+    .is_ok_and(|code| code == 0)
 }
 
-fn queue_guard(sim: &mut Simulation, id: u64, rules: &RuleSet) {
-    let now = sim.session.binary_frame();
-    let _ = sim.mission_queue_exact(
+fn queue_guard(
+    occupancy: &OccupancyGrid,
+    entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
+    interner: &StringInterner,
+    houses: &Houses,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    binary_frame: u32,
+    id: u64,
+    rules: &RuleSet,
+) {
+    let now = binary_frame;
+    let _ = mission_queue_exact(
+        occupancy,
+        entities,
+        miners,
+        interner,
+        houses,
+        terrain,
+        binary_frame,
         id,
         MissionId::from_known(MissionType::Guard),
         0,
@@ -320,6 +420,7 @@ fn eject_head_passenger(
     rules: &RuleSet,
     transport_id: u64,
     effects: &mut FrameEffects<'_>,
+    emit_leave_sound: bool,
 ) -> EjectOutcome {
     match depart_cargo_head(
         sim,
@@ -329,19 +430,26 @@ fn eject_head_passenger(
         |sim, pax_id, effects| {
             let now = sim.session.binary_frame();
             let (base, facing16, transport_z, height, leave_sound) = {
-                let transport = sim
+                let (transport, transport_status) = sim
                     .substrate
                     .entities
-                    .get(transport_id)
+                    .get_with_status(transport_id)
                     .expect("transport resolved before the head pop");
                 let obj = sim.object_type(transport.type_ref(), rules);
                 // The scan's `+0x1AC` height: the transport's Object
                 // `0x005F5F00` (`0x0073D97B`, `0x0073D9A9`).
-                let height = object_cell_height(sim, transport);
+                let height = object_cell_height(
+                    sim.map.resolved_terrain.as_ref(),
+                    transport,
+                    transport_status,
+                );
                 (
                     (transport.position.rx(), transport.position.ry()),
                     // `0x0073D8E0..D8F4`: the hull's `Current()`, full 16 bits.
-                    transport.body_facing_current(now),
+                    sim.substrate
+                        .entities
+                        .body_facing_current(transport_id, now)
+                        .expect("transport resolved before the head pop"),
                     transport.position.z(),
                     height,
                     obj.and_then(|o| o.leave_transport_sound.as_deref())
@@ -353,7 +461,7 @@ fn eject_head_passenger(
                 // native failure shape (re-insert) so the count stays coherent.
                 return Err(DepartureFailure::MissingPassenger);
             };
-            let passenger_is_infantry = passenger_snapshot.category() == EntityCategory::Infantry;
+            let passenger_is_infantry = passenger_snapshot.category().is_infantry();
 
             let start = usize::from(dir_from_facing16(facing16.wrapping_add(0x7FFF)));
             let mut strict_pass = true;
@@ -373,10 +481,56 @@ fn eject_head_passenger(
                     height,
                     previous_cell: None,
                 };
-                let beyond_ok = beyond_cell
-                    .is_some_and(|cell| passenger_can_enter(sim, rules, pax_id, cell, args));
-                let adjacent_ok = exit_cell
-                    .is_some_and(|cell| passenger_can_enter(sim, rules, pax_id, cell, args));
+                let beyond_ok = beyond_cell.is_some_and(|cell| {
+                    passenger_can_enter(
+                        sim.playfield_bounds(),
+                        sim.object_placement_scope_depth(),
+                        &sim.substrate.occupancy,
+                        &sim.substrate.raw_cell_occupation,
+                        &sim.substrate.entities,
+                        &sim.substrate.slave_managers,
+                        &sim.interner,
+                        &sim.terrain_objects,
+                        &sim.session,
+                        &sim.debug_tools,
+                        &sim.fog,
+                        &sim.house_alliances,
+                        &*sim.team_script_vm,
+                        &sim.houses,
+                        sim.map.resolved_terrain.as_ref(),
+                        sim.map.overlay_grid.as_ref(),
+                        &sim.ares_firestorm,
+                        rules,
+                        pax_id,
+                        cell,
+                        args,
+                    )
+                });
+                let adjacent_ok = exit_cell.is_some_and(|cell| {
+                    passenger_can_enter(
+                        sim.playfield_bounds(),
+                        sim.object_placement_scope_depth(),
+                        &sim.substrate.occupancy,
+                        &sim.substrate.raw_cell_occupation,
+                        &sim.substrate.entities,
+                        &sim.substrate.slave_managers,
+                        &sim.interner,
+                        &sim.terrain_objects,
+                        &sim.session,
+                        &sim.debug_tools,
+                        &sim.fog,
+                        &sim.house_alliances,
+                        &*sim.team_script_vm,
+                        &sim.houses,
+                        sim.map.resolved_terrain.as_ref(),
+                        sim.map.overlay_grid.as_ref(),
+                        &sim.ares_firestorm,
+                        rules,
+                        pax_id,
+                        cell,
+                        args,
+                    )
+                });
                 let accept = adjacent_ok && (beyond_ok || !strict_pass);
                 if !accept {
                     if strict_pass && i == 7 {
@@ -391,7 +545,11 @@ fn eject_head_passenger(
                 // (`0x0073D9CC..0x0073D9DC`); only the strict pass needs the
                 // far cell.
                 let exit = exit_cell.expect("an accepted exit exists");
-                if cell_has_structural_bridge(sim, exit) {
+                if cell_has_structural_bridge(
+                    sim.map.path_grid.as_deref(),
+                    sim.map.resolved_terrain.as_ref(),
+                    exit,
+                ) {
                     i += 1;
                     continue;
                 }
@@ -409,7 +567,7 @@ fn eject_head_passenger(
                 // which never stands on a deck: quadrant 0, so the centre-row
                 // `RandomRanged(0, 3)` draw is made on the Scenario stream.
                 let spot = bump_crush::pick_infantry_sublocation(
-                    sim.resolved_terrain.as_ref(),
+                    sim.map.resolved_terrain.as_ref(),
                     &sim.substrate.raw_cell_occupation,
                     &sim.substrate.occupancy,
                     &sim.substrate.entities,
@@ -437,7 +595,18 @@ fn eject_head_passenger(
                 let cell = sim
                     .object_type(passenger.type_ref(), rules)
                     .and_then(|object| {
-                        sim.nearby_passable_cell(
+                        nearby_passable_cell(
+                            sim.playfield_bounds(),
+                            sim.playfield_size_height(),
+                            &sim.substrate.occupancy,
+                            &sim.substrate.raw_cell_occupation,
+                            &sim.substrate.entities,
+                            &sim.terrain_objects,
+                            sim.map.zone_grid.as_ref(),
+                            sim.map.path_grid.as_deref(),
+                            sim.map.resolved_terrain.as_ref(),
+                            sim.map.overlay_grid.as_ref(),
+                            sim.session.binary_frame(),
                             (i32::from(exit.0), i32::from(exit.1)),
                             NearbyArgs::plain(
                                 PassabilityArgs {
@@ -469,23 +638,35 @@ fn eject_head_passenger(
                     loco.store_ground_layer(false);
                 }
             }
-            let z = cell_level_or(sim, place_cell, transport_z);
+            let z = cell_level_or(sim.map.resolved_terrain.as_ref(), place_cell, transport_z);
             // Mission_Unload raises A8E7AC around this Unlimbo
             // (`0x0073DA48..0x0073DB79`), so it runs no class +1AC query. It
             // passes the exit direction (`0x0073DB45..0x0073DB5B`), which a
             // successful Unlimbo gives the body (`0x006F6DAA`) and a Unit's
             // turret (`0x00737BBE..0x00737BD2`).
-            let position = exit_cell_position(sim, pax_id, place_cell.0, place_cell.1, z);
-            reveal_unloaded_passenger(
-                sim,
-                rules,
+            let position = exit_cell_position(
+                &sim.substrate.entities,
+                pax_id,
+                place_cell.0,
+                place_cell.1,
+                z,
+            );
+            // Tests make this release and Reveal through `reveal_unloaded_passenger`.
+            let request = release_unloading_passenger(
+                &mut sim.substrate.entities,
                 transport_id,
                 pax_id,
                 position,
                 PlacementEvidence::MarkSucceeded,
-                Some((octant as u8) << 5),
-                effects,
-            )?;
+            );
+            let outcome = sim.try_reveal_entity_with_context(
+                pax_id,
+                request,
+                UninitContext::new(rules)
+                    .with_effects(effects)
+                    .with_unlimbo_facing(Some((octant as u8) << 5)),
+            );
+            DepartureFailure::from_ground_reveal(outcome)?;
 
             // OpenTopped: `TechnoClass::ClearInOpenTransport` (`0x007104A0`) drops the
             // passenger's in-transport firing membership; VERA's open-topped registry
@@ -518,26 +699,60 @@ fn eject_head_passenger(
             if let Some(passenger) = sim.substrate.entities.get_mut(pax_id) {
                 passenger.passenger_role_mut().clear_transporter();
             }
-            sim.queue_order_mission(pax_id, MissionType::Move, rules);
+            queue_order_mission(
+                &sim.substrate.occupancy,
+                &mut sim.substrate.entities,
+                &sim.substrate.miners,
+                &sim.interner,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.session.binary_frame(),
+                pax_id,
+                MissionType::Move,
+                rules,
+            );
             // Ares UnitClass_Mi_Unload_Decactivated1004CF80 (hook73DBF9): a
             // Deactivated passenger's locomotor is powered off, and an
             // unpowered one only reaches its placement cell.
             let dest = if rules.ares_form() {
-                if sim
+                if sim.substrate.entities.is_offline(pax_id) {
+                    locomotor_power_off(
+                        sim.playfield_bounds(),
+                        sim.playfield_size_height(),
+                        sim.object_placement_scope_depth(),
+                        &mut sim.substrate,
+                        &sim.interner,
+                        &sim.terrain_objects,
+                        &sim.session,
+                        &mut sim.scenario_rng,
+                        &mut sim.lifecycle_test_events,
+                        &*sim.team_script_vm,
+                        &sim.houses,
+                        sim.map.zone_grid.as_ref(),
+                        sim.map.path_grid.as_deref(),
+                        &sim.map.resolved_terrain,
+                        sim.map.overlay_grid.as_ref(),
+                        pax_id,
+                        rules,
+                    );
+                    sim.apply_call_follow_ups(rules, effects);
+                }
+                let powered = sim
                     .substrate
                     .entities
-                    .get(pax_id)
-                    .is_some_and(|passenger| passenger.deactivated.is_offline())
-                {
-                    sim.locomotor_power_off(pax_id, rules, Some(rules.overlay_registry()), effects);
-                }
-                let powered = sim.substrate.entities.get(pax_id).and_then(|passenger| {
-                    let cells = sim
-                        .resolved_terrain
-                        .as_ref()
-                        .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-                    crate::sim::movement::motion_query::is_powered(passenger, cells.as_ref())
-                });
+                    .get_with_status(pax_id)
+                    .and_then(|(passenger, status)| {
+                        let cells = sim
+                            .map
+                            .resolved_terrain
+                            .as_ref()
+                            .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
+                        crate::sim::movement::motion_query::is_powered(
+                            passenger,
+                            status.on_bridge(),
+                            cells.as_ref(),
+                        )
+                    });
                 if powered == Some(false) {
                     place_cell
                 } else {
@@ -557,20 +772,49 @@ fn eject_head_passenger(
             // `0x0073DC0C..0x0073DC19`: a transport in a team takes the
             // passenger into it (`Add_Member(passenger, 0)`); boarding's
             // Conceal had removed it from its own.
-            if let Some((team, _)) = sim.team_script_vm.team_for_member(transport_id) {
-                sim.team_add_member(team, pax_id, false, rules, effects);
+            if let Some(team) = sim.team_script_vm.team_of(transport_id) {
+                let playfield_bounds = sim.playfield_bounds();
+                sim.team_script_vm.team_add_member(
+                    playfield_bounds,
+                    &sim.substrate.occupancy,
+                    &sim.substrate.raw_cell_occupation,
+                    &mut sim.substrate.entities,
+                    &mut sim.substrate.slave_managers,
+                    &mut sim.substrate.call_follow_ups,
+                    &sim.substrate.voxel_anims,
+                    &sim.interner,
+                    &sim.type_tech_levels,
+                    &sim.terrain_objects,
+                    &sim.session,
+                    &sim.debug_tools,
+                    &sim.object_placement_scope,
+                    &sim.fog,
+                    &sim.house_alliances,
+                    &sim.houses,
+                    &sim.map,
+                    &sim.ares_firestorm,
+                    &mut sim.trigger_runtime,
+                    team,
+                    pax_id,
+                    false,
+                    rules,
+                );
+                sim.apply_call_follow_ups(rules, effects);
             }
 
             // `0x0073DC35..0x0073DC67` (PlayAtCoord `0x00750E20`, flags 0):
             // a retained request at the transport's Location, after the
             // passenger's Unlimbo, once per placed passenger.
-            if let Some(sound_id) = leave_sound {
+            if emit_leave_sound && let Some(sound_id) = leave_sound {
+                let (transport, transport_status) = sim
+                    .substrate
+                    .entities
+                    .get_with_status(transport_id)
+                    .expect("transport resolved before the head pop");
                 let coordinate = crate::sim::movement::ground_pose::object_location(
-                    sim.substrate
-                        .entities
-                        .get(transport_id)
-                        .expect("transport resolved before the head pop"),
-                    sim.resolved_terrain.as_ref(),
+                    transport,
+                    transport_status.on_bridge(),
+                    sim.map.resolved_terrain.as_ref(),
                 );
                 sim.sound_events.emit(SimSoundEvent::VocAtCoord {
                     sound_id,
@@ -590,15 +834,16 @@ fn eject_head_passenger(
 /// One `BuildingClass::Mission_Unload @ 0x0044D880` absorber attempt. Native
 /// removes the cargo head before scanning, restores that same head on any
 /// failed search/Unlimbo, then takes the shared Unload rate epilogue. The
-/// source is the supported Steam `gamemd.exe` body `0x0044D880..0x0044DC84`;
-/// infantry placement delegates to `MapClass::PickInfantrySublocation
-/// @ 0x004ACA10` and the existing `CellClass::PlaceInfantryInCell @
-/// 0x00481180` owner.
-///
-/// Only an `InfantryAbsorb=` building reaches this, and only its infantry
-/// passengers are ported. Residual: a non-infantry passenger (a custom type
-/// that also sets `UnitAbsorb=`; no retail type does) fails placement and
-/// stays in the cargo, as a `UnitAbsorb=`-only building's do.
+/// source is the supported Steam `gamemd.exe` body `0x0044D880..0x0044DC84`.
+/// An infantry passenger (`WhatAmI` 0xf) is placed through
+/// `MapClass::PickInfantrySublocation @ 0x004ACA10` and the existing
+/// `CellClass::PlaceInfantryInCell @ 0x00481180` owner. Any other Foot (a
+/// Unit) asks `MapClass::Find_Nearby_Passable_Cell @ 0x0056DC20` from the
+/// accepted adjacent cell for its SpeedType, MovementZone Normal and the
+/// plain argument shape, then Unlimbos there facing the scan octant. Both
+/// paths queue Move, set the strict pass's beyond cell (or the chosen cell
+/// on the relaxed pass) as destination, and invalidate house power when the
+/// building's `ExtraPower=` is positive.
 pub(crate) fn building_mission_unload_absorber(
     sim: &mut Simulation,
     rules: &RuleSet,
@@ -606,17 +851,20 @@ pub(crate) fn building_mission_unload_absorber(
     effects: &mut FrameEffects<'_>,
 ) -> i32 {
     let now = sim.session.binary_frame();
-    let Some((base, facing16, building_owner, extra_power, height)) =
-        sim.substrate.entities.get(id).and_then(|building| {
+    let Some((base, facing16, building_owner, extra_power, infantry_absorb, height)) = sim
+        .substrate
+        .entities
+        .get_with_status(id)
+        .and_then(|(building, status)| {
             let object = sim.object_type(building.type_ref(), rules)?;
             // Native 0x44D92D calls Building+0x1B8 (GetMapCoords) and scans
             // outward from its Location cell. The sound tail separately uses
             // +0x48 GetCoords (the foundation center).
             let base = (building.position.rx(), building.position.ry());
-            let height = object_cell_height(sim, building);
+            let height = object_cell_height(sim.map.resolved_terrain.as_ref(), building, status);
             Some((
                 base,
-                building.body_facing_current(now),
+                sim.substrate.entities.body_facing_current(id, now)?,
                 building.owner(),
                 // Native Type+0xEE8 is `ExtraPower`: BuildingType::ReadINI
                 // passes the raw `ExtraPower` string at 0x81A7B0 to the
@@ -624,6 +872,7 @@ pub(crate) fn building_mission_unload_absorber(
                 // (0x004610B3..0x004610C7). The unload tail tests this field
                 // `> 0` before dirtying House+0x5778 (0x0044DC55..0x0044DC75).
                 object.extra_power.output() > 0,
+                object.infantry_absorb,
                 height,
             ))
         })
@@ -637,15 +886,23 @@ pub(crate) fn building_mission_unload_absorber(
         id,
         DepartureRoute::Absorber,
         |sim, passenger_id, effects| {
-            let Some(passenger_category) = sim
+            let Some((passenger_category, passenger_speed_type)) = sim
                 .substrate
                 .entities
                 .get(passenger_id)
-                .map(|passenger| passenger.category())
+                .and_then(|passenger| {
+                    Some((
+                        passenger.category(),
+                        sim.object_type(passenger.type_ref(), rules)?.speed_type,
+                    ))
+                })
             else {
                 return Err(DepartureFailure::MissingPassenger);
             };
-            if passenger_category != EntityCategory::Infantry {
+            if !matches!(
+                passenger_category,
+                EntityCategory::Infantry | EntityCategory::Unit
+            ) {
                 return Err(DepartureFailure::Placement);
             }
             let start = usize::from(dir_from_facing16(facing16.wrapping_add(0x7FFF)));
@@ -665,15 +922,81 @@ pub(crate) fn building_mission_unload_absorber(
                     // Native tests the cell two steps away before the adjacent
                     // cell. The relaxed pass calls only the adjacent cell.
                     let beyond_open = beyond.is_some_and(|cell| {
-                        passenger_can_enter(sim, rules, passenger_id, cell, args)
+                        passenger_can_enter(
+                            sim.playfield_bounds(),
+                            sim.object_placement_scope_depth(),
+                            &sim.substrate.occupancy,
+                            &sim.substrate.raw_cell_occupation,
+                            &sim.substrate.entities,
+                            &sim.substrate.slave_managers,
+                            &sim.interner,
+                            &sim.terrain_objects,
+                            &sim.session,
+                            &sim.debug_tools,
+                            &sim.fog,
+                            &sim.house_alliances,
+                            &*sim.team_script_vm,
+                            &sim.houses,
+                            sim.map.resolved_terrain.as_ref(),
+                            sim.map.overlay_grid.as_ref(),
+                            &sim.ares_firestorm,
+                            rules,
+                            passenger_id,
+                            cell,
+                            args,
+                        )
                     });
                     beyond_open
                         && adjacent.is_some_and(|cell| {
-                            passenger_can_enter(sim, rules, passenger_id, cell, args)
+                            passenger_can_enter(
+                                sim.playfield_bounds(),
+                                sim.object_placement_scope_depth(),
+                                &sim.substrate.occupancy,
+                                &sim.substrate.raw_cell_occupation,
+                                &sim.substrate.entities,
+                                &sim.substrate.slave_managers,
+                                &sim.interner,
+                                &sim.terrain_objects,
+                                &sim.session,
+                                &sim.debug_tools,
+                                &sim.fog,
+                                &sim.house_alliances,
+                                &*sim.team_script_vm,
+                                &sim.houses,
+                                sim.map.resolved_terrain.as_ref(),
+                                sim.map.overlay_grid.as_ref(),
+                                &sim.ares_firestorm,
+                                rules,
+                                passenger_id,
+                                cell,
+                                args,
+                            )
                         })
                 } else {
                     adjacent.is_some_and(|cell| {
-                        passenger_can_enter(sim, rules, passenger_id, cell, args)
+                        passenger_can_enter(
+                            sim.playfield_bounds(),
+                            sim.object_placement_scope_depth(),
+                            &sim.substrate.occupancy,
+                            &sim.substrate.raw_cell_occupation,
+                            &sim.substrate.entities,
+                            &sim.substrate.slave_managers,
+                            &sim.interner,
+                            &sim.terrain_objects,
+                            &sim.session,
+                            &sim.debug_tools,
+                            &sim.fog,
+                            &sim.house_alliances,
+                            &*sim.team_script_vm,
+                            &sim.houses,
+                            sim.map.resolved_terrain.as_ref(),
+                            sim.map.overlay_grid.as_ref(),
+                            &sim.ares_firestorm,
+                            rules,
+                            passenger_id,
+                            cell,
+                            args,
+                        )
                     })
                 };
                 if !accepts {
@@ -688,7 +1011,11 @@ pub(crate) fn building_mission_unload_absorber(
                 let adjacent = adjacent.expect("accepted adjacent cell exists");
                 // The native structural bridge skip advances the octant; it
                 // does not trigger the relaxed-pass transition at index 7.
-                if cell_has_structural_bridge(sim, adjacent) {
+                if cell_has_structural_bridge(
+                    sim.map.path_grid.as_deref(),
+                    sim.map.resolved_terrain.as_ref(),
+                    adjacent,
+                ) {
                     index += 1;
                     continue;
                 }
@@ -700,78 +1027,136 @@ pub(crate) fn building_mission_unload_absorber(
                 return Err(DepartureFailure::Placement);
             };
 
-            // `0x0044DA78..0x0044DA89`: 0x004ACA10 at the cell centre with
-            // Z 0, which never stands on a deck, consuming the shared
-            // centre-row Scenario draw in 481180.
-            let Some((sub_cell, _)) = bump_crush::pick_infantry_sublocation(
-                sim.resolved_terrain.as_ref(),
-                &sim.substrate.raw_cell_occupation,
-                &sim.substrate.occupancy,
-                &sim.substrate.entities,
-                rules,
-                &sim.interner,
-                &mut sim.scenario_rng,
-                DriveCoord::cell(adjacent.0, adjacent.1, 0),
-            ) else {
-                return Err(DepartureFailure::Placement);
-            };
-            let destination = strict_beyond.unwrap_or(adjacent);
-            if let Some(passenger) = sim.substrate.entities.get_mut(passenger_id) {
-                passenger.seldom.sub_cell.hold(sub_cell);
-                if let Some(locomotor) = passenger.locomotor.as_mut() {
-                    locomotor.store_ground_layer(false);
+            let (cell, destination) = if passenger_category.is_infantry() {
+                // `0x0044DA78..0x0044DA89`: 0x004ACA10 at the cell centre with
+                // Z 0, which never stands on a deck, consuming the shared
+                // centre-row Scenario draw in 481180.
+                let Some((sub_cell, _)) = bump_crush::pick_infantry_sublocation(
+                    sim.map.resolved_terrain.as_ref(),
+                    &sim.substrate.raw_cell_occupation,
+                    &sim.substrate.occupancy,
+                    &sim.substrate.entities,
+                    rules,
+                    &sim.interner,
+                    &mut sim.scenario_rng,
+                    DriveCoord::cell(adjacent.0, adjacent.1, 0),
+                ) else {
+                    return Err(DepartureFailure::Placement);
+                };
+                if let Some(passenger) = sim.substrate.entities.get_mut(passenger_id) {
+                    passenger.seldom.sub_cell.hold(sub_cell);
+                    if let Some(locomotor) = passenger.locomotor.as_mut() {
+                        locomotor.store_ground_layer(false);
+                    }
                 }
-            }
+                (adjacent, strict_beyond.unwrap_or(adjacent))
+            } else {
+                // `0x0044DAA3..0x0044DAF0`: any other Foot asks
+                // MapClass::Find_Nearby_Passable_Cell @ 0x0056DC20 from the
+                // accepted adjacent cell with the passenger's own SpeedType,
+                // MovementZone Normal and no specific target cell. Native
+                // writes zero (0, 0) into the result cell on failure.
+                let passability = PassabilityArgs {
+                    speed_type: passenger_speed_type,
+                    required_zone_id: None,
+                    movement_zone: MovementZone::Normal,
+                    bridge_aware_zone: false,
+                };
+                let found = nearby_passable_cell(
+                    sim.playfield_bounds(),
+                    sim.playfield_size_height(),
+                    &sim.substrate.occupancy,
+                    &sim.substrate.raw_cell_occupation,
+                    &sim.substrate.entities,
+                    &sim.terrain_objects,
+                    sim.map.zone_grid.as_ref(),
+                    sim.map.path_grid.as_deref(),
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
+                    sim.session.binary_frame(),
+                    (i32::from(adjacent.0), i32::from(adjacent.1)),
+                    NearbyArgs::plain(passability, NearbyFootprint::SINGLE),
+                )
+                .unwrap_or((0, 0));
+                (found, strict_beyond.unwrap_or(found))
+            };
             let fallback_z = sim
                 .substrate
                 .entities
                 .get(id)
                 .map_or(0, |building| building.position.z());
-            let z = cell_level_or(sim, adjacent, fallback_z);
+            let z = cell_level_or(sim.map.resolved_terrain.as_ref(), cell, fallback_z);
             // The absorber raises A8E7AC around this Unlimbo
             // (`0x0044DA40..0x0044DB9D`), so it runs no class +1AC query.
-            let position = exit_cell_position(sim, passenger_id, adjacent.0, adjacent.1, z);
-            reveal_unloaded_passenger(
-                sim,
-                rules,
+            let position =
+                exit_cell_position(&sim.substrate.entities, passenger_id, cell.0, cell.1, z);
+            // Tests make this release and Reveal through `reveal_unloaded_passenger`.
+            let request = release_unloading_passenger(
+                &mut sim.substrate.entities,
                 id,
                 passenger_id,
                 position,
                 PlacementEvidence::MarkSucceeded,
-                Some((octant as u8) << 5),
-                effects,
-            )?;
+            );
+            let outcome = sim.try_reveal_entity_with_context(
+                passenger_id,
+                request,
+                UninitContext::new(rules)
+                    .with_effects(effects)
+                    .with_unlimbo_facing(Some((octant as u8) << 5)),
+            );
+            DepartureFailure::from_ground_reveal(outcome)?;
 
-            if let Some(sound) = rules.general.leave_bio_reactor_sound.as_ref() {
-                let coordinate = sim.substrate.entities.get(id).map(|building| {
-                    crate::sim::movement::ground_pose::object_get_coords(
-                        building,
-                        sim.resolved_terrain.as_ref(),
-                    )
-                });
-                if let Some(coordinate) = coordinate {
-                    sim.sound_events.emit(SimSoundEvent::voc_at_world_coord(
-                        rules.sound_name(sound),
-                        crate::sim::anim_class::AnimWorldCoord {
-                            x: coordinate.x,
-                            y: coordinate.y,
-                            z: coordinate.z,
-                        },
-                    ));
+            // `0x0044DBA9..0x0044DC16` runs the absorbed-infantry sound and
+            // house tracking only when the building has InfantryAbsorb=.
+            if infantry_absorb {
+                if let Some(sound) = rules.general.leave_bio_reactor_sound.as_ref() {
+                    let coordinate =
+                        sim.substrate
+                            .entities
+                            .get_with_status(id)
+                            .map(|(building, status)| {
+                                crate::sim::movement::ground_pose::object_get_coords(
+                                    building,
+                                    status.on_bridge(),
+                                    sim.map.resolved_terrain.as_ref(),
+                                )
+                            });
+                    if let Some(coordinate) = coordinate {
+                        sim.sound_events.emit(SimSoundEvent::voc_at_world_coord(
+                            rules.sound_name(sound),
+                            crate::sim::anim_class::AnimWorldCoord {
+                                x: coordinate.x,
+                                y: coordinate.y,
+                                z: coordinate.z,
+                            },
+                        ));
+                    }
                 }
+                Simulation::clear_human_absorber_seek_on_unload(
+                    &mut sim.substrate,
+                    &sim.houses,
+                    passenger_id,
+                );
+                Simulation::restore_absorbed_infantry_tracking(
+                    &mut sim.substrate,
+                    &mut sim.houses,
+                    passenger_id,
+                );
             }
-            Simulation::clear_human_absorber_seek_on_unload(
-                &mut sim.substrate,
-                &sim.houses,
-                passenger_id,
-            );
-            Simulation::restore_absorbed_infantry_tracking(
-                &mut sim.substrate,
-                &mut sim.houses,
-                passenger_id,
-            );
 
-            sim.queue_order_mission(passenger_id, MissionType::Move, rules);
+            queue_order_mission(
+                &sim.substrate.occupancy,
+                &mut sim.substrate.entities,
+                &sim.substrate.miners,
+                &sim.interner,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.session.binary_frame(),
+                passenger_id,
+                MissionType::Move,
+                rules,
+            );
             if let Err(cause) = sim.assign_destination_represented(
                 passenger_id,
                 Some(crate::sim::components::NavTargetRef::cell(
@@ -800,25 +1185,22 @@ pub(crate) fn building_mission_unload_absorber(
 
 /// Ares 3.0 `BuildingClass_Mi_Unload_Tunnel` (`100174A0`, hook
 /// `0x0044D8A7`, ahead of the absorber scan): a `Tunnel=` building whose
-/// owner's network of its type holds a Foot unloads one
-/// ([`ares_tunnel_unload_one`]) and returns the Unload epilogue
-/// (`0x0044DC84`), whatever the unload did. `None` takes the stock arms.
-pub(crate) fn ares_tunnel_mission_unload(
-    sim: &mut Simulation,
+/// owner's network of its type holds a Foot unloads one, which the caller
+/// does ([`ares_tunnel_unload_one`]), and returns the Unload epilogue
+/// (`0x0044DC84`, [`unload_epilogue`]), whatever the unload did. Answers the
+/// owner, the network and its last member; `None` takes the stock arms.
+#[must_use = "unload the member and return the Unload epilogue"]
+pub(crate) fn ares_tunnel_unload_member(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    ares_tunnels: &AresTunnels,
     rules: &RuleSet,
     id: u64,
-    effects: &mut FrameEffects<'_>,
-) -> Option<i32> {
-    let tunnel = sim.ares_tunnel_type(id, rules)?;
-    let owner = sim.substrate.entities.get(id)?.owner();
-    let member = *sim.ares_tunnels.members(owner, tunnel).last()?;
-    ares_tunnel_unload_one(sim, rules, id, owner, tunnel, member, effects);
-    Some(unload_epilogue(
-        &mut sim.scenario_rng,
-        &sim.substrate,
-        rules,
-        id,
-    ))
+) -> Option<(crate::sim::intern::InternedId, usize, u64)> {
+    let tunnel = ares_tunnel_type(entities, interner, id, rules)?;
+    let owner = entities.get(id)?.owner();
+    let member = *ares_tunnels.members(owner, tunnel).last()?;
+    Some((owner, tunnel, member))
 }
 
 /// `TunnelData::UnloadOne @ 100098A0` for the network's last `member`:
@@ -840,7 +1222,7 @@ pub(crate) fn ares_tunnel_mission_unload(
 /// search fails, and drops a member whose Put fails; VERA keeps that
 /// member in the network. Trigger: no free cell for its SpeedType, or a
 /// refused Unlimbo. Frequency: rare.
-fn ares_tunnel_unload_one(
+pub(crate) fn ares_tunnel_unload_one(
     sim: &mut Simulation,
     rules: &RuleSet,
     id: u64,
@@ -850,13 +1232,16 @@ fn ares_tunnel_unload_one(
     effects: &mut FrameEffects<'_>,
 ) -> bool {
     let now = sim.session.binary_frame();
-    let Some((base, facing16, height, fallback_z, sound, coords)) =
-        sim.substrate.entities.get(id).and_then(|building| {
+    let Some((base, facing16, height, fallback_z, sound, coords)) = sim
+        .substrate
+        .entities
+        .get_with_status(id)
+        .and_then(|(building, status)| {
             let object = sim.object_type(building.type_ref(), rules)?;
             Some((
                 (building.position.rx(), building.position.ry()),
-                building.body_facing_current(now),
-                object_cell_height(sim, building),
+                sim.substrate.entities.body_facing_current(id, now)?,
+                object_cell_height(sim.map.resolved_terrain.as_ref(), building, status),
                 building.position.z(),
                 object
                     .leave_transport_sound
@@ -864,7 +1249,8 @@ fn ares_tunnel_unload_one(
                     .map(|sound| rules.sound_name(sound)),
                 crate::sim::movement::ground_pose::object_get_coords(
                     building,
-                    sim.resolved_terrain.as_ref(),
+                    status.on_bridge(),
+                    sim.map.resolved_terrain.as_ref(),
                 ),
             ))
         })
@@ -890,17 +1276,68 @@ fn ares_tunnel_unload_one(
             height,
             previous_cell: None,
         };
-        let near_open =
-            near.is_some_and(|cell| passenger_can_enter(sim, rules, member, cell, args));
-        let far_open = far.is_some_and(|cell| passenger_can_enter(sim, rules, member, cell, args));
+        let near_open = near.is_some_and(|cell| {
+            passenger_can_enter(
+                sim.playfield_bounds(),
+                sim.object_placement_scope_depth(),
+                &sim.substrate.occupancy,
+                &sim.substrate.raw_cell_occupation,
+                &sim.substrate.entities,
+                &sim.substrate.slave_managers,
+                &sim.interner,
+                &sim.terrain_objects,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.fog,
+                &sim.house_alliances,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                &sim.ares_firestorm,
+                rules,
+                member,
+                cell,
+                args,
+            )
+        });
+        let far_open = far.is_some_and(|cell| {
+            passenger_can_enter(
+                sim.playfield_bounds(),
+                sim.object_placement_scope_depth(),
+                &sim.substrate.occupancy,
+                &sim.substrate.raw_cell_occupation,
+                &sim.substrate.entities,
+                &sim.substrate.slave_managers,
+                &sim.interner,
+                &sim.terrain_objects,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.fog,
+                &sim.house_alliances,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                &sim.ares_firestorm,
+                rules,
+                member,
+                cell,
+                args,
+            )
+        });
         if let Some(near) = near
             && near_open
             && (!need_far || far_open)
-            && !cell_has_structural_bridge(sim, near)
+            && !cell_has_structural_bridge(
+                sim.map.path_grid.as_deref(),
+                sim.map.resolved_terrain.as_ref(),
+                near,
+            )
         {
-            let cell = if category == EntityCategory::Infantry {
+            let cell = if category.is_infantry() {
                 let Some((sub_cell, _)) = bump_crush::pick_infantry_sublocation(
-                    sim.resolved_terrain.as_ref(),
+                    sim.map.resolved_terrain.as_ref(),
                     &sim.substrate.raw_cell_occupation,
                     &sim.substrate.occupancy,
                     &sim.substrate.entities,
@@ -925,7 +1362,18 @@ fn ares_tunnel_unload_one(
                     movement_zone: MovementZone::Normal,
                     bridge_aware_zone: false,
                 };
-                let Some(found) = sim.nearby_passable_cell(
+                let Some(found) = nearby_passable_cell(
+                    sim.playfield_bounds(),
+                    sim.playfield_size_height(),
+                    &sim.substrate.occupancy,
+                    &sim.substrate.raw_cell_occupation,
+                    &sim.substrate.entities,
+                    &sim.terrain_objects,
+                    sim.map.zone_grid.as_ref(),
+                    sim.map.path_grid.as_deref(),
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
+                    sim.session.binary_frame(),
                     (i32::from(near.0), i32::from(near.1)),
                     NearbyArgs::plain(passability, NearbyFootprint::SINGLE),
                 ) else {
@@ -933,8 +1381,8 @@ fn ares_tunnel_unload_one(
                 };
                 found
             };
-            let z = cell_level_or(sim, cell, fallback_z);
-            let position = exit_cell_position(sim, member, cell.0, cell.1, z);
+            let z = cell_level_or(sim.map.resolved_terrain.as_ref(), cell, fallback_z);
+            let position = exit_cell_position(&sim.substrate.entities, member, cell.0, cell.1, z);
             let outcome = sim.try_reveal_entity_with_context(
                 member,
                 crate::sim::world::RevealRequest {
@@ -961,7 +1409,18 @@ fn ares_tunnel_unload_one(
                 ));
             }
             let destination = if need_far { far.unwrap_or(near) } else { near };
-            sim.queue_order_mission(member, MissionType::Move, rules);
+            queue_order_mission(
+                &sim.substrate.occupancy,
+                &mut sim.substrate.entities,
+                &sim.substrate.miners,
+                &sim.interner,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.session.binary_frame(),
+                member,
+                MissionType::Move,
+                rules,
+            );
             if let Err(cause) = sim.assign_destination_represented(
                 member,
                 Some(crate::sim::components::NavTargetRef::cell(
@@ -980,6 +1439,273 @@ fn ares_tunnel_unload_one(
     false
 }
 
+/// Plays `LeaveTransportSound` once at the transport's Location. Used by both
+/// Phobos `NoQueueUpToUnload` and the ordinary unload sound hook (`0x73DC1E`).
+fn play_leave_transport_sound(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    map: &WorldMap,
+    sound_events: &mut FrameChannel<SimSoundEvent>,
+    rules: &RuleSet,
+    id: u64,
+) {
+    let event = entities.get_with_status(id).and_then(|(entity, status)| {
+        let sound = interner
+            .object_type(entity.type_ref(), rules)?
+            .leave_transport_sound
+            .as_deref()?;
+        Some(SimSoundEvent::VocAtCoord {
+            sound_id: rules.sound_name(sound),
+            coordinate: crate::sim::movement::ground_pose::object_location(
+                entity,
+                status.on_bridge(),
+                map.resolved_terrain.as_ref(),
+            ),
+            flags: 0,
+        })
+    });
+    if let Some(event) = event {
+        sound_events.emit(event);
+    }
+}
+
+/// Phobos `UnitClass_Mi_Unload` break hook `0x73DC9C`: on a failed ejection,
+/// scatter allied objects on the eight neighbouring cells of the transport's
+/// current cell away from the cell centre, on the transport's layer. Phobos
+/// runs this on the failure path whether or not the transport enables
+/// `NoQueueUpToUnload`.
+fn scatter_unload_neighbors(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    id: u64,
+    effects: &mut FrameEffects<'_>,
+) {
+    let Some((base, on_bridge, owner)) =
+        sim.substrate
+            .entities
+            .get_with_status(id)
+            .map(|(entity, status)| {
+                (
+                    (entity.position.rx(), entity.position.ry()),
+                    status.on_bridge(),
+                    entity.owner(),
+                )
+            })
+    else {
+        return;
+    };
+    let layer = if on_bridge {
+        MovementLayer::Bridge
+    } else {
+        MovementLayer::Ground
+    };
+    let source = DriveCoord::cell(
+        base.0,
+        base.1,
+        i32::from(cell_level_or(sim.map.resolved_terrain.as_ref(), base, 0)),
+    );
+    for &delta in DIRECTION_DELTAS.iter() {
+        let Some(adjacent) = cell_from(base, delta) else {
+            continue;
+        };
+        let Some(neighbor) = nearest_cell_object(
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            adjacent,
+            layer,
+            Some(id),
+        ) else {
+            continue;
+        };
+        let Some(neighbor_owner) = sim
+            .substrate
+            .entities
+            .get(neighbor)
+            .map(|entity| entity.owner())
+        else {
+            continue;
+        };
+        if !crate::sim::combat::combat_weapon::is_ally_by_object(
+            Some(&sim.house_alliances),
+            &sim.interner,
+            owner,
+            neighbor_owner,
+        ) {
+            continue;
+        }
+        crate::sim::movement::scatter_cell_objects(
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &mut sim.substrate.call_follow_ups,
+            &sim.interner,
+            &sim.houses,
+            adjacent,
+            layer,
+            Some(source),
+            crate::sim::movement::CellScatter::Insist,
+            rules,
+        );
+    }
+    sim.apply_call_follow_ups(rules, effects);
+}
+
+/// Native `ObjectClass::Undiscover` (vt+0x11C, `0x006F4A40`) on the passenger
+/// a failed ejection re-inserted at the cargo head. Phobos `0x73DC9C` runs it
+/// whether or not the transport enables `NoQueueUpToUnload`.
+fn clear_failed_eject_discovery(
+    session: &ScenarioSession,
+    substrate: &mut ObjectSubstrate,
+    houses: &Houses,
+    transport_id: u64,
+) {
+    let Some(failed) = substrate
+        .entities
+        .get(transport_id)
+        .and_then(|entity| entity.passenger_role().cargo())
+        .and_then(|cargo| cargo.passengers().first().copied())
+    else {
+        return;
+    };
+    Simulation::techno_clear_discovery_on_conceal(session, substrate, houses, failed);
+}
+
+/// Whether the transport sits on a water cell. `CanUnloadNow` is false there
+/// because `AmphibiousUnload` is not ported.
+fn transport_on_water(entities: &EntityStore, map: &WorldMap, id: u64) -> bool {
+    map.resolved_terrain
+        .as_ref()
+        .and_then(|terrain| {
+            let entity = entities.get(id)?;
+            terrain.cell(entity.position.rx(), entity.position.ry())
+        })
+        .is_some_and(|cell| cell.land_type == LandType::Water.as_index())
+}
+
+/// Run the common `0x73DC9C` failure tail: `Undiscover` the restored
+/// passenger, scatter neighbouring allies, then play `LeaveTransportSound` when
+/// the hook's sound latch is set.
+fn failed_eject_aftercare(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    id: u64,
+    effects: &mut FrameEffects<'_>,
+    should_play_sound: bool,
+) {
+    clear_failed_eject_discovery(&sim.session, &mut sim.substrate, &sim.houses, id);
+    scatter_unload_neighbors(sim, rules, id, effects);
+    if should_play_sound {
+        play_leave_transport_sound(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.map,
+            &mut sim.sound_events,
+            rules,
+            id,
+        );
+    }
+}
+
+/// The ordinary (non-`NoQueueUpToUnload`) Phobos `0x73DC1E` sound tail: the
+/// ejection plays `LeaveTransportSound` itself, then an on-water transport
+/// with passengers left returns to `STATE_PICK_EXIT` with dispatch delay 1.
+fn unit_phobos_unload(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    id: u64,
+    effects: &mut FrameEffects<'_>,
+) -> i32 {
+    match eject_head_passenger(sim, rules, id, effects, false) {
+        EjectOutcome::Placed => {
+            play_leave_transport_sound(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.map,
+                &mut sim.sound_events,
+                rules,
+                id,
+            );
+            let has_passenger = sim
+                .substrate
+                .entities
+                .get(id)
+                .is_some_and(|entity| entity.passenger_role().passenger_count() > 0);
+            if has_passenger && transport_on_water(&sim.substrate.entities, &sim.map, id) {
+                if let Some(mission) = sim.substrate.entities.mission_mut(id) {
+                    mission.set_handler_state(STATE_PICK_EXIT);
+                }
+                return 1;
+            }
+            unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id)
+        }
+        EjectOutcome::Failed => {
+            failed_eject_aftercare(sim, rules, id, effects, false);
+            unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id)
+        }
+    }
+}
+
+/// Phobos `UnitClass_Mi_Unload` `NoQueue` loop (`0x73DC1E` hook). The first
+/// passenger is ejected by the stock state-3 pop before the hook runs; after
+/// that, every successful hook pass loops back to the pop and ejects the next
+/// passenger in the same dispatch. A remaining passenger on water returns the
+/// native `NoUnloadReturn` (`0x73D8AA`), and a failed ejection takes the
+/// `0x73DC9C` scatter path. `LeaveTransportSound` plays once instead of per
+/// passenger.
+fn unit_no_queue_unload(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    id: u64,
+    effects: &mut FrameEffects<'_>,
+) -> i32 {
+    // Phobos `TransportUnloadTemp::ShouldPlaySound`: set after a successful
+    // hook pass; a break on the very first failed ejection stays silent.
+    let mut should_play_sound = false;
+    loop {
+        match eject_head_passenger(sim, rules, id, effects, false) {
+            EjectOutcome::Placed => {}
+            EjectOutcome::Failed => {
+                failed_eject_aftercare(sim, rules, id, effects, should_play_sound);
+                return unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id);
+            }
+        }
+        let Some((count, keep)) = sim.substrate.entities.get(id).map(|entity| {
+            (
+                entity.passenger_role().passenger_count(),
+                entity.seldom.transport_unload_keep_count.count(),
+            )
+        }) else {
+            return unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id);
+        };
+        if count <= keep {
+            play_leave_transport_sound(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.map,
+                &mut sim.sound_events,
+                rules,
+                id,
+            );
+            return unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id);
+        }
+        if transport_on_water(&sim.substrate.entities, &sim.map, id) {
+            play_leave_transport_sound(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.map,
+                &mut sim.sound_events,
+                rules,
+                id,
+            );
+            if let Some(mission) = sim.substrate.entities.mission_mut(id) {
+                mission.set_handler_state(STATE_PICK_EXIT);
+            }
+            // Native `NoUnloadReturn` (`0x73D8AA`) is `mov eax, 1; ret`.
+            return 1;
+        }
+        should_play_sound = true;
+    }
+}
+
 /// The `Passengers > 0` branch of `UnitClass::Mission_Unload @ 0x0073D630`.
 ///
 /// Returns the handler's dispatch delay; the caller writes the epilogue.
@@ -990,10 +1716,10 @@ pub(crate) fn unit_mission_unload(
     effects: &mut FrameEffects<'_>,
 ) -> i32 {
     let now = sim.session.binary_frame();
-    let Some(entity) = sim.substrate.entities.get(id) else {
+    let Some((entity, hot)) = sim.substrate.entities.get_with_hot(id) else {
         return unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id);
     };
-    match entity.mission.handler_state() {
+    match hot.mission().handler_state() {
         STATE_PICK_EXIT => {
             // `ILocomotion::Is_Moving` (`0x0073D729`) → `return 10`. Neither
             // an order nor Is_Moving_Now is that query.
@@ -1004,6 +1730,7 @@ pub(crate) fn unit_mission_unload(
             // `0x0073D769`): drive to the nearest passable cell first and
             // `return 10` — a hover transport unloads on land.
             let on_water = sim
+                .map
                 .resolved_terrain
                 .as_ref()
                 .and_then(|terrain| terrain.cell(entity.position.rx(), entity.position.ry()))
@@ -1028,13 +1755,23 @@ pub(crate) fn unit_mission_unload(
                     movement_zone: MovementZone::Normal,
                     bridge_aware_zone: false,
                 };
-                let cell = sim
-                    .nearby_passable_cell(
-                        seed,
-                        NearbyArgs::plain(wheel_land, NearbyFootprint::SINGLE),
-                    )
-                    .unwrap_or((0, 0));
-                if let Some(terrain) = sim.resolved_terrain.as_ref() {
+                let cell = nearby_passable_cell(
+                    sim.playfield_bounds(),
+                    sim.playfield_size_height(),
+                    &sim.substrate.occupancy,
+                    &sim.substrate.raw_cell_occupation,
+                    &sim.substrate.entities,
+                    &sim.terrain_objects,
+                    sim.map.zone_grid.as_ref(),
+                    sim.map.path_grid.as_deref(),
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
+                    sim.session.binary_frame(),
+                    seed,
+                    NearbyArgs::plain(wheel_land, NearbyFootprint::SINGLE),
+                )
+                .unwrap_or((0, 0));
+                if let Some(terrain) = sim.map.resolved_terrain.as_ref() {
                     // This fresh lookup precedes the Unit setter. Retain its
                     // identity even if a later setter lookup restamps Dummy.
                     terrain.native_cell_identity((cell.0 as i16, cell.1 as i16));
@@ -1051,7 +1788,16 @@ pub(crate) fn unit_mission_unload(
                 return WAIT_MOVING_FRAMES;
             }
             let cargo = entity.passenger_role().passenger_count();
-            let pick = pick_exit_octant(sim, entity);
+            let pick = pick_exit_octant(
+                &sim.substrate.occupancy,
+                &sim.substrate.raw_cell_occupation,
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.house_alliances,
+                sim.map.resolved_terrain.as_ref(),
+                sim.session.binary_frame(),
+                entity,
+            );
             if let (true, Some((_exit_cell, face_octant))) = (cargo != 0, pick) {
                 // `FUN_0070DC60` → `Type+0x808 TurretCount > 0` (`0x00717880`):
                 // a turreted transport (the IFV) keeps its last passenger —
@@ -1072,28 +1818,54 @@ pub(crate) fn unit_mission_unload(
                         locomotor.active_kind()
                             == crate::rules::locomotor_type::LocomotorKind::Jumpjet
                     });
-                if let Some(entity) = sim.substrate.entities.get_mut(id) {
+                if let Some((entity, mut hot)) = sim.substrate.entities.hot_slot_mut(id) {
                     if turreted {
-                        entity.seldom.transport_unload_keep_count.count =
-                            if cargo == 1 { 0 } else { 1 };
+                        entity
+                            .seldom
+                            .transport_unload_keep_count
+                            .keep(if cargo == 1 { 0 } else { 1 });
                     }
                     //73D86C dispatches the active ILocomotion+4C owner.
                     // Jumpjet's (`0x0054B6E0`) snaps the body. VERA
                     // `[JumpjetControls] SmoothFacing=` (off by default)
-                    // turns it at its ROT instead.
+                    // turns it at its ROT instead. So does Phobos
+                    // `JumpjetLocomotionClass_DoTurn` (vtable slot
+                    // `0x7ECDB4`), with the locomotor's own heading beside it.
                     let desired = (face_octant as u16) << 13;
                     if smooth_jumpjet_turn {
-                        entity.body_facing.set(desired, now);
+                        hot.body_facing_mut().set(desired, now);
+                    } else if rules.phobos()
+                        && entity
+                            .locomotor
+                            .as_mut()
+                            .is_some_and(|locomotor| locomotor.aim_jumpjet_facing(desired, now))
+                    {
+                        hot.body_facing_mut().set(desired, now);
                     } else {
-                        crate::sim::movement::locomotor_do_turn(entity, desired, now);
+                        crate::sim::movement::locomotor_do_turn(
+                            entity,
+                            hot.body_facing_mut(),
+                            desired,
+                            now,
+                        );
                     }
-                    entity.mission.set_handler_state(STATE_TURNING);
+                    hot.mission_mut().set_handler_state(STATE_TURNING);
                 }
                 return 1;
             }
             // Nothing to unload or nowhere to unload: `Queue_Mission(Guard)`
             // (`0x0073D887`) and the epilogue.
-            queue_guard(sim, id, rules);
+            queue_guard(
+                &sim.substrate.occupancy,
+                &mut sim.substrate.entities,
+                &sim.substrate.miners,
+                &sim.interner,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.session.binary_frame(),
+                id,
+                rules,
+            );
             unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id)
         }
         STATE_TURNING => {
@@ -1102,29 +1874,53 @@ pub(crate) fn unit_mission_unload(
             // hull still turns; state 3 uses that current hull heading.
             // The clear-latch return precedes the epilogue RNG draw.
             // Executed controls: tools/spatial_oracle/transport_unload.py.
-            if !entity.turret_rotation_latch.is_set() {
-                if let Some(entity) = sim.substrate.entities.get_mut(id) {
-                    entity.mission.set_handler_state(STATE_EJECT);
+            if !sim
+                .substrate
+                .entities
+                .turret_rotation_latch(id)
+                .is_some_and(|latch| latch.is_set())
+            {
+                if let Some(mission) = sim.substrate.entities.mission_mut(id) {
+                    mission.set_handler_state(STATE_EJECT);
                 }
                 return 1;
             }
             unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id)
         }
         STATE_EJECT => {
-            if entity.passenger_role().passenger_count()
-                > entity.seldom.transport_unload_keep_count.count()
-            {
-                let _ = eject_head_passenger(sim, rules, id, effects);
-            } else if let Some(entity) = sim.substrate.entities.get_mut(id) {
-                entity.mission.set_handler_state(STATE_DONE);
+            let count = entity.passenger_role().passenger_count();
+            let keep = entity.seldom.transport_unload_keep_count.count();
+            if count > keep {
+                if rules.phobos() {
+                    let no_queue = sim
+                        .object_type(entity.type_ref(), rules)
+                        .is_some_and(|object| object.phobos_no_queue_up_to_unload(rules));
+                    if no_queue {
+                        return unit_no_queue_unload(sim, rules, id, effects);
+                    }
+                    return unit_phobos_unload(sim, rules, id, effects);
+                }
+                let _ = eject_head_passenger(sim, rules, id, effects, true);
+            } else if let Some(mission) = sim.substrate.entities.mission_mut(id) {
+                mission.set_handler_state(STATE_DONE);
             }
             unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id)
         }
         STATE_DONE => {
             // `Queue_Mission(Guard)` then `+0xB8 = 1` (`0x0073DCC1`..`0x0073DCC7`).
-            queue_guard(sim, id, rules);
-            if let Some(entity) = sim.substrate.entities.get_mut(id) {
-                entity.mission.set_movement_bypass_latch();
+            queue_guard(
+                &sim.substrate.occupancy,
+                &mut sim.substrate.entities,
+                &sim.substrate.miners,
+                &sim.interner,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.session.binary_frame(),
+                id,
+                rules,
+            );
+            if let Some(mission) = sim.substrate.entities.mission_mut(id) {
+                mission.set_movement_bypass_latch();
             }
             unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id)
         }
@@ -1137,10 +1933,11 @@ pub(crate) fn unit_mission_unload(
 /// `0x0041520D`, compared through `0x0041521E`).
 fn aircraft_landed(
     entity: &GameEntity,
+    on_bridge: bool,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> bool {
-    crate::sim::movement::air_movement::current_fly_height(entity, terrain) == 0
-        && entity.flight_attitude.is_level()
+    crate::sim::movement::air_movement::current_fly_height(entity, on_bridge, terrain) == 0
+        && entity.flight_attitude().is_level()
 }
 
 /// The Aircraft Unload slot `0x004151E0`, for a `Passengers > 0` aircraft;
@@ -1216,18 +2013,24 @@ pub(crate) fn mission_unload(
     overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> i32 {
-    let entity = sim.substrate.entities.get(id).expect("dispatched aircraft");
-    match entity.mission.handler_state() {
+    let (entity, hot) = sim
+        .substrate
+        .entities
+        .get_with_hot(id)
+        .expect("dispatched aircraft");
+    let status = hot.status();
+    match hot.mission().handler_state() {
         AIR_STATE_CHECK_LANDED => {
             // Without a NavCom: landed → 3 (`0x00415250`), otherwise → 2
             // (`0x0041530C`). The NavCom arms are a residual above.
-            let next = if aircraft_landed(entity, sim.resolved_terrain.as_ref()) {
-                AIR_STATE_EJECT
-            } else {
-                AIR_STATE_WAIT_STOP
-            };
-            if let Some(entity) = sim.substrate.entities.get_mut(id) {
-                entity.mission.set_handler_state(next);
+            let next =
+                if aircraft_landed(entity, status.on_bridge(), sim.map.resolved_terrain.as_ref()) {
+                    AIR_STATE_EJECT
+                } else {
+                    AIR_STATE_WAIT_STOP
+                };
+            if let Some(mission) = sim.substrate.entities.mission_mut(id) {
+                mission.set_handler_state(next);
             }
             unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id)
         }
@@ -1243,11 +2046,14 @@ pub(crate) fn mission_unload(
             // landing base and sets its cargo on the ground itself
             // (`aircraft::carryall`), takes the native test alone.
             if crate::sim::movement::motion_query::is_moving(entity) != Some(true)
-                && (aircraft_landed(entity, sim.resolved_terrain.as_ref())
-                    || sim.is_carryall(id, rules))
-                && let Some(entity) = sim.substrate.entities.get_mut(id)
+                && (aircraft_landed(
+                    entity,
+                    status.on_bridge(),
+                    sim.map.resolved_terrain.as_ref(),
+                ) || is_carryall(&sim.substrate.entities, &sim.interner, id, rules))
+                && let Some(mission) = sim.substrate.entities.mission_mut(id)
             {
-                entity.mission.set_handler_state(AIR_STATE_EJECT);
+                mission.set_handler_state(AIR_STATE_EJECT);
             }
             1
         }
@@ -1259,12 +2065,12 @@ pub(crate) fn mission_unload(
         AIR_STATE_EJECT => {
             if entity.passenger_role().passenger_count() == 0 {
                 crate::sim::aircraft::enter_idle_mode_for(sim, id, rules, effects);
-            } else if sim.is_carryall(id, rules) {
+            } else if is_carryall(&sim.substrate.entities, &sim.interner, id, rules) {
                 // `0x004154E7..0x00415500`: a Carryall sets its cargo down
                 // between its Mark(UP) and Mark(DOWN).
-                sim.foot_mark_remove(id, rules, overlay_registry, effects);
+                sim.foot_mark_remove(id, rules, overlay_registry);
                 sim.carryall_unload(id, rules, overlay_registry, effects);
-                sim.foot_mark_put(id, rules, overlay_registry, effects);
+                sim.foot_mark_put(id, rules, overlay_registry);
             } else {
                 let ejected = eject_from_aircraft(sim, rules, overlay_registry, id, effects);
                 // `0x00415544..0x00415548`: one that left is no Carryall's
@@ -1289,10 +2095,36 @@ pub(crate) fn mission_unload(
                         .entities
                         .get(pax_id)
                         .is_some_and(|pax| !pax.is_on_carryall())
-                    && sim.team_script_vm.team_for_member(pax_id).is_some()
-                    && let Some((team, _)) = sim.team_script_vm.team_for_member(id)
+                    && sim.team_script_vm.team_of(pax_id).is_some()
+                    && let Some(team) = sim.team_script_vm.team_of(id)
                 {
-                    sim.team_add_member(team, pax_id, false, rules, effects);
+                    let playfield_bounds = sim.playfield_bounds();
+                    sim.team_script_vm.team_add_member(
+                        playfield_bounds,
+                        &sim.substrate.occupancy,
+                        &sim.substrate.raw_cell_occupation,
+                        &mut sim.substrate.entities,
+                        &mut sim.substrate.slave_managers,
+                        &mut sim.substrate.call_follow_ups,
+                        &sim.substrate.voxel_anims,
+                        &sim.interner,
+                        &sim.type_tech_levels,
+                        &sim.terrain_objects,
+                        &sim.session,
+                        &sim.debug_tools,
+                        &sim.object_placement_scope,
+                        &sim.fog,
+                        &sim.house_alliances,
+                        &sim.houses,
+                        &sim.map,
+                        &sim.ares_firestorm,
+                        &mut sim.trigger_runtime,
+                        team,
+                        pax_id,
+                        false,
+                        rules,
+                    );
+                    sim.apply_call_follow_ups(rules, effects);
                 }
                 let hold_empty = sim
                     .substrate
@@ -1312,8 +2144,8 @@ pub(crate) fn mission_unload(
             unload_epilogue(&mut sim.scenario_rng, &sim.substrate, rules, id)
         }
         AIR_STATE_RESET => {
-            if let Some(entity) = sim.substrate.entities.get_mut(id) {
-                entity.mission.set_handler_state(AIR_STATE_CHECK_LANDED);
+            if let Some(mission) = sim.substrate.entities.mission_mut(id) {
+                mission.set_handler_state(AIR_STATE_CHECK_LANDED);
             }
             1
         }
@@ -1402,8 +2234,31 @@ fn eject_from_aircraft(
             for (i, &octant) in AIRCRAFT_EXIT_SCAN[..8].iter().enumerate() {
                 let candidate = cell_from(cell, DIRECTION_DELTAS[octant & 7]);
                 scan_cell = candidate;
-                if candidate.is_some_and(|cell| passenger_can_enter(sim, rules, pax_id, cell, args))
-                {
+                if candidate.is_some_and(|cell| {
+                    passenger_can_enter(
+                        sim.playfield_bounds(),
+                        sim.object_placement_scope_depth(),
+                        &sim.substrate.occupancy,
+                        &sim.substrate.raw_cell_occupation,
+                        &sim.substrate.entities,
+                        &sim.substrate.slave_managers,
+                        &sim.interner,
+                        &sim.terrain_objects,
+                        &sim.session,
+                        &sim.debug_tools,
+                        &sim.fog,
+                        &sim.house_alliances,
+                        &*sim.team_script_vm,
+                        &sim.houses,
+                        sim.map.resolved_terrain.as_ref(),
+                        sim.map.overlay_grid.as_ref(),
+                        &sim.ares_firestorm,
+                        rules,
+                        pax_id,
+                        cell,
+                        args,
+                    )
+                }) {
                     index = i;
                     break;
                 }
@@ -1413,9 +2268,31 @@ fn eject_from_aircraft(
             // No A8E7AC is raised here: the class Unlimbo places an
             // infantryman from the aircraft's coordinate, and Object's class
             // +1AC query judges every passenger.
-            let Some((position, placement)) =
-                sim.unlimbo_class_entry(pax_id, location, PlacementEvidence::EvaluateMark, rules)
-            else {
+            let Some((position, placement)) = unlimbo_class_entry(
+                sim.playfield_bounds(),
+                sim.object_placement_scope_depth(),
+                &sim.substrate.occupancy,
+                &sim.substrate.raw_cell_occupation,
+                &mut sim.substrate.entities,
+                &mut sim.substrate.slave_managers,
+                &sim.interner,
+                &sim.terrain_objects,
+                &sim.session,
+                &sim.debug_tools,
+                &mut sim.scenario_rng,
+                &sim.fog,
+                &sim.house_alliances,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.path_grid.as_deref(),
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                &sim.ares_firestorm,
+                pax_id,
+                location,
+                PlacementEvidence::EvaluateMark,
+                rules,
+            ) else {
                 return Err(DepartureFailure::Placement);
             };
             if let Some(passenger) = sim.substrate.entities.get_mut(pax_id)
@@ -1423,21 +2300,38 @@ fn eject_from_aircraft(
             {
                 loco.store_ground_layer(false);
             }
-            reveal_unloaded_passenger(
-                sim,
-                rules,
+            // Tests make this release and Reveal through `reveal_unloaded_passenger`.
+            let request = release_unloading_passenger(
+                &mut sim.substrate.entities,
                 aircraft_id,
                 pax_id,
                 position,
                 placement,
-                Some(facing),
-                effects,
-            )?;
+            );
+            let outcome = sim.try_reveal_entity_with_context(
+                pax_id,
+                request,
+                UninitContext::new(rules)
+                    .with_effects(effects)
+                    .with_unlimbo_facing(Some(facing)),
+            );
+            DepartureFailure::from_ground_reveal(outcome)?;
             // KickOutUnit leaves the passenger's target alone
             // (`0x00415BF9..0x00415C21`).
             // Aircraft415C05 queues Move directly before destination415C21,
             // followed by its radio callbacks. No Event Archive clear.
-            sim.queue_order_mission(pax_id, MissionType::Move, rules);
+            queue_order_mission(
+                &sim.substrate.occupancy,
+                &mut sim.substrate.entities,
+                &sim.substrate.miners,
+                &sim.interner,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.session.binary_frame(),
+                pax_id,
+                MissionType::Move,
+                rules,
+            );
             if let Some(dest) = scan_cell
                 && let Err(cause) = sim.assign_destination_represented(
                     pax_id,
@@ -1450,23 +2344,42 @@ fn eject_from_aircraft(
             }
             // `0x00415C27..0x00415C3F`: HELLO to the passenger, and on ROGER
             // UNLOAD (9) to the first contact, whose Techno arm (`0x006F4C6F`)
-            // tethers both ends until the passenger's first cell step.
-            if crate::sim::radio::transmit(
-                sim,
-                aircraft_id,
-                pax_id,
-                crate::sim::radio::RadioMessage::Hello,
-                crate::sim::radio::RadioPayload::default(),
-                rules,
-                effects,
-            ) == crate::sim::radio::RadioResponse::Roger
+            // tethers both ends until the passenger's first cell step. A
+            // Jumpjet sends that step's radio 8 as it lands, which one that
+            // stays in the air (`BalloonHover=`, the Rocketeer) never does:
+            // VERA leaves it out of contact, or it would hold the aircraft
+            // and the rest of its cargo for good.
+            let stays_up = sim.substrate.entities.get(pax_id).is_some_and(|passenger| {
+                passenger
+                    .locomotor
+                    .as_ref()
+                    .is_some_and(|loco| loco.active_kind() == LocomotorKind::Jumpjet)
+                    && sim
+                        .object_type(passenger.type_ref(), rules)
+                        .is_some_and(|object| object.balloon_hover)
+            });
+            if !stays_up
+                && crate::sim::radio::transmit_object_message(
+                    &mut sim.substrate,
+                    &sim.interner,
+                    &sim.house_alliances,
+                    &sim.houses,
+                    &sim.ares_tunnels,
+                    &sim.terrain_objects,
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.session.binary_frame(),
+                    &mut sim.lifecycle_test_events,
+                    aircraft_id,
+                    pax_id,
+                    crate::sim::radio::RadioMessage::Hello,
+                    crate::sim::radio::RadioPayload::default(),
+                    rules,
+                ) == crate::sim::radio::RadioResponse::Roger
             {
-                crate::sim::radio::transmit_to_contact(
-                    sim,
+                sim.transmit_object_message_to_contact(
                     aircraft_id,
                     crate::sim::radio::RadioMessage::TetherBack,
                     rules,
-                    effects,
                 );
             }
             Ok(())
@@ -1476,7 +2389,22 @@ fn eject_from_aircraft(
     .is_ok();
     // `0x00415565`: and goes back once the ejector returns.
     if picked_up {
-        sim.foot_place_down(
+        foot_place_down(
+            sim.playfield_bounds(),
+            sim.object_placement_scope_depth(),
+            &mut sim.substrate,
+            &sim.interner,
+            &sim.session,
+            &sim.fog,
+            &mut sim.lifecycle_test_events,
+            &mut sim.houses,
+            &mut sim.map.zone_grid,
+            &mut sim.map.path_grid,
+            &sim.map.structure_navigation_cells,
+            &mut sim.map.resolved_terrain,
+            &mut sim.map.overlay_grid,
+            &mut sim.power_states,
+            &sim.trigger_runtime,
             aircraft_id,
             rules,
             overlay_registry,

@@ -6,7 +6,7 @@
 //! a carrier produces (Foot `ClickedAction` `0x004D74E0` ->
 //! `EventClass__BuildMegaMissionEnvelope` `0x004C6860`), so every client
 //! replays exactly the same orders. Admission is the engine's own:
-//! [`crate::sim::passenger::can_enter_transport`] and
+//! [`Simulation::can_enter_transport`](crate::sim::world::Simulation::can_enter_transport) and
 //! [`crate::sim::passenger::PassengerCargo::size_fits_transport`]
 //! (`UnitClass::Receive_Radio @ 0x00737430`, message 0x0F). Nothing here
 //! mutates simulation state.
@@ -15,7 +15,6 @@
 //! Occupy / Absorb chains, not EnterTransport, so only vehicle carriers are
 //! collected.
 
-use crate::map::entities::EntityCategory;
 use crate::rules::object_type::ObjectType;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::TargetKind;
@@ -24,7 +23,7 @@ use crate::sim::game_entity::GameEntity;
 use crate::sim::mission::MissionType;
 use crate::sim::movement::ground_pose::object_center_xy;
 use crate::sim::movement::locomotor::MovementLayer;
-use crate::sim::passenger::{PassengerCargo, can_enter_transport};
+use crate::sim::passenger::PassengerCargo;
 use crate::sim::world::Simulation;
 
 /// Carriers farther than this many cells from every selected passenger are
@@ -38,7 +37,7 @@ const LEPTONS_PER_CELL: i64 = 256;
 /// A selected object that may board: its type groups it for balance, and its
 /// `Size=` is the capacity unit the carrier's cargo measures.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PassengerFact {
+pub struct PassengerFact {
     pub id: u64,
     pub type_key: u32,
     pub size: f64,
@@ -48,7 +47,7 @@ pub(crate) struct PassengerFact {
 
 /// A selected vehicle whose type holds passengers and whose cargo has room.
 #[derive(Debug, Clone)]
-pub(crate) struct TransportFact {
+pub struct TransportFact {
     pub id: u64,
     /// `Passengers=` (`i32`, as Receive_Radio reads it).
     pub capacity: i32,
@@ -108,7 +107,7 @@ fn nearest_eligible_dist(
 /// A selected vehicle that has served as a carrier may no longer board; a
 /// carrier stays available to later passengers while its planned cargo fits.
 /// Returns `(passenger_id, transport_id)` in issue order.
-pub(crate) fn assign(
+pub fn assign(
     passengers: &[PassengerFact],
     transports: &[TransportFact],
     eligible: impl Fn(u64, u64) -> bool,
@@ -237,10 +236,10 @@ fn collect_facts(
     let mut passengers = Vec::new();
     let mut transports = Vec::new();
     for &id in selected {
-        let Some(entity) = sim.entities().get(id) else {
+        let Some((entity, core)) = sim.entities().get_with_core(id) else {
             continue;
         };
-        if !entity.is_alive() || entity.death.is_dying() {
+        if !core.is_alive() || core.status().is_dying() {
             continue;
         }
         if entity.passenger_role().is_inside_transport() {
@@ -250,8 +249,8 @@ fn collect_facts(
             continue;
         };
         let category = entity.category();
-        let infantry = category == EntityCategory::Infantry;
-        if !infantry && category != EntityCategory::Unit {
+        let infantry = category.is_infantry();
+        if !infantry && !category.is_unit() {
             continue;
         }
         if entity.movement_layer_or_ground() == MovementLayer::Air {
@@ -274,7 +273,7 @@ fn collect_facts(
                 pos,
             });
         }
-        if category == EntityCategory::Unit {
+        if category.is_unit() {
             if let Some(transport) = transport_fact(entity, object, pos) {
                 transports.push(transport);
             }
@@ -309,10 +308,10 @@ fn transport_fact(
 ///
 /// Every emitted pair is first put through the engine's own admission query,
 /// so an order is only sent when a click there would answer ROGER.
-pub(crate) fn autoload_orders(sim: &Simulation, rules: &RuleSet, selected: &[u64]) -> Vec<Command> {
+pub fn autoload_orders(sim: &Simulation, rules: &RuleSet, selected: &[u64]) -> Vec<Command> {
     let (passengers, transports) = collect_facts(sim, rules, selected);
     assign(&passengers, &transports, |passenger_id, transport_id| {
-        can_enter_transport(sim, rules, passenger_id, transport_id)
+        sim.can_enter_transport(rules, passenger_id, transport_id)
     })
     .into_iter()
     .map(|(passenger_id, transport_id)| Command::MegaMission {

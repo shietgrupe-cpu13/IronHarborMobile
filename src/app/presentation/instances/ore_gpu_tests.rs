@@ -36,7 +36,7 @@ enum CellRasterPiece {
 struct Probe {
     gpu: Gpu,
     batches: Vec<ProbeBatch>,
-    names: BTreeMap<u8, String>,
+    names: BTreeMap<crate::rules::overlay_types::OverlayId, String>,
     size: [u32; 2],
     lighting: crate::app::presentation::lighting::MatchLighting,
     live_a: Option<(ShroudBuffer, crate::sim::intern::InternedId, u8)>,
@@ -143,6 +143,7 @@ impl Probe {
                 rules,
                 None,
                 &[],
+                &[],
             )
             .unwrap();
             let shadow = with_shadows.then(|| {
@@ -157,6 +158,7 @@ impl Probe {
                     theater.extension,
                     &scene.map.header.theater,
                     registry,
+                    &crate::rules::art_data::ArtRegistry::empty(),
                     &[],
                 )
                 .expect("production Cell shadow atlas");
@@ -303,8 +305,12 @@ impl Probe {
                         origin_y: camera.world_origin_y,
                         world_height: camera.world_height,
                         viewer: None,
+                        local_house: None,
+                        house_colors: None,
+                        fallback_house_colors: None,
                         fog: None,
                         fog_of_war: false,
+                        smooth_lighting: false,
                     },
                     &mut bodies,
                 );
@@ -428,7 +434,7 @@ impl Probe {
                     batch,
                     pool.get("cell-shadow-native"),
                     &shadow_instances,
-                    Some(&atlas.texture),
+                    Some(atlas.texture.for_shadow()),
                 );
             }
             let reads = [
@@ -601,6 +607,9 @@ fn assert_retail_wall_profile_reaches_native_raster(
     if initially_authored {
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].execute_tick, 0);
+        // Which of the four native rasters ordinary fire exposes depends on
+        // its damage rolls. The profile's own order exposes them all; if the
+        // Scenario stream changes, delaying it a few ticks draws other rolls.
     }
     let tank = scene.sim().entities().get(attacker_id).unwrap();
     assert_eq!(scene.sim().resolve(tank.type_ref()), "MTNK");
@@ -1028,12 +1037,8 @@ fn retail_ore_harvest_publication_matches_original_cell_raster() {
         }
         let miner_state = scene
             .sim()
-            .entities()
-            .get(miner)
-            .unwrap_or_else(|| panic!("miner missing at tick {tick}, ore {key}"))
-            .miner
-            .as_ref()
-            .unwrap();
+            .miner(miner)
+            .unwrap_or_else(|| panic!("miner missing at tick {tick}, ore {key}"));
         if key == "density_0" {
             zero_cargo = Some(miner_state.cargo().len());
         }
@@ -1088,7 +1093,8 @@ fn retail_ore_harvest_publication_matches_original_cell_raster() {
         entries.remove_cells(&output.overlay_removals);
         entries.upsert_occupied(output.overlay_updates);
     }
-    let last = scene.sim().entities().get(miner).unwrap();
+    let (last, last_hot) = scene.sim().entities().get_with_hot(miner).unwrap();
+    let last_mission = last_hot.mission();
     assert!(
         seen.contains("density_4")
             && seen.contains("density_1")
@@ -1097,13 +1103,13 @@ fn retail_ore_harvest_publication_matches_original_cell_raster() {
         "native-backed states {seen:?}; tick {} nativeframe {} current {:?} queued {:?} pos ({},{}) nav {:?} miner {:?} cargo {}",
         scene.sim().session().tick(),
         scene.sim().session().binary_frame(),
-        last.mission.current(),
-        last.mission.queued(),
+        last_mission.current(),
+        last_mission.queued(),
         last.position.rx(),
         last.position.ry(),
         last.navigation.nav_com(),
-        last.miner_state(),
-        last.miner.as_ref().unwrap().cargo().len()
+        last.miner_state(scene.sim().miner_of(last), last_mission),
+        scene.sim().miner_of(last).unwrap().cargo().len()
     );
 }
 
@@ -1128,7 +1134,7 @@ fn retail_flat_ore_rows_match_original_color_and_depth() {
                     0
                 )
                 .unwrap(),
-            Some(control["display_overlay_id"].as_u64().unwrap() as u8),
+            Some(control["display_overlay_id"].as_u64().unwrap() as u16),
             "original signed selector {control}"
         );
     }
@@ -1225,7 +1231,7 @@ fn retail_sloped_ore_rows_match_original_with_zero_tail_boundary() {
         let id = registry
             .id_for_name(input["type"].as_str().unwrap())
             .unwrap();
-        let display = row["display_overlay_id"].as_u64().unwrap() as u8;
+        let display = row["display_overlay_id"].as_u64().unwrap() as u16;
         let key = crate::render::overlay_atlas::tiberium_image_key(
             registry.name(display).unwrap(),
             i32::from(input["state"].as_u64().unwrap() as u8),

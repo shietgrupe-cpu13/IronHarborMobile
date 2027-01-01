@@ -5,6 +5,7 @@
 use super::*;
 use crate::map::waypoints::Waypoint;
 use crate::sim::superweapon::lightning_storm;
+use crate::sim::world::rng_state;
 use std::collections::HashMap;
 
 fn action(kind: i32, waypoint: u32) -> RuntimeAction {
@@ -76,7 +77,51 @@ fn lightning_strike_action_creates_one_cloud_bolt_over_the_waypoint() {
         (cloud.world_coord().x, cloud.world_coord().y),
         (30 * 256 + 128, 31 * 256 + 128)
     );
-    assert!(!lightning_storm::has_deferment(&sim));
+    assert_eq!(sim.lightning_storm.count_occupied(), 0);
+}
+
+/// A module's action 90 at a plain cell: the same bolt, with no waypoint
+/// there, and the cell does not outlive the action.
+#[test]
+fn a_module_lightning_strike_takes_a_plain_cell() {
+    let Some((rules, mut sim, _)) = world() else {
+        return;
+    };
+    let call = StockActionCall {
+        kind: 90,
+        waypoint: Some(StockActionCall::CELL_WAYPOINT as u32),
+        cell: Some((20, 24)),
+        ..StockActionCall::default()
+    };
+    assert!(sim.run_stock_action(call, &rules, None, &mut FrameEffects::default()));
+    let (present, _) = sim.lightning_storm.clouds_for_test();
+    let cloud = sim.anim(present[0]).unwrap().world_coord();
+    assert_eq!((cloud.x, cloud.y), (20 * 256 + 128, 24 * 256 + 128));
+    assert_eq!(
+        sim.session.waypoint_cell(StockActionCall::CELL_WAYPOINT),
+        None
+    );
+
+    // A light flash (66) reads the value operand, and run inside another
+    // action it gives that action its cell back.
+    sim.session.set_action_cell(Some((30, 31)));
+    let call = StockActionCall {
+        kind: 66,
+        value: Some(StockActionCall::CELL_WAYPOINT),
+        cell: Some((20, 24)),
+        ..StockActionCall::default()
+    };
+    assert!(sim.run_stock_action(call, &rules, None, &mut FrameEffects::default()));
+    let flashes = sim.combat_light_requests.as_slice();
+    let Some(crate::sim::combat::CombatLightRequest::Impact { coord, damage, .. }) = flashes.last()
+    else {
+        panic!("one flash: {flashes:?}");
+    };
+    assert_eq!((coord.x / 256, coord.y / 256, *damage), (20, 24, 300));
+    assert_eq!(
+        sim.session.waypoint_cell(StockActionCall::CELL_WAYPOINT),
+        Some((30, 31))
+    );
 }
 
 #[test]
@@ -87,10 +132,10 @@ fn lightning_storm_action_starts_once_for_the_incoming_house() {
     assert!(run(&mut sim, &rules, &action(102, 7), Some(americans)));
     let (_, _, deferment, ..) = sim.lightning_storm.globals_for_test();
     assert_eq!(deferment, rules.general.lightning_deferment);
-    assert_eq!(sim.lightning_storm.owner(), Some(americans));
+    assert_eq!(sim.lightning_storm.first_owner(), Some(americans));
     // The storm counts down and starts through the shared owner.
     let mut frames = 0;
-    while !lightning_storm::raging(&sim) {
+    while !lightning_storm::raging(&sim.lightning_storm) {
         crate::sim::superweapon::chronosphere_tests::step(&mut sim, &rules);
         frames += 1;
         assert!(frames <= rules.general.lightning_deferment);
@@ -99,7 +144,7 @@ fn lightning_storm_action_starts_once_for_the_incoming_house() {
     assert_eq!(cell, (30, 31));
     // 6DDA98: a raging storm makes the action fail without a new Start.
     assert!(!run(&mut sim, &rules, &action(102, 7), None));
-    assert_eq!(sim.lightning_storm.owner(), Some(americans));
+    assert_eq!(sim.lightning_storm.first_owner(), Some(americans));
 }
 
 fn numeric_action(kind: i32, value: &str) -> RuntimeAction {
@@ -215,7 +260,7 @@ fn legacy_storm_actions_immediate_start_null_owner_and_stop_are_native_retained_
             if index < 2 { (1000, 0) } else { (0, 0) }
         );
     }
-    let rng = sim.rng_state();
+    let rng = rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng);
     let hash = sim.state_hash();
     assert!(!run(&mut sim, &rules, &numeric_action(44, "99"), None));
     assert_eq!(sim.state_hash(), hash);
@@ -235,7 +280,10 @@ fn legacy_storm_actions_immediate_start_null_owner_and_stop_are_native_retained_
         hash,
         "repeated active Stop succeeds without another change"
     );
-    assert_eq!(sim.rng_state(), rng);
+    assert_eq!(
+        rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng),
+        rng
+    );
 }
 
 #[test]
@@ -243,24 +291,30 @@ fn legacy_storm_stop_keeps_retail_clouds_until_production_process_finishes_them(
     let Some((rules, mut sim, owner)) = world() else {
         return;
     };
-    let rng = sim.rng_state();
+    let rng = rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng);
     assert!(!run(&mut sim, &rules, &numeric_action(45, "0"), None));
-    assert_eq!(sim.rng_state(), rng);
+    assert_eq!(
+        rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng),
+        rng
+    );
     sim.lightning_storm = lightning_storm::LightningStorm::raging_for_test(owner, (30, 31));
     assert!(run(&mut sim, &rules, &action(90, 7), None));
     let (present, manifesting) = sim.lightning_storm.clouds_for_test();
     let before = (present.to_vec(), manifesting.to_vec());
     assert_eq!((before.0.len(), before.1.len()), (1, 1));
-    let rng = sim.rng_state();
+    let rng = rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng);
     assert!(run(&mut sim, &rules, &numeric_action(45, "0"), None));
     let (present, manifesting) = sim.lightning_storm.clouds_for_test();
     assert_eq!(
         (present, manifesting),
         (before.0.as_slice(), before.1.as_slice())
     );
-    assert!(lightning_storm::raging(&sim));
-    assert_eq!(sim.lightning_storm.owner(), Some(owner));
-    assert_eq!(sim.rng_state(), rng);
+    assert!(lightning_storm::raging(&sim.lightning_storm));
+    assert_eq!(sim.lightning_storm.first_owner(), Some(owner));
+    assert_eq!(
+        rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng),
+        rng
+    );
     let saved = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, "Stop pending", 0);
     let loaded = crate::sim::snapshot::GameSnapshot::load(&saved)
         .unwrap()
@@ -272,12 +326,12 @@ fn legacy_storm_stop_keeps_retail_clouds_until_production_process_finishes_them(
     for _ in 0..500 {
         crate::sim::superweapon::chronosphere_tests::step(&mut sim, &rules);
         assert!(sim.lightning_storm.clouds_for_test().0.len() <= 1);
-        if !lightning_storm::raging(&sim) {
+        if !lightning_storm::raging(&sim.lightning_storm) {
             break;
         }
     }
-    assert!(!lightning_storm::raging(&sim));
-    assert_eq!(sim.lightning_storm.owner(), None);
+    assert!(!lightning_storm::raging(&sim.lightning_storm));
+    assert_eq!(sim.lightning_storm.first_owner(), None);
     assert_eq!(sim.lightning_storm.globals_for_test().5, (0, 0));
     assert!(!sim.lightning_storm.globals_for_test().1);
     assert!(sim.lightning_storm.clouds_for_test().0.is_empty());

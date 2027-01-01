@@ -3,10 +3,13 @@
 //! barrel's FLH, and the moving-target lead (`0x0070BCB0`). Skipped without
 //! the retail `ini/rulesmd.ini` and `ini/artmd.ini`.
 
+use crate::rules::ini_parser::IniFile;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::command::{Command, CommandEnvelope};
 use crate::sim::projectile::ProjectileCoord;
 use crate::sim::world::Simulation;
+use crate::sim::world::intern_rule_type_ids;
+use crate::sim::world::path_grid_snapshot;
 
 /// Original BuildingType constructor45DEBC and reader460F87, replayed via
 /// tools.spatial_oracle.building_prism.laser_type_inputs on each retail yard:
@@ -28,13 +31,25 @@ fn retail_shipyard_target_offset_reaches_effect_coordinate() {
         let id = sim
             .spawn_object(name, "Russians", 10, 20, 0, &rules)
             .unwrap();
-        let target = sim.substrate.entities.get(id).unwrap();
-        let centre = crate::sim::movement::ground_pose::object_get_coords(target, None);
+        let (target, target_status) = sim.substrate.entities.get_with_status(id).unwrap();
+        let centre = crate::sim::movement::ground_pose::object_get_coords(
+            target,
+            target_status.on_bridge(),
+            None,
+        );
         assert_eq!(
             super::fire_coord::effect_target_coordinate(
-                &sim,
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.terrain_objects,
+                sim.map.resolved_terrain.as_ref(),
+                &sim.map.shared_cell_dummy,
                 &rules,
-                super::TargetKind::Entity(id).projectile_target(&sim)
+                crate::sim::combat::target_projectile_target(
+                    super::TargetKind::Entity(id),
+                    &sim.terrain_objects,
+                    sim.map.resolved_terrain.as_ref(),
+                ),
             ),
             Some(ProjectileCoord::new(
                 centre.x + offset[0],
@@ -96,9 +111,7 @@ fn attack_aim_duel(corpus: &serde_json::Value) -> Option<(Duel, u64, u64)> {
             },
         ));
     assert!(duel.sim.rebuild_dynamic_navigation(&duel.rules));
-    duel.grid = duel
-        .sim
-        .path_grid_snapshot()
+    duel.grid = path_grid_snapshot(&duel.sim.map.path_grid)
         .map(|grid| (*grid).clone())
         .expect("native aim fixture navigation grid");
     let source_id = duel.spawn(
@@ -153,15 +166,19 @@ fn assert_read_only_native_aim(duel: &Duel, source_id: u64, row: &serde_json::Va
     let hash = duel.sim.state_hash();
     let main_rng = duel.sim.main_rng.logical_state();
     let scenario_rng = duel.sim.scenario_rng.logical_state();
-    let tarcom = duel
-        .sim
-        .substrate
-        .entities
-        .get(source_id)
-        .unwrap()
-        .attack_target
-        .target();
-    let actual = super::aim_coord::led_target_coordinate(&duel.sim, &duel.rules, source_id, tarcom);
+    let tarcom = duel.sim.substrate.entities.attack_target_of(source_id);
+    let actual = super::aim_coord::led_target_coordinate(
+        &duel.sim.substrate.entities,
+        &duel.sim.substrate.voxel_anims,
+        &duel.sim.interner,
+        &duel.sim.terrain_objects,
+        &duel.sim.houses,
+        duel.sim.map.resolved_terrain.as_ref(),
+        duel.sim.session.binary_frame(),
+        &duel.rules,
+        source_id,
+        tarcom,
+    );
     assert_eq!(actual, attack_aim_coord(&row["aim"]), "{}", row["name"]);
     assert_eq!(duel.sim.state_hash(), hash, "{}: query state", row["name"]);
     assert_eq!(
@@ -198,13 +215,13 @@ fn original_aim_query_reads_live_motion_rank_and_facing_without_mutation() {
         (0x4000, "moving_target_aim_16384"),
         (0xc000, "moving_target_aim_49152"),
     ] {
+        let frame = duel.sim.session.binary_frame();
         duel.sim
             .substrate
             .entities
-            .get_mut(target)
+            .body_facing_mut_for_test(target)
             .unwrap()
-            .body_facing
-            .snap(facing, duel.sim.session.binary_frame());
+            .snap(facing, frame);
         assert_read_only_native_aim(&duel, source, attack_aim_row(&corpus, "aim_cases", name));
     }
     duel.sim
@@ -244,10 +261,14 @@ fn original_direct_fireat_keeps_argument_speed_separate_from_live_tarcom_aim() {
         return;
     };
     begin_native_aim_motion(&mut duel, target);
-    let actor = duel.sim.substrate.entities.get_mut(target).unwrap();
-    actor
-        .body_facing
-        .snap(0xc000, duel.sim.session.binary_frame());
+    let frame = duel.sim.session.binary_frame();
+    let (actor, body_facing) = duel
+        .sim
+        .substrate
+        .entities
+        .get_mut_with_body_facing(target)
+        .unwrap();
+    body_facing.snap(0xc000, frame);
     actor.veterancy.set_veteran();
     let row = attack_aim_row(
         &corpus,
@@ -377,13 +398,7 @@ fn target_uninit_clears_tarcom_before_aim_query_and_physical_removal() {
         }
     };
     let assert_timer = |sim: &Simulation, native: &serde_json::Value| {
-        let timer = sim
-            .substrate
-            .entities
-            .get(source)
-            .unwrap()
-            .passive_scan
-            .timer();
+        let timer = sim.substrate.entities.passive_scan(source).unwrap().timer();
         // MissionTimer owns the native +180 start/+188 duration. The
         // intervening +184 DWORD is not a represented cadence input.
         assert_eq!(u64::from(timer.start_frame()), native[0].as_u64().unwrap());
@@ -396,9 +411,8 @@ fn target_uninit_clears_tarcom_before_aim_query_and_physical_removal() {
     duel.sim
         .substrate
         .entities
-        .get_mut(source)
+        .passive_scan_mut_for_test(source)
         .unwrap()
-        .passive_scan
         .timer_mut_for_test()
         .arm(
             before_timer[0].as_u64().unwrap() as u32,
@@ -443,10 +457,7 @@ fn target_uninit_clears_tarcom_before_aim_query_and_physical_removal() {
         duel.sim
             .substrate
             .entities
-            .get(source)
-            .unwrap()
-            .attack_target
-            .target()
+            .attack_target_of(source)
             .is_none(),
         "PointerExpired clears the live reference first"
     );
@@ -472,10 +483,14 @@ fn grand_cannon_recoil_state_cannot_change_simulation_hash_or_rng() {
     let cannon = duel.spawn("GTGCAN", "Americans", 20, 20, 64);
     let hash = duel.sim.state_hash();
     let rng = duel.sim.scenario_rng.logical_state();
-    let entity = duel.sim.substrate.entities.get_mut(cannon).unwrap();
-    entity.fire_voxel_recoil(true);
-    entity.update_voxel_recoil();
-    assert!(entity.voxel_recoil().1);
+    duel.sim.substrate.entities.fire_voxel_recoil(cannon, true);
+    assert!(
+        duel.sim
+            .substrate
+            .entities
+            .update_voxel_recoil_if_moving(cannon)
+    );
+    assert!(duel.sim.substrate.entities.voxel_recoil(cannon).1);
     assert_eq!(duel.sim.state_hash(), hash);
     assert_eq!(duel.sim.scenario_rng.logical_state(), rng);
 }
@@ -490,7 +505,10 @@ struct Duel {
 
 impl Duel {
     fn new() -> Option<Self> {
-        let rules = crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art()?;
+        crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art().map(Self::with_rules)
+    }
+
+    fn with_rules(rules: RuleSet) -> Self {
         let mut sim = Simulation::new();
         for (name, side, human) in [("Americans", 0, true), ("Russians", 1, true)] {
             let id = sim.interner.intern(name);
@@ -503,14 +521,14 @@ impl Duel {
         // Production binds every rule identity before building the derived
         // type table. A table built with only House IDs cannot resolve types
         // interned by later spawns, including destination preflight inputs.
-        sim.intern_rule_type_ids(&rules);
+        intern_rule_type_ids(&mut sim.interner, &rules);
         sim.resolve_type_handles(&rules);
-        Some(Self {
+        Self {
             sim,
             rules,
             grid,
             before: std::collections::BTreeSet::new(),
-        })
+        }
     }
 
     fn spawn(&mut self, kind: &str, owner: &str, rx: u16, ry: u16, facing: u8) -> u64 {
@@ -545,31 +563,32 @@ impl Duel {
     }
 
     fn location(&self, id: u64) -> ProjectileCoord {
-        let entity = self.sim.substrate.entities.get(id).unwrap();
+        let (entity, status) = self.sim.substrate.entities.get_with_status(id).unwrap();
         ProjectileCoord::new(
             i32::from(entity.position.rx()) * 256 + entity.position.sub_x().to_num::<i32>(),
             i32::from(entity.position.ry()) * 256 + entity.position.sub_y().to_num::<i32>(),
             crate::sim::movement::ground_pose::object_world_z_leptons(
                 entity,
-                self.sim.resolved_terrain.as_ref(),
+                status.on_bridge(),
+                self.sim.map.resolved_terrain.as_ref(),
             ),
         )
     }
 
     fn actor_state(&self, id: u64) -> String {
-        let Some(actor) = self.sim.substrate.entities.get(id) else {
+        let Some((actor, hot)) = self.sim.substrate.entities.get_with_hot(id) else {
             return format!("{id}: retired");
         };
         format!(
             "{id}: location={:?}, health={}, mission={:?}, target={:?}, nav={:?}, moving={:?}, fraction={:?}, last_fire={}",
             self.location(id),
-            actor.health.current(),
-            actor.mission,
-            actor.attack_target,
+            hot.health().current(),
+            hot.mission(),
+            hot.attack_target(),
             actor.navigation.nav_com(),
             crate::sim::movement::motion_query::is_moving(actor),
             actor.foot_speed.applied_fraction(),
-            actor.last_fire_frame.frame(),
+            hot.last_fire_frame().frame(),
         )
     }
 
@@ -655,6 +674,110 @@ fn a_moving_rhino_is_led() {
     );
 }
 
+/// The first shell fired at an airship crossing the gun's front, and the
+/// airship's path up to the shot: `(lead, airship location at the shot,
+/// frame)`. The lead is how far ahead of the airship, along its course, the
+/// shell's launch heading crosses that course.
+fn shot_at_a_crossing_airship(veteran: bool) -> (f64, ProjectileCoord, u32) {
+    // JumpjetSpeed=, not Speed=, moves the airship: rank does not change its
+    // flight. The shell is unguided and visible, unlike any retail anti-air
+    // projectile, so its heading shows the whole lead.
+    let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+        "[Countries]\n0=Americans\n1=Russians\n\
+         [General]\nVeteranSpeed=1.2\n\
+         [VehicleTypes]\n0=AAGUN\n1=BLIMP\n\
+         [Warheads]\n0=WH\n[WH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [Projectiles]\n0=SHELL\n[SHELL]\nAA=yes\nAG=yes\n\
+         [Flak]\nDamage=1\nROF=500\nRange=12\nSpeed=40\nProjectile=SHELL\nWarhead=WH\n\
+         [AAGUN]\nStrength=500\nArmor=none\nSpeed=6\nTurret=yes\nROT=20\nPrimary=Flak\n\
+         Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [BLIMP]\nStrength=2000\nArmor=none\nSpeed=15\nROT=20\nMovementZone=Fly\n\
+         SpeedType=Winged\nBalloonHover=yes\nVeteranAbilities=FASTER\n\
+         Locomotor={92612C46-F71F-11D1-AC9F-006008055BB5}\n\
+         JumpjetSpeed=16\nJumpjetClimb=20\nJumpjetHeight=500\nJumpjetAccel=8\n\
+         JumpjetTurnRate=20\nJumpjetNoWobbles=yes\n",
+    ))
+    .expect("rules");
+    let mut duel = Duel::with_rules(rules);
+    let gun = duel.spawn("AAGUN", "Americans", 12, 16, 64);
+    let airship = duel.spawn("BLIMP", "Russians", 17, 6, 128);
+    if veteran {
+        let airship = duel.sim.substrate.entities.get_mut(airship).unwrap();
+        airship.veterancy.set_veteran();
+    }
+    duel.order(
+        "Russians",
+        Command::Move {
+            entity_id: airship,
+            target_rx: 17,
+            target_ry: 28,
+        },
+    );
+    // The airship is up and at full speed before the gun is told to fire.
+    for _ in 0..70 {
+        duel.tick();
+    }
+    duel.order(
+        "Americans",
+        Command::Attack {
+            attacker_id: gun,
+            target_id: airship,
+        },
+    );
+    for frame in 0..60 {
+        duel.tick();
+        let Some(shell) = duel.launched_by(gun) else {
+            continue;
+        };
+        let actor = duel.sim.substrate.entities.get(airship).unwrap();
+        assert_eq!(
+            crate::sim::movement::motion_query::is_moving(actor),
+            Some(true),
+            "{}",
+            duel.actor_state(airship)
+        );
+        assert_eq!(
+            actor.foot_speed.applied_fraction(),
+            crate::util::fixed_math::SIM_ONE
+        );
+        let target = duel.location(airship);
+        let origin = shell.launch_origin();
+        let [vx, vy, _] = shell
+            .velocity()
+            .native()
+            .map(|bits| f64::from_bits(bits.bits()));
+        let lead =
+            f64::from(origin.y) + vy / vx * f64::from(target.x - origin.x) - f64::from(target.y);
+        return (lead, target, frame);
+    }
+    panic!(
+        "the gun never fired; {}; {}",
+        duel.actor_state(gun),
+        duel.actor_state(airship)
+    );
+}
+
+/// A shot at a promoted airship is aimed `VeteranSpeed` times as far ahead as
+/// one at a rookie on the same course: the lead asks the target's
+/// GetCurrentSpeed (`0x0070BD4C`), which counts FASTER for a Jumpjet too.
+#[test]
+fn a_veteran_airship_is_led_by_its_promoted_speed() {
+    let (rookie, rookie_at, rookie_frame) = shot_at_a_crossing_airship(false);
+    let (veteran, veteran_at, veteran_frame) = shot_at_a_crossing_airship(true);
+    assert_eq!(
+        (veteran_at, veteran_frame),
+        (rookie_at, rookie_frame),
+        "rank does not change a Jumpjet's own flight"
+    );
+    assert!(rookie > 100.0, "the rookie is led by {rookie:.1} leptons");
+    // Type speed 38, promoted ftol(38 * 1.2) = 45.
+    let ratio = veteran / rookie;
+    assert!(
+        (ratio - 45.0 / 38.0).abs() < 0.03,
+        "veteran lead {veteran:.1}, rookie lead {rookie:.1}, ratio {ratio:.3}"
+    );
+}
+
 /// An `AreaFire=` weapon fires at the cell under its Unit firer, not at the
 /// ordered target (`TechnoClass::FireAt 0x006FE140..0x006FE1D8`): a Chaos
 /// Drone told to attack a GI two cells east releases its gas (PsychGasCreate,
@@ -677,13 +800,7 @@ fn a_chaos_drone_gasses_its_own_cell() {
             target_id: target,
         },
     );
-    let berserk = |duel: &Duel, id: u64| {
-        duel.sim
-            .substrate
-            .entities
-            .get(id)
-            .is_some_and(|entity| entity.berserk.is_active())
-    };
+    let berserk = |duel: &Duel, id: u64| duel.sim.substrate.entities.berserk_is_active(id);
     for _ in 0..120 {
         duel.tick();
         let Some(shot) = duel
@@ -699,9 +816,8 @@ fn a_chaos_drone_gasses_its_own_cell() {
             super::TargetKind::Cell(16, 16),
             "the gas is fired at the drone's own cell"
         );
-        let actor = duel.sim.substrate.entities.get(drone).unwrap();
         assert_eq!(
-            actor.attack_target.target(),
+            duel.sim.substrate.entities.attack_target_of(drone),
             Some(super::TargetKind::Entity(target)),
             "TarCom keeps the GI"
         );
@@ -726,4 +842,120 @@ fn a_chaos_drone_gasses_its_own_cell() {
         duel.actor_state(drone),
         duel.actor_state(target)
     );
+}
+
+/// Phobos replaces a Building's aim point at `0x0070BCE6`; everything else
+/// keeps the original's.
+#[test]
+fn phobos_aims_at_a_buildings_target_coord_offset() {
+    let ini = crate::sim::arena_fixture::clear_ground_ini(
+        "[InfantryTypes]\n[AircraftTypes]\n[Warheads]\n\
+         [VehicleTypes]\n0=TANK\n[BuildingTypes]\n0=YARD\n1=PLAIN\n\
+         [TANK]\nStrength=300\nArmor=heavy\nSpeed=6\n\
+         Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [YARD]\nStrength=1500\nArmor=concrete\nTargetCoordOffset=300,200,40\n\
+         [PLAIN]\nStrength=1500\nArmor=concrete\n",
+    );
+    let art = IniFile::from_str("");
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).expect("rules");
+    rules.set_phobos_for_test(false);
+    let mut duel = Duel::with_rules(rules);
+    let firer = duel.spawn("TANK", "Americans", 10, 10, 64);
+    for (kind, ry, offset) in [
+        ("YARD", 10, [300, 200, 40]),
+        ("PLAIN", 15, [0, 0, 0]),
+        ("TANK", 20, [0, 0, 0]),
+    ] {
+        let target = duel.spawn(kind, "Russians", 20, ry, 0);
+        let mut aim = |phobos| {
+            duel.rules.set_phobos_for_test(phobos);
+            super::aim_coord::led_target_coordinate(
+                &duel.sim.substrate.entities,
+                &duel.sim.substrate.voxel_anims,
+                &duel.sim.interner,
+                &duel.sim.terrain_objects,
+                &duel.sim.houses,
+                duel.sim.map.resolved_terrain.as_ref(),
+                duel.sim.session.binary_frame(),
+                &duel.rules,
+                firer,
+                Some(super::TargetKind::Entity(target)),
+            )
+        };
+        let (stock, phobos) = (aim(false), aim(true));
+        assert_eq!(
+            [phobos.x - stock.x, phobos.y - stock.y, phobos.z - stock.z],
+            offset,
+            "{kind}"
+        );
+    }
+}
+
+/// Tanks and Destroyers fire on each retail Shipyard. With Phobos on the shell
+/// leaves toward the yard's `TargetCoordOffset=` point, not its centre.
+#[test]
+fn retail_shells_leave_for_the_shipyards_target_point_with_phobos() {
+    use super::TargetKind;
+    use super::world_fire::FireVisit;
+    use crate::sim::world::FrameEffects;
+
+    let Some(_) = Duel::new() else { return };
+    for (firer, victim, offset) in [
+        ("HTNK", "GAYARD", [300, 200]),
+        ("DEST", "GAYARD", [300, 200]),
+        ("DLPH", "NAYARD", [256, 256]),
+        ("DEST", "YAYARD", [300, 200]),
+        ("HTNK", "GAPILL", [0, 0]),
+        ("HTNK", "MTNK", [0, 0]),
+    ] {
+        let fire = |phobos: bool| {
+            let mut duel = Duel::new().unwrap();
+            duel.rules.set_phobos_for_test(phobos);
+            // The arena is dry land; ships and yards need no water here.
+            let terrain = duel.sim.map.resolved_terrain.take();
+            let id = duel.spawn(firer, "Americans", 16, 16, 64);
+            let target = duel.spawn(victim, "Russians", 21, 14, 0);
+            duel.sim.map.resolved_terrain = terrain;
+            let sim = &mut duel.sim;
+            let centre = {
+                let (target, status) = sim.substrate.entities.get_with_status(target).unwrap();
+                crate::sim::movement::ground_pose::object_get_coords(
+                    target,
+                    status.on_bridge(),
+                    None,
+                )
+            };
+            let target = TargetKind::Entity(target);
+            let mut effects = FrameEffects::default();
+            sim.assign_target_represented(id, Some(target), &duel.rules, &mut effects)
+                .unwrap();
+            sim.commit_fire_visit(
+                FireVisit::Direct {
+                    id,
+                    target,
+                    weapon_index: 0,
+                },
+                &duel.rules,
+                None,
+                &mut effects,
+            );
+            let (_, bullet) = sim.projectiles.iter().next().expect(firer);
+            let [x, y, _] = bullet.velocity().native().map(|v| f64::from_bits(v.bits()));
+            let heading = y.atan2(x);
+            let from = bullet.launch_origin();
+            let toward = |[dx, dy]: [i32; 2]| {
+                let (dx, dy) = (centre.x + dx - from.x, centre.y + dy - from.y);
+                (f64::from(dy).atan2(f64::from(dx)) - heading).abs()
+            };
+            (toward([0, 0]), toward(offset))
+        };
+        let (stock, phobos) = (fire(false), fire(true));
+        // The muzzle is a little off the firing line, up to 0.02 radians here;
+        // the other point is 0.1 away.
+        assert!(stock.0 < 0.03, "{firer} {victim}: {stock:?}");
+        assert!(phobos.1 < 0.03, "{firer} {victim}: {phobos:?}");
+        if offset != [0, 0] {
+            assert!(phobos.0 > 0.05, "{firer} {victim}: {phobos:?}");
+        }
+    }
 }

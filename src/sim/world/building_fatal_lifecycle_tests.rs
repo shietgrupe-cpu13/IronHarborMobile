@@ -10,8 +10,10 @@ use super::{Simulation, entry_test_fixture};
 use crate::map::entities::EntityCategory;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
+use crate::sim::building_art::set_building_damage_state;
 use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags, TargetKind};
 use crate::sim::components::DriveCoord;
+use crate::sim::game_entity::EntityStoreFixtures;
 use crate::sim::house_state::{HouseState, MatchStatistics};
 use crate::sim::intern::InternedId;
 use crate::sim::mission::{MissionDispatchTimer, MissionId};
@@ -19,6 +21,9 @@ use crate::sim::movement::ground_pose;
 use crate::sim::native_identity::NativeUniqueIdCursor;
 use crate::sim::power_system::{self, PowerState};
 use crate::sim::rng::SimRng;
+use crate::sim::world::lifecycle::object_placement_scope_active;
+use crate::sim::world::sim_navigation_rebuild::rebuild_dynamic_navigation;
+use crate::sim::world::world_spawn::construct_object_limbo_at_height;
 use crate::util::save_codec;
 use serde_json::{Value, json};
 
@@ -189,7 +194,7 @@ impl Fixture {
             );
             let lookup =
                 crate::map::theater::parse_tileset_ini(theater_text.as_bytes(), "tem").unwrap();
-            let terrain = sim.resolved_terrain.as_mut().unwrap();
+            let terrain = sim.map.resolved_terrain.as_mut().unwrap();
             for y in 0..terrain.height() {
                 for x in 0..terrain.width() {
                     let cell = terrain.cell_mut_for_test(x, y).unwrap();
@@ -205,7 +210,7 @@ impl Fixture {
             rules.smudge_types = crate::rules::smudge_type::SmudgeTypeRegistry::default();
             assert_eq!(rules.smudge_types.iter_with_id().count(), 0);
         }
-        sim.smudge_grid = Some(crate::sim::smudge_grid::SmudgeGrid::new(33, 33));
+        sim.map.smudge_grid = Some(crate::sim::smudge_grid::SmudgeGrid::new(33, 33));
         let mut sound_text = String::from("[SoundList]\n");
         for sound in corpus["selected_sounds"].as_array().unwrap() {
             sound_text.push_str(&format!(
@@ -258,7 +263,18 @@ impl Fixture {
             off_104: 32,
             off_108: 32,
         });
-        assert!(sim.rebuild_dynamic_navigation(&rules));
+        assert!(rebuild_dynamic_navigation(
+            sim.playfield_bounds(),
+            &sim.substrate.entities,
+            &sim.interner,
+            &mut sim.map.zone_grid,
+            &mut sim.map.path_grid,
+            &mut sim.map.structure_navigation_cells,
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.bridge_state.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            &rules
+        ));
         // Both native routes retain the real full-constructor ID1.
         sim.native_unique_ids = Some(NativeUniqueIdCursor::test_at_current_value(
             int(&prior["id"]).wrapping_sub(1) as u32,
@@ -307,18 +323,31 @@ impl Fixture {
             }
         }
         {
-            let entity = sim.substrate.entities.get_mut(building).unwrap();
-            entity.finish_building_construction_for_test();
+            sim.substrate
+                .entities
+                .finish_building_construction_for_test(building);
             // Native supplied BState1 receives BeginMode(1) before opening;
             // the equal queued request survives until its first AI visit.
-            entity
-                .begin_building_body(crate::sim::building_construction::BuildingBodyMode::Idle, 0);
+            sim.substrate.entities.begin_building_body(
+                building,
+                crate::sim::building_construction::BuildingBodyMode::Idle,
+                0,
+            );
+            let (entity, mut hot) = sim
+                .substrate
+                .entities
+                .hot_slot_mut_for_test(building)
+                .unwrap();
             entity
                 .mission_leaf
                 .set_building_ready_latch(int(&prior["building"]["building"]["done"]) as u8);
-            entity.health.set_for_test(int(&prior["health"]));
-            entity.estimated_health.reset(int(&prior["health"]));
-            entity.sample_building_health_for_power();
+            hot.health_mut().set_for_test(int(&prior["health"]));
+            entity.sample_building_health_for_power(hot.health());
+            sim.substrate
+                .entities
+                .estimated_health_mut_for_test(building)
+                .unwrap()
+                .reset(int(&prior["health"]));
         }
         assert_eq!(
             sim.substrate
@@ -338,7 +367,34 @@ impl Fixture {
         sim.native_unique_ids = Some(NativeUniqueIdCursor::test_at_current_value(
             int(&prior_anim["native_id"]).wrapping_sub(1) as u32,
         ));
-        sim.set_building_damage_state(building, true, &rules);
+        set_building_damage_state(
+            sim.object_placement_scope_depth(),
+            &mut sim.substrate,
+            &mut sim.interner,
+            &sim.building_upgrade_art_names,
+            &mut sim.terrain_objects,
+            &sim.ore_growth_config,
+            &mut sim.ore_growth_state,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            &mut sim.fog,
+            &mut sim.lifecycle_test_events,
+            &mut sim.sound_events,
+            &mut sim.projectiles,
+            &mut sim.waves,
+            &mut sim.expiry_listeners,
+            &mut sim.map.resolved_terrain,
+            &sim.map.shared_cell_dummy,
+            &mut sim.map.overlay_grid,
+            &mut sim.map.smudge_grid,
+            &mut sim.dirty_cells,
+            &sim.power_states,
+            &mut sim.alpha_shapes,
+            building,
+            true,
+            &rules,
+        );
         sim.grand_opening(
             building,
             false,
@@ -367,17 +423,22 @@ impl Fixture {
                 &mut crate::sim::world::FrameEffects::default(),
             )
             .unwrap();
-            let actor = sim.substrate.entities.get_mut(unit).unwrap();
-            actor.body_facing.snap(
-                int(&attacker["body_facing_words"][0]) as u16,
-                int(&prior["frame"]) as u32,
-            );
+            sim.substrate
+                .entities
+                .body_facing_mut_for_test(unit)
+                .unwrap()
+                .snap(
+                    int(&attacker["body_facing_words"][0]) as u16,
+                    int(&prior["frame"]) as u32,
+                );
+            let (actor, mut actor_hot) =
+                sim.substrate.entities.hot_slot_mut_for_test(unit).unwrap();
             actor.barrel_facing.as_mut().unwrap().snap(
                 int(&attacker["turret_facing_words"][0]) as u16,
                 int(&prior["frame"]) as u32,
             );
-            actor
-                .mission
+            actor_hot
+                .mission_mut()
                 .apply_test_fixture(crate::sim::mission::state::MissionTestFixture {
                     current: MissionId::from_raw(int(&attacker["current_mission"])),
                     suspended: MissionId::NONE,
@@ -391,15 +452,19 @@ impl Fixture {
                         int(&attacker["mission_timer"][2]),
                     ),
                 });
-            actor
-                .seldom
-                .rearm_timer
+            let actor_id = actor.stable_id();
+            sim.substrate
+                .entities
+                .rearm_timer_mut_for_test(actor_id)
+                .unwrap()
                 .set_for_test(crate::sim::timer::CdTimer::from_raw(
                     int(&attacker["rearm_timer"][0]),
                     int(&attacker["rearm_timer"][2]),
                 ));
-            actor
-                .last_fire_frame
+            sim.substrate
+                .entities
+                .last_fire_frame_mut_for_test(actor_id)
+                .unwrap()
                 .set_for_test(i64::from(int(&attacker["last_fire_frame"])));
         }
         sim.native_unique_ids = Some(NativeUniqueIdCursor::test_at_current_value(int(
@@ -463,6 +528,11 @@ impl Fixture {
 
     fn power_prefix(&mut self) {
         for house in self.houses {
+            let unit_power = power_system::unit_power_totals_for_house(
+                &self.sim.houses[&house],
+                &self.rules,
+                &self.sim.interner,
+            );
             power_system::assess_house_power(
                 self.sim.power_states.get_mut(&house).unwrap(),
                 &self.sim.substrate.entities,
@@ -471,23 +541,30 @@ impl Fixture {
                 &self.sim.interner,
                 self.sim.session.binary_frame(),
                 false,
+                unit_power,
             );
         }
     }
 
     fn assert_live_frame(&self, route: &Value, native: &Value, boundary: &str) {
         self.assert_state(native, boundary);
-        let building = self.sim.substrate.entities.get(self.building).unwrap();
-        let stage = building.native_stage();
+        let (building, hot) = self
+            .sim
+            .substrate
+            .entities
+            .get_with_hot(self.building)
+            .unwrap();
+        let stage = hot.stage();
+        let mission = hot.mission();
         assert_eq!(
             json!({
                 "bstate": building.building_body_state().unwrap(),
                 "done": building.building_ready_latch(),
-                "mission": building.mission.current().raw(),
-                "queued": building.mission.queued().raw(),
+                "mission": mission.current().raw(),
+                "queued": mission.queued().raw(),
                 "rate": stage.rate(),
                 "stage": stage.value(),
-                "status": building.mission.handler_state(),
+                "status": mission.handler_state(),
                 "timer": [stage.timer().start_frame(), stage.timer().duration()],
             }),
             native["building"]["building"],
@@ -508,7 +585,7 @@ impl Fixture {
             native["building"]["placed"] == 1,
             "{boundary}: first-opening state",
         );
-        let dispatch = building.mission.dispatch_timer();
+        let dispatch = mission.dispatch_timer();
         assert_eq!(
             [dispatch.start_frame(), dispatch.delay()],
             [
@@ -518,7 +595,11 @@ impl Fixture {
             "{boundary}: Building dispatch timer",
         );
         assert_eq!(
-            building.damage_fires.is_active(),
+            self.sim
+                .substrate
+                .entities
+                .damage_fires(self.building)
+                .is_active(),
             native["damage_fire_active_5e8"] == 1,
             "{boundary}: damage-fire state"
         );
@@ -597,7 +678,14 @@ impl Fixture {
         if let Some(building) = self.sim.substrate.entities.get(self.building) {
             for (slots, key) in [
                 (&building.building_art.anim_slots()[..], "slots"),
-                (&building.damage_fires.anim_ids()[..], "damage_fire_slots"),
+                (
+                    &self.sim
+                        .substrate
+                        .entities
+                        .damage_fires(self.building)
+                        .anim_ids()[..],
+                    "damage_fire_slots",
+                ),
             ] {
                 let expected = if key == "slots" {
                     &native["building"][key]
@@ -644,6 +732,9 @@ impl Fixture {
                 "duration": int(&runtime["frame_timer"][1])});
             // The capture predates Anim+11A; no Temporal erase is live.
             runtime["temporal_paused"] = json!(false);
+            // The capture predates the veinhole IsVeins animation flag; none of
+            // these building animations are veins.
+            runtime["is_veins"] = json!(false);
             assert_eq!(
                 serde_json::to_value(&actual.runtime()).unwrap(),
                 runtime,
@@ -668,14 +759,19 @@ impl Fixture {
     }
 
     fn assert_attacker(&self, route: &Value, native: &Value, boundary: &str) {
-        let attacker = self.sim.substrate.entities.get(self.unit).unwrap();
+        let (attacker, attacker_hot) = self.sim.substrate.entities.get_with_hot(self.unit).unwrap();
+        let attacker_mission = attacker_hot.mission();
         let expected = &native["attacker"];
         assert_eq!(
             [
-                attacker.mission.current().raw(),
-                attacker.mission.queued().raw(),
-                attacker.mission.handler_state() as i32,
-                attacker.mission.ai_counter() as i32
+                attacker_mission.current().raw(),
+                attacker_mission.queued().raw(),
+                attacker_mission.handler_state() as i32,
+                self.sim
+                    .substrate
+                    .entities
+                    .mission_ai_counter(self.unit)
+                    .unwrap() as i32
             ],
             [
                 int(&expected["current_mission"]),
@@ -685,7 +781,7 @@ impl Fixture {
             ],
             "{boundary}: firer mission and visit count",
         );
-        let dispatch = attacker.mission.dispatch_timer();
+        let dispatch = attacker_mission.dispatch_timer();
         assert_eq!(
             [dispatch.start_frame(), dispatch.delay()],
             [
@@ -702,14 +798,14 @@ impl Fixture {
             );
         }
         assert_eq!(
-            attacker.attack_target.target(),
+            attacker_hot.attack_target().target(),
             (target != 0).then_some(TargetKind::Entity(self.building)),
             "{boundary}: firer target expiry",
         );
         assert_eq!(
             [
-                attacker.passive_scan.timer().start_frame() as i32,
-                attacker.passive_scan.timer().duration() as i32
+                attacker_hot.passive_scan().timer().start_frame() as i32,
+                attacker_hot.passive_scan().timer().duration() as i32
             ],
             [
                 int(&expected["passive_scan_timer"][0]),
@@ -718,7 +814,7 @@ impl Fixture {
             "{boundary}: firer passive targeting timer",
         );
         assert_eq!(
-            attacker.body_facing.destination(),
+            attacker_hot.body_facing().destination(),
             int(&expected["body_facing_words"][0]) as u16,
             "{boundary}: body facing"
         );
@@ -729,8 +825,8 @@ impl Fixture {
         );
         assert_eq!(
             [
-                attacker.seldom.rearm_timer.start_frame(),
-                attacker.seldom.rearm_timer.duration()
+                attacker_hot.rearm_timer().start_frame(),
+                attacker_hot.rearm_timer().duration()
             ],
             [
                 int(&expected["rearm_timer"][0]),
@@ -739,7 +835,7 @@ impl Fixture {
             "{boundary}: rearm timer"
         );
         assert_eq!(
-            attacker.last_fire_frame.frame(),
+            attacker_hot.last_fire_frame().frame(),
             i64::from(int(&expected["last_fire_frame"])),
             "{boundary}: firing timestamp"
         );
@@ -768,9 +864,15 @@ impl Fixture {
     }
 
     fn assert_state(&self, native: &Value, boundary: &str) {
-        let entity = self.sim.substrate.entities.get(self.building).unwrap();
+        let (entity, hot) = self
+            .sim
+            .substrate
+            .entities
+            .get_with_hot(self.building)
+            .unwrap();
+        let status = hot.status();
         assert_eq!(
-            entity.health.current(),
+            hot.health().current(),
             int(&native["health"]),
             "{boundary}: actual health"
         );
@@ -780,17 +882,17 @@ impl Fixture {
             "{boundary}: sampled health"
         );
         assert_eq!(
-            entity.lifecycle.object_alive(),
+            status.is_object_alive(),
             native["alive"] == 1,
             "{boundary}: alive"
         );
         assert_eq!(
-            entity.lifecycle.in_limbo(),
+            status.in_limbo(),
             native["limbo"] == 1,
             "{boundary}: limbo"
         );
         assert_eq!(
-            entity.lifecycle.cell_marked(),
+            status.cell_marked(),
             native["marked"] == 1,
             "{boundary}: cell mark"
         );
@@ -803,7 +905,7 @@ impl Fixture {
             "{boundary}: pending retirement"
         );
         assert!(
-            !self.sim.object_placement_scope_active(),
+            !object_placement_scope_active(self.sim.object_placement_scope.depth()),
             "{boundary}: escape bracket cleared"
         );
         assert_eq!(
@@ -900,22 +1002,22 @@ impl Fixture {
             .sim
             .substrate
             .entities
-            .values()
-            .filter(|e| e.category() == EntityCategory::Infantry)
+            .iter_with_hot()
+            .filter(|(_, e, _)| e.category().is_infantry())
             .collect();
         assert_eq!(
             crew.len(),
             native["crew"].as_array().unwrap().len(),
             "{boundary}: crew count"
         );
-        for (actual, native) in crew.iter().zip(native["crew"].as_array().unwrap()) {
+        for ((_, actual, hot), native) in crew.iter().zip(native["crew"].as_array().unwrap()) {
             assert_eq!(
                 actual.native_unique_id(),
                 int(&native["id"]),
                 "{boundary}: crew constructor order"
             );
             assert_eq!(
-                actual.health.current(),
+                hot.health().current(),
                 int(&native["health"]),
                 "{boundary}: crew health"
             );
@@ -925,16 +1027,16 @@ impl Fixture {
                 "{boundary}: crew physical location"
             );
             assert_eq!(
-                actual.mission.current().raw(),
+                hot.mission().current().raw(),
                 int(&native["current_mission"]),
                 "{boundary}: crew current mission"
             );
             assert_eq!(
-                actual.mission.queued().raw(),
+                hot.mission().queued().raw(),
                 int(&native["queued_mission"]),
                 "{boundary}: crew queued mission"
             );
-            let dispatch = actual.mission.dispatch_timer();
+            let dispatch = hot.mission().dispatch_timer();
             assert_eq!(
                 [dispatch.start_frame(), dispatch.delay()],
                 [
@@ -977,7 +1079,7 @@ impl Fixture {
                     .iter()
                     .filter(|(_, a)| a.native_unique_id() >= floor
                         && a.native_unique_id() < actual.native_unique_id()
-                        && a.in_logic_vector())
+                        && self.sim.in_logic_vector(a.stable_id()))
                     .all(|(id, _)| logic.iter().position(|live| live == id).unwrap() < crew_slot),
                 "{boundary}: death Anims admitted before crew"
             );
@@ -1054,6 +1156,7 @@ impl Fixture {
             .or_else(|| self.sim.projectiles.get(id).map(|p| p.native_unique_id()))
             .or_else(|| {
                 self.sim
+                    .map
                     .smudge_grid
                     .as_ref()?
                     .object(id)
@@ -1073,14 +1176,14 @@ impl Fixture {
         for (&id, _) in self.sim.projectiles.iter() {
             ids.insert(id, self.native_id(id));
         }
-        for (id, _) in self.sim.smudge_grid.as_ref().unwrap().objects() {
+        for (id, _) in self.sim.map.smudge_grid.as_ref().unwrap().objects() {
             ids.insert(id, self.native_id(id));
         }
         ids
     }
 
     fn assert_stock_marks(&self, native: &Value) {
-        let grid = self.sim.smudge_grid.as_ref().unwrap();
+        let grid = self.sim.map.smudge_grid.as_ref().unwrap();
         let mut actual: Vec<_> = grid
             .iter_occupied()
             .map(|(x, y, cell)| {
@@ -1151,19 +1254,25 @@ impl Fixture {
         assert_eq!(xyz.z, 0, "selected normal-PUT fixture is flat level zero");
         // The constructor itself has no coordinate argument; the shared held
         // owner resets Location to its native zero prior before this Unlimbo.
-        let id = self
-            .sim
-            .construct_object_limbo_at_height(
-                type_name,
-                &owner,
-                rx,
-                ry,
-                facing,
-                0,
-                &self.rules,
-                &mut crate::sim::world::FrameEffects::default(),
-            )
-            .unwrap();
+        let id = construct_object_limbo_at_height(
+            &mut self.sim.substrate,
+            &mut self.sim.interner,
+            &self.sim.session,
+            &self.sim.object_placement_scope,
+            &mut self.sim.scenario_rng,
+            &mut self.sim.native_unique_ids,
+            &mut self.sim.houses,
+            &mut self.sim.planning,
+            type_name,
+            &owner,
+            rx,
+            ry,
+            facing,
+            0,
+            &self.rules,
+            &mut crate::sim::world::FrameEffects::default(),
+        )
+        .unwrap();
         assert_eq!(self.native_id(id), int(&native["constructor"]["native_id"]));
         assert_eq!(
             self.sim.substrate.entities.get(id).unwrap().owner(),
@@ -1194,22 +1303,24 @@ impl Fixture {
     }
 
     fn assert_stock_put_boundary(&self, id: u64, native: &Value, boundary: &str) {
-        let actor = self.sim.substrate.entities.get(id).unwrap();
+        let (actor, hot) = self.sim.substrate.entities.get_with_hot(id).unwrap();
+        let status = hot.status();
+        let mission = hot.mission();
         let expected = &native["building"];
         let location = ground_pose::position_world_coord(&actor.position);
-        let timer = actor.mission.dispatch_timer();
+        let timer = mission.dispatch_timer();
         assert_eq!(
             json!({
                 "id": actor.native_unique_id(),
-                "health": actor.health.current(),
+                "health": hot.health().current(),
                 "sampled_health": actor.building_power_health_sample().unwrap(),
-                "alive": u8::from(actor.lifecycle.object_alive()),
-                "limbo": u8::from(actor.lifecycle.in_limbo()),
-                "marked": u8::from(actor.lifecycle.cell_marked()),
+                "alive": u8::from(status.is_object_alive()),
+                "limbo": u8::from(status.in_limbo()),
+                "marked": u8::from(status.cell_marked()),
                 "logic": u8::from(self.sim.logic_order().contains(&id)),
                 "placed": u8::from(actor.building_art.actually_placed()),
                 "location": [location.x, location.y, location.z],
-                "mission": [actor.mission.current().raw(), actor.mission.suspended().raw(), actor.mission.queued().raw()],
+                "mission": [mission.current().raw(), mission.suspended().raw(), mission.queued().raw()],
                 "mission_timer": [timer.start_frame(), timer.delay()],
             }),
             json!({
@@ -1293,7 +1404,7 @@ impl Fixture {
         );
         self.assert_stock_marks(&native["stock"]);
         assert_eq!(
-            self.sim.smudge_grid.as_ref().unwrap().object_count(),
+            self.sim.map.smudge_grid.as_ref().unwrap().object_count(),
             native["stock"]["smudge_object_count"].as_u64().unwrap() as usize,
             "{boundary}: transient Smudge count"
         );
@@ -1311,9 +1422,8 @@ impl Fixture {
             .sim
             .substrate
             .entities
-            .get(self.unit)
+            .passive_scan(self.unit)
             .unwrap()
-            .passive_scan
             .timer();
         assert_eq!(
             [passive.start_frame() as i32, passive.duration() as i32],
@@ -1341,14 +1451,19 @@ impl Fixture {
         // Snapshot285 joins main's deferred Smudge identities with the
         // branch's shared Techno Door. Exercise both in the same full save/load,
         // using a surviving actor so deferred cleanup must retain its Door.
-        let actor = self.sim.substrate.entities.get_mut(self.unit).unwrap();
+        let (actor, actor_hot) = self
+            .sim
+            .substrate
+            .entities
+            .hot_slot_mut_for_test(self.unit)
+            .unwrap();
         let original_actor = actor.clone();
         actor.open_door(7, self.sim.session.binary_frame());
         let door_phase = actor.door_phase();
         assert_eq!(door_phase, crate::sim::door::DoorPhase::Opening);
         let door_timer = actor.door_timer_fields();
-        let mission = actor.mission.clone();
-        let grid = self.sim.smudge_grid.as_ref().unwrap();
+        let mission = actor_hot.mission();
+        let grid = self.sim.map.smudge_grid.as_ref().unwrap();
         assert_eq!(grid.object_count(), constructors.len());
         for ((id, object), native) in grid.objects().zip(constructors) {
             let expected = &native["constructed_object"];
@@ -1379,15 +1494,15 @@ impl Fixture {
         *self.sim.substrate.entities.get_mut(self.unit).unwrap() = original_actor;
         let mut restored = GameSnapshot::load_unchecked(&bytes).unwrap().sim;
         restored.restore_after_snapshot_load().unwrap();
-        let actor = restored.substrate.entities.get(self.unit).unwrap();
+        let (actor, restored_hot) = restored.substrate.entities.get_with_hot(self.unit).unwrap();
         assert_eq!(actor.door_phase(), door_phase, "shared Door phase");
         assert_eq!(actor.door_timer_fields(), door_timer, "shared Door clock");
-        assert_eq!(actor.mission, mission, "shared MissionCom");
+        assert_eq!(restored_hot.mission(), mission, "shared MissionCom");
         // Native load resets Scenario RNG and Bullet timers. Check the new
         // lifetime authority and its hash contribution without overriding that
         // existing load behavior or claiming unchanged whole-world execution.
         assert_eq!(
-            save_codec::serialize(restored.smudge_grid.as_ref().unwrap()).unwrap(),
+            save_codec::serialize(restored.map.smudge_grid.as_ref().unwrap()).unwrap(),
             save_codec::serialize(grid).unwrap()
         );
         assert_eq!(
@@ -1402,6 +1517,7 @@ impl Fixture {
         grid.fold_objects(&mut original_hash);
         let mut restored_hash = std::collections::hash_map::DefaultHasher::new();
         restored
+            .map
             .smudge_grid
             .as_ref()
             .unwrap()
@@ -1427,7 +1543,7 @@ impl Fixture {
         in_logic
             .substrate
             .logic
-            .try_push(first, super::ObjectKind::Smudge)
+            .try_push_for_test(first, super::ObjectKind::Smudge)
             .unwrap();
         assert_eq!(
             in_logic.restore_after_snapshot_load(),
@@ -1454,10 +1570,11 @@ impl Fixture {
             door_timer,
             "Door clock survives cleanup"
         );
-        assert_eq!(restored.smudge_grid.as_ref().unwrap().object_count(), 0);
+        assert_eq!(restored.map.smudge_grid.as_ref().unwrap().object_count(), 0);
         assert!(restored.substrate.pending_delete.is_empty());
         assert_eq!(
             restored
+                .map
                 .smudge_grid
                 .as_ref()
                 .unwrap()
@@ -1543,7 +1660,7 @@ impl Fixture {
                 );
             }
         }
-        let grid = self.sim.smudge_grid.as_ref().unwrap();
+        let grid = self.sim.map.smudge_grid.as_ref().unwrap();
         assert_eq!(
             grid.object_count(),
             int(&stock["final"]["smudge_object_count"]) as usize
@@ -1645,10 +1762,8 @@ fn assert_ready_fatal_routes(corpus: &Value) {
             if frame["after_objects"]["alive"] == 0 {
                 break;
             }
-            fixture
-                .sim
-                .session
-                .set_binary_frame_for_test(fixture.sim.session.binary_frame().wrapping_add(1));
+            let session = &mut fixture.sim.session;
+            session.set_binary_frame_for_test(session.binary_frame().wrapping_add(1));
             fixture.sim.process_pending_delete_with(
                 &fixture.rules,
                 &mut crate::sim::world::FrameEffects::default(),

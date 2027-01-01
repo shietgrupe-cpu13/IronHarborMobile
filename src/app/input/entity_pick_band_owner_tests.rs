@@ -62,7 +62,7 @@ fn spawn_mobile(
     type_id: &str,
 ) {
     let type_ref = sim.intern(type_id);
-    let mut entity = GameEntity::new_at_frame_zero_for_test(
+    let (entity, mut hot) = GameEntity::new_at_frame_zero_for_test(
         sid,
         rx,
         ry,
@@ -77,8 +77,10 @@ fn spawn_mobile(
         false,
     );
     // Revealed onto the map — the picker refuses limbo objects.
-    entity.lifecycle.set_in_limbo_for_test(false);
-    sim.entities_mut_for_test().insert(entity);
+    hot.status_mut_for_test()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
+    sim.entities_mut_for_test().insert_pair((entity, hot));
 }
 
 fn encounter_order(sim: &Simulation) -> Vec<u64> {
@@ -88,9 +90,13 @@ fn encounter_order(sim: &Simulation) -> Vec<u64> {
         .collect()
 }
 
-fn band(source: impl PickSource, sim: &Simulation, local_owner: Option<&str>) -> SelectionMutation {
+fn band(
+    source: impl ScreenPickSource,
+    sim: &Simulation,
+    local_owner: Option<&str>,
+) -> SelectionMutation {
     let order = encounter_order(sim);
-    compute_box_selection_snapshot_with_playfield(
+    compute_box_selection_snapshot_for_source(
         source,
         &order,
         &order,
@@ -105,7 +111,6 @@ fn band(source: impl PickSource, sim: &Simulation, local_owner: Option<&str>) ->
         None,
         Some(sim.houses()),
         Some(sim.interner()),
-        false,
     )
     .expect("the box covers drawn objects")
 }
@@ -156,6 +161,12 @@ fn band_box_projects_its_source_once_for_all_granted_houses() {
         }
     }
 
+    impl ScreenPickSource for CountedSource<'_> {
+        fn screen_position(&self, entity: &GameEntity) -> (f32, f32) {
+            crate::render::locomotor_visual::screen_position(entity, HighTerrainLift::Native)
+        }
+    }
+
     let (mut sim, _) = world(false, false);
     sim.session_mut_for_test()
         .set_game_mode(ScenarioGameMode::Lan);
@@ -191,7 +202,7 @@ fn bare_store_band_box_keeps_exact_local_owner_identity() {
 /// One T tap over the fixture world with `selected` already selected.
 fn type_select_tap(sim: &Simulation, selected: &[u64]) -> TypeSelectTapResult {
     let order = encounter_order(sim);
-    compute_type_select_tap_with_playfield(
+    compute_type_select_tap(
         sim,
         &order,
         &order,
@@ -229,39 +240,64 @@ fn campaign_type_select_gathers_a_player_controlled_houses_units() {
     assert_eq!(tap.mutation.select, vec![2, 4]);
 }
 
-/// A Shift-click on the conscript with `selected` already selected.
-fn shift_click_conscript(sim: &Simulation, selected: &[u64]) -> SelectionMutation {
-    let conscript = sim.entities().get(2).expect("the fixture conscript");
-    let (x, y) = crate::render::locomotor_visual::screen_position(conscript);
-    let order = encounter_order(sim);
-    compute_click_selection_snapshot_with_playfield(
-        sim,
-        &order,
-        selected,
+#[test]
+fn directional_radar_yields_to_troops_but_a_radar_only_box_keeps_both_trucks() {
+    use crate::rules::ini_parser::IniFile;
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=ARRAY\n1=E2\n2=SECOND\n3=RADIO\n\
+         [ARRAY]\nStrength=230\nSpeed=7\nRadar=yes\nRadar.Arc=120\nTurret=yes\n\
+         [E2]\nStrength=100\nSpeed=4\nIsSelectableCombatant=yes\n\
+         [SECOND]\nStrength=300\nSpeed=5\n\
+         [RADIO]\nStrength=250\nSpeed=4\nRadar=yes\nRadar.Arc=400\nTurret=yes\n",
+    ))
+    .unwrap();
+    assert!(rules.object("ARRAY").unwrap().is_directional_radar());
+    assert!(!rules.object("RADIO").unwrap().is_directional_radar());
+    let (mut sim, houses) = world(false, true);
+    spawn_mobile(&mut sim, 4, 10, 10, houses.local, "ARRAY");
+    spawn_mobile(&mut sim, 5, 14, 10, houses.local, "ARRAY");
+    spawn_mobile(&mut sim, 6, 11, 10, houses.local, "SECOND");
+    spawn_mobile(&mut sim, 7, 12, 10, houses.local, "RADIO");
+    let drag = |ids: &[u64], selected: &[u64]| {
+        compute_box_selection_snapshot_for_source(
+            &sim,
+            ids,
+            ids,
+            selected,
+            None,
+            Some("Russians"),
+            BOX.0,
+            BOX.1,
+            BOX.2,
+            BOX.3,
+            !selected.is_empty(),
+            Some(&rules),
+            Some(sim.houses()),
+            Some(sim.interner()),
+        )
+    };
+    // A computer soldier is ineligible and must not suppress the array pair.
+    assert_eq!(drag(&[5, 3, 4], &[]).unwrap().select, [5, 4]);
+    assert_eq!(drag(&[5, 2, 4, 6], &[]).unwrap().select, [2, 6]);
+    assert_eq!(drag(&[5, 7, 4], &[]).unwrap().select, [7]);
+    assert!(drag(&[5, 2, 4], &[2]).is_none());
+    let ids = [4, 2, 5, 6];
+    let by_type = compute_type_select_box_mutation(
+        &sim,
+        &ids,
+        &ids,
+        &[],
         None,
         Some("Russians"),
-        x,
-        y,
-        true,
-        None,
+        BOX.0,
+        BOX.1,
+        BOX.2,
+        BOX.3,
+        false,
+        Some(&rules),
         Some(sim.interner()),
         false,
-        None,
-    )
-    .expect("the click lands on the conscript")
-}
-
-#[test]
-fn campaign_shift_click_adds_to_a_player_controlled_selection() {
-    // The toggle arm asks `IsHumanPlayer` of the first selected object's
-    // House (0x004ABD50 calls 0x0050B6F0). In campaign PlayerControl answers
-    // yes, so the conscript joins Romanov instead of replacing him.
-    let (sim, _) = world(true, false);
-    let add = shift_click_conscript(&sim, &[1]);
-    assert!(!add.clear);
-    assert_eq!(add.select, vec![2]);
-
-    // With a nonzero game mode Romanov's House is another player's.
-    let (sim, _) = world(false, true);
-    assert!(shift_click_conscript(&sim, &[1]).clear);
+    );
+    assert_eq!(by_type.select, [2, 6]);
+    assert!(matches!(by_type.kind,SelectionKind::TypeBand { starts } if starts == [1]));
 }

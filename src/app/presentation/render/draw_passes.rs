@@ -6,27 +6,33 @@
 //! ## Dependency rules
 //! - Internal to `presentation::render` — only called from mod.rs via `dispatch_draw_passes()`.
 
-use crate::app::AppState;
+use crate::app::PlatformState;
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::instances::{CellBodyAtlas, CellBodyDraw};
 use crate::app::presentation::sidebar_render::{begin_main_load_pass, begin_main_pass};
 use crate::app::presentation::sidebar_surface::{
     SIDEBAR_STREAMS, SidebarPart, SidebarPicture, SidebarRedraw, TEXT_LAYERS, VIEWPORT_OUTLINE,
 };
+use crate::app::presentation::state::MatchPresentationState;
 use crate::app::presentation::ui_overlays::software_cursor_texture;
+use crate::app::presentation::world::{PresentationMatch, PresentationMatchMut};
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
 use crate::render::batch::{BatchRenderer, BatchTexture, InstanceBufferPool, SpriteInstance};
 use crate::render::bridge_atlas::BridgeAtlas;
 use crate::render::overlay_atlas::OverlayAtlas;
 use crate::render::tactical_draw_plan::RenderZPolicy;
+use crate::ui::game_screen::GameScreen;
 
 use super::merge_passes;
-use super::terrain_picture::{
+use crate::app::terrain_picture::{
     GroundFrame, TERRAIN_STREAMS, TerrainDraws, TerrainInputs, TerrainStep,
 };
 
 /// One isolated pass for the Phobos placement preview artwork. The texture is
 /// owned by a `RefCell` cache, so the pass must end inside this call and the
 /// caller recreates its own pass afterwards.
-#[cfg(feature = "phobos")]
 fn draw_placement_ghost_pass(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
@@ -42,9 +48,10 @@ fn draw_placement_ghost_pass(
     batch.draw_with_buffer_passthrough(&mut pass, texture, buffer, count);
 }
 
-/// Data from the instance-building phase that the draw pass needs beyond `AppState`.
+/// Data from the instance-building phase that the draw pass needs beyond the
+/// client's owners.
 ///
-/// These are local variables in `render_game()` that can't be accessed through `state`
+/// These are local variables in `render_game()` that can't be accessed through the owners
 /// because they're computed fresh each frame and (for the merge passes) need CPU-side
 /// depth values that match the uploaded GPU buffers.
 pub(super) struct DrawPassData<'a> {
@@ -55,11 +62,16 @@ pub(super) struct DrawPassData<'a> {
     pub smudge: &'a [SpriteInstance],
     /// Per smudge, the terrain tiles drawn before it.
     pub smudge_cuts: &'a [u32],
+    /// Per smudge, the overlay atlas page (`0` = primary 1x/2x, `1` = compact 4x).
+    pub smudge_pages: &'a [u8],
     pub bridge_shadows: &'a [SpriteInstance],
     pub object_layers: &'a [super::draw_plan_lowering::ObjectLayerPass; 5],
     pub fogged_objects: &'a super::draw_plan_lowering::ObjectLayerPass,
     pub building_status_text:
         &'a crate::app::presentation::ui_overlays::BuildingStatusTextInstances,
+    /// Kratos `BuildingRange.Mode=SHP` atlas file name for the frame's
+    /// `building_range_shapes` stream, when that mode drew.
+    pub building_range_shape: Option<&'a str>,
     pub surface_effects: crate::render::terrain_draw::SurfaceLineBatch,
     pub tactical_lines: crate::render::terrain_draw::SurfaceLineBatch,
     pub persistent_lights: std::ops::Range<usize>,
@@ -73,6 +85,9 @@ pub(super) struct DrawPassData<'a> {
     /// `SidebarInstances::smooth_chrome` and `smooth_command_bar`.
     pub smooth_chrome: bool,
     pub smooth_command_bar: bool,
+    /// The sheet of each run of the `module_field_sheets` stream: the
+    /// picture files over the battlefield (`ui_modules::field`).
+    pub module_field_sheets: &'a [(u16, std::ops::Range<u32>)],
 }
 
 /// Draw the sidebar into its own surface, as gamemd draws `g_SidebarSurface`
@@ -86,21 +101,42 @@ pub(super) struct DrawPassData<'a> {
 /// content blit, viewport rectangle, and generated-content boundary are the
 /// final retained radar writes in that order.
 fn draw_sidebar_surface(
-    state: &mut AppState,
+    platform: &PlatformState,
+    renderer: &mut RendererState,
+    screen: &GameScreen,
+    match_state: &mut PresentationMatchMut<'_>,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    settings: &RetailOptionsProfile,
     encoder: &mut wgpu::CommandEncoder,
     data: &DrawPassData<'_>,
 ) {
-    encode_radar_pictures(state, encoder);
+    // A replay video asked for a HUD-free picture still runs the ordinary
+    // presentation frame; only its surface copies are withheld.
+    #[cfg(feature = "video")]
+    if renderer.video.hides_ui() {
+        return;
+    }
+    encode_radar_pictures(renderer, match_state.match_presentation, encoder);
     // The column's text draws here only where its pixels are the window's.
     let text_in_surface = matches!(
-        crate::app::presentation::sidebar_surface::column_text(state),
+        crate::app::presentation::window_ui::sidebar_column_text(
+            platform,
+            renderer,
+            screen,
+            match_state.as_view(),
+            settings
+        ),
         crate::app::presentation::sidebar_surface::ColumnText::Surface(_)
     );
-    let side_index = crate::app::presentation::sidebar_render::current_sidebar_side(state);
-    let presentation = &state.match_state.match_presentation;
-    let chrome = presentation
-        .sidebar_chrome
-        .as_ref()
+    let side_index = crate::app::presentation::sidebar_render::current_sidebar_side(
+        match_state.sim_runtime,
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
+    );
+    let presentation = &*match_state.match_presentation;
+    let atlases = presentation.atlases();
+    let chrome = atlases
+        .sidebar_chrome()
         .and_then(|set| set.resolve_side(side_index))
         .map(|resolved| resolved.atlas);
     // Instances moved to the smooth sidebar's chrome copy draw from it.
@@ -113,11 +149,9 @@ fn draw_sidebar_surface(
             }
         })
     };
-    let renderer = &mut state.renderer;
     let cameo_overlay_tex = renderer.bit_font.darken_texture().or_else(|| {
-        presentation
-            .selection_overlay
-            .as_ref()
+        atlases
+            .selection_overlay()
             .map(|o| o.white_texture())
     });
     let Some(surface) = renderer.sidebar_surface.as_mut() else {
@@ -125,8 +159,8 @@ fn draw_sidebar_surface(
     };
     let batch = &renderer.batch_renderer;
     let pool = &renderer.instance_pool;
-    let minimap = presentation.minimap.as_ref();
-    let radar_anim = presentation.radar_anim.as_ref();
+    let minimap = presentation.radar().minimap();
+    let radar_anim = presentation.radar().radar_anim();
     let darken = chrome.and_then(|atlas| atlas.darken.as_ref());
     let outline_on_minimap = data
         .minimap
@@ -142,13 +176,11 @@ fn draw_sidebar_surface(
         textures: [
             chrome_texture(data.smooth_chrome),
             chrome_texture(data.smooth_command_bar),
-            presentation
-                .sidebar_cameo_atlas
-                .as_ref()
+            atlases
+                .sidebar_cameo_atlas()
                 .map(|atlas| atlas.sidebar_texture()),
-            presentation
-                .selection_overlay
-                .as_ref()
+            atlases
+                .selection_overlay()
                 .map(|overlay| overlay.white_texture()),
             darken.map(|mask| &mask.texture),
             cameo_overlay_tex,
@@ -165,6 +197,7 @@ fn draw_sidebar_surface(
             minimap.map_or(0, |m| m.picture_generation()),
             radar_anim.map_or(0, |ra| ra.picture_generation()),
         ],
+        coverage: presentation.radar_coverage().picture(),
         outline: pool.generation(VIEWPORT_OUTLINE),
         outline_on_minimap,
         text_in_surface,
@@ -179,6 +212,13 @@ fn draw_sidebar_surface(
         }
         SidebarRedraw::Whole => None,
     };
+    let coverage_area = place_minimap_coverage(
+        &renderer.radar_coverage,
+        renderer.gpu.queue(),
+        surface,
+        minimap,
+        data.minimap,
+    );
     // The strip's own layers and the bar stay clear of the minimap's quad.
     let whole = minimap_area.is_none();
     let camera = surface.camera(SidebarPart::Column);
@@ -192,17 +232,15 @@ fn draw_sidebar_surface(
     };
     draw(chrome_texture(data.smooth_chrome), "sidebar_chrome");
     draw(
-        presentation
-            .sidebar_cameo_atlas
-            .as_ref()
+        atlases
+            .sidebar_cameo_atlas()
             .map(|atlas| atlas.sidebar_texture()),
         "sidebar_cameo",
     );
     // StripDraw6A9AF8 outlines the hovered slot before its masks.
     draw(
-        presentation
-            .selection_overlay
-            .as_ref()
+        atlases
+            .selection_overlay()
             .map(|overlay| overlay.white_texture()),
         "sidebar_cameo_hover",
     );
@@ -303,10 +341,21 @@ fn draw_sidebar_surface(
     }
     draw(camera, radar_anim.map(|ra| ra.texture()), "radar_anim");
     draw(camera, minimap.map(|m| m.map_texture()), "minimap");
-    draw(camera, minimap.map(|m| m.white_texture()), "viewport_rect");
-    draw(
+    if let Some([x, y, width, height]) = coverage_area {
+        pass.set_scissor_rect(x, y, width, height);
+        renderer.radar_coverage.draw_minimap(&mut pass);
+        let (size, _) = surface.column_size();
+        let [x, y, width, height] = minimap_area.unwrap_or([0, 0, size.0, size.1]);
+        pass.set_scissor_rect(x, y, width, height);
+    }
+    let white = minimap.map(|m| m.white_texture());
+    draw_pooled_with_camera(&mut pass, batch, camera, pool, white, "viewport_rect");
+    draw_pooled_with_camera(
+        &mut pass,
+        batch,
         camera,
-        minimap.map(|m| m.white_texture()),
+        pool,
+        white,
         "radar_content_boundary",
     );
     drop(pass);
@@ -326,20 +375,53 @@ fn draw_sidebar_surface(
     );
 }
 
+/// Place VERA's radar coverage on the minimap, if both show; the column's
+/// pixels it may draw on.
+fn place_minimap_coverage(
+    coverage: &crate::render::radar_coverage::RadarCoverageRenderer,
+    queue: &wgpu::Queue,
+    surface: &crate::app::presentation::sidebar_surface::SidebarSurface,
+    minimap: Option<&crate::render::radar::minimap::MinimapRenderer>,
+    quads: &[SpriteInstance],
+) -> Option<[u32; 4]> {
+    let quad = quads
+        .first()
+        .filter(|_| coverage.has_minimap_sheet() || coverage.has_contacts())?;
+    let (origin, cell) = minimap?.map_projection_over(surface.column_rect(quad))?;
+    let ((width, height), scale) = surface.column_size();
+    coverage.prepare_minimap(
+        queue,
+        crate::render::radar_coverage::CoverageView {
+            target_size: [width as f32, height as f32],
+            origin,
+            cell,
+            level: 0.0,
+            // Finer lines than the battlefield's suit so small a map.
+            ui_scale: 0.7 * scale,
+            icon_radius: 1.85 * scale,
+            z_origin: 0,
+        },
+    );
+    surface.column_area(quad)
+}
+
 /// The radar's pictures for this frame: the minimap's composition
 /// (`RadarClass::Update @ 0x00656EC0`), then the housing's paints
 /// (`RadarClass::Draw @ 0x00653100`), whose retained online draw samples it.
 /// Every frame encodes them, sidebar drawn or not, so neither waits a frame.
-fn encode_radar_pictures(state: &mut AppState, encoder: &mut wgpu::CommandEncoder) {
-    let renderer = &state.renderer;
-    let presentation = &mut state.match_state.match_presentation;
-    if let Some(minimap) = presentation.minimap.as_mut() {
-        minimap.encode_composition(&renderer.gpu.device, encoder);
+fn encode_radar_pictures(
+    renderer: &RendererState,
+    presentation: &mut MatchPresentationState,
+    encoder: &mut wgpu::CommandEncoder,
+) {
+    let radar = presentation.radar_mut();
+    if let Some(minimap) = radar.minimap_mut() {
+        minimap.encode_composition(renderer.gpu.device(), encoder);
     }
-    if let Some(radar) = presentation.radar_anim.as_mut() {
-        radar.encode_paints(
-            &renderer.gpu.device,
-            &renderer.gpu.queue,
+    if let Some(radar_anim) = radar.radar_anim_mut() {
+        radar_anim.encode_paints(
+            renderer.gpu.device(),
+            renderer.gpu.queue(),
             &renderer.batch_renderer,
             encoder,
         );
@@ -357,38 +439,63 @@ fn encode_radar_pictures(state: &mut AppState, encoder: &mut wgpu::CommandEncode
 /// Tactical submission: terrain, the cell body sweep, overlay shadows and
 /// railings, native Ground parents, particles and upper-layer bodies, then
 /// debug and UI. World blitters sample the shared ABuffer. A bridge body split stays within its unit parent.
-pub(super) fn dispatch_draw_passes(
-    state: &mut AppState,
+pub(super) fn dispatch_draw_passes<S>(
+    platform: &PlatformState,
+    renderer: &mut RendererState,
+    shell_art: &ShellArt,
+    screen: &GameScreen,
+    match_state: &mut PresentationMatchMut<'_>,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &ProcessAssets,
+    settings: &RetailOptionsProfile,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     data: &DrawPassData<'_>,
+    prepare_surrender: impl FnOnce(&mut RendererState, PresentationMatch<'_>) -> S,
+    draw_surrender: impl for<'a> FnOnce(
+        &'a S,
+        &mut wgpu::RenderPass<'a>,
+        &'a RendererState,
+        &'a ShellArt,
+        &GameScreen,
+    ),
 ) {
+    #[cfg(feature = "video")]
+    let replay_hide_ui = renderer.video.hides_ui();
+    #[cfg(not(feature = "video"))]
+    let replay_hide_ui = false;
     // The voxel pictures this frame drew on first use, and the posed voxel
     // images the world draws sample.
-    if let Some(atlas) = state.match_state.match_presentation.unit_atlas.as_mut() {
+    if let Some(atlas) = match_state.match_presentation.atlases_mut().unit_atlas_mut() {
         atlas.upload(
-            &state.renderer.gpu.device,
-            &state.renderer.gpu.queue,
-            &state.renderer.batch_renderer,
+            renderer.gpu.device(),
+            renderer.gpu.queue(),
+            &renderer.batch_renderer,
         );
     }
-    state.renderer.vxl_pose_frame_cache.borrow_mut().encode(
-        &state.renderer.gpu.device,
-        &state.renderer.gpu.queue,
-        &state.renderer.batch_renderer,
+    renderer.unit_frame.encode(
+        &renderer.gpu,
+        &renderer.batch_renderer,
+        process_assets.manager(),
         encoder,
     );
     // The sidebar's surface is complete before the frame begins; the
     // screen-fixed block copies it in.
-    draw_sidebar_surface(state, encoder, data);
-    let pool: &InstanceBufferPool = &state.renderer.instance_pool;
-    let pose_cache = state.renderer.vxl_pose_frame_cache.borrow();
-    let world_depth = state
-        .renderer
-        .world_zoom_pass
-        .as_ref()
-        .map_or(&state.renderer.depth_view, |zoom| zoom.depth_view())
-        .clone();
+    draw_sidebar_surface(
+        platform,
+        renderer,
+        screen,
+        match_state,
+        rules_source,
+        shell_rules,
+        settings,
+        encoder,
+        data,
+    );
+    let pool: &InstanceBufferPool = &renderer.instance_pool;
+    let pose_cache = renderer.unit_frame.poses();
+    let world_depth = renderer.depth_target.view().clone();
 
     // Everything from here to the screen-fixed chrome block is battlefield: it
     // belongs to the tactical viewport and must not be able to paint a pixel
@@ -400,256 +507,287 @@ pub(super) fn dispatch_draw_passes(
     // Keep the native surface boundary independent of chrome coverage. The
     // ordinary sidebar now uses the resolved stock side archive, real source
     // canvas heights, and one pixel per source pixel in every theme.
-    let (x, y, w, h) = crate::app::input::camera::tactical_viewport_px(state);
-    let [tac_x, tac_y, tac_w, tac_h] = state
-        .renderer
-        .world_zoom_pass
-        .as_ref()
-        .map_or([x, y, w, h], |zoom| zoom.world_clip([x, y, w, h]));
+    //
+    // The battlefield's rect is in the composition's pixels, the window's
+    // (`docs/en/zoom-one-pass.md`); the frame's own without an Options zoom.
+    let [tac_x, tac_y, tac_w, tac_h] = renderer.frame_to_composition(
+        screen,
+        crate::app::input::camera::tactical_viewport_px(
+            platform,
+            renderer,
+            screen,
+            match_state.match_presentation.sidebar_layout_spec(),
+            settings,
+        ),
+    );
+    if let Some(ground) = match_state
+        .match_presentation
+        .atlases()
+        .tile_atlas()
+        .and_then(|atlas| atlas.ground())
+    {
+        ground.see(data.terrain);
+    }
     let ground = GroundFrame {
         terrain: data.terrain,
         smudge: data.smudge,
-        a_plane: state.match_state.match_presentation.shroud_buffer.as_ref(),
+        a_plane: match_state.match_presentation.atlases().shroud_buffer(),
+    };
+    // Remembered buildings are part of the kept ground. VERA's radar coverage
+    // lies on that ground, so with it they are drawn after it instead.
+    let fogged_with_ground: &[_] = if renderer.radar_coverage.has_ground_sheet() {
+        &[]
+    } else {
+        &data.fogged_objects.runs
     };
     let terrain_step = {
-        let presentation = &state.match_state.match_presentation;
-        let batch = &state.renderer.batch_renderer;
-        let overlay_atlas = presentation.overlay_atlas.as_ref();
+        let presentation = &match_state.match_presentation;
+        let atlases = presentation.atlases();
+        let batch = &renderer.batch_renderer;
+        let overlay_atlas = atlases.overlay_atlas();
         let inputs = TerrainInputs {
             streams: TERRAIN_STREAMS.map(|stream| pool.generation(stream)),
             camera: batch.camera_uniform(),
             camera_group: batch.camera_bind_group().clone(),
-            a_plane: presentation
-                .shroud_buffer
-                .as_ref()
+            a_plane: atlases
+                .shroud_buffer()
                 .map_or(0, |shroud| shroud.generation()),
+            smooth_light: renderer.smooth_lightmap.generation(),
             tactical: [tac_x, tac_y, tac_w, tac_h],
-            fogged_sources: fogged_sources(presentation, batch, &data.fogged_objects.runs),
+            fogged_sources: fogged_sources(presentation, batch, fogged_with_ground),
             atlases: [
-                presentation
-                    .tile_atlas
-                    .as_ref()
+                atlases
+                    .tile_atlas()
                     .map(|atlas| atlas.zdepth_bind_group.clone()),
                 overlay_atlas.map(|atlas| atlas.texture.bind_group.clone()),
                 overlay_atlas.and_then(|atlas| atlas.zshape_bind_group().cloned()),
-                presentation
-                    .bridge_atlas
-                    .as_ref()
-                    .map(|atlas| atlas.texture.bind_group.clone()),
+                atlases
+                    .bridge_atlas()
+                    .map(|atlas| atlas.texture.for_shadow().bind_group.clone()),
+            ],
+            twin_art: [
+                atlases
+                    .tile_atlas()
+                    .map_or(0, |atlas| atlas.hd_generation()),
+                overlay_atlas
+                    .map_or(0, |atlas| atlas.hd_generation())
+                    .wrapping_add(
+                        atlases
+                            .bridge_atlas()
+                            .map_or(0, |atlas| atlas.hd_generation() << 32),
+                    ),
             ],
             targets: [view.texture().clone(), world_depth.texture().clone()],
         };
         let draws = TerrainDraws {
             cell_bodies: data.cell_body_draws,
-            fogged_runs: &data.fogged_objects.runs,
+            fogged_runs: fogged_with_ground,
         };
-        state
-            .renderer
+        renderer
             .terrain_picture
-            .step(&state.renderer.gpu.device, inputs, draws, ground)
+            .step(renderer.gpu.device(), inputs, draws, ground)
     };
-    let mut pass = match terrain_step {
-        TerrainStep::Restore => {
-            state.renderer.terrain_picture.restore(encoder);
-            begin_main_load_pass(encoder, view, &world_depth)
-        }
-        TerrainStep::Shift(shift) => {
-            // The clear leaves the strips as a full draw would start them.
-            drop(begin_main_pass(encoder, view, &world_depth));
-            state.renderer.terrain_picture.shift(
-                &state.renderer.gpu.queue,
-                encoder,
-                &world_depth,
-                shift,
-            );
-            begin_main_load_pass(encoder, view, &world_depth)
-        }
-        TerrainStep::Draw { .. } => begin_main_pass(encoder, view, &world_depth),
-    };
-    pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
-
-    for [x, y, width, height] in terrain_step.ground_areas([tac_x, tac_y, tac_w, tac_h]) {
-        if width == 0 || height == 0 {
-            continue;
-        }
-        pass.set_scissor_rect(x, y, width, height);
-        // --- Step 1: Terrain tiles (Z-depth pipeline for per-pixel depth
-        // from TMP Z-data), each cell's smudge right after its tile ---
-        draw_tiles_and_smudges(
-            &mut pass,
-            &state.renderer.batch_renderer,
-            pool,
-            &state.match_state.match_presentation,
-            data.smudge_cuts,
-        );
-    }
-    if terrain_step != TerrainStep::Restore {
+    if terrain_step == TerrainStep::Restore {
+        renderer.terrain_picture.restore(encoder);
+    } else {
+        let mut pass = match terrain_step {
+            TerrainStep::Shift(shift) => {
+                // The clear leaves the strips as a full draw would start them.
+                drop(begin_main_pass(encoder, view, &world_depth));
+                renderer
+                    .terrain_draw_renderer
+                    .note_external_passes(encoder, 1);
+                renderer
+                    .terrain_picture
+                    .shift(renderer.gpu.queue(), encoder, &world_depth, shift);
+                renderer
+                    .terrain_draw_renderer
+                    .note_external_passes(encoder, 1);
+                begin_main_load_pass(encoder, view, &world_depth)
+            }
+            TerrainStep::Draw { .. } => begin_main_pass(encoder, view, &world_depth),
+            TerrainStep::Restore => unreachable!(),
+        };
         pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
-        if let TerrainStep::Draw {
-            keep_ground: true, ..
-        } = terrain_step
-        {
-            drop(pass);
-            state
-                .renderer
-                .terrain_picture
-                .keep_ground(&state.renderer.gpu.device, encoder, ground);
-            pass = begin_main_load_pass(encoder, view, &world_depth);
-            pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
+        for [x, y, width, height] in terrain_step.ground_areas([tac_x, tac_y, tac_w, tac_h]) {
+            if width == 0 || height == 0 {
+                continue;
+            }
+            pass.set_scissor_rect(x, y, width, height);
+            // --- Step 1: Terrain tiles (Z-depth pipeline for per-pixel depth
+            // from TMP Z-data), each cell's smudge right after its tile ---
+            draw_tiles_and_smudges(
+                &mut pass,
+                &renderer.batch_renderer,
+                pool,
+                &match_state.match_presentation,
+                data.smudge_cuts,
+                data.smudge_pages,
+            );
         }
-
-        // Native base terrain 0x006D3470 calls FoggedObject::DrawAll
-        // (0x004D1890) after the tiles and smudges and before the cell
-        // content (0x006D3290) and the live Building sweep (0x006D9920).
-        // Snapshots never enter Display layers. They read and write Z, so they
-        // keep their place in the terrain picture: under the cell bodies, the
-        // overlay shadows and the VERA ground marks drawn after it.
-        if !data.fogged_objects.runs.is_empty() {
+        pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
+        let keep_ground = matches!(
+            terrain_step,
+            TerrainStep::Draw {
+                keep_ground: true,
+                ..
+            }
+        );
+        let has_fogged = !fogged_with_ground.is_empty();
+        if keep_ground || has_fogged {
             drop(pass);
-            state
-                .renderer
+            renderer
                 .terrain_draw_renderer
                 .note_external_passes(encoder, 1);
-            merge_passes::draw_native_object_pass(
-                encoder,
-                super::merge_passes::ObjectDrawPhase::Display,
-                view,
-                &world_depth,
-                &mut state.renderer.terrain_draw_renderer,
-                [tac_x, tac_y, tac_w, tac_h],
-                &state.renderer.batch_renderer,
-                pool.get("fogged_objects"),
-                data.fogged_objects,
-                state.match_state.match_presentation.overlay_atlas.as_ref(),
-                state.match_state.match_presentation.unit_atlas.as_ref(),
-                Some(&pose_cache),
-                state.match_state.match_presentation.sprite_atlas.as_ref(),
-                state.match_state.match_presentation.palette_set.as_ref(),
-                state
-                    .match_state
-                    .match_presentation
-                    .building_zshape
-                    .as_ref()
-                    .map_or(
-                        state.renderer.batch_renderer.default_zshape_bind_group(),
-                        |z| &z.bind_group,
-                    ),
-                None,
-                None,
+            if keep_ground {
+                renderer
+                    .terrain_picture
+                    .keep_ground(renderer.gpu.device(), encoder, ground);
+            }
+            // Native base terrain draws fogged objects after tiles/smudges and
+            // before cell content and buildings.
+            if has_fogged {
+                draw_fogged_objects(
+                    encoder,
+                    view,
+                    &world_depth,
+                    &mut renderer.terrain_draw_renderer,
+                    [tac_x, tac_y, tac_w, tac_h],
+                    &renderer.batch_renderer,
+                    pool.get("fogged_objects"),
+                    data.fogged_objects,
+                    match_state.match_presentation.atlases(),
+                    pose_cache,
+                );
+            }
+            // --- Step 2: The cell body sweep (SHP depth read + write) ---
+            if pool.get("cell_body").is_some_and(|(_, count)| count > 0) {
+                {
+                    let mut cell_pass = begin_main_load_pass(encoder, view, &world_depth);
+                    cell_pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
+                    draw_pooled_cell_bodies(
+                        &mut cell_pass,
+                        &renderer.batch_renderer,
+                        pool,
+                        match_state.match_presentation.atlases().overlay_atlas(),
+                        match_state.match_presentation.atlases().bridge_atlas(),
+                        "cell_body",
+                        data.cell_body_draws,
+                    );
+                }
+                renderer
+                    .terrain_draw_renderer
+                    .note_external_passes(encoder, 1);
+            }
+        } else {
+            draw_pooled_cell_bodies(
+                &mut pass,
+                &renderer.batch_renderer,
+                pool,
+                match_state.match_presentation.atlases().overlay_atlas(),
+                match_state.match_presentation.atlases().bridge_atlas(),
+                "cell_body",
+                data.cell_body_draws,
             );
-            pass = begin_main_load_pass(encoder, view, &world_depth);
-            pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
+            drop(pass);
+            renderer
+                .terrain_draw_renderer
+                .note_external_passes(encoder, 1);
         }
+        if let TerrainStep::Draw {
+            keep_whole: true, ..
+        } = terrain_step
+        {
+            renderer
+                .terrain_picture
+                .keep(renderer.gpu.device(), encoder);
+        }
+    }
 
-        // --- Step 2: The cell body sweep (SHP depth read + write) ---
-        // High bridges, walls and ordinary overlays are 0x4E00 CC_Draw_Shape
-        // draws at 0x0047F6A0, reached through one 0x006D6D10 sweep. They are not
-        // the TMP tile path at 0x00480350. Their class gradient, stored frame
-        // rectangle and height adjustment keep them above the ground and let them
-        // occlude later buildings/units. The native cell-content layer runs this
-        // whole sweep before its overlay shadow sweep, below.
-        draw_pooled_cell_bodies(
-            &mut pass,
-            &state.renderer.batch_renderer,
-            pool,
-            state.match_state.match_presentation.overlay_atlas.as_ref(),
-            state.match_state.match_presentation.bridge_atlas.as_ref(),
-            "cell_body",
-            data.cell_body_draws,
+    // Sample the finished terrain before drawing any remembered buildings
+    // or command marks. The radar edge must stay underneath both.
+    if renderer.radar_coverage.has_ground_sheet() {
+        renderer.radar_coverage.draw_sheet(
+            renderer.gpu.device(),
+            encoder,
+            view,
+            &world_depth,
+            [tac_x, tac_y, tac_w, tac_h],
+        );
+        renderer
+            .terrain_draw_renderer
+            .note_external_passes(encoder, 1);
+        draw_fogged_objects(
+            encoder,
+            view,
+            &world_depth,
+            &mut renderer.terrain_draw_renderer,
+            [tac_x, tac_y, tac_w, tac_h],
+            &renderer.batch_renderer,
+            pool.get("fogged_objects"),
+            data.fogged_objects,
+            match_state.match_presentation.atlases(),
+            pose_cache,
         );
     }
-    if let TerrainStep::Draw {
-        keep_whole: true, ..
-    } = terrain_step
-    {
-        drop(pass);
-        state
-            .renderer
-            .terrain_picture
-            .keep(&state.renderer.gpu.device, encoder);
-        pass = begin_main_load_pass(encoder, view, &world_depth);
-        pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
-    }
 
-    let bracket_tex = state
-        .match_state
+    let bracket_tex = match_state
         .match_presentation
-        .selection_overlay
-        .as_ref()
+        .atlases()
+        .selection_overlay()
         .map(|o| o.white_texture());
     // VERA ground marks (the formation line's dots, the ferry's pick-up and
     // drop circles) lie on the ground. They follow the kept terrain picture,
     // so are never stored in it, and precede the building bases and every
     // object, which cover them. Remembered buildings are in that picture, so
     // the marks cover them. Surface stores: no Z read or write.
-    draw_pooled_surface_lines(
-        &mut pass,
-        &state.renderer.batch_renderer,
-        pool,
-        bracket_tex,
-        "ground_marks",
-    );
-    draw_pooled_surface_strokes(
-        &mut pass,
-        &state.renderer.batch_renderer,
-        pool,
-        "ground_strokes",
-    );
-
-    // Cell::DrawOverlay_Shadow0047F510 uses native destination halving and
-    // read/write Z after all overlay bodies. End the ordinary pass before the
-    // shared renderer snapshots the same live color/depth attachments. Its
-    // signed comparison must precede the low16 Z store; hardware Less alone
-    // cannot implement negative native candidates. Original caller/shape
-    // vectors: tools/spatial_oracle/bridge_shadow_render.md.
-    if !data.bridge_shadows.is_empty() {
-        drop(pass);
-        state
-            .renderer
+    let has_ground_marks =
+        bracket_tex.is_some() && pool.get("ground_marks").is_some_and(|(_, count)| count > 0);
+    let has_ground_strokes = pool.get("ground_strokes").is_some_and(|(_, count)| count > 0);
+    if has_ground_marks || has_ground_strokes {
+        {
+            let mut pass = begin_main_load_pass(encoder, view, &world_depth);
+            pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
+            if has_ground_marks {
+                draw_pooled_surface_lines(
+                    &mut pass,
+                    &renderer.batch_renderer,
+                    pool,
+                    bracket_tex,
+                    "ground_marks",
+                );
+            }
+            if has_ground_strokes {
+                draw_pooled_surface_strokes(&mut pass, &renderer.batch_renderer, pool, "ground_strokes");
+            }
+        }
+        renderer
             .terrain_draw_renderer
             .note_external_passes(encoder, 1);
+    }
+
+    // Overlay shadows use native destination halving and read/write Z after
+    // all overlay bodies.
+    if !data.bridge_shadows.is_empty() {
         draw_bridge_shadows(
             encoder,
             view,
             &world_depth,
-            &mut state.renderer.terrain_draw_renderer,
+            &mut renderer.terrain_draw_renderer,
             [tac_x, tac_y, tac_w, tac_h],
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool.get("overlay_bridge_body_shadow"),
             data.bridge_shadows,
-            state
-                .match_state
+            match_state
                 .match_presentation
-                .bridge_atlas
-                .as_ref()
-                .map(|atlas| &atlas.texture),
+                .atlases()
+                .bridge_atlas()
+                .map(|atlas| atlas.texture.for_shadow()),
         );
-        pass = begin_main_load_pass(encoder, view, &world_depth);
-        pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
     }
 
-    // (Smudges are drawn back at step 1.5, inside the terrain layer, matching
-    // the native per-cell tile-then-smudge dispatch. Instance construction now
-    // projects the footprint origin with its resolved cell level, so hilltop
-    // composites share the terrain tile's elevation. Their depth value is
-    // irrelevant either
-    // way — this pass neither reads nor writes the depth buffer.)
-
-    // CellClass::DrawTileShadow4802A0 -> IsometricTileTypeClass547230 is
-    // separate from overlay shadows: tile+2E1 starts false at544880 and is
-    // enabled only by TileSet ShadowCaster && ShadowTiles!=0 (5464A6/546AF8).
-    // All six stock MD theater INIs leave it disabled. Its literal resource is
-    // C_SHADOW.SHP (545214..54524D), never RAILBRDG. Do not synthesize a bridge
-    // railing pass from its tables. Retail gate/resource regression:
-    // map::theater::theater_tests::active_retail_tile_shadow_route_is_dormant.
-
-    // Native6D3AC0 -> Ground6D97D0 draws static trees backward, after the
-    // cell content6D3290 and before the tile shadows6D3040 (dormant on
-    // retail, above) and the building bases.
-    // Native6D9920 ->43CEA0/43D290 draws Ground's building bases into the
-    // background before rally6D4648. These ranges draw only here; Display's
-    // building branch6D916C requests the dynamic turret43DA80 instead. Anim
-    // slots and voxel turrets keep their independent later Display positions.
+    // Static trees and building bases draw into the background before the
+    // first rally pass and Display object sweep.
     for (phase, runs) in [
         (
             merge_passes::ObjectDrawPhase::StaticTree,
@@ -663,138 +801,111 @@ pub(super) fn dispatch_draw_passes(
         if runs.is_empty() {
             continue;
         }
-        drop(pass);
-        state
-            .renderer
-            .terrain_draw_renderer
-            .note_external_passes(encoder, 1);
         merge_passes::draw_native_object_pass(
             encoder,
             phase,
             view,
             &world_depth,
-            &mut state.renderer.terrain_draw_renderer,
+            &mut renderer.terrain_draw_renderer,
             [tac_x, tac_y, tac_w, tac_h],
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool.get_page("object_layer", 2),
             &data.object_layers[2],
-            state.match_state.match_presentation.overlay_atlas.as_ref(),
-            state.match_state.match_presentation.unit_atlas.as_ref(),
-            Some(&pose_cache),
-            state.match_state.match_presentation.sprite_atlas.as_ref(),
-            state.match_state.match_presentation.palette_set.as_ref(),
-            state
-                .match_state
+            match_state.match_presentation.atlases().overlay_atlas(),
+            match_state.match_presentation.atlases().unit_atlas(),
+            Some(pose_cache),
+            match_state.match_presentation.atlases().sprite_atlas(),
+            match_state.match_presentation.atlases().palette_set(),
+            match_state
                 .match_presentation
-                .building_zshape
-                .as_ref()
-                .map_or(
-                    state.renderer.batch_renderer.default_zshape_bind_group(),
-                    |z| &z.bind_group,
-                ),
+                .atlases()
+                .building_zshape()
+                .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
+                    &z.bind_group
+                }),
             None,
             None,
         );
-        pass = begin_main_load_pass(encoder, view, &world_depth);
-        pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
     }
 
-    // Original6D4648 draws the first rally pass BEFORE the object loop at
-    // 6D465F. Building bases have already primed Z; mobile bodies and Anim
-    // slots can cover the line. The second pass follows effects and BandBox.
-    // Both rally leaves bypass Z.
-    draw_pooled_surface_strokes(
-        &mut pass,
-        &state.renderer.batch_renderer,
-        pool,
-        "factory_rally_first",
-    );
-    // Original6D4656 IonBlast DrawAll moves terrain pixels after the first
-    // rally pass and before the object loop at 6D465F (render::terrain_draw).
-    // Native draws the placement cells (6D5030) at 0x006D4651, before it, and
-    // again at 0x006D46D8 after the objects; VERA draws only the second, which
-    // covers the first, so a ripple does not shift them.
-    if state.renderer.terrain_draw_renderer.has_ion_blasts() {
-        drop(pass);
-        state
-            .renderer
+    // First rally pass before the Display object loop.
+    if pool
+        .get("factory_rally_first")
+        .is_some_and(|(_, count)| count > 0)
+    {
+        {
+            let mut pass = begin_main_load_pass(encoder, view, &world_depth);
+            pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
+            draw_pooled_surface_strokes(
+                &mut pass,
+                &renderer.batch_renderer,
+                pool,
+                "factory_rally_first",
+            );
+        }
+        renderer
             .terrain_draw_renderer
             .note_external_passes(encoder, 1);
-        state
-            .renderer
+    }
+    // IonBlast ripples terrain pixels after the first rally pass and before
+    // the Display object loop.
+    if renderer.terrain_draw_renderer.has_ion_blasts() {
+        renderer
             .terrain_draw_renderer
             .draw_ion_blasts(encoder, view);
-        pass = begin_main_load_pass(encoder, view, &world_depth);
-        pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
     }
 
-    // Bridge units share the native Ground parent pass below. Their body
-    // split changes per-pixel Z, never their position among buildings.
-
-    // --- Step 5: Retained Display layers0..3 ---
-    // Ground keeps the simulation's partial signed-key sort; other layers
-    // retain submission order. Texture bindings never reorder parent slots.
-    drop(pass);
-    state
-        .renderer
-        .terrain_draw_renderer
-        .note_external_passes(encoder, 1);
+    // --- Step 5: Retained Display layers 0..3 ---
     for layer in 0..=3 {
         merge_passes::draw_native_object_pass(
             encoder,
             super::merge_passes::ObjectDrawPhase::Display,
             view,
             &world_depth,
-            &mut state.renderer.terrain_draw_renderer,
+            &mut renderer.terrain_draw_renderer,
             [tac_x, tac_y, tac_w, tac_h],
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool.get_page("object_layer", layer),
             &data.object_layers[layer],
-            state.match_state.match_presentation.overlay_atlas.as_ref(),
-            state.match_state.match_presentation.unit_atlas.as_ref(),
-            Some(&pose_cache),
-            state.match_state.match_presentation.sprite_atlas.as_ref(),
-            state.match_state.match_presentation.palette_set.as_ref(),
-            state
-                .match_state
+            match_state.match_presentation.atlases().overlay_atlas(),
+            match_state.match_presentation.atlases().unit_atlas(),
+            Some(pose_cache),
+            match_state.match_presentation.atlases().sprite_atlas(),
+            match_state.match_presentation.atlases().palette_set(),
+            match_state
                 .match_presentation
-                .building_zshape
-                .as_ref()
-                .map_or(
-                    state.renderer.batch_renderer.default_zshape_bind_group(),
-                    |z| &z.bind_group,
-                ),
-            state
-                .match_state
+                .atlases()
+                .building_zshape()
+                .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
+                    &z.bind_group
+                }),
+            match_state
                 .match_presentation
-                .selection_overlay
-                .as_ref()
+                .atlases()
+                .selection_overlay()
                 .zip(
                     pool.get_page("object_extras", layer)
                         .map(|(buffer, _)| buffer),
                 )
-                .map(|(overlay, buffer)| (overlay, buffer, Some(state.renderer.bit_font.atlas()))),
-            Some(&state.renderer.combat_light_renderer),
+                .map(|(overlay, buffer)| (overlay, buffer, Some(renderer.bit_font.atlas()))),
+            Some(&mut renderer.combat_light_renderer),
         );
-        if layer == 2 && state.renderer.world_zoom_pass.is_none() {
+        if layer == 2 {
             // Tactical6D9427 admits this BuildingClass::Array sweep only
             // after Ground2, before Air3/Top4 and the late Extras sweep.
+            // The backing and glyphs share the label camera at every zoom.
             super::object_extras::draw_building_status_text(
                 encoder,
                 view,
                 &world_depth,
-                &mut state.renderer.terrain_draw_renderer,
+                &mut renderer.terrain_draw_renderer,
                 [tac_x, tac_y, tac_w, tac_h],
-                &state.renderer.batch_renderer,
-                state
-                    .match_state
-                    .match_presentation
-                    .selection_overlay
-                    .as_ref(),
+                &renderer.batch_renderer,
+                match_state.match_presentation.atlases().selection_overlay(),
                 pool.get("building_status_text").map(|(buffer, _)| buffer),
-                Some(state.renderer.bit_font.atlas()),
+                Some(renderer.bit_font.atlas()),
                 &data.building_status_text.runs,
-                state.renderer.batch_renderer.surface_camera_bind_group(),
+                renderer.batch_renderer.surface_camera_bind_group(),
             );
         }
     }
@@ -810,36 +921,33 @@ pub(super) fn dispatch_draw_passes(
         super::merge_passes::ObjectDrawPhase::Display,
         view,
         &world_depth,
-        &mut state.renderer.terrain_draw_renderer,
+        &mut renderer.terrain_draw_renderer,
         [tac_x, tac_y, tac_w, tac_h],
-        &state.renderer.batch_renderer,
+        &renderer.batch_renderer,
         pool.get_page("object_layer", layer),
         &data.object_layers[layer],
-        state.match_state.match_presentation.overlay_atlas.as_ref(),
-        state.match_state.match_presentation.unit_atlas.as_ref(),
-        Some(&pose_cache),
-        state.match_state.match_presentation.sprite_atlas.as_ref(),
-        state.match_state.match_presentation.palette_set.as_ref(),
-        state
-            .match_state
+        match_state.match_presentation.atlases().overlay_atlas(),
+        match_state.match_presentation.atlases().unit_atlas(),
+        Some(pose_cache),
+        match_state.match_presentation.atlases().sprite_atlas(),
+        match_state.match_presentation.atlases().palette_set(),
+        match_state
             .match_presentation
-            .building_zshape
-            .as_ref()
-            .map_or(
-                state.renderer.batch_renderer.default_zshape_bind_group(),
-                |z| &z.bind_group,
-            ),
-        state
-            .match_state
+            .atlases()
+            .building_zshape()
+            .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
+                &z.bind_group
+            }),
+        match_state
             .match_presentation
-            .selection_overlay
-            .as_ref()
+            .atlases()
+            .selection_overlay()
             .zip(
                 pool.get_page("object_extras", layer)
                     .map(|(buffer, _)| buffer),
             )
-            .map(|(overlay, buffer)| (overlay, buffer, Some(state.renderer.bit_font.atlas()))),
-        Some(&state.renderer.combat_light_renderer),
+            .map(|(overlay, buffer)| (overlay, buffer, Some(renderer.bit_font.atlas()))),
+        Some(&mut renderer.combat_light_renderer),
     );
 
     // --- Step 8: Debug overlays ---
@@ -858,35 +966,33 @@ pub(super) fn dispatch_draw_passes(
         let mut pass = begin_main_load_pass(encoder, view, &world_depth);
         pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
         // Use filled-diamond texture so cells appear as isometric diamonds, not rectangles.
-        let debug_diamond_tex = state
-            .match_state
+        let debug_diamond_tex = match_state
             .match_presentation
-            .selection_overlay
-            .as_ref()
+            .atlases()
+            .selection_overlay()
             .map(|o| o.diamond_filled_texture());
         draw_pooled_no_depth(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
             debug_diamond_tex,
             "debug_pathgrid",
         );
-        let grid_tex = state
-            .match_state
+        let grid_tex = match_state
             .match_presentation
-            .selection_overlay
-            .as_ref()
+            .atlases()
+            .selection_overlay()
             .map(|o| o.diamond_outline_texture());
         draw_pooled_no_depth(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
             grid_tex,
             "debug_cell_grid",
         );
         draw_pooled_no_depth(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
             debug_diamond_tex,
             "debug_path",
@@ -895,36 +1001,35 @@ pub(super) fn dispatch_draw_passes(
         // one-pixel-wide line the iso diamond's transparent corners leave a dotted
         // trail. Nodes mark cells, so the diamond stays right for them. The step
         // indices are GAME.FNT glyphs — a third texture, hence a third batch.
-        let white_tex = state
-            .match_state
+        let white_tex = match_state
             .match_presentation
-            .selection_overlay
-            .as_ref()
+            .atlases()
+            .selection_overlay()
             .map(|o| o.white_texture());
         draw_pooled_no_depth(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
             white_tex,
             "debug_foot_stroke",
         );
         draw_pooled_no_depth(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
             debug_diamond_tex,
             "debug_foot_nodes",
         );
         draw_pooled_no_depth(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
-            Some(state.renderer.bit_font.atlas()),
+            Some(renderer.bit_font.atlas()),
             "debug_foot_text",
         );
         draw_pooled_no_depth(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
             debug_diamond_tex,
             "debug_heightmap",
@@ -946,17 +1051,13 @@ pub(super) fn dispatch_draw_passes(
             encoder,
             view,
             &world_depth,
-            &mut state.renderer.terrain_draw_renderer,
+            &mut renderer.terrain_draw_renderer,
             [tac_x, tac_y, tac_w, tac_h],
-            &state.renderer.batch_renderer,
-            state
-                .match_state
-                .match_presentation
-                .selection_overlay
-                .as_ref(),
+            &renderer.batch_renderer,
+            match_state.match_presentation.atlases().selection_overlay(),
             pool.get_page("object_extras", layer)
                 .map(|(buffer, _)| buffer),
-            Some(state.renderer.bit_font.atlas()),
+            Some(renderer.bit_font.atlas()),
             objects,
         );
     }
@@ -964,13 +1065,12 @@ pub(super) fn dispatch_draw_passes(
     // rally pass. Preserve this overlap, including the rally's black shadow.
     // The lights edit in persistent-vector order, many to a pass.
     let records: Vec<_> = data.persistent_lights.clone().collect();
-    let passes = state.renderer.combat_light_renderer.draw_records(
+    let passes = renderer.combat_light_renderer.draw_records(
         encoder,
         [tac_x, tac_y, tac_w, tac_h],
         &records,
     );
-    state
-        .renderer
+    renderer
         .terrain_draw_renderer
         .note_external_passes(encoder, passes);
 
@@ -978,8 +1078,7 @@ pub(super) fn dispatch_draw_passes(
     // radial indicators6D467F edit the destination and
     // samples the same native Z authority as bridge/object rendering. End the
     // attachment pass while the ordered RGB565 stores execute, then load it.
-    state
-        .renderer
+    renderer
         .terrain_draw_renderer
         .draw_surface_lines(encoder, view, &[data.surface_effects]);
     let mut pass = begin_main_load_pass(encoder, view, &world_depth);
@@ -988,24 +1087,42 @@ pub(super) fn dispatch_draw_passes(
     // Ares Tactical_Draw_FlyingStrings hooks 6D4684, right after the radial
     // indicators 6D467F and before BeaconManager 6D46B6, and draws the copied
     // signed credit labels (->10064430) with the shared GAME.FNT passthrough.
-    if state.rules().is_some_and(|rules| rules.ares()) {
-        draw_pooled_ui_passthrough(
+    if crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules())
+        .is_some_and(|rules| rules.ares())
+    {
+        draw_pooled_passthrough(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
+            renderer.batch_renderer.surface_camera_bind_group(),
             pool,
-            Some(state.renderer.bit_font.atlas()),
+            Some(renderer.bit_font.atlas()),
             "bounty_text",
         );
     }
 
+    if let Some((buffer, count)) = pool.get("ice_charge_clocks")
+        && count > 0
+        && let Some(strip) = match_state
+            .match_presentation
+            .atlases()
+            .selection_overlay()
+            .and_then(|overlay| overlay.bomb_clock())
+    {
+        renderer.batch_renderer.draw_with_buffer_passthrough(
+            &mut pass,
+            strip.texture(),
+            buffer,
+            count,
+        );
+    }
     // BeaconManager Draw 430AC0 (6D46B6) precedes BandBox. Its flags 600
     // bypass A and Z; each House row has its own Convert strip.
-    if let Some(art) = state.match_state.match_presentation.beacon_art.as_ref() {
+    if let Some(art) = match_state.match_presentation.atlases().beacon_art() {
         for house in 0..art.house_count() {
             if let (Some(strip), Some((buffer, count))) =
                 (art.tactical_strip(house), pool.get_page("beacons", house))
             {
-                state.renderer.batch_renderer.draw_with_buffer_passthrough(
+                renderer.batch_renderer.draw_with_buffer_passthrough(
                     &mut pass,
                     strip.texture(),
                     buffer,
@@ -1016,47 +1133,49 @@ pub(super) fn dispatch_draw_passes(
     }
     // BeaconClass::Draw 430250's label boxes (`beacon_labels`): black fill,
     // House-colour outline, then GAME.FNT text.
-    let beacon_label_solid = state
-        .match_state
+    let beacon_label_solid = match_state
         .match_presentation
-        .selection_overlay
-        .as_ref()
+        .atlases()
+        .selection_overlay()
         .map(|overlay| overlay.white_texture());
+    let teammate_arrow = match_state
+        .match_presentation
+        .atlases()
+        .software_cursor()
+        .and_then(crate::app::presentation::teammate_cursor_marks::arrow)
+        .map(|(frame, _)| &frame.texture);
     for (texture, key) in [
         (beacon_label_solid, "beacon_label_fill"),
         (beacon_label_solid, "beacon_label_outline"),
-        (Some(state.renderer.bit_font.atlas()), "beacon_label_text"),
+        (Some(renderer.bit_font.atlas()), "beacon_label_text"),
+        // VERA's teammate cursors (`teammate_cursor_marks`).
+        (teammate_arrow, "teammate_cursor_arrows"),
+        (beacon_label_solid, "teammate_cursor_fill"),
+        (beacon_label_solid, "teammate_cursor_border"),
+        (Some(renderer.bit_font.atlas()), "teammate_cursor_names"),
     ] {
-        draw_pooled_ui_passthrough(
+        draw_pooled_passthrough(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
+            renderer.batch_renderer.surface_camera_bind_group(),
             pool,
             texture,
             key,
         );
     }
-    // BandBox6DA180 is between the two rally passes (native6D46BD).
-    // Wheel zoom defers its screen-pixel border until after resampling;
-    // native scale retains the original ordering between the rally passes.
-    let drag_tex = state
-        .match_state
+    // BandBox6DA180 is between the two rally passes (native6D46BD), in
+    // frame pixels through the UI camera at every zoom
+    // (`docs/en/zoom-one-pass.md`).
+    let drag_tex = match_state
         .match_presentation
-        .selection_overlay
-        .as_ref()
+        .atlases()
+        .selection_overlay()
         .map(|o| o.drag_texture());
-    if state.renderer.world_zoom_pass.is_none() {
-        draw_pooled_ui_passthrough(
-            &mut pass,
-            &state.renderer.batch_renderer,
-            pool,
-            drag_tex,
-            "drag",
-        );
-    }
+    draw_pooled_ui_passthrough(&mut pass, &renderer.batch_renderer, pool, drag_tex, "drag");
     // Tactical6D46CF redraws rally pixels whose ABuffer sample is zero.
     draw_pooled_surface_strokes(
         &mut pass,
-        &state.renderer.batch_renderer,
+        &renderer.batch_renderer,
         pool,
         "factory_rally_second",
     );
@@ -1067,15 +1186,38 @@ pub(super) fn dispatch_draw_passes(
     // world camera, neither A nor Z reads/writes. The shared neutral-A surface
     // binding and passthrough pipeline implement that material directly.
     if let (Some(shape), Some((buffer, count))) = (
-        state
-            .match_state
+        match_state
             .match_presentation
-            .selection_overlay
-            .as_ref()
+            .atlases()
+            .selection_overlay()
             .and_then(|overlay| overlay.placement_shape()),
         pool.get("placement"),
     ) {
-        state.renderer.batch_renderer.draw_with_buffer_passthrough(
+        renderer.batch_renderer.draw_with_buffer_passthrough(
+            &mut pass,
+            shape.texture(),
+            buffer,
+            count,
+        );
+    }
+    // Kratos `BuildingRange` (`TacticalClass_Draw_Placement_Recheck 0x6D5116`)
+    // runs after stock PLACE cells and before the Phobos ghost (`0x6D528A`).
+    draw_pooled_surface_strokes(
+        &mut pass,
+        &renderer.batch_renderer,
+        pool,
+        "building_range_lines",
+    );
+    if let Some(name) = data.building_range_shape
+        && let Some((buffer, count)) = pool.get("building_range_shapes")
+        && count > 0
+        && let Some(shape) = match_state
+            .match_presentation
+            .atlases()
+            .selection_overlay()
+            .and_then(|overlay| overlay.building_range_shape(name))
+    {
+        renderer.batch_renderer.draw_with_buffer_passthrough(
             &mut pass,
             shape.texture(),
             buffer,
@@ -1085,16 +1227,13 @@ pub(super) fn dispatch_draw_passes(
     // Phobos placement preview artwork (`0x6D528A`), after the PLACE cells.
     // The texture lives behind the cache's RefCell borrow, so end this pass
     // before releasing the guard and recreate it for the following stages.
-    #[cfg(feature = "phobos")]
     if let Some((buffer, count)) = pool.get("placement_ghost")
         && count > 0
     {
         {
-            let art = state
-                .match_state
+            let art = match_state
                 .match_presentation
-                .placement_preview_art
-                .borrow();
+                .placement_preview_art();
             if let Some(texture) = art.current_texture() {
                 drop(pass);
                 draw_placement_ghost_pass(
@@ -1102,7 +1241,7 @@ pub(super) fn dispatch_draw_passes(
                     view,
                     &world_depth,
                     [tac_x, tac_y, tac_w, tac_h],
-                    &state.renderer.batch_renderer,
+                    &renderer.batch_renderer,
                     texture,
                     buffer,
                     count,
@@ -1117,21 +1256,14 @@ pub(super) fn dispatch_draw_passes(
     // The selected Techno's vt+438 (Foot4DC060) runs
     // AFTER rally pass1 at6D46CF. Its solid surface stores do not read/write Z.
     // See tools/procedural_drawing_oracle/rally-caller.instructions.json.
-    draw_pooled_surface_strokes(
-        &mut pass,
-        &state.renderer.batch_renderer,
-        pool,
-        "target_lines",
-    );
+    draw_pooled_surface_strokes(&mut pass, &renderer.batch_renderer, pool, "target_lines");
     //6D4750..6D48F1: when Airstrike beams exist, the same ordered surface
     // batch contains action rectangles and the beams between object visits.
     if !data.tactical_lines.is_empty() {
         drop(pass);
-        state.renderer.terrain_draw_renderer.draw_surface_lines(
-            encoder,
-            view,
-            &[data.tactical_lines],
-        );
+        renderer
+            .terrain_draw_renderer
+            .draw_surface_lines(encoder, view, &[data.tactical_lines]);
         pass = begin_main_load_pass(encoder, view, &world_depth);
         pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
     }
@@ -1142,14 +1274,10 @@ pub(super) fn dispatch_draw_passes(
     // The passthrough pipeline bypasses depth; an empty buffer when
     // `[Options] DetailLevel=0` short-circuits at count == 0.
     if let (Some(overlay), Some((buf, count))) = (
-        state
-            .match_state
-            .match_presentation
-            .selection_overlay
-            .as_ref(),
+        match_state.match_presentation.atlases().selection_overlay(),
         pool.get("cell_sparkles"),
     ) {
-        state.renderer.batch_renderer.draw_with_buffer_passthrough(
+        renderer.batch_renderer.draw_with_buffer_passthrough(
             &mut pass,
             overlay.white_texture(),
             buf,
@@ -1157,62 +1285,24 @@ pub(super) fn dispatch_draw_passes(
         );
     }
 
-    // Resolve wheel zoom once, after every world/depth/destination operation.
-    // Timers, sidebar, messages and cursor then draw in frame pixels.
-    drop(pass);
-    let (tac_x, tac_y, tac_w, tac_h) = crate::app::input::camera::tactical_viewport_px(state);
-    let view = if let Some(zoom) = state.renderer.world_zoom_pass.as_ref() {
-        composite_world_with_drag_rect(
-            &state.renderer.gpu.device,
-            encoder,
-            state.renderer.combat_light_renderer.composition_texture(),
-            zoom,
-            [tac_x, tac_y, tac_w, tac_h],
-            &state.renderer.batch_renderer,
-            pool,
-            drag_tex,
-        );
-        zoom.color_view()
-    } else {
-        view
-    };
-    let frame_depth = state
-        .renderer
-        .world_zoom_pass
-        .as_ref()
-        .map_or(&state.renderer.depth_view, |zoom| zoom.frame_depth_view());
-    if state.renderer.world_zoom_pass.is_some() {
-        // Zoomed labels keep GAME.FNT and their backing in frame pixels.
-        // Their producer projects the building anchor, then measures/clips
-        // the text at native font size. Native zoom retains the Ground2 pass.
-        super::object_extras::draw_building_status_text(
-            encoder,
-            view,
-            frame_depth,
-            &mut state.renderer.terrain_draw_renderer,
-            [tac_x, tac_y, tac_w, tac_h],
-            &state.renderer.batch_renderer,
-            state
-                .match_state
-                .match_presentation
-                .selection_overlay
-                .as_ref(),
-            pool.get("building_status_text").map(|(buffer, _)| buffer),
-            Some(state.renderer.bit_font.atlas()),
-            &data.building_status_text.runs,
-            state.renderer.batch_renderer.ui_camera_bind_group(),
-        );
+    renderer.radar_coverage.draw_air_beams(&mut pass);
+    // Contacts lie above terrain effects, but the deferred health strips,
+    // map border and screen controls remain on top of them.
+    if renderer.radar_coverage.has_contacts() {
+        renderer.radar_coverage.draw_contacts(&mut pass);
     }
+    drop(pass);
+    let frame_depth = renderer.depth_target.view();
     let health_cameras = data
         .object_layers
         .iter()
         .any(|layer| !layer.frame_health.is_empty())
         .then(|| {
-            state.renderer.batch_renderer.create_frame_world_cameras(
-                &state.renderer.gpu.device,
-                state.match_state.input.zoom_level,
-                (!state.match_state.sandbox_full_visibility)
-                    .then_some(state.match_state.match_presentation.shroud_buffer.as_ref())
+            renderer.batch_renderer.create_frame_world_cameras(
+                renderer.gpu.device(),
+                renderer.batch_renderer.camera_uniform().zoom,
+                (!match_state.sandbox_full_visibility())
+                    .then_some(match_state.match_presentation.atlases().shroud_buffer())
                     .flatten(),
             )
         });
@@ -1222,12 +1312,8 @@ pub(super) fn dispatch_draw_passes(
         for (layer, objects) in data.object_layers.iter().enumerate() {
             super::object_extras::draw_frame_health(
                 &mut pass,
-                &state.renderer.batch_renderer,
-                state
-                    .match_state
-                    .match_presentation
-                    .selection_overlay
-                    .as_ref(),
+                &renderer.batch_renderer,
+                match_state.match_presentation.atlases().selection_overlay(),
                 pool.get_page("object_extras", layer)
                     .map(|(buffer, _)| buffer),
                 objects,
@@ -1235,33 +1321,93 @@ pub(super) fn dispatch_draw_passes(
             );
         }
     }
+    // Mask off-map scenery and effects after every world layer, including
+    // health strips. Timers, controls and other screen UI remain visible.
+    if let (Some(overlay), Some((buffer, count))) = (
+        match_state.match_presentation.atlases().selection_overlay(),
+        pool.get("map_border"),
+    ) {
+        renderer.batch_renderer.draw_with_buffer_passthrough(
+            &mut pass,
+            overlay.white_texture(),
+            buffer,
+            count,
+        );
+    }
     // A zoomed match draws the battlefield's screen-fixed text, with its
     // boxes, at the window's pixels after the zoom (`window_ui`); their
     // layers are left out of the frame.
-    let text_in_frame = crate::app::presentation::window_ui::battlefield_raster(state).is_none();
+    let text_in_frame = crate::app::presentation::window_ui::battlefield_raster(
+        renderer,
+        screen,
+        match_state.as_view(),
+    )
+    .is_none();
     // --- Step 10.6: timer lines ---
     // TacticalClass::Draw's Scenario, Super and blackout timers
     // (`0x006D4941..0x006D4B25`) follow the sparkles: black boxes, then text,
-    // screen-fixed but clipped to the tactical view.
+    // screen-fixed but clipped to the tactical view. Ares' bottom-left lines
+    // (hook `0x006D4B25`) follow them in the same lanes.
     if text_in_frame {
         draw_pooled_ui_passthrough(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
-            state
-                .match_state
+            match_state
                 .match_presentation
-                .selection_overlay
-                .as_ref()
+                .atlases()
+                .selection_overlay()
                 .map(|o| o.white_texture()),
             "super_timer_fill",
         );
         draw_pooled_ui_passthrough(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
-            Some(state.renderer.bit_font.atlas()),
+            Some(renderer.bit_font.atlas()),
             "super_timer_text",
+        );
+    }
+
+    // VERA: the mod's and the map's status templates over the battlefield
+    // (`ui_modules::field`), after its objects and timers, clipped to the
+    // view and zoomed with it.
+    if match_state.ui_modules.is_some() {
+        let white = match_state
+            .match_presentation
+            .atlases()
+            .selection_overlay()
+            .map(|o| o.white_texture());
+        let pictures = match_state
+            .ui_modules
+            .as_ref()
+            .and_then(|ui| ui.picture_texture());
+        let field_camera = renderer.batch_renderer.surface_camera_bind_group();
+        for (texture, key) in [(white, "module_field_fill"), (pictures, "module_field_art")] {
+            draw_pooled_passthrough(
+                &mut pass,
+                &renderer.batch_renderer,
+                field_camera,
+                pool,
+                texture,
+                key,
+            );
+        }
+        // The picture files, each run from its sheet.
+        draw_module_field_sheets(
+            &mut pass,
+            renderer,
+            match_state.ui_modules.as_ref(),
+            pool,
+            data.module_field_sheets,
+        );
+        draw_pooled_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            field_camera,
+            pool,
+            Some(renderer.bit_font.atlas()),
+            "module_field_text",
         );
     }
 
@@ -1273,17 +1419,21 @@ pub(super) fn dispatch_draw_passes(
     // picture at the right coordinates.
     draw_pooled_ui(
         &mut pass,
-        &state.renderer.batch_renderer,
+        &renderer.batch_renderer,
         pool,
-        crate::app::presentation::outcome_banner::texture(state),
+        crate::app::presentation::outcome_banner::texture(
+            &renderer.outcome_banner_art,
+            match_state.as_view(),
+            settings,
+        ),
         "outcome_shape",
     );
     if text_in_frame {
         draw_pooled_ui(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
-            Some(state.renderer.bit_font.atlas()),
+            Some(renderer.bit_font.atlas()),
             "outcome_text",
         );
     }
@@ -1292,30 +1442,102 @@ pub(super) fn dispatch_draw_passes(
     // draw: screen-fixed, clipped to the view, and zoomed with the frame.
     draw_pooled_ui_passthrough(
         &mut pass,
-        &state.renderer.batch_renderer,
+        &renderer.batch_renderer,
         pool,
-        crate::app::presentation::sidebar_render::current_sidebar_chrome(state)
-            .map(|atlas| &atlas.texture),
+        crate::app::presentation::sidebar_render::current_sidebar_chrome(
+            match_state.as_view(),
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+        )
+        .map(|atlas| &atlas.texture),
         "layout_field_art",
     );
 
     // Original4F4480's53BAE0 gate skips tactical redraw during ChronoScreen,
     // but sidebar/UI still follow. Surface stores therefore precede chrome.
     drop(pass);
-    let bar_under = state.sidebar_frame().places().bar == Some(crate::ui::sidebar::Edge::Bottom);
-    state
-        .match_state
+    let bar_under = crate::app::presentation::sidebar_surface::sidebar_frame(
+        platform,
+        settings,
+        renderer,
+        screen,
+        match_state.match_presentation.sidebar_layout_spec(),
+    )
+    .places()
+    .bar == Some(crate::ui::sidebar::Edge::Bottom);
+    // The warp turns the battlefield's rows at the composition's pixels; the
+    // bar's rows under it are the frame's 32, scaled.
+    match_state
         .match_presentation
-        .chrono_screen
+        .effects_mut()
+        .chrono_screen_mut()
         .draw_tactical(
-            &state.renderer.gpu,
-            encoder,
-            state.renderer.game_frame_texture(),
-            [tac_x, tac_y, tac_w, tac_h],
-            bar_under,
-        );
-    let page_draw = crate::app::frontend::skirmish_shell_render::in_match_page_draw(state);
+        &renderer.gpu,
+        encoder,
+        renderer.game_frame_texture(),
+        [tac_x, tac_y, tac_w, tac_h],
+        bar_under.then(|| {
+            (crate::ui::sidebar::BOTTOM_STRIP_HEIGHT_PX as f32
+                * renderer.frame_scale(screen))
+            .round() as u32
+        }),
+    );
+    // Screen-fixed chrome is withheld as a whole for a HUD-free replay video:
+    // the sidebar copy, messages, tooltips and window-level text all follow
+    // here. Tactical drawing above is untouched.
+    if replay_hide_ui {
+        return;
+    }
+    let surrender_overlay = prepare_surrender(renderer, match_state.as_view());
+    let frame_depth = renderer.depth_target.view();
+    let pool: &InstanceBufferPool = &renderer.instance_pool;
     let mut pass = begin_main_load_pass(encoder, view, frame_depth);
+
+    let (target_width, target_height) = renderer.composition_size(screen);
+    // Rolling numbers stay over the battlefield effects and under the
+    // fixed controls, tooltips and surrender dialog.
+    let kratos = crate::app::shell_rules::active_rules(
+        rules_source,
+        shell_rules,
+        match_state.sim_runtime.rules(),
+    )
+    .is_some_and(|rules| rules.kratos());
+    if kratos
+        && let Some([x, y, w, h]) =
+            crate::app::presentation::kratos_damage_text::damage_text_scissor(
+                [tac_x, tac_y, tac_w, tac_h],
+                target_height,
+                renderer.frame_scale(screen),
+            )
+    {
+        pass.set_scissor_rect(x, y, w, h);
+        let overlay = match_state.match_presentation.atlases().selection_overlay();
+        if let Some(overlay) = overlay {
+            for (name, buffer, count) in pool.named_buffers() {
+                if let Some(shape) = overlay.damage_text_shape(name) {
+                    renderer.batch_renderer.draw_passthrough_range_bound(
+                        &mut pass,
+                        shape.texture(),
+                        buffer,
+                        renderer.batch_renderer.surface_camera_bind_group(),
+                        0,
+                        count,
+                    );
+                }
+            }
+        }
+        draw_pooled_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            renderer.batch_renderer.surface_camera_bind_group(),
+            pool,
+            Some(renderer.bit_font.atlas()),
+            "damage_text",
+        );
+    }
 
     // --- Screen-fixed UI: sidebar, messages, tooltips, cursor — UI camera (zoom=1.0) ---
     // Chrome owns the whole window: the sidebar column, the message list that
@@ -1327,81 +1549,292 @@ pub(super) fn dispatch_draw_passes(
     // before this pass (`draw_sidebar_surface`), goes to the right-hand
     // column and the bar's to the strip left of it, scaled by the Sidebar
     // size. The copies scissor themselves.
-    if let Some(surface) = state.renderer.sidebar_surface.as_ref() {
-        surface.composite(&mut pass);
-    }
-    // The column's text, where its copy would resample it, over the copy
-    // within the column (`sidebar_surface::column_text`).
-    if let crate::app::presentation::sidebar_surface::ColumnText::Frame(_) =
-        crate::app::presentation::sidebar_surface::column_text(state)
-    {
-        let (x, y, width, height) = state.sidebar_frame().column();
-        pass.set_scissor_rect(x, y, width, height);
-        for key in crate::app::presentation::sidebar_surface::TEXT_LAYERS {
-            draw_pooled_ui_passthrough(
-                &mut pass,
-                &state.renderer.batch_renderer,
-                pool,
-                Some(state.renderer.bit_font.atlas()),
-                key,
+    // A whole-map picture is battlefield only: a subscribed viewer draws the
+    // battlefield alone (`telemetry_map_view`). The sidebar is anchored to
+    // window coordinates, which land in the middle of the spectator's
+    // dedicated whole-map target instead of outside it; skip both its blit
+    // and its frame-pixel text. Normal matches never set this flag, so their
+    // sidebar is unchanged.
+    #[cfg(feature = "telemetry-dashboard")]
+    let map_picture = renderer.spectator_view_size().is_some();
+    #[cfg(not(feature = "telemetry-dashboard"))]
+    let map_picture = false;
+    if !map_picture && !platform.capture.world_only_preview() {
+        if let Some(surface) = renderer.sidebar_surface.as_ref() {
+            // The touch HUD's floating column shows only its radar.
+            #[cfg(any(
+                target_os = "android",
+                all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+            ))]
+            let hud_area = crate::app::mobile_hud::column_copy_area(
+                &match_state.match_presentation,
+                surface.frame(),
             );
+            #[cfg(not(any(
+                target_os = "android",
+                all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+            )))]
+            let hud_area: Option<crate::ui::sidebar::Rect> = None;
+            match hud_area {
+                #[cfg(any(
+                    target_os = "android",
+                    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+                ))]
+                Some(area) => surface.composite_area(
+                    renderer.gpu.queue(),
+                    &mut pass,
+                    renderer.frame_scale(screen),
+                    (target_width, target_height),
+                    area,
+                    crate::app::presentation::sidebar_render::touch_hud_side(
+                        match_state.sim_runtime,
+                        crate::app::shell_rules::active_rules(
+                            rules_source,
+                            shell_rules,
+                            match_state.sim_runtime.rules(),
+                        ),
+                    ),
+                ),
+                _ => surface.composite(
+                    &mut pass,
+                    renderer.frame_scale(screen),
+                    (target_width, target_height),
+                ),
+            }
+        }
+        // The column's text, where its copy would resample it, over the copy
+        // within the column (`sidebar_surface::column_text`).
+        if let crate::app::presentation::sidebar_surface::ColumnText::Frame(_) =
+            crate::app::presentation::window_ui::sidebar_column_text(
+                platform,
+                renderer,
+                screen,
+                match_state.as_view(),
+                settings,
+            )
+        {
+            let [x, y, width, height] = renderer.frame_to_composition(
+                screen,
+                crate::app::presentation::sidebar_surface::sidebar_frame(
+                    platform,
+                    settings,
+                    renderer,
+                    screen,
+                    match_state.match_presentation.sidebar_layout_spec(),
+                )
+                .column(),
+            );
+            pass.set_scissor_rect(x, y, width, height);
+            for key in crate::app::presentation::sidebar_surface::TEXT_LAYERS {
+                draw_pooled_ui_passthrough(
+                    &mut pass,
+                    &renderer.batch_renderer,
+                    pool,
+                    Some(renderer.bit_font.atlas()),
+                    key,
+                );
+            }
         }
     }
-    pass.set_scissor_rect(0, 0, state.render_width(), state.render_height());
-    // Phobos SuperWeaponSidebar: left-edge screen-fixed layers. Drawn after
-    // the right sidebar blit and before messages, like Phobos' own gadgets.
-    #[cfg(feature = "phobos")]
+    pass.set_scissor_rect(0, 0, target_width, target_height);
+    // Phobos SuperWeaponSidebar: left-edge screen-fixed layers. Drawn via
+    // `draw_pooled_ui_passthrough` (UI camera, no depth test or depth writes)
+    // in exact painter's order so translucent darken and progress-clock passes
+    // blend cleanly over cameos and labels without occluding later UI layers.
     {
-        let presentation = &state.match_state.match_presentation;
-        let chrome = crate::app::presentation::sidebar_render::current_sidebar_chrome(state);
-        draw_pooled_ui(
+        let presentation = &match_state.match_presentation;
+        let chrome = crate::app::presentation::sidebar_render::current_sidebar_chrome(
+            match_state.as_view(),
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+        );
+        draw_pooled_ui_passthrough(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
-            presentation.sw_sidebar_art.as_ref().map(|art| &art.texture),
+            presentation.atlases().sw_sidebar_art().map(|art| &art.texture),
             "sw_sidebar_chrome",
         );
-        draw_pooled_ui(
+        draw_pooled_ui_passthrough(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
             presentation
-                .sidebar_cameo_atlas
-                .as_ref()
+                .atlases()
+                .sidebar_cameo_atlas()
                 .map(|atlas| &atlas.texture),
             "sw_sidebar_cameo",
         );
-        draw_pooled_ui(
+        draw_pooled_ui_passthrough(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
-            presentation
-                .selection_overlay
-                .as_ref()
-                .map(|overlay| overlay.white_texture()),
-            "sw_sidebar_hover",
+            chrome
+                .and_then(|atlas| atlas.darken.as_ref())
+                .map(|mask| &mask.texture),
+            "sw_sidebar_darken",
         );
-        draw_pooled_ui(
+        draw_pooled_ui_passthrough(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
+            pool,
+            renderer.bit_font.darken_texture(),
+            "sw_sidebar_overlay",
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            pool,
+            Some(renderer.bit_font.atlas()),
+            "sw_sidebar_text",
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
             pool,
             chrome.and_then(|atlas| atlas.gclock_texture.as_ref()),
             "sw_sidebar_gclock",
         );
-        draw_pooled_ui(
+        draw_pooled_ui_passthrough(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
-            state.renderer.bit_font.darken_texture(),
-            "sw_sidebar_overlay",
+            presentation
+                .atlases()
+                .selection_overlay()
+                .map(|overlay| overlay.white_texture()),
+            "sw_sidebar_hover",
         );
-        draw_pooled_ui(
+    }
+    // Experimental C&C 3-style Left Support Powers & Superweapons Sidebar.
+    // Drawn via `draw_pooled_ui_passthrough` (UI camera, no depth test) so it
+    // stays screen-fixed in exact painter's order above the battlefield and
+    // below messages/tooltips.
+    {
+        let presentation = &match_state.match_presentation;
+        let chrome = crate::app::presentation::sidebar_render::current_sidebar_chrome(
+            match_state.as_view(),
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+        );
+        let panel_solid = presentation
+            .atlases()
+            .selection_overlay()
+            .map(|o| o.white_texture());
+        draw_pooled_ui_passthrough(
             &mut pass,
-            &state.renderer.batch_renderer,
+            &renderer.batch_renderer,
             pool,
-            Some(state.renderer.bit_font.atlas()),
-            "sw_sidebar_text",
+            panel_solid,
+            "left_sw_chrome_fill",
         );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            pool,
+            presentation
+                .atlases()
+                .sidebar_cameo_atlas()
+                .map(|atlas| atlas.sidebar_texture()),
+            "left_sw_cameo",
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            pool,
+            chrome.and_then(|atlas| atlas.gclock_texture.as_ref()),
+            "left_sw_gclock",
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            pool,
+            renderer.bit_font.darken_texture(),
+            "left_sw_overlay",
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            pool,
+            Some(renderer.bit_font.atlas()),
+            "left_sw_text",
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            pool,
+            panel_solid,
+            "left_sw_badge_fill",
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            pool,
+            Some(renderer.bit_font.atlas()),
+            "left_sw_badge_text",
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            pool,
+            Some(renderer.bit_font.atlas()),
+            "left_sw_chrome_text",
+        );
+    }
+    // VERA `PerFactoryQueues=yes`: the bottom production bar over the
+    // command bar, in painter's order: fills, the plate's tab art, cameos,
+    // overlays and text, then the hover card. Only the number tags over
+    // factories share the battlefield projection.
+    {
+        let presentation = &match_state.match_presentation;
+        let chrome = crate::app::presentation::sidebar_render::current_sidebar_chrome(
+            match_state.as_view(),
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+        );
+        let solid = presentation
+            .atlases()
+            .selection_overlay()
+            .map(|overlay| overlay.white_texture());
+        let cameos = presentation
+            .atlases()
+            .sidebar_cameo_atlas()
+            .map(|atlas| &atlas.texture);
+        let font = Some(renderer.bit_font.atlas());
+        let batch = &renderer.batch_renderer;
+        if pool.get("per_factory_tag_fill").is_some() {
+            // A close-up of a factory near the edge must not cover controls.
+            pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
+            let world = batch.surface_camera_bind_group();
+            draw_pooled_passthrough(&mut pass, batch, world, pool, solid, "per_factory_tag_fill");
+            draw_pooled_passthrough(&mut pass, batch, world, pool, font, "per_factory_tag_text");
+            pass.set_scissor_rect(0, 0, target_width, target_height);
+        }
+        for (lane, texture) in [
+            ("per_factory_fill", solid),
+            ("per_factory_art", chrome.map(|atlas| &atlas.texture)),
+            ("per_factory_cameo", cameos),
+            ("per_factory_over", solid),
+            ("per_factory_text", font),
+            ("per_factory_card_fill", solid),
+            ("per_factory_card_cameo", cameos),
+            ("per_factory_card_text", font),
+            ("unit_panel", solid),
+            ("unit_cameos", cameos),
+            ("unit_badges", solid),
+            ("unit_labels", font),
+        ] {
+            draw_pooled_ui_passthrough(&mut pass, batch, pool, texture, lane);
+        }
     }
     // The message rows' black boxes: native rows render through the shared
     // text engine with the row's opaque-background style, which fills a black
@@ -1414,104 +1847,148 @@ pub(super) fn dispatch_draw_passes(
     // tip's text colour, which is what the retail pop-up shows. The darken
     // strip would have blended the tip into whatever it covers, so it is not
     // used here.
-    let solid = state
-        .match_state
+    let solid = match_state
         .match_presentation
-        .selection_overlay
-        .as_ref()
+        .atlases()
+        .selection_overlay()
         .map(|o| o.white_texture());
-    if text_in_frame {
-        for (texture, key) in [
-            (solid, "message_fill"),
-            (Some(state.renderer.bit_font.atlas()), "message_text"),
-            (solid, "tooltip_fill"),
-            (solid, "tooltip_border"),
-            (Some(state.renderer.bit_font.atlas()), "tooltip_text"),
-        ] {
-            draw_pooled_ui(
+    // VERA: the client modules' panels (`ui.wasm`, RFC 0001 section 10)
+    // over the battlefield and the sidebar, where the pointer reaches them
+    // before the chrome (`ui_modules::tree`), under the message rows. Each
+    // stretch of picture-file runs goes down in a pass of its own on the
+    // composition's encoded view, where the files' partly covered pixels
+    // blend as their editor showed them; the rest stays in this pass
+    // (`ui_modules::paint::stretches`).
+    let exact = renderer.batch_renderer.draws_ui_encoded();
+    let encoded_ui = exact.then(|| renderer.combat_light_renderer.encoded_composition_view());
+    let panels = crate::app::ui_modules::paint::ModuleLayer::Panels;
+    for (encoded, runs) in crate::app::ui_modules::paint::stretches(
+        match_state.ui_modules.as_ref(),
+        panels,
+        exact,
+    ) {
+        match encoded_ui.as_ref().filter(|_| encoded) {
+            Some(encoded) => {
+                drop(pass);
+                draw_module_runs_encoded(
+                    encoder,
+                    encoded,
+                    renderer,
+                    match_state.ui_modules.as_ref(),
+                    &match_state.match_presentation,
+                    pool,
+                    panels,
+                    runs,
+                );
+                pass = begin_main_load_pass(encoder, view, frame_depth);
+                pass.set_scissor_rect(0, 0, target_width, target_height);
+            }
+            None => crate::app::ui_modules::paint::draw(
                 &mut pass,
-                &state.renderer.batch_renderer,
+                renderer,
+                match_state.ui_modules.as_ref(),
+                &match_state.match_presentation,
                 pool,
-                texture,
-                key,
-            );
+                panels,
+                runs,
+                false,
+            ),
         }
     }
-    // State 7's 0xCF window over the live battlefield (0x0077D840).
-    if let Some(page) = page_draw.as_ref() {
-        page.draw(&mut pass, state);
-    }
-
-    // --- Step 10.7: build description ---
-    // Original4F4480's tail: MessageListClass::Draw `0x4F455D`(->`0x5D49A0`),
-    // the CCToolTip vtable+0xC call `0x4F4570` and the debug-stats call
-    // `0x4F457E` all precede the Phobos VersionDescription hook `0x4F4583`,
-    // which precedes the mouse-restore vtable+0x3C call `0x4F4593`. The black
-    // box and red text at the tactical view's top right therefore go down at
-    // the frame tail, after messages and tooltips. The dialog-vs-version-text
-    // order is unpinned natively; this draws the description after the dialog.
-    // `draw_pooled_ui_passthrough` keeps depth compare Always with no depth
-    // write, so the late draw cannot be depth-rejected by the message/tooltip
-    // quads that wrote depth, and it stays before
-    // `stage_pre_cursor_composition`, so the text is inside the
-    // ScreenCapture-retained pre-cursor composition (0x537BC0 hides the mouse
-    // while copying).
+    let font = Some(renderer.bit_font.atlas());
     if text_in_frame {
-        draw_pooled_ui_passthrough(
-            &mut pass,
-            &state.renderer.batch_renderer,
-            pool,
-            solid,
-            "build_text_fill",
-        );
-        draw_pooled_ui_passthrough(
-            &mut pass,
-            &state.renderer.batch_renderer,
-            pool,
-            Some(state.renderer.bit_font.atlas()),
-            "build_text_text",
-        );
+        for (texture, key) in [(solid, "message_fill"), (font, "message_text")] {
+            draw_pooled_ui(&mut pass, &renderer.batch_renderer, pool, texture, key);
+        }
     }
-
+    // VERA: the map's overlay (its module's nodes under `MapUI=overlay` and
+    // its `[VeraUI]` parts), above the whole match interface; the tooltip
+    // and the in-match dialogs go over it. Its picture files as the panels'.
+    let overlay = crate::app::ui_modules::paint::ModuleLayer::Overlay;
+    for (encoded, runs) in crate::app::ui_modules::paint::stretches(
+        match_state.ui_modules.as_ref(),
+        overlay,
+        exact,
+    ) {
+        match encoded_ui.as_ref().filter(|_| encoded) {
+            Some(encoded) => {
+                drop(pass);
+                draw_module_runs_encoded(
+                    encoder,
+                    encoded,
+                    renderer,
+                    match_state.ui_modules.as_ref(),
+                    &match_state.match_presentation,
+                    pool,
+                    overlay,
+                    runs,
+                );
+                pass = begin_main_load_pass(encoder, view, frame_depth);
+                pass.set_scissor_rect(0, 0, target_width, target_height);
+            }
+            None => crate::app::ui_modules::paint::draw(
+                &mut pass,
+                renderer,
+                match_state.ui_modules.as_ref(),
+                &match_state.match_presentation,
+                pool,
+                overlay,
+                runs,
+                false,
+            ),
+        }
+    }
+    if text_in_frame {
+        for (texture, key) in [
+            (solid, "tooltip_fill"),
+            (solid, "tooltip_border"),
+            (font, "tooltip_text"),
+        ] {
+            draw_pooled_ui(&mut pass, &renderer.batch_renderer, pool, texture, key);
+        }
+    }
+    // Tournament surrender confirmation over the live battlefield.
+    draw_surrender(&surrender_overlay, &mut pass, renderer, shell_art, screen);
     // Active YR ScreenCaptureCommandClass::Execute (0x00537BC0) hides
     // WWMouse while copying the already-presented client. This frame keeps
     // every completed UI/sidebar surface and no cursor: the cursor goes over
     // its copies (`draw_software_cursor`, `window_ui::draw_battlefield`).
     drop(pass);
-    state
-        .renderer
+    renderer
         .retail_screenshot_frame_cache
         .stage_in_place_composition(
-            state.renderer.game_frame_texture(),
-            state.renderer.gpu.config.format,
-            state.render_width(),
-            state.render_height(),
-            state.renderer.gpu.config.width,
-            state.renderer.gpu.config.height,
+            renderer.game_frame_texture(),
+            renderer.gpu.surface_format(),
+            target_width,
+            target_height,
+            renderer.gpu.config().width,
+            renderer.gpu.config().height,
         );
 }
 
 /// An unzoomed match's software cursor, over the window's copy of the frame.
-pub(crate) fn draw_software_cursor(
-    state: &AppState,
+pub fn draw_software_cursor(
+    renderer: &RendererState,
+    screen: &GameScreen,
+    presentation: &MatchPresentationState,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     cursor: Option<crate::app::presentation::ui_overlays::SoftwareCursorDraw>,
 ) {
-    let Some(texture) = cursor.and_then(|draw| software_cursor_texture(state, draw)) else {
+    let Some(texture) = cursor.and_then(|draw| software_cursor_texture(presentation, draw)) else {
         return;
     };
-    let frame_depth = state
-        .renderer
-        .world_zoom_pass
-        .as_ref()
-        .map_or(&state.renderer.depth_view, |zoom| zoom.frame_depth_view());
-    let mut pass = begin_main_load_pass(encoder, view, frame_depth);
-    pass.set_scissor_rect(0, 0, state.render_width(), state.render_height());
+    let mut pass = begin_main_load_pass(encoder, view, renderer.depth_target.surface_view());
+    pass.set_scissor_rect(
+        0,
+        0,
+        renderer.render_width(screen),
+        renderer.render_height(screen),
+    );
     draw_pooled_ui(
         &mut pass,
-        &state.renderer.batch_renderer,
-        &state.renderer.instance_pool,
+        &renderer.batch_renderer,
+        &renderer.instance_pool,
         Some(texture),
         "software_cursor",
     );
@@ -1535,19 +2012,59 @@ fn fogged_sources(
 ) -> Vec<wgpu::BindGroup> {
     use super::draw_plan_lowering::ObjectTexture;
     let zshape = presentation
-        .building_zshape
-        .as_ref()
+        .atlases()
+        .building_zshape()
         .map_or(batch.default_zshape_bind_group(), |z| &z.bind_group);
     let pages = runs.iter().filter_map(|run| match run.target {
+        ObjectTexture::UnitAtlasPage(page) => {
+            presentation.atlases().unit_atlas()?.pages().get(page)
+        }
         ObjectTexture::ShpPage(page) | ObjectTexture::SpriteAtlasEdit(page, _) => {
-            presentation.sprite_atlas.as_ref()?.page(page)
+            presentation.atlases().sprite_atlas()?.pages().get(page)
         }
         _ => None,
     });
     std::iter::once(zshape)
-        .chain(pages.map(|page| &page.texture.bind_group))
+        .chain(pages.map(|page| &page.bind_group))
         .cloned()
         .collect()
+}
+
+/// Draw the remembered buildings on the ground.
+fn draw_fogged_objects(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    depth: &wgpu::TextureView,
+    terrain: &mut crate::render::terrain_draw::TerrainDrawRenderer,
+    tactical: [u32; 4],
+    batch: &BatchRenderer,
+    buffer: Option<(&wgpu::Buffer, u32)>,
+    fogged: &super::draw_plan_lowering::ObjectLayerPass,
+    atlases: &crate::app::presentation::state_owners::MatchAtlases,
+    pose_cache: &crate::render::unit_pose_cache::VxlPoseFrameCache,
+) {
+    let zshape = atlases
+        .building_zshape()
+        .map_or(batch.default_zshape_bind_group(), |z| &z.bind_group);
+    merge_passes::draw_native_object_pass(
+        encoder,
+        super::merge_passes::ObjectDrawPhase::Display,
+        view,
+        depth,
+        terrain,
+        tactical,
+        batch,
+        buffer,
+        fogged,
+        atlases.overlay_atlas(),
+        atlases.unit_atlas(),
+        Some(pose_cache),
+        atlases.sprite_atlas(),
+        atlases.palette_set(),
+        zshape,
+        None,
+        None,
+    );
 }
 
 fn draw_tiles_and_smudges<'a>(
@@ -1556,13 +2073,19 @@ fn draw_tiles_and_smudges<'a>(
     pool: &'a InstanceBufferPool,
     presentation: &'a crate::app::presentation::state::MatchPresentationState,
     cuts: &[u32],
+    pages: &[u8],
 ) {
-    let tiles = presentation.tile_atlas.as_ref().zip(pool.get("terrain"));
-    let smudges = presentation.overlay_atlas.as_ref().zip(pool.get("smudge"));
+    let tiles = presentation.atlases().tile_atlas().zip(pool.get("terrain"));
+    let smudges = presentation.atlases().overlay_atlas().zip(pool.get("smudge"));
     let draw_tiles = |pass: &mut wgpu::RenderPass<'a>, range: std::ops::Range<u32>| {
         if let Some((atlas, (buffer, count))) = tiles {
             let range = range.start.min(count)..range.end.min(count);
-            batch.draw_zdepth_range(pass, &atlas.zdepth_bind_group, buffer, range);
+            match atlas.ground().and_then(|ground| ground.draw()) {
+                Some(ground) => {
+                    batch.draw_ground_range(pass, ground, &atlas.zdepth_bind_group, buffer, range);
+                }
+                None => batch.draw_zdepth_range(pass, &atlas.zdepth_bind_group, buffer, range),
+            }
         }
     };
     let mut drawn = 0;
@@ -1571,13 +2094,18 @@ fn draw_tiles_and_smudges<'a>(
         let count = count.min(cuts.len() as u32);
         while smudge < count {
             let cut = cuts[smudge as usize];
+            let page = pages.get(smudge as usize).copied().unwrap_or(0);
             let run = cuts[smudge as usize..count as usize]
                 .iter()
-                .take_while(|&&next| next == cut)
+                .enumerate()
+                .take_while(|&(offset, &next)| {
+                    next == cut && pages.get(smudge as usize + offset).copied().unwrap_or(0) == page
+                })
                 .count() as u32;
             draw_tiles(pass, drawn..cut.max(drawn));
             drawn = cut.max(drawn);
-            batch.draw_passthrough_range(pass, &atlas.texture, buffer, smudge, run);
+            let tex = atlas.page(page).unwrap_or(&atlas.texture);
+            batch.draw_passthrough_range(pass, tex, buffer, smudge, run);
             smudge += run;
         }
     }
@@ -1634,57 +2162,6 @@ fn draw_pooled_with_camera(
     }
 }
 
-/// Wheel zoom's boundary between world pixels and the screen-fixed band box.
-fn composite_world_with_drag_rect(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    world: &wgpu::Texture,
-    zoom: &crate::render::upscale_pass::WorldZoomPass,
-    tactical: [u32; 4],
-    batch: &BatchRenderer,
-    pool: &InstanceBufferPool,
-    drag: Option<&BatchTexture>,
-) {
-    zoom.composite(device, encoder, world, tactical, super::CLEAR_COLOR);
-    // Draw on the final pixel grid: a 1px border must not become a subpixel
-    // span on the world attachment and disappear before the filtered copy.
-    if drag.is_some() && pool.get("drag").is_some_and(|(_, count)| count != 0) {
-        let mut pass = begin_main_load_pass(encoder, zoom.color_view(), zoom.frame_depth_view());
-        pass.set_scissor_rect(tactical[0], tactical[1], tactical[2], tactical[3]);
-        draw_pooled_ui_passthrough(&mut pass, batch, pool, drag, "drag");
-    }
-}
-
-/// The wheel-zoomed world, resampled once from world pixels into the window
-/// after the Options zoom scaled the frame there (`app::frame`), instead of
-/// only through the frame. VERA-only: stock YR has no world zoom. Whatever the
-/// frame drew over the battlefield keeps showing at the frame's pixels
-/// (`WorldZoomPass::draw_window_copy`); the battlefield's window-pixel text and
-/// the cursor go over this (`window_ui`). It draws only when the frame's
-/// `set_view` kept a window copy (`render::mod`).
-pub(crate) fn draw_world_window_copy(
-    state: &AppState,
-    encoder: &mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
-) {
-    let (Some(zoom), Some(world)) = (
-        state.tactical_zoom(),
-        state.renderer.world_zoom_pass.as_ref(),
-    ) else {
-        return;
-    };
-    let gpu = &state.renderer.gpu;
-    world.draw_window_copy(
-        &gpu.device,
-        &gpu.queue,
-        encoder,
-        view,
-        state.renderer.combat_light_renderer.composition_texture(),
-        zoom,
-        crate::app::input::camera::tactical_viewport_px(state),
-    );
-}
-
 /// VERA's ground marks: world-surface stores at neutral A, before wheel zoom.
 pub(super) fn draw_pooled_surface_lines<'a>(
     pass: &mut wgpu::RenderPass<'a>,
@@ -1712,6 +2189,89 @@ pub(super) fn draw_pooled_surface_strokes<'a>(
     }
 }
 
+/// Client module layer `layer`'s runs `runs` (its picture files) in a pass
+/// of their own on the composition's encoded view `view`, with no depth:
+/// their pixels blend on the stored bytes (`ui_modules::paint::stretches`).
+/// The frame's pass is ended before and begun again after it.
+fn draw_module_runs_encoded(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    renderer: &crate::app::renderer_state::RendererState,
+    ui_modules: Option<&crate::app::ui_modules::UiModules>,
+    presentation: &crate::app::presentation::state::MatchPresentationState,
+    pool: &InstanceBufferPool,
+    layer: crate::app::ui_modules::paint::ModuleLayer,
+    runs: std::ops::Range<usize>,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Client module layer (encoded)"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    crate::app::ui_modules::paint::draw(
+        &mut pass,
+        renderer,
+        ui_modules,
+        presentation,
+        pool,
+        layer,
+        runs,
+        true,
+    );
+}
+
+/// The client modules' picture files over the battlefield
+/// (`ui_modules::field`): each run of the `module_field_sheets` stream from
+/// its sheet, `sheets` naming each run's.
+fn draw_module_field_sheets<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    renderer: &'a crate::app::renderer_state::RendererState,
+    ui_modules: Option<&'a crate::app::ui_modules::UiModules>,
+    pool: &'a InstanceBufferPool,
+    sheets: &[(u16, std::ops::Range<u32>)],
+) {
+    let (Some(ui), Some((buffer, _))) = (ui_modules, pool.get("module_field_sheets")) else {
+        return;
+    };
+    let batch = &renderer.batch_renderer;
+    for (sheet, run) in sheets {
+        if let Some(texture) = ui.picture_sheet(*sheet) {
+            batch.draw_passthrough_range_bound(
+                pass,
+                texture,
+                buffer,
+                batch.surface_camera_bind_group(),
+                run.start,
+                run.len() as u32,
+            );
+        }
+    }
+}
+
+fn draw_pooled_passthrough<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    batch: &'a BatchRenderer,
+    camera: &'a wgpu::BindGroup,
+    pool: &'a InstanceBufferPool,
+    tex: Option<&'a BatchTexture>,
+    key: &'static str,
+) {
+    if let (Some(t), Some((buf, count))) = (tex, pool.get(key)) {
+        batch.draw_passthrough_range_bound(pass, t, buf, camera, 0, count);
+    }
+}
+
 fn draw_pooled_ui_passthrough<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     batch: &'a BatchRenderer,
@@ -1719,9 +2279,7 @@ fn draw_pooled_ui_passthrough<'a>(
     tex: Option<&'a BatchTexture>,
     key: &'static str,
 ) {
-    if let (Some(t), Some((buf, count))) = (tex, pool.get(key)) {
-        batch.draw_with_buffer_ui_passthrough(pass, t, buf, count);
-    }
+    draw_pooled_passthrough(pass, batch, batch.ui_camera_bind_group(), pool, tex, key);
 }
 
 /// Adjacent runs of equal draws preserve the sweep exactly; grouping every
@@ -1773,9 +2331,20 @@ pub(crate) fn draw_pooled_cell_bodies<'a>(
                         .unwrap_or_else(|| batch.default_zshape_bind_group()),
                 )
             }),
+            CellBodyAtlas::Overlay4x => overlay_atlas.and_then(|atlas| {
+                Some((
+                    atlas.page(1)?,
+                    atlas
+                        .zshape_bind_group()
+                        .unwrap_or_else(|| batch.default_zshape_bind_group()),
+                ))
+            }),
             CellBodyAtlas::Bridge => {
-                bridge_atlas.map(|atlas| (&atlas.texture, batch.default_zshape_bind_group()))
+                bridge_atlas.map(|atlas| (atlas.texture.for_draw(), batch.default_zshape_bind_group()))
             }
+            CellBodyAtlas::Bridge4x => bridge_atlas.and_then(|atlas| {
+                Some((atlas.page(1)?, batch.default_zshape_bind_group()))
+            }),
         };
         let Some((texture, zshape)) = texture else {
             continue;
@@ -1838,7 +2407,14 @@ pub(crate) fn draw_bridge_shadows(
 #[cfg(all(test, tests_app_presentation_render))]
 mod tests {
     use super::{CellBodyAtlas, CellBodyDraw, RenderZPolicy, cell_body_runs};
-    const SOURCE: &str = include_str!("draw_passes.rs");
+    // Keep byte offsets and slices in the same source on LF and CRLF checkouts.
+    static PRODUCTION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        include_str!("draw_passes.rs")
+            .split_once("\nmod tests {")
+            .expect("production source before tests")
+            .0
+            .replace("\r\n", "\n")
+    });
 
     #[test]
     fn cell_body_runs_keep_the_sweep_across_atlases_and_policies() {
@@ -1855,22 +2431,21 @@ mod tests {
     }
 
     fn source_offset(needle: &str) -> usize {
-        SOURCE
-            .split("#[cfg(test)]")
-            .next()
-            .expect("production source before tests")
+        PRODUCTION
             .find(needle)
             .unwrap_or_else(|| panic!("missing production draw anchor {needle:?}"))
     }
 
     #[test]
     fn ground_marks_follow_the_kept_ground_and_precede_buildings_and_objects() {
-        let kept = source_offset(".keep(&state.renderer.gpu.device, encoder)");
+        let kept = source_offset(".keep(renderer.gpu.device(), encoder)");
+        let coverage = source_offset("renderer.radar_coverage.draw_sheet(");
         let marks = source_offset("\"ground_marks\"");
         let rings = source_offset("\"ground_strokes\"");
         let building_bases = source_offset("ObjectDrawPhase::BuildingBase");
         let objects = source_offset("for layer in 0..=3 {");
-        assert!(kept < marks, "the kept ground must not store the marks");
+        assert!(kept < coverage, "coverage stays out of the terrain cache");
+        assert!(coverage < marks, "formation marks stay above radar coverage");
         assert!(
             marks < rings,
             "the ferry's circles follow the formation dots"
@@ -1882,7 +2457,7 @@ mod tests {
     /// tiles and smudges and the cell content (0x006D3290).
     #[test]
     fn fogged_snapshots_draw_between_the_ground_and_the_cell_bodies() {
-        let ground = source_offset(".keep_ground(&state.renderer.gpu.device, encoder, ground)");
+        let ground = source_offset(".keep_ground(renderer.gpu.device(), encoder, ground)");
         let fogged = source_offset("pool.get(\"fogged_objects\")");
         let cell_bodies = source_offset("\"cell_body\",");
         let bridge_shadows = source_offset("pool.get(\"overlay_bridge_body_shadow\")");
@@ -1902,21 +2477,21 @@ mod tests {
         let status = source_offset("super::object_extras::draw_object_extras(");
         let placement = source_offset("pool.get(\"placement\")");
         let sparkle = source_offset("pool.get(\"cell_sparkles\")");
+        let health = source_offset("super::object_extras::draw_frame_health(");
+        let border = source_offset("pool.get(\"map_border\")");
         let timer_fill = source_offset("\"super_timer_fill\"");
         let timer_text = source_offset("\"super_timer_text\"");
         let outcome_start = source_offset("// TacticalDraw6D4B25->6D4E20");
         let outcome_shape = source_offset("\"outcome_shape\"");
         let outcome_text = source_offset("\"outcome_text\"");
         let chrono_capture = source_offset(".draw_tactical(");
+        let rolling_damage = source_offset("\"damage_text\"");
         let screen_fixed = source_offset("// --- Screen-fixed UI:");
-        let sidebar_blit = source_offset("surface.composite(&mut pass)");
-        let full_window_scissor = source_offset(
-            "pass.set_scissor_rect(0, 0, state.render_width(), state.render_height());",
-        );
+        let sidebar_blit = source_offset("surface.composite(");
+        let full_window_scissor =
+            source_offset("pass.set_scissor_rect(0, 0, target_width, target_height);");
         let first_screen_submission = source_offset("\"message_text\"");
         let tooltip_text = source_offset("\"tooltip_text\"");
-        let build_fill = source_offset("\"build_text_fill\"");
-        let build_text = source_offset("\"build_text_text\"");
         let pre_cursor_capture = source_offset(".stage_in_place_composition(");
         let cursor = source_offset("\"software_cursor\"");
 
@@ -1939,44 +2514,33 @@ mod tests {
         assert!(placement < sparkle);
         // 6D492B, then timer lines6D4941..6D4B25 and tactical text6D4E20.
         // The result owner supplies either GRFXTXT or its CSF fallback.
-        assert!(sparkle < timer_fill);
+        let beams = source_offset("renderer.radar_coverage.draw_air_beams(");
+        let contacts = source_offset("renderer.radar_coverage.draw_contacts(");
+        assert!(sparkle < beams && beams < contacts);
+        assert!(contacts < health && health < border);
+        assert!(border < timer_fill);
         assert!(timer_fill < timer_text);
         assert!(timer_text < outcome_start);
         assert!(outcome_start < outcome_shape);
         assert!(outcome_shape < outcome_text);
         assert!(outcome_text < chrono_capture);
-        assert!(chrono_capture < screen_fixed);
+        assert!(chrono_capture < rolling_damage && rolling_damage < screen_fixed);
         // The sidebar blits scissor to the column and strip; the rest of the
         // chrome owns the whole frame.
         assert!(screen_fixed < sidebar_blit);
         assert!(sidebar_blit < full_window_scissor);
         assert!(full_window_scissor < first_screen_submission);
-        // The description lives in the chrome pass, after the scissor reset.
-        assert!(full_window_scissor < build_fill);
-        // Native tail: CCToolTip 0x4F4570 then Phobos 0x4F4583.
-        assert!(tooltip_text < build_fill);
-        // Fill box first, then the red text, like every pooled text pair.
-        assert!(build_fill < build_text);
-        // The text stays inside the pre-cursor composition (mouse restore
-        // 0x4F4593 follows the Phobos hook 0x4F4583 natively).
-        assert!(build_text < pre_cursor_capture);
+        assert!(tooltip_text < pre_cursor_capture);
         // The software cursor draws after the retained composition.
         assert!(pre_cursor_capture < cursor);
 
-        let timer_tail = &SOURCE[sparkle..outcome_start];
+        let timer_tail = &PRODUCTION[sparkle..outcome_start];
         assert_eq!(
             timer_tail.matches(".draw").count() + timer_tail.matches("draw_pooled").count(),
-            3,
-            "PixelFX and the two timer submissions precede the native result draw; \
-             the Phobos build description now draws at the RenderFrame_main tail"
-        );
-        // Exhaustiveness: the description draws exactly once in the span from
-        // tooltips to cursor, pinning it out of the tactical tail.
-        let tail = &SOURCE[tooltip_text..cursor];
-        assert_eq!(
-            tail.matches("\"build_text_fill\"").count(),
-            1,
-            "the Phobos build description draws exactly once, at the frame tail"
+            8,
+            "PixelFX, air beams, radar contacts, the map border, the two timer submissions and VERA's module battlefield layer \
+             (its fills and named pictures, then its text after its picture files) \
+             precede the native result draw"
         );
     }
 
@@ -2013,7 +2577,8 @@ mod tests {
         assert!(cameo_overlay < sidebar_text);
         assert!(sidebar_text < radar_anim);
         assert!(radar_anim < minimap);
-        assert!(minimap < viewport);
+        let contacts = source_offset("renderer.radar_coverage.draw_minimap(");
+        assert!(minimap < contacts && contacts < viewport);
         assert!(viewport < boundary);
         assert!(boundary < message);
 
@@ -2021,7 +2586,7 @@ mod tests {
         // still remain inside g_SidebarSurface. No later retained-sidebar or
         // radar batch may repaint that accepted line before the screen-overlay
         // strata begin.
-        let retained_tail = &SOURCE[boundary..message];
+        let retained_tail = &PRODUCTION[boundary..message];
         for later_retained_batch in [
             "\"sidebar_chrome\"",
             "\"sidebar_cameo\"",
@@ -2050,10 +2615,10 @@ mod tests {
     /// begins, and copies it in after the tactical writes, before messages.
     #[test]
     fn gsi_04_01_sidebar_surface_is_finished_before_its_blit() {
-        let surface_pass = source_offset("draw_sidebar_surface(state, encoder, data);");
+        let surface_pass = source_offset("draw_sidebar_surface(\n        platform,");
         let frame_pass = source_offset("begin_main_pass(encoder, view, &world_depth)");
         let timer_text = source_offset("\"super_timer_text\"");
-        let blit = source_offset("surface.composite(&mut pass)");
+        let blit = source_offset("surface.composite(");
         let message = source_offset("\"message_text\"");
 
         assert!(surface_pass < frame_pass);
@@ -2064,7 +2629,6 @@ mod tests {
         // no sidebar depth: the tooltips and the cursor show over the radar.
         // The column's text may go over the copy there, without depth
         // (`sidebar_surface::column_text`).
-        let production = SOURCE.split("#[cfg(test)]").next().unwrap();
         for layer in [
             "\"sidebar_chrome\"",
             "\"sidebar_cameo\"",
@@ -2078,7 +2642,7 @@ mod tests {
             "\"command_bar\"",
         ] {
             assert!(source_offset(layer) < frame_pass, "{layer}");
-            assert!(!production[frame_pass..].contains(layer), "{layer}");
+            assert!(!PRODUCTION[frame_pass..].contains(layer), "{layer}");
         }
     }
 
@@ -2087,16 +2651,46 @@ mod tests {
     /// reads as a translucent box, which is what this pins out.
     #[test]
     fn tooltip_fill_binds_the_solid_texel_not_the_darken_strip() {
-        let binding = source_offset("let solid = state");
+        let binding = source_offset("let solid = match_state");
         let fill = source_offset("\"tooltip_fill\"");
         let border = source_offset("\"tooltip_border\"");
         assert!(binding < fill);
-        let slice = &SOURCE[binding..border];
+        let slice = &PRODUCTION[binding..border];
         assert!(
             !slice.contains("darken_texture"),
             "tooltip lanes must not draw with the translucent darken strip"
         );
         assert!(fill < border);
+    }
+
+    /// Phobos' superweapon sidebar must draw in passthrough painter's order so
+    /// translucent darken and gclock layers blend without writing frame depth
+    /// and never depth-reject labels, hover outlines, messages or tooltips.
+    #[test]
+    fn sw_sidebar_draws_in_passthrough_painters_order() {
+        let start = source_offset("// Phobos SuperWeaponSidebar:");
+        let end = source_offset("// Experimental C&C 3-style Left Support Powers");
+        let block = &PRODUCTION[start..end];
+        assert!(
+            !block.contains("draw_pooled_ui("),
+            "sw_sidebar_* must use draw_pooled_ui_passthrough, not depth-writing draw_pooled_ui"
+        );
+        let order = [
+            "\"sw_sidebar_chrome\"",
+            "\"sw_sidebar_cameo\"",
+            "\"sw_sidebar_darken\"",
+            "\"sw_sidebar_overlay\"",
+            "\"sw_sidebar_text\"",
+            "\"sw_sidebar_gclock\"",
+            "\"sw_sidebar_hover\"",
+        ];
+        let offsets: Vec<usize> = order
+            .iter()
+            .map(|key| block.find(key).unwrap_or_else(|| panic!("missing {key}")))
+            .collect();
+        for pair in offsets.windows(2) {
+            assert!(pair[0] < pair[1], "unexpected sw_sidebar draw order: {offsets:?}");
+        }
     }
 }
 

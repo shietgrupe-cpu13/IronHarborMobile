@@ -27,26 +27,29 @@ use crate::render::sprite_atlas::{
 };
 use crate::render::unit_atlas::{self, UnitAtlas};
 use crate::rules::ruleset::RuleSet;
-use crate::sim::Touched;
-use crate::sim::world::{ChangedLooks, Simulation};
+#[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+use crate::sim::render_view::AnimLook;
+use crate::sim::render_view::AtlasWorld;
+use crate::sim::touch_log::Touched;
+use crate::sim::world::world_state::ChangedLooks;
 use crate::util::time::Instant;
 
 /// What a growth is prepared from: the world, its rules and files, and the
 /// match's colours and theater.
-pub(crate) struct GrowthSource<'a> {
-    pub(crate) sim: &'a Simulation,
-    pub(crate) rules: Option<&'a RuleSet>,
-    pub(crate) asset_manager: &'a AssetManager,
-    pub(crate) house_colors: &'a HouseColorMap,
-    pub(crate) theater_name: &'a str,
-    pub(crate) theater_ext: &'a str,
+pub struct GrowthSource<'a, W: AtlasWorld> {
+    pub sim: &'a W,
+    pub rules: Option<&'a RuleSet>,
+    pub asset_manager: &'a AssetManager,
+    pub house_colors: &'a HouseColorMap,
+    pub theater_name: &'a str,
+    pub theater_ext: &'a str,
     /// The device's 2D texture limit, which bounds the SHP palette rows.
-    pub(crate) max_texture_dimension_2d: u32,
+    pub max_texture_dimension_2d: u32,
 }
 
 /// The growth running for a match's SHP atlas.
 #[derive(Default)]
-pub(crate) struct EntityAtlasGrowth {
+pub struct EntityAtlasGrowth {
     sprite: Option<Growth<ShpRasterOutput, ShpAtlasUpload>>,
     /// Growths published so far. Each one draws sprites the previous picture
     /// lacked, so the redraw gate keys on it.
@@ -66,13 +69,13 @@ fn elapsed_ms(since: Instant) -> f64 {
 }
 
 /// What the entity atlases are still to be checked against: the objects whose
-/// look changed since the last check ([`Simulation::take_looks`]), the
+/// look changed since the last check (the Simulation's `take_looks`), the
 /// FoggedObject records stored since, and the house colours it used. A tick
 /// that changes no look checks nothing; a death or a move changes none.
 /// [`Self::finds_miss`] asks for [`EntityAtlasGrowth::start`]'s full check
 /// only when a changed look is not covered, the colours changed, or a log
 /// lost track (a fresh or restored world).
-pub(crate) struct EntityAtlasCheck {
+pub struct EntityAtlasCheck {
     entities: Touched,
     anims: Touched,
     /// The last FoggedObject record checked. Records never change once stored
@@ -80,6 +83,9 @@ pub(crate) struct EntityAtlasCheck {
     fogged_through: u64,
     /// The colours of the last check; `None` before the first.
     house_colors: Option<HouseColorMap>,
+    /// Local player when we last checked `IsVeins` keys. The outer option
+    /// is empty until the first check.
+    local_player: Option<Option<crate::sim::intern::InternedId>>,
 }
 
 impl Default for EntityAtlasCheck {
@@ -90,13 +96,14 @@ impl Default for EntityAtlasCheck {
             anims: Touched::All,
             fogged_through: 0,
             house_colors: None,
+            local_player: None,
         }
     }
 }
 
 impl EntityAtlasCheck {
     /// Add a tick's changed looks to those still to check.
-    pub(crate) fn note(&mut self, looks: ChangedLooks) {
+    pub fn note(&mut self, looks: ChangedLooks) {
         self.entities.absorb(looks.entities);
         self.anims.absorb(looks.anims);
     }
@@ -104,9 +111,9 @@ impl EntityAtlasCheck {
     /// Whether the atlases may lack something `sim` now draws: a changed look
     /// or a new FoggedObject record they do not cover, or anything at all once
     /// a log lost track or the colours changed.
-    pub(crate) fn finds_miss(
+    pub fn finds_miss(
         &self,
-        sim: &Simulation,
+        sim: &impl AtlasWorld,
         rules: Option<&RuleSet>,
         sprite_atlas: Option<&SpriteAtlas>,
         unit_atlas: Option<&UnitAtlas>,
@@ -115,14 +122,36 @@ impl EntityAtlasCheck {
         let (Touched::Ids(entities), Touched::Ids(anims)) = (&self.entities, &self.anims) else {
             return true;
         };
-        if self.house_colors.as_ref() != Some(house_colors) {
+        let local_player = sim.current_house();
+        if self.house_colors.as_ref() != Some(house_colors)
+            || self.local_player != Some(local_player)
+        {
             return true;
         }
         let objects: Vec<_> = entities
             .iter()
             .filter_map(|&id| sim.entities().get(id))
             .collect();
+        // A module's `ImageOverride` draws another type, which only the
+        // full check's coverage holds.
+        if objects
+            .iter()
+            .any(|object| sim.ext_module_image(object.stable_id()).is_some())
+        {
+            return true;
+        }
         let anims: Vec<_> = anims.iter().filter_map(|&id| sim.anim(id)).collect();
+        // Browser build: an AnimClass object of a type the atlas has not
+        // registered asks for a growth (`sprite_atlas_demand`).
+        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        if !sprite_atlas::atlas_covers_anim_types(
+            sprite_atlas,
+            anims
+                .iter()
+                .map(|anim| sim.interner().resolve(anim.type_id())),
+        ) {
+            return true;
+        }
         let records = sim
             .fog()
             .fogged_objects()
@@ -131,9 +160,11 @@ impl EntityAtlasCheck {
         !(sprite_atlas::atlas_covers_changes(
             sprite_atlas,
             &objects,
+            sim.has_any_miner(),
             &anims,
             records,
             sim.interner(),
+            local_player,
             rules,
             house_colors,
         ) && unit_atlas::atlas_covers_objects(
@@ -146,7 +177,7 @@ impl EntityAtlasCheck {
 
     /// The atlases were checked against all of `sim` in `house_colors`:
     /// nothing is left to check.
-    pub(crate) fn checked(&mut self, sim: &Simulation, house_colors: &HouseColorMap) {
+    pub fn checked(&mut self, sim: &impl AtlasWorld, house_colors: &HouseColorMap) {
         for log in [&mut self.entities, &mut self.anims] {
             match log {
                 Touched::Ids(ids) => ids.clear(),
@@ -161,6 +192,7 @@ impl EntityAtlasCheck {
         if self.house_colors.as_ref() != Some(house_colors) {
             self.house_colors = Some(house_colors.clone());
         }
+        self.local_player = Some(sim.current_house());
     }
 }
 
@@ -170,7 +202,11 @@ impl EntityAtlasGrowth {
     /// or a FoggedObject frame the world now draws. The checks are per object
     /// type, never per sprite key, but walk the whole world: the tick asks
     /// for this only when [`EntityAtlasCheck`] finds a miss.
-    pub(crate) fn start(&mut self, source: &GrowthSource, sprite_atlas: Option<&SpriteAtlas>) {
+    pub fn start<W: AtlasWorld>(
+        &mut self,
+        source: &GrowthSource<W>,
+        sprite_atlas: Option<&SpriteAtlas>,
+    ) {
         let sim = source.sim;
         if self.sprite.is_some() {
             return;
@@ -181,15 +217,26 @@ impl EntityAtlasGrowth {
         if sprite_atlas::atlas_covers_world(
             sprite_atlas,
             sim.entities(),
+            sim.has_any_miner(),
             source.house_colors,
             &coverage.extra_types,
             &coverage.anim_remap_keys,
             Some(sim.interner()),
+            source.rules,
         ) && sprite_atlas::atlas_covers_sprite_keys(
             sprite_atlas,
             &coverage.frozen_keys,
             source.rules,
         ) {
+            // Browser build: the live AnimTypes too (`sprite_atlas_demand`).
+            #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+            if sprite_atlas::atlas_covers_anim_types(
+                sprite_atlas,
+                coverage.anim_demand.live.iter().map(String::as_str),
+            ) {
+                return;
+            }
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
             return;
         }
         // Growth pages must key on the palettes the load-time pages used.
@@ -197,14 +244,23 @@ impl EntityAtlasGrowth {
             source.asset_manager,
             source.theater_name,
         ) else {
-            log::warn!("Sprite atlas refresh skipped: theater palettes not found");
+            static PALETTE_WARN: crate::util::logging::RateLimited =
+                crate::util::logging::RateLimited::new(60_000);
+            if let Some(suppressed) =
+                PALETTE_WARN.check(crate::util::observability::monotonic_millis())
+            {
+                log::warn!(
+                    "Sprite atlas refresh skipped: theater palettes not found ({suppressed} similar report(s) suppressed)"
+                );
+            }
             return;
         };
-        log::info!("Refreshing the sprite atlas: new SHP object types or colour remaps");
+        log::debug!("Refreshing the sprite atlas: new SHP object types or colour remaps");
         let began = Instant::now();
         let prepared = sprite_atlas::prepare_sprite_atlas(
             source.max_texture_dimension_2d,
             sim.entities(),
+            sim.has_any_miner(),
             source.asset_manager,
             &palette,
             source.theater_ext,
@@ -219,6 +275,9 @@ impl EntityAtlasGrowth {
             Some(&cell_palette),
             sprite_atlas,
             Some(sim.interner()),
+            None,
+            #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+            &coverage.anim_demand,
         );
         match prepared {
             PreparedSpriteAtlas::Unchanged => {}
@@ -244,22 +303,18 @@ impl EntityAtlasGrowth {
         }
     }
 
-    /// Test hook: a sprite growth from a raster the test prepared.
-    #[cfg(test)]
-    pub(crate) fn grow_sprites_for_test(&mut self, work: ShpRasterWork, upload: ShpAtlasUpload) {
-        self.grow_sprites(work, upload, Instant::now());
-    }
-
     /// Complete a finished growth into the atlas it was prepared against;
     /// `wait` blocks for a running one. Whether it published: the caller then
     /// starts the growth the world still needs. A growth that leaves its
     /// atlas as it was, such as an abandoned SHP refresh, is not published;
     /// the sim tick's next refresh retries it, so a waiting publish never
     /// restarts it for ever.
-    pub(crate) fn publish(
+    /// Obtain the queue only at upload. Looking it up can block on the
+    /// previous picture's submission, even when no growth was requested.
+    pub fn publish<'q>(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        queue: impl FnOnce() -> &'q wgpu::Queue,
         batch: &BatchRenderer,
         sprite_atlas: &mut Option<SpriteAtlas>,
         wait: bool,
@@ -267,7 +322,7 @@ impl EntityAtlasGrowth {
         let published = self.published;
         if let Some((growth, output)) = finished(&mut self.sprite, wait)
             && growth.publish("Sprite", output, |upload, output| {
-                upload.finish(device, queue, batch, output, sprite_atlas)
+                upload.finish(device, queue(), batch, output, sprite_atlas)
             })
         {
             self.published += 1;
@@ -277,16 +332,16 @@ impl EntityAtlasGrowth {
 
     /// Drop the running growth unpublished. Called wherever the atlas it was
     /// prepared against is freed or replaced.
-    pub(crate) fn cancel(&mut self) {
+    pub fn cancel(&mut self) {
         self.sprite = None;
     }
 
-    pub(crate) fn published(&self) -> u64 {
+    pub fn published(&self) -> u64 {
         self.published
     }
 
     #[cfg(test)]
-    pub(crate) fn running(&self) -> bool {
+    pub fn running(&self) -> bool {
         self.sprite.is_some()
     }
 }

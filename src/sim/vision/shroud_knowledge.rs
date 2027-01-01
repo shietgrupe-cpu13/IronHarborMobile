@@ -6,8 +6,13 @@ use crate::util::state_hasher::hash_records;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
+#[cfg(test)]
+pub use crate::sim::vision::shroud_knowledge_state::SightRefreshTimers;
+#[cfg(test)]
+use crate::sim::vision::shroud_knowledge_state::{SightRefreshClient, SightRefreshClients};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) struct ShroudKnowledge {
+pub struct ShroudKnowledge {
     counter: i32,
     gap_counter: i32,
     /// Cell+13C, initialized to zero by CellClass47BD50. Source: gamemd.exe.
@@ -35,17 +40,17 @@ impl Default for ShroudKnowledge {
 }
 impl ShroudKnowledge {
     /// The shroud counter: positive is shrouded, zero or negative mapped.
-    pub(crate) fn counter(&self) -> i32 {
+    pub fn counter(&self) -> i32 {
         self.counter
     }
 
     /// Hostile gap generators covering the cell.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn gap_counter(&self) -> i32 {
+    pub fn gap_counter(&self) -> i32 {
         self.gap_counter
     }
 
-    pub(crate) fn friendly_gap_counter(&self) -> i32 {
+    pub fn friendly_gap_counter(&self) -> i32 {
         self.friendly_gap_counter
     }
 
@@ -61,26 +66,26 @@ impl ShroudKnowledge {
     }
 
     /// Mapped.
-    pub(crate) fn open(&self) -> bool {
+    pub fn open(&self) -> bool {
         self.open
     }
 
     /// Waiting for the reshroud sweep to conceal it.
-    pub(crate) fn pending(&self) -> bool {
+    pub fn pending(&self) -> bool {
         self.pending
     }
 
-    pub(crate) fn local_sources(&self) -> u32 {
+    pub fn local_sources(&self) -> u32 {
         self.local_sources
     }
 
-    pub(crate) fn allied_sources(&self) -> u32 {
+    pub fn allied_sources(&self) -> u32 {
         self.allied_sources
     }
 
     /// Sees for this frame only ([`Self::see_this_frame`]).
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn transient_visible(&self) -> bool {
+    pub fn transient_visible(&self) -> bool {
         self.transient_visible
     }
 
@@ -227,28 +232,28 @@ impl ShroudKnowledge {
         self.open = value;
     }
 
-    #[cfg(test)]
-    pub(super) fn set_counter_for_test(&mut self, value: i32) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_counter_for_test(&mut self, value: i32) {
         self.counter = value;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_gap_counter_for_test(&mut self, value: i32) {
         self.gap_counter = value;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_pending_for_test(&mut self, value: bool) {
         self.pending = value;
     }
 
-    #[cfg(test)]
-    pub(super) fn set_local_sources_for_test(&mut self, value: u32) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_local_sources_for_test(&mut self, value: u32) {
         self.local_sources = value;
     }
 
-    #[cfg(test)]
-    pub(super) fn set_transient_visible_for_test(&mut self, value: bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_transient_visible_for_test(&mut self, value: bool) {
         self.transient_visible = value;
     }
 
@@ -343,7 +348,7 @@ impl ShroudKnowledge {
 /// [`SightSource`]. Reconciliation must not turn an unchanged source into
 /// another reveal event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SightAdmission {
+pub struct SightAdmission {
     /// Whether this viewer's derived map contribution is still active.
     /// Older snapshots stored only active contributions.
     #[serde(default = "sight_latched_by_default")]
@@ -363,11 +368,11 @@ pub(crate) struct SightAdmission {
 /// derived contribution that client's map accepted; this is the sole owner of
 /// that client's latch and cached geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) struct SightSource {
-    pub(crate) latched: bool,
-    pub(crate) owner: InternedId,
-    pub(crate) origin: (u16, u16, i32),
-    pub(crate) radius: i32,
+pub struct SightSource {
+    pub latched: bool,
+    pub owner: InternedId,
+    pub origin: (u16, u16, i32),
+    pub radius: i32,
 }
 
 impl From<&SightAdmission> for SightSource {
@@ -407,91 +412,54 @@ impl Hash for SightAdmission {
     }
 }
 
-/// One retained native Type Sight integer, initialized by the existing
-/// production type reader. Exact zero and effective/clamped range are queries
-/// of this authority, never independently stored facts. Re-entry and
-/// snapshots retain the raw value (`InfantryUnlimbo51E0EF`,70AF87).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SightFacts {
-    range: i32,
-}
+#[cfg(all(test, tests_sim_world))]
+mod tests {
+    use super::*;
 
-impl SightFacts {
-    /// Synthetic constructor prior; production stamps the actual type value.
-    pub(crate) const fn new(range: u16) -> Self {
-        Self {
-            range: range as i32,
-        }
-    }
+    #[test]
+    fn sparse_viewer_clocks_avoid_default_storage_and_roundtrip() {
+        let viewer = InternedId::from_index(7);
+        let mut clocks = SightRefreshTimers::at_construction(33);
+        assert!(!clocks.by_viewer().is_stored());
+        assert_eq!(
+            clocks.timer(viewer),
+            crate::sim::timer::CdTimer::started(33, 0)
+        );
+        assert_eq!(
+            crate::util::save_codec::serialize(&clocks.by_viewer()).unwrap(),
+            crate::util::save_codec::serialize(&std::collections::BTreeMap::<
+                InternedId,
+                SightRefreshClient,
+            >::new())
+            .unwrap()
+        );
 
-    /// The raw signed type Sight value in cells.
-    pub(crate) const fn range(self) -> i32 {
-        self.range
-    }
+        clocks.set_last_height(viewer, 208);
+        clocks.reload(viewer, 34);
+        assert!(clocks.by_viewer().is_stored());
+        let plain = clocks.by_viewer().by_viewer_for_test().clone();
+        assert_eq!(
+            crate::util::save_codec::serialize(&clocks.by_viewer()).unwrap(),
+            crate::util::save_codec::serialize(&plain).unwrap()
+        );
+        assert_eq!(
+            crate::util::save_codec::layout::describe::<
+                crate::util::sparse::Sparse<SightRefreshClients>,
+            >()
+            .unwrap(),
+            crate::util::save_codec::layout::describe::<
+                std::collections::BTreeMap<InternedId, SightRefreshClient>,
+            >()
+            .unwrap()
+        );
 
-    /// The type's `Sight=` is exactly 0.
-    pub(crate) const fn is_zero(self) -> bool {
-        self.range == 0
-    }
-
-    /// Construction's existing native-reader Type Sight value.
-    pub(crate) fn stamp_type_sight(&mut self, sight: i32) {
-        self.range = sight;
-    }
-
-    /// Install a fixture's range.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_vision_range_for_test(&mut self, range: u16) {
-        self.range = i32::from(range);
-    }
-}
-
-/// Native Foot65C/664 countdown and Techno264 sight height, one logical
-/// native client per viewer. Admission release does not reset either history.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) struct SightRefreshTimers {
-    initial: crate::sim::timer::CdTimer,
-    by_viewer: std::collections::BTreeMap<InternedId, SightRefreshClient>,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-struct SightRefreshClient {
-    timer: crate::sim::timer::CdTimer,
-    last_height: i32,
-}
-impl SightRefreshTimers {
-    pub(crate) fn at_construction(frame: u32) -> Self {
-        Self {
-            initial: crate::sim::timer::CdTimer::started(frame as i32, 0),
-            by_viewer: Default::default(),
-        }
-    }
-    pub(crate) fn timer(&self, viewer: InternedId) -> crate::sim::timer::CdTimer {
-        self.by_viewer
-            .get(&viewer)
-            .map_or(self.initial, |state| state.timer)
-    }
-    pub(crate) fn last_height(&self, viewer: InternedId) -> i32 {
-        // Techno constructor6F2D9C initializes264 independently of sight250.
-        self.by_viewer
-            .get(&viewer)
-            .map_or(0, |state| state.last_height)
-    }
-    fn client_mut(&mut self, viewer: InternedId) -> &mut SightRefreshClient {
-        self.by_viewer.entry(viewer).or_insert(SightRefreshClient {
-            timer: self.initial,
-            last_height: 0,
-        })
-    }
-    pub(crate) fn set_last_height(&mut self, viewer: InternedId, height: i32) {
-        self.client_mut(viewer).last_height = height;
-    }
-    pub(crate) fn reload(&mut self, viewer: InternedId, frame: u32) {
-        self.client_mut(viewer).timer = crate::sim::timer::CdTimer::started(frame as i32, 15);
-    }
-
-    /// The viewer has its own countdown.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn has_timer_for_test(&self, viewer: InternedId) -> bool {
-        self.by_viewer.contains_key(&viewer)
+        let bytes = crate::util::save_codec::serialize(&clocks).unwrap();
+        let loaded: SightRefreshTimers = crate::util::save_codec::deserialize(&bytes).unwrap();
+        assert_eq!(loaded, clocks);
+        assert_eq!(
+            loaded.timer(viewer),
+            crate::sim::timer::CdTimer::started(34, 15)
+        );
+        assert_eq!(loaded.last_height(viewer), 208);
     }
 }

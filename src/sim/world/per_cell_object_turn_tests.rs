@@ -6,6 +6,9 @@ use crate::rules::ini_parser::IniFile;
 use crate::rules::locomotor_type::LocomotorKind;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::movement::locomotor::LocomotorState;
+use crate::sim::world::sim_state_access::rng_state;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::sim_state_access::set_next_stable_object_id_for_test;
 
 fn output_arrival_fixture() -> (Simulation, RuleSet) {
     use crate::map::entities::EntityCategory;
@@ -35,16 +38,21 @@ fn output_arrival_fixture() -> (Simulation, RuleSet) {
             GameEntity::test_default_of_category(id, name, "Americans", cell.0, cell.1, category);
         entity.set_owner_for_test(sim.intern("Americans"));
         entity.set_type_ref_for_test(sim.intern(name));
-        entity.lifecycle.set_in_limbo_for_test(false);
-        entity.lifecycle.set_cell_marked_for_test(true);
-        if category == EntityCategory::Infantry {
+        if category.is_infantry() {
             entity.locomotor = Some(LocomotorState::for_test_kind(LocomotorKind::Walk));
             entity
                 .navigation
                 .set_nav_com_for_test(Some(NavTargetRef::cell(15, 16)));
-            entity.set_in_playfield(false);
         }
         sim.substrate.entities.insert(entity);
+        let status = sim.substrate.entities.status_mut_for_test(id).unwrap();
+        status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+        status
+            .lifecycle_mut_for_test()
+            .set_cell_marked_for_test(true);
+        if category.is_infantry() {
+            status.set_in_playfield_for_test(false);
+        }
     }
     for message in [RadioMessage::Hello, RadioMessage::Tether] {
         assert_eq!(
@@ -75,7 +83,7 @@ fn infantry_arrival_runs_reciprocal_clearance_then_the_existing_foot_tail() {
     use crate::sim::radio;
 
     let (mut sim, rules) = output_arrival_fixture();
-    let rng_before = sim.rng_state();
+    let rng_before = rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng);
     sim.per_cell_process(
         1,
         PerCellReason::TurnComplete,
@@ -95,7 +103,7 @@ fn infantry_arrival_runs_reciprocal_clearance_then_the_existing_foot_tail() {
             .partner(),
         Some(2)
     );
-    assert!(!sim.substrate.entities.get(1).unwrap().in_playfield());
+    assert!(!sim.substrate.entities.status(1).unwrap().in_playfield());
 
     sim.per_cell_process(
         1,
@@ -125,13 +133,19 @@ fn infantry_arrival_runs_reciprocal_clearance_then_the_existing_foot_tail() {
         assert_eq!(entity.seldom.tether.partner(), None);
         assert!(entity.seldom.radio_contacts.is_empty());
     }
-    let infantry = sim.substrate.entities.get(1).unwrap();
+    let (infantry, infantry_status) = sim.substrate.entities.get_with_status(1).unwrap();
     assert_eq!(
         infantry.navigation.nav_com(),
         Some(NavTargetRef::cell(15, 16))
     );
-    assert!(infantry.in_playfield(), "the existing Foot tail still runs");
-    assert_eq!(sim.rng_state(), rng_before);
+    assert!(
+        infantry_status.in_playfield(),
+        "the existing Foot tail still runs"
+    );
+    assert_eq!(
+        rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng),
+        rng_before
+    );
 
     sim.per_cell_process(
         1,
@@ -180,7 +194,7 @@ fn an_untethered_infantry_arrival_preserves_its_contact_and_runs_the_foot_tail()
         assert_eq!(entity.seldom.tether.partner(), None);
         assert_eq!(entity.seldom.radio_contacts.slot(0), Some(partner));
     }
-    assert!(sim.substrate.entities.get(1).unwrap().in_playfield());
+    assert!(sim.substrate.entities.status(1).unwrap().in_playfield());
 }
 
 /// Object AI `0x005F3F8D` calls `Per_Cell_Process(2)` when a fall grounds,
@@ -212,24 +226,24 @@ fn a_parachute_landing_in_its_own_cell_runs_the_foot_body() {
     entity.set_falling_down_for_test(true);
     entity.set_fall_rate_for_test(-3);
     sim.substrate.entities.insert(entity);
-    sim.set_next_stable_object_id_for_test(2);
+    set_next_stable_object_id_for_test(&mut sim.substrate.next_stable_object_id, 2);
     assert!(matches!(
         sim.reveal(1),
         super::super::RevealOutcome::Revealed { .. }
     ));
     sim.substrate
         .entities
-        .get_mut(1)
+        .status_mut_for_test(1)
         .unwrap()
-        .set_in_playfield(false);
+        .set_in_playfield_for_test(false);
 
     sim.advance_live_object_turn(1, &rules, &mut techno_ai::ObjectAiCtx::default())
         .unwrap();
 
-    let entity = sim.substrate.entities.get(1).unwrap();
+    let (entity, status) = sim.substrate.entities.get_with_status(1).unwrap();
     assert!(!entity.is_falling_down(), "the fall grounded this turn");
     assert_eq!((entity.position.rx(), entity.position.ry()), (5, 5));
-    assert!(entity.in_playfield(), "the landing's Techno tail promotes");
+    assert!(status.in_playfield(), "the landing's Techno tail promotes");
 }
 
 /// Jumpjet54C8CB clears its destination and moving byte before PerCell(2),
@@ -331,7 +345,7 @@ fn a_jumpjet_touchdown_without_a_target_runs_the_class_null_setter() {
     assert_eq!(runtime.phase(), STATE_GROUND);
     assert!(!runtime.moving());
     assert!(
-        entity.attack_target.target().is_none(),
+        sim.substrate.entities.attack_target_of(id).is_none(),
         "no conditional range stop"
     );
     assert_eq!(entity.navigation.nav_com(), None);

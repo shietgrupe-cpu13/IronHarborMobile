@@ -13,21 +13,24 @@
 //! turn the mode off. The beacons themselves belong to
 //! [`crate::app::match_runtime::beacons`].
 //!
-//! RESIDUAL: DetermineAction answers 0x3D only when the hovered object
-//! passes its owner/cloak and type `+0xC9A` gates (`0x00692677..0x006926D9`);
-//! VERA answers it over any beacon. Trigger: an unselected player hovers a
-//! beacon cell holding a cloaked enemy or such a type. Effect: the click
-//! selects the beacon instead of nothing. Frequency: rare.
+//! Hover and release share the cell lookup. Point picking has already
+//! discarded concealed occupants. A second search could reveal them by
+//! changing the cursor over a beacon.
 //!
 //! ## Dependency rules
 //! - Part of the app layer — may depend on everything.
 
-use crate::app::AppState;
-use crate::app::match_runtime::beacons::{self, BeaconTarget};
+use crate::app::input::dispatch::SelectionCtx;
+use crate::app::match_runtime::beacons::{self, BeaconManager, BeaconTarget};
+use crate::app::match_runtime::session::{MatchSession, SessionMode};
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::UiSounds;
+use crate::ui::sidebar::gadget_flash::SidebarGadgetState;
 
 /// SetPlaceBeaconMode's argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BeaconModeRequest {
+pub enum BeaconModeRequest {
     /// -1. Native negates RepairMode (`+0x11B0`, read at `0x004AC96B`), not
     /// the beacon byte: the button never turns the mode off.
     Toggle,
@@ -37,10 +40,19 @@ pub(crate) enum BeaconModeRequest {
 
 /// The Display mode bytes SetPlaceBeaconMode reads and writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DisplayModes {
-    pub(crate) repair: bool,
-    pub(crate) sell: bool,
-    pub(crate) beacon: bool,
+pub struct DisplayModes {
+    pub repair: bool,
+    pub sell: bool,
+    pub beacon: bool,
+}
+
+/// The session a Phobos earliest-beacon removal needs to send the deletion
+/// its search makes (`DeleteBeacon(-1, -1)` broadcasts the found record).
+/// Only a request that turns the mode on passes one; modes turned off never
+/// reach `CanPlaceBeacon`, so they have nothing to remove.
+pub struct EarliestBeaconRemoval<'a> {
+    pub session: &'a mut MatchSession,
+    pub mode: SessionMode,
 }
 
 /// `DisplayClass::SetPlaceBeaconMode 0x004AC960`. Nothing changes when the
@@ -48,7 +60,7 @@ pub(crate) struct DisplayModes {
 /// pending (`+0x11A8`). Entry needs a free slot (`CanPlaceBeacon`,
 /// `0x004AC9AD`); otherwise the mode stays off, but Sell and Repair are
 /// still cleared (`0x004AC9C0..0x004AC9D5`). The caller unselects on entry.
-pub(crate) fn place_beacon_mode_transition(
+pub fn place_beacon_mode_transition(
     request: BeaconModeRequest,
     modes: DisplayModes,
     placement_armed: bool,
@@ -102,44 +114,74 @@ pub(crate) fn set_place_beacon_mode(state: &mut AppState, request: BeaconModeReq
     if next.beacon {
         crate::app::input::dispatch::unselect_all(state);
     }
+    let Some(next) = place_beacon_mode_transition(request, modes, placement_armed, can_place)
+    else {
+        return effects;
+    };
+    gadgets.apply_beacon_mode_transition(next.repair, next.sell, next.beacon);
+    if next.beacon {
+        crate::app::input::dispatch::unselect_all(ctx, sounds);
+    }
+    effects
 }
 
 /// `BeaconPlacementCommandClass::Execute 0x005370A0`: the key refuses
-/// GameMode 0 and 5.
-pub(crate) fn execute_command(state: &mut AppState) {
-    if beacons::feedback_mode(state.match_state.session_mode()) {
-        enter_placement_mode(state);
+/// GameMode 0 and 5, unless Phobos `AllowBeaconHotKeyInSinglePlayer` plays.
+pub fn execute_command(
+    ctx: &mut SelectionCtx<'_>,
+    gadgets: &mut SidebarGadgetState,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    sounds: &mut UiSounds,
+) -> beacons::BeaconEffects {
+    let allow_single_player = ctx.bus.rules().is_some_and(|rules| {
+        rules.phobos() && rules.phobos_globals.allow_beacon_hot_key_in_single_player
+    });
+    if beacons::hotkey_allowed(session_mode, allow_single_player) {
+        enter_placement_mode(ctx, gadgets, session, session_mode, sounds)
+    } else {
+        beacons::BeaconEffects::default()
     }
 }
 
 /// `Enter_Beacon_Placement_Mode 0x00731A30`, the button's whole action:
 /// refused once the local player is out (`[0x00A8B538]`).
-pub(crate) fn enter_placement_mode(state: &mut AppState) {
-    let defeated = state
-        .match_state
+pub fn enter_placement_mode(
+    ctx: &mut SelectionCtx<'_>,
+    gadgets: &mut SidebarGadgetState,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    sounds: &mut UiSounds,
+) -> beacons::BeaconEffects {
+    let defeated = ctx
+        .bus
         .sim_runtime
         .runtime()
         .is_none_or(|runtime| runtime.simulation.local_player_defeated());
-    if !defeated {
-        set_place_beacon_mode(state, BeaconModeRequest::Toggle);
+    if defeated {
+        return beacons::BeaconEffects::default();
     }
+    set_place_beacon_mode(
+        ctx,
+        gadgets,
+        sounds,
+        BeaconModeRequest::Toggle,
+        Some(EarliestBeaconRemoval {
+            session,
+            mode: session_mode,
+        }),
+    )
 }
 
 /// Whether DetermineAction's no-selection arm answers a beacon action.
-pub(crate) fn mode_active(state: &AppState) -> bool {
-    state
-        .match_state
-        .match_presentation
-        .sidebar_gadget_state
-        .place_beacon_mode_on
+pub fn mode_active(gadgets: &SidebarGadgetState) -> bool {
+    gadgets.place_beacon_mode_on
 }
 
 /// The coordinate both clicks and DetermineAction build from the Cell: its
 /// centre and level (`Level * 104`, `0x004AC05A..0x004AC09A`).
-fn cell_coord(state: &AppState, cell: (u16, u16)) -> [i32; 3] {
-    let level = state
-        .match_state
-        .sim_runtime
+fn cell_coord(sim_runtime: &SimHost, cell: (u16, u16)) -> [i32; 3] {
+    let level = sim_runtime
         .runtime()
         .and_then(|runtime| runtime.simulation.resolved_terrain())
         .and_then(|terrain| terrain.cell(cell.0, cell.1))
@@ -151,48 +193,88 @@ fn cell_coord(state: &AppState, cell: (u16, u16)) -> [i32; 3] {
     ]
 }
 
-/// DetermineAction's 0x3D test (`0x00431090` at `0x006927BC`).
-pub(crate) fn beacon_at_cell(state: &AppState, cell: (u16, u16)) -> bool {
-    state
-        .match_state
-        .match_presentation
-        .beacons
-        .find_at(cell_coord(state, cell))
-        .is_some()
+/// Find the exact house and slot for the cursor or a click. The click
+/// repeats the lookup in case the beacon moved since the last frame.
+pub fn beacon_at_cell(
+    beacons: &BeaconManager,
+    sim_runtime: &SimHost,
+    cell: (u16, u16),
+) -> Option<(usize, usize)> {
+    beacons.find_at(cell_coord(sim_runtime, cell))
 }
 
 /// BandBox_LeftUp's action 0x3C: PlaceBeacon for PlayerPtr unless the
-/// player is out, then the mode is left whatever happened.
-pub(crate) fn place_at_cell(state: &mut AppState, cell: (u16, u16)) {
-    let defeated = state
-        .match_state
+/// player is out, then the mode is left whatever happened. Returns the
+/// minimap effects for the caller to apply.
+pub fn place_at_cell(
+    ctx: &mut SelectionCtx<'_>,
+    gadgets: &mut SidebarGadgetState,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+    cell: (u16, u16),
+) -> beacons::BeaconEffects {
+    let defeated = ctx
+        .bus
         .sim_runtime
         .runtime()
         .is_none_or(|runtime| runtime.simulation.local_player_defeated());
-    if !defeated && let Some(house) = beacons::local_house_index(state) {
-        let coord = cell_coord(state, cell);
-        beacons::place_beacon(state, house, coord, None);
+    let mut minimap_effects = beacons::BeaconEffects::default();
+    if !defeated && let Some(house) = beacons::local_house_index(ctx.bus.sim_runtime) {
+        let coord = cell_coord(ctx.bus.sim_runtime, cell);
+        let rules = ctx.bus.rules();
+        let effects = beacons::place_beacon(
+            ctx.beacons,
+            ctx.bus.sim_runtime,
+            session,
+            ctx.match_audio,
+            session_mode,
+            rules,
+            house,
+            coord,
+            None,
+        );
+        for message in effects.hud_messages {
+            let mut msg_ctx = ctx.bus.message_ctx();
+            crate::app::input::messages::post_hud_message(&mut msg_ctx, strings, sounds, message);
+        }
+        minimap_effects = beacons::BeaconEffects {
+            hud_messages: Vec::new(),
+            radar_event: effects.radar_event,
+            erase_minimap_coord: effects.erase_minimap_coord,
+        };
     }
-    set_place_beacon_mode(state, BeaconModeRequest::Off);
+    set_place_beacon_mode(ctx, gadgets, sounds, BeaconModeRequest::Off, None);
+    minimap_effects
 }
 
-/// BandBox_LeftUp's action 0x3D: `SelectBeacon 0x00430F70` at the Cell.
-pub(crate) fn select_at_cell(state: &mut AppState, cell: (u16, u16)) {
-    let coord = cell_coord(state, cell);
-    if let Some((house, slot)) = state.match_state.match_presentation.beacons.find_at(coord) {
-        crate::app::input::dispatch::unselect_all(state);
-        state
-            .match_state
-            .match_presentation
-            .beacons
-            .set_selected(house, slot);
-    }
+/// Apply the selection resolved for this release before handling any unit.
+pub fn select_beacon(
+    ctx: &mut SelectionCtx<'_>,
+    sounds: &mut UiSounds,
+    (house, slot): (usize, usize),
+) {
+    crate::app::input::dispatch::unselect_all(ctx, sounds);
+    ctx.beacons.set_selected(house, slot);
 }
 
 /// `DeleteCommand 0x00731A10`'s beacon arm: with no planning node to delete,
-/// `DeleteBeacon(-1, -1)` (`0x00731A24`).
-pub(crate) fn delete_selected(state: &mut AppState) {
-    beacons::delete_beacon(state, BeaconTarget::Selected);
+/// `DeleteBeacon(-1, -1)` (`0x00731A24`). Returns minimap effects for the
+/// caller to apply.
+pub fn delete_selected(
+    beacons: &mut BeaconManager,
+    sim_runtime: &SimHost,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+) -> beacons::BeaconEffects {
+    beacons::delete_beacon(
+        beacons,
+        sim_runtime,
+        session,
+        session_mode,
+        BeaconTarget::Selected,
+    )
 }
 
 #[cfg(all(test, tests_app_input_a_c))]
@@ -200,6 +282,7 @@ mod tests {
     use super::*;
     use crate::app::match_runtime::beacons::feedback_mode;
     use crate::app::match_runtime::session::SessionMode;
+    use crate::sim::vision_fixtures::FogStateFixtures;
 
     const OFF: DisplayModes = DisplayModes {
         repair: false,
@@ -255,5 +338,137 @@ mod tests {
             "no free slot: off, Sell cleared anyway"
         );
         assert_eq!(place_beacon_mode_transition(toggle, sell, true, true), None);
+    }
+
+    #[test]
+    fn only_a_full_entry_spends_the_earliest_removal() {
+        let toggle = BeaconModeRequest::Toggle;
+        assert!(spends_earliest_beacon_removal(
+            toggle, OFF, false, false, true
+        ));
+        assert!(
+            !spends_earliest_beacon_removal(toggle, OFF, false, true, true),
+            "a free slot needs no removal"
+        );
+        assert!(
+            !spends_earliest_beacon_removal(toggle, OFF, false, false, false),
+            "Phobos off, or the key off"
+        );
+        assert!(
+            !spends_earliest_beacon_removal(BeaconModeRequest::Off, OFF, false, false, true),
+            "turning the mode off never reaches CanPlaceBeacon"
+        );
+        assert!(
+            !spends_earliest_beacon_removal(toggle, OFF, true, false, true),
+            "a pending placement returns first"
+        );
+        assert!(
+            !spends_earliest_beacon_removal(
+                toggle,
+                DisplayModes {
+                    repair: true,
+                    ..OFF
+                },
+                false,
+                false,
+                true
+            ),
+            "Repair makes the toggle ask for off"
+        );
+        assert!(
+            !spends_earliest_beacon_removal(
+                toggle,
+                DisplayModes {
+                    beacon: true,
+                    ..OFF
+                },
+                false,
+                false,
+                true
+            ),
+            "the mode is already on"
+        );
+    }
+
+    fn hover_gate_fixture() -> (
+        crate::sim::world::Simulation,
+        crate::rules::ruleset::RuleSet,
+        crate::sim::intern::InternedId,
+    ) {
+        let rules = crate::rules::ruleset::RuleSet::from_ini(
+            &crate::rules::ini_parser::IniFile::from_str(
+                "[InfantryTypes]\n0=E1\n\
+                 [BuildingTypes]\n0=LAMP\n1=GAPB\n\
+                 [E1]\nStrength=100\nCloakable=yes\n\
+                 [LAMP]\nStrength=6000\nInvisibleInGame=yes\nSelectable=no\n\
+                 [GAPB]\nStrength=500\nCloakable=yes\n",
+            ),
+        )
+        .unwrap();
+        let mut sim = crate::sim::world::Simulation::new();
+        sim.fog_mut_for_test().set_width_for_test(32);
+        sim.fog_mut_for_test().set_height_for_test(32);
+        sim.resolve_type_handles(&rules);
+        let player = sim.intern("Player");
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(player));
+        sim.fog_mut_for_test().reveal_all_for_owner(player);
+        (sim, rules, player)
+    }
+
+    fn cell_world_point(cell: (u16, u16)) -> (f32, f32) {
+        let (nw_x, nw_y) = crate::map::terrain::iso_to_screen(cell.0, cell.1, 0);
+        (
+            nw_x + crate::map::terrain::TILE_WIDTH / 2.0,
+            nw_y + crate::map::terrain::TILE_HEIGHT / 2.0,
+        )
+    }
+
+    #[test]
+    fn concealed_occupants_do_not_disclose_themselves_through_beacon_selection() {
+        use crate::app::input::entity_pick::{hover_object_at_point, presented_for};
+        use crate::sim::cloak_disguise::CloakRuntime;
+
+        let cell = (10, 10);
+        let (x, y) = cell_world_point(cell);
+        for kind in [None, Some("E1"), Some("LAMP"), Some("GAPB")] {
+            let (mut sim, rules, _) = hover_gate_fixture();
+            if let Some(kind) = kind {
+                let id = sim.spawn_object(kind, "Enemy", cell.0, cell.1, 0, &rules).unwrap();
+                if kind != "LAMP" {
+                    let mut cloak = CloakRuntime::new(0);
+                    if kind == "E1" {
+                        cloak.set_state_for_test(2);
+                    } else {
+                        cloak.set_building_stage_for_test(15);
+                    }
+                    sim.entities_mut_for_test()
+                        .get_mut(id)
+                        .unwrap()
+                        .set_cloak_for_test(Some(Box::new(cloak)));
+                }
+            }
+            let mut runtime = crate::sim::runtime::SimRuntime::from_simulation(sim);
+            runtime.resources_mut().rules = rules.clone();
+            let mut host = SimHost::without_drivers_for_test();
+            host.install(Some(runtime));
+            let config = crate::app::config::Config::new(None);
+            let sim = &host.runtime().unwrap().simulation;
+            let world = presented_for(&config, &host, false, None, Some(&rules), sim);
+            assert!(hover_object_at_point(world, x, y, "Player", false).is_none(), "{kind:?}");
+
+            let mut beacons = BeaconManager::default();
+            assert_eq!(beacon_at_cell(&beacons, &host, cell), None);
+            let slot = beacons.store(0, cell_coord(&host, cell), None).unwrap();
+            assert_eq!(beacon_at_cell(&beacons, &host, cell), Some((0, slot)));
+            let (house, hit) = beacon_at_cell(&beacons, &host, cell).unwrap();
+            beacons.set_selected(house, hit);
+            assert_eq!(beacons.selected_of(0), Some(slot));
+
+            // A replacement between cursor update and release must not
+            // leave the old location selectable.
+            beacons.store(0, cell_coord(&host, (24, 24)), Some(slot)).unwrap();
+            assert_eq!(beacon_at_cell(&beacons, &host, cell), None);
+        }
     }
 }

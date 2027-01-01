@@ -16,6 +16,9 @@ use crate::sim::overlay_mark_host::OverlayCellAnimGround;
 use crate::sim::world::Simulation;
 
 use super::load_object_lifecycle::{LoadOverlayHandle, LoadOverlayLifecycleError};
+use crate::sim::anim_class::spawn_anim_at_world_with_constructor;
+use crate::sim::overlay_mark_host::construct_overlay_cell_anim;
+use crate::sim::overlay_mark_host::tint_overlay_cell_anim;
 
 const TILE_ANIM_DRAW_FLAGS: u32 = 0x1600;
 
@@ -83,15 +86,35 @@ impl<'a> SimulationAuthoredLoadHost<'a> {
         );
         descriptor.type_name = self.sim.interner.intern(anim_name);
         let native_unique_id = self.next_native_id()?;
+        let id = spawn_anim_at_world_with_constructor(
+            self.sim.object_placement_scope_depth(),
+            &mut self.sim.substrate,
+            &mut self.sim.interner,
+            &mut self.sim.terrain_objects,
+            &self.sim.ore_growth_config,
+            &mut self.sim.ore_growth_state,
+            &self.sim.session,
+            &mut self.sim.scenario_rng,
+            &mut self.sim.native_unique_ids,
+            &mut self.sim.lifecycle_test_events,
+            &mut self.sim.sound_events,
+            &mut self.sim.projectiles,
+            &mut self.sim.map.resolved_terrain,
+            &self.sim.map.shared_cell_dummy,
+            &mut self.sim.map.overlay_grid,
+            &mut self.sim.map.smudge_grid,
+            &mut self.sim.dirty_cells,
+            &mut self.sim.alpha_shapes,
+            self.rules,
+            descriptor,
+            world,
+            AnimConstructorInput::AssignedIdentity(native_unique_id),
+            Some(&self.sim.houses),
+        )?;
+        // What the constructor left for the world lands with it, at load.
         self.sim
-            .spawn_anim_at_world_with_constructor(
-                self.rules,
-                descriptor,
-                world,
-                AnimConstructorInput::AssignedIdentity(native_unique_id),
-                &mut crate::sim::world::FrameEffects::default(),
-            )
-            .map_err(Into::into)
+            .apply_world_follow_ups(self.rules, &mut crate::sim::world::FrameEffects::default());
+        Ok(id)
     }
 }
 
@@ -102,7 +125,7 @@ impl AuthoredOverlayLoadHost for SimulationAuthoredLoadHost<'_> {
 
     fn try_construct_overlay(
         &mut self,
-        _overlay_id: u8,
+        _overlay_id: crate::rules::overlay_types::OverlayId,
         cell: (u16, u16),
     ) -> Result<Option<Self::Handle>, Self::Error> {
         if self.sim.native_unique_ids.is_none() {
@@ -243,12 +266,30 @@ impl AuthoredOverlayLoadHost for SimulationAuthoredLoadHost<'_> {
         let native_unique_id = self.next_native_id()?;
         // The common constructor publishes the original cell's light read
         // into the same ordered initialization timeline as later buildings.
-        Ok(self.sim.construct_overlay_cell_anim(
+        Ok(construct_overlay_cell_anim(
+            self.sim.object_placement_scope_depth(),
+            &mut self.sim.substrate,
+            &mut self.sim.interner,
+            &mut self.sim.terrain_objects,
+            &self.sim.ore_growth_config,
+            &mut self.sim.ore_growth_state,
+            &self.sim.session,
+            &mut self.sim.scenario_rng,
+            &mut self.sim.native_unique_ids,
+            &mut self.sim.lifecycle_test_events,
+            &mut self.sim.sound_events,
+            &mut self.sim.projectiles,
+            &mut self.sim.map.resolved_terrain,
+            &self.sim.map.shared_cell_dummy,
+            &mut self.sim.map.overlay_grid,
+            &mut self.sim.map.smudge_grid,
+            &mut self.sim.dirty_cells,
+            &mut self.sim.alpha_shapes,
             self.rules,
             request,
             ground,
             AnimConstructorInput::AssignedIdentity(native_unique_id),
-            &mut super::FrameEffects::default(),
+            Some(&self.sim.houses),
         )?)
     }
 
@@ -257,7 +298,13 @@ impl AuthoredOverlayLoadHost for SimulationAuthoredLoadHost<'_> {
         anim: Self::CellAnim,
         tiberium: crate::rules::tiberium_type::TiberiumTypeId,
     ) {
-        self.sim.tint_overlay_cell_anim(self.rules, anim, tiberium);
+        tint_overlay_cell_anim(
+            &mut self.sim.substrate.anims,
+            &mut self.sim.lighting_sources,
+            self.rules,
+            anim,
+            tiberium,
+        );
     }
 
     fn finish_common(&mut self, handle: Self::Handle) -> Result<(), Self::Error> {
@@ -344,7 +391,11 @@ mod tests {
         sim.session
             .set_map_name_for_test("authored ART owner".into());
         sim.native_unique_ids = Some(NativeUniqueIdCursor::test_at_current_value(700));
-        let before_rng = sim.rng_state();
+        let before_rng = crate::sim::world::sim_state_access::rng_state(
+            &sim.scenario_rng,
+            &sim.main_rng,
+            &sim.mapgen_rng,
+        );
         SimulationAuthoredLoadHost::new(&mut sim, &mut rules, &assets, "TEM", "TEMPERATE")
             .construct_terrain_attached_anim(&request)
             .expect("bind the map-discovered root before construction");
@@ -356,13 +407,24 @@ mod tests {
         assert_eq!(anim.z_adjust(), -7);
         assert!(anim.terrain_attached() && anim.use_cell_drawer() && anim.start_sound_active());
         assert_eq!(
-            sim.anim_display_layer(id, &rules),
+            crate::sim::anim_class::anim_display_layer(
+                &sim.substrate.anims,
+                &sim.substrate.entities,
+                &sim.interner,
+                sim.map.resolved_terrain.as_ref(),
+                id,
+                &rules
+            ),
             Some(DisplayLayer::GROUND)
         );
         assert_eq!(sim.substrate.display.members(DisplayLayer::GROUND), &[id]);
         assert_eq!(sim.live_object_order_snapshot(), vec![id]);
         assert_eq!(
-            sim.rng_state(),
+            crate::sim::world::sim_state_access::rng_state(
+                &sim.scenario_rng,
+                &sim.main_rng,
+                &sim.mapgen_rng
+            ),
             before_rng,
             "no RandomRate means no constructor draw"
         );
@@ -394,11 +456,37 @@ mod tests {
                 .expect("snapshot accepts the final bound owner")
                 .sim;
         restored.restore_after_snapshot_load().unwrap();
-        restored.retain_process_state_for_load(crate::sim::world::SnapshotProcessState::Live(&sim));
-        assert_eq!(restored.rng_state(), sim.rng_state());
+        crate::sim::world::sim_state_access::retain_process_state_for_load(
+            &mut restored.substrate.raw_cell_occupation,
+            &mut restored.session,
+            &mut restored.main_rng,
+            &mut restored.mapgen_rng,
+            &mut restored.map.resolved_terrain,
+            &mut restored.map.shared_cell_dummy,
+            crate::sim::world::SnapshotProcessState::Live(&sim),
+        );
+        assert_eq!(
+            crate::sim::world::sim_state_access::rng_state(
+                &restored.scenario_rng,
+                &restored.main_rng,
+                &restored.mapgen_rng
+            ),
+            crate::sim::world::sim_state_access::rng_state(
+                &sim.scenario_rng,
+                &sim.main_rng,
+                &sim.mapgen_rng
+            )
+        );
         assert_eq!(restored.state_hash(), sim.state_hash());
         assert_eq!(
-            restored.anim_display_layer(id, &rules),
+            crate::sim::anim_class::anim_display_layer(
+                &restored.substrate.anims,
+                &restored.substrate.entities,
+                &restored.interner,
+                restored.map.resolved_terrain.as_ref(),
+                id,
+                &rules
+            ),
             Some(DisplayLayer::GROUND)
         );
 
@@ -420,5 +508,70 @@ mod tests {
         .unwrap();
         assert_eq!(reload_rules.simulation_config_hash(), bound_rules_hash);
         assert_eq!(reload.state_hash(), sim.state_hash());
+    }
+
+    /// A rock the map places on a cliff's steep ramp stays there and units
+    /// walk around it.
+    #[test]
+    fn a_map_rock_on_a_steep_cell_blocks_the_path() {
+        use crate::map::authored_overlay::{AuthoredOverlayFinalizer, NativeOverlayMapShape};
+        use crate::map::cell_index::CellGrid;
+        use crate::map::map_file::AuthoredOverlayPackReceipt;
+        use crate::map::overlay::{OverlayDataPack, OverlayIdentityPack};
+        use crate::sim::pathfinding::{PathGrid, find_path};
+
+        const ROCK: (u16, u16) = (6, 6);
+        let root = TestDirectory::new("authored-steep-rock");
+        let assets = AssetManager::from_loose_root_for_test(root.path());
+        let mut rules = load_rules();
+        let overlays = crate::rules::overlay_types::OverlayTypeRegistry::from_ini(
+            &IniFile::from_str(
+                "[OverlayTypes]\n0=ROCK\n\
+                 [ROCK]\nIsARock=yes\nLand=Rock\nNoUseTileLandType=yes\n",
+            ),
+            None,
+        );
+        let load = |identity: Vec<u8>, sim: &mut Simulation, rules: &mut RuleSet| {
+            let mut terrain = crate::map::resolved_terrain::test_grid(
+                13,
+                13,
+                crate::map::resolved_terrain::test_loader_clear_cell,
+            );
+            terrain
+                .cell_mut_for_test(ROCK.0, ROCK.1)
+                .expect("steep cell")
+                .slope_type = 8;
+            let mut host = SimulationAuthoredLoadHost::new(sim, rules, &assets, "TEM", "TEMPERATE");
+            let payload = AuthoredOverlayFinalizer::new(
+                &mut terrain,
+                NativeOverlayMapShape::new(6, 6),
+                &overlays,
+                &Default::default(),
+                &std::collections::BTreeSet::from([0]),
+                4,
+                crate::rules::rule_policy::AuthoredCratePolicy::Keep,
+                &mut host,
+            )
+            .run(AuthoredOverlayPackReceipt::from_parts_for_test(
+                OverlayIdentityPack::from_decoded(identity, CellGrid::Retail),
+                OverlayDataPack::from_decoded(Vec::new(), CellGrid::Retail),
+            ))
+            .expect("load the overlay packs");
+            let overlay =
+                crate::sim::overlay_grid::OverlayGrid::from_finalized_map_payload(payload)
+                    .cell(ROCK.0, ROCK.1)
+                    .overlay_id;
+            let path = find_path(&PathGrid::from_resolved_terrain(&terrain), (6, 4), (6, 8))
+                .expect("open ground around the steep cell");
+            (overlay, path.contains(&ROCK))
+        };
+        let mut sim = Simulation::with_seed(0);
+        sim.native_unique_ids = Some(NativeUniqueIdCursor::test_at_current_value(700));
+
+        let empty = vec![u8::MAX; 512 * 7];
+        assert_eq!(load(empty.clone(), &mut sim, &mut rules), (None, true));
+        let mut rock = empty;
+        rock[usize::from(ROCK.1) * 512 + usize::from(ROCK.0)] = 0;
+        assert_eq!(load(rock, &mut sim, &mut rules), (Some(0), false));
     }
 }

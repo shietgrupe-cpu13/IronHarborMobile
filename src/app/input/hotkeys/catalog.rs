@@ -5,7 +5,7 @@
 use super::HotkeyCommand;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CommandMetadata {
+pub struct CommandMetadata {
     pub command: HotkeyCommand,
     pub ini_name: &'static str,
     pub name_key: &'static str,
@@ -28,7 +28,7 @@ macro_rules! command {
     };
 }
 
-pub(crate) fn registered_commands() -> &'static [CommandMetadata] {
+pub fn registered_commands() -> &'static [CommandMetadata] {
     use std::sync::OnceLock;
     static ALL: OnceLock<Vec<CommandMetadata>> = OnceLock::new();
     ALL.get_or_init(|| {
@@ -43,16 +43,15 @@ pub(crate) fn registered_commands() -> &'static [CommandMetadata] {
         all.extend_from_slice(&CAMERA_COMMANDS);
         all.extend_from_slice(&SHORTCUT_COMMANDS);
         all.extend_from_slice(&VERA_COMMANDS);
-        #[cfg(feature = "phobos")]
         all.extend_from_slice(&PHOBOS_COMMANDS);
         all
     })
 }
 
 /// Original gamemd registration only; the keyboard-page fixture compares it
-/// row for row, so VeraX's own commands stay outside it.
-#[cfg(test)]
-pub(crate) fn retail_commands() -> &'static [CommandMetadata] {
+/// row for row, so VERA's own commands stay outside it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn retail_commands() -> &'static [CommandMetadata] {
     &RETAIL_COMMANDS
 }
 
@@ -65,7 +64,7 @@ pub(crate) fn retail_commands() -> &'static [CommandMetadata] {
 /// commands. Its name, like the camera commands' names and descriptions, is a
 /// `VERA:` label: the page reads it from VERA's language files, not the CSF
 /// (`app::input::keyboard::open`).
-pub(crate) const VERA_CATEGORY_KEY: &str = "VERA:HotkeyCategory";
+pub const VERA_CATEGORY_KEY: &str = "VERA:HotkeyCategory";
 
 /// Optional bindings: ordinary arrow fallback and retail W/A/S/D bindings
 /// remain unchanged until the player assigns a camera command in Keyboard.
@@ -109,7 +108,7 @@ const CAMERA_COMMANDS: [CommandMetadata; 4] = [
 /// (`hotkeys::VERA_DEFAULT_KEYS`). Each name is the Options page's label for
 /// the same setting, but Thread Stats', Ferry's, Relation Colours' and the two
 /// Formation commands', which have none; each category literal is [`VERA_CATEGORY_KEY`].
-const SHORTCUT_COMMANDS: [CommandMetadata; 13] = [
+const SHORTCUT_COMMANDS: [CommandMetadata; 27] = [
     command!(
         HotkeyCommand::PerformanceStats,
         "PerformanceStats",
@@ -183,11 +182,27 @@ const SHORTCUT_COMMANDS: [CommandMetadata; 13] = [
         None
     ),
     command!(
+        HotkeyCommand::MoveTogether,
+        "MoveTogether",
+        "VERA:MoveTogether",
+        "VERA:HotkeyCategory",
+        "VERA:MoveTogetherDesc",
+        None
+    ),
+    command!(
         HotkeyCommand::Ferry,
         "Ferry",
         "VERA:Ferry",
         "VERA:HotkeyCategory",
         "VERA:FerryDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::GuardZone,
+        "GuardZone",
+        "VERA:GuardZone",
+        "VERA:HotkeyCategory",
+        "VERA:GuardZoneDesc",
         None
     ),
     command!(
@@ -199,11 +214,35 @@ const SHORTCUT_COMMANDS: [CommandMetadata; 13] = [
         None
     ),
     command!(
+        HotkeyCommand::AircraftTab,
+        "AircraftTab",
+        "VERA:AircraftTab",
+        "VERA:HotkeyCategory",
+        "VERA:AircraftTabDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::NavalTab,
+        "NavalTab",
+        "VERA:NavalTab",
+        "VERA:HotkeyCategory",
+        "VERA:NavalTabDesc",
+        None
+    ),
+    command!(
         HotkeyCommand::RelationColors,
         "RelationColors",
         "VERA:RelationColors",
         "VERA:HotkeyCategory",
         "VERA:RelationColorsDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::TeamColours,
+        "TeamColours",
+        "VERA:TeamColours",
+        "VERA:HotkeyCategory",
+        "VERA:TeamColoursDesc",
         None
     ),
     command!(
@@ -214,9 +253,81 @@ const SHORTCUT_COMMANDS: [CommandMetadata; 13] = [
         "VERA:ConvenienceHelpHelp",
         None
     ),
+    command!(
+        HotkeyCommand::CheatPanel,
+        "CheatPanel",
+        "VERA:CheatPanel",
+        "VERA:HotkeyCategory",
+        "VERA:CheatPanelDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::Copilot,
+        "Copilot",
+        "VERA:CopilotToggle",
+        "VERA:HotkeyCategory",
+        "VERA:CopilotToggleDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::CopilotBeacon,
+        "CopilotBeacon",
+        "VERA:CopilotBeacon",
+        "VERA:HotkeyCategory",
+        "VERA:CopilotBeaconDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::CopilotClearBeacon,
+        "CopilotClearBeacon",
+        "VERA:CopilotClearBeacon",
+        "VERA:HotkeyCategory",
+        "VERA:CopilotClearBeaconDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::CopilotBeaconPriority,
+        "CopilotBeaconPriority",
+        "VERA:CopilotBeaconPriority",
+        "VERA:HotkeyCategory",
+        "VERA:CopilotBeaconPriorityDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::CopilotPause,
+        "CopilotPause",
+        "VERA:CopilotPause",
+        "VERA:HotkeyCategory",
+        "VERA:CopilotPauseDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::CopilotDelegateAll,
+        "CopilotDelegateAll",
+        "VERA:CopilotDelegateAll",
+        "VERA:HotkeyCategory",
+        "VERA:CopilotDelegateAllDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::CopilotDelegateSelected,
+        "CopilotDelegateSelected",
+        "VERA:CopilotDelegateSelected",
+        "VERA:HotkeyCategory",
+        "VERA:CopilotDelegateSelectedDesc",
+        None
+    ),
+    command!(
+        HotkeyCommand::ToggleHdArt,
+        "ToggleHdArt",
+        "VERA:ToggleHdArt",
+        "VERA:HotkeyCategory",
+        "VERA:ToggleHdArtDesc",
+        None
+    ),
 ];
 
-const RETAIL_COMMANDS: [CommandMetadata; 87] = [
+const RETAIL_COMMANDS: [CommandMetadata; 86] = [
     command!(
         HotkeyCommand::Follow,
         "Follow",
@@ -889,14 +1000,8 @@ const RETAIL_COMMANDS: [CommandMetadata; 87] = [
         "TXT_SCRNCAP_DESC",
         None
     ),
-    command!(
-        HotkeyCommand::PageUser,
-        "PageUser",
-        "TXT_PAGEUSER",
-        "TXT_INTERFACE",
-        "TXT_PAGEUSER_DESC",
-        None
-    ),
+    // VERA omits PageUser (gamemd 0x00537E50): the friend pager belongs
+    // to the online lobby. Old KEYBOARDMD.INI assignments must not open it in play.
     command!(
         HotkeyCommand::CursorCheat,
         "CursorCheat",
@@ -946,7 +1051,6 @@ pub(crate) fn is_ares_command(command: HotkeyCommand) -> bool {
 
 /// Phobos `FireTacticalSW1..10` and `Toggle Super Weapon Sidebar`.
 /// `FireTacticalSW.ini` reads the CSF keys `TXT_FIRE_TACTICAL_SW_XX[_DESC]`.
-#[cfg(feature = "phobos")]
 const PHOBOS_COMMANDS: [CommandMetadata; 11] = [
     command!(
         HotkeyCommand::FireTacticalSw(0),

@@ -1,5 +1,7 @@
 use crate::sim::combat::TargetKind;
 use crate::sim::components::NavTargetRef;
+use crate::sim::psychic_detection::psychic_detection_sites;
+use crate::sim::psychic_detection::techno_intent_psychically_detected;
 use crate::sim::world::Simulation;
 
 /// `0x0043B150` on retail rules: an enemy tank's intent shows to the local
@@ -17,16 +19,40 @@ fn a_psychic_sensor_senses_an_enemy_target_or_destination_in_range() {
         let Some(viewer) = sim.session.current_house() else {
             return false;
         };
-        let sites: Vec<_> = sim.psychic_detection_sites(viewer, &rules).collect();
+        let sites: Vec<_> = psychic_detection_sites(
+            &sim.substrate.entities,
+            &sim.interner,
+            sim.map.resolved_terrain.as_ref(),
+            &sim.power_states,
+            sim.session.binary_frame(),
+            viewer,
+            &rules,
+        )
+        .collect();
         let cells = sim
+            .map
             .resolved_terrain
             .as_ref()
             .map(crate::map::resolved_terrain::NativeCellQuery::isolated);
-        sim.techno_intent_psychically_detected(tank, viewer, &sites, cells.as_ref())
+        techno_intent_psychically_detected(
+            &sim.substrate.entities,
+            &sim.substrate.voxel_anims,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.house_alliances,
+            tank,
+            viewer,
+            &sites,
+            cells.as_ref(),
+        )
     };
     let set = |sim: &mut Simulation, target: Option<TargetKind>, nav: Option<NavTargetRef>| {
-        let entity = sim.substrate.entities.get_mut(tank).unwrap();
-        entity.attack_target.set_for_test(target);
+        let (entity, attack_target) = sim
+            .substrate
+            .entities
+            .get_mut_with_attack_target(tank)
+            .unwrap();
+        attack_target.set_for_test(target);
         entity.navigation.set_nav_com_for_test(nav);
     };
     let near = Some(TargetKind::Cell(18, 18));

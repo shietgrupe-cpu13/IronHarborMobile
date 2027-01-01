@@ -16,6 +16,7 @@ use crate::sim::movement::FacingClass;
 use crate::sim::movement::turret::{body_facing_to_turret, facing_update};
 use crate::sim::power_system::PowerState;
 use crate::sim::world::Simulation;
+use crate::sim::world::path_grid_snapshot;
 
 /// Unit736F78..736FAC re-aims a turret on FACING before Facing_Update,
 /// including when +6AF blocks that later routine's ordinary aiming arm.
@@ -67,7 +68,7 @@ fn retail_ifv_retargets_its_turret_during_an_unfinished_turn() {
             .into_iter()
             .map(|payload| CommandEnvelope::new(owner, sim.session.tick() + 1, payload))
             .collect();
-        let grid = sim.path_grid_snapshot();
+        let grid = path_grid_snapshot(&sim.map.path_grid);
         let output = sim.advance_tick(&orders, Some(rules), grid.as_deref(), None, 67);
         assert!(output.frame_committed, "the ordinary frame advances");
         output
@@ -82,14 +83,25 @@ fn retail_ifv_retargets_its_turret_during_an_unfinished_turn() {
     );
     advance(&mut sim, None);
     let actor = sim.substrate.entities.get(ifv).unwrap();
-    let first_aim =
-        crate::sim::movement::turret::facing_toward_target(actor, &TargetKind::Entity(first), &sim)
-            .unwrap();
+    let first_aim = crate::sim::movement::turret::facing_toward_target(
+        actor,
+        &TargetKind::Entity(first),
+        &sim.substrate.entities,
+        &sim.terrain_objects,
+        sim.map.resolved_terrain.as_ref(),
+    )
+    .unwrap();
     assert_eq!(
         actor.barrel_facing.as_ref().unwrap().destination(),
         first_aim
     );
-    assert!(actor.turret_rotation_latch.is_set());
+    assert!(
+        sim.substrate
+            .entities
+            .turret_rotation_latch(ifv)
+            .unwrap()
+            .is_set()
+    );
     assert!(
         actor
             .barrel_facing
@@ -107,11 +119,15 @@ fn retail_ifv_retargets_its_turret_during_an_unfinished_turn() {
     );
     let actor = sim.substrate.entities.get(ifv).unwrap();
     assert_eq!(
-        actor.attack_target.target(),
+        sim.substrate.entities.attack_target_of(ifv),
         Some(TargetKind::Entity(second))
     );
     assert!(
-        actor.turret_rotation_latch.is_set(),
+        sim.substrate
+            .entities
+            .turret_rotation_latch(ifv)
+            .unwrap()
+            .is_set(),
         "retargeting did not clear the live latch"
     );
     assert!(
@@ -124,13 +140,28 @@ fn retail_ifv_retargets_its_turret_during_an_unfinished_turn() {
     let expected = crate::sim::movement::turret::facing_toward_target(
         actor,
         &TargetKind::Entity(second),
-        &sim,
+        &sim.substrate.entities,
+        &sim.terrain_objects,
+        sim.map.resolved_terrain.as_ref(),
     )
     .unwrap();
     assert_ne!(expected, first_aim);
     assert_eq!(
         super::fire_error_world::FireSubject {
-            world: &sim,
+            occupancy: &sim.substrate.occupancy,
+            entities: &sim.substrate.entities,
+            spawn_managers: &sim.substrate.spawn_managers,
+            bombs: &sim.bombs,
+            voxel_anims: &sim.substrate.voxel_anims,
+            interner: &sim.interner,
+            terrain_objects: &sim.terrain_objects,
+            session: &sim.session,
+            alliances: &sim.house_alliances,
+            active_wave_links: &sim.active_wave_links,
+            houses: &sim.houses,
+            terrain: sim.map.resolved_terrain.as_ref(),
+            overlays: sim.map.overlay_grid.as_ref(),
+            power_states: &sim.power_states,
             rules,
             fog: None,
             firer: actor,
@@ -221,9 +252,8 @@ fn unit_authoritative_fire_kills_target_via_advance_tick() {
     let rules = rules_with_mtnk_rot(100);
     sim.substrate
         .entities
-        .get_mut(1)
+        .attack_target_mut_for_test(1)
         .unwrap()
-        .attack_target
         .set_for_test(Some(TargetKind::Entity(2)));
 
     sim.substrate
@@ -236,14 +266,14 @@ fn unit_authoritative_fire_kills_target_via_advance_tick() {
         .get_mut(2)
         .unwrap()
         .mark_live_contact_with(1);
-    let start_hp = sim.substrate.entities.get(2).unwrap().health.current();
+    let start_hp = sim.substrate.entities.health(2).unwrap().current();
     let mut fired = false;
     let mut target_gone = false;
     for _ in 0..400 {
         sim.advance_tick(&[], Some(&rules), None, None, 67);
-        match sim.substrate.entities.get(2) {
-            Some(t) => {
-                if t.health.current() < start_hp {
+        match sim.substrate.entities.health(2) {
+            Some(h) => {
+                if h.current() < start_hp {
                     fired = true;
                 }
             }
@@ -259,7 +289,7 @@ fn unit_authoritative_fire_kills_target_via_advance_tick() {
         "repeated fire should have killed and despawned the target"
     );
     let survivor = sim.substrate.entities.get(1).unwrap();
-    assert!(survivor.attack_target.target().is_none());
+    assert!(sim.substrate.entities.attack_target_of(1).is_none());
     assert!(!survivor.has_live_contact_with(2));
 }
 
@@ -306,23 +336,29 @@ fn save_load_round_trip_on_kill_tick() {
     let rules = rules_with_mtnk_rot(100);
     sim.substrate
         .entities
-        .get_mut(1)
+        .attack_target_mut_for_test(1)
         .unwrap()
-        .attack_target
         .set_for_test(Some(TargetKind::Entity(2)));
     let toward_target = {
         let e = sim.substrate.entities.get(1).unwrap();
-        facing_update(e, &sim, &rules, &sim.interner, sim.session.binary_frame())
-            .turret_destination
-            .expect("turreted")
+        facing_update(
+            e,
+            &sim.substrate.entities,
+            &sim.terrain_objects,
+            sim.map.resolved_terrain.as_ref(),
+            &rules,
+            &sim.interner,
+            sim.session.binary_frame(),
+        )
+        .turret_destination
+        .expect("turreted")
     };
     sim.substrate.entities.get_mut(1).unwrap().barrel_facing =
         Some(FacingClass::new(toward_target, 100));
     sim.substrate
         .entities
-        .get_mut(2)
+        .health_mut_for_test(2)
         .unwrap()
-        .health
         .set_for_test(10);
 
     sim.advance_tick(&[], Some(&rules), None, None, 67); // kill tick
@@ -333,7 +369,7 @@ fn save_load_round_trip_on_kill_tick() {
     let hash_before = sim.state_hash();
     let bytes = GameSnapshot::save(&sim, 0, 0, "test_map", 0);
     let mut restored = GameSnapshot::load(&bytes).expect("load").sim;
-    restored.rebuild_logic_membership(); // the real post-deserialize step
+    restored.bind_turn_kinds(); // the real post-deserialize step
     assert_eq!(
         restored.state_hash(),
         hash_before,
@@ -392,9 +428,8 @@ fn gsi_08_03_homing_projectile_widens_the_fire_tolerance_to_0x1000() {
         spawn_target(&mut sim, 2, 5, 9); // due south -> 0x8000
         sim.substrate
             .entities
-            .get_mut(1)
+            .attack_target_mut_for_test(1)
             .unwrap()
-            .attack_target
             .set_for_test(Some(TargetKind::Entity(2)));
         sim.substrate.entities.get_mut(1).unwrap().barrel_facing = Some(FacingClass::new(
             facing_from_5_5_to_5_9().wrapping_add(offset),
@@ -428,6 +463,7 @@ fn gsi_08_03_homing_projectile_widens_the_fire_tolerance_to_0x1000() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn gsi_08_04_voxel_turret_building_needs_an_exact_match_then_snaps_within_one_rot_step() {
     // `BuildingClass::GetFireError @ 0x00448010`..`0x00448045` narrows the
     // tolerance to `0x0000` when `BuildingTypeClass+0x16C5` (`TurretAnimIsVoxel=`)
@@ -452,7 +488,7 @@ TurretAnimIsVoxel={}\n\n\
     fn fires_at_offset(voxel: bool, rot: i32, offset: u16) -> bool {
         let rules = tower_rules(voxel, rot);
         let mut sim = Simulation::new();
-        let mut tower = GameEntity::test_default_of_category(
+        let tower = GameEntity::test_default_of_category(
             1,
             "GTGCAN",
             "Americans",
@@ -460,12 +496,20 @@ TurretAnimIsVoxel={}\n\n\
             5,
             crate::map::entities::EntityCategory::Structure,
         );
-        tower.lifecycle.set_in_limbo_for_test(false);
-        tower.body_facing = FacingClass::new(facing_from_5_5_to_5_9().wrapping_add(offset), rot);
-        tower
-            .attack_target
-            .set_for_test(Some(TargetKind::Entity(2)));
         sim.substrate.entities.insert(tower);
+        sim.substrate
+            .entities
+            .status_mut_for_test(1)
+            .unwrap()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
+        *sim.substrate.entities.body_facing_mut_for_test(1).unwrap() =
+            FacingClass::new(facing_from_5_5_to_5_9().wrapping_add(offset), rot);
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(1)
+            .unwrap()
+            .set_for_test(Some(TargetKind::Entity(2)));
         let target = GameEntity::test_default(2, "TGT", "Soviet", 5, 9); // due south -> 0x8000
         sim.substrate.entities.insert(target);
         use_test_interner(&mut sim);
@@ -595,13 +639,10 @@ fn turret_cadence_matches_the_original() {
         let mut unit = GameEntity::test_default(1, "MTNK", "Americans", 0, 0);
         place(&mut unit, coord(&input["unit_coord"]));
         let hull_init = int("hull_init") as u16;
-        unit.body_facing = FacingClass::new(hull_init, rot);
         unit.barrel_facing = Some(FacingClass::new(int("turret_init") as u16, rot));
-        unit.last_fire_frame.set_for_test(int("last_fire"));
-        unit.turret_rotation_latch
-            .set_for_test(int("latch_init") != 0);
         unit.set_unit_simple_deploy_for_test(int("deployed") != 0, false, false);
-        unit.lift.set_swap_active_for_test(int("magnetron") != 0);
+        unit.lift_mut()
+            .set_swap_active_for_test(int("magnetron") != 0);
         let mut navcom = GameEntity::test_default(3, "MTNK", "Americans", 0, 0);
         if !input["navcom_coord"].is_null() {
             place(&mut navcom, coord(&input["navcom_coord"]));
@@ -609,11 +650,30 @@ fn turret_cadence_matches_the_original() {
                 .set_nav_com_for_test(Some(crate::sim::components::NavTargetRef::object(3)));
         }
         let mut target = GameEntity::test_default(2, "GAPILE", "Soviet", 0, 0);
-        if !input["target_coord"].is_null() {
+        let has_target = !input["target_coord"].is_null();
+        if has_target {
             place(&mut target, coord(&input["target_coord"]));
-            unit.attack_target.set_for_test(Some(TargetKind::Entity(2)));
         }
         sim.substrate.entities.insert(unit);
+        *sim.substrate.entities.body_facing_mut_for_test(1).unwrap() =
+            FacingClass::new(hull_init, rot);
+        if has_target {
+            sim.substrate
+                .entities
+                .attack_target_mut_for_test(1)
+                .unwrap()
+                .set_for_test(Some(TargetKind::Entity(2)));
+        }
+        sim.substrate
+            .entities
+            .last_fire_frame_mut_for_test(1)
+            .unwrap()
+            .set_for_test(int("last_fire"));
+        sim.substrate
+            .entities
+            .turret_rotation_latch_mut_for_test(1)
+            .unwrap()
+            .set_for_test(int("latch_init") != 0);
         sim.substrate.entities.insert(target);
         sim.substrate.entities.insert(navcom);
         use_test_interner(&mut sim);
@@ -628,17 +688,15 @@ fn turret_cadence_matches_the_original() {
                         place(sim.substrate.entities.get_mut(2).unwrap(), coord(value));
                         sim.substrate
                             .entities
-                            .get_mut(1)
+                            .attack_target_mut_for_test(1)
                             .unwrap()
-                            .attack_target
                             .set_for_test(Some(TargetKind::Entity(2)));
                     }
                     "clear_target" => {
                         sim.substrate
                             .entities
-                            .get_mut(1)
+                            .attack_target_mut_for_test(1)
                             .unwrap()
-                            .attack_target
                             .set_for_test(None);
                     }
                     "navcom_coord" => {
@@ -663,30 +721,32 @@ fn turret_cadence_matches_the_original() {
                     "last_fire" => {
                         sim.substrate
                             .entities
-                            .get_mut(1)
+                            .last_fire_frame_mut_for_test(1)
                             .unwrap()
-                            .last_fire_frame
                             .set_for_test(value.as_i64().unwrap());
                     }
                     "hull_set" => {
-                        let unit = sim.substrate.entities.get_mut(1).unwrap();
-                        unit.body_facing.set(value.as_u64().unwrap() as u16, frame);
+                        sim.substrate
+                            .entities
+                            .body_facing_mut_for_test(1)
+                            .unwrap()
+                            .set(value.as_u64().unwrap() as u16, frame);
                     }
                     other => panic!("unmodelled event {other}"),
                 }
             }
             let update = facing_update(
                 sim.substrate.entities.get(1).unwrap(),
-                &sim,
+                &sim.substrate.entities,
+                &sim.terrain_objects,
+                sim.map.resolved_terrain.as_ref(),
                 &rules,
                 &sim.interner,
                 frame,
             );
             crate::sim::world::unit_post::apply_unit_facing(
                 &mut sim.substrate.entities,
-                &[crate::sim::combat::UnitFacingUpdate::from_facing_update(
-                    1, update,
-                )],
+                &[update],
                 &rules,
                 &sim.interner,
                 frame,
@@ -696,7 +756,11 @@ fn turret_cadence_matches_the_original() {
             let actual = (
                 barrel.current(frame),
                 barrel.destination(),
-                unit.turret_rotation_latch.is_set(),
+                sim.substrate
+                    .entities
+                    .turret_rotation_latch(1)
+                    .unwrap()
+                    .is_set(),
             );
             let turret = native["turret"].as_array().unwrap();
             let expected = (

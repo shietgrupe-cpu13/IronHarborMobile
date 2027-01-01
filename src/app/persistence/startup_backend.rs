@@ -17,7 +17,10 @@
 //! window stayed black until the player killed it, twenty-five starts in a
 //! row, and no loss was ever reported. So a start also leaves a marker from
 //! the moment it has chosen its adapter (`starting`) until startup finishes;
-//! the next start reads a leftover marker as that API's failure.
+//! the next start reads a leftover marker as that API's failure. An
+//! auxiliary run sharing the folder (`--map-picture`) only reads the record
+//! and chooses its API; it writes, consumes and clears neither file, because
+//! the parent game may kill it before its own startup finishes.
 //!
 //! `[VERA] GraphicsAPI=` names one API and wins over the record. While the
 //! key is there the next start asks for that API again, so a loss names no
@@ -66,7 +69,7 @@ static FORCED: OnceLock<wgpu::Backend> = OnceLock::new();
 /// The APIs this start asks wgpu for: the one `[VERA] GraphicsAPI=` names
 /// (`forced`), else the Windows API the record leaves when the other failed
 /// at a start, else wgpu's primary set.
-pub(crate) fn backends(
+pub fn backends(
     settings_dir: Option<&Path>,
     forced: Option<wgpu::Backend>,
 ) -> wgpu::Backends {
@@ -90,6 +93,37 @@ pub(crate) fn backends(
     recorded_in(dir)
 }
 
+/// The APIs an auxiliary run sharing `settings_dir` asks wgpu for: the API
+/// `forced` names, else the API the start record leaves. Unlike [`backends`],
+/// it only reads the record: it neither writes nor clears the start marker
+/// and never changes the record, so the parent game's next start is not
+/// affected even when the auxiliary run is killed before its startup finishes.
+pub fn backends_for_auxiliary_run(
+    settings_dir: Option<&Path>,
+    forced: Option<wgpu::Backend>,
+) -> wgpu::Backends {
+    if let Some(api) = forced {
+        return wgpu::Backends::from(api);
+    }
+    if !cfg!(target_os = "windows") {
+        return wgpu::Backends::PRIMARY;
+    }
+    settings_dir.map_or(wgpu::Backends::PRIMARY, recorded_in_readonly)
+}
+
+/// What an auxiliary run asks wgpu for next after `asked` found no adapter or
+/// could not start here: like [`after_failure`], without touching the record
+/// or its marker.
+pub fn after_failure_for_auxiliary_run(
+    asked: wgpu::Backends,
+    forced: Option<wgpu::Backend>,
+    settings_dir: Option<&Path>,
+) -> Option<wgpu::Backends> {
+    after_failure_of(asked, forced, || {
+        backends_for_auxiliary_run(settings_dir, None)
+    })
+}
+
 /// What the start asks wgpu for next, after `asked` found no adapter or could
 /// not start here: `None` after wgpu's primary set, the last. After the API
 /// `[VERA] GraphicsAPI=` names, it is what the start would have asked for
@@ -97,7 +131,7 @@ pub(crate) fn backends(
 /// driver that hangs) is not tried in its place. After the record's API
 /// (DirectX 12 on a Windows without it), it is the primary set; the record
 /// stays.
-pub(crate) fn after_failure(asked: wgpu::Backends) -> Option<wgpu::Backends> {
+pub fn after_failure(asked: wgpu::Backends) -> Option<wgpu::Backends> {
     // The attempt returned, so it did not hang: its marker blames no API.
     forget_start();
     after_failure_of(asked, FORCED.get().copied(), || match SETTINGS_DIR.get() {
@@ -152,10 +186,16 @@ fn recorded_in(dir: &Path) -> wgpu::Backends {
     }
 }
 
+/// The API the record leaves, without consuming a start marker or claiming
+/// one: an auxiliary run only chooses its API from the record.
+fn recorded_in_readonly(dir: &Path) -> wgpu::Backends {
+    other_api(&read_failed(dir)).map_or(wgpu::Backends::PRIMARY, wgpu::Backends::from)
+}
+
 /// The start has chosen its adapter and is about to ask the driver for a
 /// device (`GpuContext::new`): leave the marker that [`backends`] reads as
 /// this API's failure if startup never finishes.
-pub(crate) fn starting(info: &wgpu::AdapterInfo) {
+pub fn starting(info: &wgpu::AdapterInfo) {
     if !cfg!(target_os = "windows") {
         return;
     }
@@ -167,7 +207,7 @@ pub(crate) fn starting(info: &wgpu::AdapterInfo) {
 /// Startup failed or died for a reason that is not the graphics API's (a
 /// missing file, a panic on a working device): the marker goes, so the next
 /// start keeps its API.
-pub(crate) fn forget_start() {
+pub fn forget_start() {
     if let Some(dir) = SETTINGS_DIR.get() {
         forget_start_in(dir);
     }
@@ -176,7 +216,7 @@ pub(crate) fn forget_start() {
 /// Startup has finished on the process's device
 /// (`render::gpu::device_identity`): its API works here, so it leaves the
 /// record and the start marker. A loss from now on is play's.
-pub(crate) fn start_finished() {
+pub fn start_finished() {
     STARTED.store(true, Ordering::Release);
     if let (Some(dir), Some(identity)) = (SETTINGS_DIR.get(), crate::render::gpu::device_identity())
     {
@@ -191,7 +231,7 @@ pub(crate) fn start_finished() {
 /// startup, without a settings directory, off Windows, once both APIs have
 /// failed, and while `[VERA] GraphicsAPI=` names an API, which the next start
 /// asks for again whatever the record says.
-pub(crate) fn record_loss() -> Option<wgpu::Backend> {
+pub fn record_loss() -> Option<wgpu::Backend> {
     if STARTED.load(Ordering::Acquire) || !cfg!(target_os = "windows") {
         return None;
     }
@@ -247,7 +287,7 @@ fn note_unfinished_in(dir: &Path) -> Option<wgpu::Backend> {
 }
 
 /// The API's name as the player knows it.
-pub(crate) fn api_name(api: wgpu::Backend) -> &'static str {
+pub fn api_name(api: wgpu::Backend) -> &'static str {
     match api {
         wgpu::Backend::Vulkan => "Vulkan",
         wgpu::Backend::Dx12 => "DirectX 12",
@@ -353,7 +393,7 @@ fn api_of(line: &str) -> Option<wgpu::Backend> {
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
     use wgpu::Backend::{Dx12, Gl, Vulkan};
@@ -417,6 +457,50 @@ mod tests {
         );
         // Read once: a second start finds no marker.
         assert_eq!(note_unfinished_in(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_auxiliary_run_reads_the_record_without_touching_it() {
+        let dir = record_dir("startup-backend-auxiliary");
+        record_loss_in(&dir, Vulkan, "10de:139a GeForce GTX 950M", false);
+        // A marker the parent game may still hold while starting: the
+        // auxiliary run neither consumes it nor replaces it with its own.
+        let marker = "vulkan 10de:139a GeForce GTX 950M\n";
+        std::fs::write(dir.join(STARTING), marker).unwrap();
+        let record = std::fs::read_to_string(dir.join(RECORD)).unwrap();
+        assert_eq!(recorded_in_readonly(&dir), wgpu::Backends::DX12);
+        assert_eq!(std::fs::read_to_string(dir.join(STARTING)).unwrap(), marker);
+        assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), record);
+        // A failed forced choice falls back to the same automatic choice as
+        // a fresh preview. Only Windows consults the saved failure record.
+        let automatic = if cfg!(target_os = "windows") {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::PRIMARY
+        };
+        assert_eq!(backends_for_auxiliary_run(Some(&dir), None), automatic);
+        assert_eq!(
+            after_failure_for_auxiliary_run(wgpu::Backends::GL, Some(Gl), Some(&dir)),
+            Some(automatic)
+        );
+        assert_eq!(std::fs::read_to_string(dir.join(STARTING)).unwrap(), marker);
+        assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), record);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_auxiliary_start_leaves_no_marker_or_record_behind() {
+        let dir = record_dir("startup-backend-auxiliary-run");
+        record_loss_in(&dir, Vulkan, "10de:139a GeForce GTX 950M", false);
+        let record = std::fs::read_to_string(dir.join(RECORD)).unwrap();
+        assert_eq!(
+            backends_for_auxiliary_run(Some(&dir), None),
+            wgpu::Backends::from(Dx12)
+        );
+        assert!(!dir.join(STARTING).exists());
+        assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), record);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

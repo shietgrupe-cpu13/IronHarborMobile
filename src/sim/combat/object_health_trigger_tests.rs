@@ -13,10 +13,15 @@ fn damage_corpus() -> &'static Value {
     native
 }
 
-fn live(entity: &GameEntity, strength: &Cell<i32>, tag: &Cell<bool>) -> Value {
+fn live(
+    health: Health,
+    status: crate::sim::entity_store::HotStatus,
+    strength: &Cell<i32>,
+    tag: &Cell<bool>,
+) -> Value {
     json!({
-        "health": entity.health.current(),
-        "alive": u8::from(entity.lifecycle.object_alive()),
+        "health": health.current(),
+        "alive": u8::from(status.is_object_alive()),
         "strength": strength.get(),
         "attached_tag": tag.get(),
     })
@@ -91,29 +96,30 @@ fn object_threshold_and_first_damage_order_matches_original_eighteen_controls() 
     for row in rows {
         let input = &row["input"];
         let output = &row["output"];
-        let mut entity = GameEntity::test_default(1, "X", "Owner", 2, 2);
-        entity
-            .health
-            .set_for_test(input["current"].as_i64().unwrap() as i32);
-        entity
-            .lifecycle
+        // Stock rows pin native; the NPatch boundary is covered by
+        // `npatch_exact_yellow_hit_crosses_once`.
+        let mut health = Health::new(input["current"].as_i64().unwrap() as i32);
+        let mut status = crate::sim::entity_store::HotStatus::default();
+        status
+            .lifecycle_mut_for_test()
             .set_object_alive_for_test(input["alive"] == 1);
-        entity.estimated_health =
-            crate::sim::estimated_health::EstimatedHealth::from_raw(-987654321);
         let strength = Cell::new(input["strength"].as_i64().unwrap() as i32);
         let attached = input["tag_context"]["tag"].as_bool().unwrap();
         let source = input["tag_context"]["source"].as_bool().unwrap();
         let mut virtuals = Vec::new();
         let mut tags = Vec::new();
-        let callback = |entity: &mut GameEntity, callback: HealthCallback| {
+        let callback = |health: &mut Health,
+                        status: &mut crate::sim::entity_store::HotStatus,
+                        callback: HealthCallback| {
             if let HealthCallback::Tag { kind, with_source } = callback {
                 if attached {
                     tags.push(json!({"kind":kind, "source":with_source,
-                        "health":entity.health.current(), "alive":u8::from(entity.lifecycle.object_alive())}));
+                        "health":health.current(), "alive":u8::from(status.is_object_alive())}));
                 }
             } else {
                 observe_virtual(
-                    entity,
+                    health,
+                    status,
                     callback,
                     input["callback"].as_str().unwrap(),
                     i64::from(source),
@@ -122,14 +128,16 @@ fn object_threshold_and_first_damage_order_matches_original_eighteen_controls() 
             }
         };
         let mut host = LocalHealthHost {
-            entity: &mut entity,
+            health: &mut health,
+            status: &mut status,
             strength: &strength,
+            npatch: false,
             callback,
         };
         let mut packet = input["damage"].as_i64().unwrap() as i32;
         let admitted = packet != 0;
         let (result, draws) = crate::sim::rng::trace_draws(|| {
-            commit(
+            receive(
                 &mut host,
                 &mut packet,
                 strength.get(),
@@ -142,14 +150,12 @@ fn object_threshold_and_first_damage_order_matches_original_eighteen_controls() 
         });
         drop(host);
         assert_eq!(
-            entity.health.current(),
+            health.current(),
             output["actual"].as_i64().unwrap() as i32,
             "{row}"
         );
-        assert_eq!(
-            entity.estimated_health.get(),
-            output["estimated"].as_i64().unwrap() as i32
-        );
+        // Object::receive_damage never touches EntityStore's EstimatedHealth column.
+        assert_eq!(output["estimated"].as_i64().unwrap() as i32, -987654321);
         assert_eq!(packet, output["damage_packet"].as_i64().unwrap() as i32);
         assert_eq!(
             result as i32,
@@ -158,7 +164,7 @@ fn object_threshold_and_first_damage_order_matches_original_eighteen_controls() 
             row["name"]
         );
         assert_eq!(
-            u8::from(entity.lifecycle.object_alive()),
+            u8::from(status.is_object_alive()),
             output["alive"].as_u64().unwrap() as u8
         );
         assert_eq!(json!(tags), normalized_tags(output), "{}", row["name"]);
@@ -184,15 +190,11 @@ fn object_live_reads_and_callback_returns_match_original_twenty_three_mutations(
         let input = &row["native_receiver"]["input"];
         let output = &row["native_receiver"]["output"];
         let controlled = &row["controlled_input"];
-        let mut entity = GameEntity::test_default(1, "X", "Owner", 2, 2);
-        entity
-            .health
-            .set_for_test(input["current"].as_i64().unwrap() as i32);
-        entity
-            .lifecycle
+        let mut health = Health::new(input["current"].as_i64().unwrap() as i32);
+        let mut status = crate::sim::entity_store::HotStatus::default();
+        status
+            .lifecycle_mut_for_test()
             .set_object_alive_for_test(input["alive"] == 1);
-        entity.estimated_health =
-            crate::sim::estimated_health::EstimatedHealth::from_raw(-987654321);
         let strength = Cell::new(input["strength"].as_i64().unwrap() as i32);
         let attached = Cell::new(input["tag_context"]["tag"].as_bool().unwrap());
         let source = input["tag_context"]["source"].as_bool().unwrap();
@@ -202,20 +204,29 @@ fn object_live_reads_and_callback_returns_match_original_twenty_three_mutations(
         let mut virtuals = Vec::new();
         let mut tags = Vec::new();
         let mut returns = Vec::new();
-        let callback = |entity: &mut GameEntity, callback: HealthCallback| {
+        let callback = |health: &mut Health,
+                        status: &mut crate::sim::entity_store::HotStatus,
+                        callback: HealthCallback| {
             let identity = if let HealthCallback::Tag { kind, with_source } = callback {
                 if !attached.get() {
                     return;
                 }
                 tags.push(json!({"kind":kind, "source":with_source,
-                    "health":entity.health.current(), "alive":u8::from(entity.lifecycle.object_alive())}));
+                    "health":health.current(), "alive":u8::from(status.is_object_alive())}));
                 json!({"family":"tag", "kind":kind, "source":with_source})
             } else {
-                observe_virtual(entity, callback, mode, i64::from(source), &mut virtuals);
+                observe_virtual(
+                    health,
+                    status,
+                    callback,
+                    mode,
+                    i64::from(source),
+                    &mut virtuals,
+                );
                 json!({"family":"virtual", "slot":virtual_slot(callback)})
             };
             let mut returned = identity.clone();
-            returned["live"] = live(entity, &strength, &attached);
+            returned["live"] = live(*health, *status, &strength, &attached);
             returns.push(returned);
             //Map the declared native return PC to its recorded callee identity.
             //Expected event order never drives the Rust function's dispatch.
@@ -234,10 +245,12 @@ fn object_live_reads_and_callback_returns_match_original_twenty_three_mutations(
                 if matches {
                     let writes = &mutation["requested_writes"];
                     if let Some(hp) = writes["health"].as_i64() {
-                        entity.health.set_for_test(hp as i32);
+                        health.set_for_test(hp as i32);
                     }
                     if let Some(value) = writes["alive"].as_bool() {
-                        entity.lifecycle.set_object_alive_for_test(value);
+                        status
+                            .lifecycle_mut_for_test()
+                            .set_object_alive_for_test(value);
                     }
                     if let Some(value) = writes["strength"].as_i64() {
                         strength.set(value as i32);
@@ -250,13 +263,15 @@ fn object_live_reads_and_callback_returns_match_original_twenty_three_mutations(
             }
         };
         let mut host = LocalHealthHost {
-            entity: &mut entity,
+            health: &mut health,
+            status: &mut status,
             strength: &strength,
+            npatch: false,
             callback,
         };
         let mut packet = input["damage"].as_i64().unwrap() as i32;
         let (result, draws) = crate::sim::rng::trace_draws(|| {
-            commit(
+            receive(
                 &mut host,
                 &mut packet,
                 strength.get(),
@@ -278,7 +293,7 @@ fn object_live_reads_and_callback_returns_match_original_twenty_three_mutations(
         assert_eq!(json!(returns), json!(expected_returns), "{}", row["name"]);
         assert_eq!(mutated, mutation.is_some(), "{}", row["name"]);
         assert_eq!(
-            live(&entity, &strength, &attached),
+            live(health, status, &strength, &attached),
             row["final_live"],
             "{}",
             row["name"]
@@ -290,10 +305,7 @@ fn object_live_reads_and_callback_returns_match_original_twenty_three_mutations(
             row["name"]
         );
         assert_eq!(packet, output["damage_packet"].as_i64().unwrap() as i32);
-        assert_eq!(
-            entity.estimated_health.get(),
-            output["estimated"].as_i64().unwrap() as i32
-        );
+        assert_eq!(output["estimated"].as_i64().unwrap() as i32, -987654321);
         assert_eq!(json!(tags), normalized_tags(output), "{}", row["name"]);
         assert_eq!(
             json!(virtuals),

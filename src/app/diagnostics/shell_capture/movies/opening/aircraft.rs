@@ -11,30 +11,44 @@ use crate::render::tactical_draw_plan::RenderZPolicy;
 
 const CLEAR_PIXEL: [u8; 4] = [255, 0, 255, 255];
 
-pub(super) fn observe(state: &AppState, output_prefix: &Path) -> Result<Value> {
-    let sim = &state
-        .match_state
+pub(super) fn observe(
+    platform: &PlatformState,
+    renderer: &mut RendererState,
+    frontend: &ShellFrontendView<'_>,
+    match_state: &ShellMatchView<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    process_assets: &ProcessAssets,
+    settings: &RetailOptionsProfile,
+    output_prefix: &Path,
+) -> Result<Value> {
+    let sim = &match_state
         .sim_runtime
         .runtime()
         .context("aircraft runtime absent")?
         .simulation;
     let mut objects = PlannedObjects::default();
     build_unit_instances(
-        state,
+        platform,
+        renderer,
+        frontend.chrome.screen(),
+        match_state.presentation_view(),
+        rules,
+        process_assets,
+        settings,
         &mut objects,
         &NativeDisplayOrder::from_world(sim, None),
     );
     let mut observations = Vec::new();
-    let model_coverage = sim.entities().values()
-        .filter(|entity| entity.category() == crate::map::entities::EntityCategory::Aircraft)
-        .map(|entity| {
+    let model_coverage = sim.entities().values_with_status()
+        .filter(|(entity, _)| entity.category().is_aircraft())
+        .map(|(entity, status)| {
             let name = sim.interner().resolve(entity.type_ref());
-            let frames = state.match_state.match_presentation.unit_atlas.as_ref()
-                .map(|atlas| atlas.frame_counts.iter().filter(|((model,_,_),_)| model == name)
-                    .map(|((_,layer,turret),count)| json!({"layer": format!("{layer:?}"), "turret": turret, "frames": count}))
+            let frames = match_state.match_presentation.atlases().unit_atlas()
+                .map(|atlas| atlas.frame_counts(name).into_iter()
+                    .map(|(layer,turret,count)| json!({"layer": format!("{layer:?}"), "turret": turret, "frames": count}))
                     .collect::<Vec<_>>()).unwrap_or_default();
             json!({"id": entity.stable_id(), "type": name, "voxel": entity.is_voxel(),
-                "limbo": entity.lifecycle.in_limbo(), "passenger": entity.passenger_role().is_inside_transport(),
+                "limbo": status.in_limbo(), "passenger": entity.passenger_role().is_inside_transport(),
                 "atlas_frames": frames})
         }).collect::<Vec<_>>();
     for object in objects.iter() {
@@ -42,14 +56,14 @@ pub(super) fn observe(state: &AppState, output_prefix: &Path) -> Result<Value> {
         let Some(entity) = sim.entities().get(object.parent.id) else {
             continue;
         };
-        if entity.category() != crate::map::entities::EntityCategory::Aircraft {
+        if !entity.category().is_aircraft() {
             continue;
         }
         let mut pool = InstanceBufferPool::new();
         let instances: Vec<SpriteInstance> = pieces.iter().map(|piece| piece.instance).collect();
         pool.upload_on_device(
-            &state.renderer.gpu.device,
-            &state.renderer.gpu.queue,
+            renderer.gpu.device(),
+            renderer.gpu.queue(),
             "aircraft_probe",
             &instances,
         );
@@ -58,13 +72,26 @@ pub(super) fn observe(state: &AppState, output_prefix: &Path) -> Result<Value> {
             ("z-read", RenderZPolicy::ReadOnly),
             ("z-bypass", RenderZPolicy::None),
         ] {
-            let pixels = raster(state, &pool, pieces, policy)?;
+            let pixels = raster(
+                platform,
+                renderer,
+                frontend.chrome.screen(),
+                match_state.match_presentation,
+                settings,
+                &pool,
+                pieces,
+                policy,
+            )?;
             let count = pixels
-                .chunks_exact(4)
-                .filter(|pixel| *pixel != CLEAR_PIXEL)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| *pixel != &CLEAR_PIXEL)
                 .count();
             let black = pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|pixel| pixel[..3] == [0, 0, 0])
                 .count();
             let path = output_prefix
@@ -75,14 +102,14 @@ pub(super) fn observe(state: &AppState, output_prefix: &Path) -> Result<Value> {
                 path.display()
             );
             let mut rgba = pixels.clone();
-            for pixel in rgba.chunks_exact_mut(4) {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
             image::save_buffer(
                 &path,
                 &rgba,
-                state.render_width(),
-                state.render_height(),
+                renderer.render_width(frontend.chrome.screen()),
+                renderer.render_height(frontend.chrome.screen()),
                 image::ColorType::Rgba8,
             )?;
             outputs.push(
@@ -90,9 +117,9 @@ pub(super) fn observe(state: &AppState, output_prefix: &Path) -> Result<Value> {
                 "image": path, "bgra_sha256": crate::util::sha256::sha256_hex(&pixels)}),
             );
         }
-        let shroud = state.match_state.match_presentation.shroud_buffer.as_ref();
-        let input = &state.match_state.input;
-        let gpu = &state.renderer.gpu;
+        let shroud = match_state.match_presentation.atlases().shroud_buffer();
+        let input = match_state.input;
+        let gpu = &renderer.gpu;
         observations.push(json!({
             "id": entity.stable_id(), "type": sim.interner().resolve(entity.type_ref()),
             "display_layer": object.parent.layer.0,
@@ -102,7 +129,7 @@ pub(super) fn observe(state: &AppState, output_prefix: &Path) -> Result<Value> {
                 json!({"texture": format!("{:?}",piece.target), "position": sprite.position,
                     "size": sprite.size, "z_adjust": sprite.z_adjust, "z_gradient": sprite.z_gradient,
                     "z_rect": sprite.zshape_origin, "a_at_rect_center": shroud.and_then(|a|
-                        a.read_world(&gpu.device, &gpu.queue, x, y, input.camera_x, input.camera_y))})
+                        a.read_world(gpu.device(), gpu.queue(), x, y, input.camera_x(), input.camera_y()))})
             }).collect::<Vec<_>>(),
             "outputs": outputs,
         }));
@@ -114,15 +141,22 @@ pub(super) fn observe(state: &AppState, output_prefix: &Path) -> Result<Value> {
 }
 
 fn raster(
-    state: &AppState,
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    match_presentation: &MatchPresentationState,
+    settings: &RetailOptionsProfile,
     pool: &InstanceBufferPool,
     pieces: &[crate::app::presentation::render::draw_plan_lowering::ObjectPieceInstance],
     policy: RenderZPolicy,
 ) -> Result<Vec<u8>> {
-    let renderer = &state.renderer;
     let gpu = &renderer.gpu;
-    let [width, height] = [state.render_width(), state.render_height()];
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let [width, height] = [
+        renderer.render_width(screen),
+        renderer.render_height(screen),
+    ];
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        texture_binding_view_dimension: None,
         label: Some("Aircraft production-depth diagnostic"),
         size: wgpu::Extent3d {
             width,
@@ -132,18 +166,15 @@ fn raster(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: gpu.config.format,
+        format: gpu.surface_format(),
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    let pose = renderer.vxl_pose_frame_cache.borrow();
-    let palette = state
-        .match_state
-        .match_presentation
-        .palette_set
-        .as_ref()
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    let pose = renderer.unit_frame.poses();
+    let palette = match_presentation
+        .atlases().palette_set()
         .context("aircraft palette absent")?;
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -163,7 +194,7 @@ fn raster(
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &renderer.depth_view,
+                view: renderer.depth_target.surface_view(),
                 stencil_ops: None,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
@@ -174,16 +205,19 @@ fn raster(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let (x, y, w, h) = crate::app::input::camera::tactical_viewport_px(state);
+        let (x, y, w, h) = crate::app::input::camera::tactical_viewport_px(
+            platform,
+            renderer,
+            screen,
+            match_presentation.sidebar_layout_spec(),
+            settings,
+        );
         pass.set_scissor_rect(x, y, w, h);
         for (index, piece) in pieces.iter().enumerate() {
             let texture = match piece.target {
-                ObjectTexture::UnitAtlasPage(page) => state
-                    .match_state
-                    .match_presentation
-                    .unit_atlas
-                    .as_ref()
-                    .and_then(|atlas| atlas.page_texture(page)),
+                ObjectTexture::UnitAtlasPage(page) => match_presentation
+                    .atlases().unit_atlas()
+                    .and_then(|atlas| atlas.pages().get(page)),
                 ObjectTexture::UnitPosePage(page) => pose.page_texture(page),
                 _ => None,
             }
@@ -202,13 +236,13 @@ fn raster(
         }
     }
     let read = crate::render::frame_readback::PendingTextureReadback::encode(
-        &gpu.device,
+        gpu.device(),
         &mut encoder,
         &texture,
-        gpu.config.format,
+        gpu.config().format,
         width,
         height,
     )?;
-    let submission = gpu.queue.submit([encoder.finish()]);
-    Ok(read.finish(&gpu.device, submission, Duration::from_secs(20))?)
+    let submission = gpu.queue().submit([encoder.finish()]);
+    Ok(read.finish(gpu.device(), submission, Duration::from_secs(20))?)
 }

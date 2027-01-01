@@ -1,6 +1,7 @@
 use super::*;
 use crate::sim::house_state::HouseState;
 use crate::sim::mission::MissionId;
+use crate::sim::world::world_commands::records::encode_deploy_record;
 
 #[test]
 fn deploy_resolves_actor_at_dispatch_and_does_not_recheck_issuer_ownership() {
@@ -13,15 +14,38 @@ fn deploy_resolves_actor_at_dispatch_and_does_not_recheck_issuer_ownership() {
         sim.houses
             .register(HouseState::new(owner, index as i32, None, true, 0, 10));
     }
-    let record = sim.encode_deploy_record(issuer, 42).unwrap();
+    let record = encode_deploy_record(&sim.session, &sim.houses, issuer, 42).unwrap();
     assert_eq!(DeployRecord::decode(&record).unwrap().house_id, 1);
-    assert!(sim.decode_native_command_record(&record, 99).is_none());
-    super::tests::spawn_rule_backed_unit(&mut sim, 42, "AMCV", &rules);
-    let envelope = sim.decode_native_command_record(&record, 99).unwrap();
+    assert!(
+        decode_native_command_record(
+            &sim.substrate.entities,
+            &sim.session,
+            &sim.houses,
+            &record,
+            99
+        )
+        .is_none()
+    );
+    super::tests::spawn_rule_backed_unit(
+        &mut sim.substrate.entities,
+        &mut sim.interner,
+        sim.session.binary_frame(),
+        42,
+        "AMCV",
+        &rules,
+    );
+    let envelope = decode_native_command_record(
+        &sim.substrate.entities,
+        &sim.session,
+        &sim.houses,
+        &record,
+        99,
+    )
+    .unwrap();
     assert_eq!(envelope.owner, issuer);
     assert!(sim.apply_command("British", &envelope.payload, Some(&rules)));
     assert_eq!(
-        sim.entities().get(42).unwrap().mission.queued().known(),
+        sim.entities().mission(42).unwrap().queued().known(),
         Some(MissionType::Unload)
     );
 }
@@ -51,9 +75,16 @@ fn retail_battle_encoder_uses_native_type_index_and_manual_place_object_kind() {
         ProductionEvent::Abandon,
         ProductionEvent::AbandonAll,
     ] {
-        let record = sim
-            .encode_production_record(owner, event, type_id, rules)
-            .unwrap();
+        let record = encode_production_record(
+            &sim.interner,
+            &sim.session,
+            &sim.houses,
+            owner,
+            event,
+            type_id,
+            rules,
+        )
+        .unwrap();
         let view = ProductionRecord::decode(&record).unwrap();
         assert_eq!(
             (view.rtti, view.type_index, view.naval),
@@ -61,12 +92,19 @@ fn retail_battle_encoder_uses_native_type_index_and_manual_place_object_kind() {
         );
         assert_eq!(view.event, event);
         assert!(
-            matches!(sim.decode_native_command_record(&record, 0).unwrap().payload, Command::SynchronizedRecord { record: retained } if retained == record)
+            matches!(decode_native_command_record(&sim.substrate.entities, &sim.session, &sim.houses, &record, 0).unwrap().payload, Command::SynchronizedRecord { record: retained } if retained == record)
         );
     }
-    let record = sim
-        .encode_place_building_record(owner, type_id, (u16::MAX, 17), rules)
-        .unwrap();
+    let record = encode_place_building_record(
+        &sim.interner,
+        &sim.session,
+        &sim.houses,
+        owner,
+        type_id,
+        (u16::MAX, 17),
+        rules,
+    )
+    .unwrap();
     let view = PlaceRecord::decode(&record).unwrap();
     assert_eq!(
         (view.rtti, view.type_index, view.naval, view.x, view.y),
@@ -89,13 +127,20 @@ fn gi_event09_queues_unload_and_reaches_the_existing_infantry_handler() {
         "E1"
     );
     let owner = sim.interner.get("Americans").unwrap();
-    let record = sim.encode_deploy_record(owner, id).unwrap();
-    let command = sim.decode_native_command_record(&record, 0).unwrap();
-    let before = sim.entities().get(id).unwrap().mission.current();
+    let record = encode_deploy_record(&sim.session, &sim.houses, owner, id).unwrap();
+    let command = decode_native_command_record(
+        &sim.substrate.entities,
+        &sim.session,
+        &sim.houses,
+        &record,
+        0,
+    )
+    .unwrap();
+    let before = sim.entities().mission(id).unwrap().current();
     assert!(sim.apply_command("Americans", &command.payload, Some(&rules)));
-    assert_eq!(sim.entities().get(id).unwrap().mission.current(), before);
+    assert_eq!(sim.entities().mission(id).unwrap().current(), before);
     assert_eq!(
-        sim.entities().get(id).unwrap().mission.queued(),
+        sim.entities().mission(id).unwrap().queued(),
         MissionId::from_known(MissionType::Unload)
     );
     sim.mission_host_promote(id, sim.session.binary_frame(), &rules);

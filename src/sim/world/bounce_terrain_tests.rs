@@ -3,11 +3,9 @@ use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::{ResolvedTerrainCell, ResolvedTerrainGrid};
 use crate::sim::bounce::{BounceOutcome, BounceState};
 use crate::sim::overlay_grid::OverlayGrid;
+use crate::sim::world::sim_object_admission::emit_debris_voxel;
 use crate::util::native_x87::{NativeF32Bits, NativeF64Bits};
 use serde_json::Value;
-
-#[path = "bounce_cliff_tests.rs"]
-mod cliff_tests;
 
 fn terrain_cell(rx: u16, ry: u16) -> ResolvedTerrainCell {
     ResolvedTerrainCell {
@@ -69,7 +67,7 @@ fn fixture(case: &Value) -> Simulation {
         cell.has_bridge_deck =
             cell.bridge_facts.raw_flags & 256 != 0 || row[5].as_i64() == Some(237);
         let overlay = row[5].as_i64().unwrap();
-        overlays.cell_mut_for_test(x, y).overlay_id = (overlay >= 0).then_some(overlay as u8);
+        overlays.cell_mut_for_test(x, y).overlay_id = (overlay >= 0).then_some(overlay as u16);
         cells[usize::from(y) * usize::from(width) + usize::from(x)] = cell;
         allocated.push((x, y));
     }
@@ -83,8 +81,8 @@ fn fixture(case: &Value) -> Simulation {
         .set_bridge_flags_0x1180(case["dummy_flags"].as_u64().unwrap() as u32);
     grid.shared_cell_dummy().stamp_coord(1234, -2345);
     let mut sim = Simulation::new();
-    sim.resolved_terrain = Some(grid);
-    sim.overlay_grid = Some(overlays);
+    sim.map.resolved_terrain = Some(grid);
+    sim.map.overlay_grid = Some(overlays);
     if let Some(objects) = case["objects"].as_array() {
         for kind in objects {
             let name = kind.as_str().unwrap();
@@ -110,7 +108,7 @@ fn fixture(case: &Value) -> Simulation {
                 0,
                 false,
             );
-            sim.substrate.entities.insert(entity);
+            sim.substrate.entities.insert_pair(entity);
             sim.occupancy_mut().add(
                 0,
                 0,
@@ -123,6 +121,30 @@ fn fixture(case: &Value) -> Simulation {
     }
     sim
 }
+/// Debris bounces off the ramp table row the cell answers with.
+#[test]
+fn debris_bounces_off_the_phobos_ramp() {
+    let mut sim = Simulation::new();
+    sim.map.resolved_terrain = Some(crate::map::resolved_terrain::test_flat_ground_grid(4));
+    let terrain = sim.map.resolved_terrain.as_mut().unwrap();
+    terrain.cell_mut_for_test(1, 1).unwrap().slope_type = 3;
+    terrain.cell_mut_for_test(2, 1).unwrap().slope_type = 7;
+    let mut rules = fixture_rules();
+    for (phobos, expected) in [(false, [3, 7]), (true, [23, 7])] {
+        rules.set_phobos_for_test(phobos);
+        let terrain = ResolvedBounceTerrain {
+            occupancy: &sim.substrate.occupancy,
+            entities: &sim.substrate.entities,
+            interner: &sim.interner,
+            terrain: sim.map.resolved_terrain.as_ref(),
+            overlays: None,
+            rules: &rules,
+        };
+        let ramps = [1, 2].map(|x| terrain.ramp(IVec3::new(x * 256 + 128, 384, 0)));
+        assert_eq!(ramps, expected, "phobos={phobos}");
+    }
+}
+
 #[test]
 fn native_bounce_ground_deck_contacts_match_original_update() {
     let cases: Value = serde_json::from_str(crate::test_fixture::text(
@@ -149,16 +171,27 @@ fn native_bounce_ground_deck_contacts_match_original_update() {
     for case in cases.as_array().unwrap() {
         let sim = fixture(case);
         let terrain = ResolvedBounceTerrain {
-            sim: &sim,
+            occupancy: &sim.substrate.occupancy,
+            entities: &sim.substrate.entities,
+            interner: &sim.interner,
+            terrain: sim.map.resolved_terrain.as_ref(),
+            overlays: sim.map.overlay_grid.as_ref(),
             rules: &rules,
         };
         let mut state = body(case);
         // The ground observation is compared on a separate fixture so it cannot
         // pre-stamp the live transaction's dummy or mask the ordering check.
         let ground_sim = fixture(case);
-        let ground_terrain = ResolvedBounceTerrain {
-            sim: &ground_sim,
-            rules: &rules,
+        let ground_terrain = {
+            let sim = &ground_sim;
+            ResolvedBounceTerrain {
+                occupancy: &sim.substrate.occupancy,
+                entities: &sim.substrate.entities,
+                interner: &sim.interner,
+                terrain: sim.map.resolved_terrain.as_ref(),
+                overlays: sim.map.overlay_grid.as_ref(),
+                rules: &rules,
+            }
         };
         let query = &case["events"][0];
         check_eq!(
@@ -225,6 +258,7 @@ fn native_bounce_ground_deck_contacts_match_original_update() {
             }
         }
         let actual = sim
+            .map
             .resolved_terrain
             .as_ref()
             .unwrap()
@@ -317,8 +351,7 @@ impl<'a> BounceTerrain for RecordingTerrain<'a> {
             CellRef::Real(cell) => {
                 let has = self
                     .inner
-                    .sim
-                    .occupancy()
+                    .occupancy
                     .first_building_on_layer(cell.rx, cell.ry, MovementLayer::Ground)
                     .is_some();
                 (i32::from(cell.rx), i32::from(cell.ry), false, has)
@@ -359,7 +392,16 @@ fn voxel_anim_logic_visit_delivers_native_deck_height_and_low_bridge_selection()
             .find(|c| c["name"] == name)
             .unwrap();
         let mut sim = fixture(case);
-        sim.emit_debris_voxel(
+        emit_debris_voxel(
+            &mut sim.substrate,
+            &sim.interner,
+            &mut sim.terrain_objects,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            &mut sim.lifecycle_test_events,
+            &mut sim.projectiles,
+            &sim.map.resolved_terrain,
+            &mut sim.alpha_shapes,
             type_id,
             kind,
             None,
@@ -441,8 +483,8 @@ fn flight_sim(terrain_name: &str, center: i32) -> Simulation {
     grid.test_set_native_allocated_cells(&allocated);
     grid.test_set_dummy_cell_level_slope(0, 0);
     let mut sim = Simulation::new();
-    sim.resolved_terrain = Some(grid);
-    sim.overlay_grid = Some(OverlayGrid::new(size, size));
+    sim.map.resolved_terrain = Some(grid);
+    sim.map.overlay_grid = Some(OverlayGrid::new(size, size));
     sim
 }
 
@@ -501,7 +543,11 @@ fn a_debris_chunk_flight_matches_original_update() {
         let input = &row["input"];
         let sim = flight_sim(input["terrain"].as_str().unwrap(), FLIGHT_CENTER);
         let terrain = ResolvedBounceTerrain {
-            sim: &sim,
+            occupancy: &sim.substrate.occupancy,
+            entities: &sim.substrate.entities,
+            interner: &sim.interner,
+            terrain: sim.map.resolved_terrain.as_ref(),
+            overlays: sim.map.overlay_grid.as_ref(),
             rules: crate::rules::ruleset::RuleSet::empty_for_test(),
         };
         let mut state = native_body(&hex_bytes(row["launch_body_hex"].as_str().unwrap()));
@@ -561,7 +607,11 @@ fn a_spinning_piece_tumbles_like_the_original() {
     .unwrap();
     let sim = flight_sim("flat0", FLIGHT_CENTER);
     let terrain = ResolvedBounceTerrain {
-        sim: &sim,
+        occupancy: &sim.substrate.occupancy,
+        entities: &sim.substrate.entities,
+        interner: &sim.interner,
+        terrain: sim.map.resolved_terrain.as_ref(),
+        overlays: sim.map.overlay_grid.as_ref(),
         rules: crate::rules::ruleset::RuleSet::empty_for_test(),
     };
     let mut bounces = 0;

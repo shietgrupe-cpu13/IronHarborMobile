@@ -12,6 +12,15 @@ use crate::sim::combat::TargetKind;
 use crate::sim::combat::combat_weapon::WeaponSlot;
 use crate::sim::command::{Command, CommandEnvelope};
 use crate::sim::mission::{MissionId, MissionType};
+use crate::sim::world::command_schedule::queue_command;
+use crate::sim::world::command_schedule::take_due_commands;
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_rule_animation_lists;
+use crate::sim::world::sim_construction::resolve_type_handles;
+use crate::sim::world::sim_house_ownership::owner_is_human;
+use crate::sim::world::sim_navigation_rebuild::rebuild_caches_after_load;
+use crate::sim::world::sim_navigation_rebuild::rebuild_dynamic_navigation;
+use crate::sim::world::sim_object_admission::admit_projectile;
 
 fn bound_retail_rules(
     patch: Option<&crate::rules::ini_parser::IniFile>,
@@ -94,9 +103,14 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
     // Match the map/startup owners before any live combat: canonical object
     // IDs, derived type/warhead handles, and world-local ordered Anim lists.
     // Asset binding above changes ART/image metadata, not the object catalog.
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
-    sim.resolve_rule_animation_lists(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
+    resolve_rule_animation_lists(
+        &mut sim.interner,
+        &mut sim.bridge_explosions,
+        &mut sim.metallic_debris,
+        &rules,
+    );
     let brute = sim
         .spawn_object("BRUTE", "Americans", 10, 10, 0, &rules)
         .expect("stock Brute Unlimbo on Clear ground");
@@ -115,32 +129,40 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
     let source = sim.substrate.entities.get(brute).unwrap();
     let owner = source.owner();
     assert!(sim.houses.get(&owner).unwrap().is_human());
-    assert_eq!(source.attack_target.target(), None);
-    let target = sim.substrate.entities.get(tank).unwrap();
+    assert_eq!(sim.substrate.entities.attack_target_of(brute), None);
+    let (target, target_hot) = sim.substrate.entities.get_with_hot(tank).unwrap();
     let target_owner = target.owner();
     // Unit EnterIdle738B67..738BD3 picks AreaGuard for this arena's armed,
     // unteamed computer tank: its stock skirmish IQ reaches GuardArea.
     // Techno Unlimbo6F6E2A..6F6E4F promotes that ordinary idle selection.
     assert!(sim.houses.get(&target_owner).unwrap().current_iq() >= rules.general.iq_guard_area);
     assert_eq!(
-        target.mission.current(),
+        target_hot.mission().current(),
         MissionId::from_known(MissionType::AreaGuard)
     );
-    let initial_tank_health = target.health.current();
+    let initial_tank_health = target_hot.health().current();
     assert_eq!(initial_tank_health, 300);
     // Supplied local visibility is scene knowledge. Neither actor receives a
     // raw target/mission/timer edit: the tank keeps its AreaGuard/counterfire.
     sim.fog.mark_visible_for_owner(owner, 11, 10);
     sim.fog.mark_visible_for_owner(target_owner, 10, 10);
     sim.session.set_current_house_for_test(Some(owner));
-    sim.queue_command(CommandEnvelope::new(
-        owner,
-        1,
-        Command::Attack {
-            attacker_id: brute,
-            target_id: tank,
-        },
-    ));
+    queue_command(
+        &sim.session,
+        &mut sim.pending_commands,
+        &sim.local_commands,
+        &sim.dispatch_reserved_slots,
+        &mut sim.frame_command_admissions,
+        sim.replaying_recorded_commands,
+        CommandEnvelope::new(
+            owner,
+            1,
+            Command::Attack {
+                attacker_id: brute,
+                target_id: tank,
+            },
+        ),
+    );
     assert!(
         sim.anims().next().is_none(),
         "no editor-created or death debris"
@@ -148,7 +170,7 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
     assert!(sim.voxel_anims().iter().next().is_none());
     let mut saw_smash = false;
     for _ in 0..180 {
-        let commands = sim.take_due_commands();
+        let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
         let output = sim
             .advance_app_frame(
                 &commands,
@@ -169,19 +191,19 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
             assert_eq!(shot.target, TargetKind::Entity(tank));
             saw_smash = true;
         }
-        let source = sim
+        let source_core = sim
             .substrate
             .entities
-            .get(brute)
+            .core_of(brute)
             .expect("Brute survives its first smash");
-        assert!(source.lifecycle.object_alive() && source.health.current() > 0);
-        let target = sim
+        assert!(source_core.status().is_object_alive() && source_core.health().current() > 0);
+        let (target, target_core) = sim
             .substrate
             .entities
-            .get(tank)
+            .get_with_core(tank)
             .expect("first smash must not kill the tank");
-        assert!(target.lifecycle.object_alive() && target.health.current() > 0);
-        if target.health.current() < initial_tank_health {
+        assert!(target_core.status().is_object_alive() && target_core.health().current() > 0);
+        if target_core.health().current() < initial_tank_health {
             assert!(
                 saw_smash,
                 "a real admitted {weapon_name} FireAt precedes tank damage"
@@ -197,7 +219,7 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
             if let Some(tire_id) = tire_id {
                 assert_eq!(initial_tank_health, 300);
                 assert_eq!(
-                    target.health.current(),
+                    target_core.health().current(),
                     200,
                     "ordinary nonlethal Smash damage"
                 );
@@ -212,7 +234,8 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
                 );
                 let target_coord = crate::sim::movement::ground_pose::object_get_coords(
                     target,
-                    sim.resolved_terrain.as_ref(),
+                    target_core.status().on_bridge(),
+                    sim.map.resolved_terrain.as_ref(),
                 );
                 for (_, piece) in pieces {
                     assert_eq!(piece.type_id(), tire_id);
@@ -221,7 +244,7 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
                         None,
                         "Bullet passes a null debris owner"
                     );
-                    assert!(piece.in_logic_vector() && !piece.marked_for_deletion());
+                    assert!(sim.in_logic_vector(piece.stable_id()) && !piece.marked_for_deletion());
                     assert!(
                         piece.duration() > 0
                             && piece.duration() <= rules.voxel_anim_type(tire_id).duration
@@ -242,8 +265,8 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
                     !debris.is_empty(),
                     "nonlethal stock {weapon_name} hit must construct Smashing MetallicDebris before the frame ends; tank health {} -> {}, Brute health {}",
                     initial_tank_health,
-                    target.health.current(),
-                    source.health.current(),
+                    target_core.health().current(),
+                    source_core.health().current(),
                 );
             }
             let ids: Vec<_> = if typed_tire {
@@ -258,7 +281,7 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
                 assert_eq!(anim.owner_house(), None);
                 assert_eq!(anim.attached_bullet(), None);
                 assert!(
-                    anim.in_logic_vector(),
+                    sim.in_logic_vector(anim.stable_id()),
                     "constructor admits each piece to live Logic"
                 );
                 let config = rules
@@ -304,13 +327,31 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
                 sim.main_rng = main;
                 loaded.mapgen_rng = sim.mapgen_rng.clone();
                 loaded.restore_after_snapshot_load().unwrap();
-                loaded.rebuild_caches_after_load(
-                    sim.resolved_terrain.clone().unwrap(),
+                rebuild_caches_after_load(
+                    &mut loaded.interner,
+                    &loaded.terrain_objects,
+                    &mut loaded.map.resolved_terrain,
+                    &loaded.map.shared_cell_dummy,
+                    &mut loaded.bridge_explosions,
+                    &mut loaded.metallic_debris,
+                    &mut loaded.terrain_speed_config,
+                    sim.map.resolved_terrain.clone().unwrap(),
                     sim.terrain_speed_config.clone(),
                     &rules,
                 );
-                loaded.resolve_type_handles(&rules);
-                assert!(loaded.rebuild_dynamic_navigation(&rules));
+                resolve_type_handles(&mut loaded.interner, &mut loaded.rule_handles, &rules);
+                assert!(rebuild_dynamic_navigation(
+                    loaded.playfield_bounds(),
+                    &loaded.substrate.entities,
+                    &loaded.interner,
+                    &mut loaded.map.zone_grid,
+                    &mut loaded.map.path_grid,
+                    &mut loaded.map.structure_navigation_cells,
+                    loaded.map.resolved_terrain.as_ref(),
+                    loaded.map.bridge_state.as_ref(),
+                    loaded.map.overlay_grid.as_ref(),
+                    &rules
+                ));
                 assert_eq!(
                     loaded.state_hash(),
                     sim.state_hash(),
@@ -323,7 +364,7 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
             let mut seen_children = std::collections::BTreeSet::new();
             let mut child_ids = std::collections::BTreeSet::new();
             for _ in 0..240 {
-                let commands = sim.take_due_commands();
+                let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
                 sim.advance_app_frame(
                     &commands,
                     &rules,
@@ -333,7 +374,7 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
                 )
                 .expect("live debris continuation frame");
                 if let Some(loaded) = &mut restored {
-                    let commands = loaded.take_due_commands();
+                    let commands = take_due_commands(&loaded.session, &mut loaded.pending_commands);
                     loaded
                         .advance_app_frame(
                             &commands,
@@ -350,12 +391,14 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
                     );
                 }
                 for id in [brute, tank] {
-                    let actor = sim
+                    let actor_core = sim
                         .substrate
                         .entities
-                        .get(id)
+                        .core_of(id)
                         .expect("both actors survive debris cleanup");
-                    assert!(actor.lifecycle.object_alive() && actor.health.current() > 0);
+                    assert!(
+                        actor_core.status().is_object_alive() && actor_core.health().current() > 0
+                    );
                 }
                 for (id, anim) in sim.anims() {
                     let name = sim.interner.resolve(anim.type_id());
@@ -382,7 +425,7 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
                         ids.iter()
                             .all(|&id| sim.display_layers().layer_of(id).is_none())
                     );
-                    sim.debug_assert_logic_membership_consistent();
+                    sim.object_stores_for_test().debug_assert_membership();
                     return;
                 }
             }
@@ -399,6 +442,7 @@ fn brute_smash_emits_debris(elite: bool, expected: SmashDebrisExpectation) {
 /// null owner. That scenario authors only the two Smashing list keys; it is
 /// not an unmodified stock Brute effect.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn brute_nonlethal_smash_emits_stock_and_authored_typed_warhead_debris() {
     for (elite, expectation) in [
         (false, SmashDebrisExpectation::StockMetallic),
@@ -579,6 +623,7 @@ fn compare_native_smashing_tail(retired: bool, typed: bool) {
         assert_eq!(json!(projectile.cluster), input["cluster"]);
         let mut world = crate::sim::arena_fixture::rival_arena(&rules, 1);
         for cell in world
+            .map
             .resolved_terrain
             .as_mut()
             .unwrap()
@@ -586,9 +631,14 @@ fn compare_native_smashing_tail(retired: bool, typed: bool) {
         {
             cell.level = 6;
         }
-        world.intern_rule_type_ids(&rules);
-        world.resolve_type_handles(&rules);
-        world.resolve_rule_animation_lists(&rules);
+        intern_rule_type_ids(&mut world.interner, &rules);
+        resolve_type_handles(&mut world.interner, &mut world.rule_handles, &rules);
+        resolve_rule_animation_lists(
+            &mut world.interner,
+            &mut world.bridge_explosions,
+            &mut world.metallic_debris,
+            &rules,
+        );
         world
             .session
             .set_binary_frame_for_test(input["binary_frame"].as_u64().unwrap() as u32);
@@ -599,19 +649,15 @@ fn compare_native_smashing_tail(retired: bool, typed: bool) {
                 .spawn_object("MTNK", "Americans", 10, 20, 0, &rules)
                 .unwrap();
             if input["receiver"] == "iron_curtain" {
-                world
-                    .substrate
-                    .entities
-                    .get_mut(id)
-                    .unwrap()
-                    .invulnerability = Some(
-                    crate::sim::superweapon::invulnerability::InvulnerabilityState::new(
+                world.substrate.entities.set_invulnerability(
+                    id,
+                    Some(crate::sim::superweapon::invulnerability::InvulnerabilityState::new(
                         crate::sim::timer::CdTimer::started(
                             input["ic_start"].as_i64().unwrap() as i32,
                             input["ic_duration"].as_i64().unwrap() as i32,
                         ),
                         crate::sim::superweapon::invulnerability::InvulnKind::IronCurtain,
-                    ),
+                    )),
                 );
             }
             Some(id)
@@ -639,7 +685,14 @@ fn compare_native_smashing_tail(retired: bool, typed: bool) {
             ProjectileTarget::Entity,
         );
         let id = world.substrate.allocate_stable_id();
-        world.admit_projectile(
+        admit_projectile(
+            &mut world.substrate,
+            &mut world.lifecycle_outputs,
+            &mut world.lifecycle_test_events,
+            &mut world.projectiles,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            world.session.binary_frame(),
             id,
             ProjectileSpawn {
                 native_unique_id: row["bullet_native_id"].as_i64().unwrap() as i32,
@@ -782,7 +835,7 @@ fn compare_native_smashing_tail(retired: bool, typed: bool) {
             );
             assert_eq!(json!(anim.z_adjust()), expected["z_adjust"], "{context}");
             assert_eq!(
-                json!(anim.in_logic_vector()),
+                json!(world.in_logic_vector(anim.stable_id())),
                 expected["logic_registered"],
                 "{context}"
             );
@@ -854,7 +907,7 @@ fn compare_native_smashing_tail(retired: bool, typed: bool) {
                 );
                 assert_eq!(json!(piece.duration()), native["duration"], "{context}");
                 assert_eq!(
-                    json!(piece.in_logic_vector()),
+                    json!(world.in_logic_vector(piece.stable_id())),
                     native["logic_registered"],
                     "{context}"
                 );
@@ -899,6 +952,7 @@ fn compare_native_smashing_tail(retired: bool, typed: bool) {
 // `0x469AF0`) and scatters each animation itself, which shifts the stream.
 #[cfg(not(feature = "phobos"))]
 #[test]
+#[ignore = "slow; CI runs it"]
 fn original_smashing_tails_match_native_for_ordinary_retired_and_typed_bullets() {
     for (retired, typed) in [(false, false), (true, false), (false, true)] {
         compare_native_smashing_tail(retired, typed);
@@ -1010,9 +1064,14 @@ fn original_fatal_mtnk_tires_precede_the_concrete_death_anim_identity() {
             );
         }
         let mut world = crate::sim::arena_fixture::rival_arena(&rules, 1);
-        world.intern_rule_type_ids(&rules);
-        world.resolve_type_handles(&rules);
-        world.resolve_rule_animation_lists(&rules);
+        intern_rule_type_ids(&mut world.interner, &rules);
+        resolve_type_handles(&mut world.interner, &mut world.rule_handles, &rules);
+        resolve_rule_animation_lists(
+            &mut world.interner,
+            &mut world.bridge_explosions,
+            &mut world.metallic_debris,
+            &rules,
+        );
         let coord = |axis: usize| prior["location"][axis].as_i64().unwrap() as i32;
         assert_eq!(coord(0).rem_euclid(256), 128);
         assert_eq!(coord(1).rem_euclid(256), 128);
@@ -1031,32 +1090,33 @@ fn original_fatal_mtnk_tires_precede_the_concrete_death_anim_identity() {
                 &rules,
             )
             .unwrap();
-        let entity = world.substrate.entities.get(source).unwrap();
+        let (entity, entity_core) = world.substrate.entities.get_with_core(source).unwrap();
         let owner = entity.owner();
         assert_eq!(json!(entity.native_unique_id()), prior["native_id"]);
-        assert_eq!(json!(entity.health.current()), prior["health"]);
+        assert_eq!(json!(entity_core.health().current()), prior["health"]);
         let actual_location = crate::sim::movement::ground_pose::object_get_coords(
             entity,
-            world.resolved_terrain.as_ref(),
+            entity_core.status().on_bridge(),
+            world.map.resolved_terrain.as_ref(),
         );
         assert_eq!(
             json!([actual_location.x, actual_location.y, actual_location.z]),
             prior["location"]
         );
         assert_eq!(
-            json!(entity.lifecycle.object_alive()),
+            json!(entity_core.status().is_object_alive()),
             json!(prior["alive"] == 1)
         );
         assert_eq!(
-            json!(entity.lifecycle.in_limbo()),
+            json!(entity_core.status().in_limbo()),
             json!(prior["limbo"] == 1)
         );
         assert_eq!(
-            json!(entity.lifecycle.cell_marked()),
+            json!(entity_core.status().cell_marked()),
             json!(prior["marked"] == 1)
         );
         assert_eq!(
-            json!(entity.seldom.in_logic_vector.is_member()),
+            json!(world.in_logic_vector(entity.stable_id())),
             prior["logic_registered"]
         );
         assert!(world.voxel_anims().iter().next().is_none() && world.anims().next().is_none());
@@ -1068,7 +1128,10 @@ fn original_fatal_mtnk_tires_precede_the_concrete_death_anim_identity() {
                 prior["session_mode"].as_u64().unwrap() != 0,
             ),
         );
-        assert_eq!(json!(world.owner_is_human(owner)), prior["owner_human"]);
+        assert_eq!(
+            json!(owner_is_human(&world.session, &world.houses, owner)),
+            prior["owner_human"]
+        );
 
         // Import all streams AFTER ordinary fixture startup. No seeded-Rust
         // output or guessed constructor state supplies a native comparison.
@@ -1127,21 +1190,21 @@ fn original_fatal_mtnk_tires_precede_the_concrete_death_anim_identity() {
             row["native_cursor_after"],
             "{context}: no deferred second allocation"
         );
-        let source_after = world
+        let source_after_core = world
             .substrate
             .entities
-            .get(source)
+            .core_of(source)
             .expect("dead source retained until pending-delete drain");
         assert_eq!(
-            json!(source_after.health.current()),
+            json!(source_after_core.health().current()),
             row["source_after"]["health"]
         );
         assert_eq!(
-            source_after.lifecycle.object_alive(),
+            source_after_core.status().is_object_alive(),
             row["source_after"]["alive"] == 1
         );
         assert_eq!(
-            source_after.lifecycle.in_limbo(),
+            source_after_core.status().in_limbo(),
             row["source_after"]["limbo"] == 1
         );
         let pieces: Vec<_> = world.voxel_anims().iter().collect();
@@ -1161,7 +1224,10 @@ fn original_fatal_mtnk_tires_precede_the_concrete_death_anim_identity() {
                 "{context}: logical owner maps to the supplied native source house"
             );
             assert_eq!(json!(piece.duration()), native["duration"]);
-            assert_eq!(json!(piece.in_logic_vector()), native["logic_registered"]);
+            assert_eq!(
+                json!(world.in_logic_vector(piece.stable_id())),
+                native["logic_registered"]
+            );
             assert_eq!(
                 json!(piece.marked_for_deletion()),
                 native["marked_for_deletion"]
@@ -1203,7 +1269,10 @@ fn original_fatal_mtnk_tires_precede_the_concrete_death_anim_identity() {
             assert_eq!(json!(anim.draw_flags()), native["draw_flags"]);
             assert_eq!(json!(anim.z_adjust()), native["z_adjust"]);
             assert_eq!(anim.bounce().is_some(), native["is_bouncing"] == 1);
-            assert_eq!(json!(anim.in_logic_vector()), native["logic_registered"]);
+            assert_eq!(
+                json!(world.in_logic_vector(anim.stable_id())),
+                native["logic_registered"]
+            );
             let layers: Vec<_> = world
                 .display_layers()
                 .layer_of(**id)
@@ -1243,6 +1312,6 @@ fn original_fatal_mtnk_tires_precede_the_concrete_death_anim_identity() {
             actual_order, native_order,
             "{context}: constructor/admission order"
         );
-        world.debug_assert_logic_membership_consistent();
+        world.object_stores_for_test().debug_assert_membership();
     }
 }

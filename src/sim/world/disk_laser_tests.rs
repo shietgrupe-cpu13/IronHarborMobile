@@ -15,9 +15,16 @@ use crate::sim::combat::laser::{LaserBirth, LaserColor};
 use crate::sim::combat::receiver_fixture::trace_area_visits;
 use crate::sim::command::{Command, CommandEnvelope};
 use crate::sim::movement::FacingClass;
+use crate::sim::native_identity::native_identity_cursor;
 use crate::sim::rng::SimRng;
 use crate::sim::runtime::{SimResources, SimRuntime};
 use crate::sim::snapshot::GameSnapshot;
+use crate::sim::world::disk_laser::construct_disk_laser;
+use crate::sim::world::disk_laser::disk_laser_observations;
+use crate::sim::world::disk_laser::fire_disk_laser;
+use crate::sim::world::disk_laser::has_disk_laser;
+use crate::sim::world::sim_construction::resolve_type_handles;
+use crate::sim::world::sim_state_access::retain_process_state_for_load;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -71,7 +78,7 @@ impl Scene {
     fn new(rules: &RuleSet, row: &Value) -> Self {
         let input = &row["input"];
         let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
-        sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
+        sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
         let mut actors = Vec::new();
         for (kind, owner, at) in [
             ("DISK", "Americans", input["source"].clone()),
@@ -84,34 +91,41 @@ impl Scene {
                 .unwrap();
             position(&mut sim, id, &at);
             assert_eq!(
-                sim.substrate.entities.get(id).unwrap().health.current(),
+                sim.substrate.entities.health(id).unwrap().current(),
                 rules.object(kind).unwrap().strength
             );
             actors.push(id);
         }
         let [source, target, different] = actors.try_into().unwrap();
-        let entity = sim.substrate.entities.get_mut(source).unwrap();
-        entity.body_facing =
+        *sim.substrate
+            .entities
+            .body_facing_mut_for_test(source)
+            .unwrap() =
             FacingClass::new(input["primary_facing"].as_u64().unwrap() as u16, 100);
+        let (entity, status) = sim
+            .substrate
+            .entities
+            .get_mut_with_status_for_test(source)
+            .unwrap();
         entity.barrel_facing = Some(FacingClass::new(
             input["secondary_facing"].as_u64().unwrap() as u16,
             100,
         ));
-        entity
-            .lifecycle
+        status
+            .lifecycle_mut_for_test()
             .set_cell_marked_for_test(input["marked"].as_bool().unwrap());
         entity.set_techno_ctor_random_word_for_test(int(
             &native()["lifecycle_priors"]["source_report_selector"],
         ) as u16);
         assert!(!input["on_bridge"].as_bool().unwrap());
         assert_eq!(entity.seldom.weapon_burst.index(), int(&input["burst"]));
-        sim.resolve_type_handles(rules);
+        resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, rules);
         sim.session
             .set_binary_frame_for_test(int(&input["frame"]) as u32);
-        sim.session
-            .set_tick_for_test(u64::from(sim.session.binary_frame()));
+        let session = &mut sim.session;
+        session.set_tick_for_test(u64::from(session.binary_frame()));
         install_rng(&mut sim, &row["rng_before"]);
-        let cursor = sim.native_identity_cursor().unwrap();
+        let cursor = native_identity_cursor(sim.native_unique_ids.as_ref()).unwrap();
         Self {
             sim,
             source,
@@ -143,7 +157,7 @@ impl Scene {
         if let Some(at) = spec.get("target_coords") {
             position(&mut self.sim, self.target, at);
         }
-        let id = self.sim.construct_disk_laser();
+        let id = construct_disk_laser(&mut self.sim.substrate, &mut self.sim.disk_lasers);
         self.shots
             .insert(spec["name"].as_str().unwrap().to_owned(), id);
         id
@@ -159,14 +173,23 @@ impl Scene {
             .map(TargetKind::Entity);
         let weapon =
             (!spec.get("weapon").is_some_and(Value::is_null)).then(|| self.sim.intern("DiskLaser"));
-        self.sim
-            .fire_disk_laser(id, source, target, weapon, int(&spec["damage"]));
+        fire_disk_laser(
+            &self.sim.substrate.entities,
+            &self.sim.substrate.voxel_anims,
+            &mut self.sim.substrate.pending_delete,
+            &self.sim.terrain_objects,
+            self.sim.map.resolved_terrain.as_ref(),
+            &mut self.sim.disk_lasers,
+            id,
+            source,
+            target,
+            weapon,
+            int(&spec["damage"]),
+        );
     }
 
     fn assert_body(&self, id: u64, expected: &Value, context: &str) {
-        let actual = self
-            .sim
-            .disk_laser_observations()
+        let actual = disk_laser_observations(&self.sim.disk_lasers)
             .find(|shot| shot.id == id)
             .unwrap();
         assert_eq!(
@@ -206,9 +229,7 @@ impl Scene {
             "{} frame{} {}",
             row["input"]["name"], expected["frame"], expected["phase"]
         );
-        let order: Vec<_> = self
-            .sim
-            .disk_laser_observations()
+        let order: Vec<_> = disk_laser_observations(&self.sim.disk_lasers)
             .map(|shot| self.name(shot.id))
             .collect();
         assert_eq!(
@@ -237,7 +258,7 @@ impl Scene {
             let id = self.shots[name];
             if state.is_null() {
                 assert!(
-                    !self.sim.has_disk_laser(id),
+                    !has_disk_laser(&self.sim.disk_lasers, id),
                     "{context}: {name} physically removed"
                 );
             } else {
@@ -252,7 +273,7 @@ impl Scene {
         );
         if paired {
             assert_eq!(
-                self.sim.native_identity_cursor(),
+                native_identity_cursor(self.sim.native_unique_ids.as_ref()),
                 Some(self.cursor),
                 "{context}: no native-ID spend"
             );
@@ -267,6 +288,10 @@ impl Scene {
 
 fn assert_laser(actual: LaserBirth, expected: &Value, context: &str) {
     let state = &expected["laser"];
+    assert!(
+        actual.follow.is_none(),
+        "{context}: stock rules build no Phobos tracking data"
+    );
     assert_eq!(
         actual.frame,
         int(&expected["frame"]),
@@ -419,7 +444,7 @@ fn native_disk_constructor_fire_ai_expiry_and_common_drain_histories() {
                         .filter(|visit| visit["frame"] == expected["frame"])
                         .cloned()
                         .collect();
-                    let before: Vec<_> = scene.sim.disk_laser_observations().rev().map(|shot| json!({"frame": frame, "shot": scene.name(shot.id), "countdown": shot.countdown, "step": shot.step})).collect();
+                    let before: Vec<_> = disk_laser_observations(&scene.sim.disk_lasers).rev().map(|shot| json!({"frame": frame, "shot": scene.name(shot.id), "countdown": shot.countdown, "step": shot.step})).collect();
                     assert_eq!(
                         before, visits,
                         "{context}: native reverse-walk entry states"
@@ -560,7 +585,7 @@ fn native_disk_constructor_fire_ai_expiry_and_common_drain_histories() {
             row["input"]["name"]
         );
         for id in scene.shots.values() {
-            assert!(!scene.sim.has_disk_laser(*id));
+            assert!(!has_disk_laser(&scene.sim.disk_lasers, *id));
         }
         assert!(
             scene
@@ -630,10 +655,18 @@ fn disk_snapshot_resumes_active_and_duplicate_pending_shots() {
         // are retained through that owner's process-state seam.
         scene.sim.scenario_rng = SimRng::new(0);
         let mut resumed = snapshot_copy(&scene.sim);
-        resumed.retain_process_state_for_load(super::SnapshotProcessState::Live(&scene.sim));
-        resumed.resolved_terrain = scene.sim.resolved_terrain.clone();
+        retain_process_state_for_load(
+            &mut resumed.substrate.raw_cell_occupation,
+            &mut resumed.session,
+            &mut resumed.main_rng,
+            &mut resumed.mapgen_rng,
+            &mut resumed.map.resolved_terrain,
+            &mut resumed.map.shared_cell_dummy,
+            super::SnapshotProcessState::Live(&scene.sim),
+        );
+        resumed.map.resolved_terrain = scene.sim.map.resolved_terrain.clone();
         resumed.restore_after_snapshot_load().unwrap();
-        resumed.resolve_type_handles(rules);
+        resolve_type_handles(&mut resumed.interner, &mut resumed.rule_handles, rules);
         resumed
             .restore_map_authority_after_snapshot_load(rules, &registry, None)
             .unwrap();
@@ -651,8 +684,8 @@ fn disk_snapshot_resumes_active_and_duplicate_pending_shots() {
         );
         assert_eq!(rng(&resumed), rng(&scene.sim));
         assert_eq!(
-            resumed.native_identity_cursor(),
-            scene.sim.native_identity_cursor()
+            native_identity_cursor(resumed.native_unique_ids.as_ref()),
+            native_identity_cursor(scene.sim.native_unique_ids.as_ref())
         );
 
         let mut damage_calls = 0;
@@ -689,11 +722,10 @@ fn disk_snapshot_resumes_active_and_duplicate_pending_shots() {
                         rng(sim),
                         sim.substrate
                             .entities
-                            .get(target_id)
+                            .health(target_id)
                             .unwrap()
-                            .health
                             .current(),
-                        sim.native_identity_cursor(),
+                        native_identity_cursor(sim.native_unique_ids.as_ref()),
                     )
                 })
                 .collect();
@@ -704,8 +736,8 @@ fn disk_snapshot_resumes_active_and_duplicate_pending_shots() {
             damage_calls += observations[0].2.len();
         }
         assert_eq!(damage_calls, usize::from(!pending));
-        assert!(!scene.sim.has_disk_laser(id));
-        assert!(!resumed.has_disk_laser(id));
+        assert!(!has_disk_laser(&scene.sim.disk_lasers, id));
+        assert!(!has_disk_laser(&resumed.disk_lasers, id));
     }
 }
 
@@ -716,7 +748,7 @@ fn retail_disk_attack_delivers_without_ordinary_bullet_fire() {
     };
     let rules = retail.rules;
     let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 31);
-    sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
+    sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
     let source = sim
         .spawn_object_with_map_overlays("DISK", "Americans", 10, 10, 64, &rules)
         .expect("stock DISK enters through the ordinary constructor");
@@ -725,8 +757,8 @@ fn retail_disk_attack_delivers_without_ordinary_bullet_fire() {
         // five-cell weapon cannot counterfire. The first RED used four cells.
         .spawn_object_with_map_overlays("MTNK", "Russians", 16, 10, 0, &rules)
         .expect("full-health stock MTNK");
-    sim.resolve_type_handles(&rules);
-    let health = sim.substrate.entities.get(target).unwrap().health.current();
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
+    let health = sim.substrate.entities.health(target).unwrap().current();
     assert_eq!(health, rules.object("MTNK").unwrap().strength);
     let command = CommandEnvelope::new(
         sim.substrate.entities.get(source).unwrap().owner(),
@@ -761,9 +793,8 @@ fn retail_disk_attack_delivers_without_ordinary_bullet_fire() {
             .simulation
             .substrate
             .entities
-            .get(target)
+            .health(target)
             .unwrap()
-            .health
             .current();
         if remaining < health {
             assert!(remaining > 0, "the first stock discharge is nonfatal");
@@ -778,6 +809,7 @@ fn retail_disk_attack_delivers_without_ordinary_bullet_fire() {
 /// `[AudioVisual] DiskLaserAnimEnabled=yes` also plays DiskWH's damage
 /// animation (90 damage selects XGRYMED1).
 #[test]
+#[ignore = "slow; CI runs it"]
 fn ares_disk_hit_flashes_and_plays_the_enabled_damage_anim() {
     let _ares = crate::rules::ares_switch::read_ares_way(true);
     for enabled in [false, true] {
@@ -796,15 +828,15 @@ fn ares_disk_hit_flashes_and_plays_the_enabled_damage_anim() {
         // The anim's SHP binding comes from the asset loader in the game.
         rules.bind_anim_frame_count_for_test("XGRYMED1", 10);
         let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 31);
-        sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
+        sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
         let source = sim
             .spawn_object_with_map_overlays("DISK", "Americans", 10, 10, 64, &rules)
             .unwrap();
         let target = sim
             .spawn_object_with_map_overlays("MTNK", "Russians", 16, 10, 0, &rules)
             .unwrap();
-        sim.resolve_type_handles(&rules);
-        let health = sim.substrate.entities.get(target).unwrap().health.current();
+        resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
+        let health = sim.substrate.entities.health(target).unwrap().current();
         let warhead = sim.interner.intern("DiskWH");
         let command = CommandEnvelope::new(
             sim.substrate.entities.get(source).unwrap().owner(),
@@ -835,7 +867,7 @@ fn ares_disk_hit_flashes_and_plays_the_enabled_damage_anim() {
                         if *warhead_ref == warhead)
             });
             let sim = &runtime.simulation;
-            if sim.substrate.entities.get(target).unwrap().health.current() < health {
+            if sim.substrate.entities.health(target).unwrap().current() < health {
                 break;
             }
         }
@@ -846,4 +878,31 @@ fn ares_disk_hit_flashes_and_plays_the_enabled_damage_anim() {
             .any(|(_, anim)| sim.interner.resolve(anim.type_id()) == "XGRYMED1");
         assert_eq!(explosion, enabled);
     }
+}
+
+/// Phobos `DiskLaser_Circle` (`Ext/WeaponType/Hooks.DiskLaserRadius.cpp`,
+/// hook `0x4A757B`): `DiskLaser.Radius=` rebuilds the 16 ring points as
+/// `(int)(Cos16Sects[i] * radius)` / `(int)(Sin16Sects[i] * radius)`,
+/// truncating toward zero; the stock 240.0 keeps the native `RING` table.
+#[test]
+fn phobos_disk_laser_radius_scales_the_ring_with_native_truncation() {
+    let stock = super::disk_laser::disk_laser_ring(240.0);
+    assert_eq!(stock[3], [220, -93], "stock 240.0 keeps the native RING");
+    assert_eq!(stock[15], [-54, -233]);
+
+    let wide = super::disk_laser::disk_laser_ring(480.0);
+    assert_eq!(wide[0], [0, -480]);
+    assert_eq!(wide[4], [480, 0]);
+    assert_eq!(wide[2], [339, -339]);
+    assert_eq!(wide[3], [441, -187]);
+    assert_eq!(wide[15], [-107, -467]);
+
+    let negative = super::disk_laser::disk_laser_ring(-100.0);
+    assert_eq!(negative[2], [-70, 70], "truncation toward zero, not floor");
+    assert_eq!(negative[4], [-100, 0]);
+
+    assert_eq!(super::disk_laser::disk_laser_ring(f64::NAN), [[0, 0]; 16]);
+    let huge = super::disk_laser::disk_laser_ring(1e30);
+    assert_eq!(huge[0], [0, i32::MIN]);
+    assert_eq!(huge[4], [i32::MAX, 0]);
 }

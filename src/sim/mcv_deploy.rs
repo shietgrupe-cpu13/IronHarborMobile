@@ -7,51 +7,31 @@
 //! MissionCom owns scheduling; the entity flag represents runtime Unit+0x68C.
 
 use crate::map::entities::EntityCategory;
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::object_type::ObjectType;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::entity_store::EntityStore;
+use crate::sim::ext_modules::ExtModules;
+use crate::sim::ext_modules::module_claims;
 use crate::sim::game_entity::GameEntity;
+use crate::sim::houses::Houses;
+use crate::sim::intern::InternedId;
+use crate::sim::intern::StringInterner;
 use crate::sim::mission::authority::LiveReadyInputProvider;
+use crate::sim::mission::authority::mission_queue_exact;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement;
 use crate::sim::movement::ScatterFlags;
+use crate::sim::occupancy::OccupancyGrid;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::world::CallFollowUp;
+use crate::sim::world::CallFollowUps;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::Simulation;
-
-/// Unit+0x68C, the runtime Deploy continuation (not the type's
-/// DeployToFire). `UnitClass::Deploy @ 0x007393C0` raises it when the unit
-/// must turn first (`0x0073965F`, [`Self::raise`]) and clears it on a refusal
-/// (`0x0073957A`, `0x00739AA7`, [`Self::clear`]), as do the port's own
-/// unavailable-prerequisite exits and a refused retry ([`finish_retry`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub(crate) struct DeployContinuation {
-    pending: bool,
-}
-
-impl DeployContinuation {
-    /// The deploy continues after the turn.
-    pub(crate) const fn is_pending(self) -> bool {
-        self.pending
-    }
-
-    /// Deploy's write when the unit must turn first.
-    pub(crate) fn raise(&mut self) {
-        self.pending = true;
-    }
-
-    /// Deploy's and the retry's clear.
-    pub(crate) fn clear(&mut self) {
-        self.pending = false;
-    }
-
-    /// Install a fixture's latch.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_for_test(&mut self, pending: bool) {
-        self.pending = pending;
-    }
-}
+use crate::sim::world::owner_is_human;
 
 /// TryToDeploy's fallback sites (`0x00B1D010..0x00B1D09C`), offsets from the
 /// unit's cell in visit order: north first, then south, then west and east
@@ -97,51 +77,89 @@ const TRY_TO_DEPLOY_SITES: [(i16, i16); 36] = [
 ];
 
 /// UnitType+0x404 `DeploysInto`, the BuildingType it resolved to.
-pub(crate) fn deploys_into<'r>(
-    sim: &Simulation,
+pub fn deploys_into<'r>(
+    interner: &StringInterner,
     entity: &GameEntity,
     rules: &'r RuleSet,
 ) -> Option<&'r ObjectType> {
-    let obj = sim.object_type(entity.type_ref(), rules)?;
+    let obj = interner.object_type(entity.type_ref(), rules)?;
     rules.object(obj.deploys_into.as_deref()?)
 }
 
 /// `DeploysInto` is one of `[AI] BuildConst=` (Rules `+0x8AC`, compared by
 /// pointer): a Construction Yard maker.
-fn deploys_into_build_const(sim: &Simulation, entity: &GameEntity, rules: &RuleSet) -> bool {
-    deploys_into(sim, entity, rules).is_some_and(|yard| yard.build_const_eligible())
+fn deploys_into_build_const(
+    interner: &StringInterner,
+    entity: &GameEntity,
+    rules: &RuleSet,
+) -> bool {
+    deploys_into(interner, entity, rules).is_some_and(|yard| yard.build_const_eligible())
 }
 
 /// The owner's AutoBaseBuilding latch (House+0x1F3) and that no human
 /// controls it (`IsControlledByHuman 0x0050B730`).
-fn owner_builds_its_own_base(sim: &Simulation, entity: &GameEntity) -> bool {
-    sim.houses.get(&entity.owner()).is_some_and(|house| {
+///
+/// VERA: false while a Wasm module claims the house's `Production` (RFC 0001
+/// 6i, `sim::ext_modules::claims`): the module deploys the MCV by order.
+fn owner_builds_its_own_base(
+    session: &ScenarioSession,
+    houses: &Houses,
+    ext_modules: &ExtModules,
+    entity: &GameEntity,
+) -> bool {
+    houses.get(&entity.owner()).is_some_and(|house| {
         house.ai_activation().auto_base_building
-            && !house.is_controlled_by_human(sim.session.rule_policy())
-    })
+            && !house.is_controlled_by_human(session.rule_policy())
+    }) && !module_claims(
+        houses,
+        ext_modules,
+        entity.owner(),
+        vera20k_wasm_ext_abi::DOMAIN_PRODUCTION,
+    )
 }
 
 /// `UnitClass::AI @ 0x007363DE..0x0073645B`, just before the Ready/Commence
 /// check (`0x00736465`): a base-building computer house with no Construction
 /// Yard (House+0x60 == 0) in a nonzero game mode sends its Construction Yard
 /// maker to Hunt unless it already hunts or unloads.
-pub(crate) fn ai_queue_hunt(sim: &mut Simulation, id: u64, rules: &RuleSet) {
-    let Some(entity) = sim.substrate.entities.get(id) else {
+pub(crate) fn ai_queue_hunt(
+    occupancy: &OccupancyGrid,
+    entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    ext_modules: &ExtModules,
+    id: u64,
+    rules: &RuleSet,
+) {
+    let Some((entity, hot)) = entities.get_with_hot(id) else {
         return;
     };
-    let hunts = deploys_into_build_const(sim, entity, rules)
-        && owner_builds_its_own_base(sim, entity)
-        && sim.session.rule_policy().uses_managed_ai_base()
-        && sim
-            .houses
-            .get(&entity.owner())
-            .is_some_and(|house| house.build_const_order().is_empty())
+    let hunts = deploys_into_build_const(interner, entity, rules)
+        && owner_builds_its_own_base(session, houses, ext_modules, entity)
+        && session.rule_policy().uses_managed_ai_base()
+        && houses.get(&entity.owner()).is_some_and(|house| {
+            house.build_const_order().is_empty() && !house.commander_expands_bases(rules)
+        })
         && !matches!(
-            entity.mission.current().known(),
+            hot.mission().current().known(),
             Some(MissionType::Hunt | MissionType::Unload)
         );
     if hunts {
-        queue(sim, id, MissionType::Hunt, rules);
+        queue(
+            occupancy,
+            entities,
+            miners,
+            interner,
+            houses,
+            terrain,
+            session.binary_frame(),
+            id,
+            MissionType::Hunt,
+            rules,
+        );
     }
 }
 
@@ -149,14 +167,21 @@ pub(crate) fn ai_queue_hunt(sim: &mut Simulation, id: u64, rules: &RuleSet) {
 /// type deploys into a building, and that building is a Construction Yard
 /// maker, or the unit holds a target, or a human controls it
 /// (`0x0073EFC4..0x0073F013`). Otherwise the Foot hunt runs.
-pub(crate) fn hunt_deploys(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
-    let Some(entity) = sim.substrate.entities.get(id) else {
+pub(crate) fn hunt_deploys(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    houses: &Houses,
+    id: u64,
+    rules: &RuleSet,
+) -> bool {
+    let Some(entity) = entities.get(id) else {
         return false;
     };
-    deploys_into(sim, entity, rules).is_some_and(|yard| {
+    deploys_into(interner, entity, rules).is_some_and(|yard| {
         yard.build_const_eligible()
-            || entity.attack_target.target().is_some()
-            || sim.owner_is_human(entity.owner())
+            || entities.attack_target_of(id).is_some()
+            || owner_is_human(session, houses, entity.owner())
     })
 }
 
@@ -175,22 +200,22 @@ pub(crate) fn mission_hunt_deploy(
     match sim
         .substrate
         .entities
-        .get(id)
-        .map(|e| e.mission.handler_state())
+        .mission(id)
+        .map(|mission| mission.handler_state())
     {
         Some(0) => {
             if try_to_deploy(sim, id, rules, registry, effects)
                 && sim.deploy_mcv(id, rules, registry, effects)
-                && let Some(entity) = sim.substrate.entities.get_mut(id)
+                && let Some(mission) = sim.substrate.entities.mission_mut(id)
             {
-                entity.mission.set_handler_state(1);
+                mission.set_handler_state(1);
             }
         }
         Some(1) => {
-            if let Some(entity) = sim.substrate.entities.get_mut(id)
+            if let Some((entity, mission)) = sim.substrate.entities.get_mut_with_mission(id)
                 && !entity.seldom.mcv_deploy_pending.is_pending()
             {
-                entity.mission.set_handler_state(0);
+                mission.set_handler_state(0);
             }
         }
         _ => {}
@@ -224,7 +249,7 @@ pub(crate) fn try_to_deploy(
 ) -> bool {
     let Some((yard, cell, owner)) = sim.substrate.entities.get(id).and_then(|entity| {
         Some((
-            deploys_into(sim, entity, rules)?,
+            deploys_into(&sim.interner, entity, rules)?,
             (entity.position.rx() as i16, entity.position.ry() as i16),
             entity.owner(),
         ))
@@ -238,10 +263,21 @@ pub(crate) fn try_to_deploy(
             .is_some_and(|e| e.navigation.nav_com().is_some())
     };
     let origin_of = |cell: (i16, i16)| (cell.0.wrapping_sub(1), cell.1.wrapping_sub(1));
-    sim.foot_mark_remove(id, rules, registry, effects);
+    sim.foot_mark_remove(id, rules, registry);
     if !has_destination(sim) {
         if crate::sim::build_site::can_place_building_at(
-            sim,
+            sim.playfield_bounds(),
+            sim.object_placement_scope_depth(),
+            &sim.substrate.occupancy,
+            &sim.substrate.raw_cell_occupation,
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
             rules,
             registry,
             yard,
@@ -250,7 +286,7 @@ pub(crate) fn try_to_deploy(
             None,
             None,
         ) {
-            sim.foot_mark_put(id, rules, registry, effects);
+            sim.foot_mark_put(id, rules, registry);
             return true;
         }
         // 0x007392CA..0x00739360: the first fallback site the type can stand
@@ -260,7 +296,18 @@ pub(crate) fn try_to_deploy(
             .map(|&(dx, dy)| (cell.0.wrapping_add(dx), cell.1.wrapping_add(dy)))
             .find(|&site| {
                 crate::sim::build_site::can_place_building_at(
-                    sim,
+                    sim.playfield_bounds(),
+                    sim.object_placement_scope_depth(),
+                    &sim.substrate.occupancy,
+                    &sim.substrate.raw_cell_occupation,
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    &sim.terrain_objects,
+                    &sim.session,
+                    &sim.debug_tools,
+                    &sim.houses,
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
                     rules,
                     registry,
                     yard,
@@ -282,11 +329,11 @@ pub(crate) fn try_to_deploy(
             );
         }
     }
-    sim.foot_mark_put(id, rules, registry, effects);
+    sim.foot_mark_put(id, rules, registry);
     // 0x00739372..0x00739394: vt+0x174 Scatter(&ZeroCoord, 0, 0), the Unit
     // receiver's null arm.
     if !has_destination(sim)
-        && !sim.owner_is_human(owner)
+        && !owner_is_human(&sim.session, &sim.houses, owner)
         && let Err(cause) = sim.scatter(
             id,
             None,
@@ -305,15 +352,35 @@ pub(crate) fn try_to_deploy(
 /// (`0x007408C7..0x00740A19`), after the Slave Miner kick and the harvester
 /// arms: a base-building computer house's unit queues Unload. Its caller
 /// returns the Guard epilogue (`ftol(Rate * 900) + RandomRanged(0, 2)`).
-pub(crate) fn guard_queues_unload(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
-    sim.substrate.entities.get(id).is_some_and(|entity| {
-        deploys_into_build_const(sim, entity, rules) && owner_builds_its_own_base(sim, entity)
+pub(crate) fn guard_queues_unload(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    houses: &Houses,
+    ext_modules: &ExtModules,
+    id: u64,
+    rules: &RuleSet,
+) -> bool {
+    entities.get(id).is_some_and(|entity| {
+        deploys_into_build_const(interner, entity, rules)
+            && owner_builds_its_own_base(session, houses, ext_modules, entity)
+            // Phobos `UnitClass_Mission_Guard_AIAutoDeployMCV @ 0x740A11`:
+            // `AIAutoDeployMCV=no` skips the Unload request at `0x740A50`
+            // while the owner already has a Construction Yard.
+            && (!rules.phobos()
+                || rules.general.ai_auto_deploy_mcv
+                || !crate::sim::ai_base_building::owner_has_con_yard(
+                    entities,
+                    interner,
+                    rules,
+                    entity.owner(),
+                ))
     })
 }
 
-pub(crate) fn is_mcv(sim: &Simulation, entity: &GameEntity, rules: &RuleSet) -> bool {
-    entity.category() == EntityCategory::Unit
-        && sim
+pub(crate) fn is_mcv(interner: &StringInterner, entity: &GameEntity, rules: &RuleSet) -> bool {
+    entity.category().is_unit()
+        && interner
             .object_type(entity.type_ref(), rules)
             .is_some_and(|obj| {
                 // The passenger/refinery branches precede DeploysInto in
@@ -327,16 +394,99 @@ pub(crate) fn is_mcv(sim: &Simulation, entity: &GameEntity, rules: &RuleSet) -> 
             })
 }
 
-pub(crate) fn queue_guard(sim: &mut Simulation, id: u64, rules: &RuleSet) {
-    queue(sim, id, MissionType::Guard, rules);
+/// VERA (RFC 0001 6i): when a Wasm module claims house `owner`'s
+/// `Production`, each of its Construction Yard makers the house AI sent to
+/// Hunt ([`ai_queue_hunt`], current or queued) queues Guard instead, so the
+/// Hunt's deploy arm ([`mission_hunt_deploy`]) does not deploy it: the
+/// module deploys it by order.
+pub(crate) fn yield_base_hunts(
+    occupancy: &OccupancyGrid,
+    entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
+    interner: &StringInterner,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    binary_frame: u32,
+    owner: InternedId,
+    rules: &RuleSet,
+) {
+    let hunt = MissionId::from_known(MissionType::Hunt);
+    let hunting: Vec<u64> = entities
+        .owned_ids(owner, EntityCategory::Unit)
+        .iter()
+        .copied()
+        .filter(|&id| {
+            entities.get_with_hot(id).is_some_and(|(entity, hot)| {
+                let mission = hot.mission();
+                (mission.current() == hunt || mission.queued() == hunt)
+                    && deploys_into_build_const(interner, entity, rules)
+            })
+        })
+        .collect();
+    for id in hunting {
+        queue_guard(
+            occupancy,
+            entities,
+            miners,
+            interner,
+            houses,
+            terrain,
+            binary_frame,
+            id,
+            rules,
+        );
+    }
 }
 
-fn queue(sim: &mut Simulation, id: u64, mission: MissionType, rules: &RuleSet) {
-    let _ = sim.mission_queue_exact(
+pub(crate) fn queue_guard(
+    occupancy: &OccupancyGrid,
+    entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
+    interner: &StringInterner,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    binary_frame: u32,
+    id: u64,
+    rules: &RuleSet,
+) {
+    queue(
+        occupancy,
+        entities,
+        miners,
+        interner,
+        houses,
+        terrain,
+        binary_frame,
+        id,
+        MissionType::Guard,
+        rules,
+    );
+}
+
+fn queue(
+    occupancy: &OccupancyGrid,
+    entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
+    interner: &StringInterner,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    binary_frame: u32,
+    id: u64,
+    mission: MissionType,
+    rules: &RuleSet,
+) {
+    let _ = mission_queue_exact(
+        occupancy,
+        &mut *entities,
+        miners,
+        interner,
+        houses,
+        terrain,
+        binary_frame,
         id,
         MissionId::from_known(mission),
         0,
-        sim.session.binary_frame(),
+        binary_frame,
         &LiveReadyInputProvider { rules },
     );
 }
@@ -353,21 +503,15 @@ pub(crate) fn mission_unload(
     let state = sim
         .substrate
         .entities
-        .get(id)
-        .map(|e| e.mission.handler_state());
+        .mission(id)
+        .map(|mission| mission.handler_state());
     if state == Some(0) {
         // 0x0073DD82..0x0073DD98: OVER_OUT to radio contact 0, then state 1.
-        crate::sim::radio::transmit_to_contact(
-            sim,
-            id,
-            crate::sim::radio::RadioMessage::Break,
-            rules,
-            effects,
-        );
-        if let Some(e) = sim.substrate.entities.get_mut(id) {
+        sim.transmit_object_message_to_contact(id, crate::sim::radio::RadioMessage::Break, rules);
+        if let Some((e, mission)) = sim.substrate.entities.get_mut_with_mission(id) {
             // `Path[0] = -1`, the empty queue (`0x0073DD8E`).
             e.navigation.path_replay_mut().exhaust();
-            e.mission.set_handler_state(1);
+            mission.set_handler_state(1);
         }
         // Native state 0 falls through to state 1 in this same invocation.
     }
@@ -383,7 +527,11 @@ pub(crate) fn mission_unload(
             if moving {
                 // 0x0073DE20..0x0073DE34: a queued mission other than Unload
                 // commences while the unit still drives.
-                let queued = sim.substrate.entities.get(id).map(|e| e.mission.queued());
+                let queued = sim
+                    .substrate
+                    .entities
+                    .mission(id)
+                    .map(|mission| mission.queued());
                 if queued.is_some_and(|queued| {
                     queued != MissionId::NONE
                         && queued != MissionId::from_known(MissionType::Unload)
@@ -392,7 +540,18 @@ pub(crate) fn mission_unload(
                 }
             } else {
                 sim.deploy_mcv(id, rules, registry, effects);
-                finish_initial_attempt(sim, id, rules);
+                finish_initial_attempt(
+                    &sim.substrate.occupancy,
+                    &mut sim.substrate.entities,
+                    &sim.substrate.miners,
+                    &sim.interner,
+                    &sim.session,
+                    &sim.houses,
+                    sim.map.resolved_terrain.as_ref(),
+                    &sim.ext_modules,
+                    id,
+                    rules,
+                );
             }
         }
         Some(2) => {
@@ -427,28 +586,45 @@ pub(crate) fn mission_unload(
 /// Mission_Unload state 1 after its Deploy (`0x0073DDCB..0x0073DE1E`): a
 /// pending deploy moves to state 2; otherwise a computer house in a nonzero
 /// game mode hunts and everyone else guards.
-pub(crate) fn finish_initial_attempt(sim: &mut Simulation, id: u64, rules: &RuleSet) {
-    if let Some(e) = sim
-        .substrate
-        .entities
-        .get(id)
-        .filter(|e| !e.death.is_dying())
+pub(crate) fn finish_initial_attempt(
+    occupancy: &OccupancyGrid,
+    entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    ext_modules: &ExtModules,
+    id: u64,
+    rules: &RuleSet,
+) {
+    if let Some((e, _)) = entities
+        .get_with_status(id)
+        .filter(|(_, status)| !status.is_dying())
     {
         if e.seldom.mcv_deploy_pending.is_pending() {
-            sim.substrate
-                .entities
-                .get_mut(id)
-                .unwrap()
-                .mission
-                .set_handler_state(2);
+            entities.mission_mut(id).unwrap().set_handler_state(2);
         } else {
-            let hunt = sim
-                .houses
+            // VERA: not for a house whose `Production` a Wasm module claimed
+            // (RFC 0001 6i): its MCV guards and deploys again by order.
+            let hunt = houses
                 .get(&e.owner())
-                .is_some_and(|house| !house.is_controlled_by_human(sim.session.rule_policy()))
-                && sim.session.rule_policy().uses_managed_ai_base();
+                .is_some_and(|house| !house.is_controlled_by_human(session.rule_policy()))
+                && session.rule_policy().uses_managed_ai_base()
+                && !module_claims(
+                    houses,
+                    ext_modules,
+                    e.owner(),
+                    vera20k_wasm_ext_abi::DOMAIN_PRODUCTION,
+                );
             queue(
-                sim,
+                occupancy,
+                entities,
+                miners,
+                interner,
+                houses,
+                terrain,
+                session.binary_frame(),
                 id,
                 if hunt {
                     MissionType::Hunt
@@ -472,29 +648,147 @@ pub(crate) fn finish_retry(substrate: &mut ObjectSubstrate, id: u64, accepted: b
     }
 }
 
+/// The MCV receiver of `UnitClass::Per_Cell_Process`
+/// (`0x00739EEC..0x00739EF8`): a pending deploy is its last act
+/// ([`CallFollowUp::McvDeploy`]), which its world caller applies right after
+/// the call.
 pub(crate) fn per_cell_process(
-    sim: &mut Simulation,
+    entities: &EntityStore,
+    call_follow_ups: &mut CallFollowUps,
     id: u64,
-    rules: &RuleSet,
     registry: Option<&OverlayTypeRegistry>,
-    effects: &mut FrameEffects<'_>,
 ) {
     // 0x739EEC..0x739EF8 has no current-mission guard. Stop and Move do not
     // erase pending intent; native Deploy decides whether NavCom allows it.
-    if sim
-        .substrate
-        .entities
-        .get(id)
-        .is_some_and(|e| !e.death.is_dying() && e.seldom.mcv_deploy_pending.is_pending())
+    if entities
+        .get_with_status(id)
+        .is_some_and(|(e, status)| !status.is_dying() && e.seldom.mcv_deploy_pending.is_pending())
     {
-        sim.deploy_mcv(id, rules, registry, effects);
+        call_follow_ups.push(CallFollowUp::McvDeploy {
+            id,
+            registry: registry.is_some(),
+        });
     }
+}
+
+/// Phobos `TransferMindControlOnDeploy` (`Hooks.DeploysInto.cpp:21..100`,
+/// called by hooks `0x00739956` and `0x0044A03C`): a deploying MCV and a
+/// repacking Construction Yard keep their controller. The replacement object
+/// takes the source's controller, perma-control bit, trigger house and capture
+/// ring; the controller's node names the replacement instead of the source.
+pub(crate) fn transfer_mind_control_on_deploy(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    terrain_objects: &mut TerrainObjectStore,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    rules: &RuleSet,
+    from: u64,
+    to: u64,
+    saved: Option<(InternedId, crate::sim::timer::CdTimer)>,
+    saved_ring: Option<crate::sim::anim_class::AnimId>,
+) -> bool {
+    if !rules.phobos() {
+        return false;
+    }
+    let Some(source) = substrate.entities.get(from) else {
+        return false;
+    };
+    if !substrate.entities.contains(to) {
+        return false;
+    }
+    let mut link = *source.seldom.mind_control;
+    let ring = link.ring_anim().or(saved_ring);
+    if link.controller().is_none()
+        && !link.permanent()
+        && link.house_controller().is_none()
+        && ring.is_none()
+    {
+        return false;
+    }
+    if let Some(controller) = link.controller() {
+        let moved = substrate
+            .entities
+            .update_capture_manager(controller, |manager| {
+                manager.retarget_victim(from, to, saved)
+            });
+        if moved != Some(true) {
+            log::warn!("deploy control transfer: controller {controller} has no node for {from}");
+        }
+    }
+    if let Some(anim) = ring {
+        // Detach from the old owner first so we can re-center the ring on the
+        // replacement object with its own `MindControlRingOffset` / building
+        // height before re-attaching.
+        if substrate
+            .anims
+            .get(anim)
+            .is_some_and(|instance| instance.owner_entity().is_some())
+        {
+            crate::sim::anim_class::set_anim_owner_object(
+                substrate,
+                interner,
+                terrain_objects,
+                resolved_terrain,
+                anim,
+                None,
+                rules,
+            );
+        }
+        if let (Some(target), Some(centre)) = (
+            substrate.entities.get(to),
+            super::anim_class::anim_owner_coords(
+                &substrate.entities,
+                &*terrain_objects,
+                resolved_terrain,
+                to,
+            ),
+        ) && let Some(offset) =
+            crate::sim::capture_manager::mind_control_ring_z_offset(target, interner, rules)
+            && let Some(instance) = substrate.anims.get_mut(anim)
+        {
+            instance.recenter_at(crate::sim::anim_class::AnimWorldCoord {
+                x: centre.x,
+                y: centre.y,
+                z: centre.z.wrapping_add(offset),
+            });
+        }
+        let attached = crate::sim::anim_class::set_anim_owner_object(
+            substrate,
+            interner,
+            terrain_objects,
+            resolved_terrain,
+            anim,
+            Some(to),
+            rules,
+        );
+        if attached {
+            let building = substrate
+                .entities
+                .get(to)
+                .is_some_and(|target| target.category().is_structure());
+            substrate.set_anim_z_adjust(
+                anim,
+                if building {
+                    crate::sim::capture_manager::BUILDING_RING_Z_ADJUST
+                } else {
+                    0
+                },
+            );
+            link.attach_ring_anim(anim);
+        } else {
+            log::warn!("deploy control transfer: ring {anim:?} could not follow {from} to {to}");
+            link.clear_ring_anim();
+        }
+    }
+    if let Some(target) = substrate.entities.get_mut(to) {
+        *target.seldom.mind_control = link;
+    }
+    if let Some(source) = substrate.entities.get_mut(from) {
+        source.seldom.mind_control = Default::default();
+    }
+    true
 }
 
 #[cfg(all(test, tests_sim_h_o))]
 #[path = "mcv_deploy_tests.rs"]
 mod tests;
-
-#[cfg(all(test, tests_sim_h_o))]
-#[path = "mcv_deploy_retask_retail_tests.rs"]
-mod retail_retask_tests;

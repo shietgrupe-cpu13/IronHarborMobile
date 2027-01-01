@@ -3,8 +3,10 @@
 //! measurement remain app-owned.
 
 use crate::ui::shell::page::{self, PageCue, PageEvent};
+use crate::ui::shell::saved_games::REPLAYS;
 use crate::ui::skirmish_shell::saved_seed_browser::{
-    ACTION, BACK, BROWSER_DIALOG, DELETE, EDIT, LIST, LOAD, NO, PROMPT_DIALOG, YES,
+    ACTION, BACK, BROWSER_DIALOG, CONVERT, DELETE, EDIT, LIST, LOAD, NO, PROMPT, PROMPT_DIALOG,
+    TITLE, YES,
 };
 use crate::ui::skirmish_shell::{
     SavedSeedBrowserState, SavedSeedLayout, SavedSeedMode, SavedSeedOutcome,
@@ -33,14 +35,19 @@ fn sync<I: Clone + PartialEq>(
     // (0x00558FE5), VERA's Setups Load and Delete without a saved row.
     let enabled = [
         (ACTION, browser.action_enabled()),
+        (CONVERT, browser.convert_enabled()),
         (LOAD, browser.selected_saved().is_some()),
         (DELETE, browser.selected_saved().is_some()),
     ];
-    let prompt = browser
-        .prompt
-        .as_ref()
-        .map(|prompt| prompt.layout(extent.0, extent.1));
+    // The box with its texts, on its template.
+    let prompt = browser.prompt.as_ref().map(|prompt| {
+        let shell_box = prompt.shell_box();
+        let retail = crate::ui::shell::geom::RETAIL_SCALE;
+        let parts = shell_box.parts(extent.0 as i32, extent.1 as i32, retail);
+        (shell_box, parts)
+    });
     let rows = Value::Int(browser.entries.len() as i32);
+    let statics = browser.statics;
     let ui = &mut browser.ui;
     ui.set_scale_in(BROWSER_DIALOG, layout.scale);
     ui.set_prop(BROWSER_DIALOG, LIST, Prop::RowCount, rows);
@@ -52,18 +59,23 @@ fn sync<I: Clone + PartialEq>(
             LIST => Some(layout.list),
             EDIT => layout.name_edit,
             ACTION => Some(layout.action),
+            CONVERT => layout.convert,
             LOAD => layout.load,
             DELETE => layout.delete,
+            REPLAYS => layout.replays,
             BACK => Some(layout.back),
+            TITLE => statics.then_some(layout.title),
+            PROMPT => statics.then_some(layout.prompt),
             _ => None,
         });
     }
-    if let (Some((_, _, yes, no)), Some(root)) = (prompt, ui.root_in(PROMPT_DIALOG)) {
-        page::sync_rects(ui.gui_mut(), root, |id| match id {
-            YES => Some(yes),
-            NO => no,
+    if let (Some((shell_box, parts)), Some(root)) = (prompt.as_ref(), ui.root_in(PROMPT_DIALOG)) {
+        let gui = ui.gui_mut();
+        page::sync_rects(gui, root, |id| match id {
+            YES | NO => parts.rect_of(id),
             _ => None,
         });
+        shell_box.sync(gui, root, parts);
     }
 }
 
@@ -102,8 +114,16 @@ fn take_events<I: Clone + PartialEq>(
             PageEvent::Activated(ACTION) => {
                 browser.action_outcome().map(BrowserInputResult::Outcome)
             }
+            PageEvent::Activated(CONVERT) if browser.convert_enabled() => browser
+                .selected_saved()
+                .cloned()
+                .map(SavedSeedOutcome::BeginConvert)
+                .map(BrowserInputResult::Outcome),
             PageEvent::Submitted(EDIT, _) if browser.mode == SavedSeedMode::Save => {
                 browser.action_outcome().map(BrowserInputResult::Outcome)
+            }
+            PageEvent::Activated(REPLAYS) => {
+                Some(BrowserInputResult::Outcome(SavedSeedOutcome::OpenReplays))
             }
             PageEvent::Activated(BACK) => {
                 Some(BrowserInputResult::Outcome(SavedSeedOutcome::Close))
@@ -157,6 +177,9 @@ pub fn key<I: Clone + PartialEq>(
     // A prompt's No takes Enter and Escape and the box every other key.
     // Enter in the edit acts; the base browser ignores IDCANCEL, so Escape
     // does not close it, and control characters (Tab too) type nothing.
+    if browser.is_naming_conversion() && browser.prompt.is_none() && code == Some(KeyCode::Escape) {
+        return vec![BrowserInputResult::Outcome(SavedSeedOutcome::Close)];
+    }
     let event = super::controller::gui_input(code, false, text);
     let Some(event) = event.filter(|e| !matches!(e, InputEvent::Key(Key::Tab | Key::BackTab)))
     else {
@@ -164,6 +187,24 @@ pub fn key<I: Clone + PartialEq>(
     };
     browser.ui.on_input(event);
     take_events(browser, false)
+}
+
+/// The wheel: the browser's one list scrolls wherever the pointer is,
+/// [`page::wheel_rows`] rows (gamemd's list has no wheel case,
+/// `0x00618D40`; VERA's shell lists take it). None while a box is up or a
+/// press is held. Whether the list moved.
+pub fn wheel<I: Clone + PartialEq>(browser: &mut SavedSeedBrowserState<I>, lines: f32) -> bool {
+    let rows = page::wheel_rows(lines);
+    if rows == 0 || browser.prompt.is_some() || browser.ui.gui().pressed().is_some() {
+        return false;
+    }
+    let Some(node) = browser.node(LIST) else {
+        return false;
+    };
+    let now = browser.ui.now();
+    let scrolled = browser.ui.gui_mut().wheel_list(node, rows, now);
+    browser.ui.drain_events();
+    scrolled
 }
 
 /// Each frame: the scrollbar arrow's repeat (`0x0061C690`), and NewEdit
@@ -199,6 +240,7 @@ mod tests {
             .map(|i| SavedSeedBrowserRow {
                 file_name: Some(PathBuf::from(format!("save{i}.bin"))),
                 description: format!("Save {i}").into(),
+                version_label: None,
                 last_write_time: (count - i) as u64,
                 visible: true,
                 loadable: true,
@@ -238,6 +280,33 @@ mod tests {
         }
     }
 
+    /// The wheel scrolls the saved games three rows a notch wherever the
+    /// pointer is, within the rows, and never picks one; a box over the
+    /// list takes none.
+    #[test]
+    fn the_wheel_scrolls_the_list_within_its_rows_but_not_under_a_box() {
+        let (mut browser, layout) = fixture(SavedSeedMode::Load, 30);
+        pointer(&mut browser, &layout, (800, 600), (0, 0), None);
+        let selected = browser.selected();
+        let max_top =
+            ShellListGeometry::new(layout.list, 30, 0, ListMetrics::scaled(layout.scale)).max_top;
+        assert!(max_top > 6, "the list scrolls");
+        assert!(wheel(&mut browser, -1.0));
+        assert_eq!(browser.top(), 3);
+        assert!(wheel(&mut browser, -0.2), "a trackpad fraction moves a row");
+        assert_eq!(browser.top(), 4);
+        assert!(wheel(&mut browser, -100.0));
+        assert_eq!(browser.top(), max_top);
+        assert!(!wheel(&mut browser, -1.0), "already at the end");
+        browser.show_prompt(error());
+        assert!(!wheel(&mut browser, 1.0));
+        assert_eq!(browser.top(), max_top);
+        browser.take_prompt();
+        assert!(wheel(&mut browser, 1.0));
+        assert_eq!(browser.top(), max_top - 3);
+        assert_eq!(browser.selected(), selected);
+    }
+
     #[test]
     fn prompt_blocks_editor_and_base_escape_does_not_close_browser() {
         let (mut browser, _) = fixture(SavedSeedMode::Save, 0);
@@ -257,7 +326,10 @@ mod tests {
     #[test]
     fn a_press_on_a_prompt_button_cues_and_its_release_answers() {
         let (mut browser, layout) = fixture(SavedSeedMode::Save, 0);
-        let (dialog, _, ok, _) = error().layout(800, 600);
+        let parts = error()
+            .shell_box()
+            .parts(800, 600, crate::ui::shell::geom::RETAIL_SCALE);
+        let (dialog, ok) = (parts.dialog, parts.button(0));
         browser.show_prompt(error());
         assert!(click(&mut browser, &layout, (dialog.x + 2, dialog.y + 2)).is_empty());
         assert!(matches!(
@@ -293,36 +365,115 @@ mod tests {
     }
 
     #[test]
-    fn only_the_convert_button_asks_to_migrate_a_supported_old_save() {
-        let (mut browser, layout) = fixture(SavedSeedMode::Load, 2);
-        let action = (layout.action.x + 5, layout.action.y + 5);
-        assert!(matches!(
-            &click(&mut browser, &layout, action)[..],
-            [BrowserInputResult::Cue(PageCue::Button), BrowserInputResult::Outcome(SavedSeedOutcome::Load(path))]
-                if *path == *"save0.bin"
-        ));
-        browser.entries[1].loadable = false;
-        browser.entries[1].migratable = true;
-        let geometry = ShellListGeometry::new(layout.list, 2, 0, ListMetrics::scaled(layout.scale));
-        let row = geometry.row(1);
-        let old_save = (row.x + 2, row.y + 2);
-        click(&mut browser, &layout, old_save);
-        assert_eq!(
-            browser.ui.prop(BROWSER_DIALOG, ACTION, Prop::Label),
-            Some(&Value::Text("VERA:ConvertSave".into()))
+    fn conversion_destinations_use_the_save_list_and_description_edit() {
+        let (sources, _) = fixture(SavedSeedMode::Load, 3);
+        let mut rows = sources.entries;
+        rows[1].loadable = false;
+        let source = rows[0].file_name.clone().unwrap();
+        let mut browser = SavedSeedBrowserState::open_rows(
+            SavedSeedMode::Save,
+            rows,
+            "".into(),
+            "New".into(),
+            0,
+            8,
         );
-        assert!(key(&mut browser, Some(KeyCode::Enter), None).is_empty());
+        assert_eq!(browser.selected_saved(), Some(&source));
+        browser.set_conversion_source(source.clone(), 8);
+        assert_eq!(browser.conversion_source(), Some(&source));
+        assert!(browser.selected_entry().unwrap().file_name.is_none());
+        assert_eq!(browser.top(), 0);
+        assert!(browser.edit().focused);
+        let shell = crate::ui::shell::in_game_shell::allied_fixture_layout(800, 600);
+        let layout = crate::ui::shell::saved_games::saved_game_layout(
+            SavedSeedMode::Save,
+            800,
+            600,
+            shell,
+            [147, 44],
+        );
+        let at = |rect: crate::ui::shell::geom::RectPx| (rect.x + 5, rect.y + 5);
+        pointer(
+            &mut browser,
+            &layout,
+            (800, 600),
+            at(layout.name_edit.unwrap()),
+            None,
+        );
+        assert_eq!(browser.hovered_help(), Some("VERA:SaveConversionNameHelp"));
+        key(&mut browser, None, Some("中文战役"));
+        assert!(matches!(&key(&mut browser, Some(KeyCode::Enter), None)[..],
+            [BrowserInputResult::Outcome(SavedSeedOutcome::Save {file_name: None, description})]
+                if description.display_text() == "中文战役"));
+
+        let list = ShellListGeometry::new(
+            layout.list,
+            4,
+            browser.top(),
+            ListMetrics::scaled(layout.scale),
+        );
+        for read_only in [0, 1] {
+            click(&mut browser, &layout, at(list.row(read_only)));
+            assert!(browser.description().is_empty());
+            assert!(!browser.action_enabled());
+            key(&mut browser, None, Some("edited"));
+            assert!(key(&mut browser, Some(KeyCode::Enter), None).is_empty());
+            assert!(click(&mut browser, &layout, at(layout.action)).is_empty());
+        }
+        click(&mut browser, &layout, at(list.row(2)));
+        assert_eq!(browser.description(), "Save 2");
+        key(&mut browser, None, Some("新"));
+        assert!(
+            matches!(&click(&mut browser, &layout, at(layout.action))[..],
+            [BrowserInputResult::Cue(PageCue::Button), BrowserInputResult::Outcome(SavedSeedOutcome::Save {file_name: Some(file), description})]
+                if *file == *"save2.bin" && description.display_text() == "Save 2新")
+        );
+
+        browser.show_prompt(error());
         assert!(matches!(
-            &click(&mut browser, &layout, old_save)[..],
-            [BrowserInputResult::Outcome(SavedSeedOutcome::Load(path))] if *path == *"save1.bin"
+            &key(&mut browser, Some(KeyCode::Escape), None)[..],
+            [BrowserInputResult::PromptAnswer(false)]
+        ));
+        browser.take_prompt();
+        assert_eq!(browser.description(), "Save 2新");
+        assert!(browser.edit().focused);
+        assert!(matches!(
+            &key(&mut browser, Some(KeyCode::Escape), None)[..],
+            [BrowserInputResult::Outcome(SavedSeedOutcome::Close)]
         ));
         assert!(matches!(
-            &click(&mut browser, &layout, action)[..],
-            [BrowserInputResult::Cue(PageCue::Button), BrowserInputResult::Outcome(SavedSeedOutcome::Convert(path))]
-                if *path == *"save1.bin"
+            &click(&mut browser, &layout, at(layout.back))[..],
+            [
+                BrowserInputResult::Cue(PageCue::Button),
+                BrowserInputResult::Outcome(SavedSeedOutcome::Close)
+            ]
         ));
-        browser.select(0);
-        assert_eq!(browser.action_label().0, "GUI:Load");
+    }
+
+    #[test]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn replays_opens_even_with_no_saves_but_never_through_a_prompt() {
+        let (mut browser, seed_layout) = fixture(SavedSeedMode::Load, 0);
+        let layout = crate::ui::shell::saved_games::main_menu_saved_game_layout(
+            SavedSeedMode::Load,
+            800,
+            600,
+        )
+        .browser;
+        let button = layout.replays.unwrap();
+        let at = (button.x + 5, button.y + 5);
+        assert!(seed_layout.replays.is_none());
+        assert!(!browser.action_enabled());
+        assert!(matches!(
+            click(&mut browser, &layout, at).as_slice(),
+            [
+                BrowserInputResult::Cue(PageCue::Button),
+                BrowserInputResult::Outcome(SavedSeedOutcome::OpenReplays)
+            ]
+        ));
+        assert_eq!(browser.hovered_help(), Some("VERA:ReplaysHelp"));
+        browser.show_prompt(error());
+        assert!(click(&mut browser, &layout, at).is_empty());
     }
 
     #[test]

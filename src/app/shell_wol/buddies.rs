@@ -17,19 +17,25 @@ use crate::util::time::{Duration, Instant};
 use std::collections::{HashMap, VecDeque};
 
 use super::service::{self, WolLadderRecord, WolServiceRequest};
-use crate::app::AppState;
+use crate::app::frontend::online_owners::WolAccountOwner;
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
+use crate::app::renderer_state::RendererState;
+use crate::app::shell_wol::WolVisit;
+use crate::app::shell_wol::lobby::WolLobbyGlobals;
+use crate::app::strings::Strings;
+use crate::ui::shell::controller::DialogController;
 use crate::ui::wol_lobby::{GAME_CHANNEL, WolChannel};
 
 /// The statuses the find sink stores (`0xB76990`); 6 has no writer.
-pub(crate) const FIND_DISABLED: i32 = 1;
-pub(crate) const OFFLINE: i32 = 2;
-pub(crate) const ONLINE: i32 = 3;
-pub(crate) const IN_CHAT: i32 = 4;
-pub(crate) const IN_GAME: i32 = 5;
+pub const FIND_DISABLED: i32 = 1;
+pub const OFFLINE: i32 = 2;
+pub const ONLINE: i32 = 3;
+pub const IN_CHAT: i32 = 4;
+pub const IN_GAME: i32 = 5;
 /// `0x84A21C` `Lob_40_` and `0x84A224` `Lob_35_` (Quick Match lobbies),
 /// or a listed game's flags `0x800`/`0x1000` while `GameMode` is 4.
-pub(crate) const QUICK_MATCH: i32 = 7;
-pub(crate) const QUICK_MATCH_COOP: i32 = 8;
+pub const QUICK_MATCH: i32 = 7;
+pub const QUICK_MATCH_COOP: i32 = 8;
 
 /// A pending locate younger than this (`time()` seconds) is waited for.
 const LOCATE_HOLD: Duration = Duration::from_secs(5);
@@ -41,7 +47,7 @@ const LADDER_BATCH: usize = 10;
 
 /// The mirror and its queues.
 #[derive(Debug, Default)]
-pub(crate) struct WolBuddies {
+pub struct WolBuddies {
     names: Vec<String>,
     queue: VecDeque<String>,
     locating: Option<(String, Instant)>,
@@ -51,24 +57,58 @@ pub(crate) struct WolBuddies {
     games_at: Option<Instant>,
     /// `[0xB76E24]`: the selected buddy (static Wstring `0x0077CA30`);
     /// `0x116`'s init leaves it, and `0x11E`'s reply-to falls back to it.
-    pub(crate) selected: String,
+    selected: String,
+    /// VERA: the player the match's chat box asked the service to add, until
+    /// it answers.
+    adding: Vec<String>,
 }
 
 impl WolBuddies {
-    pub(crate) fn names(&self) -> &[String] {
+    pub fn selected(&self) -> &str {
+        &self.selected
+    }
+
+    pub fn set_selected(&mut self, name: String) {
+        self.selected = name;
+    }
+
+    pub fn clear_selected(&mut self) {
+        self.selected.clear();
+    }
+    pub fn names(&self) -> &[String] {
         &self.names
     }
 
-    pub(crate) fn status(&self, name: &str) -> Option<i32> {
+    pub fn status(&self, name: &str) -> Option<i32> {
         self.statuses.get(name).copied()
     }
 
-    pub(crate) fn channel(&self, name: &str) -> Option<&WolChannel> {
+    pub fn channel(&self, name: &str) -> Option<&WolChannel> {
         self.channels.get(name)
     }
 
+    /// VERA: the service sent the buddy list; the players the match's chat
+    /// box asked to add who are on it now.
+    pub fn take_added(&mut self, names: &[String]) -> Vec<String> {
+        let listed = |asked: &String| names.iter().any(|name| name.eq_ignore_ascii_case(asked));
+        let (added, waiting) = std::mem::take(&mut self.adding).into_iter().partition(listed);
+        self.adding = waiting;
+        added
+    }
+
+    /// VERA: the match's chat box waits for the service to add a buddy.
+    pub fn adding(&self) -> bool {
+        !self.adding.is_empty()
+    }
+
+    /// VERA: the service refused to add a buddy; the player, if the match's
+    /// chat box asked. The service answers in the order it was asked.
+    pub fn take_refused(&mut self) -> Option<String> {
+        (!self.adding.is_empty()).then(|| self.adding.remove(0))
+    }
+
     /// `0x0079C520`: a name that may become a buddy.
-    pub(crate) fn valid_new(&self, name: &str, local: &str) -> bool {
+    pub fn valid_new(&self, name: &str, local: &str) -> bool {
         valid_new_buddy(&self.names, name, local)
     }
 
@@ -79,6 +119,7 @@ impl WolBuddies {
         self.queue.clear();
         self.statuses.clear();
         self.channels.clear();
+        self.adding.clear();
     }
 
     /// The add paths: the name joins the buddies, the locate queue and the
@@ -176,36 +217,31 @@ impl WolBuddies {
 /// `0x0079C520` over `names`: not empty, not this user (`[0xB73E40]`,
 /// case-insensitive), none of `" ,;"` (`0x0084BA18`) and not already a
 /// buddy (case-insensitive).
-pub(crate) fn valid_new_buddy(names: &[String], name: &str, local: &str) -> bool {
+pub fn valid_new_buddy(names: &[String], name: &str, local: &str) -> bool {
     !name.is_empty()
         && !name.eq_ignore_ascii_case(local)
         && !name.contains([' ', ',', ';'])
         && !names.iter().any(|known| known.eq_ignore_ascii_case(name))
 }
 
-fn mirror(state: &mut AppState) -> &mut WolBuddies {
-    &mut state.frontend.wol_buddies
-}
-
 /// The pending-locate kick: API+0x60 for the next queued name.
-fn kick_locate(state: &mut AppState) {
-    let modern_ui = state
-        .frontend
-        .wol
-        .as_ref()
-        .is_none_or(|visit| visit.modern_ui());
-    if let Some(name) = mirror(state).next_locate(Instant::now(), modern_ui) {
-        service::request(state, WolServiceRequest::Locate(name));
+fn kick_locate(mut wol: Option<&mut WolVisit>, buddies: &mut WolBuddies) {
+    let modern_ui = wol.as_deref().is_none_or(|visit| visit.modern_ui());
+    if let Some(name) = buddies.next_locate(Instant::now(), modern_ui) {
+        service::request(wol.as_deref_mut(), WolServiceRequest::Locate(name));
     }
 }
 
 /// `0x0079D110`: up to ten names of the ladder queue to the ladder API,
 /// as ladder and high-score requests.
-pub(super) fn request_ladder(state: &mut AppState) {
-    let names = mirror(state).ladder_batch();
+pub(super) fn request_ladder(mut wol: Option<&mut WolVisit>, buddies: &mut WolBuddies) {
+    let names = buddies.ladder_batch();
     if !names.is_empty() {
-        service::request(state, WolServiceRequest::LadderRecords(names.clone()));
-        service::request(state, WolServiceRequest::HighScores(names));
+        service::request(
+            wol.as_deref_mut(),
+            WolServiceRequest::LadderRecords(names.clone()),
+        );
+        service::request(wol, WolServiceRequest::HighScores(names));
     }
 }
 
@@ -213,96 +249,161 @@ pub(super) fn request_ladder(state: &mut AppState) {
 /// (`0x00787BC8..`): the mirror cleared, API+0xDC, then outside Quick
 /// Match the status refresh `0x0079CE70`, then the ladder queue from the
 /// (empty) buddies (`0x0079D2F0`).
-pub(super) fn restart(state: &mut AppState) {
-    mirror(state).clear();
-    service::request(state, WolServiceRequest::ListBuddies);
-    if !super::quick_match::mode_active(state) {
-        refresh(state);
+pub(super) fn restart(mut wol: Option<&mut WolVisit>, buddies: &mut WolBuddies) {
+    buddies.clear();
+    service::request(wol.as_deref_mut(), WolServiceRequest::ListBuddies);
+    if !super::quick_match::mode_active(wol.as_deref()) {
+        refresh(wol.as_deref_mut(), buddies);
     }
-    let buddies = mirror(state);
     buddies.ladder_queue = buddies.names.iter().cloned().collect();
-    request_ladder(state);
+    request_ladder(wol, buddies);
 }
 
 /// `0x0079CE70` (and Refresh `0x704`, the timer body without its 30 s
 /// test): the game list with autoping (`0x0077EF90(0x29, 1)`), the locate
 /// queue rebuilt from the buddies and one locate started.
-pub(super) fn refresh(state: &mut AppState) {
-    let buddies = mirror(state);
+pub(super) fn refresh(mut wol: Option<&mut WolVisit>, buddies: &mut WolBuddies) {
     buddies.games_at = Some(Instant::now());
     buddies.queue = buddies.names.iter().cloned().collect();
     service::request(
-        state,
+        wol.as_deref_mut(),
         WolServiceRequest::ListChannels {
             kind: GAME_CHANNEL,
             flags: 1,
         },
     );
-    kick_locate(state);
+    kick_locate(wol, buddies);
 }
 
 /// `0x116`'s `WM_TIMER` 0 (every 1000 ms): the refresh once more than 30 s
 /// passed since the last one.
-pub(super) fn timer(state: &mut AppState, now: Instant) {
-    let due = mirror(state)
+pub(super) fn timer(wol: Option<&mut WolVisit>, buddies: &mut WolBuddies, now: Instant) {
+    let due = buddies
         .games_at
         .is_none_or(|at| now.saturating_duration_since(at) > GAMES_REFRESH);
     if due {
-        refresh(state);
+        refresh(wol, buddies);
     }
 }
 
 /// `0x0079DFE0`'s Add after API+0xE0: a name the sink has not already added
 /// joins the mirror, a locate starts and the ladder is asked.
-pub(super) fn add(state: &mut AppState, name: String) {
-    service::request(state, WolServiceRequest::AddBuddy(name.clone()));
-    let buddies = mirror(state);
+pub(super) fn add(mut wol: Option<&mut WolVisit>, buddies: &mut WolBuddies, name: String) {
+    service::request(
+        wol.as_deref_mut(),
+        WolServiceRequest::AddBuddy(name.clone()),
+    );
     if !buddies
         .names
         .iter()
         .any(|known| known.eq_ignore_ascii_case(&name))
     {
         buddies.append(name);
-        kick_locate(state);
+        kick_locate(wol.as_deref_mut(), buddies);
     }
-    request_ladder(state);
+    request_ladder(wol, buddies);
+}
+
+/// VERA's chat box: whether its menu offers to add `name` as a buddy: there
+/// is a service to ask, the name could be one, and neither side is a guest.
+/// The game knows another guest only by an assigned name; the service refuses
+/// one who chose a name.
+pub fn can_add_in_match(
+    wol: Option<&WolVisit>,
+    buddies: &WolBuddies,
+    name: &str,
+    account: &WolAccountOwner,
+) -> bool {
+    wol.is_some_and(|visit| visit.api)
+        && !account.guest()
+        && !crate::ui::wol_account::is_guest_nickname(name)
+        && buddies.valid_new(name, account.nickname())
+}
+
+/// VERA's chat box: asks the service to add `name` as a buddy. They join the
+/// mirror when its answer lists them ([`buddy_list_received`]): it may refuse,
+/// as it does for a guest.
+pub fn add_in_match(wol: Option<&mut WolVisit>, buddies: &mut WolBuddies, name: String) {
+    buddies.adding.push(name.clone());
+    service::request(wol, WolServiceRequest::AddBuddy(name));
 }
 
 /// `0x0079CBA0`, then API+0xE4.
-pub(super) fn remove(state: &mut AppState, name: &str) {
-    mirror(state).remove(name);
-    service::request(state, WolServiceRequest::RemoveBuddy(name.to_owned()));
+pub(super) fn remove(wol: Option<&mut WolVisit>, buddies: &mut WolBuddies, name: &str) {
+    buddies.remove(name);
+    service::request(wol, WolServiceRequest::RemoveBuddy(name.to_owned()));
 }
 
 /// The buddy-list sink `0x007AC220`: each valid user joins the mirror and
 /// a locate starts; then the ladder is asked and an open `0x116` rebuilds
 /// its rows and enables Refresh again.
-pub(super) fn buddy_list_received(state: &mut AppState, result: Result<Vec<String>, u32>) {
+pub(super) fn buddy_list_received(
+    mut wol: Option<&mut WolVisit>,
+    buddies: &mut WolBuddies,
+    account: &WolAccountOwner,
+    lobby_globals: &WolLobbyGlobals,
+    runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    strings: &Strings,
+    renderer: &RendererState,
+    result: Result<Vec<String>, u32>,
+) {
     let Ok(users) = result else {
         return;
     };
-    let local = state.frontend.wol_account.nickname.clone();
+    let local = account.nickname().to_owned();
     for user in users {
-        if mirror(state).valid_new(&user, &local) {
-            mirror(state).append(user);
-            kick_locate(state);
+        if buddies.valid_new(&user, &local) {
+            buddies.append(user);
+            kick_locate(wol.as_deref_mut(), buddies);
         }
     }
-    request_ladder(state);
-    super::buddy::buddies_changed(state, true);
+    request_ladder(wol.as_deref_mut(), buddies);
+    super::buddy::buddies_changed(
+        wol,
+        buddies,
+        lobby_globals,
+        runtime,
+        dialogs,
+        window,
+        strings,
+        renderer,
+        true,
+    );
 }
 
 /// The find sink while a buddy locate is pending: the answer becomes that
 /// buddy's status, an open `0x116` rebuilds its rows, and the next queued
 /// name is located at once. False when no buddy locate is pending.
-pub(super) fn located(state: &mut AppState, result: &Result<WolChannel, u32>) -> bool {
-    let Some((name, _)) = mirror(state).locating.take() else {
+pub(super) fn located(
+    mut wol: Option<&mut WolVisit>,
+    buddies: &mut WolBuddies,
+    lobby_globals: &WolLobbyGlobals,
+    runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    strings: &Strings,
+    renderer: &RendererState,
+    result: &Result<WolChannel, u32>,
+) -> bool {
+    let Some((name, _)) = buddies.locating.take() else {
         return false;
     };
-    let games = super::lobby::games(state).to_vec();
-    mirror(state).located(name, result, &games);
-    super::buddy::buddies_changed(state, false);
-    kick_locate(state);
+    let games = super::lobby::games(wol.as_deref()).to_vec();
+    buddies.located(name, result, &games);
+    super::buddy::buddies_changed(
+        wol.as_deref_mut(),
+        buddies,
+        lobby_globals,
+        runtime,
+        dialogs,
+        window,
+        strings,
+        renderer,
+        false,
+    );
+    kick_locate(wol, buddies);
     true
 }
 
@@ -319,17 +420,21 @@ const LADDER_TABLE_LIMIT: usize = 2000;
 /// RESIDUAL: the sidebar's ladder-update flag (`0x007A3121`) has no reader
 /// in VERA; the `0x57F` ladder list it fills instead of the player list is
 /// not ported.
-pub(super) fn ladder_received(state: &mut AppState, records: Vec<WolLadderRecord>) {
-    if state
-        .frontend
-        .wol
-        .as_ref()
-        .is_none_or(|visit| visit.in_game)
-        || records.is_empty()
-    {
+pub(super) fn ladder_received(
+    mut wol: Option<&mut WolVisit>,
+    buddies: &mut WolBuddies,
+    lobby_globals: &mut WolLobbyGlobals,
+    runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    window: &crate::app::state::PlatformWindow,
+    strings: &Strings,
+    renderer: &RendererState,
+    records: Vec<WolLadderRecord>,
+) {
+    if wol.as_deref().is_none_or(|visit| visit.in_game) || records.is_empty() {
         return;
     }
-    let ladder = &mut state.frontend.wol_lobby_globals.ladder;
+    let ladder = lobby_globals.ladder_mut();
     if ladder.len() > LADDER_TABLE_LIMIT {
         ladder.clear();
     }
@@ -338,19 +443,25 @@ pub(super) fn ladder_received(state: &mut AppState, records: Vec<WolLadderRecord
             continue;
         }
         let name = record.name.clone();
-        state
-            .frontend
-            .wol_lobby_globals
-            .ladder
+        lobby_globals
+            .ladder_mut()
             .insert(name.to_ascii_lowercase(), record);
-        super::lobby::rank_changed(state, &name);
+        super::lobby::rank_changed(wol.as_deref_mut(), lobby_globals, &name);
     }
-    super::lobby::refill_players(state);
-    request_ladder(state);
-    super::buddy::stats_changed(state);
+    super::lobby::refill_players(wol.as_deref_mut(), lobby_globals, runtime);
+    request_ladder(wol.as_deref_mut(), buddies);
+    super::buddy::stats_changed(
+        wol,
+        buddies,
+        lobby_globals,
+        dialogs,
+        window,
+        strings,
+        renderer,
+    );
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_online_wol))]
 mod tests {
     use super::*;
 
@@ -371,6 +482,52 @@ mod tests {
         for name in ["", "tester", "a b", "a,b", "a;b", "TANYA"] {
             assert!(!buddies.valid_new(name, "Tester"), "{name}");
         }
+    }
+
+    #[test]
+    fn a_buddy_added_in_a_match_is_confirmed_only_by_the_services_list() {
+        let mut buddies = WolBuddies::default();
+        let mut account = WolAccountOwner::default();
+        account.set_nickname("Tester".into());
+        assert!(!can_add_in_match(None, &buddies, "Boris", &account));
+        add_in_match(None, &mut buddies, "Boris".into());
+        assert!(buddies.names().is_empty(), "not before the answer");
+        assert!(buddies.take_added(&["Tanya".into()]).is_empty());
+        let listed = ["Tanya".into(), "boris".into()];
+        assert_eq!(buddies.take_added(&listed), ["Boris"]);
+        assert!(buddies.take_added(&listed).is_empty(), "said once");
+        add_in_match(None, &mut buddies, "Zed".into());
+        assert_eq!(buddies.take_refused().as_deref(), Some("Zed"));
+        assert_eq!(buddies.take_refused(), None);
+        // Two at once: each answer is about its own player.
+        add_in_match(None, &mut buddies, "Yuri".into());
+        add_in_match(None, &mut buddies, "Boris".into());
+        assert_eq!(buddies.take_refused().as_deref(), Some("Yuri"));
+        assert_eq!(buddies.take_added(&listed), ["Boris"]);
+        // One still open when the next lobby visit begins is forgotten.
+        add_in_match(None, &mut buddies, "Yuri".into());
+        buddies.clear();
+        assert!(!buddies.adding());
+    }
+
+    #[test]
+    fn guests_neither_add_nor_are_offered_as_buddies() {
+        let buddies = WolBuddies::default();
+        let mut visit = WolVisit::open(false);
+        visit.api = true;
+        let mut account = WolAccountOwner::default();
+        account.set_nickname("Tester".into());
+        let offered = |account: &WolAccountOwner, name: &str| {
+            can_add_in_match(Some(&visit), &buddies, name, account)
+        };
+        assert!(offered(&account, "Boris"));
+        assert!(!offered(&account, "Tester"));
+        assert!(!offered(&account, "Guest57216"), "an assigned guest name");
+        assert!(offered(&account, "Guest1"), "a name someone chose");
+        account.set_guest(true);
+        assert!(!offered(&account, "Boris"), "a guest keeps no buddies");
+        account.set_guest(false);
+        assert!(offered(&account, "Boris"));
     }
 
     #[test]

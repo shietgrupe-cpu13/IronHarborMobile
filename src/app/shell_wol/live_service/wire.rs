@@ -1,15 +1,17 @@
 //! VERA HTTPS lobby payloads. These project the existing shell/session owners;
-//! they do not create a second gameplay state. See docs/lobby-protocol.md.
+//! they do not create a second gameplay state. See docs/en/lobby-protocol.md.
 
 use serde::{Deserialize, Serialize};
 
+use crate::app::match_protocol::campaign_room::CampaignRoom;
+use crate::app::match_protocol::maps::GeneratedMapManifest;
+use crate::app::match_protocol::network_setup::{HostOptions, NetworkSetupEvent};
+use crate::app::match_protocol::wol::{WolHighScoreRecord, WolLadderRecord, WolMatch};
 use crate::app::match_runtime::session::{NetworkMapMetadata, NetworkVacancy};
-use crate::app::shell_network_setup::{HostOptions, NetworkSetupEvent};
-use crate::app::shell_wol::{WolHighScoreRecord, WolLadderRecord};
 use crate::ui::wol_lobby::{WolChannel, WolMember, WolRoomSummary};
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Channel {
+pub struct Channel {
     pub kind: u32,
     pub max_users: i32,
     pub users: i32,
@@ -31,6 +33,14 @@ pub(super) struct Channel {
         skip_serializing
     )]
     pub summary: Option<WolRoomSummary>,
+    /// VERA: the room's id, which a running match names; the game never
+    /// sends it.
+    #[serde(default, skip_serializing)]
+    pub id: String,
+    #[serde(default, skip_serializing)]
+    pub other_version: bool,
+    #[serde(default, skip_serializing)]
+    pub version: Option<String>,
 }
 
 // Optional display data must never prevent listing or joining a room with an
@@ -79,6 +89,9 @@ impl From<WolChannel> for Channel {
             name: channel.name,
             ex_info: channel.ex_info,
             summary: None,
+            id: channel.id,
+            other_version: false,
+            version: None,
         }
     }
 }
@@ -96,12 +109,15 @@ impl From<Channel> for WolChannel {
             name: channel.name,
             ex_info: channel.ex_info,
             summary: channel.summary,
+            id: channel.id,
+            other_version: channel.other_version,
+            version: channel.version,
         }
     }
 }
 
 #[derive(Deserialize)]
-pub(super) struct Member {
+pub struct Member {
     pub player_id: String,
     pub name: String,
     #[serde(default)]
@@ -133,16 +149,16 @@ impl Member {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Options {
+pub struct Options {
     /// Authored campaign room record, sent only to a lobby that offers
-    /// `campaign_rooms` (docs/lobby-protocol.md, HostOptions). The older
+    /// `campaign_rooms` (docs/en/lobby-protocol.md, HostOptions). The older
     /// fields carry only the lobby's participant/control and map proofs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub campaign: Option<crate::app::shell_network_setup::campaign_room::CampaignRoom>,
+    pub campaign: Option<CampaignRoom>,
     pub launch: crate::skirmish_launch::SkirmishLaunchSession,
     pub map_metadata: NetworkMapMetadata,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub random_map: Option<crate::app::shell_network_setup::maps::GeneratedMapManifest>,
+    pub random_map: Option<GeneratedMapManifest>,
     pub vacancies: [NetworkVacancy; crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT],
     pub observer_row: Option<u8>,
     pub cooperative_difficulty: i32,
@@ -153,14 +169,31 @@ pub(super) struct Options {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooperative_campaign: Option<String>,
     pub seed: Option<u32>,
-    /// The room's Watching, `delayed` or `live` (docs/lobby-protocol.md
+    /// The room's Watching, `delayed` or `live` (docs/en/lobby-protocol.md
     /// "Watching"). Absent while it is off, which the lobby reads as off;
     /// lobbies before it refuse the field. Guests have no use for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watching: Option<String>,
+    /// The host's Auto-ready (docs/en/lobby-protocol.md "Auto-ready"):
+    /// `false` while each guest accepts by hand, sent only then and only to
+    /// a lobby that lists `auto_ready_option`. Missing is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_ready: Option<bool>,
 }
 
 impl Options {
+    pub fn matches_host_selection(
+        &self,
+        session: &crate::app::match_runtime::session::MatchSession,
+    ) -> bool {
+        let authored = session.campaign_room().is_some();
+        authored == self.campaign.is_some()
+            && (authored
+                || session
+                    .network_setup()
+                    .is_some_and(|setup| setup.mode.same_rules_entry(&self.launch.mode)))
+    }
+
     pub fn into_options(mut self, local: &str) -> anyhow::Result<HostOptions> {
         self.launch.local_player_index = self
             .launch
@@ -206,20 +239,20 @@ impl Options {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Envelope {
+pub struct Envelope {
     pub sequence: u64,
     pub kind: String,
     pub payload: serde_json::Value,
 }
 
 #[derive(Deserialize)]
-pub(super) struct EventBatch {
+pub struct EventBatch {
     pub events: Vec<Envelope>,
     pub cursor: u64,
 }
 
 #[derive(Deserialize)]
-pub(super) struct Session {
+pub struct Session {
     pub player_id: String,
     pub nickname: String,
     pub token: String,
@@ -227,30 +260,57 @@ pub(super) struct Session {
     #[serde(default)]
     pub motd: Option<String>,
     /// An account's password sign-in with `remember`: this computer's
-    /// remembered sign-in (docs/lobby-protocol.md "Accounts").
+    /// remembered sign-in (docs/en/lobby-protocol.md "Accounts").
     #[serde(default)]
     pub sign_in_token: Option<String>,
     /// What this lobby offers beyond protocol 4: `visit_lobby`
-    /// (docs/lobby-protocol.md "Visiting the lobby").
+    /// (docs/en/lobby-protocol.md "Visiting the lobby").
     #[serde(default)]
     pub features: Vec<String>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct ChannelList {
+pub struct ChannelList {
     pub kind: u32,
     pub channels: Vec<Channel>,
 }
 
-/// `GET /v1/matches` (docs/lobby-protocol.md "Watching"). The game keeps
+/// `GET /v1/matches` (docs/en/lobby-protocol.md "Watching"). The game keeps
 /// only these fields of each match.
 #[derive(Deserialize)]
-pub(super) struct MatchList {
+pub struct MatchList {
     pub matches: Vec<Match>,
+    /// VERA: the matches in play this game may not watch; a lobby from
+    /// before them lists none.
+    #[serde(default)]
+    pub running: Vec<RunningMatch>,
+}
+
+/// A match of `running`: as a match to watch, without who plays it or its
+/// watchers, and whether its room has a password.
+#[derive(Deserialize)]
+pub struct RunningMatch {
+    pub match_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub map: Option<String>,
+    #[serde(default, rename = "room_summary", deserialize_with = "room_summary")]
+    pub summary: Option<WolRoomSummary>,
+    #[serde(default)]
+    pub keyed: bool,
+    /// VERA: the room it is played in, as `/v1/channels` lists the room once
+    /// it is open again; a lobby from before it names none.
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub other_version: bool,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct Match {
+pub struct Match {
     pub match_id: String,
     #[serde(default)]
     pub name: Option<String>,
@@ -266,6 +326,14 @@ pub(super) struct Match {
     pub names: Vec<String>,
     #[serde(default, rename = "room_summary", deserialize_with = "room_summary")]
     pub summary: Option<WolRoomSummary>,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub keyed: bool,
+    #[serde(default)]
+    pub other_version: bool,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 fn listed_count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
@@ -276,7 +344,7 @@ fn listed_count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Opt
         .filter(|&n| usize::from(n) <= crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT))
 }
 
-impl From<Match> for crate::app::shell_wol::WolMatch {
+impl From<Match> for WolMatch {
     fn from(value: Match) -> Self {
         // Older watch lists carry these seat totals on the match itself.
         let summary = value.summary.or_else(|| {
@@ -294,24 +362,49 @@ impl From<Match> for crate::app::shell_wol::WolMatch {
             max_watchers: value.max_watchers,
             names: value.names,
             summary,
+            watchable: true,
+            keyed: value.keyed,
+            room_id: value.room_id.unwrap_or_default(),
+            other_version: false,
+            version: None,
+        }
+    }
+}
+
+impl From<RunningMatch> for WolMatch {
+    fn from(value: RunningMatch) -> Self {
+        Self {
+            match_id: value.match_id,
+            name: value.name.unwrap_or_default(),
+            map: value.map.unwrap_or_default(),
+            watchers: 0,
+            max_watchers: 0,
+            names: Vec::new(),
+            summary: value.summary,
+            watchable: false,
+            keyed: value.keyed,
+            room_id: value.room_id.unwrap_or_default(),
+            other_version: value.other_version,
+            version: value.version,
         }
     }
 }
 
 #[derive(Deserialize)]
-pub(super) struct Joined {
+pub struct Joined {
     pub channel: Channel,
     pub members: Vec<Member>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct OptionsEvent {
+pub struct OptionsEvent {
+    pub official_ruleset: crate::rules::room_inis::OfficialRuleset,
     pub revision: u64,
     pub options: Options,
 }
 
 #[derive(Deserialize)]
-pub(super) struct StartUser {
+pub struct StartUser {
     pub player_id: String,
     pub name: String,
     pub flags: u32,
@@ -320,8 +413,8 @@ pub(super) struct StartUser {
 
 // Deliberately no Debug: relay admission is a credential.
 #[derive(Deserialize)]
-pub(super) struct RelayGrant {
-    pub address: std::net::SocketAddrV4,
+pub struct RelayGrant {
+    pub address: std::net::SocketAddr,
     pub ticket: String,
     pub packet_key: String,
     pub payload_key: String,
@@ -333,7 +426,9 @@ pub(super) struct RelayGrant {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Start {
+pub struct Start {
+    #[serde(default)]
+    pub official_ruleset: Option<crate::rules::room_inis::OfficialRuleset>,
     pub match_id: String,
     pub revision: u64,
     pub version: String,
@@ -343,10 +438,11 @@ pub(super) struct Start {
     pub relay: RelayGrant,
 }
 
-/// `watch_started` (docs/lobby-protocol.md "Watching"): the start every
+/// `watch_started` (docs/en/lobby-protocol.md "Watching"): the start every
 /// player's game got, with the timing it agreed, and this watcher's grant.
 #[derive(Deserialize)]
-pub(super) struct WatchStarted {
+pub struct WatchStarted {
+    pub official_ruleset: crate::rules::room_inis::OfficialRuleset,
     pub match_id: String,
     pub version: String,
     pub rules_digest: String,
@@ -362,7 +458,7 @@ pub(super) struct WatchStarted {
 }
 
 #[derive(Deserialize)]
-pub(super) struct WatchedUser {
+pub struct WatchedUser {
     pub name: String,
     pub flags: u32,
     pub source_index: u8,
@@ -370,8 +466,8 @@ pub(super) struct WatchedUser {
 
 // Deliberately no Debug: a watch grant is a credential.
 #[derive(Deserialize)]
-pub(super) struct WatchGrant {
-    pub address: std::net::SocketAddrV4,
+pub struct WatchGrant {
+    pub address: std::net::SocketAddr,
     pub ticket: String,
     pub packet_key: String,
     pub payload_key: String,
@@ -384,7 +480,7 @@ pub(super) struct WatchGrant {
 /// without a rated game there lacks, and the badge points of those that have
 /// played one.
 #[derive(Deserialize)]
-pub(super) struct Ladder {
+pub struct Ladder {
     /// The running season's number; `None` when none runs.
     pub season: Option<u32>,
     pub records: Vec<LadderRecord>,
@@ -396,7 +492,7 @@ pub(super) struct Ladder {
 impl Ladder {
     /// The ladder table from the season's records, and the high-score table,
     /// whose points pick the badges (`0x00783B80`), from the badge points.
-    pub(super) fn tables(&self) -> (Vec<WolLadderRecord>, Vec<WolHighScoreRecord>) {
+    pub fn tables(&self) -> (Vec<WolLadderRecord>, Vec<WolHighScoreRecord>) {
         (
             self.records.iter().map(WolLadderRecord::from).collect(),
             self.high_scores
@@ -410,7 +506,7 @@ impl Ladder {
 /// A player's badge points, the points that pick the badge of their OS, and
 /// their rank in the running season, 0 when unranked.
 #[derive(Deserialize)]
-pub(super) struct HighScoreRecord {
+pub struct HighScoreRecord {
     pub name: String,
     pub points: u32,
     pub rank: u32,
@@ -419,7 +515,7 @@ pub(super) struct HighScoreRecord {
 /// A player's season record: `points` their OS rounded and `os` their OS to
 /// the hundredth, which a lobby from before it leaves out.
 #[derive(Deserialize)]
-pub(super) struct LadderRecord {
+pub struct LadderRecord {
     pub name: String,
     pub points: u32,
     #[serde(default)]
@@ -464,12 +560,12 @@ impl From<&HighScoreRecord> for WolHighScoreRecord {
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_services))]
 mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::app::shell_network_setup::maps::{AssetMetadata, GeneratedMapManifest};
+    use crate::app::match_protocol::maps::{AssetMetadata, GeneratedMapManifest};
     use crate::map::source::TransferResource;
     use crate::skirmish_launch::{
         AiDifficulty, HostRules, LaunchCountry, LaunchHumanRole, LaunchStartPosition, LaunchTeam,
@@ -505,7 +601,7 @@ mod tests {
             "observers":2,"computers":1
         }))
         .unwrap();
-        let watch = crate::app::shell_wol::WolMatch::from(watch);
+        let watch = WolMatch::from(watch);
         let seats = watch
             .summary
             .expect("older lobbies already list seated spectators and AI");
@@ -513,6 +609,66 @@ mod tests {
             (seats.observers, seats.computers, seats.teams),
             (Some(2), Some(1), None)
         );
+    }
+
+    /// VERA: a lobby lists the matches nobody may watch; an older lobby lists
+    /// none.
+    #[test]
+    fn running_matches_come_only_from_a_lobby_that_lists_them() {
+        let old: MatchList = serde_json::from_value(json!({"matches": []})).unwrap();
+        assert!(old.running.is_empty());
+        let list: MatchList = serde_json::from_value(json!({
+            "matches": [{"match_id":"pw-live","name":"Secret Match","map":"Snow Valley","watchers":1,"max_watchers":10,"keyed":true}],
+            "running": [{"match_id":"locked","name":"Locked Room","map":"Snow Valley","keyed":true}]
+        }))
+        .unwrap();
+        let watchable: Vec<WolMatch> = list.matches.into_iter().map(Into::into).collect();
+        assert_eq!(
+            watchable
+                .iter()
+                .map(|watch| (watch.match_id.as_str(), watch.watchable, watch.keyed))
+                .collect::<Vec<_>>(),
+            [("pw-live", true, true)]
+        );
+        let running: Vec<WolMatch> = list.running.into_iter().map(Into::into).collect();
+        assert_eq!(
+            running
+                .iter()
+                .map(|watch| (watch.match_id.as_str(), watch.watchable, watch.keyed))
+                .collect::<Vec<_>>(),
+            [("locked", false, true)]
+        );
+    }
+
+    /// VERA: a running match names its room by the id the game list gives
+    /// the room once it is open again; a lobby from before names none. The
+    /// game never sends a room's id when it creates or advertises one.
+    #[test]
+    fn a_running_match_names_its_room_as_the_game_list_does() {
+        let list: MatchList = serde_json::from_value(json!({
+            "matches": [],
+            "running": [
+                {"match_id":"m1","name":"Ann's game","room_id":"r1"},
+                {"match_id":"m2","name":"Old lobby's game"}
+            ]
+        }))
+        .unwrap();
+        let running: Vec<WolMatch> = list.running.into_iter().map(Into::into).collect();
+        assert!(running[0].waitable() && !running[1].waitable());
+        let rooms: ChannelList = serde_json::from_value(json!({
+            "kind": 41,
+            "channels": [{"kind":41,"max_users":8,"users":2,"name":"Ann's game","id":"r1"}]
+        }))
+        .unwrap();
+        let room = rooms
+            .channels
+            .into_iter()
+            .map(WolChannel::from)
+            .next()
+            .unwrap();
+        assert_eq!(room.id, running[0].room_id);
+        let sent = serde_json::to_value(Channel::from(room)).unwrap();
+        assert!(sent.get("id").is_none());
     }
 
     fn human(row: u8, team: LaunchTeam) -> SkirmishHumanSlot {
@@ -572,11 +728,93 @@ mod tests {
             campaign: None,
             seed: Some(0),
             watching: None,
+            auto_ready: None,
         }
     }
 
+    /// The host's Auto-ready rides at the top of the options only while off;
+    /// options without it read as on, as before the switch.
+    #[test]
+    fn auto_ready_is_sent_only_while_off() {
+        let mut options = room(
+            1,
+            map("test.map", 4, true, "0".repeat(32)),
+            vec![human(0, LaunchTeam::None), human(1, LaunchTeam::None)],
+            Vec::new(),
+            Default::default(),
+        );
+        let on = serde_json::to_value(&options).unwrap();
+        assert!(on.get("auto_ready").is_none(), "{on}");
+        options.auto_ready = Some(false);
+        let off = serde_json::to_value(&options).unwrap();
+        assert_eq!(off["auto_ready"], serde_json::json!(false));
+        assert!(off["launch"]["options"].get("auto_ready").is_none());
+        let read: Options = serde_json::from_value(off).unwrap();
+        assert_eq!(read.auto_ready, Some(false));
+        let read: Options = serde_json::from_value(on).unwrap();
+        assert_eq!(read.auto_ready, None);
+    }
+
+    #[test]
+    fn online_guests_receive_the_hosts_fog_choice_before_launch() {
+        let mut host = room(
+            1,
+            map("test.map", 4, true, "0".repeat(32)),
+            vec![human(0, LaunchTeam::None), human(1, LaunchTeam::None)],
+            Vec::new(),
+            Default::default(),
+        );
+        // A host may turn fog back off. Keep the room's shroud choice
+        // intact until both players commit to the match.
+        host.launch.options.shroud = true;
+        for enabled in [true, false] {
+            host.launch.options.fog_of_war = enabled;
+            let message = serde_json::to_vec(&host).unwrap();
+            let events = serde_json::from_slice::<Options>(&message)
+                .unwrap()
+                .into_setup_events("Player1")
+                .unwrap();
+            let [NetworkSetupEvent::HostSetup(guest)] = events.as_slice() else {
+                panic!("expected the host's room settings");
+            };
+            assert_eq!(guest.launch.local_player_index, 1);
+            assert_eq!(guest.launch.options, host.launch.options);
+        }
+    }
+
+    #[test]
+    fn vera_seat_survives_online_room_options_and_guest_rebinding() {
+        let session = crate::skirmish_launch::battle_session(
+            "test.map",
+            &[
+                (LaunchCountry::America, AiDifficulty::Hard),
+                (LaunchCountry::Russia, AiDifficulty::Vera),
+            ],
+        );
+        let mut opponents = session.opponents;
+        for ai in &mut opponents {
+            ai.raw_slot_index += 1;
+        }
+        let host = room(
+            1,
+            map("test.map", 4, true, "0".repeat(32)),
+            vec![human(0, LaunchTeam::None), human(1, LaunchTeam::None)],
+            opponents,
+            Default::default(),
+        );
+        let wire = serde_json::to_value(&host).unwrap();
+        assert_eq!(wire["launch"]["opponents"][0]["difficulty"], "Hard");
+        assert_eq!(wire["launch"]["opponents"][1]["difficulty"], "Vera");
+        let guest = serde_json::from_value::<Options>(wire)
+            .unwrap()
+            .into_options("Player1")
+            .unwrap();
+        assert_eq!(guest.launch.local_player_index, 1);
+        assert_eq!(guest.launch.opponents, host.launch.opponents);
+    }
+
     /// The lobby checks the host's options against its own copy of their
-    /// shape and limits (docs/lobby-protocol.md), and its tests check that
+    /// shape and limits (docs/en/lobby-protocol.md), and its tests check that
     /// copy against these rooms at the limits the game reaches.
     #[test]
     fn rooms_at_the_limits_send_the_pinned_options() {
@@ -594,6 +832,14 @@ mod tests {
         let mut own = crate::rules::personal_rules::PersonalRules::default();
         own.set_terrain_deformation(true);
         own.set_superweapon_limit(i32::MAX);
+        own.set_building_production_queue(true);
+        own.set_fix_original_bugs(true);
+        own.set_unit_rebalance(true);
+        own.set_wasm_budget(u32::MAX);
+        own.set_automation_allowed(true);
+        let mut host_rules = HostRules::from_own(&own);
+        host_rules.retail_pathfinding = true;
+        host_rules.dropship_loadout = true;
         let options = SkirmishLaunchOptions {
             bans: crate::sim::game_options::RoomBans {
                 yuri: true,
@@ -601,9 +847,25 @@ mod tests {
                 spy: true,
                 stolen_tech: true,
             },
+            no_harvester_auto_attack: true,
+            upgrade_crate_limit: 1024,
+            extra_upgrade_crates: true,
+            computer_takeover: true,
             teams: Some(*ROOM_TEAMS.end()),
             queue: vec!["Player28".into(), "Player29".into()],
-            host_rules: HostRules::from_own(&own),
+            host_rules,
+            seat_credits: vec![
+                crate::skirmish_launch::SeatCredits {
+                    row: 0,
+                    player: Some("Player0".into()),
+                    credits: 0,
+                },
+                crate::skirmish_launch::SeatCredits {
+                    row: 27,
+                    player: None,
+                    credits: crate::skirmish_launch::MAX_SEAT_CREDITS,
+                },
+            ],
             ..SkirmishLaunchOptions::default()
         };
         // A map without a [Digest] sends the reader's default.
@@ -634,7 +896,7 @@ mod tests {
             stage.cells[start] = (10 + at as i16, 160 - at as i16);
         }
         let start_staging = stage.to_w_text();
-        assert!(crate::app::shell_network_setup::maps::checked_staging(&start_staging, 30).is_ok());
+        assert!(crate::app::match_protocol::maps::checked_staging(&start_staging, 30).is_ok());
         let seed = crate::map::rmg::RmgOptions {
             num_players: 30,
             ..Default::default()
@@ -683,10 +945,41 @@ mod tests {
         cooperative.cooperative_campaign =
             Some("C0,0,0,0,0,0,0,0,0,0,0,0,1,2,-1,Player0,Player1".into());
 
+        // An installed mission uses Battle as its transport. The two
+        // controllers of the map's player keep separate lobby identities.
+        let mut campaign = room(
+            1,
+            map("Mission.map", 30, false, String::new()),
+            vec![human(0, LaunchTeam::None), human(1, LaunchTeam::None)],
+            vec![],
+            Default::default(),
+        );
+        let manifest = crate::map::campaign_manifest::CampaignManifest::read(
+            "installed/campaign.ini",
+            &b"[Stage M0]\nMap=Mission.map\nTitle=Mission.map\n"[..],
+        )
+        .unwrap();
+        let stage = &manifest.stages[0];
+        let record = CampaignRoom::new(
+            "installed/0".into(),
+            stage.id.clone(),
+            manifest.digest,
+            campaign.map_metadata.source_sha256.clone(),
+            campaign.map_metadata.effective_digest.clone(),
+            1,
+            crate::app::match_protocol::campaign_room::stage_player_limit(stage),
+            1,
+            Vec::new(),
+            Default::default(),
+        )
+        .with_roster(campaign.launch.humans.iter(), stage);
+        record.validate().unwrap();
+        campaign.campaign = Some(record);
+
         crate::test_fixture::assert_sent_json(
             "tests/fixtures/lobby/options.json",
             &json!({
-                "about": "The options a host's game sends (`options`, docs/lobby-protocol.md) \
+                "about": "The options a host's game sends (`options`, docs/en/lobby-protocol.md) \
                     for rooms at the limits the game reaches, keyed by room. The game's \
                     test in src/app/shell_wol/live_service/wire.rs writes this file; \
                     a lobby accepts each room.",
@@ -694,6 +987,7 @@ mod tests {
                     "fifteen_teams_of_thirty": teams,
                     "generated_map_for_thirty": generated,
                     "cooperative": cooperative,
+                    "shared_campaign": campaign,
                 },
             }),
         );

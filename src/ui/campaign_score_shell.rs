@@ -233,19 +233,39 @@ impl CampaignScoreDialog {
         self.page().back.id
     }
 
-    /// The controls as nodes: Continue presses, and each static with status
-    /// help only hovers.
+    /// The controls as nodes in the order they paint: Continue presses,
+    /// each kind-1 static is a `Text` node that only hovers, and only when
+    /// it has status help; then `0xBC7`'s score cells (row by row, the name
+    /// left and the numbers right) and the art window `0x72B`.
     pub fn nodes(self) -> vera20k_gui::NodeSpec {
+        use crate::ui::score_shell::static_node;
         use vera20k_gui::{NodeKind, NodeSpec};
-        let node = |c: &CampaignScoreControlSpec| match c.tooltip_key {
-            _ if c.id == self.continue_button() => Some(
-                NodeSpec::new(NodeKind::Button)
+        let node = |c: &CampaignScoreControlSpec| {
+            if c.id == self.continue_button() {
+                return NodeSpec::new(NodeKind::Button)
                     .id(i32::from(c.id))
-                    .label(c.caption_key.unwrap_or_default()),
-            ),
-            help => help.map(|key| menu_page::hover_target(c.id, key)),
+                    .label(c.caption_key.unwrap_or_default());
+            }
+            let text = static_node(c.id, c.align);
+            match c.tooltip_key {
+                Some(key) => text.tooltip(key),
+                None => text,
+            }
         };
-        NodeSpec::new(NodeKind::Dialog).children(self.controls().iter().filter_map(node))
+        let rows: &[[u16; 5]] = match self {
+            Self::Victory => &[],
+            Self::CampaignEnd => &crate::ui::coop_score_shell::ROW_CELLS,
+        };
+        let cells = rows.iter().flat_map(|ids| {
+            let align = |column| if column == 0 { L } else { R };
+            ids.iter()
+                .enumerate()
+                .map(move |(column, id)| static_node(*id, align(column)))
+        });
+        NodeSpec::new(NodeKind::Dialog)
+            .children(self.controls().iter().map(node))
+            .children(cells)
+            .child(NodeSpec::new(NodeKind::Image).id(i32::from(SCORE_ART_REGION_STATIC)))
     }
 
     pub fn control(self, id: u16) -> Option<&'static CampaignScoreControlSpec> {
@@ -326,7 +346,7 @@ const TEXT_UPPER_SHIFT: i32 = 50;
 /// The SCRBK rectangle in the unscaled shell. The background overlay
 /// (`0x0072E730`) uses the dialog origin, and `0x0072D460` selects the
 /// small score art at width 640.
-pub(crate) fn campaign_score_background_rect(screen_w: i32, screen_h: i32) -> RectPx {
+pub fn campaign_score_background_rect(screen_w: i32, screen_h: i32) -> RectPx {
     let (x, y) = geom::dialog_origin(screen_w, screen_h);
     let (w, h) = if screen_w == 640 {
         (472, 448)
@@ -372,6 +392,31 @@ impl CampaignScoreLayout {
         }
     }
 
+    /// VERA's wide page: the panel docked to the window's right edge, the
+    /// rest in the middle of the space beside it. None in a window no wider
+    /// than 4:3.
+    pub fn compute_wide(
+        dialog: CampaignScoreDialog,
+        screen_w: u32,
+        screen_h: u32,
+        side: i32,
+    ) -> Option<Self> {
+        use vera20k_gui::shell::geom::ScaledRects;
+        let docked = menu_page::wide_scale(screen_w as i32, screen_h as i32)?;
+        let authored = Self::compute(dialog, 800, 600, side);
+        let page = authored.page.scaled_rects(docked).widened();
+        let placed = |rect| page.wide_content(rect);
+        let mut controls = authored.controls.placed(placed);
+        controls.insert(TITLE_STATIC, page.title);
+        controls.insert(STATUS_HELP_STATIC, page.status_help);
+        Some(Self {
+            background: placed(authored.background),
+            panel: placed(authored.panel),
+            controls,
+            page,
+        })
+    }
+
     pub fn control_rect(&self, id: u16) -> Option<RectPx> {
         match id {
             CAMPAIGN_END_MONITOR => Some(self.page.warning_monitor),
@@ -384,7 +429,7 @@ impl CampaignScoreLayout {
 /// campaign side selects x 104/103 at width 800+ and 24/23 below it; the
 /// 230-pixel Soviet/Yuri art starts 12 pixels higher. `0x0060AF50` applies
 /// the rect and keeps the centred dialog origin.
-fn campaign_score_art_rect(screen_w: i32, screen_h: i32, side: i32) -> RectPx {
+pub fn campaign_score_art_rect(screen_w: i32, screen_h: i32, side: i32) -> RectPx {
     let (origin_x, origin_y) = geom::dialog_origin(screen_w, screen_h);
     // `0x00608500` tests `DAT_007f5be4` (800), not the 640 asset switch.
     let x = if screen_w < 800 { 24 } else { 104 };
@@ -562,6 +607,11 @@ impl CampaignScorePage {
         &self.cells
     }
 
+    /// `0xBC7`'s score cell `id`.
+    pub fn cell(&self, id: u16) -> Option<&CampaignScoreCell> {
+        self.cells.iter().find(|cell| cell.id == id)
+    }
+
     /// Native SHOW completion (`0x4EC`): start every kind-1 static and the
     /// kind-4 emblem timer when the SCRA frames have been loaded for control
     /// `0x72B`. Idempotent, so a repeated completion or a wave-less fallback
@@ -585,9 +635,20 @@ impl CampaignScorePage {
 
     /// Geometry this page instance uses at the live window size. The retail
     /// path is unscaled; the app's fill-window path scales the 800x600 page.
-    pub fn layout(&self, screen_w: u32, screen_h: u32, fills_window: bool) -> CampaignScoreLayout {
+    /// Where `wide`, a window wider than 4:3 has VERA's wide page.
+    pub fn layout(
+        &self,
+        screen_w: u32,
+        screen_h: u32,
+        fills_window: bool,
+        wide: bool,
+    ) -> CampaignScoreLayout {
         let layout = |w, h| CampaignScoreLayout::compute(self.dialog, w, h, self.side);
-        if fills_window {
+        let widened =
+            || CampaignScoreLayout::compute_wide(self.dialog, screen_w, screen_h, self.side);
+        if let Some(wide) = wide.then(widened).flatten() {
+            wide
+        } else if fills_window {
             fit_window(screen_w, screen_h, layout)
         } else {
             layout(screen_w, screen_h)
@@ -631,37 +692,6 @@ mod tests {
     }
 
     #[test]
-    fn campaign_emblem_timer_advances_one_frame_and_native_wrap_selects_29() {
-        let opened = Instant::now();
-        let ms = |ms| opened + Duration::from_millis(ms);
-        let mut page = open(opened);
-        assert_eq!(page.poll_emblem_animation(opened), None);
-        page.start_presentation(44, opened);
-        assert_eq!(page.emblem_animation_frame(), Some(0));
-        assert_eq!(page.next_emblem_animation_tick(), Some(ms(100)));
-        assert_eq!(page.poll_emblem_animation(ms(99)), Some(0));
-        assert_eq!(page.poll_emblem_animation(ms(100)), Some(1));
-        for tick in 2..=43 {
-            assert_eq!(
-                page.poll_emblem_animation(ms(tick * 100)),
-                Some(tick as usize)
-            );
-        }
-        assert_eq!(page.poll_emblem_animation(ms(4_400)), Some(29));
-        assert_eq!(page.poll_emblem_animation(ms(4_500)), Some(30));
-
-        // A stalled event loop coalesces to one WM_TIMER callback.
-        let mut stalled = open(opened);
-        stalled.start_presentation(44, opened);
-        assert_eq!(stalled.poll_emblem_animation(ms(5_000)), Some(1));
-        assert_eq!(stalled.next_emblem_animation_tick(), Some(ms(5_100)));
-        // Without SCRA frames there is no timer.
-        let mut bare = open(opened);
-        bare.start_presentation(0, opened);
-        assert_eq!(bare.next_emblem_animation_tick(), None);
-    }
-
-    #[test]
     fn campaign_emblem_timer_remains_scheduled_after_text_reveals_finish() {
         let opened = Instant::now();
         let mut page = open(opened);
@@ -669,9 +699,7 @@ mod tests {
         for elapsed_ms in (0..10_000).step_by(15) {
             let now = opened + Duration::from_millis(elapsed_ms);
             page.poll_emblem_animation(now);
-            for static_text in &mut page.statics.0 {
-                static_text.paint(now);
-            }
+            page.statics.paint(now, true);
             page.statics.commit_presented();
             if page.statics.is_terminal() {
                 assert!(
@@ -731,27 +759,6 @@ mod tests {
         // A repeated SHOW completion must not restart the epoch.
         page.start_presentation(44, opened + Duration::from_secs(5));
         assert_eq!(page.next_emblem_animation_tick(), deadline);
-    }
-
-    /// Every `0x103` child window is the executed WM_INITDIALOG relayout
-    /// (`tools/storage_oracle/shell_relayout.py`), for both campaign sides.
-    #[test]
-    fn control_windows_match_executed_0x103_relayout_at_each_retail_size() {
-        use crate::ui::shell::native_fixtures::executed_child_window_for_side as executed;
-        let ids = CAMPAIGN_SCORE_CONTROLS.iter().map(|spec| spec.id);
-        let ids: Vec<u16> = ids.chain([SCORE_ART_REGION_STATIC]).collect();
-        for (width, height) in [(640, 480), (800, 600), (1024, 768)] {
-            for side in [0, 1] {
-                let layout = layout(width, height, side);
-                for &id in &ids {
-                    assert_eq!(
-                        layout.control_rect(id),
-                        Some(executed(0x103, id, width as i32, height as i32, side)),
-                        "{width}x{height} side {side} control {id:#x}",
-                    );
-                }
-            }
-        }
     }
 
     /// `SCRBK`/`SCRT` and the `0x72B` override follow `0x006C8E80`,

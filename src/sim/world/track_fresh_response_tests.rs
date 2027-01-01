@@ -106,7 +106,7 @@ fn unit(
             general.wheeled_uphill,
             general.wheeled_downhill,
         );
-    let terrain = sim.resolved_terrain.as_mut().unwrap();
+    let terrain = sim.map.resolved_terrain.as_mut().unwrap();
     for cell in input["cells"].as_array().into_iter().flatten() {
         let (x, y) = pair(cell);
         let level = cell[2].as_u64().unwrap() as u8;
@@ -119,14 +119,15 @@ fn unit(
         let (x, y) = pair(overlay);
         let id = match (overlay[2] == true, overlay[3] == true, overlay[4].as_u64()) {
             // An explicit index keeps its id (O0 carries no flags).
-            (false, false, Some(index)) => index as u8,
+            (false, false, Some(index)) => index as u16,
             (true, false, None) => 5,
             (false, true, None) => 6,
             other => panic!("unmapped overlay {other:?}"),
         };
         // In OverlayGrid alone, as an overlay built in play stands: the
         // track's crush, coercion and Override tests read the live Cell+0x44.
-        sim.overlay_grid
+        sim.map
+            .overlay_grid
             .as_mut()
             .unwrap()
             .place_overlay(x as u16, y as u16, id, 0);
@@ -173,7 +174,7 @@ fn unit(
         let percent = Some(crate::util::native_x87::NativeF32Bits::from_bits(
             (clear as f32).to_bits(),
         ));
-        let terrain = sim.resolved_terrain.as_mut().unwrap();
+        let terrain = sim.map.resolved_terrain.as_mut().unwrap();
         for y in 0..33 {
             for x in 0..33 {
                 let costs = &mut terrain.cell_mut_for_test(x, y).unwrap().speed_costs;
@@ -189,9 +190,12 @@ fn unit(
         occupation.mark_ground(x as u16, y as u16, raw[2].as_u64().unwrap() as u8);
         occupation.mark_deck(x as u16, y as u16, raw[3].as_u64().unwrap() as u8);
     }
-    let e = sim.substrate.entities.get_mut(id).unwrap();
-    e.health
+    sim.substrate
+        .entities
+        .health_mut_for_test(id)
+        .unwrap()
         .set_for_test(input["health"].as_i64().unwrap_or(300) as i32);
+    let e = sim.substrate.entities.get(id).unwrap();
     let z = crate::sim::movement::ground_pose::position_world_coord(&e.position).z;
     assert_eq!(z, input["z"].as_i64().unwrap_or(0) as i32, "Foot z");
     (sim, rules, registry, id)
@@ -287,7 +291,7 @@ fn expected_records(events: &Value) -> Vec<FreshCallRecord> {
 }
 
 fn compare(sim: &Simulation, id: u64, row: &Value, out: bool) {
-    let e = sim.substrate.entities.get(id).unwrap();
+    let (e, e_hot) = sim.substrate.entities.get_with_hot(id).unwrap();
     let state = &row["state"];
     let family = if row["input"]["family"] == "drive" {
         TrackFamily::Drive
@@ -377,8 +381,17 @@ fn compare(sim: &Simulation, id: u64, row: &Value, out: bool) {
         ),
         ("latched", json!(u8::from(p.path_blocked()))),
         ("retries", json!(p.retries_left())),
-        ("facing", json!(e.body_facing.destination())),
-        ("mission", json!(e.mission.current().raw())),
+        (
+            "facing",
+            json!(
+                sim.substrate
+                    .entities
+                    .body_facing(id)
+                    .unwrap()
+                    .destination()
+            ),
+        ),
+        ("mission", json!(e_hot.mission().current().raw())),
         (
             "foot_68b",
             json!(u8::from(
@@ -437,7 +450,17 @@ fn fresh_arm_rows_match_the_original_responses() {
         };
         let movement = frame(input, "movement_timer", [100, 0, 0]);
         let blocked = frame(input, "blocked_timer", [100, 0, 22]);
-        let e = sim.substrate.entities.get_mut(id).unwrap();
+        // FootClass ParalysisTimer (+6A0), in the store column.
+        if let Some(paralysis) = input["paralysis"].as_array() {
+            sim.substrate.entities.set_paralysis_for_test(
+                id,
+                crate::sim::timer::CdTimer::started(
+                    paralysis[0].as_i64().unwrap() as i32,
+                    paralysis[1].as_i64().unwrap() as i32,
+                ),
+            );
+        }
+        let (e, body_facing) = sim.substrate.entities.get_mut_with_body_facing(id).unwrap();
         e.navigation
             .path_replay_mut()
             .set_directions_for_test(route);
@@ -445,20 +468,12 @@ fn fresh_arm_rows_match_the_original_responses() {
         e.navigation
             .path_replay_mut()
             .set_reference_cell_for_test(Some((9, 8)));
-        e.body_facing = FacingClass::with_rate_of(rest, &e.body_facing);
+        *body_facing = FacingClass::with_rate_of(rest, body_facing);
         let runtime = e.navigation.path_runtime_mut();
         runtime.start_movement(movement[0] as u32, movement[2] as i32);
         runtime.start_blocked(blocked[0] as u32, blocked[2] as i32);
         runtime.set_path_blocked_for_test(input["latched"] == true);
         runtime.set_retries_left_for_test(input["retries"].as_u64().unwrap_or(10) as u32);
-        // FootClass ParalysisTimer (+6A0).
-        if let Some(paralysis) = input["paralysis"].as_array() {
-            e.parasite
-                .set_paralysis_for_test(crate::sim::timer::CdTimer::started(
-                    paralysis[0].as_i64().unwrap() as i32,
-                    paralysis[1].as_i64().unwrap() as i32,
-                ));
-        }
         // A retained selector with the valid byte clear.
         if let Some(selector) = input["selector"].as_i64() {
             if let Some(drive) = e.locomotor.as_mut().filter(|l| {
@@ -533,7 +548,7 @@ fn crusher_all_non_wall_overlay_uses_ground_unit_for_straight_latch() {
                 .unwrap_or_else(|| panic!("ordinary Ground registration of {kind}"));
         }
         order(&mut sim, &rules, id, (13, 10));
-        let actor = sim.substrate.entities.get_mut(id).unwrap();
+        let (actor, body_facing) = sim.substrate.entities.get_mut_with_body_facing(id).unwrap();
         actor
             .navigation
             .path_replay_mut()
@@ -543,7 +558,7 @@ fn crusher_all_non_wall_overlay_uses_ground_unit_for_straight_latch() {
             .navigation
             .path_replay_mut()
             .set_reference_cell_for_test(Some((9, 8)));
-        actor.body_facing = FacingClass::with_rate_of(2 << 13, &actor.body_facing);
+        *body_facing = FacingClass::with_rate_of(2 << 13, body_facing);
         actor.navigation.path_runtime_mut().start_movement(100, 0);
         actor.navigation.path_runtime_mut().start_blocked(100, 22);
         sim.session.set_binary_frame_for_test(101);
@@ -588,7 +603,7 @@ fn first_code7_scold_request_retains_the_native_byte() {
         let sound = native["sound"]["resolved_name"].as_str().unwrap();
         rules.general.scold_sound = Some(sound.into());
         order(&mut sim, &rules, id, (13, 10));
-        let e = sim.substrate.entities.get_mut(id).unwrap();
+        let (e, body_facing) = sim.substrate.entities.get_mut_with_body_facing(id).unwrap();
         e.navigation
             .path_replay_mut()
             .set_directions_for_test(vec![2, 2, 2]);
@@ -596,7 +611,7 @@ fn first_code7_scold_request_retains_the_native_byte() {
         e.navigation
             .path_replay_mut()
             .set_reference_cell_for_test(Some((9, 8)));
-        e.body_facing = FacingClass::with_rate_of(2 << 13, &e.body_facing);
+        *body_facing = FacingClass::with_rate_of(2 << 13, body_facing);
         e.navigation.path_runtime_mut().start_movement(100, 0);
         e.navigation
             .path_runtime_mut()

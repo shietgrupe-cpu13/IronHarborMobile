@@ -1,34 +1,22 @@
-//! In-game input handling. This file owns mouse dispatch (tactical clicks,
-//! band-box release, minimap, cursor motion) and the selection policies its
-//! callers share; the rest lives in child modules: `sidebar` (wheel, cameo and
-//! sidebar actions), `hotkey_dispatch` (keyboard commands), `selection` (the
-//! ordered selection and its mutations), `unit_orders` (Stop, Guard, Scatter,
-//! Deploy), `control_groups` (digit and team keys) and `dev_tools`.
+//! In-game input dispatch primitives (`Layer::Input`): selection policies and
+//! ordered-selection mutations, unit-order hotkeys (`Stop`, `Guard`, `Scatter`,
+//! `Deploy`), control groups, selection navigation, pure click/band/silo
+//! helpers, and developer overlay/black-cell helpers.
 //!
-//! Context-sensitive order resolution (click → command) lives in
-//! `input::context_order`. This file handles raw input dispatch and UI state.
-//!
-//! ## Dependency rules
-//! - Part of the app layer — may depend on everything.
+//! Cross-layer in-game mouse/hotkey orchestration lives in
+//! `crate::app::in_game_dispatch` (`Layer::Entry`); sidebar/cameo presentation
+//! actions live in `crate::app::presentation::sidebar_actions`
+//! (`Layer::Presentation`).
 
-use winit::event::{ElementState, MouseButton};
-
-use crate::app::AppState;
-use crate::app::input::commands::{place_ready_building_at_cell, preferred_local_owner_name};
-use crate::app::input::context_order::{ContextClick, ContextOrderTarget, try_queue_context_order};
-use crate::app::input::entity_pick::{
-    SelectionMutation, compute_box_selection_snapshot_with_playfield,
-    compute_click_selection_snapshot_with_playfield,
-    compute_double_click_type_select_with_playfield,
-    compute_type_select_box_mutation_with_playfield,
-    compute_type_select_click_mutation_with_playfield, map_entity_creation_order,
-    pick_entity_at_point,
-};
-use crate::app::input::precedence::{ModalPage, modal_page};
-use crate::app::types::OrderMode;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::types::PaintedAnchors;
+#[cfg(test)]
+use crate::app::input::entity_pick::SelectionMutation;
 #[cfg(test)]
 use crate::sim::command::Command;
-use crate::sim::selection::SelectAction;
+use crate::app::input::state::SelectAction;
 
 #[cfg(all(test, tests_app_input_d_z))]
 #[path = "area_guard_tests.rs"]
@@ -44,13 +32,11 @@ mod mcv_group_tests;
 
 mod control_groups;
 mod dev_tools;
-mod hotkey_dispatch;
 mod selection;
-mod sidebar;
 mod unit_orders;
 
 // Sibling input modules the parts reach as `super::<module>`.
-use super::{build_repeat, commands, context_order, superweapon_cameo, transport_orders};
+use super::{commands, context_order, transport_orders};
 
 pub(crate) use control_groups::GroupPressAction;
 use control_groups::{GroupPress, handle_control_group_command, queue_control_group_assignment};
@@ -150,26 +136,22 @@ use control_groups::{
     control_group_press_action, live_group_members, schedule_control_group_assignment,
     team_selection, team_walk_members,
 };
+#[cfg(any(all(test, tests_app_input_d_z), feature = "test-support"))]
+pub use control_groups::{
+    control_group_press_action, schedule_control_group_assignment, team_selection,
+    team_walk_members,
+};
+pub use dev_tools::report_black_cell_causes;
 #[cfg(feature = "dev-overlays")]
-use dev_tools::handle_dev_hotkey_pressed;
-pub(crate) use dev_tools::report_black_cell_causes;
-#[cfg(feature = "debug-tools")]
-pub(crate) use dev_tools::{
-    cycle_terrain_cost_speed_type, request_debug_frame_step, toggle_cell_grid_overlay,
-    toggle_debug_pause, toggle_foot_path_overlay, toggle_heightmap_overlay,
-    toggle_pathgrid_overlay,
+pub use dev_tools::{
+    cycle_terrain_cost_speed_type, request_debug_frame_step_if_paused, toggle_debug_overlay,
+    toggle_debug_pause_flags,
 };
-use hotkey_dispatch::{centre_placement_on_factory, open_pause_menu, press_super_weapon};
-pub(crate) use hotkey_dispatch::{
-    dispatch_command_bar, handle_hotkey_pressed, handle_type_select_key_edge, run_window_command,
-};
-pub(crate) use selection::{
-    CommittedSelection, KeyModifiers, is_alt_held, is_ctrl_held, is_shift_held,
+pub use selection::{
+    KeyModifiers, SelectionCtx, apply_selection_action_line_policy, apply_selection_mutation,
+    is_alt_held, is_ctrl_held, is_shift_held, queue_selection_snapshot_command,
     reconcile_selection_order_after_sim, selected_in_order, selected_stable_ids_in_order,
-    selection_order_for_world,
-};
-use selection::{
-    apply_selection_action_line_policy, apply_selection_mutation, queue_selection_snapshot_command,
+    selection_order_for_world, unselect_all, unselect_all_keeping_beacons,
 };
 #[cfg(all(test, tests_app_input_d_z))]
 use selection::{
@@ -187,162 +169,26 @@ pub(crate) use sidebar::{
     wheel_notch,
 };
 #[cfg(all(test, tests_app_input_d_z))]
-use unit_orders::deploy_key_command;
-#[cfg(all(test, tests_app_input_d_z))]
 use unit_orders::{
-    deploy_key_commands, queue_area_guard_orders, queue_scatter_orders, queue_stop_orders,
+    deploy_key_command, deploy_key_commands, queue_area_guard_orders, queue_scatter_orders,
+    queue_stop_orders,
 };
-use unit_orders::{
-    queue_deploy_undeploy_for_selected, queue_guard_for_selected, queue_scatter_for_selected,
-    queue_stop_for_selected,
+pub use unit_orders::{
+    Deployment, panel_deployment, queue_deploy_undeploy_for_selected, queue_guard_for_selected,
+    queue_scatter_for_selected, queue_stop_for_selected, stop_qualifies,
 };
 
-/// Handle mouse button press/release for selection and move commands.
-///
-/// The in-game gadget walk runs FIRST (study G22/A8): chrome buttons + cameos
-/// fire/consume there; the full-tactical catcher and the minimap region decide
-/// WHICH body runs (the regions are sticky, so a drag stays bound to its region
-/// across the sidebar boundary). A `NotConsumed` click hits no live gadget — only
-/// the legacy dev/pause/producer press path runs; empty-sidebar / off-window
-/// clicks do nothing (gamemd's sidebar-body gadget swallows them, A6). The middle
-/// button has no tactical behavior; with VERA's wheel zoom on, its press over
-/// the battlefield resets the view distance. Right-press is owned by the tactical catcher
-/// (viewport-only), so right-clicking dead sidebar chrome no longer deselects —
-/// matching gamemd.
-pub(crate) fn handle_mouse_input(
-    state: &mut AppState,
-    button: MouseButton,
-    btn_state: ElementState,
-) {
-    // The window path routes these pages in its own handler from the same
-    // decision (`input::precedence`); captures enter here directly.
-    if modal_page(state) == Some(ModalPage::NetworkFailure) {
-        crate::app::match_runtime::network_failure::mouse(state, button, btn_state.is_pressed());
-        return;
-    }
-    handle_mouse_input_inner(state, button, btn_state);
-    super::commands::reconcile_paid_super_weapon_cursor(state);
-}
-
-fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state: ElementState) {
-    use crate::app::input::gadget_input::GadgetConsume;
-    let pressed = btn_state.is_pressed();
-    state
-        .match_state
-        .input
-        .tactical_mouse
-        .record_physical_button(button, pressed);
-    match modal_page(state) {
-        // 0xEA is pushed over the game and any open page.
-        Some(ModalPage::NetworkWait) => {
-            if !pressed {
-                state.match_state.input.cancel_tactical_drag();
-                state
-                    .match_state
-                    .match_presentation
-                    .in_game_gadgets
-                    .cancel_pointer_capture();
-            }
-            crate::app::input::connection::mouse(state, button, pressed);
-            return;
-        }
-        Some(ModalPage::Keyboard) => {
-            crate::app::input::keyboard::mouse(state, button, pressed);
-            return;
-        }
-        // The shell error card is main-menu only.
-        Some(ModalPage::ShellError | ModalPage::NetworkFailure | ModalPage::ShellMessageBox)
-        | None => {}
-    }
-    // VERA: in the layout edit mode the mouse moves the interface's parts and
-    // reaches nothing else in the match.
-    if crate::app::input::layout_edit::active(state) && !state.match_state.paused() {
-        crate::app::input::layout_edit::mouse(state, button, pressed);
-        return;
-    }
-    // Paused in-game Options overlay owns the mouse: route press/release/checkbox/
-    // Back here and CONSUME the click so it never reaches the tactical viewport or
-    // a gadget (no unit orders behind the overlay). KD-6.
-    if state.match_state.paused() {
-        // VERA-internal (gamemd has no pause overlay; gamemd equivalent
-        // UNCHECKED): a release that arrives while the overlay owns the mouse
-        // never reaches the tactical body, so the whole gesture is dropped
-        // here — not just the capture byte. Leaving a minimap press or the
-        // band drag active would freeze edge auto-scroll, swallow every cursor
-        // move, and keep a stale gadget sticky capture eating clicks for the
-        // rest of the match. `enter_in_game_menu_state` already tore the
-        // gesture down on the way into the modal; this catches releases that
-        // arrive afterwards (debug pause and any path that skips that owner).
-        if !pressed {
-            state.match_state.input.cancel_tactical_drag();
-            state
-                .match_state
-                .match_presentation
-                .in_game_gadgets
-                .cancel_pointer_capture();
-        }
-        match state.match_state.match_presentation.in_game_menu {
-            crate::ui::pause_menu::InGameMenuState::Page => {
-                if button == MouseButton::Left {
-                    crate::app::shell_wol::page::mouse(state, pressed);
-                }
-            }
-            crate::ui::pause_menu::InGameMenuState::SavedGame(_) => {
-                if button == MouseButton::Left {
-                    crate::app::App::saved_game_mouse(state, pressed);
-                }
-            }
-            menu if button == MouseButton::Left => {
-                crate::app::input::dialog_page::in_game_pointer(state, menu, Some(pressed));
-            }
-            _ => {}
-        }
-        return;
-    }
-    // ScrollHandleMouse6930A0 refuses ordinary pointer messages while the
-    // Scenario input lock is active; capture cancellation already ran in46.
-    if crate::app::input::campaign_input::is_locked(state) {
-        return;
-    }
-    // The stock tactical handler has no middle-button case. VERA's optional
-    // wheel zoom takes a press over the battlefield as its reset.
-    if button == MouseButton::Middle {
-        if pressed {
-            crate::app::input::camera::middle_press_resets_view_distance(state);
-        }
-        return;
-    }
-    // MessageList::Input 0x005D4510 ends an open chat edit on the right
-    // button, press or release, and leaves the click to the game.
-    if button == MouseButton::Right {
-        crate::app::input::chat::right_button(state);
-    }
-    if super::chat::skirmish_spawn_mouse(state, button, pressed) {
-        return;
-    }
-    #[cfg(feature = "phobos")]
-    if crate::app::input::sw_sidebar::mouse(state, button, pressed) {
-        return;
-    }
-    match crate::app::input::gadget_input::handle_mouse_button_event(state, button, pressed) {
-        GadgetConsume::Tactical => tactical_mouse(state, button, btn_state),
-        GadgetConsume::Minimap => minimap_mouse(state, button, btn_state),
-        // Consumed (chrome/cameo/control button) → handled by the gadget.
-        // NotConsumed → the click hit no live gadget; nothing to do (every
-        // in-game surface is now on the retained list — R7 complete).
-        GadgetConsume::Consumed | GadgetConsume::NotConsumed => {}
-    }
-    crate::app::presentation::sidebar_render::refresh_sidebar_projection(state);
-}
+#[path = "selection_navigation.rs"]
+pub mod selection_navigation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ClickActionRoute<T> {
+pub enum ClickActionRoute<T> {
     ContextOrder(T),
     Selection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectionVoicePolicy {
+pub enum SelectionVoicePolicy {
     FirstAdded,
     /// The team walks clear the latch after the first Select they *call*,
     /// whatever it returns (Recall `0x00731344`/`0x00731369`, AddTeam
@@ -354,25 +200,29 @@ enum SelectionVoicePolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectionActionLinePolicy {
+pub enum SelectionActionLinePolicy {
     Start,
     Preserve,
 }
 
-const ORDINARY_SELECTION_VOICE_POLICY: SelectionVoicePolicy = SelectionVoicePolicy::FirstAdded;
-const TYPE_SELECT_TAP_VOICE_POLICY: SelectionVoicePolicy = SelectionVoicePolicy::EveryAdded;
-const TEAM_SELECTION_VOICE_POLICY: SelectionVoicePolicy = SelectionVoicePolicy::FirstAttempted;
-const HELD_TYPE_SELECT_VOICE_POLICY: SelectionVoicePolicy = SelectionVoicePolicy::Suppressed;
-const ORDINARY_SELECTION_ACTION_LINE_POLICY: SelectionActionLinePolicy =
+pub const ORDINARY_SELECTION_VOICE_POLICY: SelectionVoicePolicy =
+    SelectionVoicePolicy::FirstAdded;
+pub const TYPE_SELECT_TAP_VOICE_POLICY: SelectionVoicePolicy =
+    SelectionVoicePolicy::EveryAdded;
+pub const TEAM_SELECTION_VOICE_POLICY: SelectionVoicePolicy =
+    SelectionVoicePolicy::FirstAttempted;
+pub const HELD_TYPE_SELECT_VOICE_POLICY: SelectionVoicePolicy =
+    SelectionVoicePolicy::Suppressed;
+pub const ORDINARY_SELECTION_ACTION_LINE_POLICY: SelectionActionLinePolicy =
     SelectionActionLinePolicy::Start;
-const TYPE_SELECT_TAP_ACTION_LINE_POLICY: SelectionActionLinePolicy =
+pub const TYPE_SELECT_TAP_ACTION_LINE_POLICY: SelectionActionLinePolicy =
     SelectionActionLinePolicy::Preserve;
 
 /// Ask the context action before applying selection/TypeSelect. Raw Shift
 /// cannot bypass WhatAction: Ctrl+Shift cancels the selection modifier, and
 /// Shift over bare ground is still Move (Techno700706..70071B/700B03).
 /// The context owner returns a selection click for Shift over an object.
-fn route_click_action_before_type_select<T>(
+pub fn route_click_action_before_type_select<T>(
     action: SelectAction,
     context_orders: bool,
     resolve_context_order: impl FnOnce(f32, f32) -> Option<T>,
@@ -562,7 +412,7 @@ fn begin_formation_line(state: &mut AppState) -> bool {
 
 /// What reaches `DisplayClass::BandBox_LeftUp @ 0x004AB9B0`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum LeftUp {
+pub enum LeftUp {
     /// A tactical left release that held the capture, at the cursor. The
     /// release resolves its own pick and action (`0x00693271..0x0069328B`).
     Tactical,
@@ -571,6 +421,8 @@ pub(crate) enum LeftUp {
     /// ([`crate::app::input::radar`]).
     Radar {
         target: crate::render::radar::NativeRadarInputTarget,
+        /// The target cell is a radar estimate.
+        contact: bool,
         super_weapon: Option<crate::app::input::commands::PlaceAction<'static>>,
         /// VERA minimap beacons: the radar answered the beacon action
         /// ([`crate::app::input::radar::with_minimap_beacon`]).
@@ -1103,87 +955,43 @@ pub(crate) fn unselect_all(state: &mut AppState) {
 
 /// Did the band rectangle cover any drawn object? Screen-space rectangle in, the
 /// native "is the box empty" answer out.
-fn band_caught_drawn_object(
-    state: &AppState,
+pub fn band_caught_drawn_object(
+    config: &crate::app::config::Config,
+    input: &MatchInputState,
+    sim_runtime: &SimHost,
+    painted_anchors: Option<&PaintedAnchors>,
+    sandbox_full_visibility: bool,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     encounter_order: &[u64],
     min_x: f32,
     min_y: f32,
     max_x: f32,
     max_y: f32,
 ) -> bool {
-    let Some(sim) = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map(|rt| &rt.simulation)
-    else {
+    let Some(sim) = sim_runtime.runtime().map(|rt| &rt.simulation) else {
         return false;
     };
-    let z = state.match_state.input.zoom_level;
+    let z = input.zoom_level();
+    let world = crate::app::input::entity_pick::presented_for(
+        config,
+        sim_runtime,
+        sandbox_full_visibility,
+        painted_anchors,
+        rules,
+        sim,
+    );
     crate::app::input::entity_pick::band_rect_contains_drawn_object(
-        crate::app::input::entity_pick::presented(state, sim),
+        world,
         encounter_order,
-        min_x / z + state.match_state.input.camera_x,
-        min_y / z + state.match_state.input.camera_y,
-        max_x / z + state.match_state.input.camera_x,
-        max_y / z + state.match_state.input.camera_y,
+        min_x / z + input.camera_x(),
+        min_y / z + input.camera_y(),
+        max_x / z + input.camera_x(),
+        max_y / z + input.camera_y(),
     )
 }
 
-/// Route minimap mouse edges after gadget capture has selected this region.
-/// Retail input is `RadarClass::Action @ 0x006539D0`: left begins a context
-/// action (or centres the camera without one), right centres the camera.
-/// VERA's alternative scheme uses right for orders and ordinary left for the
-/// camera. Explicit left-button targeting still uses the context action.
-pub(crate) fn minimap_mouse(state: &mut AppState, button: MouseButton, btn_state: ElementState) {
-    if crate::app::input::campaign_input::is_locked(state) {
-        return;
-    }
-    let right_click_orders = state.persistence.options_profile.right_click_orders;
-    match (button, btn_state.is_pressed()) {
-        (MouseButton::Left, true)
-            if right_click_orders && state.match_state.input.minimap_press_active() => {}
-        (MouseButton::Left, true)
-            if left_click_can_issue_orders(state)
-                || state.match_state.input.targeting_mode.is_some()
-                // VERA minimap beacons: the beacon click stays on the left
-                // button, as on the battlefield, in both schemes. RESIDUAL:
-                // the release asks the radar again, so a team key pressed
-                // while the left button is held can turn it into the team's
-                // order, as a targeting press cancelled mid-press already can.
-                || crate::app::input::radar::minimap_beacon_armed(state) =>
-        {
-            crate::app::input::radar::begin_context_press(state);
-        }
-        (MouseButton::Right, true) if right_click_orders => {
-            crate::app::input::radar::begin_order_press(state, MouseButton::Right);
-        }
-        (MouseButton::Left | MouseButton::Right, true) => {
-            crate::app::input::radar::centre_view_at_cursor(state);
-        }
-        (MouseButton::Left, false) => {
-            crate::app::input::radar::finish_order_press(state, MouseButton::Left);
-        }
-        (MouseButton::Right, false)
-            if right_click_orders
-                && state.match_state.input.minimap_press_button() == Some(MouseButton::Right) =>
-        {
-            if cancel_armed_pointer_mode(state) {
-                state.match_state.input.cancel_minimap_press();
-            } else {
-                crate::app::input::radar::finish_order_press(state, MouseButton::Right);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Handle cursor-move behavior while in-game.
-///
-/// While a minimap press is held the camera does NOT follow (gamemd ignores
-/// held minimap motion); the move is swallowed so it can't start a selection
-/// drag. Otherwise this updates the unit-selection drag rectangle.
-fn clamp_tactical_drag_endpoint(
+/// Clamp a live or released tactical drag endpoint to the tactical viewport.
+pub fn clamp_tactical_drag_endpoint(
     cursor_x: f32,
     cursor_y: f32,
     (left, top, width, height): (u32, u32, u32, u32),
@@ -1195,93 +1003,56 @@ fn clamp_tactical_drag_endpoint(
     )
 }
 
-pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
-    match modal_page(state) {
-        Some(ModalPage::NetworkFailure) => {
-            crate::app::match_runtime::network_failure::cursor_moved(state);
-            return;
-        }
-        Some(ModalPage::NetworkWait) => {
-            crate::app::input::connection::cursor_moved(state);
-            return;
-        }
-        Some(ModalPage::Keyboard) => {
-            crate::app::input::keyboard::cursor_moved(state);
-            return;
-        }
-        Some(ModalPage::ShellError | ModalPage::ShellMessageBox) | None => {}
-    }
-    // VERA: a part grabbed in the layout edit mode follows the cursor.
-    if crate::app::input::layout_edit::active(state) && !state.match_state.paused() {
-        crate::app::input::layout_edit::cursor_moved(state);
-        return;
-    }
-    // Paused in-game Options overlay: drive a live slider drag (visual/stored only —
-    // cadence applies on close, KD-8) and swallow the move so it can't begin a
-    // selection drag or camera pan behind the overlay.
-    if state.match_state.paused() {
-        match state.match_state.match_presentation.in_game_menu {
-            crate::ui::pause_menu::InGameMenuState::Page => {
-                crate::app::shell_wol::page::cursor_moved(state);
-            }
-            crate::ui::pause_menu::InGameMenuState::SavedGame(_) => {
-                crate::app::App::update_saved_game_browser(state, true);
-            }
-            menu => crate::app::input::dialog_page::in_game_pointer(state, menu, None),
-        }
-        return;
-    }
-    // Minimap: gamemd re-centers only on press edges and ignores held motion
-    // (decompile 0x006539D0: `param_1 & 0x22` early-out). While a minimap press
-    // is held we do NOT follow the cursor — but still swallow the move so it
-    // doesn't begin a unit selection-drag.
-    if state.match_state.input.minimap_press_active() {
-        return;
-    }
-    // Clamp drag position to the tactical viewport (exclude sidebar area).
-    if crate::app::input::campaign_input::is_locked(state) {
-        return;
-    }
-    let clamped_endpoint = clamp_tactical_drag_endpoint(
-        state.match_state.input.cursor_x,
-        state.match_state.input.cursor_y,
-        crate::app::input::camera::tactical_viewport_px(state),
-    );
+/// The factory a structure tab hotkey hands Manual_Place4FB840 with the
+/// tab's ready building `held`: its `ObjectClass::FindFactory(0, 0)`
+/// (`0x005F5C20`), or with Ares (0, 1), a powered one
+/// (Set{Structure,Defense}TabCommandClass_Execute_Power, Ares.dll
+/// `10025150`/`10025130`, hooks `0x00535DB6`/`0x00535E76`).
+pub fn ready_tab_factory(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    held: u64,
+) -> Option<u64> {
+    sim.object_find_factory(rules, held, false, rules.ares_form())
+}
 
-    // VERA formation line: the drag adds to the line, clamped to the
-    // battlefield like the band box's corner.
-    if state.match_state.input.formation_line.drawing() {
-        let world = crate::app::match_runtime::sim_tick::screen_point_to_world(
-            state,
-            clamped_endpoint.0,
-            clamped_endpoint.1,
-        );
-        state.match_state.input.formation_line.extend(world);
+/// Restrict a multi-silo superweapon view to the readiness of the clicked silo
+/// (`building_id`) so clicking a still-charging silo `#2` refuses cleanly via
+/// the native/Ares refusal path instead of firing ready silo `#1`.
+pub fn mask_view_for_silo(
+    view: &mut crate::sim::superweapon::SuperWeaponView,
+    building_id: Option<u64>,
+    ares: bool,
+) {
+    let Some(bid) = building_id else {
+        return;
+    };
+    if view.building_shots.len() < 2 {
         return;
     }
-
-    // Activation arms the rectangle and nothing else. The call gamemd makes at
-    // that moment is a cursor-shape setter, not an unselect — the selection is
-    // only replaced on the release, and only when the box caught something.
-    // The threshold is measured from the live mouse point. Once active, the
-    // rendered/stored endpoint is restricted to the tactical surface.
-    state.match_state.input.selection_state.update_drag(
-        state.match_state.input.cursor_x,
-        state.match_state.input.cursor_y,
-    );
-    if state.match_state.input.selection_state.is_band_box_active() {
-        state.match_state.input.selection_state.drag_current = Some(clamped_endpoint);
+    let shot_ready = view
+        .building_shots
+        .iter()
+        .find(|shot| shot.building_id == bid)
+        .is_some_and(|shot| shot.is_ready);
+    if !shot_ready {
+        view.is_ready = false;
+        view.can_fire = false;
+        if ares && view.ares_refusal.is_none() {
+            view.ares_refusal = Some(crate::sim::superweapon::AresCameoRefusal::NotReady);
+        }
     }
 }
 
 #[cfg(all(test, tests_app_input_d_z))]
 mod drag_tests {
     use super::clamp_tactical_drag_endpoint;
-    use crate::sim::selection::{SelectAction, SelectionState};
+    use crate::app::input::state::{BandBoxState, SelectAction};
 
     #[test]
     fn item82_captured_drag_live_and_release_endpoints_stop_at_tactical_rect() {
-        let endpoint = clamp_tactical_drag_endpoint(950.0, 650.0, (0, 0, 632, 568));
+        let tactical = (0, 0, 632, 568);
+        let endpoint = clamp_tactical_drag_endpoint(950.0, 650.0, tactical);
         assert_eq!(endpoint, (631.0, 567.0));
         // A battlefield a layout sets in from the frame's corner clamps to
         // its own rectangle.
@@ -1295,52 +1066,42 @@ mod drag_tests {
             (799.0, 599.0)
         );
 
-        let mut selection = SelectionState::new();
-        selection.begin_drag(100.0, 100.0);
-        selection.update_drag(950.0, 650.0);
-        selection.drag_current = Some(endpoint);
-        assert_eq!(selection.drag_rect(), Some((100.0, 100.0, 631.0, 567.0)));
+        let mut band_box = BandBoxState::new();
+        band_box.begin_drag(100.0, 100.0);
+        band_box.update_drag_clamped(950.0, 650.0, endpoint);
+        assert!(band_box.is_band_box_active());
+        assert_eq!(band_box.drag_rect(), Some((100.0, 100.0, 631.0, 567.0)));
         let SelectAction::BoxSelect(min_x, min_y, max_x, max_y) =
-            selection.end_drag(endpoint.0, endpoint.1)
+            band_box.end_drag(endpoint.0, endpoint.1)
         else {
             panic!("active drag must end as a box selection");
         };
         assert_eq!((min_x, min_y, max_x, max_y), (100.0, 100.0, 631.0, 567.0));
-    }
-}
 
-#[path = "selection_navigation.rs"]
-pub(crate) mod selection_navigation;
-
-#[cfg(all(test, tests_app_input_d_z))]
-mod wheel_tests {
-    use super::{WheelAction, wheel_action, wheel_notch};
-
-    /// One notch is one row, whichever way it turns and however large the OS
-    /// reports the delta. gamemd tests only the sign of the wheel delta and then
-    /// executes a command that moves the strip by exactly one.
-    #[test]
-    fn magnitude_never_scales_the_step() {
-        for up in [0.5_f32, 1.0, 3.0, 120.0] {
-            assert_eq!(wheel_action(up), WheelAction::SidebarUp, "delta {up}");
-        }
-        for down in [-0.5_f32, -1.0, -3.0, -120.0] {
-            assert_eq!(wheel_action(down), WheelAction::SidebarDown, "delta {down}");
-        }
-    }
-
-    /// The native sign test maps zero to up; the Winit adapter filters
-    /// zero-motion events before that mapping.
-    #[test]
-    fn native_sign_test_maps_zero_to_up() {
-        assert_eq!(wheel_action(0.0), WheelAction::SidebarUp);
-    }
-
-    #[test]
-    fn zero_motion_events_issue_no_command() {
-        assert_eq!(wheel_notch(0.0), None);
-        assert_eq!(wheel_notch(-0.0), None);
-        assert_eq!(wheel_notch(-1.0), Some(WheelAction::SidebarDown));
+        // Pressing near the sidebar and dragging past the activation threshold
+        // into the sidebar must activate using the live pointer while keeping
+        // the displayed and released drag rectangle clamped inside the tactical
+        // viewport.
+        let mut edge_box = BandBoxState::new();
+        edge_box.begin_drag(630.0, 100.0);
+        let clamped_edge = clamp_tactical_drag_endpoint(660.0, 100.0, tactical);
+        assert_eq!(clamped_edge, (631.0, 100.0));
+        edge_box.update_drag_clamped(660.0, 100.0, clamped_edge);
+        assert!(
+            edge_box.is_band_box_active(),
+            "live pointer past sidebar edge must cross the band-box threshold"
+        );
+        assert_eq!(
+            edge_box.drag_rect(),
+            Some((630.0, 100.0, 631.0, 100.0)),
+            "displayed drag rectangle must stay clamped inside the tactical rect"
+        );
+        let SelectAction::BoxSelect(min_x, min_y, max_x, max_y) =
+            edge_box.end_drag(clamped_edge.0, clamped_edge.1)
+        else {
+            panic!("active near-sidebar drag must end as a clamped box selection");
+        };
+        assert_eq!((min_x, min_y, max_x, max_y), (630.0, 100.0, 631.0, 100.0));
     }
 }
 
@@ -1348,10 +1109,13 @@ mod wheel_tests {
 mod item83_selection_order_tests;
 
 #[cfg(all(test, tests_app_input_d_z))]
+mod selection_trigger_tests;
+
+#[cfg(all(test, tests_app_input_d_z))]
 mod deploy_key_tests;
 
 #[cfg(all(test, tests_app_input_d_z))]
-mod control_group_tests;
+mod stand_order_tests;
 
 #[cfg(all(test, tests_app_input_d_z))]
 mod stop_command_tests {
@@ -1499,6 +1263,73 @@ mod context_click_route_tests {
             ),
             ClickActionRoute::Selection
         );
+    }
+
+    #[test]
+    fn mask_view_for_silo_refuses_charging_silo_while_another_is_ready() {
+        use crate::sim::superweapon::{
+            AresCameoRefusal, SuperWeaponBuildingShot, SuperWeaponDisplay, SuperWeaponStatus,
+            SuperWeaponView,
+        };
+        let base = SuperWeaponView {
+            type_id: crate::sim::intern::InternedId::default(),
+            use_ai_targeting: false,
+            display_name: "Nuclear Strike".to_owned(),
+            progress: 1.0,
+            display: SuperWeaponDisplay {
+                stage: 54,
+                draw_progress: false,
+                status: Some(SuperWeaponStatus::Ready),
+            },
+            is_ready: true,
+            is_online: true,
+            should_flash_tab: true,
+            can_fire: true,
+            can_afford: true,
+            constraints_blocked: false,
+            ares_refusal: None,
+            ready_shots: 1,
+            building_shots: vec![
+                SuperWeaponBuildingShot {
+                    building_id: 101,
+                    progress: 1.0,
+                    display: SuperWeaponDisplay {
+                        stage: 54,
+                        draw_progress: false,
+                        status: Some(SuperWeaponStatus::Ready),
+                    },
+                    is_ready: true,
+                    frames_left: 0,
+                },
+                SuperWeaponBuildingShot {
+                    building_id: 102,
+                    progress: 0.4,
+                    display: SuperWeaponDisplay {
+                        stage: 22,
+                        draw_progress: true,
+                        status: None,
+                    },
+                    is_ready: false,
+                    frames_left: 5400,
+                },
+            ],
+            ares_show_cameo: true,
+            phobos_tab_index: 1,
+        };
+
+        // Clicking ready silo #1 (101) keeps `can_fire == true`.
+        let mut ready_silo = base.clone();
+        mask_view_for_silo(&mut ready_silo, Some(101), true);
+        assert!(ready_silo.can_fire);
+        assert!(ready_silo.is_ready);
+        assert_eq!(ready_silo.ares_refusal, None);
+
+        // Clicking charging silo #2 (102) refuses instead of firing silo #1.
+        let mut charging_silo = base;
+        mask_view_for_silo(&mut charging_silo, Some(102), true);
+        assert!(!charging_silo.can_fire);
+        assert!(!charging_silo.is_ready);
+        assert_eq!(charging_silo.ares_refusal, Some(AresCameoRefusal::NotReady));
     }
 }
 

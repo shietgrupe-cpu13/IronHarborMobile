@@ -21,13 +21,26 @@ use crate::rules::house_colors::HouseColorIndex;
 use crate::rules::particle_type::ParticleBehavesLike;
 use crate::util::lepton::absolute_leptons_to_screen;
 
-use super::helpers::{TacticalAdmission, compute_sprite_depth_params_lifted, projection_admitted};
+use super::helpers::{LocalTacticalView, compute_sprite_depth_params_lifted};
 use super::overlays::DisplayEffectInputs;
+
+/// Per-frame particle presentation build counters (derived timing/counts only).
+#[cfg(any(test, feature = "perf"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ParticleBuildStats {
+    pub build_time: crate::util::time::Duration,
+    pub particles_drawn: usize,
+    pub translucent_particles_drawn: usize,
+}
+
+#[cfg(not(any(test, feature = "perf")))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ParticleBuildStats;
 
 /// Read-only projection of the actual piece submitted by this builder. It is
 /// collected only under the existing map diagnostic presentation policy.
 #[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct ParticleDrawObservation {
+pub struct ParticleDrawObservation {
     system_id: u64,
     particle_id: u64,
     particle_native_id: i32,
@@ -67,7 +80,7 @@ fn particle_draw_flags(detail_level: u32, translucency: u8) -> u32 {
 /// Frame-local geometry shared by concrete Particle and System body builders.
 /// No retained simulation state or alternate projection authority lives here.
 pub(super) struct ParticleDrawContext {
-    admission: TacticalAdmission,
+    admission: LocalTacticalView,
     /// The surface-line owners' camera, the battlefield corner's.
     line_camera: [i32; 2],
     axis: crate::render::batch::DepthAxis,
@@ -123,7 +136,7 @@ pub(super) fn build_particle_system_instance(
     };
     let coord = system.coords();
     let point = absolute_leptons_to_screen(coord.x, coord.y, coord.z);
-    if system.in_limbo() || !projection_admitted([point.0, point.1], context.admission) {
+    if system.in_limbo() || !context.admission.contains_world_point([point.0, point.1]) {
         return;
     }
     let kind = input.rules.particle_system_type(system.type_id());
@@ -154,7 +167,7 @@ pub(super) fn build_spotlight_instance(
     };
     let p = light.coord;
     let point = absolute_leptons_to_screen(p[0], p[1], p[2]);
-    if !projection_admitted([point.0, point.1], context.admission) {
+    if !context.admission.contains_world_point([point.0, point.1]) {
         return;
     }
     let glow = crate::app::presentation::combat_lights::CombatLight {
@@ -202,6 +215,7 @@ pub(super) fn build_particle_instance(
     objects: &mut PlannedObjects,
     order: &NativeDisplayOrder,
     observations: &mut Option<Vec<ParticleDrawObservation>>,
+    stats: Option<&mut ParticleBuildStats>,
 ) {
     let Some(mut parent) = order.object_draw(particle.stable_id(), SpriteEncoding::Plain) else {
         return;
@@ -211,7 +225,7 @@ pub(super) fn build_particle_instance(
     let axis = context.axis;
     let coord = particle.coords();
     let point = absolute_leptons_to_screen(coord.x, coord.y, coord.z);
-    if !projection_admitted([point.0, point.1], context.admission) {
+    if !context.admission.contains_world_point([point.0, point.1]) {
         return;
     }
     let kind = rules.particle_type(particle.type_id());
@@ -267,6 +281,12 @@ pub(super) fn build_particle_instance(
                 )
                 .expect("produced point-particle state has finite native arithmetic")
             {
+                #[cfg(any(test, feature = "perf"))]
+                if let Some(stats) = stats {
+                    stats.particles_drawn += 1;
+                }
+                #[cfg(not(any(test, feature = "perf")))]
+                let _ = stats;
                 objects.object(parent, []).body_draw =
                     Some(ObjectBodyDraw::Surface(SurfaceDraw::Point(point)));
             }
@@ -287,7 +307,11 @@ pub(super) fn build_particle_instance(
     else {
         return;
     };
-    if let (Some(rows), Some(system)) = (observations.as_mut(), system) {
+    // The map observation lists the simulation's systems, so it observes
+    // no presentation particle's draw (`ParticleSystemStore::presented_systems`).
+    if let (Some(rows), Some(system)) = (observations.as_mut(), system)
+        && !crate::sim::particles::is_presented_particle_id(system.stable_id())
+    {
         rows.push(ParticleDrawObservation {
             system_id: system.stable_id(),
             particle_id: parent.id,
@@ -312,6 +336,15 @@ pub(super) fn build_particle_instance(
             },
         });
     }
+    #[cfg(any(test, feature = "perf"))]
+    if let Some(stats) = stats {
+        stats.particles_drawn += 1;
+        if flags & 6 != 0 {
+            stats.translucent_particles_drawn += 1;
+        }
+    }
+    #[cfg(not(any(test, feature = "perf")))]
+    let _ = stats;
     objects.object(parent, [piece]);
 }
 
@@ -393,6 +426,8 @@ pub(super) fn build_ares_particle_draws(
     input: &DisplayEffectInputs<'_>,
     context: &ParticleDrawContext,
     objects: &mut PlannedObjects,
+    mut stats: Option<&mut ParticleBuildStats>,
+    effect_sight: Option<super::MatchEffectSight<'_>>,
 ) {
     use crate::render::tactical_compat::{
         PreparedSparkPoint, adjust_for_z, project_spark_point, z_candidate,
@@ -405,8 +440,15 @@ pub(super) fn build_ares_particle_draws(
         return;
     }
     let sim = input.sim;
-    let systems = sim.particle_systems();
-    if systems.is_empty() || input.detail_level == 0 {
+    let store = sim.particle_systems();
+    // A presentation system's records draw as a shared one's do, after them
+    // (`ParticleSystemStore::presented_systems`).
+    let mut systems = store
+        .iter()
+        .map(|(_, system)| system)
+        .chain(store.presented_systems().map(|(_, system)| system))
+        .peekable();
+    if systems.peek().is_none() || input.detail_level == 0 {
         return;
     }
     let enabled = {
@@ -421,7 +463,7 @@ pub(super) fn build_ares_particle_draws(
     // ignoreShroud unless FogOfWar (SpecialFlags 0x1000) is on.
     let fog_viewer = input
         .local_owner
-        .filter(|_| sim.session().game_options().fog_of_war);
+        .filter(|_| super::helpers::effective_fog_of_war(sim, input.local_owner));
     let cells = sim
         .resolved_terrain()
         .map(crate::map::resolved_terrain::NativeCellQuery::isolated);
@@ -437,9 +479,16 @@ pub(super) fn build_ares_particle_draws(
         sequence += 1;
         parent
     };
-    for (_, system) in systems.iter() {
+    for system in systems {
         let Some(ext) = system.ares() else {
             continue;
+        };
+        // These draws use synthetic ids, so the ordinary particle lookup
+        // cannot recover their owner and location later in the draw plan.
+        let hidden = |x, y| {
+            effect_sight.is_some_and(|sight| {
+                !sight.shows_particle(input.frame, system.owner_entity(), x, y)
+            })
         };
         let held = input.rules.particle_type(ext.held_type());
         for record in ext.particles() {
@@ -449,7 +498,7 @@ pub(super) fn build_ares_particle_draws(
             let Ok(screen) = project_spark_point(coord, viewport) else {
                 continue;
             };
-            if !viewport.clip.contains(screen) {
+            if !viewport.clip.contains(screen) || hidden(coord.x, coord.y) {
                 continue;
             }
             if let (Some(viewer), Some(cells)) = (fog_viewer, cells.as_ref())
@@ -482,6 +531,12 @@ pub(super) fn build_ares_particle_draws(
                 ),
                 rgb: rgb.map(i32::from),
             };
+            #[cfg(any(test, feature = "perf"))]
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.particles_drawn += 1;
+            }
+            #[cfg(not(any(test, feature = "perf")))]
+            let _ = &mut stats;
             objects
                 .object(next_parent(BlitPolicy::z_read(SpriteEncoding::Plain)), [])
                 .body_draw = Some(ObjectBodyDraw::Surface(SurfaceDraw::Point(point)));
@@ -496,7 +551,9 @@ pub(super) fn build_ares_particle_draws(
             };
             let coord = smoke.location();
             let point = absolute_leptons_to_screen(coord.x, coord.y, coord.z);
-            if !projection_admitted([point.0, point.1], context.admission) {
+            if !context.admission.contains_world_point([point.0, point.1])
+                || hidden(coord.x, coord.y)
+            {
                 continue;
             }
             // 100266CE..100266F7: 25, 50 and (unsigned) 75 or more select
@@ -519,6 +576,13 @@ pub(super) fn build_ares_particle_draws(
                 &mut parent,
                 context.axis,
             ) {
+                #[cfg(any(test, feature = "perf"))]
+                if let Some(stats) = stats.as_deref_mut() {
+                    stats.particles_drawn += 1;
+                    if selector != 0 {
+                        stats.translucent_particles_drawn += 1;
+                    }
+                }
                 objects.object(parent, [piece]);
             }
         }
@@ -592,6 +656,7 @@ mod tests {
                 crate::app::presentation::render::draw_plan_lowering::PlannedObjects::default();
             build_display_effect_instances(
                 &DisplayEffectInputs {
+                    unit_motion: None,
                     sim: &sim,
                     frame: &frame,
                     rules,

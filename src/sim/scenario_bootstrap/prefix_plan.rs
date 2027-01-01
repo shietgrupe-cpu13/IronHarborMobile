@@ -25,9 +25,14 @@ use crate::sim::campaign_carry_over::StageCarryOver;
 use crate::sim::control_authority::ControlGrant;
 use crate::sim::control_authority::ControlGrantLevel;
 use crate::sim::house_state::HouseDifficulty;
+use crate::sim::houses::Houses;
+use crate::sim::intern::StringInterner;
 use crate::sim::rng::{SimRng, SimRngLogicalState};
 use crate::sim::scenario_session::ScenarioGameMode;
-use crate::sim::world::Simulation;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::world::install_control_grants;
+use crate::sim::world::install_session_admission;
+use crate::sim::world::install_watcher;
 use crate::skirmish_launch::{PreFillHouseRoster, SkirmishLaunchSession};
 use std::collections::HashMap;
 
@@ -108,8 +113,6 @@ pub enum FreshScenarioPrefixError {
     AuthoredCampaign(#[source] anyhow::Error),
     #[error("campaign House construction requires an authored [Houses] roster")]
     MissingCampaignHouseRoster,
-    #[error("campaign [Houses] repeats the name '{0}'")]
-    DuplicateCampaignHouse(String),
     #[error("campaign House construction requires a registered entry0 Country")]
     MissingCampaignCountryRegistry,
     #[error("campaign House {house} requires unsupported Country constructor {country}")]
@@ -121,12 +124,16 @@ pub enum FreshScenarioPrefixError {
 }
 
 /// Deterministic startup facts for the authored House construction path.
-/// Source indices are the order of the roles in the manifest.
+/// Each source has a role, or all sources control the map's player House.
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthoredCampaignStart {
     pub(crate) rule_policy: RulePolicy,
     pub(crate) roles: Vec<CampaignRole>,
+    /// Actual players sharing [Basic] Player. Older role-free replays have
+    /// one source. A stage's maximum may exceed the number who joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_players: Option<u8>,
     pub(crate) grants: Vec<CampaignGrant>,
     pub(crate) difficulty: i32,
     pub(crate) mission_counter: i32,
@@ -148,19 +155,51 @@ impl AuthoredCampaignStart {
         difficulty: i32,
         carry_over: StageCarryOver,
     ) -> anyhow::Result<Self> {
+        Self::for_players(
+            stage,
+            stage_index,
+            difficulty,
+            carry_over,
+            stage.roles.len().max(1),
+        )
+    }
+
+    /// A room supplies its admitted roster size after assigning any named roles.
+    pub fn for_players(
+        stage: &CampaignStage,
+        stage_index: usize,
+        difficulty: i32,
+        carry_over: StageCarryOver,
+        players: usize,
+    ) -> anyhow::Result<Self> {
         let mission_counter = i32::try_from(stage_index)?
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("campaign stage index is too large"))?;
+        let shared_players = if stage.roles.is_empty() && players > 1 {
+            Some(u8::try_from(players)?)
+        } else {
+            None
+        };
         let start = Self {
             rule_policy: stage.rule_policy,
             roles: stage.roles.clone(),
+            shared_players,
             grants: stage.grants.clone(),
             difficulty,
             mission_counter,
             carry_over,
         };
         start.validate()?;
+        anyhow::ensure!(
+            start.player_count() == players,
+            "campaign player count does not match the roster"
+        );
         Ok(start)
+    }
+
+    pub fn player_count(&self) -> usize {
+        self.shared_players
+            .map_or_else(|| self.roles.len().max(1), usize::from)
     }
 
     pub const fn difficulty(&self) -> i32 {
@@ -199,6 +238,12 @@ impl AuthoredCampaignStart {
             self.roles.len() <= usize::from(MAX_CAMPAIGN_PLAYERS),
             "too many campaign roles"
         );
+        if let Some(count) = self.shared_players {
+            anyhow::ensure!(
+                self.roles.is_empty() && (2..=MAX_CAMPAIGN_PLAYERS).contains(&count),
+                "invalid shared campaign player count"
+            );
+        }
         let mut roles = std::collections::BTreeMap::new();
         for role in &self.roles {
             anyhow::ensure!(
@@ -206,8 +251,8 @@ impl AuthoredCampaignStart {
                     && !role.house.is_empty()
                     && roles
                         .insert(role.name.to_ascii_lowercase(), &role.house)
-                        .is_none(),
-                "invalid or duplicate campaign role '{}'",
+                        .is_none_or(|house| house.eq_ignore_ascii_case(&role.house)),
+                "invalid or conflicting campaign role '{}'",
                 role.name
             );
         }
@@ -234,7 +279,8 @@ impl AuthoredCampaignStart {
         Ok(())
     }
 
-    /// Resolve the map's retained House name for every authored source.
+    /// The owner key of every authored source's House
+    /// ([`HouseRoster::house_keys`]).
     pub fn primary_house_names(
         &self,
         roster: &HouseRoster,
@@ -244,14 +290,20 @@ impl AuthoredCampaignStart {
             .into_iter()
             .map(|index| {
                 roster
-                    .houses
-                    .get(usize::from(index))
-                    .map(|house| house.name.clone())
+                    .house_key(usize::from(index))
+                    .map(std::borrow::Cow::into_owned)
                     .ok_or_else(|| anyhow::anyhow!("campaign source has no starting House"))
             })
             .collect()
     }
 
+    /// Campaign manifest House references are authored VERA IDs compared
+    /// without ASCII case (`docs/en/campaign-manifest.md`; roster matching is
+    /// this function, validation is `CampaignStage::validate_house_names`,
+    /// and `read_grant` rejects a grant target matching the primary House
+    /// case-insensitively), unlike the map's byte-exact native
+    /// `HouseClass::FindIndexByName @ 0x0050C170`. Equal folded entries
+    /// resolve to the first roster position.
     fn authored_house_index(roster: &HouseRoster, name: &str) -> anyhow::Result<u8> {
         roster
             .houses
@@ -274,7 +326,7 @@ impl AuthoredCampaignStart {
                 &requested,
             )
             .unwrap_or(0);
-            return Ok(vec![u8::try_from(fallback)?]);
+            return Ok(vec![u8::try_from(fallback)?; self.player_count()]);
         }
         self.roles
             .iter()
@@ -288,25 +340,25 @@ impl AuthoredCampaignStart {
         ini: &crate::rules::ini_parser::IniFile,
     ) -> anyhow::Result<(Vec<u8>, Vec<ControlGrant>)> {
         let sources = self.primary_houses(roster, ini)?;
-        let grants = self
-            .grants
-            .iter()
-            .map(|grant| {
-                let source = self
-                    .roles
-                    .iter()
-                    .position(|role| role.name.eq_ignore_ascii_case(&grant.role))
-                    .ok_or_else(|| anyhow::anyhow!("unknown campaign role '{}'", grant.role))?;
-                Ok(ControlGrant {
+        let mut grants = Vec::new();
+        for grant in &self.grants {
+            let house = Self::authored_house_index(roster, &grant.house)?;
+            // Grants follow the assigned role, even when two distinct roles
+            // happen to control the same primary House.
+            for (source, role) in self.roles.iter().enumerate() {
+                if !role.name.eq_ignore_ascii_case(&grant.role) {
+                    continue;
+                }
+                grants.push(ControlGrant {
                     source: i8::try_from(source)?,
-                    house: Self::authored_house_index(roster, &grant.house)?,
+                    house,
                     level: match grant.scope {
                         ManifestControlScope::FullControl => ControlGrantLevel::FullControl,
                         ManifestControlScope::UnitsOnly => ControlGrantLevel::UnitsOnly,
                     },
-                })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+                });
+            }
+        }
         Ok((sources, grants))
     }
 }
@@ -314,7 +366,8 @@ impl AuthoredCampaignStart {
 impl AuthoredCampaignLaunch<'_> {
     pub(super) fn admit_sources(
         self,
-        sim: &mut Simulation,
+        session: &mut ScenarioSession,
+        mapgen_rng: &mut SimRng,
         roster: &HouseRoster,
         ini: &crate::rules::ini_parser::IniFile,
     ) -> anyhow::Result<(usize, Vec<ControlGrant>)> {
@@ -331,35 +384,36 @@ impl AuthoredCampaignLaunch<'_> {
             .get(view_source)
             .copied()
             .ok_or_else(|| anyhow::anyhow!("unknown local campaign source {view_source}"))?;
-        sim.install_session_admission(self.mode, None, self.start.rule_policy);
-        sim.session
-            .install_shared_house_sources(sources, self.local_source);
+        install_session_admission(session, mapgen_rng, self.mode, None, self.start.rule_policy);
+        session.install_shared_house_sources(sources, self.local_source);
         if self.local_source.is_none() {
-            sim.install_watcher();
+            install_watcher(session);
         }
         Ok((usize::from(view_house), grants))
     }
 }
 
 pub(super) fn finish_campaign_roster(
-    sim: &mut Simulation,
+    interner: &StringInterner,
+    session: &mut ScenarioSession,
+    houses: &mut Houses,
     view_house: usize,
     grants: Vec<ControlGrant>,
 ) -> anyhow::Result<()> {
-    for house in sim.houses.in_order() {
+    for house in houses.in_order() {
         anyhow::ensure!(
             !house.is_human() || !house.multiplay_passive(),
             "campaign role binds passive House '{}'",
-            sim.interner.resolve(house.name())
+            houses.display_name(house.name(), interner)
         );
     }
-    let view_house = sim.houses.order().get(view_house).copied();
+    let view_house = houses.order().get(view_house).copied();
     anyhow::ensure!(
         view_house.is_some(),
         "campaign view House was not constructed"
     );
-    sim.session.install_current_house(view_house);
-    sim.install_control_grants(grants)?;
+    session.install_current_house(view_house);
+    install_control_grants(session, &*houses, grants)?;
     Ok(())
 }
 
@@ -389,6 +443,8 @@ pub(crate) struct ScenarioPrefixRngCheckpoints {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PreFillScenarioPrefixPlanError {
+    #[error("invalid match cheat approval: {0}")]
+    InvalidMatchCheat(&'static str),
     #[error(
         "pre-Fill Scenario prefix expected RNG fingerprint {expected:#018x}, got {actual:#018x}"
     )]
@@ -590,12 +646,29 @@ pub fn prepare_stock_offline_scenario_prefix_plan(
     let scenario_rng_before = scenario_rng.logical_state();
     let scenario_rng_before_fingerprint = scenario_rng.state();
 
+    // VERA shared control: Cooperative's callback seats its AI after the
+    // map's human start spots. Gather counts every playing person there, so
+    // partners who share a House leave the other spot free and the AI's
+    // starts still last; with no share this is the roster's count.
+    let gather_count = if !descriptor.quick_coop_starts
+        && family == StockOfflineStartCallbackFamily::Cooperative
+    {
+        let people = session
+            .humans
+            .iter()
+            .filter(|human| !human.is_observer())
+            .count();
+        roster_start_count + people.saturating_sub(roster.nonobserver_human_count())
+    } else {
+        roster_start_count
+    };
+
     let first_house_timers = advance_pre_fill_house_constructor_pass(&roster, &mut scenario_rng);
     #[cfg(any(test, feature = "test-support"))]
     let after_first_house_pass = scenario_rng.logical_state();
     let first_gathered_starts = native_gather_pre_fill_start_positions(
         start_waypoints,
-        roster_start_count,
+        gather_count,
         map_data,
         &mut scenario_rng,
     )?;
@@ -605,7 +678,7 @@ pub fn prepare_stock_offline_scenario_prefix_plan(
 
     let final_gathered_starts = native_gather_pre_fill_start_positions(
         start_waypoints,
-        roster_start_count,
+        gather_count,
         map_data,
         &mut scenario_rng,
     )?;

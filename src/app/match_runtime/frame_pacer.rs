@@ -4,13 +4,14 @@
 //! whether one outer event-loop iteration may admit a gameplay frame, while the
 //! scenario elapsed clock supplies the score screen's match duration.
 
-use crate::net::live_commands::{SUSTAIN_PERCENT, SequencedTiming};
+use super::redraw_gate::PICTURE_INTERVAL;
+use crate::net::live_commands::{NetworkRecoveryStatus, SUSTAIN_PERCENT, SequencedTiming};
 use crate::util::time::{Duration, Instant};
 
 const FRAME_BUCKET_SHIFT: u32 = 4;
 const FRAME_BUCKET_MS: u64 = 1 << FRAME_BUCKET_SHIFT;
 /// One pacer bucket as a span of time.
-pub(crate) const FRAME_BUCKET: std::time::Duration =
+pub const FRAME_BUCKET: std::time::Duration =
     std::time::Duration::from_millis(FRAME_BUCKET_MS);
 /// Wake interval of a match service pass that draws nothing (a hidden
 /// window, or a visible one whose picture still stands or whose next draw
@@ -19,11 +20,20 @@ pub(crate) const FRAME_BUCKET: std::time::Duration =
 /// a frame the local timer has due ([`LocalFramePacer::until_next_frame`]):
 /// on this interval alone a one-bucket frame came out every 11, 11 and
 /// 22 ms, the interval plus a pass, instead of every 16.
-pub(crate) const SERVICE_WAKE: std::time::Duration =
+pub const SERVICE_WAKE: std::time::Duration =
     std::time::Duration::from_millis(FRAME_BUCKET_MS / 2);
 /// A refresh gap the pacer forgives, so a pass at 60 Hz still finds a
 /// one-bucket (GameSpeed 1, 60 FPS) frame on time.
 const CADENCE_SLACK_BUCKETS: u32 = 2;
+/// Simulation slice a catching-up watcher spends per presented picture:
+/// long enough to spend most CPU time simulating instead of rendering, short
+/// enough that Escape, Tab, and window events respond promptly. On browser
+/// WebAssembly, keep the slice well below the 100 ms watch pull retry window so
+/// WebSocket replies reach Rust before retries fire.
+#[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+const WATCHER_CATCH_UP_SLICE: Duration = Duration::from_millis(40);
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+const WATCHER_CATCH_UP_SLICE: Duration = Duration::from_millis(120);
 /// The shortest time an online continuation may leave the picture standing
 /// (`defer_online_render`).
 const MIN_RENDER_STANDING: Duration = Duration::from_millis(50);
@@ -59,13 +69,13 @@ const WALL_CLOCK_PERIOD_MS: u32 = 1;
 /// learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timegettime
 /// learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timebeginperiod
 /// Other platforms' clocks need no request, so there this holds nothing.
-pub(crate) struct WallClockPeriod {
+pub struct WallClockPeriod {
     #[cfg(windows)]
     held: bool,
 }
 
 impl WallClockPeriod {
-    pub(crate) fn hold() -> Self {
+    pub fn hold() -> Self {
         Self {
             #[cfg(windows)]
             held: {
@@ -101,7 +111,7 @@ impl Drop for WallClockPeriod {
 /// Darwin RAW includes sleep (Apple Libc/gen/clock_gettime.c); Linux BOOTTIME
 /// includes suspend (docs.kernel.org/core-api/timekeeping.html). Exact historic
 /// Windows suspend behavior is not established by the same-boot restart proof.
-pub(crate) fn wall_clock_ms() -> u64 {
+pub fn wall_clock_ms() -> u64 {
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
     {
         static START: std::sync::OnceLock<crate::util::time::Instant> = std::sync::OnceLock::new();
@@ -141,8 +151,11 @@ pub(crate) fn wall_clock_ms() -> u64 {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct LocalFramePacer {
+pub struct LocalFramePacer {
     last_frame_start_ms: Option<u32>,
+    /// Draw interval of the last committed binary frame. A new tick can be
+    /// admitted on the worker while this frame is still on the screen.
+    motion_frame: Option<(u32, MotionInterval)>,
     last_presented: Option<crate::util::time::Instant>,
     /// Recent battlefield draw time, from the draw's start to its present,
     /// smoothed over a few draws.
@@ -150,6 +163,11 @@ pub(crate) struct LocalFramePacer {
     /// The same without the draw's wait for a free picture: what a draw
     /// costs this thread.
     draw_work: Option<Duration>,
+    /// The refresh rate of the screen the window is on, in millihertz, and
+    /// when it was asked for ([`Self::follow_screen`]).
+    screen: Option<(Instant, Option<u32>)>,
+    /// Whether draws wait for that screen.
+    vsync: bool,
     frames_since_present: u32,
     render_deferred: bool,
     total_render_deferrals: u64,
@@ -164,6 +182,9 @@ pub(crate) struct LocalFramePacer {
     /// has a catching-up watcher's budget. `None` outside the loop and when
     /// the service may not catch up.
     service_pass: Option<(Instant, usize, bool)>,
+    /// Whether any pass in the active watcher service slice deferred its
+    /// presentation/camera tail so `finish_watcher_catch_up_burst` is owed.
+    watcher_tail_deferred: bool,
     /// The last frame's tick time: one ticked inline, and one ticked on the
     /// simulation thread, whose time includes the copies its published frame
     /// forces.
@@ -172,21 +193,45 @@ pub(crate) struct LocalFramePacer {
     counts: LoopCounts,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MotionInterval {
+    start: Instant,
+    duration: Duration,
+}
+
+impl MotionInterval {
+    /// The confirmed pair reaches the latest pose at its scheduled deadline,
+    /// and stays there if the next tick is late.
+    pub fn fraction(self, now: Instant) -> f32 {
+        (now.saturating_duration_since(self.start).as_secs_f64() / self.duration.as_secs_f64())
+            .min(1.) as f32
+    }
+
+    /// Allow a refresh of work headroom at short intervals. A longer
+    /// span can still fit two draws and a full draw's worth of service
+    /// time. Never schedule another picture on the VSync slack alone.
+    pub fn repeat_fits(self, picture: Duration, work: Duration) -> bool {
+        !picture.is_zero()
+            && self.duration - self.duration / 16 > picture
+            && work <= (picture / 2).max(self.duration / 3)
+    }
+}
+
 /// Running counts the performance panel reads once a second: the frames
 /// ticked on the main thread and on the simulation thread
 /// ([`LocalFramePacer::record_frame_cost`]), and the event loop's turns
 /// ([`LocalFramePacer::count_loop_turn`]). A loop that never rests shows in
 /// the turns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LoopCounts {
-    pub(crate) inline_frames: u64,
-    pub(crate) lent_frames: u64,
-    pub(crate) turns: u64,
+pub struct LoopCounts {
+    pub inline_frames: u64,
+    pub lent_frames: u64,
+    pub turns: u64,
 }
 
 impl LoopCounts {
     /// The counts since `before`, or `None` when they started over.
-    pub(crate) fn since(self, before: Self) -> Option<Self> {
+    pub fn since(self, before: Self) -> Option<Self> {
         Some(Self {
             inline_frames: self.inline_frames.checked_sub(before.inline_frames)?,
             lent_frames: self.lent_frames.checked_sub(before.lent_frames)?,
@@ -199,33 +244,74 @@ impl LoopCounts {
 const MAX_DEBUG_SPEED: u8 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OnlineFrameDecision {
+pub enum OnlineFrameDecision {
     WaitingForCanonical,
     HoldUntil(Instant),
     Run,
     CatchUp,
 }
 impl OnlineFrameDecision {
-    pub(crate) fn admits(self) -> bool {
+    pub fn admits(self) -> bool {
         matches!(self, Self::Run | Self::CatchUp)
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct OnlinePacingStatus {
-    pub(crate) reserve_micros: u32,
-    pub(crate) underruns: u64,
+pub struct OnlinePacingStatus {
+    pub reserve_micros: u32,
+    pub underruns: u64,
     /// How late the waited-for frames arrived after their deadlines, summed
     /// and at most. A wait that ends in a recovery is counted, not timed.
-    pub(crate) underrun_wait_micros: u64,
-    pub(crate) max_underrun_wait_micros: u64,
-    pub(crate) catching_up: bool,
+    pub underrun_wait_micros: u64,
+    pub max_underrun_wait_micros: u64,
+    /// Non-overlapping observed stalls from the first blocked decision until receipt.
+    pub blocked_micros: u64,
+    /// The next frame is overdue and has not arrived.
+    pub frame_late: bool,
+    pub catching_up: bool,
 }
+
+/// The pacer uses the most recent receipt. Diagnostics also need the
+/// earlier instant at which the particular frame it waited for arrived.
+#[derive(Clone, Copy, Debug)]
+pub struct OnlinePacingInputs {
+    pub timing: SequencedTiming,
+    pub recovery: Option<NetworkRecoveryStatus>,
+    pub frame_received_at: Option<Instant>,
+}
+
+/// Window over which the minimum non-negative arrival offset must stay
+/// elevated before `OnlinePacer` advances `origin_at` to track clock drift or
+/// a standing route latency increase. Long enough that transient jitter bursts
+/// and single-turn repairs include on-time receipts (keeping the floor at
+/// zero), while bounding even ±100 ppm clock skew to well under a millisecond.
+const ORIGIN_DRIFT_WINDOW: Duration = Duration::from_secs(4);
+/// Maximum normal forward origin advance rate when peak lateness fits inside
+/// `max_reserve()` (250 ppm = 1 ms per 4 s, well above typical quartz clock
+/// skew without absorbing temporary 4-10 s congestion bursts).
+const ORIGIN_DRIFT_MAX_PPM: u64 = 250;
+/// Minimum number of fresh steady-state receipts in one `ORIGIN_DRIFT_WINDOW`
+/// before advancing `origin_at` (regardless of cadence), so post-stall bursts
+/// and sparse watcher pull-phase jitter cannot wobble `origin_at`.
+const ORIGIN_DRIFT_MIN_RECEIPTS: u32 = 30;
+
+/// Minimum inter-receipt excess gap that resets the steady-state floor window,
+/// so a multi-second packet stall mid-window cannot combine with surrounding
+/// receipts to advance `origin_at`.
+const ORIGIN_DRIFT_STALL_RESET: Duration = Duration::from_secs(1);
+/// Maximum turn span eligible for forward `origin_at` floor tracking.
+/// Relay-pushed player turns span 67-125 ms across 10-90 Hz, whereas
+/// pull-based watcher turns span >= 200 ms (undelayed) or >= 1,200 ms
+/// (delayed) and carry ~100 ms of pull-phase jitter that should not advance
+/// `origin_at`.
+const ORIGIN_DRIFT_MAX_TURN_SPAN: Duration = Duration::from_millis(150);
 
 /// A local playout schedule, never another simulation or relay timeline.
 /// Receipt frames are immutable network facts; `next_frame` always comes
-/// from Simulation. Late jitter changes only the bounded reserve; an early
-/// receipt moves the origin, so no hold exceeds that reserve.
+/// from Simulation. Transient late jitter changes only the bounded reserve;
+/// an early receipt moves the origin immediately, and a sustained positive
+/// arrival floor advances the origin so clock skew or route shifts never leave
+/// deadlines permanently in the past.
 #[derive(Debug, Clone)]
 struct OnlinePacer {
     origin_frame: u32,
@@ -234,9 +320,28 @@ struct OnlinePacer {
     reserve: Duration,
     decay_at: Instant,
     stable: Duration,
+    /// Peak arrival lateness (`received_at - scheduled(frame)`) seen during
+    /// the current `stable` decay interval, so reserve decay returns unused
+    /// headroom at 1 ms/s without decaying below active link jitter.
+    decay_peak_late: Duration,
+    /// First receipt timestamp of the current steady-state floor window
+    /// (`None` until a non-early receipt opens the window, so prior silence
+    /// never counts toward window duration), the min/max lateness observed
+    /// across it, and how many fresh receipts contributed.
+    floor_window_start: Option<Instant>,
+    floor_min_late: Option<Duration>,
+    floor_max_late: Duration,
+    floor_receipts: u32,
+    /// Bounded credit for prior forward floor advances (capped at
+    /// `max_reserve()`). If latency later drops and `origin_at` snaps back
+    /// early, restoring up to this credit into `reserve` keeps deadlines
+    /// continuous instead of fast-forwarding into a `CatchUp` burst.
+    origin_advanced: Duration,
     underrun: Option<(u32, Instant)>,
     underruns: u64,
-    // Match diagnostics only; playout never reads them.
+    // Match diagnostics only. Playout never reads them.
+    blocked_since: Option<Instant>,
+    blocked: Duration,
     underrun_wait: Duration,
     max_underrun_wait: Duration,
     catching_up: bool,
@@ -250,17 +355,49 @@ impl OnlinePacer {
             reserve: Duration::ZERO,
             decay_at: now,
             stable: Duration::ZERO,
+            decay_peak_late: Duration::ZERO,
+            floor_window_start: None,
+            floor_min_late: None,
+            floor_max_late: Duration::ZERO,
+            floor_receipts: 0,
+            origin_advanced: Duration::ZERO,
             underrun: None,
             underruns: 0,
+            blocked_since: None,
+            blocked: Duration::ZERO,
             underrun_wait: Duration::ZERO,
             max_underrun_wait: Duration::ZERO,
             catching_up: false,
         }
     }
 
+    fn reset_floor_window(&mut self) {
+        self.floor_window_start = None;
+        self.floor_min_late = None;
+        self.floor_max_late = Duration::ZERO;
+        self.floor_receipts = 0;
+    }
+
     fn same_clock(&self, receipt: SequencedTiming) -> bool {
         self.receipt.frames_per_second == receipt.frames_per_second
             && self.receipt.clock_epoch == receipt.clock_epoch
+    }
+
+    fn max_reserve(&self) -> Duration {
+        // Absorb real arrival jitter and single-turn piggyback repairs (~67 ms
+        // at 30-90 Hz) without adding latency on clean links (where learned
+        // reserve stays near zero and decays at 1 ms/s).
+        Duration::from_millis(80).min(self.span(self.turn().max(2)))
+    }
+
+    /// Number of frames intentionally buffered by `self.reserve` at the active
+    /// tick rate, so `decide` does not mistake reserve-held turns for backlog.
+    fn reserve_frames(&self) -> u32 {
+        (self
+            .reserve
+            .as_nanos()
+            .saturating_mul(u128::from(self.receipt.frames_per_second))
+            .div_ceil(1_000_000_000)) as u32
     }
 
     /// A confirmed relay resume starts a new clock at its socket receipt.
@@ -270,11 +407,13 @@ impl OnlinePacer {
         let reserve = (self.receipt.frames_per_second == receipt.frames_per_second)
             .then_some(self.reserve)
             .unwrap_or_default();
+        let blocked = self.blocked;
         let (underruns, underrun_wait, max_underrun_wait) =
             (self.underruns, self.underrun_wait, self.max_underrun_wait);
         *self = Self::new(receipt, now);
-        self.reserve = reserve.min(Duration::from_millis(20)).min(self.span(1));
+        self.reserve = reserve.min(self.max_reserve());
         self.underruns = underruns;
+        self.blocked = blocked;
         self.underrun_wait = underrun_wait;
         self.max_underrun_wait = max_underrun_wait;
     }
@@ -308,50 +447,140 @@ impl OnlinePacer {
 
     /// A turn's frames arrive together, so playout runs a turn's span behind
     /// the schedule to play them evenly until the next turn arrives.
-    fn deadline(&self, frame: u32) -> Instant {
+    fn base_deadline(&self, frame: u32) -> Instant {
         let base = self.scheduled(frame);
-        base.checked_add(self.reserve + self.span(self.turn() - 1))
-            .unwrap_or(base)
+        base.checked_add(self.span(self.turn() - 1)).unwrap_or(base)
+    }
+
+    fn deadline(&self, frame: u32) -> Instant {
+        let base = self.base_deadline(frame);
+        base.checked_add(self.reserve).unwrap_or(base)
     }
 
     fn learn(&mut self, required: Duration, now: Instant) {
-        let required = required.min(Duration::from_millis(20)).min(self.span(1));
+        let required = required.min(self.max_reserve());
         if required > self.reserve {
             self.reserve = required;
             self.decay_at = now;
             self.stable = Duration::ZERO;
+            self.decay_peak_late = Duration::ZERO;
         }
     }
 
     fn observe(&mut self, receipt: SequencedTiming, now: Instant, recovering: bool) {
         if receipt.frame > self.receipt.frame {
+            let scheduled = self.scheduled(receipt.frame);
+            let interval = receipt
+                .received_at
+                .saturating_duration_since(self.receipt.received_at);
+            let interval_jitter =
+                interval.saturating_sub(self.span(receipt.frame - self.receipt.frame));
+            let late = receipt.received_at.saturating_duration_since(scheduled);
             if !recovering && !self.catching_up {
-                let interval = receipt
-                    .received_at
-                    .saturating_duration_since(self.receipt.received_at);
-                self.learn(
-                    interval.saturating_sub(self.span(receipt.frame - self.receipt.frame)),
-                    now,
-                );
+                self.decay_peak_late = self.decay_peak_late.max(late);
+                self.learn(interval_jitter.max(late), now);
             }
             // No frame beats the path's fastest delivery, so a receipt before
             // its scheduled time proves the origin late: a delayed first
             // receipt, or a re-anchor on a repair burst's arrival. Holding to
             // that origin would add a delay the reserve never reports.
-            if receipt.received_at < self.scheduled(receipt.frame) {
+            if receipt.received_at < scheduled {
+                let early = scheduled.saturating_duration_since(receipt.received_at);
                 self.origin_frame = receipt.frame;
                 self.origin_at = receipt.received_at;
+                if !recovering && !self.catching_up && !self.origin_advanced.is_zero() {
+                    let credit = early.min(self.origin_advanced);
+                    self.origin_advanced = self.origin_advanced.saturating_sub(credit);
+                    // Restore credit directly without resetting `stable` or
+                    // `decay_at`, so gradual latency drains (streams of small
+                    // early snaps) keep decaying at 1 ms/s instead of pegging
+                    // reserve at `max_reserve()`.
+                    self.reserve = self.reserve.saturating_add(credit).min(self.max_reserve());
+                }
+                self.reset_floor_window();
+            } else if !recovering
+                && !self.catching_up
+                && self.span(self.turn()) <= ORIGIN_DRIFT_MAX_TURN_SPAN
+            {
+                // Conversely, if every steady-state receipt over a full window
+                // arrives late relative to `origin_at`, the client's monotonic
+                // clock is running faster than the relay (or route delay has
+                // shifted up). Cap normal forward steps to ~250 ppm so
+                // temporary 4-10 s congestion stays in `reserve` without
+                // snap-back hitching, while immediately rescuing standing
+                // shifts whose peak exceeds `max_reserve()`.
+                if interval_jitter >= ORIGIN_DRIFT_STALL_RESET {
+                    self.reset_floor_window();
+                }
+                let window_start = *self.floor_window_start.get_or_insert(receipt.received_at);
+                self.floor_min_late = Some(self.floor_min_late.map_or(late, |min| min.min(late)));
+                self.floor_max_late = self.floor_max_late.max(late);
+                self.floor_receipts = self.floor_receipts.saturating_add(1);
+                let window_elapsed = receipt.received_at.saturating_duration_since(window_start);
+                if self.floor_receipts >= ORIGIN_DRIFT_MIN_RECEIPTS
+                    && window_elapsed >= ORIGIN_DRIFT_WINDOW
+                {
+                    if let Some(min_late) = self.floor_min_late
+                        && !min_late.is_zero()
+                    {
+                        let drift_cap = Duration::from_nanos(
+                            (window_elapsed
+                                .as_nanos()
+                                .saturating_mul(u128::from(ORIGIN_DRIFT_MAX_PPM))
+                                / 1_000_000)
+                                .min(u128::from(u64::MAX)) as u64,
+                        );
+                        let excess = self.floor_max_late.saturating_sub(self.max_reserve());
+                        let shift = min_late.min(drift_cap.max(excess));
+                        if !shift.is_zero()
+                            && let Some(shifted) = self.origin_at.checked_add(shift)
+                        {
+                            self.origin_at = shifted;
+                            self.origin_advanced = self
+                                .origin_advanced
+                                .saturating_add(shift)
+                                .min(self.max_reserve());
+                            self.decay_peak_late = self.decay_peak_late.saturating_sub(shift);
+                            let mut next_reserve = self.reserve.saturating_sub(shift);
+                            if !excess.is_zero() {
+                                // Preserve the window's observed jitter above
+                                // the new origin even if underruns cleared
+                                // `decay_peak_late` while reserve was maxed.
+                                let post_shift_jitter = self
+                                    .floor_max_late
+                                    .saturating_sub(shift)
+                                    .min(self.max_reserve());
+                                next_reserve = next_reserve.max(post_shift_jitter);
+                            }
+                            self.reserve = next_reserve;
+                        }
+                    }
+                    self.reset_floor_window();
+                }
             }
             self.receipt = receipt;
         }
+        if recovering || self.catching_up {
+            self.reset_floor_window();
+            self.decay_peak_late = Duration::ZERO;
+        }
         if !recovering && !self.catching_up && self.underrun.is_none() {
-            // Stable delivery returns 1ms per second. Accrue it between
-            // observations: a slow renderer catches up after most passes,
-            // and each burst only pauses the decay instead of restarting it.
+            // Stable delivery returns 1ms per second down to the recent
+            // second's observed peak lateness, so steady jitter or clock skew
+            // does not sawtooth into repeated underruns. Accrue it between
+            // observations: a slow renderer catches up after most passes, and
+            // each burst only pauses the decay instead of restarting it.
             self.stable += now.saturating_duration_since(self.decay_at);
             let seconds = self.stable.as_secs();
-            self.reserve = self.reserve.saturating_sub(Duration::from_millis(seconds));
-            self.stable -= Duration::from_secs(seconds);
+            if seconds > 0 {
+                let floor = self.decay_peak_late.min(self.reserve);
+                self.reserve = self
+                    .reserve
+                    .saturating_sub(Duration::from_millis(seconds))
+                    .max(floor);
+                self.stable -= Duration::from_secs(seconds);
+                self.decay_peak_late = Duration::ZERO;
+            }
         }
         self.decay_at = now;
     }
@@ -381,8 +610,10 @@ impl OnlinePacer {
                 && self.underrun.is_none_or(|(frame, _)| frame != next_frame)
             {
                 self.underrun = Some((next_frame, deadline));
+                self.blocked_since = Some(now);
                 self.underruns = self.underruns.saturating_add(1);
                 self.stable = Duration::ZERO;
+                self.decay_peak_late = Duration::ZERO;
             }
             return OnlineFrameDecision::WaitingForCanonical;
         }
@@ -393,27 +624,39 @@ impl OnlinePacer {
             let wait = receipt.received_at.saturating_duration_since(deadline);
             self.underrun_wait = self.underrun_wait.saturating_add(wait);
             self.max_underrun_wait = self.max_underrun_wait.max(wait);
-            self.learn(wait, now);
+            // Learn the total reserve required above the current zero-reserve
+            // schedule (not just excess `wait` beyond the prior reserve), so
+            // reserve neither stalls at half the shortfall nor double-counts
+            // what `observe` already learned or absorbed into `origin_at`.
+            let required = receipt
+                .received_at
+                .saturating_duration_since(self.base_deadline(frame));
+            self.learn(required, now);
         }
-        // A whole turn waiting is on time; two frames beyond it, or one
-        // beyond it two frames late, is a backlog.
+        // A whole turn plus the frames intentionally buffered by `self.reserve`
+        // waiting is on time; two frames beyond that, or more than a turn when
+        // already two frames past its reserve-aware deadline, is a backlog.
         let turn = self.turn();
         if !self.catching_up
-            && (available >= turn + 2
+            && (available >= turn + self.reserve_frames() + 2
                 || (available > turn
                     && now.saturating_duration_since(self.deadline(next_frame)) > self.span(2)))
         {
             self.catching_up = true;
+            self.reset_floor_window();
+            self.decay_peak_late = Duration::ZERO;
         }
         if self.catching_up {
             if recovering || available > 1 {
                 return OnlineFrameDecision::CatchUp;
             }
-            // A real recovery/new playout phase may re-anchor. Ordinary late
-            // receipts never move the phase origin later.
+            // A real recovery/new playout phase may re-anchor.
             self.origin_frame = self.receipt.frame;
             self.origin_at = self.receipt.received_at;
             self.catching_up = false;
+            self.origin_advanced = Duration::ZERO;
+            self.reset_floor_window();
+            self.decay_peak_late = Duration::ZERO;
         }
         let deadline = self.deadline(next_frame);
         if now >= deadline {
@@ -430,22 +673,24 @@ impl OnlinePacer {
 /// game speed changes the number of gameplay frames, not the wall duration the
 /// retail score screen reports.
 #[derive(Debug)]
-pub(crate) struct ScenarioElapsedClock {
+pub struct ScenarioElapsedClock {
     start_bucket: u32,
     accumulated_buckets: u32,
     // A relay hold preserves the native clock's running intent. It is local
     // presentation state, never saved with Scenario+614/+61C.
     multiplayer_resume: Option<bool>,
+    /// VERA: the players choose their dropship loadouts.
+    choosing: bool,
 }
 
 /// Temporary source-clock continuation across the synchronous save write.
-pub(crate) struct ScenarioClockSave {
+pub struct ScenarioClockSave {
     accumulated_buckets: u32,
     resume_source: bool,
 }
 
 impl ScenarioClockSave {
-    pub(crate) fn accumulated_buckets(&self) -> u32 {
+    pub fn accumulated_buckets(&self) -> u32 {
         self.accumulated_buckets
     }
 }
@@ -457,18 +702,19 @@ impl Default for ScenarioElapsedClock {
 }
 
 impl ScenarioElapsedClock {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             start_bucket: ELAPSED_CLOCK_STOPPED,
             accumulated_buckets: 0,
             multiplayer_resume: None,
+            choosing: false,
         }
     }
 
     /// ScenarioSave689310 stops +614 and accumulates +61C before689378's
     /// stream write. The source resumes at689454 only if it was running.
     /// Original wrapping/bucket controls: storage_oracle/saved_game_layout.
-    pub(crate) fn begin_save(&mut self, now_ms: u64) -> ScenarioClockSave {
+    pub fn begin_save(&mut self, now_ms: u64) -> ScenarioClockSave {
         let resume_source = self
             .multiplayer_resume
             .unwrap_or(self.start_bucket != ELAPSED_CLOCK_STOPPED);
@@ -479,7 +725,7 @@ impl ScenarioElapsedClock {
         }
     }
 
-    pub(crate) fn finish_save(&mut self, saved: ScenarioClockSave, now_ms: u64) {
+    pub fn finish_save(&mut self, saved: ScenarioClockSave, now_ms: u64) {
         if saved.resume_source {
             self.resume(now_ms);
         }
@@ -487,11 +733,12 @@ impl ScenarioElapsedClock {
 
     /// ScenarioLoad689630..641 rearms the saved stopped +614 without
     /// resetting accumulated score time. PostRead683560 resets another timer.
-    pub(crate) fn from_saved_accumulator(accumulated_buckets: u32, now_ms: u64) -> Self {
+    pub fn from_saved_accumulator(accumulated_buckets: u32, now_ms: u64) -> Self {
         Self {
             start_bucket: frame_bucket(now_ms),
             accumulated_buckets,
             multiplayer_resume: None,
+            choosing: false,
         }
     }
 
@@ -500,10 +747,24 @@ impl ScenarioElapsedClock {
     /// gamemd provenance: Scenario elapsed clock; verified
     /// ScenarioClass__Start_Scenario @ 0x00683AB0 writes the current
     /// WallClock__Get16msBucket @ 0x006C8C40 value to ScenarioClass+0x614.
-    pub(crate) fn start(&mut self, now_ms: u64) {
+    pub fn start(&mut self, now_ms: u64) {
         self.accumulated_buckets = 0;
         self.multiplayer_resume = None;
+        self.choosing = false;
         self.start_bucket = frame_bucket(now_ms);
+    }
+
+    /// VERA: the score's time starts with the battle. The first call after
+    /// the players chose their dropship loadouts counts from zero, running or
+    /// stopped as the clock is.
+    pub fn count_from_battle(&mut self, choosing: bool, now_ms: u64) {
+        if self.choosing && !choosing {
+            self.accumulated_buckets = 0;
+            if self.start_bucket != ELAPSED_CLOCK_STOPPED {
+                self.start_bucket = frame_bucket(now_ms);
+            }
+        }
+        self.choosing = choosing;
     }
 
     /// Accumulate the current armed span and install retail's `-1` sentinel.
@@ -511,7 +772,7 @@ impl ScenarioElapsedClock {
     /// gamemd provenance: Scenario elapsed clock; verified
     /// StateMachine__EnterPause @ 0x00683EB0 accumulates ScenarioClass+0x61C
     /// and sentinelizes ScenarioClass+0x614 in offline modes 0 and 5.
-    pub(crate) fn pause(&mut self, now_ms: u64) {
+    pub fn pause(&mut self, now_ms: u64) {
         if let Some(resume) = &mut self.multiplayer_resume {
             *resume = false;
         }
@@ -533,7 +794,7 @@ impl ScenarioElapsedClock {
     /// gamemd provenance: Scenario elapsed clock; verified
     /// StateMachine__ExitPause @ 0x00683FB0 writes a fresh 16-ms bucket to
     /// ScenarioClass+0x614 when leaving an offline modal pause.
-    pub(crate) fn resume(&mut self, now_ms: u64) {
+    pub fn resume(&mut self, now_ms: u64) {
         if let Some(resume) = &mut self.multiplayer_resume {
             *resume = true;
         } else if self.start_bucket == ELAPSED_CLOCK_STOPPED {
@@ -544,7 +805,7 @@ impl ScenarioElapsedClock {
     /// Compose the relay's completed-frame hold with native clock ownership.
     /// Native pause/resume calls still update their intent while this hold
     /// prevents time from accumulating; releasing it never undoes their stop.
-    pub(crate) fn set_multiplayer_paused(&mut self, paused: bool, now_ms: u64) {
+    pub fn set_multiplayer_paused(&mut self, paused: bool, now_ms: u64) {
         match (paused, self.multiplayer_resume) {
             (true, None) => {
                 self.multiplayer_resume = Some(self.start_bucket != ELAPSED_CLOCK_STOPPED);
@@ -561,7 +822,7 @@ impl ScenarioElapsedClock {
     }
 
     /// Stop the clock and return the signed, truncating score-dialog seconds.
-    pub(crate) fn stop(&mut self, now_ms: u64) -> i32 {
+    pub fn stop(&mut self, now_ms: u64) -> i32 {
         self.stop_buckets(now_ms) / SCORE_BUCKETS_PER_SECOND
     }
 
@@ -569,18 +830,18 @@ impl ScenarioElapsedClock {
     /// The campaign score writer compares each raw counter after signed
     /// division by 60 (`0x006C9231..33`), so callers that choose a result must
     /// retain this value through that comparison.
-    pub(crate) fn stop_buckets(&mut self, now_ms: u64) -> i32 {
+    pub fn stop_buckets(&mut self, now_ms: u64) -> i32 {
         self.pause(now_ms);
         self.accumulated_buckets as i32
     }
 
     /// Forget any prior match and leave the clock disarmed.
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self = Self::new();
     }
 
     /// Sample the retail raw accumulator without changing clock state.
-    fn elapsed_buckets(&self, now_ms: u64) -> u32 {
+    pub fn elapsed_buckets(&self, now_ms: u64) -> u32 {
         self.accumulated_buckets
             .wrapping_add(if self.start_bucket != ELAPSED_CLOCK_STOPPED {
                 frame_bucket(now_ms).wrapping_sub(self.start_bucket)
@@ -594,7 +855,7 @@ impl ScenarioElapsedClock {
     /// treats the wrapped accumulator as signed, and divides it by 60.
     /// The browser match report reads it after abort/outcome stopped the
     /// clock; the observer's credits counter reads it while it runs.
-    pub(crate) fn elapsed_seconds(&self, now_ms: u64) -> i32 {
+    pub fn elapsed_seconds(&self, now_ms: u64) -> i32 {
         (self.elapsed_buckets(now_ms) as i32) / SCORE_BUCKETS_PER_SECOND
     }
 }
@@ -603,38 +864,42 @@ impl LocalFramePacer {
     /// The sequencer owns the agreed network cadence. Buffered complete
     /// frames, rather than a second local timer, admit recovery ticks.
     /// Frame zero is the startup handshake and must keep servicing its owner.
-    pub(crate) fn admits_canonical_frame(frame: u32, committed_frontier: u32) -> bool {
+    pub fn admits_canonical_frame(frame: u32, committed_frontier: u32) -> bool {
         frame == 0 || frame <= committed_frontier
     }
 
     /// The catch-up service's budget before the next picture: 8 frames or
-    /// 8 ms. VERA watching: a watcher catching up plays minutes of a match,
-    /// so it runs 50 ms of them a picture, about 20 pictures a second
-    /// (docs/Networking.md "Watching").
-    pub(crate) fn permits_catch_up(
+    /// 8 ms for normal play. VERA watching: a watcher catching up plays
+    /// minutes of a match at fast-forward speed, so it runs up to
+    /// `WATCHER_CATCH_UP_SLICE` per picture (docs/en/Networking.md "Watching").
+    pub fn permits_catch_up(
         attempts: usize,
         elapsed: std::time::Duration,
         watcher: bool,
     ) -> bool {
         if watcher {
-            elapsed < std::time::Duration::from_millis(50)
+            elapsed < WATCHER_CATCH_UP_SLICE
         } else {
             attempts < 8 && elapsed < std::time::Duration::from_millis(8)
         }
     }
 
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             last_frame_start_ms: None,
+            motion_frame: None,
             last_presented: None,
             draw_cost: None,
             draw_work: None,
+            screen: None,
+            vsync: false,
             frames_since_present: 0,
             render_deferred: false,
             total_render_deferrals: 0,
             online: None,
             debug_speed: 1,
             service_pass: None,
+            watcher_tail_deferred: false,
             inline_frame_cost: None,
             lent_frame_cost: None,
             counts: LoopCounts {
@@ -648,17 +913,41 @@ impl LocalFramePacer {
     /// Note the pass the catch-up service is about to run, its
     /// `finished`-th, in a service that began at `started`, with a catching-up
     /// watcher's budget when `watcher`.
-    pub(crate) fn begin_service_pass(&mut self, started: Instant, finished: usize, watcher: bool) {
+    pub fn begin_service_pass(&mut self, started: Instant, finished: usize, watcher: bool) {
+        if finished == 0 {
+            self.watcher_tail_deferred = false;
+        }
         self.service_pass = Some((started, finished, watcher));
     }
 
-    pub(crate) fn end_service(&mut self) {
+    pub fn end_service(&mut self) {
         self.service_pass = None;
+        self.watcher_tail_deferred = false;
+    }
+
+    /// Record that a pass inside the current watcher service slice deferred its
+    /// presentation/camera tail to `finish_watcher_catch_up_burst`.
+    pub fn mark_watcher_tail_deferred(&mut self) {
+        self.watcher_tail_deferred = true;
+    }
+
+    /// Take and clear whether any pass in the current service slice deferred
+    /// its presentation/camera tail.
+    pub fn take_watcher_tail_deferred(&mut self) -> bool {
+        std::mem::take(&mut self.watcher_tail_deferred)
+    }
+
+    /// Whether the current service pass is inside a catching-up watcher's
+    /// fast-forward slice (`finish_watcher_catch_up_burst` runs after the
+    /// slice exits).
+    pub fn in_watcher_service_slice(&self) -> bool {
+        self.service_pass
+            .is_some_and(|(_, _, watcher)| watcher)
     }
 
     /// Record a frame's tick time, for [`Self::another_pass_follows`], and
     /// count the frame for the thread that ticked it.
-    pub(crate) fn record_frame_cost(&mut self, cost: Duration, lent: bool) {
+    pub fn record_frame_cost(&mut self, cost: Duration, lent: bool) {
         if lent {
             self.lent_frame_cost = Some(cost);
             self.counts.lent_frames += 1;
@@ -669,11 +958,11 @@ impl LocalFramePacer {
     }
 
     /// Count one turn of the event loop (`about_to_wait`).
-    pub(crate) fn count_loop_turn(&mut self) {
+    pub fn count_loop_turn(&mut self) {
         self.counts.turns += 1;
     }
 
-    pub(crate) fn loop_counts(&self) -> LoopCounts {
+    pub fn loop_counts(&self) -> LoopCounts {
         self.counts
     }
 
@@ -683,11 +972,11 @@ impl LocalFramePacer {
     /// Ask after recording the frame's admission.
     ///
     /// Only one tick can run beside a draw, so only a service's last frame
-    /// goes to the simulation thread (docs/sim-thread.md). The frame's time
+    /// goes to the simulation thread (docs/en/sim-thread.md). The frame's time
     /// is [`Self::expected_frame_cost`]: a frame that only fills the budget
     /// because it was lent would otherwise keep every later one lent, one
     /// frame per service.
-    pub(crate) fn another_pass_follows(
+    pub fn another_pass_follows(
         &self,
         now: Instant,
         now_ms: u64,
@@ -701,24 +990,68 @@ impl LocalFramePacer {
     /// the relay's frontier and the online pacer admit, not the local timer:
     /// the service continues while the next frame is admitted
     /// ([`Self::online_frame_decision`]), asked here of a copy.
-    pub(crate) fn another_online_pass_follows(
+    pub fn another_online_pass_follows(
         &self,
         now: Instant,
         next_frame: u32,
         frontier: u32,
-        receipt: Option<(SequencedTiming, bool)>,
+        inputs: Option<OnlinePacingInputs>,
     ) -> bool {
         self.catch_up_continues(now)
-            && match receipt {
-                Some((receipt, recovering)) if next_frame != 0 => {
-                    receipt.frames_per_second != 0
+            && match inputs {
+                Some(inputs) if next_frame != 0 => {
+                    inputs.timing.frames_per_second != 0
                         && self
-                            .online_copy(now, receipt)
-                            .decide(now, next_frame, frontier, receipt, recovering)
+                            .online_copy(now, inputs.timing)
+                            .decide(
+                                now,
+                                next_frame,
+                                frontier,
+                                inputs.timing,
+                                inputs.recovery.is_some(),
+                            )
                             .admits()
                 }
                 _ => Self::admits_canonical_frame(next_frame, frontier),
             }
+    }
+
+    /// Whether an online frame admitted now has another to run before the next
+    /// picture: another pass follows it
+    /// ([`Self::another_online_pass_follows`]), or the next frame is overdue
+    /// already and the picture may still stand once this one has ticked
+    /// ([`Self::overdue_render_standing`]).
+    ///
+    /// A frame lent to the simulation thread ends the service, and a draw
+    /// goes beside it. With VSync that draw waits for the screen, so a player
+    /// who lent every overdue frame would run one a refresh: never enough to
+    /// catch up at the screen's own rate or above it.
+    pub fn another_online_frame_first(
+        &self,
+        now: Instant,
+        next_frame: u32,
+        frontier: u32,
+        inputs: Option<OnlinePacingInputs>,
+    ) -> bool {
+        self.another_online_pass_follows(now, next_frame, frontier, inputs)
+            || self
+                .service_pass
+                .zip(inputs)
+                .is_some_and(|((_, finished, _), inputs)| {
+                    self.picture_may_stand(
+                        now + self.expected_frame_cost(),
+                        self.frames_since_present
+                            .saturating_add(finished as u32)
+                            .saturating_add(1),
+                        self.overdue_render_standing(),
+                    ) && self.online_frame_due(
+                        now,
+                        next_frame,
+                        frontier,
+                        inputs.timing,
+                        inputs.recovery.is_some(),
+                    )
+                })
     }
 
     /// Whether the catch-up budget stays open after a frame admitted now.
@@ -735,20 +1068,20 @@ impl LocalFramePacer {
 
     /// What the next frame's tick is expected to take on this thread: the
     /// smaller of the last inline and the last lent time, zero before either.
-    pub(crate) fn expected_frame_cost(&self) -> Duration {
+    pub fn expected_frame_cost(&self) -> Duration {
         match (self.inline_frame_cost, self.lent_frame_cost) {
             (Some(inline), Some(lent)) => inline.min(lent),
             (inline, lent) => inline.or(lent).unwrap_or_default(),
         }
     }
 
-    pub(crate) fn debug_speed(&self) -> u8 {
+    pub fn debug_speed(&self) -> u8 {
         self.debug_speed
     }
 
     /// Step the debug speed by one within 1x..=10x.
     #[cfg(feature = "dev-overlays")]
-    pub(crate) fn change_debug_speed(&mut self, faster: bool) -> u8 {
+    pub fn change_debug_speed(&mut self, faster: bool) -> u8 {
         let speed = if faster {
             self.debug_speed + 1
         } else {
@@ -763,23 +1096,57 @@ impl LocalFramePacer {
     /// `sim_tick::online_pacing_inputs` gives. Without them (a held match, or
     /// no relay timing yet) the committed frontier alone admits the frame, as
     /// in [`Self::another_online_pass_follows`].
-    pub(crate) fn admits_online_frame(
+    pub fn admits_online_frame(
         &mut self,
         now: Instant,
         next_frame: u32,
         frontier: u32,
-        inputs: Option<(SequencedTiming, bool)>,
+        inputs: Option<OnlinePacingInputs>,
         resuming: bool,
     ) -> bool {
+        // Close only a real, previously observed wait. A backlog can arrive
+        // in one drain and trigger catch-up immediately. The first missing
+        // frame unblocked play even though the latest receipt is newer.
+        if let Some(online) = &mut self.online
+            && let Some(since) = online.blocked_since
+        {
+            match inputs {
+                Some(input)
+                    if !resuming
+                        && online.same_clock(input.timing)
+                        && input.recovery != Some(NetworkRecoveryStatus::Reconnecting)
+                        && online
+                            .underrun
+                            .is_some_and(|(frame, _)| frame == next_frame) =>
+                {
+                    if next_frame <= frontier {
+                        online.blocked_since = None;
+                        if let Some(at) = input.frame_received_at {
+                            online.blocked = online
+                                .blocked
+                                .saturating_add(at.min(now).saturating_duration_since(since));
+                        }
+                    }
+                }
+                _ => online.blocked_since = None,
+            }
+        }
         match inputs {
-            Some((receipt, recovering)) => self
-                .online_frame_decision(now, next_frame, frontier, receipt, resuming, recovering)
+            Some(input) => self
+                .online_frame_decision(
+                    now,
+                    next_frame,
+                    frontier,
+                    input.timing,
+                    resuming,
+                    input.recovery.is_some(),
+                )
                 .admits(),
             None => Self::admits_canonical_frame(next_frame, frontier),
         }
     }
 
-    pub(crate) fn online_frame_decision(
+    pub fn online_frame_decision(
         &mut self,
         now: Instant,
         next_frame: u32,
@@ -817,7 +1184,7 @@ impl LocalFramePacer {
     /// waiting would run ahead in bursts and then hold. Read-only
     /// continuation uses the same policy on a small derived copy; it cannot
     /// learn a second time or consume any simulation/network state.
-    pub(crate) fn online_frame_due(
+    pub fn online_frame_due(
         &self,
         now: Instant,
         next_frame: u32,
@@ -849,17 +1216,19 @@ impl LocalFramePacer {
         online
     }
 
-    pub(crate) fn online_pacing_status(&self) -> Option<OnlinePacingStatus> {
+    pub fn online_pacing_status(&self) -> Option<OnlinePacingStatus> {
         self.online.as_ref().map(|online| OnlinePacingStatus {
             reserve_micros: online.reserve.as_micros() as u32,
             underruns: online.underruns,
             underrun_wait_micros: online.underrun_wait.as_micros() as u64,
             max_underrun_wait_micros: online.max_underrun_wait.as_micros() as u64,
+            blocked_micros: online.blocked.as_micros() as u64,
+            frame_late: online.blocked_since.is_some(),
             catching_up: online.catching_up,
         })
     }
 
-    pub(crate) fn reset_for_new_world(&mut self) {
+    pub fn reset_for_new_world(&mut self) {
         self.reset_for_immediate_frame();
         self.online = None;
         self.draw_cost = None;
@@ -871,7 +1240,7 @@ impl LocalFramePacer {
 
     /// Clear a queued continuation on entry or loss of render eligibility.
     /// Neither operation pretends its surface was presented.
-    pub(crate) fn clear_render_continuation(&mut self) {
+    pub fn clear_render_continuation(&mut self) {
         self.render_deferred = false;
     }
 
@@ -883,7 +1252,7 @@ impl LocalFramePacer {
     /// nor a modal may defer. The picture stands at most
     /// `online_render_standing`, and at most `MAX_TICKS_BETWEEN_PRESENTS`
     /// run between two presents.
-    pub(crate) fn defer_online_render(
+    pub fn defer_online_render(
         &mut self,
         now: crate::util::time::Instant,
         completed_frames: u32,
@@ -894,14 +1263,23 @@ impl LocalFramePacer {
         self.render_deferred = completed_frames > 0
             && last_frame_completed
             && next_canonical.is_some_and(|(frame, frontier)| frame > 0 && frame <= frontier)
-            && self.last_presented.is_some_and(|last| {
-                now.saturating_duration_since(last) < self.online_render_standing()
-            })
-            && self.frames_since_present < MAX_TICKS_BETWEEN_PRESENTS;
+            && self.picture_may_stand(
+                now,
+                self.frames_since_present,
+                self.online_render_standing(),
+            );
         if self.render_deferred {
             self.total_render_deferrals = self.total_render_deferrals.saturating_add(1);
         }
         self.render_deferred
+    }
+
+    /// Whether the presented picture, which may stand for `standing`, still
+    /// may at `at`, `frames` ticks after it.
+    fn picture_may_stand(&self, at: Instant, frames: u32, standing: Duration) -> bool {
+        self.last_presented
+            .is_some_and(|last| at.saturating_duration_since(last) < standing)
+            && frames < MAX_TICKS_BETWEEN_PRESENTS
     }
 
     /// How long a continuation may leave the picture standing, at least
@@ -917,17 +1295,68 @@ impl LocalFramePacer {
             .max(MIN_RENDER_STANDING)
     }
 
+    /// How long overdue frames that tick on this thread may leave the picture
+    /// standing before one is lent and a draw goes beside it. A screen with
+    /// VSync takes one picture a refresh, and a game that draws as many waits
+    /// for it at every draw, for longer than the frame beside the draw runs.
+    /// Within two refreshes the draws find it ready, and the match keeps
+    /// showing while it catches up. The frame beside the draw and one after
+    /// it may take longer, up to [`Self::online_render_standing`]: on a fast
+    /// screen a frame can outlast two refreshes, and would never tick here.
+    /// A draw that works for long gets the share of the time
+    /// [`Self::online_render_standing`] leaves it.
+    fn overdue_render_standing(&self) -> Duration {
+        let screen = match (self.vsync, self.screen_millihertz()) {
+            (false, _) => PICTURE_INTERVAL,
+            (true, Some(rate)) => Duration::from_nanos(2_000_000_000_000 / u64::from(rate)),
+            (true, None) => MIN_RENDER_STANDING,
+        };
+        let beside = self.lent_frame_cost.unwrap_or_default();
+        let two_frames = beside + self.inline_frame_cost.unwrap_or(beside);
+        (self.draw_work() * SUSTAIN_PERCENT / (100 - SUSTAIN_PERCENT))
+            .max(screen)
+            .max(two_frames.min(self.online_render_standing()))
+            .max(PICTURE_INTERVAL)
+    }
+
+    /// Note whether draws wait for the screen the window is on, and once a
+    /// second its refresh rate: the window can move to another screen.
+    /// `millihertz` answers `None` when the system does not say, as for a
+    /// hidden window, and Windows may answer 1 Hz for a screen's default
+    /// rate; the rate known before stays.
+    pub fn follow_screen(
+        &mut self,
+        now: Instant,
+        vsync: bool,
+        millihertz: impl FnOnce() -> Option<u32>,
+    ) {
+        self.vsync = vsync;
+        if self
+            .screen
+            .is_some_and(|(at, _)| now.saturating_duration_since(at) < Duration::from_secs(1))
+        {
+            return;
+        }
+        let rate = millihertz().filter(|rate| (20_000..=1_000_000).contains(rate));
+        self.screen = Some((now, rate.or(self.screen_millihertz())));
+    }
+
+    /// The refresh rate [`Self::follow_screen`] last read, in millihertz.
+    pub fn screen_millihertz(&self) -> Option<u32> {
+        self.screen.and_then(|(_, rate)| rate)
+    }
+
     /// Frames a service completed without a draw judging them, such as the
-    /// one a simulation-thread tick's end wakes (docs/sim-thread.md).
-    pub(crate) fn count_frames_without_present(&mut self, completed_frames: u32) {
+    /// one a simulation-thread tick's end wakes (docs/en/sim-thread.md).
+    pub fn count_frames_without_present(&mut self, completed_frames: u32) {
         self.frames_since_present = self.frames_since_present.saturating_add(completed_frames);
     }
 
-    pub(crate) fn render_deferred(&self) -> bool {
+    pub fn render_deferred(&self) -> bool {
         self.render_deferred
     }
 
-    pub(crate) fn total_render_deferrals(&self) -> u64 {
+    pub fn total_render_deferrals(&self) -> u64 {
         self.total_render_deferrals
     }
 
@@ -936,8 +1365,11 @@ impl LocalFramePacer {
     /// `battlefield_draw` is when a battlefield draw started; its time to
     /// this present feeds the smoothed draw cost (a quarter of each sample),
     /// and that time less `screen_wait`, the draw's wait for a free picture
-    /// (`GpuContext::acquire_frame`), the smoothed draw work.
-    pub(crate) fn record_presented(
+    /// (`GpuContext::acquire_frame`), the smoothed draw work. One draw counts
+    /// as twice the recent one or `MIN_RENDER_STANDING` at most: a stall says
+    /// nothing about the next draws, and would let the picture stand for as
+    /// long again while the match catches up.
+    pub fn record_presented(
         &mut self,
         now: Instant,
         battlefield_draw: Option<Instant>,
@@ -947,8 +1379,12 @@ impl LocalFramePacer {
         if let Some(started) = battlefield_draw {
             let cost = now.saturating_duration_since(started);
             let work = cost.saturating_sub(screen_wait);
-            self.draw_cost = Some(self.draw_cost.map_or(cost, |old| (old * 3 + cost) / 4));
-            self.draw_work = Some(self.draw_work.map_or(work, |old| (old * 3 + work) / 4));
+            let smoothed = |recent: Option<Duration>, sample: Duration| {
+                let sample = sample.min((recent.unwrap_or_default() * 2).max(MIN_RENDER_STANDING));
+                recent.map_or(sample, |recent| (recent * 3 + sample) / 4)
+            };
+            self.draw_cost = Some(smoothed(self.draw_cost, cost));
+            self.draw_work = Some(smoothed(self.draw_work, work));
         }
         self.frames_since_present = 0;
         self.render_deferred = false;
@@ -956,16 +1392,16 @@ impl LocalFramePacer {
 
     /// The recent battlefield draw work ([`Self::record_presented`]), zero
     /// before the first one.
-    pub(crate) fn draw_work(&self) -> Duration {
+    pub fn draw_work(&self) -> Duration {
         self.draw_work.unwrap_or_default()
     }
 
     /// Read the same interval used by `should_admit`, for diagnostics.
-    pub(crate) fn budget_ms(&self, game_speed: u8, network_fps: Option<u16>) -> Option<f32> {
+    pub fn budget_ms(&self, game_speed: u8, network_fps: Option<u16>) -> Option<f32> {
         pacing_timer(game_speed, network_fps).map(PacingTimer::length_ms)
     }
 
-    pub(crate) fn should_admit(
+    pub fn should_admit(
         &self,
         now_ms: u64,
         game_speed: u8,
@@ -999,7 +1435,7 @@ impl LocalFramePacer {
     /// shorter than that window here runs the missed frames next instead.
     /// Native also runs input and rendering inside the millisecond wait
     /// (55E23F..55E271) and keeps that overshoot.
-    pub(crate) fn admitted_frame_start_ms(
+    pub fn admitted_frame_start_ms(
         &self,
         now_ms: u64,
         game_speed: u8,
@@ -1019,28 +1455,120 @@ impl LocalFramePacer {
         now_ms.wrapping_sub(u64::from((now_ms as u32).wrapping_sub(due)))
     }
 
-    pub(crate) fn record_admitted_frame(&mut self, frame_start_ms: u64) {
+    pub fn record_admitted_frame(&mut self, frame_start_ms: u64) {
         self.last_frame_start_ms = Some(frame_start_ms as u32);
     }
 
+    /// The start [`Self::record_admitted_frame`] or [`Self::reanchor`] last
+    /// recorded, on the full millisecond clock `now_ms` reads: the paced start
+    /// of the last Main_Tick, from which its audio pump measures its gate
+    /// (`sim_tick::pump_audio_service`). `None` before the first frame and
+    /// after [`Self::reset_for_immediate_frame`].
+    pub fn last_frame_start(&self, now_ms: u64) -> Option<u64> {
+        self.last_frame_start_ms
+            .map(|start| now_ms.wrapping_sub(u64::from((now_ms as u32).wrapping_sub(start))))
+    }
+
+    /// Give the newly committed picture its own interval. Local frames use
+    /// the timer Main_Tick armed before Logic; online frames use their
+    /// existing playout deadline, even if a whole turn arrived at once.
+    /// `ticks` is how many of these intervals pass before the next frame: more
+    /// than one in a slowed replay, zero when a tick runs several frames and
+    /// the picture should not be smoothed.
+    pub fn commit_motion_frame(
+        &mut self,
+        native_frame: u32,
+        game_speed: u8,
+        network_fps: Option<u16>,
+        sequenced: bool,
+        picture_interval: Duration,
+        now: Instant,
+        wall_ms: u64,
+        ticks: u32,
+    ) {
+        let interval = if sequenced {
+            self.online
+                .as_ref()
+                .filter(|p| !p.catching_up)
+                .map(|p| MotionInterval {
+                    start: p.deadline(native_frame),
+                    duration: p.span(1),
+                })
+        } else {
+            pacing_timer(game_speed, network_fps)
+                .zip(self.last_frame_start_ms)
+                .and_then(|(timer, start)| {
+                    let elapsed =
+                        Duration::from_millis(u64::from((wall_ms as u32).wrapping_sub(start)));
+                    let duration =
+                        Duration::from_millis(u64::from(timer.due_ms(start).wrapping_sub(start)));
+                    // An overdue local worker frame has already spent its
+                    // entire interval before it can be drawn. Sample the
+                    // confirmed poses while the next tick runs. Bound a
+                    // stall to four clock buckets and leave admission,
+                    // audio and network deadlines on their own clocks.
+                    if network_fps.is_none()
+                        && elapsed >= duration
+                        && self.lent_frame_cost.is_some_and(|cost| cost > picture_interval)
+                    {
+                        return Some(MotionInterval {
+                            start: now,
+                            duration: elapsed.min(4 * FRAME_BUCKET),
+                        });
+                    }
+                    Some(MotionInterval {
+                        start: now.checked_sub(elapsed)?,
+                        duration,
+                    })
+                })
+        };
+        // Once sampled, consecutive ticks at this speed keep their visual
+        // timeline. Slow draws suppress repeats; a fluctuating cost mustn't
+        // alternate between this pose and one a full tick ahead. The 90 TPS
+        // preset alternates between intervals differing by one millisecond.
+        self.motion_frame = interval
+            .map(|span| MotionInterval {
+                duration: span.duration.saturating_mul(ticks),
+                ..span
+            })
+            .filter(|span| {
+                let continuous = self.motion_frame.is_some_and(|(previous, old)| {
+                    previous == native_frame
+                        && old.duration.abs_diff(span.duration) <= Duration::from_millis(1)
+                });
+                self.debug_speed == 1
+                    && !span.duration.is_zero()
+                    && (continuous || span.repeat_fits(picture_interval, self.draw_work()))
+            })
+            .map(|span| (native_frame.wrapping_add(1), span));
+    }
+
+    pub fn motion_interval(&self, frame: u32) -> Option<MotionInterval> {
+        self.motion_frame
+            .filter(|(id, _)| *id == frame)
+            .map(|(_, span)| span)
+    }
+
     /// Forget the prior pacing window so the next unpaused frame runs now.
-    pub(crate) fn reset_for_immediate_frame(&mut self) {
+    pub fn reset_for_immediate_frame(&mut self) {
         self.last_frame_start_ms = None;
+        self.motion_frame = None;
     }
 
     /// Suppress another automatic frame until one full pacing window passes.
     ///
     /// This is for explicit single-step/capture work. Normal match entry and
     /// modal resume use `reset_for_immediate_frame`.
-    pub(crate) fn reanchor(&mut self, now_ms: u64) {
+    pub fn reanchor(&mut self, now_ms: u64) {
         self.last_frame_start_ms = Some(now_ms as u32);
+        self.motion_frame = None;
     }
 
     /// How long from `now_ms` until [`Self::should_admit`] admits the next
     /// frame, zero once it is due, so the frame loop can wake for it instead
     /// of finding it late on its next [`SERVICE_WAKE`]. `None` when no timer
     /// paces the match (GameSpeed 0 never waits) or no frame has run yet.
-    pub(crate) fn until_next_frame(
+    pub fn until_next_frame(
         &self,
         now_ms: u64,
         game_speed: u8,
@@ -1050,12 +1578,6 @@ impl LocalFramePacer {
         // Signed: the millisecond word wraps, and a due frame reads negative.
         let left = timer.due_ms(start).wrapping_sub(now_ms as u32) as i32;
         Some(Duration::from_millis(left.max(0) as u64))
-    }
-
-    #[cfg(test)]
-    fn next_deadline_ms(&self, game_speed: u8) -> Option<u64> {
-        let timer = pacing_timer(game_speed, None)?;
-        Some(u64::from(timer.due_ms(self.last_frame_start_ms?)))
     }
 }
 
@@ -1147,18 +1669,69 @@ fn network_interval_ms(frames_per_second: u16) -> u32 {
     }
 }
 
-pub(crate) const fn frame_bucket(now_ms: u64) -> u32 {
+pub const fn frame_bucket(now_ms: u64) -> u32 {
     (now_ms as u32) >> FRAME_BUCKET_SHIFT
 }
 
 /// `WallClock__Get16msBucket @ 0x006C8C40` now.
-pub(crate) fn wall_clock_bucket() -> u32 {
+pub fn wall_clock_bucket() -> u32 {
     frame_bucket(wall_clock_ms())
 }
 
-#[cfg(all(test, tests_app_match))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_budget_accounts_for_the_time_between_worlds() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let span = |n| MotionInterval {
+            start,
+            duration: ms(n),
+        };
+        assert!(!span(17).repeat_fits(ms(16), ms(3)));
+        assert!(span(20).repeat_fits(ms(16), ms(8)));
+        assert!(!span(20).repeat_fits(ms(16), ms(9)));
+        assert!(span(48).repeat_fits(ms(16), ms(16)));
+        assert!(!span(48).repeat_fits(ms(16), ms(17)));
+        assert!(!span(64).repeat_fits(Duration::ZERO, ms(5)));
+    }
+
+    #[test]
+    fn late_local_motion_starts_on_publication_and_never_reschedules_the_simulation() {
+        let now = Instant::now();
+        let mut pacer = LocalFramePacer::new();
+        pacer.record_admitted_frame(0);
+        pacer.record_frame_cost(2 * FRAME_BUCKET, true);
+        assert!(pacer.should_admit(32, 1, None, false));
+        pacer.commit_motion_frame(7, 1, None, false, FRAME_BUCKET, now, 32, 1);
+        let span = pacer.motion_interval(8).unwrap();
+        assert_eq!(span.fraction(now + FRAME_BUCKET), 0.5);
+        assert_eq!(span.fraction(now + 3 * FRAME_BUCKET), 1.0);
+        assert!(pacer.motion_interval(7).is_none());
+        assert_eq!(pacer.last_frame_start(32), Some(0));
+        assert!(pacer.should_admit(32, 1, None, false));
+
+        pacer.commit_motion_frame(8, 1, None, false, FRAME_BUCKET, now, 800, 1);
+        assert_eq!(pacer.motion_interval(9).unwrap().duration, 4 * FRAME_BUCKET);
+        pacer.reset_for_immediate_frame();
+        assert!(pacer.motion_interval(9).is_none());
+    }
+
+    #[test]
+    fn on_time_local_and_network_motion_keep_their_deadlines() {
+        let now = Instant::now();
+        let mut pacer = LocalFramePacer::new();
+        pacer.record_admitted_frame(0);
+        pacer.record_frame_cost(2 * FRAME_BUCKET, true);
+        pacer.commit_motion_frame(2, 2, None, false, FRAME_BUCKET, now, 8, 1);
+        assert_eq!(pacer.motion_interval(3).unwrap().fraction(now), 0.25);
+        pacer.commit_motion_frame(3, 1, Some(25), false, FRAME_BUCKET, now, 80, 1);
+        assert_eq!(pacer.motion_interval(4).unwrap().fraction(now), 1.0);
+        pacer.commit_motion_frame(4, 0, None, false, FRAME_BUCKET, now, 120, 1);
+        assert!(pacer.motion_interval(5).is_none());
+    }
 
     fn push_receipt(at: Instant, frame: u32) -> SequencedTiming {
         SequencedTiming {
@@ -1168,19 +1741,6 @@ mod tests {
             clock_epoch: 0,
             turn_frames: crate::net::live_commands::turn_frames(45),
         }
-    }
-
-    #[cfg(feature = "dev-overlays")]
-    #[test]
-    fn debug_speed_steps_within_1x_to_10x_and_resets_for_a_new_world() {
-        let mut pacer = LocalFramePacer::new();
-        assert_eq!(pacer.change_debug_speed(false), 1);
-        for _ in 0..12 {
-            pacer.change_debug_speed(true);
-        }
-        assert_eq!(pacer.debug_speed(), 10);
-        pacer.reset_for_new_world();
-        assert_eq!(pacer.debug_speed(), 1);
     }
 
     #[test]
@@ -1211,146 +1771,6 @@ mod tests {
             OnlineFrameDecision::Run
         );
         assert_eq!(pacer.online.as_ref().unwrap().origin_at, resumed_at);
-    }
-
-    #[test]
-    fn early_receipt_moves_a_late_origin_and_repeated_queries_are_idempotent() {
-        let start = Instant::now();
-        // Playout runs the 45 Hz turn's two more frames behind receipt.
-        let turn = Duration::from_nanos(2 * 1_000_000_000 / 45);
-        let mut pacer = LocalFramePacer::new();
-        let delayed = push_receipt(start + Duration::from_millis(15), 1);
-        assert_eq!(
-            pacer.online_frame_decision(delayed.received_at, 1, 1, delayed, false, false),
-            OnlineFrameDecision::HoldUntil(delayed.received_at + turn)
-        );
-        // Frame 2 arrives 15ms before the delayed anchor's schedule. Holding it
-        // to that schedule would delay every later frame without any reserve.
-        let on_time = push_receipt(start + Duration::from_nanos(1_000_000_000 / 45), 2);
-        for _ in 0..2 {
-            assert_eq!(
-                pacer.online_frame_decision(on_time.received_at, 2, 2, on_time, false, false),
-                OnlineFrameDecision::HoldUntil(on_time.received_at + turn)
-            );
-        }
-        assert_eq!(
-            pacer.online.as_ref().unwrap().origin_at,
-            on_time.received_at
-        );
-        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 0);
-        assert_eq!(pacer.online_pacing_status().unwrap().underruns, 0);
-        assert_eq!(
-            pacer.online.as_ref().unwrap().deadline(1_001),
-            on_time.received_at + Duration::from_nanos(999 * 1_000_000_000 / 45) + turn
-        );
-        let duplicate = push_receipt(on_time.received_at + Duration::from_millis(15), 2);
-        pacer.online_frame_decision(duplicate.received_at, 2, 2, duplicate, false, false);
-        assert_eq!(
-            pacer.online.as_ref().unwrap().origin_at,
-            on_time.received_at
-        );
-        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 0);
-    }
-
-    #[test]
-    fn pushed_jitter_and_underruns_learn_once_with_bounded_reserve_and_slow_decay() {
-        let start = Instant::now();
-        let tick = Duration::from_nanos(1_000_000_000 / 45);
-        let mut pacer = LocalFramePacer::new();
-        pacer.online_frame_decision(start, 1, 1, push_receipt(start, 1), false, false);
-        let late = push_receipt(start + tick + Duration::from_millis(15), 2);
-        pacer.online_frame_decision(late.received_at, 2, 2, late, false, false);
-        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 15_000);
-        assert_eq!(
-            pacer.online.as_ref().unwrap().origin_at,
-            start,
-            "ordinary jitter must not move the origin"
-        );
-        pacer.online_frame_decision(late.received_at, 2, 2, late, false, false);
-        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 15_000);
-        let burst = push_receipt(start + tick * 2 + Duration::from_millis(100), 3);
-        pacer.online_frame_decision(burst.received_at, 3, 3, burst, false, false);
-        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 20_000);
-
-        pacer.reset_for_new_world();
-        pacer.online_frame_decision(start, 1, 1, push_receipt(start, 1), false, false);
-        pacer.online_frame_decision(late.received_at, 2, 2, late, false, false);
-        let steady = push_receipt(start + Duration::from_nanos(93 * 1_000_000_000 / 45), 94);
-        pacer.online_frame_decision(steady.received_at, 94, 94, steady, false, false);
-        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 13_000);
-        let due = pacer.online.as_ref().unwrap().deadline(95);
-        assert_eq!(
-            pacer.online_frame_decision(due, 95, 94, steady, false, false),
-            OnlineFrameDecision::WaitingForCanonical
-        );
-        pacer.online_frame_decision(due + Duration::from_millis(2), 95, 94, steady, false, false);
-        assert_eq!(pacer.online_pacing_status().unwrap().underruns, 1);
-        let arrived = push_receipt(due + Duration::from_millis(30), 95);
-        pacer.online_frame_decision(arrived.received_at, 95, 95, arrived, false, false);
-        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 20_000);
-    }
-
-    /// The match report times each frame wait from the frame's deadline to
-    /// its socket receipt.
-    #[test]
-    fn underrun_waits_are_timed_from_the_deadline_to_the_frame_receipt() {
-        let start = Instant::now();
-        let mut pacer = LocalFramePacer::new();
-        let first = push_receipt(start, 1);
-        pacer.online_frame_decision(start, 1, 1, first, false, false);
-        // Frame 2 arrives 30 ms late; asking again while it is missing
-        // starts no second wait.
-        let due = pacer.online.as_ref().unwrap().deadline(2);
-        for now in [due, due + Duration::from_millis(2)] {
-            assert_eq!(
-                pacer.online_frame_decision(now, 2, 1, first, false, false),
-                OnlineFrameDecision::WaitingForCanonical
-            );
-        }
-        let second = push_receipt(due + Duration::from_millis(30), 2);
-        pacer.online_frame_decision(second.received_at, 2, 2, second, false, false);
-        // Frame 3 is 5 ms late.
-        let due = pacer.online.as_ref().unwrap().deadline(3);
-        pacer.online_frame_decision(due, 3, 2, second, false, false);
-        let third = push_receipt(due + Duration::from_millis(5), 3);
-        pacer.online_frame_decision(third.received_at, 3, 3, third, false, false);
-        // Frame 4's wait ends in a recovery: counted, not timed.
-        let due = pacer.online.as_ref().unwrap().deadline(4);
-        pacer.online_frame_decision(due, 4, 3, third, false, false);
-        let fourth = push_receipt(due + Duration::from_millis(500), 4);
-        pacer.online_frame_decision(fourth.received_at, 4, 4, fourth, false, true);
-        let status = pacer.online_pacing_status().unwrap();
-        assert_eq!(status.underruns, 3);
-        assert_eq!(status.underrun_wait_micros, 35_000);
-        assert_eq!(status.max_underrun_wait_micros, 30_000);
-    }
-
-    #[test]
-    fn pushed_reserve_decays_across_render_paced_catch_up_bursts() {
-        let start = Instant::now();
-        let tick = Duration::from_nanos(1_000_000_000 / 45);
-        let mut pacer = LocalFramePacer::new();
-        pacer.online_frame_decision(start, 1, 1, push_receipt(start, 1), false, false);
-        let late = push_receipt(start + tick + Duration::from_millis(15), 2);
-        pacer.online_frame_decision(late.received_at, 2, 2, late, false, false);
-        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 15_000);
-        // A 15Hz renderer services three on-time frames per pass, so every
-        // pass starts a short catch-up. Six seconds must still decay.
-        let mut next = 3;
-        for pass in 1..=90 {
-            let frontier = 2 + pass * 3;
-            let receipt = push_receipt(start + tick * (frontier - 1), frontier);
-            let now = receipt.received_at + Duration::from_millis(1);
-            while next <= frontier
-                && pacer
-                    .online_frame_decision(now, next, frontier, receipt, false, false)
-                    .admits()
-            {
-                next += 1;
-            }
-        }
-        assert!(next > 260, "the passes kept up");
-        assert!(pacer.online_pacing_status().unwrap().reserve_micros <= 10_000);
     }
 
     #[test]
@@ -1408,415 +1828,986 @@ mod tests {
         assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 0);
     }
 
-    /// At 45 Hz the relay sends three frames a turn, together when the last
-    /// is due: playout spreads them a frame apart, a turn's span behind, and
-    /// only frames past a turn and one more are a backlog.
     #[test]
-    fn a_three_frame_turn_plays_evenly_and_catches_up_only_past_the_turn() {
-        use OnlineFrameDecision::*;
+    fn jitter_reserve_absorbs_turn_scale_jitter_without_adding_clean_link_delay() {
         let start = Instant::now();
-        let tick = Duration::from_nanos(1_000_000_000 / 45);
+        let turn = Duration::from_nanos(3 * 1_000_000_000 / 45);
         let mut pacer = LocalFramePacer::new();
-        let turn = push_receipt(start, 3);
-        let mut decisions = Vec::new();
-        for (now, next) in [(start, 1), (start, 2), (start + tick, 2), (start + tick, 3)] {
-            decisions.push(pacer.online_frame_decision(now, next, 3, turn, false, false));
-        }
+
+        // Clean on-time delivery keeps reserve at zero.
+        pacer.online_frame_decision(start, 1, 3, push_receipt(start, 3), false, false);
+        let clean = push_receipt(start + turn, 6);
+        pacer.online_frame_decision(clean.received_at, 4, 6, clean, false, false);
+        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 0);
+
+        // 45 ms jitter on a lossy/jittery link is learned past the old 20 ms cap.
+        let jittered = push_receipt(start + turn * 2 + Duration::from_millis(45), 9);
+        pacer.online_frame_decision(jittered.received_at, 7, 9, jittered, false, false);
+        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 45_000);
+
+        // Extreme spikes still bound at one turn (~66.7 ms at 45 Hz) / 80 ms.
+        let huge = push_receipt(start + turn * 3 + Duration::from_millis(120), 12);
+        pacer.online_frame_decision(huge.received_at, 10, 12, huge, false, false);
         assert_eq!(
-            decisions,
-            [
-                Run,
-                HoldUntil(start + tick),
-                Run,
-                HoldUntil(start + tick * 2)
-            ]
-        );
-        let mut pacer = LocalFramePacer::new();
-        let ahead = push_receipt(start, 4);
-        assert_eq!(
-            pacer.online_frame_decision(start, 1, 4, ahead, false, false),
-            Run
-        );
-        let mut pacer = LocalFramePacer::new();
-        let backlog = push_receipt(start, 5);
-        assert_eq!(
-            pacer.online_frame_decision(start, 1, 5, backlog, false, false),
-            CatchUp
+            pacer.online_pacing_status().unwrap().reserve_micros,
+            turn.as_micros() as u32
         );
     }
 
     #[test]
-    fn online_render_continuation_is_bounded_and_resets_only_on_present() {
-        let now = crate::util::time::Instant::now();
-        let mut pacer = LocalFramePacer::new();
-        assert!(
-            !pacer.defer_online_render(now, 8, true, Some((10, 100))),
-            "first surface must present"
-        );
-        pacer.record_presented(now, Some(now), Duration::ZERO);
-        assert!(pacer.defer_online_render(now, 32, true, Some((42, 400))));
-        assert!(pacer.render_deferred());
-        pacer.clear_render_continuation();
-        assert!(
-            !pacer.render_deferred(),
-            "hidden/ineligible windows cancel the queued continuation"
-        );
-        assert_eq!(pacer.total_render_deferrals(), 1);
-        assert!(pacer.defer_online_render(now, 32, true, Some((74, 400))));
-        assert!(pacer.defer_online_render(now, 32, true, Some((106, 400))));
-        assert!(
-            !pacer.defer_online_render(now, 32, true, Some((138, 400))),
-            "128 ticks force a present, below the 256-frame checksum history"
-        );
-        pacer.clear_render_continuation();
-        assert!(
-            !pacer.defer_online_render(now, 1, true, Some((139, 400))),
-            "a failed acquisition cannot reset the budget"
-        );
-        pacer.record_presented(now, Some(now), Duration::ZERO);
-        assert!(pacer.defer_online_render(now, 1, true, Some((44, 100))));
-        assert!(!pacer.defer_online_render(
-            now + std::time::Duration::from_millis(50),
-            1,
-            true,
-            Some((45, 100))
-        ));
-        pacer.record_presented(now, None, Duration::ZERO);
-        assert!(
-            !pacer.defer_online_render(now, 1, true, Some((45, 100))),
-            "a loading surface does not replace the first battlefield present"
-        );
-        pacer.record_presented(now, Some(now), Duration::ZERO);
-        for _ in 0..8 {
+    fn multi_turn_playout_with_learned_reserve_does_not_oscillate_or_catch_up() {
+        for fps in [30u16, 45, 60, 90] {
+            let turn_frames = crate::net::live_commands::turn_frames(fps);
+            let turn_span =
+                Duration::from_nanos(u64::from(turn_frames) * 1_000_000_000 / u64::from(fps));
+            let receipt_at = |at: Instant, frame: u32| SequencedTiming {
+                frame,
+                received_at: at,
+                frames_per_second: fps,
+                clock_epoch: 0,
+                turn_frames,
+            };
+
+            let start = Instant::now();
+            let mut pacer = LocalFramePacer::new();
+            let mut next_frame = 1u32;
+            let mut frontier = turn_frames;
+            let mut latest = receipt_at(start, frontier);
+
+            // Simulate 12 consecutive turns: Turn 2 arrives 50 ms late (learning
+            // reserve > 1 frame at every rate), Turn 5 drops and arrives together
+            // with Turn 6 as a single-turn piggyback repair, and all other turns
+            // arrive on schedule.
+            let mut arrivals = Vec::new();
+            for turn_idx in 1..12u32 {
+                let frame_end = (turn_idx + 1) * turn_frames;
+                let nominal = start + turn_span * turn_idx;
+                let arrived = match turn_idx {
+                    1 => nominal + Duration::from_millis(50),
+                    4 => continue, // dropped turn, repaired by turn 5 piggyback
+                    _ => nominal,
+                };
+                arrivals.push((arrived, frame_end));
+            }
+
+            let mut arrival_idx = 0usize;
+            let mut now = start;
+            let end_time = start + turn_span * 13;
+            while now <= end_time {
+                while arrival_idx < arrivals.len() && arrivals[arrival_idx].0 <= now {
+                    let (at, frame_end) = arrivals[arrival_idx];
+                    frontier = frame_end;
+                    latest = receipt_at(at, frame_end);
+                    arrival_idx += 1;
+                }
+                loop {
+                    match pacer.online_frame_decision(now, next_frame, frontier, latest, false, false)
+                    {
+                        OnlineFrameDecision::Run => {
+                            next_frame += 1;
+                        }
+                        OnlineFrameDecision::CatchUp => {
+                            panic!(
+                                "fps={fps} turn={turn_frames} frame={next_frame} frontier={frontier} \
+                                 reserve={}us triggered spurious CatchUp oscillation",
+                                pacer.online_pacing_status().unwrap().reserve_micros
+                            );
+                        }
+                        OnlineFrameDecision::HoldUntil(_)
+                        | OnlineFrameDecision::WaitingForCanonical => break,
+                    }
+                }
+                now += Duration::from_millis(2);
+            }
             assert!(
-                pacer.defer_online_render(now, 1, true, Some((45, 100))),
-                "short chunks alone never force a present"
+                next_frame > frontier,
+                "fps={fps}: expected all frames played smoothly (next={next_frame}, frontier={frontier})"
+            );
+            assert!(
+                pacer.online_pacing_status().unwrap().reserve_micros >= 35_000,
+                "fps={fps}: test must actually exercise reserve > 1 frame"
             );
         }
     }
 
-    /// The draw waits for every frame the playout schedule has made due, not
-    /// only for a backlog: with one 45 Hz turn received on time, its first
-    /// frame is due at once and its second a frame later.
     #[test]
-    fn an_on_time_frame_is_due_without_a_backlog() {
+    fn fast_client_clock_drift_tracks_origin_without_accumulating_underruns() {
+        let fps = 60u16;
+        let turn_frames = crate::net::live_commands::turn_frames(fps);
+        let receipt_at = |at: Instant, frame: u32| SequencedTiming {
+            frame,
+            received_at: at,
+            frames_per_second: fps,
+            clock_epoch: 0,
+            turn_frames,
+        };
         let start = Instant::now();
-        let tick = Duration::from_nanos(1_000_000_000 / 45);
-        let pacer = LocalFramePacer::new();
-        let turn = push_receipt(start, 3);
-        assert!(pacer.online_frame_due(start, 1, 3, turn, false));
-        assert!(!pacer.online_frame_due(start, 2, 3, turn, false));
-        assert!(pacer.online_frame_due(start + tick, 2, 3, turn, false));
-    }
-
-    /// The picture may stand four recent draw times, at least 50 ms; each
-    /// draw moves the smoothed time a quarter of the way.
-    #[test]
-    fn online_render_standing_is_four_recent_draw_times_at_least_50_ms() {
-        let ms = Duration::from_millis;
         let mut pacer = LocalFramePacer::new();
-        let mut now = Instant::now();
-        // Draws of 5 ms, then 85 ms twice: smoothed 5, 25 and 40 ms. The
-        // wait for the screen counts, as it is part of the time to present.
-        for (draw, standing) in [(5, 50), (85, 100), (85, 160)] {
-            let presented = now + ms(draw);
-            pacer.record_presented(presented, Some(now), ms(draw));
-            let before = presented + ms(standing - 1);
-            assert!(pacer.defer_online_render(before, 1, true, Some((10, 20))));
-            let at = presented + ms(standing);
-            assert!(!pacer.defer_online_render(at, 1, true, Some((10, 20))));
-            now = at;
-        }
-    }
+        let mut next_frame = 1u32;
+        let mut frontier = turn_frames;
+        let mut latest = receipt_at(start, frontier);
+        pacer.online_frame_decision(start, next_frame, frontier, latest, false, false);
 
-    /// With VSync the main thread waits for a free picture inside the draw,
-    /// for most of a refresh once two are queued. That wait is not the
-    /// draw's work, which a scrolling view weighs against half a refresh.
-    #[test]
-    fn the_wait_for_the_screen_is_not_draw_work() {
-        let ms = Duration::from_millis;
-        let mut pacer = LocalFramePacer::new();
-        let started = Instant::now();
-        pacer.record_presented(started + ms(7), Some(started), ms(6));
-        assert_eq!(pacer.draw_work(), ms(1));
-        assert_eq!(pacer.draw_cost, Some(ms(7)));
-    }
-
-    #[test]
-    fn online_render_continuation_requires_completed_work_and_next_canonical_frame() {
-        let now = crate::util::time::Instant::now();
-        for (completed, last_completed, next) in [
-            (0, true, Some((10, 20))),
-            (1, false, Some((10, 20))),
-            (1, true, None), // offline, focus/modal/terminal, or exact-step exclusion
-            (1, true, Some((0, 20))),
-            (1, true, Some((21, 20))),
-        ] {
-            let mut pacer = LocalFramePacer::new();
-            pacer.record_presented(now, Some(now), Duration::ZERO);
-            assert!(!pacer.defer_online_render(now, completed, last_completed, next));
-        }
-    }
-
-    #[test]
-    fn canonical_frontier_admits_buffered_ticks_without_a_local_timer_and_bounds_work() {
-        assert!(
-            LocalFramePacer::admits_canonical_frame(0, 0),
-            "startup keeps polling"
-        );
-        assert!(LocalFramePacer::admits_canonical_frame(17, 19));
-        assert!(LocalFramePacer::admits_canonical_frame(19, 19));
-        assert!(
-            !LocalFramePacer::admits_canonical_frame(20, 19),
-            "no missing frame is skipped"
-        );
-        assert!(LocalFramePacer::permits_catch_up(
-            7,
-            std::time::Duration::from_millis(7),
-            false
-        ));
-        assert!(!LocalFramePacer::permits_catch_up(
-            8,
-            std::time::Duration::ZERO,
-            false
-        ));
-        assert!(!LocalFramePacer::permits_catch_up(
-            1,
-            std::time::Duration::from_millis(8),
-            false
-        ));
-    }
-
-    /// VERA watching: a catching-up watcher's service goes on past 8 frames
-    /// and 8 ms, to 50 ms, so a big battle's minutes are not played at one
-    /// frame a picture (docs/Networking.md "Watching").
-    #[test]
-    fn a_catching_up_watcher_runs_long_passes() {
-        let mut pacer = LocalFramePacer::new();
-        let started = Instant::now();
-        let later = started + std::time::Duration::from_millis(20);
-        pacer.begin_service_pass(started, 8, true);
-        assert!(pacer.catch_up_continues(later));
-        assert!(!pacer.catch_up_continues(started + std::time::Duration::from_millis(50)));
-        pacer.begin_service_pass(started, 8, false);
-        assert!(!pacer.catch_up_continues(started));
-    }
-
-    #[test]
-    fn network_fps_uses_millisecond_timer_and_resets_for_rematch() {
-        let mut pacer = LocalFramePacer::new();
-        pacer.record_admitted_frame(17);
-        assert!(!pacer.should_admit(38, 0, Some(45), false));
-        assert!(pacer.should_admit(39, 6, Some(45), false));
-        assert_eq!(pacer.budget_ms(0, Some(45)), Some(22.0));
-        assert!(!pacer.should_admit(49, 0, Some(0), false));
-        assert!(pacer.should_admit(50, 0, Some(0), false));
-        pacer.record_admitted_frame(u64::from(u32::MAX - 7));
-        assert!(pacer.should_admit(8, 6, Some(60), false));
-        pacer.reset_for_immediate_frame();
-        assert!(pacer.should_admit(8, 6, Some(30), false));
-    }
-
-    /// Frames admitted over `duration_ms` by one pass per display refresh,
-    /// each running its due frames as `service_match_runtime` does.
-    fn frames_at_refresh(
-        hz: u64,
-        duration_ms: u64,
-        game_speed: u8,
-        network_fps: Option<u16>,
-    ) -> u32 {
-        let mut pacer = LocalFramePacer::new();
-        let mut frames = 0;
-        for pass in 0..=duration_ms * hz / 1000 {
-            let now = 1_000 + pass * 1000 / hz;
-            let mut attempts = 0;
-            while pacer.should_admit(now, game_speed, network_fps, false)
-                && LocalFramePacer::permits_catch_up(attempts, std::time::Duration::ZERO, false)
-            {
-                let start = pacer.admitted_frame_start_ms(now, game_speed, network_fps);
-                pacer.record_admitted_frame(start);
-                frames += 1;
-                attempts += 1;
+        // Simulate 45 minutes (40,500 turns at 60 Hz) with a +60 ppm faster
+        // client monotonic clock (~162 ms cumulative skew, >2x max_reserve).
+        let turns = 45 * 60 * 15u32;
+        let mut now = start;
+        let mut next_turn_idx = 1u32;
+        let turn_arrival = |turn_idx: u32| -> Instant {
+            let nominal_ns = u64::from(turn_idx * turn_frames) * 1_000_000_000 / u64::from(fps);
+            let skewed_ns = nominal_ns + nominal_ns * 60 / 1_000_000;
+            start + Duration::from_nanos(skewed_ns)
+        };
+        let end_time = turn_arrival(turns) + Duration::from_millis(100);
+        while now <= end_time {
+            while next_turn_idx <= turns && turn_arrival(next_turn_idx) <= now {
+                let at = turn_arrival(next_turn_idx);
+                frontier = (next_turn_idx + 1) * turn_frames;
+                latest = receipt_at(at, frontier);
+                next_turn_idx += 1;
             }
+            loop {
+                match pacer.online_frame_decision(now, next_frame, frontier, latest, false, false) {
+                    OnlineFrameDecision::Run => next_frame += 1,
+                    OnlineFrameDecision::CatchUp => {
+                        panic!("clock drift triggered spurious CatchUp at frame {next_frame}");
+                    }
+                    OnlineFrameDecision::HoldUntil(_)
+                    | OnlineFrameDecision::WaitingForCanonical => break,
+                }
+            }
+            now += Duration::from_millis(16);
         }
-        frames
-    }
 
-    #[test]
-    fn a_60_hz_refresh_keeps_the_native_timer_cadence() {
-        // 45 FPS arms 22 ms (55D55E): frames start at 1000 + 22k up to 4000.
-        assert_eq!(frames_at_refresh(60, 3_000, 0, Some(45)), 137);
-        // GameSpeed 2 waits two buckets (55D7BC): buckets 62, 64, ..., 250.
-        assert_eq!(frames_at_refresh(60, 3_000, 2, None), 95);
-    }
-
-    #[test]
-    fn a_60_hz_refresh_runs_intervals_shorter_than_a_refresh() {
-        // GameSpeed 1 waits one bucket: buckets 62, 63, ..., 250.
-        assert_eq!(frames_at_refresh(60, 3_000, 1, None), 189);
-        // 60 FPS arms 16 ms: frames start at 1000 + 16k up to 4000.
-        assert_eq!(frames_at_refresh(60, 3_000, 0, Some(60)), 188);
-    }
-
-    #[test]
-    fn ninety_ticks_keeps_its_rate_offline_and_on_lan_at_sixty_hz_refresh() {
-        let speed = crate::sim::game_options::GAME_SPEED_90_TPS;
-        assert_eq!(frames_at_refresh(60, 3_000, speed, None), 271);
-        assert_eq!(frames_at_refresh(60, 3_000, speed, Some(90)), 271);
-        let mut pacer = LocalFramePacer::new();
-        pacer.record_admitted_frame(1_000);
-        assert!(!pacer.should_admit(1_011, speed, None, false));
-        assert!(pacer.should_admit(1_012, speed, None, false));
-        assert_eq!(pacer.admitted_frame_start_ms(1_017, speed, None), 1_012);
-        assert!(!pacer.should_admit(1_012, speed, None, true));
-        pacer.record_admitted_frame(1_012);
-        pacer.record_admitted_frame(u64::from(u32::MAX - 7));
-        assert!(pacer.should_admit(8, speed, None, false));
-    }
-
-    #[test]
-    fn a_frame_late_by_a_whole_interval_restarts_from_now() {
-        let mut pacer = LocalFramePacer::new();
-        pacer.record_admitted_frame(1_000);
-        assert_eq!(pacer.admitted_frame_start_ms(1_030, 0, Some(45)), 1_022);
-        assert_eq!(pacer.admitted_frame_start_ms(1_054, 0, Some(45)), 1_054);
-        // A one-bucket interval still forgives one 60 Hz refresh gap.
-        assert_eq!(pacer.admitted_frame_start_ms(1_030, 1, None), 1_008);
-        assert_eq!(pacer.admitted_frame_start_ms(1_040, 1, None), 1_040);
-        assert_eq!(pacer.admitted_frame_start_ms(1_050, 3, None), 1_040);
-        assert_eq!(pacer.admitted_frame_start_ms(1_090, 3, None), 1_090);
-        pacer.record_admitted_frame(u64::from(u32::MAX - 7));
-        assert_eq!(pacer.admitted_frame_start_ms(20, 0, Some(45)) as u32, 14);
-    }
-    #[test]
-    fn wall_clock_process_probe() {
-        if std::env::var_os("VERA20K_PACING_CLOCK_PROBE").is_some() {
-            println!("VERA20K_PACING_CLOCK_MS={}", wall_clock_ms());
-        }
-    }
-
-    #[test]
-    fn wall_clock_continues_between_processes() {
-        // Raw Mouse-saved Flash timestamps use the same clock after a cold
-        // process restart. A new process must not install its own epoch.
-        let before = wall_clock_ms() as u32;
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "app::match_runtime::frame_pacer::tests::wall_clock_process_probe",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("VERA20K_PACING_CLOCK_PROBE", "1")
-            .output()
-            .unwrap();
-        let after = wall_clock_ms() as u32;
-        assert!(output.status.success(), "{output:?}");
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let child: u64 = stdout
-            .split_once("VERA20K_PACING_CLOCK_MS=")
-            .expect("child clock sample")
-            .1
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let child = child as u32;
+        assert!(next_frame > frontier);
+        let status = pacer.online_pacing_status().unwrap();
+        // Each 60 Hz turn drifts only ~4 µs at +60 ppm, so an occasional 16 ms
+        // poll can land inside that 4 µs window before the next turn arrives.
+        // Total wait stays sub-millisecond over 45 minutes instead of hundreds
+        // of seconds.
+        assert!(status.underruns <= 25, "status={status:?}");
+        assert!(status.underrun_wait_micros < 1_000, "status={status:?}");
+        assert!(status.max_underrun_wait_micros <= 100, "status={status:?}");
         assert!(
-            child.wrapping_sub(before) <= after.wrapping_sub(before),
-            "new process clock {child} outside parent samples {before}..{after}"
+            status.reserve_micros <= 1_000,
+            "reserve should stay near zero while origin tracks drift: {status:?}"
+        );
+        let origin_shift = pacer
+            .online
+            .as_ref()
+            .unwrap()
+            .origin_at
+            .saturating_duration_since(start);
+        assert!(
+            origin_shift >= Duration::from_millis(160)
+                && origin_shift <= Duration::from_millis(163),
+            "origin should track ~162 ms clock skew, got {origin_shift:?}"
         );
     }
 
     #[test]
-    fn only_a_services_last_frame_has_no_pass_behind_it() {
-        let started = Instant::now();
-        let at = |millis| started + Duration::from_millis(millis);
-        // GameSpeed 0 never waits, so a frame is always due: the budget
-        // alone ends the service, after eight passes or eight milliseconds.
+    fn standing_route_latency_shift_absorbs_into_origin_and_returns_reserve_to_zero() {
+        let fps = 45u16;
+        let turn_frames = crate::net::live_commands::turn_frames(fps);
+        let receipt_at = |at: Instant, frame: u32| SequencedTiming {
+            frame,
+            received_at: at,
+            frames_per_second: fps,
+            clock_epoch: 0,
+            turn_frames,
+        };
+        let start = Instant::now();
         let mut pacer = LocalFramePacer::new();
-        assert!(!pacer.another_pass_follows(started, 0, 0, None));
-        pacer.begin_service_pass(started, 0, false);
-        assert!(pacer.another_pass_follows(started, 0, 0, None));
-        pacer.begin_service_pass(started, 7, false);
-        assert!(!pacer.another_pass_follows(started, 0, 0, None));
-        // A frame takes the smaller of its last inline and lent times.
-        pacer.begin_service_pass(started, 0, false);
-        pacer.record_frame_cost(Duration::from_millis(9), true);
-        assert!(!pacer.another_pass_follows(started, 0, 0, None));
-        pacer.record_frame_cost(Duration::from_millis(5), false);
-        assert_eq!(pacer.expected_frame_cost(), Duration::from_millis(5));
-        assert!(pacer.another_pass_follows(at(2), 0, 0, None));
-        assert!(!pacer.another_pass_follows(at(3), 0, 0, None));
-        pacer.end_service();
-        assert!(!pacer.another_pass_follows(started, 0, 0, None));
+        let mut next_frame = 1u32;
+        let mut frontier = turn_frames;
+        let mut latest = receipt_at(start, frontier);
+        pacer.online_frame_decision(start, next_frame, frontier, latest, false, false);
 
-        // A timed speed's frame admitted on time has nothing due behind it.
-        let mut paced = LocalFramePacer::new();
-        paced.begin_service_pass(started, 0, false);
-        paced.record_admitted_frame(32);
-        assert!(!paced.another_pass_follows(started, 32, 1, None));
-        assert!(paced.another_pass_follows(started, 32 + FRAME_BUCKET_MS, 1, None));
-    }
+        // 0..4s: baseline (+0 ms)
+        // 4..18s: standing +35 ms route shift (< max_reserve)
+        // 18..32s: standing +155 ms route shift (+120 ms jump, > max_reserve)
+        // 32..36s: route recovers back to +35 ms (-120 ms improvement)
+        let turns = 36 * 15u32;
+        let turn_arrival = |turn_idx: u32| -> Instant {
+            let nominal_ns = u64::from(turn_idx * turn_frames) * 1_000_000_000 / u64::from(fps);
+            let extra_ms = if turn_idx < 4 * 15 {
+                0
+            } else if turn_idx < 18 * 15 {
+                35
+            } else if turn_idx < 32 * 15 {
+                155
+            } else {
+                35
+            };
+            start + Duration::from_nanos(nominal_ns) + Duration::from_millis(extra_ms)
+        };
 
-    /// Online, the relay's frontier admits the next frame, not the local
-    /// timer: a frame the relay has sealed is caught up in another pass, and
-    /// one beyond its frontier is not.
-    #[test]
-    fn an_online_frame_the_relay_sealed_has_another_pass_behind_it() {
-        let started = Instant::now();
-        let mut pacer = LocalFramePacer::new();
-        pacer.begin_service_pass(started, 0, false);
-        let receipt = push_receipt(started, 40);
-        assert!(pacer.another_online_pass_follows(started, 11, 40, Some((receipt, false))));
-        assert!(!pacer.another_online_pass_follows(started, 41, 40, Some((receipt, false))));
-        // Without the online clock (a pause), the frontier alone decides.
-        assert!(pacer.another_online_pass_follows(started, 11, 40, None));
-        assert!(!pacer.another_online_pass_follows(started, 41, 40, None));
-        pacer.begin_service_pass(started, 7, false);
-        assert!(!pacer.another_online_pass_follows(started, 11, 40, Some((receipt, false))));
-    }
-
-    #[test]
-    fn timed_speeds_require_the_exact_bucket_distance() {
-        for speed in MIN_TIMED_GAME_SPEED..=MAX_TIMED_GAME_SPEED {
-            let mut pacer = LocalFramePacer::new();
-            pacer.record_admitted_frame(32);
-            let deadline = 32 + u64::from(speed) * FRAME_BUCKET_MS;
-            assert!(!pacer.should_admit(deadline - 1, speed, None, false));
-            assert!(pacer.should_admit(deadline, speed, None, false));
-            assert_eq!(pacer.next_deadline_ms(speed), Some(deadline));
+        let mut next_turn_idx = 1u32;
+        let mut now = start;
+        let mut checked_35 = false;
+        let mut checked_155 = false;
+        let mut underruns_after_155_settle = None;
+        let end_time = turn_arrival(turns) + Duration::from_millis(120);
+        while now <= end_time {
+            while next_turn_idx <= turns && turn_arrival(next_turn_idx) <= now {
+                let at = turn_arrival(next_turn_idx);
+                frontier = (next_turn_idx + 1) * turn_frames;
+                latest = receipt_at(at, frontier);
+                next_turn_idx += 1;
+            }
+            loop {
+                match pacer.online_frame_decision(now, next_frame, frontier, latest, false, false) {
+                    OnlineFrameDecision::Run | OnlineFrameDecision::CatchUp => next_frame += 1,
+                    OnlineFrameDecision::HoldUntil(_)
+                    | OnlineFrameDecision::WaitingForCanonical => break,
+                }
+            }
+            let elapsed = now.saturating_duration_since(start);
+            if !checked_35 && elapsed >= Duration::from_secs(16) {
+                checked_35 = true;
+                let status = pacer.online_pacing_status().unwrap();
+                let origin_shift = pacer
+                    .online
+                    .as_ref()
+                    .unwrap()
+                    .origin_at
+                    .saturating_duration_since(start);
+                // Shifts within max_reserve() advance gradually (~1 ms per 4 s)
+                // so temporary congestion stays in reserve without snap-back
+                // hitching, while origin + reserve stays locked at 35 ms.
+                assert!(
+                    origin_shift >= Duration::from_millis(2)
+                        && origin_shift <= Duration::from_millis(4),
+                    "+35 ms shift should creep gradually: origin_shift={origin_shift:?}"
+                );
+                let total_ms = origin_shift.as_micros() + u128::from(status.reserve_micros);
+                assert!(
+                    (34_000..=36_000).contains(&total_ms),
+                    "origin + reserve must continuously cover +35 ms: shift={origin_shift:?} status={status:?}"
+                );
+            }
+            if !checked_155 && elapsed >= Duration::from_secs(28) {
+                checked_155 = true;
+                let status = pacer.online_pacing_status().unwrap();
+                let origin_shift = pacer
+                    .online
+                    .as_ref()
+                    .unwrap()
+                    .origin_at
+                    .saturating_duration_since(start);
+                assert!(
+                    origin_shift >= Duration::from_millis(88),
+                    "+155 ms shift (> max_reserve) must immediately rescue excess into origin: {origin_shift:?}"
+                );
+                underruns_after_155_settle = Some(status.underruns);
+            }
+            if let Some(before) = underruns_after_155_settle
+                && elapsed >= Duration::from_secs(31)
+                && elapsed < Duration::from_secs(32)
+            {
+                assert_eq!(
+                    pacer.online_pacing_status().unwrap().underruns,
+                    before,
+                    "no further underruns once +155 ms excess is rescued into origin"
+                );
+            }
+            now += Duration::from_millis(10);
         }
-    }
-
-    /// The frame loop wakes for the next frame instead of finding it late on
-    /// a service wake: the time left runs out in the bucket where
-    /// `should_admit` first admits the frame.
-    #[test]
-    fn the_time_to_the_next_frame_ends_where_it_is_admitted() {
-        let mut pacer = LocalFramePacer::new();
-        // No frame has run yet: nothing to wait for.
-        assert_eq!(pacer.until_next_frame(40, 2, None), None);
-        pacer.record_admitted_frame(32);
-        // GameSpeed 2 is two 16 ms buckets: due at 64.
-        let left = |now_ms| pacer.until_next_frame(now_ms, 2, None);
-        assert_eq!(left(40), Some(Duration::from_millis(24)));
-        assert!(!pacer.should_admit(63, 2, None, false));
-        assert_eq!(left(63), Some(Duration::from_millis(1)));
-        assert!(pacer.should_admit(64, 2, None, false));
-        assert_eq!(left(64), Some(Duration::ZERO));
-        assert_eq!(left(90), Some(Duration::ZERO));
-        // GameSpeed 0 never waits.
-        assert_eq!(pacer.until_next_frame(40, 0, None), None);
+        assert!(checked_35 && checked_155);
+        // After the route drops back from +155 ms to +35 ms, origin snaps back promptly.
+        let final_origin_shift = pacer
+            .online
+            .as_ref()
+            .unwrap()
+            .scheduled(latest.frame)
+            .saturating_duration_since(
+                start
+                    + Duration::from_nanos(
+                        u64::from(latest.frame - turn_frames) * 1_000_000_000 / u64::from(fps),
+                    ),
+            );
+        assert_eq!(final_origin_shift, Duration::from_millis(35));
     }
 
     #[test]
-    fn native_signed_bucket_subtraction_stalls_at_uptime_rollover() {
+    fn steady_link_jitter_does_not_sawtooth_decay_into_repeated_underruns() {
+        let fps = 60u16;
+        let turn_frames = crate::net::live_commands::turn_frames(fps);
+        let receipt_at = |at: Instant, frame: u32| SequencedTiming {
+            frame,
+            received_at: at,
+            frames_per_second: fps,
+            clock_epoch: 0,
+            turn_frames,
+        };
+        let start = Instant::now();
         let mut pacer = LocalFramePacer::new();
-        pacer.record_admitted_frame(u64::from(u32::MAX - 7));
+        let mut next_frame = 1u32;
+        let mut frontier = turn_frames;
+        let mut latest = receipt_at(start, frontier);
+        pacer.online_frame_decision(start, next_frame, frontier, latest, false, false);
 
-        assert!(!pacer.should_admit(u64::from(u32::MAX) + 1, 1, None, false));
+        // 0..30s: repeating 0..3 ms jitter every 6 turns; 30..40s: clean 0 ms.
+        let pattern_ms = [0u64, 2, 1, 3, 0, 2];
+        let turns = 40 * 15u32;
+        let turn_arrival = |turn_idx: u32| -> Instant {
+            let nominal_ns = u64::from(turn_idx * turn_frames) * 1_000_000_000 / u64::from(fps);
+            let jitter_ms = if turn_idx < 30 * 15 {
+                pattern_ms[(turn_idx as usize) % pattern_ms.len()]
+            } else {
+                0
+            };
+            start + Duration::from_nanos(nominal_ns) + Duration::from_millis(jitter_ms)
+        };
+
+        let mut next_turn_idx = 1u32;
+        let mut now = start;
+        let mut underruns_at_2s = None;
+        let mut reserve_at_29s = None;
+        let end_time = turn_arrival(turns) + Duration::from_millis(100);
+        while now <= end_time {
+            while next_turn_idx <= turns && turn_arrival(next_turn_idx) <= now {
+                let at = turn_arrival(next_turn_idx);
+                frontier = (next_turn_idx + 1) * turn_frames;
+                latest = receipt_at(at, frontier);
+                next_turn_idx += 1;
+            }
+            loop {
+                match pacer.online_frame_decision(now, next_frame, frontier, latest, false, false) {
+                    OnlineFrameDecision::Run => next_frame += 1,
+                    OnlineFrameDecision::CatchUp => {
+                        panic!("steady 3 ms jitter triggered spurious CatchUp");
+                    }
+                    OnlineFrameDecision::HoldUntil(_)
+                    | OnlineFrameDecision::WaitingForCanonical => break,
+                }
+            }
+            let elapsed = now.saturating_duration_since(start);
+            if underruns_at_2s.is_none() && elapsed >= Duration::from_secs(2) {
+                underruns_at_2s = Some(pacer.online_pacing_status().unwrap().underruns);
+            }
+            if reserve_at_29s.is_none() && elapsed >= Duration::from_secs(29) {
+                let status = pacer.online_pacing_status().unwrap();
+                assert_eq!(
+                    status.underruns,
+                    underruns_at_2s.unwrap(),
+                    "reserve must hold active 3 ms jitter floor without sawtooth underruns"
+                );
+                reserve_at_29s = Some(status.reserve_micros);
+            }
+            now += Duration::from_millis(4);
+        }
+        assert_eq!(reserve_at_29s, Some(3_000));
+        assert_eq!(
+            pacer.online_pacing_status().unwrap().reserve_micros,
+            0,
+            "reserve must decay back to zero once jitter stops"
+        );
+    }
+
+    #[test]
+    fn observed_blocking_excludes_overdue_time_repeats_recovery_and_clock_resets() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let receipt = |frame, ms, clock_epoch| SequencedTiming {
+            frame,
+            received_at: at(ms),
+            frames_per_second: 60,
+            clock_epoch,
+            turn_frames: 4,
+        };
+        let mut pacer = LocalFramePacer::new();
+        let first = receipt(4, 0, 0);
+        pacer.online_frame_decision(start, 1, 4, first, false, false);
+        for ms in [250, 260] {
+            assert_eq!(
+                pacer.online_frame_decision(at(ms), 5, 4, first, false, false),
+                OnlineFrameDecision::WaitingForCanonical
+            );
+        }
+        let next = receipt(8, 280, 0);
+        let input = |timing, recovery, frame_received_at| {
+            Some(OnlinePacingInputs {
+                timing,
+                recovery,
+                frame_received_at,
+            })
+        };
+        pacer.admits_online_frame(at(310), 5, 8, input(next, None, Some(at(280))), false);
+        let status = pacer.online_pacing_status().unwrap();
+        assert_eq!(status.blocked_micros, 30_000);
+        assert!(status.underrun_wait_micros > status.blocked_micros);
+        // Re-anchor, then interrupt a wait with a second epoch change.
+        let resumed = receipt(8, 320, 1);
+        pacer.admits_online_frame(at(500), 9, 8, input(resumed, None, None), false);
+        let shifted = receipt(12, 900, 2);
+        pacer.admits_online_frame(at(900), 9, 12, input(shifted, None, Some(at(900))), false);
+        pacer.admits_online_frame(at(1100), 13, 12, input(shifted, None, None), false);
+        pacer.admits_online_frame(
+            at(1110),
+            13,
+            12,
+            input(shifted, Some(NetworkRecoveryStatus::Reconnecting), None),
+            false,
+        );
+        pacer.admits_online_frame(
+            at(1250),
+            13,
+            16,
+            input(receipt(16, 1240, 2), None, Some(at(1240))),
+            false,
+        );
+        assert_eq!(pacer.online_pacing_status().unwrap().blocked_micros, 30_000);
+    }
+
+    #[test]
+    fn catch_up_after_a_multi_turn_drain_counts_only_the_first_delayed_frame() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let input = |frame, ms, recovery, first| {
+            Some(OnlinePacingInputs {
+                timing: SequencedTiming {
+                    frame,
+                    received_at: at(ms),
+                    frames_per_second: 60,
+                    clock_epoch: 0,
+                    turn_frames: 4,
+                },
+                recovery,
+                frame_received_at: first,
+            })
+        };
+        let mut pacer = LocalFramePacer::new();
+        pacer.admits_online_frame(start, 1, 4, input(4, 0, None, Some(start)), false);
+        assert!(!pacer.admits_online_frame(at(100), 5, 4, input(4, 0, None, None), false));
+        let backlog = Some(NetworkRecoveryStatus::CatchingUp { frames: 36 });
+        assert!(!pacer.admits_online_frame(at(600), 5, 4, input(4, 0, backlog, None), false));
+        let burst = input(40, 770, backlog, Some(at(700)));
+        assert!(pacer.admits_online_frame(at(780), 5, 40, burst, false));
+        pacer.admits_online_frame(at(782), 6, 40, burst, false);
+        assert_eq!(
+            pacer.online_pacing_status().unwrap().blocked_micros,
+            600_000
+        );
+    }
+
+    #[test]
+    fn underrun_recovery_learns_total_lateness_without_stalling_or_double_counting() {
+        let fps = 60u16;
+        let turn_frames = crate::net::live_commands::turn_frames(fps);
+        let turn_span =
+            Duration::from_nanos(u64::from(turn_frames) * 1_000_000_000 / u64::from(fps));
+        let receipt_at = |at: Instant, frame: u32| SequencedTiming {
+            frame,
+            received_at: at,
+            frames_per_second: fps,
+            clock_epoch: 0,
+            turn_frames,
+        };
+
+        // Case A: Dropped turn repaired on time by the next turn while reserve
+        // is already > half a turn (35 ms vs 66.7 ms turn). `observe` sees zero
+        // inter-receipt jitter and zero lateness for frame 16; underrun recovery
+        // must learn the full 1-turn requirement instead of stalling on wait (31.7 ms).
+        let start = Instant::now();
+        let mut pacer = LocalFramePacer::new();
+        let r1 = receipt_at(start, 4);
+        pacer.online_frame_decision(start, 1, 4, r1, false, false);
+        // Learn 35 ms reserve from turn 2, then return on-time at turn 3.
+        let r2 = receipt_at(start + turn_span + Duration::from_millis(35), 8);
+        pacer.online_frame_decision(r2.received_at, 5, 8, r2, false, false);
+        let r3 = receipt_at(start + turn_span * 2, 12);
+        pacer.online_frame_decision(r3.received_at, 9, 12, r3, false, false);
+        assert_eq!(pacer.online_pacing_status().unwrap().reserve_micros, 35_000);
+
+        // Turn 4 (frames 13..=16) is dropped; frame 13 underruns after 3*turn + 35ms.
+        let underrun_at = start + turn_span * 3 + Duration::from_millis(36);
+        assert_eq!(
+            pacer.online_frame_decision(underrun_at, 13, 12, r3, false, false),
+            OnlineFrameDecision::WaitingForCanonical
+        );
+        // Turn 5 (frames 17..=20) repairs turn 4 on schedule at 4*turn (~31.7ms wait < 35ms reserve).
+        let r5 = receipt_at(start + turn_span * 4, 20);
+        pacer.online_frame_decision(r5.received_at, 13, 20, r5, false, false);
+        assert_eq!(
+            pacer.online_pacing_status().unwrap().reserve_micros,
+            turn_span.as_micros() as u32,
+            "underrun recovery must learn total base-deadline lateness, not excess wait"
+        );
+
+        // Case B: No double-counting when observe() already learns the spike.
+        let mut pacer2 = LocalFramePacer::new();
+        let a1 = receipt_at(start, 4);
+        pacer2.online_frame_decision(start, 1, 4, a1, false, false);
+        let a2 = receipt_at(start + turn_span + Duration::from_millis(10), 8);
+        pacer2.online_frame_decision(a2.received_at, 5, 8, a2, false, false);
+        let a3 = receipt_at(start + turn_span * 2, 12);
+        pacer2.online_frame_decision(a3.received_at, 9, 12, a3, false, false);
+        assert_eq!(
+            pacer2.online_pacing_status().unwrap().reserve_micros,
+            10_000
+        );
+        let underrun2_at = start + turn_span * 3 + Duration::from_millis(12);
+        assert_eq!(
+            pacer2.online_frame_decision(underrun2_at, 13, 12, a3, false, false),
+            OnlineFrameDecision::WaitingForCanonical
+        );
+        let a4 = receipt_at(start + turn_span * 3 + Duration::from_millis(25), 16);
+        pacer2.online_frame_decision(a4.received_at, 13, 16, a4, false, false);
+        assert_eq!(
+            pacer2.online_pacing_status().unwrap().reserve_micros,
+            25_000,
+            "must learn exact 25 ms requirement without double-counting to 40 ms"
+        );
+    }
+
+    #[test]
+    fn stall_or_transient_spikes_do_not_advance_origin() {
+        let start = Instant::now();
+        let mut pacer = LocalFramePacer::new();
+        let r0 = push_receipt(start, 3);
+        pacer.online_frame_decision(start, 1, 3, r0, false, false);
+
+        // A 5-second packet stall followed by 35 post-stall receipts (>= min
+        // receipts, spanning ~2.3 s < ORIGIN_DRIFT_WINDOW) must not shift
+        // origin_at forward (prior silence must not count toward window span).
+        for idx in 1..=35u32 {
+            let nominal = Duration::from_nanos(u64::from(idx * 3) * 1_000_000_000 / 45);
+            let stall = push_receipt(start + nominal + Duration::from_secs(5), (idx + 1) * 3);
+            pacer.online_frame_decision(
+                stall.received_at,
+                idx * 3 + 1,
+                stall.frame,
+                stall,
+                false,
+                false,
+            );
+        }
+        assert_eq!(
+            pacer.online.as_ref().unwrap().origin_at,
+            start,
+            "post-stall burst spanning < ORIGIN_DRIFT_WINDOW must not move origin"
+        );
+
+        // A mid-window 4.5-second stall with 25 pre-stall and 10 post-stall
+        // receipts (35 total >= ORIGIN_DRIFT_MIN_RECEIPTS, total span > 6 s)
+        // must reset the floor window via ORIGIN_DRIFT_STALL_RESET instead of
+        // combining pre- and post-stall packets to advance origin_at.
+        let mut pacer_mid = LocalFramePacer::new();
+        pacer_mid.online_frame_decision(start, 1, 3, r0, false, false);
+        for idx in 1..=25u32 {
+            let nominal = Duration::from_nanos(u64::from(idx * 3) * 1_000_000_000 / 45);
+            let pre = push_receipt(start + nominal + Duration::from_millis(40), (idx + 1) * 3);
+            pacer_mid.online_frame_decision(
+                pre.received_at,
+                idx * 3 + 1,
+                pre.frame,
+                pre,
+                false,
+                false,
+            );
+        }
+        for idx in 26..=35u32 {
+            let nominal = Duration::from_nanos(u64::from(idx * 3) * 1_000_000_000 / 45);
+            let after_stall = push_receipt(
+                start + nominal + Duration::from_millis(4_500),
+                (idx + 1) * 3,
+            );
+            pacer_mid.online_frame_decision(
+                after_stall.received_at,
+                idx * 3 + 1,
+                after_stall.frame,
+                after_stall,
+                false,
+                false,
+            );
+        }
+        assert_eq!(
+            pacer_mid.online.as_ref().unwrap().origin_at,
+            start,
+            "mid-window stall must reset floor window instead of advancing origin"
+        );
+
+        // Transient +40 ms jitter spikes mixed with on-time packets over 10 seconds
+        // keep the window floor at 0 and leave origin_at anchored at start.
+        let mut pacer2 = LocalFramePacer::new();
+        pacer2.online_frame_decision(start, 1, 3, r0, false, false);
+        for idx in 1..=150u32 {
+            let extra = if idx % 5 == 0 {
+                Duration::from_millis(40)
+            } else {
+                Duration::ZERO
+            };
+            let nominal = Duration::from_nanos(u64::from(idx * 3) * 1_000_000_000 / 45);
+            let r = push_receipt(start + nominal + extra, (idx + 1) * 3);
+            pacer2.online_frame_decision(r.received_at, idx * 3 + 1, r.frame, r, false, false);
+        }
+        assert_eq!(
+            pacer2.online.as_ref().unwrap().origin_at,
+            start,
+            "transient spikes mixed with on-time arrivals must not advance origin"
+        );
+    }
+
+    #[test]
+    fn route_shift_with_active_jitter_preserves_post_shift_jitter_reserve() {
+        let fps = 60u16;
+        let turn_frames = crate::net::live_commands::turn_frames(fps);
+        let receipt_at = |at: Instant, frame: u32| SequencedTiming {
+            frame,
+            received_at: at,
+            frames_per_second: fps,
+            clock_epoch: 0,
+            turn_frames,
+        };
+        let start = Instant::now();
+        let mut pacer = LocalFramePacer::new();
+        let mut next_frame = 1u32;
+        let mut frontier = turn_frames;
+        let mut latest = receipt_at(start, frontier);
+        pacer.online_frame_decision(start, next_frame, frontier, latest, false, false);
+
+        // Standing +60 ms shift combined with 0..20 ms jitter (80 ms peak >
+        // 66.7 ms max_reserve): once +60 ms absorbs into origin, reserve must
+        // keep the ~20 ms active jitter headroom instead of dropping to 6.7 ms.
+        let jitter_pattern = [0u64, 10, 20, 5, 15, 0];
+        let turns = 14 * 15u32;
+        let turn_arrival = |turn_idx: u32| -> Instant {
+            let nominal_ns = u64::from(turn_idx * turn_frames) * 1_000_000_000 / u64::from(fps);
+            let jitter = jitter_pattern[(turn_idx as usize) % jitter_pattern.len()];
+            start + Duration::from_nanos(nominal_ns) + Duration::from_millis(60 + jitter)
+        };
+        let mut next_turn_idx = 1u32;
+        let mut now = start;
+        let mut underruns_after_settle = None;
+        let mut checked_steady_after_settle = false;
+        let end_time = turn_arrival(turns) + Duration::from_millis(120);
+        while now <= end_time {
+            while next_turn_idx <= turns && turn_arrival(next_turn_idx) <= now {
+                let at = turn_arrival(next_turn_idx);
+                frontier = (next_turn_idx + 1) * turn_frames;
+                latest = receipt_at(at, frontier);
+                next_turn_idx += 1;
+            }
+            loop {
+                match pacer.online_frame_decision(now, next_frame, frontier, latest, false, false) {
+                    OnlineFrameDecision::Run | OnlineFrameDecision::CatchUp => next_frame += 1,
+                    OnlineFrameDecision::HoldUntil(_)
+                    | OnlineFrameDecision::WaitingForCanonical => break,
+                }
+            }
+            let elapsed = now.saturating_duration_since(start);
+            if underruns_after_settle.is_none() && elapsed >= Duration::from_secs(5) {
+                let status = pacer.online_pacing_status().unwrap();
+                let origin_shift = pacer
+                    .online
+                    .as_ref()
+                    .unwrap()
+                    .origin_at
+                    .saturating_duration_since(start);
+                // Peak 80 ms exceeds max_reserve (~66.7 ms) by ~13.3 ms, so
+                // origin rescues that excess while reserve stays at max_reserve
+                // covering all [46.7..66.7 ms] arrivals with zero follow-ups.
+                assert!(
+                    origin_shift >= Duration::from_millis(13)
+                        && origin_shift <= Duration::from_millis(15),
+                    "origin should rescue ~13.3 ms excess beyond max_reserve: {origin_shift:?}"
+                );
+                assert!(
+                    status.reserve_micros >= 65_000,
+                    "post-shift reserve must keep full active jitter headroom: {status:?}"
+                );
+                underruns_after_settle = Some(status.underruns);
+            }
+            if !checked_steady_after_settle
+                && elapsed >= Duration::from_secs(13)
+                && elapsed < Duration::from_secs(14)
+            {
+                checked_steady_after_settle = true;
+                assert_eq!(
+                    pacer.online_pacing_status().unwrap().underruns,
+                    underruns_after_settle.unwrap(),
+                    "preserved post-shift jitter reserve must prevent follow-up underruns"
+                );
+            }
+            now += Duration::from_millis(8);
+        }
+        assert!(checked_steady_after_settle);
+    }
+
+    #[test]
+    fn negative_clock_skew_combined_drift_jitter_and_delayed_watcher_track_cleanly() {
+        let start = Instant::now();
+
+        // 1. Negative clock skew (-60 ppm) at 60 Hz snaps earlier with 0 underruns and 0 reserve.
+        let fps = 60u16;
+        let turn_frames = crate::net::live_commands::turn_frames(fps);
+        let mut pacer_neg = LocalFramePacer::new();
+        let make_receipt = |at: Instant, frame: u32, turn_frames: u32| SequencedTiming {
+            frame,
+            received_at: at,
+            frames_per_second: fps,
+            clock_epoch: 0,
+            turn_frames,
+        };
+        let mut latest = make_receipt(start, turn_frames, turn_frames);
+        pacer_neg.online_frame_decision(start, 1, turn_frames, latest, false, false);
+        for idx in 1..=(10 * 60 * 15u32) {
+            let nominal_ns = u64::from(idx * turn_frames) * 1_000_000_000 / u64::from(fps);
+            let skewed_ns = nominal_ns - nominal_ns * 60 / 1_000_000;
+            latest = make_receipt(
+                start + Duration::from_nanos(skewed_ns),
+                (idx + 1) * turn_frames,
+                turn_frames,
+            );
+            pacer_neg.online_frame_decision(
+                latest.received_at,
+                idx * turn_frames + 1,
+                latest.frame,
+                latest,
+                false,
+                false,
+            );
+        }
+        let neg_status = pacer_neg.online_pacing_status().unwrap();
+        assert_eq!(neg_status.underruns, 0);
+        assert_eq!(neg_status.reserve_micros, 0);
+
+        // 2. Combined +60 ppm fast clock + 0..3 ms steady jitter over 10 minutes.
+        let mut pacer_combo = LocalFramePacer::new();
+        let mut next_frame = 1u32;
+        let mut frontier = turn_frames;
+        let mut latest_combo = make_receipt(start, frontier, turn_frames);
+        pacer_combo.online_frame_decision(start, next_frame, frontier, latest_combo, false, false);
+        let jitter_pattern = [0u64, 2, 1, 3, 0, 2];
+        let combo_turns = 10 * 60 * 15u32;
+        let combo_arrival = |idx: u32| -> Instant {
+            let nominal_ns = u64::from(idx * turn_frames) * 1_000_000_000 / u64::from(fps);
+            let skewed_ns = nominal_ns + nominal_ns * 60 / 1_000_000;
+            let jitter_ms = jitter_pattern[(idx as usize) % jitter_pattern.len()];
+            start + Duration::from_nanos(skewed_ns) + Duration::from_millis(jitter_ms)
+        };
+        let mut idx = 1u32;
+        let mut now = start;
+        let end = combo_arrival(combo_turns) + Duration::from_millis(100);
+        while now <= end {
+            while idx <= combo_turns && combo_arrival(idx) <= now {
+                let at = combo_arrival(idx);
+                frontier = (idx + 1) * turn_frames;
+                latest_combo = make_receipt(at, frontier, turn_frames);
+                idx += 1;
+            }
+            loop {
+                match pacer_combo.online_frame_decision(
+                    now,
+                    next_frame,
+                    frontier,
+                    latest_combo,
+                    false,
+                    false,
+                ) {
+                    OnlineFrameDecision::Run => next_frame += 1,
+                    OnlineFrameDecision::CatchUp => {
+                        panic!("combined drift+jitter triggered CatchUp at frame {next_frame}");
+                    }
+                    OnlineFrameDecision::HoldUntil(_)
+                    | OnlineFrameDecision::WaitingForCanonical => break,
+                }
+            }
+            now += Duration::from_millis(16);
+        }
+        let combo_status = pacer_combo.online_pacing_status().unwrap();
+        assert!(combo_status.underruns <= 10, "{combo_status:?}");
+        assert!(
+            combo_status.underrun_wait_micros < 5_000,
+            "{combo_status:?}"
+        );
+        assert!(
+            combo_status.reserve_micros >= 2_500 && combo_status.reserve_micros <= 4_000,
+            "{combo_status:?}"
+        );
+
+        // 3. Both delayed watchers (`turn_frames = 72`, 1.2 s/turn at 60 Hz)
+        // and undelayed watchers (`turn_frames = 11`, 244 ms/turn at 45 Hz)
+        // with 0..100 ms pull-phase jitter must not wobble origin_at or
+        // trigger CatchUp.
+        for (watch_fps, watch_turn, turns_to_run) in
+            [(60u16, 72u32, 250u32), (45u16, 11u32, 400u32)]
+        {
+            let watch_receipt = |at: Instant, frame: u32| SequencedTiming {
+                frame,
+                received_at: at,
+                frames_per_second: watch_fps,
+                clock_epoch: 0,
+                turn_frames: watch_turn,
+            };
+            let mut pacer_watch = LocalFramePacer::new();
+            let w0 = watch_receipt(start, watch_turn);
+            pacer_watch.online_frame_decision(start, 1, watch_turn, w0, false, false);
+            let mut watch_advances = 0u32;
+            let mut prev_origin_at = start;
+            for w_idx in 1..=turns_to_run {
+                let nominal_ns =
+                    u64::from(w_idx * watch_turn) * 1_000_000_000 / u64::from(watch_fps);
+                let pull_phase_ms = u64::from((w_idx * 37) % 100);
+                let wr = watch_receipt(
+                    start + Duration::from_nanos(nominal_ns) + Duration::from_millis(pull_phase_ms),
+                    (w_idx + 1) * watch_turn,
+                );
+                let decision = pacer_watch.online_frame_decision(
+                    wr.received_at,
+                    w_idx * watch_turn + 1,
+                    wr.frame,
+                    wr,
+                    false,
+                    false,
+                );
+                assert_ne!(decision, OnlineFrameDecision::CatchUp);
+                let cur_origin_at = pacer_watch.online.as_ref().unwrap().origin_at;
+                if cur_origin_at > prev_origin_at {
+                    watch_advances += 1;
+                }
+                prev_origin_at = cur_origin_at;
+            }
+            assert_eq!(
+                watch_advances, 0,
+                "pull-based watcher ({watch_fps} Hz, turn={watch_turn}) must not wobble origin on pull-phase jitter"
+            );
+        }
+
+        // 4. Gradual latency drain after an absorbed shift must let 1 ms/s
+        // decay run instead of pegging reserve at max_reserve() on every tiny
+        // early snap.
+        let mut pacer_drain = LocalFramePacer::new();
+        let d0 = make_receipt(start, turn_frames, turn_frames);
+        pacer_drain.online_frame_decision(start, 1, turn_frames, d0, false, false);
+        let mut drain_next = 1u32;
+        let mut drain_frontier = turn_frames;
+        let mut drain_latest = d0;
+        let drain_turns = 200 * 15u32; // 20 s at +155 ms, 120 s linear drain to 0, 60 s clean
+        let drain_arrival = |turn_idx: u32| -> Instant {
+            let nominal_ns = u64::from(turn_idx * turn_frames) * 1_000_000_000 / u64::from(fps);
+            let delay_us = if turn_idx < 20 * 15 {
+                155_000u64
+            } else if turn_idx < 140 * 15 {
+                let step = u64::from(turn_idx - 20 * 15);
+                155_000u64.saturating_sub(step * 155_000 / (120 * 15))
+            } else {
+                0u64
+            };
+            start + Duration::from_nanos(nominal_ns) + Duration::from_micros(delay_us)
+        };
+        let mut d_turn = 1u32;
+        let mut d_now = start;
+        let mut drain_reserve_sum = 0u128;
+        let mut drain_samples = 0u128;
+        let d_end = drain_arrival(drain_turns) + Duration::from_millis(80);
+        while d_now <= d_end {
+            while d_turn <= drain_turns && drain_arrival(d_turn) <= d_now {
+                let at = drain_arrival(d_turn);
+                drain_frontier = (d_turn + 1) * turn_frames;
+                drain_latest = make_receipt(at, drain_frontier, turn_frames);
+                d_turn += 1;
+            }
+            loop {
+                match pacer_drain.online_frame_decision(
+                    d_now,
+                    drain_next,
+                    drain_frontier,
+                    drain_latest,
+                    false,
+                    false,
+                ) {
+                    OnlineFrameDecision::Run | OnlineFrameDecision::CatchUp => drain_next += 1,
+                    OnlineFrameDecision::HoldUntil(_)
+                    | OnlineFrameDecision::WaitingForCanonical => break,
+                }
+            }
+            let elapsed = d_now.saturating_duration_since(start);
+            if elapsed >= Duration::from_secs(30) && elapsed <= Duration::from_secs(140) {
+                drain_reserve_sum +=
+                    u128::from(pacer_drain.online_pacing_status().unwrap().reserve_micros);
+                drain_samples += 1;
+            }
+            d_now += Duration::from_millis(8);
+        }
+        let mean_drain_reserve_us = drain_reserve_sum / drain_samples.max(1);
+        assert!(
+            mean_drain_reserve_us < 25_000,
+            "gradual drain after rescue must decay reserve smoothly (mean={}us)",
+            mean_drain_reserve_us
+        );
+        assert_eq!(
+            pacer_drain.online_pacing_status().unwrap().reserve_micros,
+            0,
+            "reserve must return to 0 after gradual drain finishes"
+        );
+    }
+
+    #[test]
+    fn flapping_congestion_does_not_oscillate_or_trigger_catch_up() {
+        let fps = 60u16;
+        let turn_frames = crate::net::live_commands::turn_frames(fps);
+        let receipt_at = |at: Instant, frame: u32| SequencedTiming {
+            frame,
+            received_at: at,
+            frames_per_second: fps,
+            clock_epoch: 0,
+            turn_frames,
+        };
+        let start = Instant::now();
+        let mut pacer = LocalFramePacer::new();
+        let mut next_frame = 1u32;
+        let mut frontier = turn_frames;
+        let mut latest = receipt_at(start, frontier);
+        pacer.online_frame_decision(start, next_frame, frontier, latest, false, false);
+
+        // 5 minutes of 0 ms / +50 ms delay flapping every 10 seconds (15 full
+        // on/off cycles, modeling intermittent upload/stream bufferbloat).
+        let turns = 5 * 60 * 15u32;
+        let turn_arrival = |turn_idx: u32| -> Instant {
+            let nominal_ns = u64::from(turn_idx * turn_frames) * 1_000_000_000 / u64::from(fps);
+            let ten_sec_slot = (turn_idx / (10 * 15)) % 2;
+            let delay_ms = if ten_sec_slot == 1 { 50 } else { 0 };
+            start + Duration::from_nanos(nominal_ns) + Duration::from_millis(delay_ms)
+        };
+        let mut next_turn_idx = 1u32;
+        let mut now = start;
+        let mut long_waits = 0u32;
+        let mut prev_wait_us = 0u64;
+        let end_time = turn_arrival(turns) + Duration::from_millis(80);
+        while now <= end_time {
+            while next_turn_idx <= turns && turn_arrival(next_turn_idx) <= now {
+                let at = turn_arrival(next_turn_idx);
+                frontier = (next_turn_idx + 1) * turn_frames;
+                latest = receipt_at(at, frontier);
+                next_turn_idx += 1;
+            }
+            loop {
+                match pacer.online_frame_decision(now, next_frame, frontier, latest, false, false) {
+                    OnlineFrameDecision::Run => next_frame += 1,
+                    OnlineFrameDecision::CatchUp => {
+                        panic!(
+                            "10 s on/off +50 ms congestion triggered CatchUp at frame {next_frame}"
+                        );
+                    }
+                    OnlineFrameDecision::HoldUntil(_)
+                    | OnlineFrameDecision::WaitingForCanonical => break,
+                }
+            }
+            let status = pacer.online_pacing_status().unwrap();
+            if status.underrun_wait_micros > prev_wait_us {
+                if status.underrun_wait_micros - prev_wait_us > 20_000 {
+                    long_waits += 1;
+                }
+                prev_wait_us = status.underrun_wait_micros;
+            }
+            now += Duration::from_millis(4);
+        }
+        assert!(
+            long_waits <= 2,
+            "flapping congestion must not repeat >20 ms stalls across cycles ({long_waits} long waits)"
+        );
     }
 
     #[test]
@@ -1830,29 +2821,6 @@ mod tests {
         assert_eq!(clock.stop(1_130 << 4), 2);
         // A stopped clock (abort/outcome) still reports its accumulated time.
         assert_eq!(clock.elapsed_seconds(5_000 << 4), 2);
-    }
-
-    #[test]
-    fn multiplayer_clock_preserves_native_pause_and_resume_intent() {
-        let mut clock = ScenarioElapsedClock::new();
-        clock.start(0);
-        clock.set_multiplayer_paused(true, 10 << 4);
-        clock.pause(20 << 4); // A native hold enters while the relay is paused.
-        clock.set_multiplayer_paused(false, 30 << 4);
-        assert_eq!(clock.elapsed_buckets(40 << 4), 10);
-        clock.set_multiplayer_paused(true, 40 << 4);
-        // A native hold ends during the shared pause. Audio remains paused,
-        // while this production owner must remember the elapsed resume.
-        crate::app::match_runtime::scenario_pause::resume_with_owners(
-            &mut clock,
-            None,
-            false,
-            true,
-            50 << 4,
-        );
-        assert_eq!(clock.elapsed_buckets(60 << 4), 10);
-        clock.set_multiplayer_paused(false, 70 << 4);
-        assert_eq!(clock.elapsed_buckets(80 << 4), 20);
     }
 
     #[test]
@@ -1895,6 +2863,18 @@ mod tests {
         // timeGetTime wraps before the >>4. Native's uncorrected unsigned
         // subtraction becomes negative only when the score path casts to i32.
         assert_eq!(clock.elapsed_seconds(u64::from(u32::MAX) + 1), -4_473_924);
+    }
+
+    #[test]
+    fn the_scores_time_starts_with_the_battle() {
+        let mut clock = ScenarioElapsedClock::new();
+        clock.start(0);
+        clock.count_from_battle(true, 0);
+        clock.count_from_battle(true, 60_000);
+        clock.count_from_battle(false, 60_000);
+        assert_eq!(clock.elapsed_buckets(60_000), 0);
+        clock.count_from_battle(false, 61_600);
+        assert_eq!(clock.elapsed_buckets(61_600), 100);
     }
 
     #[test]
@@ -1964,5 +2944,216 @@ mod tests {
                 input.name
             );
         }
+    }
+
+    /// Main_Tick's audio pump measures its `> 33 ms` gate at the tick's paced
+    /// start (`sim_tick::pump_audio_service`). At Fast, `Main::ThrottleFrame
+    /// @ 0x0055E160` starts ticks 32 ms apart, so `AudioSystem::Pump @
+    /// 0x00406F70` passes on every other tick, 64 ms apart, on any display.
+    /// The pass that takes a threaded tick back follows the display, and
+    /// measured there the gate also passes sooner.
+    #[test]
+    fn paced_tick_starts_pass_the_audio_gate_every_other_tick_at_fast() {
+        use crate::audio::arbiter::AudioServiceClock;
+        let gaps = |pumps: &[u64]| pumps.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        for refresh_hz in [60, 75, 120, 144] {
+            let mut pacer = LocalFramePacer::new();
+            let (mut tick_gate, mut pass_gate) =
+                (AudioServiceClock::default(), AudioServiceClock::default());
+            let (mut tick_pumps, mut pass_pumps) = (Vec::new(), Vec::new());
+            let mut tick_out = false;
+            // Ten seconds of display passes.
+            for pass in 0..10 * refresh_hz {
+                let now_ms = 1_000 + pass * 1_000 / refresh_hz;
+                // A pass first takes back the tick the last one admitted.
+                if std::mem::take(&mut tick_out) {
+                    let start = pacer.last_frame_start(now_ms).unwrap();
+                    if tick_gate.admit(start) {
+                        tick_pumps.push(start);
+                    }
+                    if pass_gate.admit(now_ms) {
+                        pass_pumps.push(now_ms);
+                    }
+                }
+                if pacer.should_admit(now_ms, 2, None, false) {
+                    let start = pacer.admitted_frame_start_ms(now_ms, 2, None);
+                    pacer.record_admitted_frame(start);
+                    tick_out = true;
+                }
+            }
+            // The first tick starts off a bucket boundary, the rest on one.
+            let tick_gaps = gaps(&tick_pumps[1..]);
+            assert!(tick_gaps.len() > 100, "{refresh_hz} Hz");
+            assert!(
+                tick_gaps.iter().all(|&gap| gap == 64),
+                "{refresh_hz} Hz: {tick_gaps:?}"
+            );
+            assert!(
+                gaps(&pass_pumps).iter().any(|&gap| gap < 64),
+                "{refresh_hz} Hz"
+            );
+        }
+    }
+
+    /// The pacer keeps a start's low 32-bit word, as Main_Tick does; the
+    /// pump's gate reads it back on the full clock, across the word's wrap.
+    #[test]
+    fn last_frame_start_reads_the_recorded_word_on_the_full_clock() {
+        let mut pacer = LocalFramePacer::new();
+        assert_eq!(pacer.last_frame_start(5_000), None);
+        let start = (1u64 << 32) - 8;
+        pacer.record_admitted_frame(start);
+        assert_eq!(pacer.last_frame_start(start), Some(start));
+        assert_eq!(pacer.last_frame_start(start + 40), Some(start));
+        pacer.reanchor(start + 100);
+        assert_eq!(pacer.last_frame_start(start + 120), Some(start + 100));
+        pacer.reset_for_immediate_frame();
+        assert_eq!(pacer.last_frame_start(start + 140), None);
+    }
+
+    /// An overdue online frame runs before the next picture only while the
+    /// one on the screen may stand: until the next draw finds the screen
+    /// ready, or longer where draws themselves take long.
+    #[test]
+    fn another_online_frame_comes_first_while_the_picture_may_stand() {
+        let ms = Duration::from_millis;
+        let start = Instant::now() + ms(1_000);
+        let inputs = Some(OnlinePacingInputs {
+            timing: SequencedTiming {
+                frame: 60,
+                received_at: start,
+                frames_per_second: 60,
+                clock_epoch: 0,
+                turn_frames: 4,
+            },
+            recovery: None,
+            frame_received_at: None,
+        });
+        // The service's own catch-up budget is spent well before 14 ms.
+        let screen = |vsync, millihertz, drew, waited| {
+            let mut pacer = LocalFramePacer::new();
+            pacer.follow_screen(start, vsync, || millihertz);
+            pacer.record_presented(start, Some(start - ms(drew)), ms(waited));
+            pacer.begin_service_pass(start, 0, false);
+            pacer
+        };
+        let serving = || screen(true, Some(60_000), 0, 0);
+        let first = |pacer: &LocalFramePacer, after, frame| {
+            pacer.another_online_frame_first(start + ms(after), frame, 60, inputs)
+        };
+        assert!(!serving().another_online_pass_follows(start + ms(14), 57, 60, inputs));
+        assert!(!first(&serving(), 20, 59), "not due for another 13 ms");
+        for (pacer, stands, screen) in [
+            (serving(), 34, "60 Hz"),
+            (screen(true, Some(144_000), 0, 0), 16, "144 Hz"),
+            (screen(true, Some(30_000), 0, 0), 67, "30 Hz"),
+            (screen(true, None, 0, 0), 50, "unknown rate"),
+            (screen(false, Some(30_000), 0, 0), 16, "no VSync"),
+            (screen(false, None, 10, 0), 40, "draws work for 10 ms"),
+            (screen(true, Some(144_000), 14, 10), 16, "and wait for 10"),
+        ] {
+            assert!(first(&pacer, stands - 1, 57), "{screen}");
+            assert!(!first(&pacer, stands, 57), "{screen}");
+        }
+
+        let mut slow = serving();
+        slow.record_frame_cost(ms(10), false);
+        assert!(first(&slow, 23, 57));
+        assert!(!first(&slow, 24, 57), "too long once this one has ticked");
+
+        // A frame that outlasts two refreshes still follows the lent one.
+        let mut fast = screen(true, Some(144_000), 0, 0);
+        fast.record_frame_cost(ms(17), true);
+        fast.record_frame_cost(ms(18), false);
+        assert!(first(&fast, 17, 57));
+        assert!(!first(&fast, 18, 57), "longer than two frames");
+        fast.record_frame_cost(ms(400), true);
+        assert!(first(&fast, 31, 57));
+        assert!(!first(&fast, 32, 57), "a stalled frame allows 50 ms");
+
+        let mut far = serving();
+        far.count_frames_without_present(MAX_TICKS_BETWEEN_PRESENTS - 2);
+        assert!(first(&far, 20, 57));
+        far.count_frames_without_present(1);
+        assert!(!first(&far, 20, 57), "too many ticks since the picture");
+
+        let mut unshown = LocalFramePacer::new();
+        unshown.begin_service_pass(start, 0, false);
+        assert!(!first(&unshown, 14, 57), "no battlefield picture yet");
+        let mut ended = serving();
+        ended.end_service();
+        assert!(!first(&ended, 14, 57), "outside a service");
+    }
+
+    /// One stalled draw, a match's first one too, does not let the picture
+    /// stand for seconds; draws that stay slow do lengthen it.
+    #[test]
+    fn a_stalled_draw_hardly_lengthens_the_time_a_picture_may_stand() {
+        let start = Instant::now();
+        let mut pacer = LocalFramePacer::new();
+        let mut standing_after = |draws, ms| {
+            for _ in 0..draws {
+                let took = Duration::from_millis(ms);
+                pacer.record_presented(start + took, Some(start), Duration::ZERO);
+            }
+            let standing = pacer.online_render_standing();
+            assert_eq!(pacer.overdue_render_standing(), standing);
+            standing.as_millis()
+        };
+        assert_eq!(standing_after(1, 1_000), 200);
+        assert_eq!(standing_after(40, 16), 64);
+        assert_eq!(standing_after(1, 1_000), 98);
+        assert_eq!(standing_after(40, 16), 64);
+        assert!(standing_after(20, 200) > 700);
+    }
+
+    /// The window can move to another screen, and a hidden one has none.
+    #[test]
+    fn the_screens_rate_is_read_once_a_second_and_kept_while_unknown() {
+        let start = Instant::now();
+        let mut pacer = LocalFramePacer::new();
+        let mut follow = |ms, rate| {
+            let mut asked = false;
+            pacer.follow_screen(start + Duration::from_millis(ms), true, || {
+                asked = true;
+                rate
+            });
+            (asked, pacer.screen_millihertz())
+        };
+        assert_eq!(follow(0, None), (true, None));
+        assert_eq!(follow(999, Some(60_000)), (false, None));
+        assert_eq!(follow(1_000, Some(59_940)), (true, Some(59_940)));
+        assert_eq!(follow(2_000, None), (true, Some(59_940)));
+        assert_eq!(follow(3_000, Some(1_000)), (true, Some(59_940)));
+        assert_eq!(follow(4_000, Some(144_000)), (true, Some(144_000)));
+    }
+
+    #[test]
+    fn permits_catch_up_gives_watchers_full_fast_forward_slice() {
+        assert!(LocalFramePacer::permits_catch_up(
+            7,
+            Duration::from_millis(7),
+            false
+        ));
+        assert!(!LocalFramePacer::permits_catch_up(
+            8,
+            Duration::from_millis(1),
+            false
+        ));
+        assert!(!LocalFramePacer::permits_catch_up(
+            1,
+            Duration::from_millis(8),
+            false
+        ));
+        assert!(LocalFramePacer::permits_catch_up(
+            500,
+            WATCHER_CATCH_UP_SLICE - Duration::from_millis(1),
+            true
+        ));
+        assert!(!LocalFramePacer::permits_catch_up(
+            1,
+            WATCHER_CATCH_UP_SLICE,
+            true
+        ));
     }
 }

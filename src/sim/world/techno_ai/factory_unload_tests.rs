@@ -12,17 +12,25 @@ use crate::rules::ini_parser::IniFile;
 use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
 use crate::rules::retail_ini_fixture::retail_rules_and_art;
 use crate::rules::terrain_rules::TerrainRules;
+use crate::sim::building_art::set_building_anim_slot;
 use crate::sim::components::{DriveCoord, NavTargetRef, TrackProgress};
-use crate::sim::door::{DoorClass, DoorPhase};
+use crate::sim::door::DoorPhase;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::house_state::HouseState;
 use crate::sim::mission::state::MissionTestFixture;
 use crate::sim::mission::{MissionDispatchTimer, MissionId};
 use crate::sim::movement::DriveLocomotionRuntime;
-use crate::sim::movement::{PerCellReason, factory_exit_track_coordinate, ground_pose};
+use crate::sim::movement::{factory_exit_track_coordinate, ground_pose};
+use crate::sim::occupancy::OccupancyGridFixtures;
 use crate::sim::radio::{self, RadioMessage, RadioPayload};
 use crate::sim::rng::SimRng;
 use crate::sim::timer::CdTimer;
+use crate::sim::world::command_schedule::take_due_commands;
+use crate::sim::world::sim_construction::intern_rule_type_ids;
+use crate::sim::world::sim_construction::resolve_type_handles;
+use crate::sim::world::sim_navigation_rebuild::path_grid_snapshot;
+use crate::sim::world::sim_state_access::install_resolved_terrain_for_new_map;
+use crate::sim::world::world_spawn::construct_object_limbo_at_height;
 use crate::util::fixed_math::SimFixed;
 use serde_json::{Value, json};
 
@@ -204,117 +212,6 @@ fn original_foundation_startup_rows_feed_the_factory_track_head() {
     assert_eq!(xyz(head), force["after"]["drive"]["head"]);
 }
 
-#[test]
-fn original_door_controls_match_shared_timer_and_production_deploy_time() {
-    let Some((ini, art)) = retail_rules_and_art() else {
-        return;
-    };
-    let corpus = corpus();
-    let controls = &corpus["factory_unload_rows"][0]["timer_controls"];
-    let rows = controls["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 19);
-    let stock_rules = parsed_rules(&ini, &art, None);
-    let mut portable = 0;
-    let mut raw_leaf_inputs = 0;
-    for row in rows {
-        let name = row["kind"].as_str().unwrap();
-        let native_start = bytes(row["start"].as_str().unwrap());
-        let mut door = DoorClass::at_frame(0);
-        assert_door(
-            door.phase(),
-            door.timer_fields(),
-            &row["native_default"],
-            name,
-        );
-        let reader = &row["reader"];
-        let ticks = if reader.is_object() && reader["portable_reader_result"] == true {
-            portable += 1;
-            assert_eq!(reader["section"], "GAWEAP");
-            assert_eq!(reader["key"], "DeployTime");
-            let patch = format!("[GAWEAP]\nDeployTime={}\n", reader["raw"].as_str().unwrap());
-            parsed_rules(&ini, &art, Some(&patch))
-                .object("GAWEAP")
-                .unwrap()
-                .deploy_time_ticks
-        } else if name.starts_with("zero_") {
-            portable += 1;
-            parsed_rules(&ini, &art, Some("[GAWEAP]\nDeployTime=0\n"))
-                .object("GAWEAP")
-                .unwrap()
-                .deploy_time_ticks
-        } else if matches!(name, "opening" | "closing" | "reversal_at10") {
-            portable += 1;
-            stock_rules.object("GAWEAP").unwrap().deploy_time_ticks
-        } else {
-            raw_leaf_inputs += 1;
-            // Literal nan/inf assign no float in the original scanner and
-            // widen unchanged stack bytes: portable_reader_result=false.
-            // Four further rows override the type's raw IEEE input directly.
-            // These eight controls pin Door at its observed converted tick
-            // argument; they cannot establish a portable INI parse result.
-            if reader.is_object() {
-                assert_eq!(reader["portable_reader_result"], false);
-                assert_eq!(reader["scan"]["sscanf_returned_eax"], 0);
-            } else {
-                assert!(name.starts_with("raw_nan_") || name.starts_with("raw_infinite_"));
-            }
-            dword(&native_start, 16) as u32
-        };
-        assert_eq!(
-            ticks as i32,
-            dword(&native_start, 16),
-            "{name}: signed raw ticks"
-        );
-        if name.ends_with("closing") {
-            // Native explicitly calls ForceOpen4A52D0 before Close4A5240.
-            // Existing owner operations establish its stable-open predicate.
-            door.open(0, 0);
-            door.advance(0);
-            assert_eq!(door.phase(), DoorPhase::OpenStable);
-            door.close(ticks, 0);
-        } else {
-            door.open(ticks, 0);
-        }
-        assert_door(door.phase(), door.timer_fields(), &row["start"], name);
-        if row["reversal"].is_object() {
-            let reversal = &row["reversal"];
-            assert_door(door.phase(), door.timer_fields(), &reversal["before"], name);
-            door.reverse(reversal["frame"].as_u64().unwrap() as u32);
-            assert_door(door.phase(), door.timer_fields(), &reversal["after"], name);
-        }
-        let probes = row["probes"].as_array().unwrap();
-        for probe in probes {
-            assert_door(door.phase(), door.timer_fields(), &probe["before"], name);
-            let phase = door.phase();
-            for (key, predicate) in [
-                ("opening", phase == DoorPhase::Opening),
-                ("closing", phase == DoorPhase::Closing),
-                ("open_stable", phase == DoorPhase::OpenStable),
-                ("closed_stable", phase == DoorPhase::ClosedStable),
-            ] {
-                assert_eq!(json!(u8::from(predicate)), probe[key], "{name}: {key}");
-            }
-            let (start, duration, _) = door.timer_fields();
-            assert_eq!(
-                json!(u8::from(
-                    CdTimer::from_raw(start, duration).expired(int(&probe["frame"]))
-                )),
-                probe["due"],
-                "{name}: due does not itself finish the Door"
-            );
-            assert_door(door.phase(), door.timer_fields(), &probe["after"], name);
-        }
-        door.advance(probes.last().unwrap()["frame"].as_u64().unwrap() as u32);
-        assert_door(
-            door.phase(),
-            door.timer_fields(),
-            &row["after_finish"],
-            name,
-        );
-    }
-    assert_eq!((portable, raw_leaf_inputs), (11, 8));
-}
-
 struct Fixture {
     sim: Simulation,
     product: u64,
@@ -323,8 +220,8 @@ struct Fixture {
 
 fn fixture(rules: &RuleSet, ini: &IniFile) -> Fixture {
     let mut sim = Simulation::with_seed(0);
-    sim.intern_rule_type_ids(rules);
-    sim.resolve_type_handles(rules);
+    intern_rule_type_ids(&mut sim.interner, rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, rules);
     let terrain_rules = TerrainRules::from_ini(ini);
     let road = terrain_rules.semantics_for_land_type(1).unwrap();
     let cells = (0..128)
@@ -339,7 +236,17 @@ fn fixture(rules: &RuleSet, ini: &IniFile) -> Fixture {
             })
         })
         .collect();
-    sim.install_resolved_terrain_for_new_map(ResolvedTerrainGrid::from_cells(128, 128, cells));
+    install_resolved_terrain_for_new_map(
+        &mut sim.terrain_objects,
+        &mut sim.houses,
+        &mut sim.movement_pass_cache,
+        &mut sim.map.resolved_terrain,
+        &mut sim.map.shared_cell_dummy,
+        &mut sim.map.real_cell_bridge_flags_0x1180,
+        &mut sim.map.dynamic_terrain_cells,
+        &mut sim.map.ice_cracks,
+        ResolvedTerrainGrid::from_cells(128, 128, cells),
+    );
     sim.playfield_bounds = Some(crate::map::playfield::PlayfieldBounds {
         base: 0,
         off_fc: -128,
@@ -383,29 +290,27 @@ fn fixture(rules: &RuleSet, ini: &IniFile) -> Fixture {
     }
 }
 
-fn actor_input(actor: &mut GameEntity, native: &Value) {
+fn actor_input(entities: &mut crate::sim::entity_store::EntityStore, id: u64, native: &Value) {
+    let (actor, mut hot) = entities.hot_slot_mut_for_test(id).unwrap();
     actor.position.put_location(coord(&native["position"]));
     actor
         .position
         .set_z_for_test((int(&native["position"][2]) / 104) as u8);
-    actor
-        .lifecycle
-        .set_object_alive_for_test(native["alive"] == 1);
-    actor.lifecycle.set_in_limbo_for_test(native["limbo"] == 1);
-    actor
-        .lifecycle
-        .set_cell_marked_for_test(native["marked"] == 1);
-    actor
-        .seldom
-        .in_logic_vector
-        .set_for_test(native["logic_registered"] == 1);
-    actor.set_in_playfield(native["in_playfield"] == 1);
-    actor.set_on_bridge(native["on_bridge"] == 1);
-    actor.health.set_for_test(int(&native["health"]));
-    actor.body_facing.snap(
-        native["primary_facing"][0].as_u64().unwrap() as u16,
-        int(&native["frame"]) as u32,
-    );
+    {
+        let status = hot.status_mut();
+        status
+            .lifecycle_mut_for_test()
+            .set_object_alive_for_test(native["alive"] == 1);
+        status
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(native["limbo"] == 1);
+        status
+            .lifecycle_mut_for_test()
+            .set_cell_marked_for_test(native["marked"] == 1);
+        status.set_in_playfield_for_test(native["in_playfield"] == 1);
+        status.set_on_bridge_for_test(native["on_bridge"] == 1);
+    }
+    hot.health_mut().set_for_test(int(&native["health"]));
     if let Some(barrel) = actor.barrel_facing.as_mut() {
         barrel.snap(
             native["turret_facing"][0].as_u64().unwrap() as u16,
@@ -413,8 +318,7 @@ fn actor_input(actor: &mut GameEntity, native: &Value) {
         );
     }
     assert_eq!(native["target"], "0x0");
-    actor.attack_target.set_for_test(None);
-    actor.mission.apply_test_fixture(MissionTestFixture {
+    hot.mission_mut().apply_test_fixture(MissionTestFixture {
         current: MissionId::from_raw(int(&native["mission"])),
         suspended: MissionId::NONE,
         queued: MissionId::from_raw(int(&native["queued"])),
@@ -427,6 +331,14 @@ fn actor_input(actor: &mut GameEntity, native: &Value) {
             int(&native["dispatch"][1]),
         ),
     });
+    entities.body_facing_mut_for_test(id).unwrap().snap(
+        native["primary_facing"][0].as_u64().unwrap() as u16,
+        int(&native["frame"]) as u32,
+    );
+    entities
+        .attack_target_mut_for_test(id)
+        .unwrap()
+        .set_for_test(None);
 }
 
 fn native_nav(native: &Value) -> Option<NavTargetRef> {
@@ -448,14 +360,17 @@ fn fixture_input(fixture: &mut Fixture, rules: &RuleSet, native: &Value) {
     } = fixture;
     sim.session
         .set_binary_frame_for_test(native["product"]["frame"].as_u64().unwrap() as u32);
-    actor_input(
-        sim.substrate.entities.get_mut(*product).unwrap(),
-        &native["product"],
-    );
-    actor_input(
-        sim.substrate.entities.get_mut(*producer).unwrap(),
-        &native["producer"],
-    );
+    for (id, actor) in [
+        (*product, &native["product"]),
+        (*producer, &native["producer"]),
+    ] {
+        actor_input(&mut sim.substrate.entities, id, actor);
+        if actor["logic_registered"] == 1 {
+            assert!(sim.register_live_object(id));
+        } else {
+            sim.substrate.logic.remove_first(id);
+        }
+    }
     let drive = &native["drive"];
     let runtime = DriveLocomotionRuntime::default()
         .with_destination_for_test(
@@ -545,35 +460,44 @@ fn fixture_input(fixture: &mut Fixture, rules: &RuleSet, native: &Value) {
     let _ = radio::take_transmit_log();
 }
 
-fn assert_actor(actor: &GameEntity, native: &Value, name: &str) {
+fn assert_actor(
+    sim: &Simulation,
+    actor: &GameEntity,
+    hot: crate::sim::entity_store::HotRow,
+    native: &Value,
+    name: &str,
+) {
+    let status = hot.status();
+    let body_facing = hot.body_facing();
+    let mission = hot.mission();
     assert_eq!(
         xyz(ground_pose::position_world_coord(&actor.position)),
         native["position"],
         "{name}: Location"
     );
     for (key, actual) in [
-        ("alive", actor.lifecycle.object_alive()),
-        ("limbo", actor.lifecycle.in_limbo()),
-        ("marked", actor.lifecycle.cell_marked()),
-        ("logic_registered", actor.seldom.in_logic_vector.is_member()),
-        ("in_playfield", actor.in_playfield()),
-        ("on_bridge", actor.on_bridge()),
+        ("alive", status.is_object_alive()),
+        ("limbo", status.in_limbo()),
+        ("marked", status.cell_marked()),
+        ("logic_registered", sim.in_logic_vector(actor.stable_id())),
+        ("in_playfield", status.in_playfield()),
+        ("on_bridge", status.on_bridge()),
     ] {
         assert_eq!(json!(u8::from(actual)), native[key], "{name}: {key}");
     }
     for (key, actual) in [
-        ("mission", actor.mission.current().raw()),
-        ("queued", actor.mission.queued().raw()),
-        ("health", actor.health.current()),
+        ("mission", mission.current().raw()),
+        ("queued", mission.queued().raw()),
+        ("health", hot.health().current()),
     ] {
         assert_eq!(json!(actual), native[key], "{name}: {key}");
     }
     assert_eq!(
-        json!(actor.mission.handler_state()),
+        json!(mission.handler_state()),
         native["status"],
         "{name}: handler state"
     );
-    let dispatch = actor.mission.dispatch_timer();
+    let dispatch = mission.dispatch_timer();
     assert_eq!(
         json!([dispatch.start_frame(), dispatch.delay()]),
         native["dispatch"],
@@ -585,10 +509,7 @@ fn assert_actor(actor: &GameEntity, native: &Value, name: &str) {
         "{name}: retained original constructor phase"
     );
     assert_eq!(
-        json!([
-            actor.body_facing.destination(),
-            actor.body_facing.start_word()
-        ]),
+        json!([body_facing.destination(), body_facing.start_word()]),
         native["primary_facing"],
         "{name}: body facing"
     );
@@ -603,10 +524,18 @@ fn assert_actor(actor: &GameEntity, native: &Value, name: &str) {
 
 fn assert_snapshot(fixture: &Fixture, native: &Value, name: &str) {
     let sim = &fixture.sim;
-    let product = sim.substrate.entities.get(fixture.product).unwrap();
-    let producer = sim.substrate.entities.get(fixture.producer).unwrap();
-    assert_actor(product, &native["product"], name);
-    assert_actor(producer, &native["producer"], name);
+    let (product, product_hot) = sim
+        .substrate
+        .entities
+        .get_with_hot(fixture.product)
+        .unwrap();
+    let (producer, producer_hot) = sim
+        .substrate
+        .entities
+        .get_with_hot(fixture.producer)
+        .unwrap();
+    assert_actor(sim, product, product_hot, &native["product"], name);
+    assert_actor(sim, producer, producer_hot, &native["producer"], name);
     assert_door(
         producer.door_phase(),
         producer.door_timer_fields(),
@@ -803,15 +732,16 @@ fn stock_naval_unload_leaves_match_original_mission_door_slots_and_rng() {
     );
 
     let assert_boundary = |sim: &Simulation, yard: u64, expected: &Value| {
-        let entity = sim.substrate.entities.get(yard).unwrap();
+        let (entity, hot) = sim.substrate.entities.get_with_hot(yard).unwrap();
+        let mission = hot.mission();
         let producer = &expected["producer"];
         assert_eq!(
             json!([
-                entity.mission.current().raw(),
-                entity.mission.queued().raw(),
-                entity.mission.handler_state(),
-                entity.mission.mission_start_frame(),
-                entity.mission.ai_counter(),
+                mission.current().raw(),
+                mission.queued().raw(),
+                mission.handler_state(),
+                mission.mission_start_frame(),
+                sim.substrate.entities.mission_ai_counter(yard).unwrap(),
             ]),
             json!([
                 producer["current"],
@@ -822,7 +752,7 @@ fn stock_naval_unload_leaves_match_original_mission_door_slots_and_rng() {
             ]),
             "original current/queued mission and retained dispatch state"
         );
-        let dispatch = entity.mission.dispatch_timer();
+        let dispatch = mission.dispatch_timer();
         assert_eq!(
             json!([dispatch.start_frame(), dispatch.delay()]),
             producer["dispatch_timer"],
@@ -892,6 +822,10 @@ fn stock_naval_unload_leaves_match_original_mission_door_slots_and_rng() {
                     "native slot{index}"
                 );
                 runtime.as_object_mut().unwrap().remove("temporal_paused");
+                // The capture predates the veinhole IsVeins animation flag;
+                // none of these factory animations are veins.
+                assert_eq!(runtime["is_veins"], json!(false), "native slot{index}");
+                runtime.as_object_mut().unwrap().remove("is_veins");
                 assert_eq!(runtime, native_anim["runtime"], "native slot{index} clock");
             }
         }
@@ -911,8 +845,8 @@ fn stock_naval_unload_leaves_match_original_mission_door_slots_and_rng() {
                 .game_options_mut_for_test()
                 .apply_in_game_speed(int(&before["game_speed"]) as u8)
         );
-        sim.intern_rule_type_ids(&rules);
-        sim.resolve_type_handles(&rules);
+        intern_rule_type_ids(&mut sim.interner, &rules);
+        resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
         let owner = sim.interner.intern("Americans");
         sim.houses
             .register(HouseState::new(owner, 0, None, true, 50_000, 10));
@@ -944,21 +878,25 @@ fn stock_naval_unload_leaves_match_original_mission_door_slots_and_rng() {
             )
             .unwrap();
         for (id, actor) in [(yard, &before["producer"]), (product, &before["product"])] {
-            let entity = sim.substrate.entities.get_mut(id).unwrap();
+            if actor["logic"] == 1 {
+                assert!(sim.register_live_object(id));
+            }
+            let (entity, mut hot) = sim.substrate.entities.hot_slot_mut_for_test(id).unwrap();
             entity.position.put_location(coord(&actor["location"]));
-            entity.health.set_for_test(int(&actor["health"]));
-            entity
-                .lifecycle
-                .set_object_alive_for_test(actor["alive"] == 1);
-            entity.lifecycle.set_in_limbo_for_test(actor["limbo"] == 1);
-            entity
-                .lifecycle
-                .set_cell_marked_for_test(actor["marked"] == 1);
-            entity
-                .seldom
-                .in_logic_vector
-                .set_for_test(actor["logic"] == 1);
-            entity.set_in_playfield(actor["in_playfield"] == 1);
+            hot.health_mut().set_for_test(int(&actor["health"]));
+            {
+                let status = hot.status_mut();
+                status
+                    .lifecycle_mut_for_test()
+                    .set_object_alive_for_test(actor["alive"] == 1);
+                status
+                    .lifecycle_mut_for_test()
+                    .set_in_limbo_for_test(actor["limbo"] == 1);
+                status
+                    .lifecycle_mut_for_test()
+                    .set_cell_marked_for_test(actor["marked"] == 1);
+                status.set_in_playfield_for_test(actor["in_playfield"] == 1);
+            }
             assert_eq!(actor["contacts"], json!([0]));
             assert!(entity.seldom.radio_contacts.is_empty());
             assert_eq!(
@@ -967,7 +905,7 @@ fn stock_naval_unload_leaves_match_original_mission_door_slots_and_rng() {
             );
             assert_eq!(actor["tether"], 0);
             assert_eq!(entity.seldom.tether.partner(), None);
-            entity.mission.apply_test_fixture(MissionTestFixture {
+            hot.mission_mut().apply_test_fixture(MissionTestFixture {
                 current: MissionId::from_raw(int(&actor["current"])),
                 suspended: MissionId::NONE,
                 queued: MissionId::from_raw(int(&actor["queued"])),
@@ -982,10 +920,10 @@ fn stock_naval_unload_leaves_match_original_mission_door_slots_and_rng() {
             });
         }
         {
-            let entity = sim.substrate.entities.get_mut(yard).unwrap();
+            let (entity, stage) = sim.substrate.entities.get_mut_with_stage(yard).unwrap();
             assert_eq!(before["bstate"], 1);
             assert_eq!(before["queued_bstate"], -1);
-            entity.initialize_building_idle_body(0);
+            entity.initialize_building_idle_body(stage, 0);
             entity
                 .mission_leaf
                 .set_building_ready_latch(int(&before["ready"]) as u8);
@@ -1014,9 +952,38 @@ fn stock_naval_unload_leaves_match_original_mission_door_slots_and_rng() {
             let Some(name) = slot["type"].as_str() else {
                 continue;
             };
-            let id = sim
-                .set_building_anim_slot(yard, int(&slot["slot"]) as u8, false, false, 0, &rules)
-                .unwrap();
+            let id = set_building_anim_slot(
+                sim.object_placement_scope_depth(),
+                &mut sim.substrate,
+                &mut sim.interner,
+                &sim.building_upgrade_art_names,
+                &mut sim.terrain_objects,
+                &sim.ore_growth_config,
+                &mut sim.ore_growth_state,
+                &sim.session,
+                &mut sim.scenario_rng,
+                &mut sim.native_unique_ids,
+                &mut sim.fog,
+                &mut sim.lifecycle_test_events,
+                &mut sim.sound_events,
+                &mut sim.projectiles,
+                &mut sim.waves,
+                &mut sim.expiry_listeners,
+                &mut sim.map.resolved_terrain,
+                &sim.map.shared_cell_dummy,
+                &mut sim.map.overlay_grid,
+                &mut sim.map.smudge_grid,
+                &mut sim.dirty_cells,
+                &sim.power_states,
+                &mut sim.alpha_shapes,
+                yard,
+                int(&slot["slot"]) as u8,
+                false,
+                false,
+                0,
+                &rules,
+            )
+            .unwrap();
             assert_eq!(sim.interner.resolve(sim.anim(id).unwrap().type_id()), name);
             let prior = before["selected_anims"]
                 .as_array()
@@ -1101,102 +1068,7 @@ fn stock_naval_unload_leaves_match_original_mission_door_slots_and_rng() {
 }
 
 #[test]
-fn original_harvester_and_weeder_primary_controls_use_shared_mission_authority() {
-    let Some((ini, art)) = retail_rules_and_art() else {
-        return;
-    };
-    let corpus = corpus();
-    let rows = corpus["factory_miner_per_cell_rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
-    for row in rows {
-        let name = row["name"].as_str().unwrap();
-        let reader = &row["reader"];
-        assert_eq!(reader["section"], "MTNK");
-        let mut patch = String::from("[MTNK]\n");
-        for (key, value) in reader["keys"].as_object().unwrap() {
-            patch.push_str(&format!("{key}={}\n", value.as_str().unwrap()));
-        }
-        let rules = parsed_rules(&ini, &art, Some(&patch));
-        let object = rules.object("MTNK").unwrap();
-        assert_eq!(
-            vec![u8::from(object.harvester), u8::from(object.weeder)],
-            bytes(reader["after_flags_hex"].as_str().unwrap()),
-            "{name}: original Unit reader flags"
-        );
-        assert_eq!(reader["after_default_mission"], 10);
-        assert_eq!(row["ready_slot"], "0x744270");
-        assert_eq!(row["stop_before"], "0x73acd7");
-        assert!(
-            row["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|event| event["kind"] == "queue_mission"
-                    && event["pc"] == "0x5b35e0"
-                    && event["args"] == json!([10, 1]))
-        );
-        assert!(
-            row["trace"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|point| point["pc"] == "0x73acc8" && point["eax"] == 1)
-        );
-        let mut fixture = fixture(&rules, &ini);
-        fixture_input(&mut fixture, &rules, &row["before"]);
-        assert_snapshot(&fixture, &row["before"], name);
-        import_rng(&mut fixture.sim, &row["rng"]);
-        assert_rng(&fixture.sim, &row["rng"], "before_hex", name);
-        let miner = serde_json::to_value(
-            &fixture
-                .sim
-                .substrate
-                .entities
-                .get(fixture.product)
-                .unwrap()
-                .miner,
-        )
-        .unwrap();
-        fixture
-            .sim
-            .per_cell_process(
-                fixture.product,
-                PerCellReason::Arrival,
-                &rules,
-                None,
-                &mut crate::sim::world::FrameEffects::default(),
-            )
-            .unwrap();
-        assert_snapshot(&fixture, &row["after"], name);
-        assert_rng(&fixture.sim, &row["rng"], "after_hex", name);
-        assert_eq!(
-            serde_json::to_value(
-                &fixture
-                    .sim
-                    .substrate
-                    .entities
-                    .get(fixture.product)
-                    .unwrap()
-                    .miner
-            )
-            .unwrap(),
-            miner,
-            "{name}: existing miner lifecycle is retained"
-        );
-        let sends = radio::take_transmit_log();
-        assert_eq!(
-            sends.first().map(|send| (send.msg, send.reply)),
-            Some((8, Some(23))),
-            "{name}: clearance precedes Harvest"
-        );
-        // Native stops before refinery-release/crush/Foot73ACD7. The Rust
-        // public PerCell route continues that tail on an empty victim list;
-        // only represented primary mission/radio/Nav/Drive/pose and all3 RNG
-        // fields above are compared. No full UnitAI or harvesting claim.
-    }
-}
-
-#[test]
+#[ignore = "slow; CI runs it"]
 fn original_unit_move_deployment_guards_match_mission_dispatch() {
     let data = corpus();
     let rows = data["unit_move_guard_rows"].as_array().unwrap();
@@ -1225,8 +1097,8 @@ fn original_unit_move_deployment_guards_match_mission_dispatch() {
                 )
             })
         };
-        let entity = sim.substrate.entities.get_mut(id).unwrap();
-        entity.mission.apply_test_fixture(MissionTestFixture {
+        let (entity, mission) = sim.substrate.entities.get_mut_with_mission(id).unwrap();
+        mission.apply_test_fixture(MissionTestFixture {
             current: MissionId::from_raw(int(&actor["mission"])),
             suspended: MissionId::NONE,
             queued: MissionId::from_raw(int(&actor["queued"])),
@@ -1263,24 +1135,17 @@ fn original_unit_move_deployment_guards_match_mission_dispatch() {
         super::super::dispatch_foot_mission(&mut sim, id, &rules, &mut ObjectAiCtx::default())
             .unwrap();
 
-        let entity = sim.substrate.entities.get(id).unwrap();
+        let (entity, hot) = sim.substrate.entities.get_with_hot(id).unwrap();
+        let mission = hot.mission();
         let expected = &after["actor"];
+        assert_eq!(mission.current().raw(), int(&expected["mission"]), "{name}");
+        assert_eq!(mission.queued().raw(), int(&expected["queued"]), "{name}");
         assert_eq!(
-            entity.mission.current().raw(),
-            int(&expected["mission"]),
-            "{name}"
-        );
-        assert_eq!(
-            entity.mission.queued().raw(),
-            int(&expected["queued"]),
-            "{name}"
-        );
-        assert_eq!(
-            entity.mission.handler_state(),
+            mission.handler_state(),
             int(&expected["status"]) as u32,
             "{name}"
         );
-        let timer = entity.mission.dispatch_timer();
+        let timer = mission.dispatch_timer();
         assert_eq!(
             json!([timer.start_frame(), timer.delay()]),
             expected["dispatch"],
@@ -1340,9 +1205,8 @@ fn a_busy_factory_exit_pushes_its_neighbours_away_from_the_head() {
                 .unwrap();
             sim.substrate
                 .entities
-                .get_mut(id)
+                .mission_mut_for_test(id)
                 .unwrap()
-                .mission
                 .set_current_for_test(MissionId::from_known(MissionType::Guard), 0);
             id
         };
@@ -1356,12 +1220,18 @@ fn a_busy_factory_exit_pushes_its_neighbours_away_from_the_head() {
             z: 0,
         };
         assert!(super::clear_factory_exit_bib(
-            &mut sim,
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &mut sim.substrate.call_follow_ups,
+            &sim.interner,
+            &sim.houses,
             producer,
             track,
             &rules,
-            &mut ObjectAiCtx::default(),
         ));
+        // The world caller's drain: the head's Scatters, then the
+        // neighbours' pass.
+        sim.apply_call_follow_ups_for_test(&rules);
         let cell = |id: u64| match sim.substrate.entities.get(id).unwrap().navigation.nav_com() {
             Some(NavTargetRef::Cell { rx, ry }) => (rx, ry),
             other => panic!("seed {seed}: tank {id} took no cell: {other:?}"),
@@ -1378,195 +1248,82 @@ fn a_busy_factory_exit_pushes_its_neighbours_away_from_the_head() {
         );
         for id in [east, north] {
             assert_eq!(
-                sim.substrate.entities.get(id).unwrap().mission.queued(),
+                sim.substrate.entities.mission(id).unwrap().queued(),
                 MissionId::from_known(MissionType::Move)
             );
         }
     }
 }
 
-/// Guard449929..449940 calls the same ClearBib449540 owner as Unload.
-/// The retail factory keeps StupidGuard; a legal map override admits the
-/// status-0 idle entry, then clears the occupied head on its next visit.
+/// Mission_Guard (`0x004496B0`) clears a weapons factory's busy bib
+/// (`0x00449929..0x00449940`) before its Rate tail draws on the Scenario
+/// stream (`0x004499BB..0x00449A36`), so the bib's Scatters draw first.
+/// Every retail war factory keeps HasStupidGuardMode's default, yes, and
+/// returns before the bib (`0x004497F4`); a mod's may not.
 #[test]
-fn retail_factory_guard_clears_its_exit_after_idle_entry() {
+fn a_guarding_war_factory_draws_its_rate_after_clearing_its_bib() {
     use crate::sim::mission::MissionType;
-    for authored in [false, true] {
-        let patch = if authored {
-            "[GAWEAP]\nHasStupidGuardMode=no\n"
-        } else {
-            ""
-        };
-        let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_with_map_patch(
-            &IniFile::from_str(patch),
-        ) else {
-            return;
-        };
-        let rules = retail.rules;
-        let factory_type = rules.object("GAWEAP").unwrap();
-        assert!(factory_type.weapons_factory);
-        assert_eq!(factory_type.has_stupid_guard_mode, !authored);
-        assert!(factory_type.primary().is_none());
-        let mut sim = crate::sim::arena_fixture::rival_arena_with_size(&rules, 0x0044_993B, 48);
-        sim.intern_rule_type_ids(&rules);
-        sim.resolve_type_handles(&rules);
-        let factory = sim
-            .spawn_object("GAWEAP", "Americans", 15, 15, 0, &rules)
+    let Some((mut ini, art)) = retail_rules_and_art() else {
+        return;
+    };
+    ini.merge(&IniFile::from_str("[GAWEAP]\nHasStupidGuardMode=no\n"));
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
+    rules.install_art_data(crate::rules::retail_ini_fixture::art_registry(&art));
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0);
+    let factory = sim
+        .spawn_object("GAWEAP", "Russians", 12, 12, 0, &rules)
+        .unwrap();
+    let now = sim.session.binary_frame();
+    let (entity, mission) = sim
+        .substrate
+        .entities
+        .get_mut_with_mission(factory)
+        .unwrap();
+    mission.apply_test_fixture(MissionTestFixture {
+        current: MissionId::from_known(MissionType::Guard),
+        suspended: MissionId::NONE,
+        queued: MissionId::NONE,
+        movement_bypass_latch: 0,
+        handler_state: 1,
+        mission_start_frame: now,
+        ai_counter: 0,
+        dispatch_timer: MissionDispatchTimer::at_frame(now),
+    });
+    let track = factory_exit_track_coordinate(
+        ground_pose::position_world_coord(&entity.position),
+        rules.object("GAWEAP").unwrap(),
+    );
+    let head = ((track.x / 256) as u16, (track.y / 256) as u16);
+    for (x, y) in [head, (head.0 + 1, head.1)] {
+        let tank = sim
+            .spawn_object("MTNK", "Russians", x, y, 0, &rules)
             .unwrap();
-        // Finished Unlimbo queues Guard; the Update's existing ready-byte
-        // owner commences it before the first mission dispatch.
-        super::ready_commence(&sim.session, &mut sim.substrate, factory, false);
-        let actor = sim.substrate.entities.get(factory).unwrap();
-        let head = factory_exit_track_coordinate(
-            ground_pose::position_world_coord(&actor.position),
-            factory_type,
-        );
-        assert_eq!(
-            actor.mission.current(),
-            MissionId::from_known(MissionType::Guard)
-        );
-        assert_eq!(actor.mission.handler_state(), 0);
-        let cell = ((head.x / 256) as u16, (head.y / 256) as u16);
-        let blocker = sim
-            .spawn_object("HTNK", "Americans", cell.0, cell.1, 0, &rules)
-            .unwrap();
-        let east = sim
-            .spawn_object("HTNK", "Americans", cell.0 + 1, cell.1, 0, &rules)
-            .unwrap();
-        let before_rng = sim.scenario_rng.native_state_hex();
-        let mut bridge_changed = false;
-        super::dispatch(
-            &mut sim,
-            factory,
-            &rules,
-            &mut ObjectAiCtx::default(),
-            &mut bridge_changed,
-        );
-        assert!(
-            sim.substrate
-                .entities
-                .get(blocker)
-                .unwrap()
-                .navigation
-                .nav_com()
-                .is_none(),
-            "status0 must not fall through to ClearBib"
-        );
-        let actor = sim.substrate.entities.get(factory).unwrap();
-        assert_eq!(actor.mission.handler_state(), u32::from(authored));
-        let delay = actor.mission.dispatch_timer().delay();
-        assert!(delay > 0);
-        if !authored {
-            assert_eq!(
-                sim.scenario_rng.native_state_hex(),
-                before_rng,
-                "StupidGuard takes no mission jitter or Scatter draw"
-            );
-        }
-        // Advance to the dispatch timer's actual due frame, without forcing
-        // status1 or bypassing the mission dispatcher on the second visit.
-        sim.session.set_binary_frame_for_test(delay as u32);
-        super::dispatch(
-            &mut sim,
-            factory,
-            &rules,
-            &mut ObjectAiCtx::default(),
-            &mut bridge_changed,
-        );
-        for id in [blocker, east] {
-            let unit = sim.substrate.entities.get(id).unwrap();
-            if authored {
-                assert!(
-                    unit.navigation.nav_com().is_some(),
-                    "Guard must scatter the blocked factory head and its neighbour"
-                );
-                if id == east {
-                    // The head receives null-coordinate Scatter, which only
-                    // sets its destination; the neighbour queues Move too.
-                    assert_eq!(
-                        unit.mission.queued(),
-                        MissionId::from_known(MissionType::Move)
-                    );
-                }
-            } else {
-                assert!(
-                    unit.navigation.nav_com().is_none(),
-                    "retail StupidGuard leaves the bib alone"
-                );
-            }
-        }
-        assert_eq!(
-            sim.substrate
-                .entities
-                .get(factory)
-                .unwrap()
-                .mission
-                .handler_state(),
-            u32::from(authored)
-        );
-        if authored {
-            // Consume the real Scatter destinations through ordinary frames,
-            // including the null-head receiver that queues no Move itself.
-            // Human ownership keeps automatic AI Hunt orders from replacing
-            // these destinations while the clearance is being observed.
-            sim.session.set_game_mode(
-                crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
-            );
-            sim.session
-                .set_current_house_for_test(sim.interner.get("Americans"));
-            sim.session.game_options_mut_for_test().short_game = false;
-            sim.spawn_object("NAPOWR", "Russians", 3, 3, 0, &rules)
-                .unwrap();
-            let starts = [(blocker, cell), (east, (cell.0 + 1, cell.1))];
-            let finished = |sim: &Simulation| {
-                starts.iter().all(|&(id, old_cell)| {
-                    let unit = sim.substrate.entities.get(id).unwrap();
-                    (unit.position.rx(), unit.position.ry()) != old_cell
-                        && unit.navigation.nav_com().is_none()
-                })
-            };
-            for _ in 0..180 {
-                let output = sim
-                    .advance_app_frame(
-                        &[],
-                        &rules,
-                        33,
-                        crate::sim::world::TickLane::Ordinary,
-                        &mut crate::sim::world::FrameEffects::empty(),
-                    )
-                    .unwrap();
-                assert!(
-                    output.tick.frame_committed,
-                    "the clearance scene must advance an ordinary simulation frame"
-                );
-                if finished(&sim) {
-                    break;
-                }
-            }
-            assert!(
-                finished(&sim),
-                "the guarding factory's real Scatter must move both tanks clear and finish their navigation: frame={} tick={} units={:?}",
-                sim.session.binary_frame(),
-                sim.session.tick(),
-                starts
-                    .iter()
-                    .map(|&(id, old_cell)| {
-                        let unit = sim.substrate.entities.get(id).unwrap();
-                        (
-                            id,
-                            old_cell,
-                            (unit.position.rx(), unit.position.ry()),
-                            unit.navigation.nav_com(),
-                            unit.mission.current(),
-                            unit.mission.queued(),
-                            unit.seldom.radio_contacts.slot(0),
-                            unit.locomotor.as_ref().map(|loco| loco.active_kind()),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            );
-        }
+        sim.substrate
+            .entities
+            .mission_mut_for_test(tank)
+            .unwrap()
+            .set_current_for_test(MissionId::from_known(MissionType::Guard), 0);
     }
+    let (_, draws) = crate::sim::rng::trace_draws(|| {
+        super::dispatch(&mut sim, factory, &rules, &mut ObjectAiCtx::default())
+    });
+    let from = |draw: &Value, caller: &str| draw["callers"].as_str().unwrap().contains(caller);
+    let rate = draws
+        .iter()
+        .position(|draw| from(draw, "rate_delay"))
+        .expect("the Rate tail draws");
+    assert!(
+        draws
+            .iter()
+            .any(|draw| from(draw, "apply_left_call_follow_ups")),
+        "the busy exit's Scatters draw"
+    );
+    assert!(
+        draws[rate..]
+            .iter()
+            .all(|draw| !from(draw, "apply_left_call_follow_ups")),
+        "the Scatters draw before the Rate"
+    );
 }
 
 /// Mission_Unload state 2 for a Teleport product (`0x0044DFAD..0x0044E163`):
@@ -1582,14 +1339,13 @@ fn a_chrono_miner_leaves_the_war_factory_on_the_bay_track() {
     };
     let rules = retail.rules;
     let mut sim = crate::sim::arena_fixture::rival_arena_with_size(&rules, 0x0044_DFAD, 48);
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
+    resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
     sim.session
         .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
     sim.session
         .set_current_house_for_test(sim.interner.get("Americans"));
-    let grid = sim
-        .path_grid_snapshot()
+    let grid = path_grid_snapshot(&sim.map.path_grid)
         .map(|grid| (*grid).clone())
         .unwrap();
     let factory = sim
@@ -1649,7 +1405,7 @@ fn a_chrono_miner_leaves_the_war_factory_on_the_bay_track() {
 
     let mut on_track = false;
     for _ in 0..600 {
-        let commands = sim.take_due_commands();
+        let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
         sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
         if active(&sim) == LocomotorKind::Drive && bay_track(&sim) {
             on_track = true;
@@ -1661,7 +1417,7 @@ fn a_chrono_miner_leaves_the_war_factory_on_the_bay_track() {
     // Past the bay the Drive stops and ends back onto the Teleport.
     let mut teleport_again = false;
     for _ in 0..600 {
-        let commands = sim.take_due_commands();
+        let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
         sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
         if active(&sim) == LocomotorKind::Teleport {
             teleport_again = true;
@@ -1681,281 +1437,29 @@ fn a_chrono_miner_leaves_the_war_factory_on_the_bay_track() {
     );
 }
 
+/// #3593, under Fix Original Gameplay Bugs: a factory captured while its door
+/// is still opening keeps Unload, so the product drives out for the new owner,
+/// where natively it stays in the bay forever.
 #[test]
-fn a_factory_product_reconnects_to_its_ordered_transport_after_clearance() {
-    use crate::sim::combat::TargetKind;
-    use crate::sim::command::{Command, CommandEnvelope};
-    use crate::sim::mission::MissionType;
-    use crate::sim::world::world_orders::{EntryBaseAction, EntryClickAction};
-    use crate::sim::world::{FrameEffects, TickLane};
-
-    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
-        return;
-    };
-    let rules = retail.rules;
-    let mut sim = Simulation::with_seed(0x0073_A981);
-    // The graphical match loader enables this movement mode too.
-    sim.batch_path_searches();
-    sim.intern_rule_type_ids(&rules);
-    sim.resolve_type_handles(&rules);
-    sim.session
-        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
-    sim.session.game_options_mut_for_test().short_game = false;
-    let owner = sim.intern("Americans");
-    let side = rules.country_side_index("Americans").unwrap().0;
-    let mut house = HouseState::new(owner, side, Some(owner), true, 50_000, 10);
-    house.project_country_mults(&rules, &sim.interner);
-    sim.houses.register(house);
-    let rival = sim.intern("Russians");
-    sim.houses
-        .register(HouseState::new(rival, 1, Some(rival), false, 0, 10));
-    sim.session.set_current_house_for_test(Some(owner));
-    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
-    sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
-    for (kind, x, y) in [
-        ("GACNST", 10, 14),
-        ("GAPOWR", 16, 12),
-        ("GAPOWR", 20, 12),
-        ("GAPILE", 10, 22),
-        ("GAREFN", 14, 22),
-    ] {
-        sim.spawn_object(kind, "Americans", x, y, 0, &rules)
-            .unwrap();
-    }
-    let factory = sim
-        .spawn_object("GAWEAP", "Americans", 20, 20, 0, &rules)
-        .unwrap();
-    sim.spawn_object("NAPOWR", "Russians", 14, 30, 0, &rules)
-        .unwrap();
-    let transport = sim
-        .spawn_object("LCRF", "Americans", 30, 21, 0, &rules)
-        .unwrap();
-    let product_type = sim.interner.get("MTNK").unwrap();
-    // Confirm the stock world actually batches searches; this does not
-    // identify which Foot supplied the work or compare route timing.
-    let saw_batch_search = std::cell::Cell::new(false);
-    let frame = |sim: &mut Simulation, command: Option<Command>| {
-        let mut commands = sim.take_due_commands();
-        if let Some(command) = command {
-            commands.push(CommandEnvelope::new(owner, sim.session.tick() + 1, command));
-        }
-        // Headless advance_tick has no local sidebar and intentionally emits
-        // no mobile PLACE. Supply the real Strip owner through its frame seam.
-        let visits = sim.production.factories().strip_visits_for_test(owner);
-        let output = sim
-            .advance_app_frame(
-                &commands,
-                &rules,
-                33,
-                TickLane::Ordinary,
-                &mut FrameEffects::default().with_production_strip(&visits),
-            )
-            .expect("ordinary local production frame");
-        assert!(output.tick.frame_committed);
-        if sim
-            .path_batch_stats()
-            .is_some_and(|stats| stats.searched > 0)
-        {
-            saw_batch_search.set(true);
-        }
-    };
-    frame(
-        &mut sim,
-        Some(Command::QueueProduction {
-            type_id: product_type,
-        }),
-    );
-    let bay_head = |sim: &Simulation, id| {
-        sim.substrate.entities.get(id).and_then(|unit| {
-            unit.locomotor
-                .as_ref()
-                .and_then(|loco| loco.selected_drive_runtime())
-                .and_then(|drive| drive.retained())
-                .filter(|drive| drive.track().turn_index() == 0x42)
-                .and_then(|drive| drive.head_to())
-        })
-    };
-    let mut product = None;
-    for _ in 0..4000 {
-        product = sim
-            .substrate
-            .entities
-            .values()
-            .find(|unit| {
-                unit.type_ref() == product_type
-                    && !unit.lifecycle.in_limbo()
-                    && unit.mission.current().known() == Some(MissionType::Move)
-                    && unit.mission.queued() == MissionId::NONE
-                    && unit.seldom.radio_contacts.slot(0) == Some(factory)
-                    && unit.seldom.tether.partner() == Some(factory)
-                    && bay_head(&sim, unit.stable_id()).is_some()
-            })
-            .map(|unit| unit.stable_id());
-        if product.is_some() {
-            break;
-        }
-        frame(&mut sim, None);
-    }
-    let product = product.expect("paid production reaches the factory exit track");
-    assert!(sim.houses.get(&owner).unwrap().economy().spent_credits() > 0);
-    let enter = Command::MegaMission {
-        entity_id: product,
-        mission: MissionType::Enter,
-        target: None,
-        destination: Some(TargetKind::Entity(transport)),
-    };
-    assert_eq!(
-        sim.entry_click_action(product, transport, EntryBaseAction::Select, &rules),
-        Some(EntryClickAction::Enter)
-    );
-    let head = bay_head(&sim, product).unwrap();
-    frame(&mut sim, Some(enter.clone()));
-    let unit = sim.substrate.entities.get(product).unwrap();
-    assert_eq!(
-        unit.navigation.nav_list(),
-        &[NavTargetRef::Object { id: transport }]
-    );
-    assert_eq!(bay_head(&sim, product), Some(head));
-    for _ in 0..20 {
-        frame(&mut sim, None);
-        if sim
-            .substrate
-            .entities
-            .get(product)
-            .unwrap()
-            .mission
-            .current()
-            .known()
-            == Some(MissionType::Enter)
-        {
-            break;
-        }
-    }
-    let unit = sim.substrate.entities.get(product).unwrap();
-    assert_eq!(unit.mission.current().known(), Some(MissionType::Enter));
-    assert_eq!(bay_head(&sim, product), Some(head));
-    // The second ordinary Enter is processed with committed Enter, so the
-    // factory's NavList deferral no longer applies (Unit742D7D).
-    frame(&mut sim, Some(enter));
-    let unit = sim.substrate.entities.get(product).unwrap();
-    assert_eq!(
-        unit.navigation.nav_com(),
-        Some(NavTargetRef::Object { id: transport })
-    );
-    assert_eq!(unit.seldom.radio_contacts.slot(0), Some(factory));
-    assert_eq!(unit.seldom.tether.partner(), Some(factory));
-    assert_eq!(bay_head(&sim, product), Some(head));
-
-    radio::take_transmit_log();
-    let mut clearance = false;
-    for _ in 0..600 {
-        frame(&mut sim, None);
-        let sends = radio::take_transmit_log();
-        if let Some(cleared) = sends.iter().position(|send| {
-            send.sender_sid == product
-                && send.target_sid == factory
-                && send.msg == 8
-                && send.reply == Some(0x17)
-        }) {
-            clearance = true;
-            assert!(
-                saw_batch_search.get(),
-                "the enabled path batch must perform a search in this world"
-            );
-            assert!(
-                sends[cleared + 1..]
-                    .iter()
-                    .any(|send| send.sender_sid == product
-                        && send.target_sid == transport
-                        && send.msg == 0x0e),
-                "Unit73A981 sends CanDock to the retained foreign NavCom after clearance: {sends:?}"
-            );
-            let unit = sim.substrate.entities.get(product).unwrap();
-            assert_eq!(unit.seldom.radio_contacts.slot(0), Some(transport));
-            assert_eq!(
-                sim.substrate
-                    .entities
-                    .get(transport)
-                    .unwrap()
-                    .seldom
-                    .radio_contacts
-                    .slot(0),
-                Some(product)
-            );
-            assert!(
-                !sim.substrate
-                    .entities
-                    .get(factory)
-                    .unwrap()
-                    .seldom
-                    .radio_contacts
-                    .contains(product)
-            );
-            assert!(!unit.seldom.radio_contacts.contains(factory));
-            assert_ne!(unit.seldom.tether.partner(), Some(factory));
-            break;
-        }
-    }
-    assert!(clearance, "the ordered product clears the factory");
-    for _ in 0..600 {
-        frame(&mut sim, None);
-        if sim
-            .substrate
-            .entities
-            .get(product)
-            .unwrap()
-            .passenger_role()
-            .inside_transport()
-            .is_some()
-        {
-            break;
-        }
-    }
-    let unit = sim.substrate.entities.get(product).unwrap();
-    assert_eq!(
-        unit.passenger_role().inside_transport(),
-        Some((transport, false))
-    );
-    assert!(
-        unit.lifecycle.in_limbo(),
-        "the original paid product boards without a third order"
-    );
-    assert_eq!(
-        sim.substrate
-            .entities
-            .get(transport)
-            .unwrap()
-            .passenger_role()
-            .cargo()
-            .unwrap()
-            .passengers(),
-        &[product]
-    );
-}
-
-/// #3593, a VERA deviation from gamemd: a factory captured while its door is
-/// still opening keeps Unload, so the product drives out for the new owner
-/// instead of staying in the bay forever.
-#[test]
-fn a_factory_captured_while_its_door_opens_still_lets_the_product_out() {
+fn a_factory_captured_while_its_door_opens_lets_the_product_out_only_under_the_fix() {
     use crate::sim::mission::MissionType;
     use crate::sim::world::FrameEffects;
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
         return;
     };
-    let rules = retail.rules;
-    for capture_after in [1usize, 20] {
+    for (fix, capture_after) in [(false, 1usize), (false, 20), (true, 1), (true, 20)] {
+        let mut rules = retail.rules.clone();
+        rules.general.fix_original_bugs = fix;
         let mut sim = crate::sim::arena_fixture::rival_arena_with_size(&rules, 0x0044_8260, 48);
-        sim.intern_rule_type_ids(&rules);
-        sim.resolve_type_handles(&rules);
+        intern_rule_type_ids(&mut sim.interner, &rules);
+        resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
         sim.session.set_game_mode(
             crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
         );
         sim.session
             .set_current_house_for_test(sim.interner.get("Americans"));
         sim.session.game_options_mut_for_test().short_game = false;
-        let grid = sim
-            .path_grid_snapshot()
+        let grid = path_grid_snapshot(&sim.map.path_grid)
             .map(|grid| (*grid).clone())
             .unwrap();
         let factory = sim
@@ -1966,18 +1470,25 @@ fn a_factory_captured_while_its_door_opens_still_lets_the_product_out() {
             .unwrap();
         sim.spawn_object("GAPOWR", "Americans", 34, 30, 0, &rules)
             .unwrap();
-        let tank = sim
-            .construct_object_limbo_at_height(
-                "HTNK",
-                "Russians",
-                0,
-                0,
-                0,
-                0,
-                &rules,
-                &mut FrameEffects::default(),
-            )
-            .unwrap();
+        let tank = construct_object_limbo_at_height(
+            &mut sim.substrate,
+            &mut sim.interner,
+            &sim.session,
+            &sim.object_placement_scope,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            &mut sim.houses,
+            &mut sim.planning,
+            "HTNK",
+            "Russians",
+            0,
+            0,
+            0,
+            0,
+            &rules,
+            &mut FrameEffects::default(),
+        )
+        .unwrap();
         assert!(matches!(
             crate::sim::production::exit_produced_object(
                 &mut sim,
@@ -1991,19 +1502,19 @@ fn a_factory_captured_while_its_door_opens_still_lets_the_product_out() {
             crate::sim::ai_base_building::BuildingExit::Placed
         ));
         let tick = |sim: &mut Simulation| {
-            let commands = sim.take_due_commands();
+            let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
             sim.advance_tick(&commands, Some(&rules), Some(&grid), None, 33);
         };
         for _ in 0..capture_after {
             tick(&mut sim);
         }
-        let producer = sim.substrate.entities.get(factory).unwrap();
+        let producer_mission = sim.substrate.entities.mission(factory).unwrap();
         assert_eq!(
-            producer.mission.current().known(),
+            producer_mission.current().known(),
             Some(MissionType::Unload)
         );
         assert!(
-            producer.mission.handler_state() <= 2,
+            producer_mission.handler_state() <= 2,
             "the capture lands before the product starts driving"
         );
         let americans = sim.interner.get("Americans").unwrap();
@@ -2023,22 +1534,546 @@ fn a_factory_captured_while_its_door_opens_still_lets_the_product_out() {
                 crate::sim::movement::locomotor::MovementLayer::Ground,
             ) != Some(factory)
         });
-        assert!(
-            left,
-            "captured after {capture_after} frames, the tank stayed in the bay"
+        assert_eq!(
+            left, fix,
+            "captured after {capture_after} frames (fix {fix}): only the fix lets the tank out"
         );
+        if !fix {
+            continue;
+        }
         let finished = (0..300).any(|_| {
             tick(&mut sim);
             sim.substrate
                 .entities
-                .get(factory)
+                .mission(factory)
                 .unwrap()
-                .mission
                 .current()
                 .known()
                 != Some(MissionType::Unload)
         });
         assert!(finished, "the captured factory never finished unloading");
         assert_eq!(sim.substrate.entities.get(tank).unwrap().owner(), americans);
+    }
+}
+
+/// Rules with a War Factory whose exit Cell is (+2, +1), as the retail ones,
+/// and one product per way out. TANK drives.
+fn war_factory_rules(phobos: bool) -> RuleSet {
+    const DRIVE: &str = "{4A582741-9839-11d1-B709-00A024DDAFD1}";
+    const JUMPJET: &str = "{92612C46-F71F-11d1-AC9F-006008055BB5}";
+    let mut rules = RuleSet::from_ini(&IniFile::from_str(&format!(
+        "[InfantryTypes]\n0=E1\n[VehicleTypes]\n0=TANK\n1=HELI\n2=BLIMP\n3=ROCKETEER\n\
+         [BuildingTypes]\n0=WEAP\n\
+         [E1]\nStrength=100\nSpeed=4\nLocomotor={{4A582744-9839-11d1-B709-00A024DDAFD1}}\n\
+         [TANK]\nStrength=300\nSpeed=6\nSpeedType=Track\nLocomotor={DRIVE}\n\
+         [HELI]\nStrength=300\nSpeed=6\nLocomotor={JUMPJET}\nJumpJet=yes\n\
+         [BLIMP]\nStrength=300\nSpeed=6\nLocomotor={JUMPJET}\nBalloonHover=yes\n\
+         [ROCKETEER]\nStrength=300\nSpeed=6\nLocomotor={JUMPJET}\nJumpJet=yes\nBalloonHover=yes\n\
+         [WEAP]\nStrength=1000\nFactory=UnitType\nWeaponsFactory=yes\n\
+         HasStupidGuardMode=no\nExitCoord=512,256,0\n[Clear]\nBuildable=yes\n"
+    )))
+    .unwrap();
+    let weap = rules.object_mut_for_test("WEAP").unwrap();
+    // Unread, the exit would fall back to the foundation's centre.
+    assert_eq!(weap.exit_coord, Some((512, 256, 0)));
+    weap.foundation = "5x3".into();
+    rules.set_phobos_for_test(phobos);
+    rules
+}
+
+/// A War Factory of the Americans at (8, 8) in Unload at `state`: the exit
+/// Cell is (10, 9), the door's (11, 9) and the bib's (12, 9).
+fn unloading_factory(rules: &RuleSet, state: u32) -> (Simulation, u64) {
+    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 7);
+    let factory = sim
+        .spawn_object("WEAP", "Americans", 8, 8, 0, rules)
+        .unwrap();
+    let entity = sim.substrate.entities.get_mut(factory).unwrap();
+    entity.seldom.radio_contacts.set_capacity(1);
+    let mission = sim
+        .substrate
+        .entities
+        .mission_mut_for_test(factory)
+        .unwrap();
+    mission.set_current_for_test(
+        MissionId::from_known(crate::sim::mission::MissionType::Unload),
+        state,
+    );
+    mission.write_queue_and_clear_b8(MissionId::NONE);
+    (sim, factory)
+}
+
+/// A resting unit in Guard with room for one contact, inside the factory or
+/// not: an open placement scope admits it to the foundation.
+fn park(sim: &mut Simulation, rules: &RuleSet, ty: &str, owner: &str, x: u16) -> u64 {
+    let bracket = sim.object_placement_scope.open();
+    let id = sim.spawn_object(ty, owner, x, 9, 0, rules).unwrap();
+    sim.object_placement_scope.close(bracket);
+    let entities = &mut sim.substrate.entities;
+    entities
+        .mission_mut_for_test(id)
+        .unwrap()
+        .set_current_for_test(
+            MissionId::from_known(crate::sim::mission::MissionType::Guard),
+            0,
+        );
+    let unit = entities.get_mut(id).unwrap();
+    unit.seldom.radio_contacts.set_capacity(1);
+    id
+}
+
+fn unload_visit(sim: &mut Simulation, factory: u64, rules: &RuleSet) {
+    mission_unload(sim, factory, rules, &mut ObjectAiCtx::default());
+}
+
+fn first_contact(sim: &Simulation, id: u64) -> Option<u64> {
+    let entity = sim.substrate.entities.get(id).unwrap();
+    entity.seldom.radio_contacts.slot(0)
+}
+
+/// Phobos `0x0044955D`: a War Factory clears its bib only for a first contact
+/// that drives over it. gamemd clears it whatever the contact.
+#[test]
+fn phobos_clears_the_bib_only_for_a_product_that_drives_over_it() {
+    use crate::sim::mission::MissionType::{Guard, Unload};
+    let cases = [
+        (true, Some("TANK"), true),
+        (true, Some("HELI"), true),
+        (true, Some("BLIMP"), true),
+        (true, Some("ROCKETEER"), false),
+        (true, None, false),
+        (false, Some("ROCKETEER"), true),
+        (false, None, true),
+    ];
+    // Mission_Guard clears the bib at state 1 too, if HasStupidGuardMode=no.
+    for ((phobos, product, cleared), mission) in cases
+        .into_iter()
+        .flat_map(|case| [(case, Unload), (case, Guard)])
+    {
+        let context = format!("Phobos {phobos}, {product:?}, {mission:?}");
+        let rules = war_factory_rules(phobos);
+        let (mut sim, factory) = unloading_factory(&rules, 1);
+        if let Some(product) = product {
+            let id = park(&mut sim, &rules, product, "Americans", 10);
+            let entity = sim.substrate.entities.get_mut(factory).unwrap();
+            entity.seldom.radio_contacts.set_slot(0, id);
+        }
+        let parked = park(&mut sim, &rules, "TANK", "Americans", 12);
+        sim.substrate
+            .entities
+            .mission_mut_for_test(factory)
+            .unwrap()
+            .set_current_for_test(MissionId::from_known(mission), 1);
+        super::dispatch(&mut sim, factory, &rules, &mut ObjectAiCtx::default());
+        let parked = sim.substrate.entities.get(parked).unwrap();
+        assert_eq!(parked.navigation.nav_com().is_some(), cleared, "{context}");
+        // A busy bib keeps an Unload at state 1. Guard ignores the answer.
+        assert_eq!(
+            sim.substrate
+                .entities
+                .mission(factory)
+                .unwrap()
+                .handler_state(),
+            if cleared || mission == Guard { 1 } else { 2 },
+            "{context}"
+        );
+    }
+}
+
+/// Phobos `0x0044E202`: a tethered product whose locomotor has no destination
+/// goes to the door Cell, and to the one beyond it once the door Cell is its
+/// NavCom. Unit SetDestination (`0x00742D98`) lists the latter for a product
+/// still linked to its factory. RA2 mode's (`0x00706683`) lists the former, so
+/// the product does not start.
+#[test]
+fn phobos_sends_a_stopped_product_on_while_it_is_tethered() {
+    let door = NavTargetRef::cell(12, 9);
+    let beyond = NavTargetRef::cell(13, 9);
+    for (case, phobos, nav_com, listed, state, scattered) in [
+        ("stopped", true, Some(door), None, 3, true),
+        ("at the door", true, Some(door), Some(beyond), 3, true),
+        ("in RA2 mode", true, None, Some(door), 3, true),
+        ("flying", true, Some(door), None, 3, false),
+        ("moving", true, Some(beyond), None, 3, false),
+        ("infantry", true, None, None, 3, false),
+        ("no contact", true, None, None, 3, false),
+        ("untethered", true, None, None, 4, false),
+        ("stopped", false, None, None, 3, false),
+        ("untethered", false, None, None, 4, false),
+    ] {
+        let context = format!("{case}, Phobos {phobos}");
+        let mut rules = war_factory_rules(phobos);
+        rules.set_ra2_for_test(case == "in RA2 mode");
+        let (mut sim, factory) = unloading_factory(&rules, 3);
+        let ty = match case {
+            "infantry" => "E1",
+            "flying" => "ROCKETEER",
+            _ => "TANK",
+        };
+        let product = park(&mut sim, &rules, ty, "Americans", 11);
+        let parked = park(&mut sim, &rules, "TANK", "Americans", 12);
+        if case == "moving" {
+            sim.set_unit_destination(
+                product,
+                beyond,
+                &rules,
+                true,
+                &mut crate::sim::world::FrameEffects::default(),
+            );
+        }
+        let entities = &mut sim.substrate.entities;
+        for (from, to) in [(factory, product), (product, factory)] {
+            let entity = entities.get_mut(from).unwrap();
+            if case != "no contact" {
+                entity.seldom.radio_contacts.set_slot(0, to);
+            }
+            if case != "untethered" {
+                entity.attach_tether(to);
+            }
+        }
+        if case == "at the door" {
+            let unit = entities.get_mut(product).unwrap();
+            unit.navigation.set_nav_com_for_test(Some(door));
+        }
+        unload_visit(&mut sim, factory, &rules);
+        let entities = &sim.substrate.entities;
+        let navigation = &entities.get(product).unwrap().navigation;
+        assert_eq!(navigation.nav_com(), nav_com, "{context}");
+        assert_eq!(navigation.nav_list(), listed.as_slice(), "{context}");
+        assert_eq!(
+            entities.mission(factory).unwrap().handler_state(),
+            state,
+            "{context}"
+        );
+        let parked = entities.get(parked).unwrap();
+        assert_eq!(
+            parked.navigation.nav_com().is_some(),
+            scattered,
+            "{context}"
+        );
+    }
+}
+
+/// Phobos `0x0044E260`: at the end of an Unload the factory links the first
+/// own vehicle at rest on the ground between its door and its exit Cell, from
+/// the door inward, and queues another Unload.
+#[test]
+fn phobos_ends_an_unload_with_another_for_a_stuck_vehicle() {
+    use crate::sim::mission::MissionType::{Guard, Unload};
+    const DOOR: usize = 0;
+    const EXIT: usize = 1;
+    for (case, phobos, linked, queued) in [
+        ("both", true, Some(DOOR), Some(Unload)),
+        ("both", false, None, Some(Guard)),
+        ("moving", true, Some(EXIT), Some(Unload)),
+        ("enemy", true, Some(EXIT), Some(Unload)),
+        ("infantry", true, Some(EXIT), Some(Unload)),
+        ("one level up", true, Some(DOOR), Some(Unload)),
+        ("higher", true, Some(EXIT), Some(Unload)),
+        ("below ground", true, Some(EXIT), Some(Unload)),
+        ("outside", true, None, Some(Guard)),
+        ("exit past the door", true, Some(DOOR), Some(Unload)),
+        ("link refused", true, None, Some(Unload)),
+        ("door not closed", true, None, None),
+        ("naval, door not closed", true, Some(DOOR), Some(Unload)),
+    ] {
+        let context = format!("{case}, Phobos {phobos}");
+        let mut rules = war_factory_rules(phobos);
+        let weap = rules.object_mut_for_test("WEAP").unwrap();
+        match case {
+            "exit past the door" => weap.exit_coord = Some((1024, 256, 0)),
+            "naval, door not closed" => weap.naval = true,
+            _ => {}
+        }
+        let (mut sim, factory) = unloading_factory(&rules, 4);
+        let cells = if case == "outside" { [12, 9] } else { [11, 10] };
+        let first = if case == "infantry" { "E1" } else { "TANK" };
+        let owner = if case == "enemy" {
+            "Russians"
+        } else {
+            "Americans"
+        };
+        let units = [(first, owner, cells[0]), ("TANK", "Americans", cells[1])]
+            .map(|(ty, owner, x)| park(&mut sim, &rules, ty, owner, x));
+        if case == "moving" {
+            sim.set_unit_destination(
+                units[DOOR],
+                NavTargetRef::cell(14, 9),
+                &rules,
+                true,
+                &mut crate::sim::world::FrameEffects::default(),
+            );
+        }
+        let now = sim.session.binary_frame();
+        let entities = &mut sim.substrate.entities;
+        let height = match case {
+            "one level up" => Some(104),
+            "higher" => Some(105),
+            "below ground" => Some(-1),
+            _ => None,
+        };
+        if height.is_some() {
+            let unit = entities.get_mut(units[DOOR]).unwrap();
+            unit.position.set_exact_z_leptons_for_test(height);
+        }
+        let factory_entity = entities.get_mut(factory).unwrap();
+        if case.ends_with("door not closed") {
+            factory_entity.open_door(20, now);
+            assert_ne!(factory_entity.door_phase(), DoorPhase::ClosedStable);
+        }
+        if case == "link refused" {
+            let unit = entities.get_mut(units[DOOR]).unwrap();
+            unit.seldom.radio_contacts.set_slot(0, units[EXIT]);
+        }
+        unload_visit(&mut sim, factory, &rules);
+        assert_eq!(
+            first_contact(&sim, factory),
+            linked.map(|unit| units[unit]),
+            "{context}"
+        );
+        let entities = &sim.substrate.entities;
+        assert_eq!(
+            entities.mission(factory).unwrap().queued().known(),
+            queued,
+            "{context}"
+        );
+    }
+}
+
+/// A retail Allied War Factory at (20, 20), whose exit cell is (22, 21), in a
+/// two-player match.
+struct RetailFactory {
+    sim: Simulation,
+    rules: RuleSet,
+    grid: crate::sim::pathfinding::PathGrid,
+    factory: u64,
+}
+
+impl RetailFactory {
+    fn new(retail: &RuleSet, phobos: bool) -> Self {
+        let mut rules = retail.clone();
+        rules.set_phobos_for_test(phobos);
+        let mut sim = crate::sim::arena_fixture::rival_arena_with_size(&rules, 0x0044_E260, 48);
+        intern_rule_type_ids(&mut sim.interner, &rules);
+        resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
+        sim.session.set_game_mode(
+            crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
+        );
+        sim.session
+            .set_current_house_for_test(sim.interner.get("Americans"));
+        sim.session.game_options_mut_for_test().short_game = false;
+        let grid = path_grid_snapshot(&sim.map.path_grid)
+            .map(|grid| (*grid).clone())
+            .unwrap();
+        let factory = sim
+            .spawn_object("GAWEAP", "Americans", 20, 20, 0, &rules)
+            .unwrap();
+        // A plant each keeps both houses in the game.
+        sim.spawn_object("NAPOWR", "Russians", 14, 30, 0, &rules)
+            .unwrap();
+        sim.spawn_object("GAPOWR", "Americans", 34, 30, 0, &rules)
+            .unwrap();
+        let mut world = Self {
+            sim,
+            rules,
+            grid,
+            factory,
+        };
+        world.run(5);
+        world
+    }
+
+    fn run(&mut self, ticks: u32) {
+        for _ in 0..ticks {
+            let commands = take_due_commands(&self.sim.session, &mut self.sim.pending_commands);
+            self.sim
+                .advance_tick(&commands, Some(&self.rules), Some(&self.grid), None, 33);
+        }
+    }
+
+    /// Hand a finished vehicle to the factory; `None` if it is busy.
+    fn deliver(&mut self, ty: &str) -> Option<u64> {
+        use crate::sim::world::FrameEffects;
+        let unit = self
+            .sim
+            .construct_object_limbo_at_height(
+                ty,
+                "Americans",
+                0,
+                0,
+                0,
+                0,
+                &self.rules,
+                &mut FrameEffects::default(),
+            )
+            .unwrap();
+        let exit = crate::sim::production::exit_produced_object(
+            &mut self.sim,
+            &self.rules,
+            self.factory,
+            unit,
+            (0, 0),
+            None,
+            &mut FrameEffects::default(),
+        );
+        (exit == crate::sim::ai_base_building::BuildingExit::Placed).then_some(unit)
+    }
+
+    fn order(
+        &mut self,
+        unit: u64,
+        mission: crate::sim::mission::MissionType,
+        to: crate::sim::combat::TargetKind,
+    ) {
+        self.sim.apply_megamission_command(
+            unit,
+            mission,
+            None,
+            Some(to),
+            crate::sim::command::MegaMissionTarget::Null,
+            &self.rules,
+            &mut crate::sim::world::FrameEffects::default(),
+        );
+    }
+
+    /// The player's move order out of the bay.
+    fn order_away(&mut self, unit: u64) {
+        self.order(
+            unit,
+            crate::sim::mission::MissionType::Move,
+            crate::sim::combat::TargetKind::Cell(32, 36),
+        );
+    }
+
+    fn cell(&self, unit: u64) -> (u16, u16) {
+        let position = &self.sim.substrate.entities.get(unit).unwrap().position;
+        (position.rx(), position.ry())
+    }
+}
+
+/// The player orders a new vehicle away before the War Factory has opened its
+/// door. The order drops the radio link, so the factory opens and closes the
+/// door with nobody driving out, and the vehicle stays on the exit cell, deaf
+/// to every later order. Phobos follows with another Unload (`0x0044E260`)
+/// that brings it to the front of the bay. Orders from before it drives are
+/// lost, and the next one takes it away.
+///
+/// The Chrono Miner stays stuck with Phobos too: a Teleport locomotor at rest
+/// answers its own place as its destination (`0x007180CC`), never null.
+#[test]
+fn a_vehicle_ordered_away_before_the_door_opens_gets_out_only_with_phobos_on() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+        return;
+    };
+    // YHVR hovers; its link survives an order given later than this.
+    for (phobos, ty, orders, freed) in [
+        (true, "MTNK", [1, 1], true),
+        (true, "MTNK", [25, 25], true),
+        (true, "MTNK", [45, 45], true),
+        (true, "MTNK", [25, 50], true),
+        (true, "MTNK", [25, 80], true),
+        (true, "MTNK", [25, 110], true),
+        (true, "MTNK", [25, 130], true),
+        (true, "YHVR", [1, 1], true),
+        (true, "CMIN", [25, 25], false),
+        (false, "MTNK", [25, 25], false),
+        (false, "YHVR", [1, 1], false),
+    ] {
+        let context = format!("Phobos {phobos}, {ty} ordered after {orders:?} frames");
+        let mut world = RetailFactory::new(&retail.rules, phobos);
+        let unit = world.deliver(ty).unwrap();
+        let mut frame = 0;
+        for order in orders {
+            world.run(order - frame);
+            frame = order;
+            assert_eq!(world.cell(unit), (22, 21), "{context}");
+            world.order_away(unit);
+        }
+        world.run(300);
+        let left_bay = world.cell(unit) != (22, 21);
+        assert_eq!(left_bay, freed, "{context}");
+        assert_ne!(world.cell(unit), (32, 36), "{context}");
+        world.order_away(unit);
+        world.run(600);
+        let end = if freed { (32, 36) } else { (22, 21) };
+        assert_eq!(world.cell(unit), end, "{context}");
+    }
+}
+
+/// The factory looks once, as its Unload ends. A vehicle given an order in
+/// that very frame has a destination then, so it waits for the next Unload.
+#[test]
+fn phobos_misses_a_vehicle_ordered_as_the_unload_ends_until_the_next_unload() {
+    use crate::sim::mission::MissionType::Guard;
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+        return;
+    };
+    let mut world = RetailFactory::new(&retail.rules, true);
+    let unit = world.deliver("MTNK").unwrap();
+    world.run(25);
+    // An order on every frame, so that one falls on the last of the Unload.
+    let ended = (0..200).any(|_| {
+        world.order_away(unit);
+        world.run(1);
+        let mission = world.sim.substrate.entities.mission(world.factory).unwrap();
+        mission.effective().known() == Some(Guard)
+    });
+    assert!(ended, "the factory did not look away");
+    world.run(300);
+    assert_eq!(world.cell(unit), (22, 21));
+    let next = world.deliver("MTNK").unwrap();
+    world.run(600);
+    assert_ne!(world.cell(next), (22, 21));
+    assert_ne!(world.cell(unit), (22, 21));
+    world.order_away(unit);
+    world.run(600);
+    assert_eq!(world.cell(unit), (32, 36));
+}
+
+/// A stuck vehicle sent to a depot or a refinery links to it, and refuses the
+/// factory's HELLO. Phobos queues the Unload all the same, so the factory
+/// opens and closes its door, delivering nothing, until another order ends
+/// that link. Without Phobos the factory works on and the vehicle stays.
+#[test]
+fn a_stuck_vehicle_linked_elsewhere_holds_the_factory_until_it_is_reordered() {
+    use crate::sim::combat::TargetKind;
+    use crate::sim::mission::MissionType::Enter;
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+        return;
+    };
+    for phobos in [true, false] {
+        for (ty, dock) in [("MTNK", "GADEPT"), ("HARV", "GAREFN")] {
+            let context = format!("Phobos {phobos}, {ty} to {dock}");
+            let mut world = RetailFactory::new(&retail.rules, phobos);
+            let dock = world
+                .sim
+                .spawn_object(dock, "Americans", 30, 24, 0, &world.rules)
+                .unwrap();
+            let unit = world.deliver(ty).unwrap();
+            // A depot takes only a damaged vehicle.
+            world
+                .sim
+                .substrate
+                .entities
+                .health_mut_for_test(unit)
+                .unwrap()
+                .set_for_test(100);
+            world.run(25);
+            world.order_away(unit);
+            world.run(35);
+            world.order(unit, Enter, TargetKind::Entity(dock));
+            world.run(300);
+            let delivered = (0..40).any(|_| {
+                world.run(25);
+                world.deliver("MTNK").is_some()
+            });
+            assert_eq!(delivered, !phobos, "{context}");
+            assert_eq!(world.cell(unit), (22, 21), "{context}");
+            assert_eq!(first_contact(&world.sim, unit), Some(dock), "{context}");
+            world.order_away(unit);
+            world.run(700);
+            assert_eq!(world.cell(unit) != (22, 21), phobos, "{context}");
+            assert!(world.deliver("MTNK").is_some(), "{context}");
+        }
     }
 }

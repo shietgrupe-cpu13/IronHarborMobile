@@ -11,6 +11,7 @@ use crate::sim::components::Position;
 use crate::sim::intern::InternedId;
 use crate::sim::radar::RadarEventRequest;
 use crate::util::fixed_math::SimFixed;
+use vera20k_sim_world::sim::world::TriggerSoundTarget;
 
 /// The alliance voices MakeAlly and MakeEnemy queue for the local House.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,21 +64,6 @@ pub struct AresUnitLostLine {
     pub eva: InternedId,
     /// A Foot creates the radar event; a building creates none.
     pub radar_event: bool,
-}
-
-/// The native playback destination for a map-authored sound reference.
-#[derive(Debug, Clone)]
-pub enum TriggerSoundTarget {
-    Centered,
-    Eva,
-    Coordinate {
-        coordinate: DriveCoord,
-        flags: u32,
-    },
-    Object {
-        owner: u64,
-        world: crate::sim::anim_class::AnimWorldCoord,
-    },
 }
 
 /// A sound event produced during simulation (combat, death, production).
@@ -287,13 +273,28 @@ pub enum SimSoundEvent {
     /// -1 or an unknown ordinal plays nothing (`0x0075093B`).
     VocCenteredIndex { index: i32 },
     /// `VocClass::PlayAt @ 0x007509E0` of a rules-named sound at an object's
-    /// Location: the mind-control capture, release and overload sounds.
-    /// `audible_to` names the houses a `HouseClass::IsHumanPlayer
-    /// @ 0x0050B6F0` gate admits (the local player must own one of them; the
-    /// app resolves it); `None` plays for everyone.
+    /// Location (building repair/sale, bombs, airstrike aborts, crate pickups,
+    /// overload deaths, etc.). `audible_to` names the houses a
+    /// `HouseClass::IsHumanPlayer @ 0x0050B6F0` gate admits; `None` plays for
+    /// everyone.
     VocAt {
         sound_id: SoundName,
         audible_to: Option<[InternedId; 2]>,
+        rx: u16,
+        ry: u16,
+        sub_x: SimFixed,
+        sub_y: SimFixed,
+        world_z_leptons: i32,
+    },
+    /// Combat/tactical `VocClass::PlayAt @ 0x007509E0` cue scoped to two
+    /// involved houses (`YuriMindControlSound`, NPatch `MindClearedSound`).
+    /// Plays for any involved local player (`HouseClass::IsHumanPlayer`),
+    /// delegated tactical co-op partner (`ControlProjection::can_order`), or
+    /// observer/spectator view without admitting owner-only UI clicks or global
+    /// crate voice lines to observers.
+    TacticalVocAt {
+        sound_id: SoundName,
+        audible_to: [InternedId; 2],
         rx: u16,
         ry: u16,
         sub_x: SimFixed,
@@ -494,6 +495,11 @@ pub enum SimSoundEvent {
     /// `TXT_PLAYER_DEFEATED` with the House's UI name and plays
     /// `EVA_YouHaveLost` for the local House, `EVA_PlayerDefeated` otherwise.
     PlayerDefeated { house: InternedId },
+    /// The GAMESPEED event (`EventClass::Execute` type 13, `0x004C794B`)
+    /// stored `house`'s game speed. Unless `house` is PlayerPtr
+    /// (`0x004C795B..0x004C7962`), the app posts `TXT_PLAYER_CHANGED_SPEED`
+    /// with its UI name in its colour (`0x004C79A1..0x004C79EF`).
+    GameSpeedChanged { house: InternedId },
     /// MakeAlly or MakeEnemy changed `owner`'s alliance with `other` outside
     /// initialization (`sim::house_diplomacy`). With `line`, the app posts
     /// `TXT_HAS_ALLIED` / `TXT_AT_WAR` (owner, other) in the owner's
@@ -505,9 +511,9 @@ pub enum SimSoundEvent {
         line: bool,
         eva: Option<AllianceEva>,
     },
-    /// ForceShield Launch6CD176 plays StartSound before its blackout/curtain
-    /// receivers. The later SuperWeaponLaunched owns only that case's local
-    /// selection/Ready-line cleanup; the original signed deck is retained.
+    /// Stock ForceShield plays StartSound before its receivers (6CD176).
+    /// Stock nuclear plays its launch EVA before or after DigSound (6CDC98
+    /// or 6CDE01), including when the Ares handler resumes this stock arm.
     SuperWeaponActivation {
         sw_type: InternedId,
         world: crate::sim::anim_class::AnimWorldCoord,
@@ -528,6 +534,8 @@ pub enum SimSoundEvent {
     /// what lets the app read both the case index and `StartSound=` off one
     /// object, as `param_1[10]` does. ForceShield carries its activation
     /// through SuperWeaponActivation at the original earlier call site.
+    /// Stock nuclear reports this after its ordered activation, DigSound and
+    /// local cleanup. Accepted Ares handlers report it from their own Launch.
     SuperWeaponLaunched {
         owner: InternedId,
         sw_type: InternedId,
@@ -535,6 +543,20 @@ pub enum SimSoundEvent {
         /// launch case names its own coordinate. Cases with no positional
         /// cue carry the target cell's centre at Z 0, which nothing reads.
         world: crate::sim::anim_class::AnimWorldCoord,
+    },
+    /// [`Self::SuperWeaponLaunched`] for a map trigger (Phobos action 506).
+    /// Launch then runs without its player tail, so the local selection and
+    /// the queued Ready line stay even when `owner` is the local player.
+    SuperWeaponLaunchedByTrigger {
+        owner: InternedId,
+        sw_type: InternedId,
+        world: crate::sim::anim_class::AnimWorldCoord,
+    },
+    /// Stock nuclear Launch reached the PlayerPtr tail (6CDCB3 / 6CDE06).
+    /// Its local targeting and Ready cleanup also runs when no silo was found.
+    NuclearLaunchFinished {
+        owner: InternedId,
+        sw_type: InternedId,
     },
     /// A `CreateRadarEvent` with no local-player test and no sound, on every
     /// client: each admits it on its own radar. Type 13 from
@@ -598,20 +620,26 @@ pub enum SimSoundEvent {
         owner: InternedId,
         world: crate::sim::anim_class::AnimWorldCoord,
     },
-    /// Tank-bunker walls-up cue — emitted on install. App resolves to
+    /// Tank-bunker walls-up cue — emitted on install. The app plays the
+    /// building type's `BunkerWallsUpSound=` when set, otherwise
     /// [AudioVisual] BunkerWallsUpSound (retail "TankBunkerUp"), at the
     /// bunker's Location (`BuildingClass::UpdateBunker @ 0x00458E50` state 5,
     /// `0x0045934A..0x0045936F`).
     BunkerWallsUp {
         world: crate::sim::anim_class::AnimWorldCoord,
+        /// The resolved cue; `None` when no key names a sound.
+        sound: Option<SoundName>,
     },
     /// Tank-bunker walls-down cue — emitted on normal exit / clear teardown.
-    /// App resolves to [AudioVisual] BunkerWallsDownSound (retail "TankBunkerDown"),
+    /// The app plays the building type's `BunkerWallsDownSound=` when set,
+    /// otherwise [AudioVisual] BunkerWallsDownSound (retail "TankBunkerDown"),
     /// at the bunker's Location (`ClearBunker @ 0x00459470`,
     /// `0x004594A2..0x004594C8`; `EmptyBunker @ 0x004595C0`,
     /// `0x004595E7..0x0045960D`).
     BunkerWallsDown {
         world: crate::sim::anim_class::AnimWorldCoord,
+        /// The resolved cue; `None` when no key names a sound.
+        sound: Option<SoundName>,
     },
     /// A paratrooper left the paradrop plane (`AircraftClass::Drop_Payload`
     /// plays `[AudioVisual] ChuteSound=` at the plane's Location,
@@ -644,10 +672,12 @@ pub enum SimSoundEvent {
     /// (10033153), which a handler's NoMessage Flag skips. `sw_type` is the
     /// type whose SWTypeExt the Launch read (a PostClick Super's source); a
     /// handler whose Flags hold both NoMessage and NoCleanup sends none.
+    /// A launch `by_trigger` leaves the Ready line queued.
     AresSuperWeaponFinished {
         owner: InternedId,
         sw_type: InternedId,
         message: bool,
+        by_trigger: bool,
     },
     /// Common Ares Launch10032FC3: every client plays `sw_type`'s
     /// `EVA_Activated` (the PostClick source's for a PostClick Super),
@@ -677,6 +707,20 @@ pub enum SimSoundEvent {
     /// Update10075DE0, the Ares Lightning Storm's start 10036B00): every
     /// client prints Message.Activate.
     AresSuperWeaponActivated {
+        owner: InternedId,
+        sw_type: InternedId,
+    },
+    /// Phobos `SWTypeExt::ApplyActivatedMessage`/`ApplyActivatedEva`: every
+    /// client chooses the Owner/Allies/Enemies message and EVA group by its
+    /// relation with the firing house.
+    PhobosSuperWeaponActivated {
+        owner: InternedId,
+        sw_type: InternedId,
+    },
+    /// Phobos `SWTypeExt::ApplyLinkedSW` changed at least one linked
+    /// superweapon (granted, readied or reset): the firing house's client
+    /// prints `Message.LinkedSWAcquired` and plays `EVA.LinkedSWAcquired`.
+    PhobosSuperWeaponLinkedAcquired {
         owner: InternedId,
         sw_type: InternedId,
     },
@@ -721,6 +765,7 @@ impl SimSoundEvent {
     pub(crate) fn voc_at_location(
         sound_id: SoundName,
         entity: &crate::sim::game_entity::GameEntity,
+        on_bridge: bool,
         terrain: Option<&ResolvedTerrainGrid>,
     ) -> Self {
         Self::VocAt {
@@ -730,7 +775,10 @@ impl SimSoundEvent {
             ry: entity.position.ry(),
             sub_x: entity.position.sub_x(),
             sub_y: entity.position.sub_y(),
-            world_z_leptons: crate::sim::movement::ground_pose::object_location(entity, terrain).z,
+            world_z_leptons: crate::sim::movement::ground_pose::object_location(
+                entity, on_bridge, terrain,
+            )
+            .z,
         }
     }
 
@@ -740,10 +788,18 @@ impl SimSoundEvent {
         sound_id: SoundName,
         coordinate: crate::sim::anim_class::AnimWorldCoord,
     ) -> Self {
+        Self::voc_at_world_coord_for(sound_id, coordinate, None)
+    }
+
+    pub(crate) fn voc_at_world_coord_for(
+        sound_id: SoundName,
+        coordinate: crate::sim::anim_class::AnimWorldCoord,
+        audible_to: Option<[InternedId; 2]>,
+    ) -> Self {
         let (rx, ry, sub_x, sub_y, _) = coordinate.to_cell_sub_z();
         Self::VocAt {
             sound_id,
-            audible_to: None,
+            audible_to,
             rx,
             ry,
             sub_x,
@@ -758,6 +814,22 @@ impl SimSoundEvent {
         position: &Position,
     ) -> Self {
         Self::VocAt {
+            sound_id,
+            audible_to,
+            rx: position.rx(),
+            ry: position.ry(),
+            sub_x: position.sub_x(),
+            sub_y: position.sub_y(),
+            world_z_leptons: Self::world_z_leptons(position),
+        }
+    }
+
+    pub(crate) fn tactical_voc_at(
+        sound_id: SoundName,
+        audible_to: [InternedId; 2],
+        position: &Position,
+    ) -> Self {
+        Self::TacticalVocAt {
             sound_id,
             audible_to,
             rx: position.rx(),
@@ -793,6 +865,10 @@ pub struct SimFireEvent {
     pub weapon_slot: WeaponSlot,
     /// Selected weapon section id.
     pub weapon_id: InternedId,
+    /// Native weapon-array index returned by the selection ladder (`Fire_At`'s
+    /// `wpIdx`). Phobos' `0x006FF42B` firing-anim hook stores it as
+    /// `FiringAnim_WeaponIndex` for the update's `GetFLH`.
+    pub weapon_index: i32,
     /// Firing object's facing at the fire tick.
     #[cfg(any(test, feature = "test-support"))]
     pub facing: u8,
@@ -831,6 +907,7 @@ impl SimFireEvent {
             attacker_id,
             weapon_slot: crate::sim::combat::combat_weapon::WeaponSlot::Primary,
             weapon_id: crate::sim::intern::test_intern("TESTWEAPON"),
+            weapon_index: 0,
             facing: 0,
             origin_snapshot: FireOriginSnapshot { facing: 0 },
             target: crate::sim::combat::TargetKind::Cell(0, 0),

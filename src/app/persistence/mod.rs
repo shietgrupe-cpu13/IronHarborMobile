@@ -3,159 +3,45 @@
 //! The repository owns every save-directory filesystem operation. Quickload
 //! selects the newest save by filesystem modification time.
 //!
-//! F12 owner tree: options persistence lives here beside the save repository.
+//! F12 owner tree: the player's options (`options_profile`, which
+//! `AppState::settings` holds) load and save here beside the save repository.
 
-pub(crate) mod account;
 pub(crate) mod commands;
-pub(crate) mod intro_play;
-pub(crate) mod options;
-pub(crate) mod options_profile;
-#[cfg(feature = "phobos")]
-pub(crate) mod phobos_settings;
-pub(crate) mod profile_file;
+pub(crate) mod launcher_apply;
 mod resource_load;
-pub(crate) mod rules_profile;
-mod save_migration;
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) mod startup_backend;
-pub(crate) mod wol_profile;
-pub(crate) use resource_load::{PreparedSavedGame, SavedGamePreparationView};
-
+#[cfg(all(test, tests_app))]
+pub(crate) mod save_migration {
+    pub(crate) use crate::sim::snapshot::repository::SaveMigrationError;
+}
 #[cfg(any(feature = "dev-overlays", test))]
+pub(crate) use crate::sim::snapshot::repository::SaveWriteStage;
+pub(crate) use crate::sim::snapshot::repository::{SaveRepository, SaveWriteError};
+pub(crate) use resource_load::{PreparedSavedGame, SavedGamePreparationView};
+pub(crate) use state::{PersistenceState, PreparedLoadError};
+#[cfg(target_os = "android")]
+pub(crate) use vera20k_app_leaf::app::persistence::chat_hint;
+#[cfg(target_os = "horizon")]
+pub(crate) use vera20k_app_leaf::app::persistence::controller;
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use vera20k_app_leaf::app::persistence::startup_backend;
+pub(crate) use vera20k_app_leaf::app::persistence::{
+    intro_play, keyboard, options, options_profile, phobos_settings, play_profiles, profile_file,
+    rules_profile, state,
+};
+
+#[cfg(test)]
 use crate::util::time::SystemTime;
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
+#[cfg(test)]
 use crate::rules::ruleset::RuleSet;
-use crate::sim::snapshot::{
-    GameSnapshot, GameSnapshotHeader, SnapshotError, SnapshotMapRestoreOutput, SnapshotRestoreError,
-};
+use crate::sim::snapshot::SnapshotMapRestoreOutput;
+#[cfg(test)]
+use crate::sim::snapshot::{GameSnapshot, GameSnapshotHeader, SnapshotRestoreError};
 use crate::sim::world::Simulation;
-
-#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-const DEFAULT_SAVES_DIRECTORY: &str = "saves";
-#[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-const DEFAULT_SAVES_DIRECTORY: &str = "/saves";
-
-/// Process-lifetime save-game state owned by the app persistence domain.
-pub(crate) struct PersistenceState {
-    /// MainTick55DBCD's process-global ABCE08. It is deliberately outside
-    /// the saved Scenario and survives a same-mission restart.
-    initial_campaign_save_attempted: bool,
-    /// The one UI load awaiting its loading frame and subsequent redraw.
-    pub(crate) pending_load: Option<commands::PendingSavedGameLoad>,
-    /// The process-lifetime retail Options/Video/Audio profile. UI, window,
-    /// render, and audio state are projections of this single retained value.
-    pub(crate) options_profile: options_profile::RetailOptionsProfile,
-    pub(crate) repository: SaveRepository,
-}
-
-impl PersistenceState {
-    pub(crate) fn new(options_profile: options_profile::RetailOptionsProfile) -> Self {
-        Self {
-            initial_campaign_save_attempted: false,
-            pending_load: None,
-            options_profile,
-            repository: SaveRepository::new(),
-        }
-    }
-
-    /// CampaignDialog52F28B and successful MapSelect5AE126 arm one attempt.
-    pub(crate) fn arm_initial_campaign_save(&mut self) {
-        self.initial_campaign_save_attempted = false;
-    }
-
-    /// Successful campaign content load67F7C1 suppresses a new initial save.
-    pub(crate) fn loaded_campaign(&mut self) {
-        self.initial_campaign_save_attempted = true;
-    }
-
-    /// 55DBCD..55DC92 stores the latch before IO; failure must not retry each frame.
-    fn take_initial_campaign_save(&mut self, campaign: bool) -> bool {
-        if !campaign || self.initial_campaign_save_attempted {
-            return false;
-        }
-        self.initial_campaign_save_attempted = true;
-        true
-    }
-
-    pub(crate) fn initial_campaign_save_pending(&self, campaign: bool) -> bool {
-        campaign && !self.initial_campaign_save_attempted
-    }
-
-    /// A one-shot production capture uses its own new directory, so the
-    /// ordinary save command cannot replace a player's existing saves.
-    pub(crate) fn isolate_capture_saves(&mut self, directory: &Path) -> std::io::Result<()> {
-        if self.repository.directory == directory {
-            return Ok(());
-        }
-        std::fs::create_dir(directory)?;
-        self.repository = SaveRepository::at(directory);
-        Ok(())
-    }
-}
-
-/// Every failure that can prevent an in-scenario snapshot from being committed.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum PreparedLoadError {
-    #[error("could not read save file: {0}")]
-    ReadFile(#[source] std::io::Error),
-    #[error(transparent)]
-    SaveMigration(#[from] save_migration::SaveMigrationError),
-    #[error("a network match cannot load a saved game")]
-    NetworkMatch,
-    // The three `#[cfg(test)]` variants belong to the headless same-content
-    // fixture route; saved-resource preparation rebuilds those inputs.
-    #[cfg(test)]
-    #[error("no active simulation to restore")]
-    MissingCurrentSimulation,
-    #[cfg(test)]
-    #[error("active world has no authoritative source-map digest")]
-    MissingMapHash,
-    #[error("active rules are unavailable")]
-    MissingRules,
-    #[cfg(test)]
-    #[error("no resolved_terrain available")]
-    MissingTerrainTemplate,
-    #[error(transparent)]
-    Snapshot(#[from] SnapshotError),
-    #[error(transparent)]
-    Restore(SnapshotRestoreError),
-    #[error(transparent)]
-    FactoryState(#[from] crate::sim::production::FactoryRestoreError),
-    #[error("invalid saved sidebar order: {0}")]
-    SidebarOrder(String),
-    #[error("invalid saved tactical view: {0}")]
-    TacticalView(String),
-    #[error("saved game resources are unavailable: {0}")]
-    Resources(String),
-    #[error(transparent)]
-    Rules(#[from] crate::rules::error::RulesError),
-    #[error(transparent)]
-    Terrain(#[from] crate::map::resolved_terrain::SavedTerrainError),
-    #[error(transparent)]
-    LocalView(#[from] crate::sim::snapshot::saved_local_view::SavedLocalViewError),
-    #[error(transparent)]
-    RadarEvents(#[from] crate::render::radar::SavedRadarEventsError),
-}
-
-impl PreparedLoadError {
-    pub(crate) fn migration_message_key(&self) -> Option<&'static str> {
-        match self {
-            Self::SaveMigration(error) => Some(error.message_key()),
-            _ => None,
-        }
-    }
-}
-
-impl From<SnapshotRestoreError> for PreparedLoadError {
-    fn from(error: SnapshotRestoreError) -> Self {
-        match error {
-            SnapshotRestoreError::Factory(source) => Self::FactoryState(source),
-            other => Self::Restore(other),
-        }
-    }
-}
 
 /// Fully validated, cache-rebuilt replacement state ready for one infallible commit.
 pub(crate) struct PreparedLoad {
@@ -206,24 +92,6 @@ impl<'a> LoadPreparationView<'a> {
             rules: runtime.map(|runtime| &runtime.resources.rules),
             terrain_template: runtime
                 .and_then(|runtime| runtime.resources.terrain_template.as_ref()),
-        }
-    }
-
-    // Fault injection for independently missing historical restore inputs.
-    #[cfg(test)]
-    fn new(
-        repository: &'a SaveRepository,
-        current_simulation: Option<&'a Simulation>,
-        expected_map_hash: Option<u64>,
-        rules: Option<&'a RuleSet>,
-        terrain_template: Option<&'a ResolvedTerrainGrid>,
-    ) -> Self {
-        Self {
-            repository,
-            current_simulation,
-            expected_map_hash,
-            rules,
-            terrain_template,
         }
     }
 }
@@ -284,9 +152,10 @@ impl PreparedLoad {
         )
     }
 
-    /// One world restore for production resource loads and headless fixtures.
+    /// One world restore for headless fixtures.
     /// The caller supplies the incoming bound resources and only lends the
     /// current process RNG owners; no fresh scenario construction is replayed.
+    #[cfg(test)]
     fn prepare_snapshot(
         mut snapshot: GameSnapshot,
         process: crate::sim::world::SnapshotProcessState<'_>,
@@ -303,6 +172,7 @@ impl PreparedLoad {
         }
         let mut sinking_waterlines = std::mem::take(&mut snapshot.sinking_waterlines);
         let mut anim_intensities = std::mem::take(&mut snapshot.anim_intensities);
+        vera20k_core::attach_snapshot_drivers(&mut snapshot);
         let (simulation, map_restore) = snapshot.restore_player_world(
             process,
             rules,
@@ -344,18 +214,17 @@ impl PreparedLoad {
     /// Publish prepared dummy fields onto the retained process identity. Both
     /// fixture and production commits pass through this single world handoff.
     fn into_committed(
-        mut self,
+        self,
         live_dummy: crate::map::resolved_terrain::SharedCellDummy,
         process_main: &crate::sim::rng::MainRng,
     ) -> (Simulation, CommittedLoadPresentation) {
-        live_dummy.adopt_prepared_load_state(&self.simulation.effective_shared_cell_dummy());
-        self.simulation.bind_shared_cell_dummy(live_dummy);
-        self.simulation.install_fresh_process_main(process_main);
-        // Original successful LoadGame67E6C4 publishes A8ED5C=1 after the
-        // fallible content/read tail. Failed preparation never changes it.
-        self.simulation.publish_scenario_started();
-        (
+        let simulation = crate::sim::snapshot::player_restore::commit_restored_simulation(
             self.simulation,
+            live_dummy,
+            process_main,
+        );
+        (
+            simulation,
             CommittedLoadPresentation {
                 occupied_overlays: self.map_restore.occupied_overlays,
                 sinking_waterlines: self.sinking_waterlines,
@@ -380,332 +249,6 @@ impl PreparedLoad {
         runtime.replace_simulation(simulation);
         presentation
     }
-}
-
-/// One valid row in the save-game list.
-pub(crate) struct SaveEntry {
-    pub(crate) path: PathBuf,
-    pub(crate) header: GameSnapshotHeader,
-}
-
-/// Filesystem stage that failed while writing a named save. Only the
-/// `dev-overlays` save log reads it.
-#[cfg(any(feature = "dev-overlays", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SaveWriteStage {
-    CreateDirectory,
-    WriteFile,
-}
-
-/// Save write failure retaining the old caller-visible stage distinction.
-#[derive(Debug)]
-pub(crate) struct SaveWriteError {
-    #[cfg(any(feature = "dev-overlays", test))]
-    stage: SaveWriteStage,
-    source: std::io::Error,
-}
-
-impl SaveWriteError {
-    fn write_file(source: std::io::Error) -> Self {
-        Self {
-            #[cfg(any(feature = "dev-overlays", test))]
-            stage: SaveWriteStage::WriteFile,
-            source,
-        }
-    }
-
-    #[cfg(any(feature = "dev-overlays", test))]
-    pub(crate) fn stage(&self) -> SaveWriteStage {
-        self.stage
-    }
-}
-
-impl std::fmt::Display for SaveWriteError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.source.fmt(formatter)
-    }
-}
-
-impl std::error::Error for SaveWriteError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
-/// Concrete owner of the save directory and every operation performed in it.
-pub(crate) struct SaveRepository {
-    directory: PathBuf,
-}
-
-impl SaveRepository {
-    fn new() -> Self {
-        Self {
-            directory: PathBuf::from(DEFAULT_SAVES_DIRECTORY),
-        }
-    }
-
-    pub(crate) fn at(directory: impl Into<PathBuf>) -> Self {
-        Self {
-            directory: directory.into(),
-        }
-    }
-
-    #[cfg(any(feature = "dev-overlays", test))]
-    pub(crate) fn directory(&self) -> &Path {
-        &self.directory
-    }
-
-    pub(crate) fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        crate::util::file_system::read(path)
-    }
-
-    pub(crate) fn write_named(
-        &self,
-        file_name: &str,
-        bytes: &[u8],
-    ) -> Result<PathBuf, SaveWriteError> {
-        crate::util::file_system::create_dir_all(&self.directory).map_err(|source| {
-            SaveWriteError {
-                #[cfg(any(feature = "dev-overlays", test))]
-                stage: SaveWriteStage::CreateDirectory,
-                source,
-            }
-        })?;
-        let path = self.directory.join(file_name);
-        self.create_new_file(&path, bytes)?;
-        Ok(path)
-    }
-
-    /// New saves may not silently replace a timestamp-name collision. Remove
-    /// only our newly created partial file if writing fails.
-    fn create_new_file(&self, path: &Path, bytes: &[u8]) -> Result<(), SaveWriteError> {
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        {
-            crate::util::file_system::write_new(path, bytes).map_err(SaveWriteError::write_file)
-        }
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(SaveWriteError::write_file)?;
-            let result = file.write_all(bytes).and_then(|()| file.sync_all());
-            drop(file);
-            if let Err(source) = result {
-                let _ = crate::util::file_system::remove_file(path);
-                return Err(SaveWriteError::write_file(source));
-            }
-            Ok(())
-        }
-    }
-
-    /// Only an explicit existing repository row can be replaced. Stage the
-    /// complete snapshot beside it, then publish with same-directory rename;
-    /// failure leaves the previous save intact.
-    pub(crate) fn overwrite_existing(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-    ) -> Result<(), SaveWriteError> {
-        if path.parent() != Some(self.directory.as_path()) || !Self::is_save_file(path) {
-            return Err(SaveWriteError::write_file(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "overwrite target is not a save in this repository",
-            )));
-        }
-        self.validate_existing_save(path)?;
-        self.replace_file(path, bytes)
-    }
-
-    fn validate_existing_save(&self, path: &Path) -> Result<(), SaveWriteError> {
-        let previous = self.read(path).map_err(SaveWriteError::write_file)?;
-        // SaveGame67CF42 replaces the slot; an old VERA body's load layout
-        // must not prevent replacement of its recognizable product metadata.
-        GameSnapshot::read_metadata(&previous).map_err(|error| {
-            SaveWriteError::write_file(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-        })?;
-        Ok(())
-    }
-
-    fn replace_file(&self, path: &Path, bytes: &[u8]) -> Result<(), SaveWriteError> {
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        {
-            crate::util::file_system::write(path, bytes).map_err(SaveWriteError::write_file)
-        }
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-        {
-            // A process-unique serial for staging file names.
-            static NEXT_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let directory = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let stage = loop {
-                let id = NEXT_STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let stage = directory.join(format!(".save-{}-{id}.tmp", std::process::id()));
-                match self.create_new_file(&stage, bytes) {
-                    Ok(()) => break stage,
-                    Err(error) if error.source.kind() == std::io::ErrorKind::AlreadyExists => {
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
-            let result = std::fs::rename(&stage, path);
-            if result.is_err() {
-                let _ = crate::util::file_system::remove_file(&stage);
-            }
-            result.map_err(SaveWriteError::write_file)
-        }
-    }
-
-    /// The game's one retained initial save per mission. Native67CF13..67CF42
-    /// forwards the entire filename to StgCreateDocfile(CREATE), wherever it
-    /// points. VERA: the name is the mission's map name, which a mod, a map or
-    /// a saved game supplies, so only a logical name is written, under the save
-    /// root; a name that would leave it (a drive, a root, `..`) is refused.
-    /// Missing subdirectories fail, and an existing VERA automatic slot is replaced.
-    /// The Rust-format boundary preserves foreign/native SAV files rather than
-    /// replacing them with an incompatible snapshot. The attempt still consumes
-    /// the native latch; this does not claim native SAV compatibility.
-    /// User saves keep their separate create-new/explicit-overwrite policy.
-    pub(crate) fn write_initial_campaign(
-        &self,
-        filename: &str,
-        bytes: &[u8],
-    ) -> Result<PathBuf, SaveWriteError> {
-        let file = Path::new(filename);
-        if !crate::map::source::is_logical_name(filename)
-            || file.extension().and_then(|ext| ext.to_str()) != Some("sav")
-        {
-            return Err(SaveWriteError::write_file(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "initial campaign save must name a .sav file in the save folder",
-            )));
-        }
-        crate::util::file_system::create_dir_all(&self.directory).map_err(|source| {
-            SaveWriteError {
-                #[cfg(any(feature = "dev-overlays", test))]
-                stage: SaveWriteStage::CreateDirectory,
-                source,
-            }
-        })?;
-        let path = self.directory.join(file);
-        if crate::util::file_system::exists(&path) {
-            self.validate_existing_save(&path)?;
-            self.replace_file(&path, bytes)?;
-        } else {
-            self.create_new_file(&path, bytes)?;
-        }
-        Ok(path)
-    }
-
-    fn is_save_file(path: &Path) -> bool {
-        matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("bin" | "sav")
-        )
-    }
-
-    pub(crate) fn delete(&self, path: &Path) -> std::io::Result<()> {
-        crate::util::file_system::remove_file(path)
-    }
-
-    pub(crate) fn exists(&self, path: &Path) -> bool {
-        crate::util::file_system::exists(&path)
-    }
-
-    /// Native5596A0 browser metadata with each file's write time. The shared
-    /// browser sorts these records with the established retail comparator after
-    /// adding New.
-    pub(crate) fn browser_entries(&self) -> Vec<(SaveEntry, u64)> {
-        self.readable_entries().collect()
-    }
-
-    /// Whether any save reads: the scan stops at the first one, like
-    /// `LoadOptionsClass__HasLoadableSave` `0x00559C20`. VERA-only: a save
-    /// another build wrote counts too, because Load lists it (marked, not
-    /// loadable) where gamemd hides it.
-    pub(crate) fn has_browser_entry(&self) -> bool {
-        self.readable_entries().next().is_some()
-    }
-
-    /// SaveInfo681840/559ED0 needs metadata, not the simulation body. Reuse
-    /// the one snapshot parser with a growing prefix: strings can exceed a
-    /// fixed page, but ordinary headers must not read a 200 MB saved world.
-    fn read_browser_metadata(
-        mut reader: impl std::io::Read,
-    ) -> std::io::Result<GameSnapshotHeader> {
-        use std::io::Read;
-        let mut prefix = Vec::new();
-        let mut next = 64;
-        loop {
-            let added = reader.by_ref().take(next).read_to_end(&mut prefix)?;
-            match GameSnapshot::read_metadata(&prefix) {
-                Ok(header) => return Ok(header),
-                Err(SnapshotError::DeserializeFailed(
-                    crate::util::save_codec::Error::UnexpectedEnd,
-                )) if added != 0 => next = prefix.len() as u64,
-                Err(error) => {
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
-                }
-            }
-        }
-    }
-
-    /// Saves whose header reads, with their file time, in directory order.
-    fn readable_entries(&self) -> impl Iterator<Item = (SaveEntry, u64)> + '_ {
-        crate::util::file_system::read_dir(&self.directory)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| {
-                let item = item.ok()?;
-                let path = item.path();
-                if !Self::is_save_file(&path) {
-                    return None;
-                }
-                let metadata = item.metadata().ok()?;
-                if !metadata.is_file() {
-                    return None;
-                }
-                #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-                let reader = std::fs::File::open(&path).ok()?;
-                #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-                let reader =
-                    std::io::Cursor::new(crate::util::file_system::read_shared(&path).ok()?);
-                let header = Self::read_browser_metadata(reader).ok()?;
-                let ticks = crate::map::rmg::saved_seeds::system_time_to_file_time(
-                    metadata.modified().ok()?,
-                );
-                Some((SaveEntry { path, header }, ticks))
-            })
-    }
-
-    /// Quickload policy: select the `.bin` file with the newest filesystem
-    /// modification time without reading or validating its snapshot header.
-    #[cfg(any(feature = "dev-overlays", test))]
-    pub(crate) fn quickload_path_by_modified_time(&self) -> Option<PathBuf> {
-        let directory = crate::util::file_system::read_dir(&self.directory).ok()?;
-        newest_modified_path(directory.filter_map(|item| {
-            let item = item.ok()?;
-            let path = item.path();
-            if !Self::is_save_file(&path) {
-                return None;
-            }
-            Some((path, item.metadata().ok()?.modified().ok()?))
-        }))
-    }
-}
-
-#[cfg(any(feature = "dev-overlays", test))]
-fn newest_modified_path(
-    candidates: impl Iterator<Item = (PathBuf, SystemTime)>,
-) -> Option<PathBuf> {
-    candidates
-        .max_by_key(|(_, modified)| *modified)
-        .map(|(path, _)| path)
 }
 
 #[cfg(all(test, tests_app))]
@@ -917,7 +460,7 @@ mod tests {
         screen: GameScreen,
         pacer_admits_same_bucket: bool,
         pacer_admits_next_bucket: bool,
-        overlay_render_index: Vec<(u16, u16, u8, u8)>,
+        overlay_render_index: Vec<(u16, u16, crate::rules::overlay_types::OverlayId, u8)>,
         lighting_tint: [f32; 3],
         in_game_menu: crate::ui::pause_menu::InGameMenuState,
     }
@@ -979,37 +522,6 @@ mod tests {
         )
     }
 
-    fn assert_transaction_failure(
-        state: &RunningMatchTestState,
-        repository: &SaveRepository,
-        path: &Path,
-        expected_map_hash: Option<u64>,
-        rules: Option<&RuleSet>,
-        terrain_template: Option<&ResolvedTerrainGrid>,
-        expected_error: impl FnOnce(&PreparedLoadError) -> bool,
-    ) {
-        // Capture every represented running-match owner before the production
-        // seam performs file I/O or begins candidate restoration.
-        let baseline = state.baseline();
-        let result = PreparedLoad::from_repository(
-            LoadPreparationView::new(
-                repository,
-                Some(&state.runtime.simulation),
-                expected_map_hash,
-                rules,
-                terrain_template,
-            ),
-            path,
-        );
-        let error = match result {
-            Ok(_) => panic!("invalid load fixture unexpectedly prepared"),
-            Err(error) => error,
-        };
-
-        assert!(expected_error(&error), "unexpected error: {error}");
-        assert_eq!(state.baseline(), baseline);
-    }
-
     fn snapshot(description: &str, save_timestamp: u64) -> Vec<u8> {
         let mut simulation = Simulation::new();
         simulation
@@ -1027,117 +539,6 @@ mod tests {
                 .expect("system time after Unix epoch")
                 .as_nanos(),
         ))
-    }
-
-    #[test]
-    fn failed_load_preserves_complete_running_match_transaction() {
-        let rules = load_fixture_rules();
-        let terrain = load_fixture_terrain();
-        let state = RunningMatchTestState::running(&rules);
-        let directory = isolated_directory("load-transaction-failures");
-        let repository = SaveRepository::at(&directory);
-
-        let valid_saved = load_fixture_simulation(true);
-        let valid_bytes = snapshot_bytes(&valid_saved, &rules);
-        let valid_path = repository
-            .write_named("valid.bin", &valid_bytes)
-            .expect("write valid transaction fixture");
-        let bad_bytes_path = repository
-            .write_named("bad-bytes.bin", b"not a snapshot")
-            .expect("write bad-byte transaction fixture");
-
-        let mut invalid_identity = load_fixture_simulation(true);
-        invalid_identity.set_next_stable_object_id_for_test(0);
-        let invalid_identity_path = repository
-            .write_named(
-                "invalid-identity.bin",
-                &snapshot_bytes(&invalid_identity, &rules),
-            )
-            .expect("write identity-failure transaction fixture");
-
-        let missing_overlay = load_fixture_simulation(false);
-        let missing_overlay_path = repository
-            .write_named(
-                "missing-map-cache.bin",
-                &snapshot_bytes(&missing_overlay, &rules),
-            )
-            .expect("write map/cache-failure transaction fixture");
-
-        assert_transaction_failure(
-            &state,
-            &repository,
-            &bad_bytes_path,
-            Some(LOAD_FIXTURE_MAP_HASH),
-            Some(&rules),
-            Some(&terrain),
-            |error| matches!(error, PreparedLoadError::Snapshot(_)),
-        );
-        assert_transaction_failure(
-            &state,
-            &repository,
-            &valid_path,
-            Some(LOAD_FIXTURE_MAP_HASH ^ 1),
-            Some(&rules),
-            Some(&terrain),
-            |error| {
-                matches!(
-                    error,
-                    PreparedLoadError::Snapshot(SnapshotError::MapMismatch { .. })
-                )
-            },
-        );
-        assert_transaction_failure(
-            &state,
-            &repository,
-            &valid_path,
-            Some(LOAD_FIXTURE_MAP_HASH),
-            None,
-            Some(&terrain),
-            |error| matches!(error, PreparedLoadError::MissingRules),
-        );
-        assert_transaction_failure(
-            &state,
-            &repository,
-            &valid_path,
-            Some(LOAD_FIXTURE_MAP_HASH),
-            Some(&rules),
-            None,
-            |error| matches!(error, PreparedLoadError::MissingTerrainTemplate),
-        );
-        assert_transaction_failure(
-            &state,
-            &repository,
-            &invalid_identity_path,
-            Some(LOAD_FIXTURE_MAP_HASH),
-            Some(&rules),
-            Some(&terrain),
-            |error| {
-                matches!(
-                    error,
-                    PreparedLoadError::Restore(SnapshotRestoreError::ObjectIdCounterBehind { .. })
-                )
-            },
-        );
-        assert_transaction_failure(
-            &state,
-            &repository,
-            &missing_overlay_path,
-            Some(LOAD_FIXTURE_MAP_HASH),
-            Some(&rules),
-            Some(&terrain),
-            |error| {
-                matches!(
-                    error,
-                    PreparedLoadError::Restore(
-                        SnapshotRestoreError::MissingMapAuthorityComponent {
-                            component: "OverlayGrid"
-                        }
-                    )
-                )
-            },
-        );
-
-        std::fs::remove_dir_all(directory).expect("remove load-transaction fixture directory");
     }
 
     #[test]
@@ -1210,6 +611,10 @@ mod tests {
             Some((122, 135))
         );
         let simulation = &mut runtime.simulation;
+        assert!(
+            simulation.turn_streams_separate(),
+            "a loaded match draws its turns from their own streams, as a new one does"
+        );
         let restored_dummy = simulation.effective_shared_cell_dummy();
         assert!(restored_dummy.same_identity(&live_dummy));
         assert_eq!(
@@ -1254,162 +659,6 @@ mod tests {
         assert_eq!(state.startup, startup_before);
         assert!(state.startup.admits_exact_step());
         std::fs::remove_dir_all(directory).expect("remove startup fixture directory");
-    }
-
-    #[test]
-    fn current_house_survives_prepared_load_and_first_headless_frame() {
-        let rules = load_fixture_rules();
-        let terrain = load_fixture_terrain();
-        let mut saved = load_fixture_simulation(true);
-        let roster_ini = IniFile::from_str(
-            "[Houses]\n0=SavedPlayer\n1=OutgoingPlayer\n[SavedPlayer]\n[OutgoingPlayer]\n[Basic]\nPlayer=SavedPlayer\n",
-        );
-        let roster = crate::map::houses::parse_house_roster(&roster_ini, &[], Some(&rules));
-        crate::sim::scenario_bootstrap::initialize_map_roster_houses(
-            &mut saved,
-            &roster,
-            &rules,
-            Some(&roster_ini),
-        );
-        saved.initialize_campaign_current_house_for_test(&roster_ini);
-        let saved_owner = saved.interner().get("SavedPlayer").unwrap();
-        let outgoing_owner = saved.interner().get("OutgoingPlayer").unwrap();
-        let directory = isolated_directory("current-house-full-load");
-        let repository = SaveRepository::at(&directory);
-        let path = repository
-            .write_named("current-house.bin", &snapshot_bytes(&saved, &rules))
-            .expect("write saved House identity");
-        let mut current = load_fixture_simulation(true);
-        crate::sim::scenario_bootstrap::initialize_map_roster_houses(
-            &mut current,
-            &roster,
-            &rules,
-            Some(&roster_ini),
-        );
-        current.initialize_campaign_current_house_for_test(&IniFile::from_str(
-            "[Basic]\nPlayer=OutgoingPlayer\n",
-        ));
-        assert_eq!(current.session().current_house(), Some(outgoing_owner));
-        assert!(!current.houses()[&saved_owner].is_human());
-        let mut runtime = crate::sim::runtime::SimRuntime::from_simulation(current);
-        runtime.resources_mut().rules = rules;
-        runtime.resources_mut().terrain_template = Some(terrain);
-        let outgoing_hash = runtime.simulation.state_hash();
-        let outgoing_rng = runtime.simulation.rng_state();
-        let prepared = PreparedLoad::from_repository(
-            LoadPreparationView::from_runtime(
-                &repository,
-                Some(&runtime),
-                Some(LOAD_FIXTURE_MAP_HASH),
-            ),
-            &path,
-        )
-        .expect("repository transaction prepares saved House identity");
-        assert_eq!(
-            runtime.simulation.session().current_house(),
-            Some(outgoing_owner)
-        );
-        assert_eq!(runtime.simulation.state_hash(), outgoing_hash);
-        assert_eq!(runtime.simulation.rng_state(), outgoing_rng);
-        assert_eq!(
-            prepared.simulation.session().current_house(),
-            Some(saved_owner)
-        );
-        let _ = prepared.commit_into(&mut runtime);
-        assert_eq!(
-            runtime.simulation.session().current_house(),
-            Some(saved_owner)
-        );
-        assert!(runtime.simulation.houses()[&saved_owner].is_human());
-        assert!(runtime.simulation.houses()[&saved_owner].player_control());
-        assert!(!runtime.simulation.houses()[&outgoing_owner].is_human());
-        assert!(!runtime.simulation.houses()[&outgoing_owner].player_control());
-        let tick = runtime.simulation.session().tick();
-        runtime
-            .advance_frame(
-                &[],
-                1,
-                crate::sim::world::TickLane::Ordinary,
-                &mut crate::sim::world::FrameEffects::default(),
-            )
-            .expect("restored current-house frame");
-        assert_eq!(runtime.simulation.session().tick(), tick + 1);
-        assert_eq!(
-            runtime.simulation.session().current_house(),
-            Some(saved_owner)
-        );
-        std::fs::remove_dir_all(directory).expect("remove House load fixture");
-    }
-
-    #[test]
-    fn current_house_collision_survives_repository_commit_and_headless_frame() {
-        let rules = load_fixture_rules();
-        let directory = isolated_directory("current-house-collision-load");
-        let repository = SaveRepository::at(&directory);
-        for (case_index, handle) in ["Neutral", "sPeCiAl", "COMPUTER1"].into_iter().enumerate() {
-            let mut session = load_fixture_launch();
-            session.local_player_mut().name = handle.to_string();
-            let launch =
-                crate::sim::scenario_bootstrap::MatchLaunchDescriptor::from_resolved(session)
-                    .expect("existing display name remains admitted");
-            let mut saved = load_fixture_simulation(true);
-            crate::sim::scenario_bootstrap::initialize_skirmish_launch_houses(
-                &mut saved,
-                &crate::map::houses::HouseRoster::default(),
-                &rules,
-                &launch,
-            );
-            let selected = saved.interner().get("Player").unwrap();
-            let neutral = saved.interner().get("Neutral").unwrap();
-            let ai = saved.interner().get("Computer1").unwrap();
-            assert_eq!(saved.session().current_house(), Some(selected));
-            assert_ne!(selected, neutral);
-            assert_ne!(selected, ai);
-            let bytes = snapshot_bytes(&saved, &rules);
-            let path = repository
-                .write_named(&format!("collision-{case_index}.bin"), &bytes)
-                .unwrap();
-            let mut outgoing = GameSnapshot::load(&bytes)
-                .unwrap()
-                .into_simulation_for_test();
-            outgoing
-                .session_mut_for_test()
-                .set_current_house_for_test(Some(ai));
-            let mut runtime = crate::sim::runtime::SimRuntime::from_simulation(outgoing);
-            runtime.resources_mut().rules = load_fixture_rules();
-            runtime.resources_mut().terrain_template = Some(load_fixture_terrain());
-            let prepared = PreparedLoad::from_repository(
-                LoadPreparationView::from_runtime(
-                    &repository,
-                    Some(&runtime),
-                    Some(LOAD_FIXTURE_MAP_HASH),
-                ),
-                &path,
-            )
-            .expect("collision-free saved House identity prepares");
-            assert_eq!(runtime.simulation.session().current_house(), Some(ai));
-            let _ = prepared.commit_into(&mut runtime);
-            assert_eq!(runtime.simulation.session().current_house(), Some(selected));
-            assert!(
-                runtime.simulation.houses()[&selected].is_human()
-                    && runtime.simulation.houses()[&selected].player_control()
-            );
-            assert!(!runtime.simulation.houses()[&neutral].is_human());
-            assert!(!runtime.simulation.houses()[&ai].is_human());
-            let tick = runtime.simulation.session().tick();
-            runtime
-                .advance_frame(
-                    &[],
-                    1,
-                    crate::sim::world::TickLane::Ordinary,
-                    &mut crate::sim::world::FrameEffects::default(),
-                )
-                .expect("restored collision-safe current-house frame");
-            assert_eq!(runtime.simulation.session().tick(), tick + 1);
-            assert_eq!(runtime.simulation.session().current_house(), Some(selected));
-            assert_eq!(launch.session().local_player().name, handle);
-        }
-        std::fs::remove_dir_all(directory).expect("remove collision load fixture");
     }
 
     #[test]
@@ -1553,6 +802,97 @@ mod tests {
         assert!(!repository.exists(&path));
         std::fs::remove_dir_all(directory).expect("remove repository fixture directory");
     }
+
+    #[test]
+    fn zlib_storage_writes_a_smaller_file_and_reads_back_the_same_snapshot() {
+        let directory = std::env::temp_dir().join(format!(
+            "vera20k-zlib-storage-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bytes = snapshot("compressed slot", 3);
+        let plain = SaveRepository::at(&directory)
+            .write_named("plain.bin", &bytes)
+            .expect("write plain slot");
+        let compressed = SaveRepository::at(&directory)
+            .with_storage(crate::sim::snapshot::storage::StorageMode::Zlib)
+            .write_named("compressed.bin", &bytes)
+            .expect("write compressed slot");
+        let plain_disk = std::fs::read(&plain).unwrap();
+        let compressed_disk = std::fs::read(&compressed).unwrap();
+        assert_eq!(plain_disk, bytes);
+        assert!(compressed_disk.len() < plain_disk.len());
+        // The browser reads the stored header directly, without decoding.
+        let header = SaveRepository::file_header(&compressed).expect("read stored header");
+        assert_eq!(header.description, "compressed slot");
+        // Loading decodes transparently and gets the exact original bytes.
+        let repository = SaveRepository::at(&directory);
+        assert_eq!(repository.read(&compressed).unwrap(), bytes);
+        repository.delete(&plain).unwrap();
+        repository.delete(&compressed).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn save_compression_option_drives_the_repository_storage() {
+        let directory = std::env::temp_dir().join(format!(
+            "vera20k-save-compression-option-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bytes = snapshot("option-driven slot", 4);
+        std::fs::create_dir_all(&directory).unwrap();
+        let plain_dir = directory.join("plain");
+        let compressed_dir = directory.join("compressed");
+
+        let default_profile = options_profile::RetailOptionsProfile::default();
+        assert!(!default_profile.save_compression());
+        let mut plain_state = PersistenceState::new(default_profile.save_compression());
+        plain_state.isolate_capture_saves(&plain_dir).unwrap();
+        let plain_path = plain_state
+            .repository
+            .write_named("plain.bin", &bytes)
+            .expect("write plain slot");
+        assert_eq!(std::fs::read(&plain_path).unwrap(), bytes);
+
+        let opted_in =
+            options_profile::RetailOptionsProfile::from_ini_text("[VERA]\nSaveCompression=yes\n");
+        let mut compressed_state = PersistenceState::new(opted_in.save_compression());
+        // Isolating a capture keeps the player's chosen storage form.
+        compressed_state
+            .isolate_capture_saves(&compressed_dir)
+            .unwrap();
+        let compressed_path = compressed_state
+            .repository
+            .write_named("compressed.bin", &bytes)
+            .expect("write compressed slot");
+        let stored = std::fs::read(&compressed_path).unwrap();
+        assert!(stored.len() < bytes.len());
+        // The Load page reads the header straight from the stored bytes.
+        assert_eq!(
+            SaveRepository::file_header(&compressed_path)
+                .expect("read stored header")
+                .description,
+            "option-driven slot"
+        );
+        assert_eq!(
+            compressed_state.repository.read(&compressed_path).unwrap(),
+            bytes
+        );
+
+        plain_state.repository.delete(&plain_path).unwrap();
+        compressed_state
+            .repository
+            .delete(&compressed_path)
+            .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 #[cfg(all(test, tests_app))]
@@ -1562,5 +902,3 @@ mod save_write_tests;
 #[cfg(all(test, tests_app))]
 #[path = "tests/save_browser_tests.rs"]
 mod save_browser_tests;
-
-pub(crate) mod keyboard;

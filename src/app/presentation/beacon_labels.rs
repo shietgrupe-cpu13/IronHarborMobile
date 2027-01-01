@@ -17,8 +17,13 @@
 //! ## Dependency rules
 //! - Part of the app layer — may depend on everything.
 
-use crate::app::AppState;
+use crate::app::PlatformState;
+use crate::app::diagnostics::state::DiagnosticsState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::world::PresentationMatch;
+use crate::app::renderer_state::RendererState;
 use crate::render::batch::SpriteInstance;
+use crate::ui::game_screen::GameScreen;
 
 /// `MeasureText(.., 200)` (`0x004303CE`) and DrawText's width (`0x0043054E`).
 const WRAP_PX: u32 = 200;
@@ -78,7 +83,7 @@ fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
     (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
 }
 
-fn quad(rect: [i32; 4], tint: [f32; 3], camera: [f32; 2]) -> SpriteInstance {
+pub(super) fn quad(rect: [i32; 4], tint: [f32; 3], camera: [f32; 2]) -> SpriteInstance {
     SpriteInstance {
         position: [rect[0] as f32 + camera[0], rect[1] as f32 + camera[1]],
         size: [rect[2] as f32, rect[3] as f32],
@@ -91,34 +96,55 @@ fn quad(rect: [i32; 4], tint: [f32; 3], camera: [f32; 2]) -> SpriteInstance {
 }
 
 /// Every visible labelled beacon's fill, outline and text quads, in the
-/// frame's pixels plus the world camera the UI pass subtracts.
+/// same layout pixels as the beacon's anchor and the tactical clip.
 pub(crate) fn instances(
-    state: &AppState,
+    platform: &PlatformState,
+    renderer: &RendererState,
+    diag: &DiagnosticsState,
+    screen: &GameScreen,
+    match_state: PresentationMatch<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    settings: &RetailOptionsProfile,
 ) -> (
     Vec<SpriteInstance>,
     Vec<SpriteInstance>,
     Vec<SpriteInstance>,
 ) {
     let (mut fills, mut outlines, mut texts) = (Vec::new(), Vec::new(), Vec::new());
-    let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+    let Some(runtime) = match_state.sim_runtime.runtime() else {
         return (fills, outlines, texts);
     };
-    let presentation = &state.match_state.match_presentation;
-    let editing = presentation.message_list.editing();
-    let now_ms = crate::app::input::tooltips::now_ms(state);
-    let font = &state.renderer.bit_font;
-    let camera = [
-        state.match_state.input.camera_x,
-        state.match_state.input.camera_y,
-    ];
-    let zoom = state.match_state.input.zoom_level;
-    let (left, top, width, height) = crate::app::input::camera::tactical_viewport_px(state);
-    let bounds = [left as i32, top as i32, width as i32, height as i32];
+    // The labels' built-in template (`health_templates`) may hide or move them.
+    use crate::app::presentation::health_templates::{Mark, family};
+    let Some(offset) = family(Mark::BeaconLabel) else {
+        return (fills, outlines, texts);
+    };
+    let presentation = match_state.match_presentation;
+    let editing = match_state.messages.editing();
+    let now_ms = crate::app::input::tooltips::now_ms(diag, match_state);
+    let font = &renderer.bit_font;
+    let camera = [match_state.input.camera_x(), match_state.input.camera_y()];
+    let zoom = match_state.input.zoom_level();
+    let (left, top, width, height) = crate::app::input::camera::tactical_viewport_px(
+        platform,
+        renderer,
+        screen,
+        match_state.match_presentation.sidebar_layout_spec(),
+        settings,
+    );
+    let bounds = super::ui_overlays::world_overlay_clip(
+        zoom,
+        [left as i32, top as i32, width as i32, height as i32],
+    );
     let rgb565 = crate::render::native_surface_format::RGB565;
-    for (house, _, beacon) in presentation.beacons.iter() {
+    for (house, _, beacon) in presentation.beacons().iter() {
         // 0x004302FB..0x00430309: a record with no label draws no box.
         if beacon.label().is_empty()
-            || !crate::app::match_runtime::beacons::visible_to_player(state, house, beacon)
+            || !crate::app::match_runtime::beacons::visible_to_player(
+                &match_state.sim_runtime,
+                house,
+                beacon,
+            )
         {
             continue;
         }
@@ -141,15 +167,20 @@ pub(crate) fn instances(
         let [x, y, z] = beacon.coord;
         let (wx, wy) = crate::util::lepton::absolute_leptons_to_screen(x, y, z);
         let point = [
-            ((wx - camera[0]) * zoom) as i32,
-            ((wy - camera[1]) * zoom) as i32,
+            ((wx - camera[0]) as i32).saturating_add(offset[0]),
+            ((wy - camera[1]) as i32).saturating_add(offset[1]),
         ];
         let rect = label_box(point, measured);
         let Some(clipped) = intersect(rect, bounds) else {
             continue;
         };
-        let rgb = crate::app::input::messages::player_line_rgb(state, owner)
-            .map(|channel| (channel * 255.0).round() as u8);
+        let rgb = crate::app::input::messages::player_line_rgb(
+            &match_state.sim_runtime,
+            match_state.match_presentation.house_color_map(),
+            rules,
+            owner,
+        )
+        .map(|channel| (channel * 255.0).round() as u8);
         let tint = rgb565
             .unpack_rgb8(rgb565.pack_rgb8(rgb))
             .map(|channel| f32::from(channel) / 255.0);

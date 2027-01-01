@@ -5,16 +5,20 @@ use super::{DepthWorld, depth_cell};
 use crate::app::presentation::frame::{ObjectRecord, PresentationFrame};
 use crate::map::entities::EntityCategory;
 use crate::rules::ini_parser::IniFile;
+use crate::rules::kratos_attach_effect::KratosAeStand;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::Health;
 use crate::sim::game_entity::GameEntity;
+use crate::sim::kratos_attach_effect::KratosAeStandLink;
 use crate::sim::runtime::{SimResources, SimRuntime};
 use crate::sim::world::Simulation;
+use crate::util::native_x87::adjust_for_z_standard;
 
 /// `entity` drawn from its record in `runtime`'s world, as the draw reads it.
-fn with_record<R>(
+fn with_record_on_bridge<R>(
     runtime: Option<&SimRuntime>,
     entity: &GameEntity,
+    on_bridge: bool,
     ask: impl FnOnce(DepthWorld<'_>, &ObjectRecord) -> R,
 ) -> R {
     let runtime = runtime.expect("a runtime");
@@ -25,6 +29,10 @@ fn with_record<R>(
     let store = world.simulation.entities_mut_for_test();
     store.remove(entity.stable_id());
     store.insert(entity.clone());
+    store
+        .status_mut_for_test(entity.stable_id())
+        .unwrap()
+        .set_on_bridge_for_test(on_bridge);
     let frame = PresentationFrame::capture(&world, &Default::default(), false);
     let record = frame.object(entity.stable_id()).expect("a record");
     ask(
@@ -36,19 +44,63 @@ fn with_record<R>(
     )
 }
 
+fn with_record<R>(
+    runtime: Option<&SimRuntime>,
+    entity: &GameEntity,
+    ask: impl FnOnce(DepthWorld<'_>, &ObjectRecord) -> R,
+) -> R {
+    with_record_on_bridge(runtime, entity, false, ask)
+}
+
+fn unit_z_adjust_in_runtime_on_bridge(
+    runtime: Option<&SimRuntime>,
+    entity: &GameEntity,
+    on_bridge: bool,
+    unloading_body: bool,
+    world_z: Option<i32>,
+) -> i32 {
+    with_record_on_bridge(runtime, entity, on_bridge, |world, record| {
+        super::unit_z_adjust(
+            world,
+            record,
+            unloading_body,
+            world_z.map(|z| [record.hud.location.x, record.hud.location.y, z]),
+        )
+    })
+}
+
 fn unit_z_adjust_in_runtime(
     runtime: Option<&SimRuntime>,
     entity: &GameEntity,
     unloading_body: bool,
     world_z: Option<i32>,
 ) -> i32 {
-    with_record(runtime, entity, |world, record| {
-        super::unit_z_adjust_in(world, record, unloading_body, world_z)
+    unit_z_adjust_in_runtime_on_bridge(runtime, entity, false, unloading_body, world_z)
+}
+
+fn shp_z_adjust_in_runtime_on_bridge(
+    runtime: Option<&SimRuntime>,
+    entity: &GameEntity,
+    on_bridge: bool,
+) -> f32 {
+    with_record_on_bridge(runtime, entity, on_bridge, |world, record| {
+        super::shp_z_adjust(world, record, None)
     })
 }
 
 fn shp_z_adjust_in_runtime(runtime: Option<&SimRuntime>, entity: &GameEntity) -> f32 {
-    with_record(runtime, entity, super::shp_z_adjust)
+    shp_z_adjust_in_runtime_on_bridge(runtime, entity, false)
+}
+
+fn unit_bridge_split_in_runtime_on_bridge(
+    runtime: Option<&SimRuntime>,
+    entity: &GameEntity,
+    on_bridge: bool,
+    unloading_body: bool,
+) -> bool {
+    with_record_on_bridge(runtime, entity, on_bridge, |world, record| {
+        super::unit_depth(world, record, unloading_body, None).split
+    })
 }
 
 fn unit_bridge_split_in_runtime(
@@ -56,13 +108,13 @@ fn unit_bridge_split_in_runtime(
     entity: &GameEntity,
     unloading_body: bool,
 ) -> bool {
-    with_record(runtime, entity, |world, record| {
-        super::unit_bridge_condition(world, record, unloading_body, true)
-    })
+    unit_bridge_split_in_runtime_on_bridge(runtime, entity, false, unloading_body)
 }
 
 fn shp_unit_bridge_fudge_in_runtime(runtime: Option<&SimRuntime>, entity: &GameEntity) -> bool {
-    with_record(runtime, entity, super::shp_unit_bridge_fudge)
+    with_record(runtime, entity, |world, record| {
+        super::shp_unit_bridge_fudge(world, record, None)
+    })
 }
 
 const RULES: &str = "\
@@ -103,12 +155,17 @@ ZFudgeCliff=99
 ";
 
 fn runtime() -> SimRuntime {
+    runtime_with(|_| {})
+}
+
+fn runtime_with(configure: impl FnOnce(&mut SimResources)) -> SimRuntime {
     let mut resources = SimResources::empty();
     resources.rules = RuleSet::from_ini(&IniFile::from_str(RULES)).expect("fixture rules parse");
     let terrain = crate::map::resolved_terrain::test_grid(8, 8, |x, y| {
         crate::map::resolved_terrain::test_smudge_cell(x, y)
     });
     resources.terrain_template = Some(terrain.clone());
+    configure(&mut resources);
     let mut simulation = Simulation::new();
     simulation.intern_rule_type_ids(&resources.rules);
     simulation.install_resolved_terrain_for_new_map(terrain);
@@ -133,8 +190,9 @@ fn entity(runtime: &mut SimRuntime, name: &str, category: EntityCategory) -> Gam
         category,
         0,
         5,
-        category == EntityCategory::Unit,
+        category.is_unit(),
     )
+    .0
 }
 
 fn set_live_level(runtime: &mut SimRuntime, coord: (u16, u16), level: u8) {
@@ -148,30 +206,130 @@ fn set_live_level(runtime: &mut SimRuntime, coord: (u16, u16), level: u8) {
         .level = level;
 }
 
+fn stand_link(master: u64, z_offset: i32, is_train: bool) -> KratosAeStandLink {
+    KratosAeStandLink {
+        master,
+        master_is_spawned: false,
+        stand_is_moving: false,
+        data: KratosAeStand {
+            z_offset,
+            is_train,
+            ..Default::default()
+        },
+    }
+}
+
+fn frame_with_entities(
+    runtime: &mut SimRuntime,
+    entities: &[GameEntity],
+) -> (SimRuntime, PresentationFrame) {
+    let mut world = SimRuntime {
+        simulation: runtime.simulation.clone(),
+        resources: runtime.resources.clone(),
+    };
+    {
+        let store = world.simulation.entities_mut_for_test();
+        for entity in entities {
+            store.remove(entity.stable_id());
+            store.insert(entity.clone());
+        }
+    }
+    let frame = PresentationFrame::capture(&world, &Default::default(), false);
+    (world, frame)
+}
+
+#[test]
+fn kratos_stand_get_z_adjustment_uses_master_and_building_terms() {
+    let mut runtime = runtime_with(|resources| {
+        resources.rules.replace_art_registry_for_test(
+            crate::rules::art_data::ArtRegistry::from_ini(&IniFile::from_str(
+                "[FACTORY]\nActiveAnim=TOWER\nActiveAnimZAdjust=-32\n",
+            )),
+        );
+    });
+    set_live_level(&mut runtime, (3, 3), 4);
+    let mut master = entity(&mut runtime, "TANK", EntityCategory::Unit);
+    master.set_stable_id_for_test(2);
+    let mut stand = entity(&mut runtime, "JET", EntityCategory::Aircraft);
+    stand.position.set_rx_for_test(3);
+    stand.position.set_ry_for_test(3);
+    stand.set_kratos_stand_link_for_test(Some(stand_link(2, 5, false)));
+    let mut train_stand = stand.clone();
+    train_stand.set_stable_id_for_test(3);
+    train_stand.set_kratos_stand_link_for_test(Some(stand_link(2, 5, true)));
+    let (world, frame) = frame_with_entities(&mut runtime, &[master, stand, train_stand]);
+    let world = DepthWorld {
+        runtime: Some(&world),
+        frame: Some(&frame),
+    };
+    let master_record = frame.object(2).unwrap();
+    let stand_record = frame.object(1).unwrap();
+    let train_record = frame.object(3).unwrap();
+    let master_z = super::unit_z_adjust(world, master_record, false, None);
+    let stand_z = super::unit_z_adjust(world, stand_record, false, None);
+    let train_z = super::unit_z_adjust(world, train_record, false, None);
+    assert_eq!(stand_z, master_z);
+    assert_ne!(
+        train_z, master_z,
+        "IsTrain keeps the Stand's own FootClass GetZAdjustment"
+    );
+
+    let mut building_master = entity(&mut runtime, "FACTORY", EntityCategory::Structure);
+    building_master.set_stable_id_for_test(4);
+    let mut below = entity(&mut runtime, "TANK", EntityCategory::Unit);
+    below.set_kratos_stand_link_for_test(Some(stand_link(4, -5, false)));
+    let mut above = entity(&mut runtime, "TANK", EntityCategory::Unit);
+    above.set_stable_id_for_test(5);
+    above.position.set_exact_z_leptons_for_test(Some(128));
+    above.set_kratos_stand_link_for_test(Some(stand_link(4, 5, false)));
+    let (world, frame) =
+        frame_with_entities(&mut runtime, &[building_master.clone(), below, above]);
+    let world = DepthWorld {
+        runtime: Some(&world),
+        frame: Some(&frame),
+    };
+    let building_record = frame.object(4).unwrap();
+    let below_record = frame.object(1).unwrap();
+    let above_record = frame.object(5).unwrap();
+    let building_z = super::unit_z_adjust(world, building_record, false, None);
+    assert_eq!(
+        super::unit_z_adjust(world, below_record, false, None),
+        building_z.wrapping_add(3)
+    );
+    assert_eq!(
+        super::unit_z_adjust(world, above_record, false, None),
+        building_z
+            .wrapping_sub(adjust_for_z_standard(128))
+            .wrapping_sub(32)
+            .wrapping_sub(14)
+    );
+}
+
 #[test]
 fn native_on_bridge_controls_the_cliff_gate_and_shp_surface() {
     let mut runtime = runtime();
     let mut tank = entity(&mut runtime, "TANK", EntityCategory::Unit);
     set_live_level(&mut runtime, (3, 3), 4);
-    tank.set_on_bridge(false);
     assert_eq!(
-        unit_z_adjust_in_runtime(Some(&runtime), &tank, true, None),
+        unit_z_adjust_in_runtime_on_bridge(Some(&runtime), &tank, false, true, None),
         19
     );
-    assert_eq!(shp_z_adjust_in_runtime(Some(&runtime), &tank), 17.0);
-
-    tank.set_on_bridge(true);
     assert_eq!(
-        unit_z_adjust_in_runtime(Some(&runtime), &tank, true, None),
+        shp_z_adjust_in_runtime_on_bridge(Some(&runtime), &tank, false),
+        17.0
+    );
+
+    assert_eq!(
+        unit_z_adjust_in_runtime_on_bridge(Some(&runtime), &tank, true, true, None),
         -1
     );
     // Exactly on the native bridge surface: GetHeight()==0 still reaches Foot,
     // even when the derived occupancy marker is absent.
     tank.position
         .set_exact_z_leptons_for_test(Some(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS));
-    let foot = unit_z_adjust_in_runtime(Some(&runtime), &tank, true, None);
+    let foot = unit_z_adjust_in_runtime_on_bridge(Some(&runtime), &tank, true, true, None);
     assert_eq!(
-        shp_z_adjust_in_runtime(Some(&runtime), &tank),
+        shp_z_adjust_in_runtime_on_bridge(Some(&runtime), &tank, true),
         (foot - 2) as f32
     );
     assert_eq!(foot, -61);
@@ -249,9 +407,12 @@ fn composite_split_uses_live_raw_bridge_terms_and_native_on_bridge() {
         evaluate(&runtime, &tank),
         "zero ZFudgeBridge must not disable the split"
     );
-    tank.set_on_bridge(true);
-    assert!(!evaluate(&runtime, &tank));
-    tank.set_on_bridge(false);
+    assert!(!unit_bridge_split_in_runtime_on_bridge(
+        Some(&runtime),
+        &tank,
+        true,
+        true
+    ));
     for cells in [&[(2, 3)][..], &[(3, 3)][..], &[(2, 3), (3, 3)][..]] {
         for &(x, y) in cells {
             // Synthetic grid base is -1: 5 - (-1) + 1 = native column tile 7.
@@ -284,16 +445,54 @@ fn composite_split_uses_live_raw_bridge_terms_and_native_on_bridge() {
 }
 
 #[test]
+fn interpolated_voxel_split_waits_for_the_displayed_bridge_cell() {
+    let mut rt = runtime();
+    let mut ship = entity(&mut rt, "TANK", EntityCategory::Unit);
+    let edge = 3 * 256;
+    let y = 2 * 256 + 128;
+    ship.position
+        .put_location(crate::sim::components::DriveCoord {
+            x: edge + 1,
+            y,
+            z: 0,
+        });
+    let id = ship.stable_id();
+    rt.simulation.entities_mut_for_test().insert(ship);
+    rt.simulation
+        .resolved_terrain_mut_for_test()
+        .as_mut()
+        .unwrap()
+        .cell_mut_for_test(4, 2)
+        .unwrap()
+        .bridge_facts
+        .raw_flags = 0x100;
+    let mut host = crate::app::match_runtime::sim_host::SimHost::without_drivers_for_test();
+    let cache = crate::app::presentation::frame_cache::PresentationFrameCache::default();
+    host.install(Some(rt));
+    let frame = cache.frame(&host).unwrap();
+    let record = frame.object(id).unwrap();
+    // The leading part of this step is adjacent to the bridge. Its trailing
+    // part is one cell farther away and keeps the ordinary blit.
+    let world = super::DepthWorld {
+        runtime: host.presentation(),
+        frame: Some(&frame),
+    };
+    assert!(super::unit_depth(world, record, true, Some([edge + 1, y, 0])).split);
+    assert!(!super::unit_depth(world, record, true, Some([edge - 1, y, 0])).split);
+}
+
+#[test]
 fn composite_factory_split_requires_navcom_and_slot_zero_weapons_factory() {
     let mut runtime = runtime();
     let mut tank = entity(&mut runtime, "TANK", EntityCategory::Unit);
     let mut factory = entity(&mut runtime, "FACTORY", EntityCategory::Structure);
     factory.set_stable_id_for_test(17);
     runtime.simulation.entities_mut_for_test().insert(factory);
-    let evaluate =
-        |rt: &SimRuntime, e: &GameEntity| unit_bridge_split_in_runtime(Some(rt), e, true);
+    let evaluate = |rt: &SimRuntime, e: &GameEntity, on_bridge: bool| {
+        unit_bridge_split_in_runtime_on_bridge(Some(rt), e, on_bridge, true)
+    };
     tank.seldom.radio_contacts.insert(17);
-    assert!(!evaluate(&runtime, &tank));
+    assert!(!evaluate(&runtime, &tank, false));
     tank.navigation
         .set_nav_com_for_test(Some(crate::sim::components::NavTargetRef::cell(3, 3)));
     assert!(
@@ -301,12 +500,11 @@ fn composite_factory_split_requires_navcom_and_slot_zero_weapons_factory() {
         "direct SHP has no weapons-factory alternative"
     );
     assert!(
-        evaluate(&runtime, &tank),
+        evaluate(&runtime, &tank, false),
         "native only tests NavCom presence, not target identity"
     );
-    tank.set_on_bridge(true);
     assert!(
-        evaluate(&runtime, &tank),
+        evaluate(&runtime, &tank, true),
         "factory arm is independent of bridge proximity"
     );
     runtime
@@ -314,7 +512,7 @@ fn composite_factory_split_requires_navcom_and_slot_zero_weapons_factory() {
         .entity_mut_for_test(17)
         .unwrap()
         .set_category_for_test(EntityCategory::Unit);
-    assert!(!evaluate(&runtime, &tank));
+    assert!(!evaluate(&runtime, &tank, true));
     runtime
         .simulation
         .entity_mut_for_test(17)
@@ -324,7 +522,7 @@ fn composite_factory_split_requires_navcom_and_slot_zero_weapons_factory() {
         &RULES.replace("WeaponsFactory=yes", "WeaponsFactory=no"),
     ))
     .unwrap();
-    assert!(!evaluate(&runtime, &tank));
+    assert!(!evaluate(&runtime, &tank, true));
 }
 
 /// A dug-in Tunnel owner adds `Z_Adjust` (`0x00729E50`) to the Foot draw Z:

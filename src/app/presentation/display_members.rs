@@ -12,47 +12,36 @@
 //! passes an effect off the view by before asking its store.
 
 use crate::app::presentation::frame::{ObjectRecord, PresentationFrame};
+use crate::app::presentation::instances::PassByWindow;
 use crate::app::presentation::instances::{AnimDrawPoint, anim_screen_point};
-use crate::map::entities::EntityCategory;
 use crate::sim::particles::DisplayParticlePlace;
 use crate::sim::world::Simulation;
-use crate::sim::world::display_layers::DisplayLayer;
+use crate::sim::world::display_layers::{DisplayLayer, DrawSlot};
 use crate::util::lookup_hash::LookupMap;
 
-/// Where a record draws and is picked, in world screen pixels: the column
-/// from its body down to anything it draws below it. The object loop's
-/// pass-by (`instances::PassByWindow`) and the cursor pick's pre-filter
-/// (`entity_pick`) read it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ScreenSpan {
-    pub x: f32,
-    pub top: f32,
-    pub bottom: f32,
-}
+pub(crate) use crate::app::types::ScreenSpan;
 
-impl ScreenSpan {
-    pub(crate) fn of(record: &ObjectRecord) -> Self {
-        // `RenderPose::read` took this point from
-        // `locomotor_visual::screen_position`, where every visitor culls
-        // from. An IonBlast lifts the point infantry are drawn at and every
-        // object is picked at by `visual_lift`, which may be negative.
-        let [x, y] = record.pose.screen;
-        let lifted = y - record.pose.visual_lift;
-        let (top, bottom) = (y.min(lifted), y.max(lifted));
-        if record.category() != EntityCategory::Aircraft {
-            return Self { x, top, bottom };
-        }
-        // An aircraft's shadow lies on the ground straight below it
-        // (`aircraft_shadow::pose`), a rocket's lower again by its height:
-        // never past twice the body's height above its Z = 0 point.
-        let [world_x, world_y] =
-            crate::sim::movement::ground_pose::position_world_xy(&record.position);
-        let (_, ground) = crate::util::lepton::absolute_leptons_to_screen(world_x, world_y, 0);
-        Self {
-            x,
-            top: top.min(ground),
-            bottom: bottom.max(2.0 * ground - y),
-        }
+pub(crate) fn screen_span_of(record: &ObjectRecord) -> ScreenSpan {
+    // `RenderPose::read` took this point from
+    // `locomotor_visual::screen_position`, where every visitor culls
+    // from. An IonBlast lifts the point infantry are drawn at and every
+    // object is picked at by `visual_lift`, which may be negative.
+    let [x, y] = record.pose.screen;
+    let lifted = y - record.pose.visual_lift;
+    let (top, bottom) = (y.min(lifted), y.max(lifted));
+    if !record.category().is_aircraft() {
+        return ScreenSpan { x, top, bottom };
+    }
+    // An aircraft's shadow lies on the ground straight below it
+    // (`aircraft_shadow::pose`), a rocket's lower again by its height:
+    // never past twice the body's height above its Z = 0 point.
+    let [world_x, world_y] =
+        crate::sim::movement::ground_pose::position_world_xy(&record.position);
+    let (_, ground) = crate::util::lepton::absolute_leptons_to_screen(world_x, world_y, 0);
+    ScreenSpan {
+        x,
+        top: top.min(ground),
+        bottom: bottom.max(2.0 * ground - y),
     }
 }
 
@@ -68,11 +57,35 @@ pub(crate) struct ObjectMember {
 pub(crate) enum ObjectKind {
     /// An object with a record: its slot in the frame
     /// ([`PresentationFrame::record_at`]) and its span.
-    Record { slot: usize, span: ScreenSpan },
+    Record { slot: u32, span: ScreenSpan },
     /// A Bullet.
     Bullet,
     /// A piece of debris (a VoxelAnim).
     Debris,
+}
+
+/// A worker keeps its own part of the sorted display list. Nearby
+/// Ground members usually occupy a narrow band. Include every shadow
+/// and lift in the band, even if the body lies outside the view.
+#[derive(Clone, Debug)]
+struct ObjectRun {
+    members: Vec<ObjectMember>,
+    top: f32,
+    bottom: f32,
+}
+
+impl ObjectRun {
+    fn push(&mut self, member: ObjectMember) {
+        if let ObjectKind::Record { span, .. } = member.kind {
+            self.top = self.top.min(span.top);
+            self.bottom = self.bottom.max(span.bottom);
+        } else {
+            // Bullets and debris use their own projection checks.
+            self.top = f32::NEG_INFINITY;
+            self.bottom = f32::INFINITY;
+        }
+        self.members.push(member);
+    }
 }
 
 /// A Display member the effects loop draws.
@@ -97,7 +110,7 @@ pub(crate) enum EffectKind {
 
 impl EffectMember {
     /// The point the effects loop tests against the view
-    /// (`instances::projection_admitted`) before it asks any store.
+    /// (`LocalTacticalView::contains_world_point`) before it asks any store.
     pub(crate) fn point(&self) -> Option<[f32; 2]> {
         match self.kind {
             EffectKind::Anim(draw) => draw.map(|draw| draw.center),
@@ -115,8 +128,8 @@ fn screen_point(x: i32, y: i32, z: i32) -> [f32; 2] {
 /// One frame's Display members in Tactical's order, split by the loop that
 /// draws them. Terrain objects, which neither loop draws, are left out.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct DisplayMembers {
-    objects: Vec<ObjectMember>,
+pub struct DisplayMembers {
+    objects: Vec<ObjectRun>,
     effects: Vec<EffectMember>,
     /// Where each Display particle is kept, for a reader that asks by id.
     particles: LookupMap<u64, DisplayParticlePlace>,
@@ -124,7 +137,9 @@ pub(crate) struct DisplayMembers {
 
 impl DisplayMembers {
     /// `sim`'s Display members, filed. `sim` is the world `frame` was
-    /// captured from.
+    /// captured from. The worker pool files them a run at a time, and the
+    /// runs join in order, so each loop's members keep Tactical's order.
+    /// The caller also files a share before lending the tick.
     pub(crate) fn of(frame: &PresentationFrame, sim: &Simulation) -> Self {
         let particles: LookupMap<_, _> = sim.particle_systems().display_particle_places().collect();
         let runs: Vec<_> = frame.display_order().ordered().chunks(FILED_RUN).collect();
@@ -207,9 +222,27 @@ impl DisplayMembers {
         (objects, effects)
     }
 
-    /// The units, buildings, infantry, aircraft, Bullets and debris.
-    pub(crate) fn objects(&self) -> &[ObjectMember] {
-        &self.objects
+    /// Visit runs in the original order, including every layer for picking.
+    pub(crate) fn objects(
+        &self,
+        window: Option<PassByWindow>,
+    ) -> impl Iterator<Item = &ObjectMember> {
+        self.objects.iter().filter(move |run| {
+            let reaches = window.is_none_or(|view| view.reaches_band(run.top, run.bottom));
+            debug_assert!(reaches || run.members.iter().all(|member| {
+                matches!(member.kind, ObjectKind::Record {span,..} if !window.unwrap().reaches(span))
+            }));
+            reaches
+        }).flat_map(|run| &run.members)
+    }
+
+    /// Record ids and screen spans in Display encounter order, for `entity_pick`
+    /// pre-filtering without naming `PresentationFrame` or `DisplayMembers`.
+    pub fn pick_spans(&self) -> impl Iterator<Item = (&u64, ScreenSpan)> {
+        self.objects(None).filter_map(|member| match member.kind {
+            ObjectKind::Record { span, .. } => Some((&member.id, span)),
+            ObjectKind::Bullet | ObjectKind::Debris => None,
+        })
     }
 
     /// The Anims, spotlights, particle systems and particles.

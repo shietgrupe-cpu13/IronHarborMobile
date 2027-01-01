@@ -29,6 +29,7 @@
     )
 )]
 
+use std::cell::Cell;
 use std::fmt;
 
 use serde::de::{self, DeserializeSeed, Deserializer as _, IntoDeserializer, Visitor};
@@ -72,29 +73,219 @@ impl de::Error for Error {
 }
 
 pub fn serialize<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
-    let mut serializer = Serializer { output: Vec::new() };
+    let mut serializer = Serializer {
+        output: Vec::new(),
+        absent_fields: &[],
+        common_absent_fields: &[],
+        always_absent_fields: &[],
+        widened_fields: &[],
+        structs: Vec::new(),
+    };
+    value.serialize(&mut serializer)?;
+    Ok(serializer.output)
+}
+
+/// Encode `value` as the writer of `layout` did: without its absent fields and
+/// with widened fields stored one byte per element. Variant indices are
+/// written as they are, so a value must not hold `layout`'s absent variant.
+/// Tests use it for an old save of a current world.
+#[cfg(any(test, feature = "test-support"))]
+pub fn serialize_previous<T: Serialize + ?Sized>(
+    value: &T,
+    layout: &PreviousLayout,
+) -> Result<Vec<u8>, Error> {
+    let _historical = HistoricalLayoutGuard::enter(layout.uses_legacy_entity_manager_caches());
+    let mut serializer = Serializer {
+        output: Vec::new(),
+        absent_fields: layout.absent_fields,
+        common_absent_fields: layout.common_absent_fields,
+        always_absent_fields: layout.always_absent_fields,
+        widened_fields: layout.widened_fields,
+        structs: Vec::new(),
+    };
     value.serialize(&mut serializer)?;
     Ok(serializer.output)
 }
 
 /// Decode a `T` from the start of `bytes`; any bytes after it are ignored.
 pub fn deserialize<'de, T: serde::Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, Error> {
-    T::deserialize(&mut Deserializer { input: bytes })
+    T::deserialize(&mut Deserializer {
+        input: bytes,
+        previous: None,
+    })
 }
 
 /// Decode a value and return the bytes that its decoder did not read. Kept
 /// apart from [`deserialize`], which every load calls: handing the value back
 /// in a pair costs an unoptimized build another copy of it on the stack.
-pub(crate) fn deserialize_with_remainder<'de, T: serde::Deserialize<'de>>(
+pub fn deserialize_with_remainder<'de, T: serde::Deserialize<'de>>(
     bytes: &'de [u8],
 ) -> Result<(T, &'de [u8]), Error> {
-    let mut decoder = Deserializer { input: bytes };
+    let mut decoder = Deserializer {
+        input: bytes,
+        previous: None,
+    };
+    let value = T::deserialize(&mut decoder)?;
+    Ok((value, decoder.input))
+}
+
+/// Struct fields and enum variants added since a particular player-save
+/// writer, and fields the current writer no longer stores. An absent field
+/// reads as all-zero bytes: false, None, 0, an empty sequence or the first
+/// variant, unless `absent_fills` names it. A struct may be named in more
+/// than one entry, one per change that added fields.
+#[derive(Clone, Copy)]
+pub struct PreviousLayout {
+    pub absent_fields: &'static [(&'static str, &'static [&'static str])],
+    /// Fields absent from every layout this build converts, whatever writer
+    /// produced the save. Kept apart from each writer's own list so a field
+    /// added to the current writer need not be repeated in every matchup arm.
+    pub common_absent_fields: &'static [(&'static str, &'static [&'static str])],
+    /// Fields absent from every converted layout independently of the
+    /// source's rule-specific lists. A field every released writer lacked
+    /// belongs here; the source lists stay about their own changes.
+    pub always_absent_fields: &'static [(&'static str, &'static [&'static str])],
+    /// Absent fields whose zero bytes would not read as the value an older
+    /// world needs, each with the bytes it reads as instead: struct, field,
+    /// encoding. An entry for a field the source stored has no effect.
+    pub absent_fills: &'static [(&'static str, &'static str, &'static [u8])],
+    /// Fields the source layout wrote and this layout no longer stores. Their
+    /// bytes are decoded and their spans recorded so the converter can remove
+    /// them without disturbing any other byte.
+    pub removed_fields: &'static [(&'static str, &'static [&'static str])],
+    /// Fields whose element type widened from `u8` to `u16` after this layout.
+    /// The decoder reads one byte per element and records the replacement
+    /// bytes so the converter can widen the stored list in place.
+    pub widened_fields: &'static [(&'static str, &'static str)],
+    pub absent_variants: &'static [(&'static str, &'static str)],
+}
+
+impl PreviousLayout {
+    /// Whether this historical layout stored the six legacy manager caches on
+    /// `GameEntity` instead of the envelope `ManagerStores` block.
+    pub fn uses_legacy_entity_manager_caches(&self) -> bool {
+        lacks(self.removed_fields, "GameEntity", "bomb")
+    }
+}
+
+thread_local! {
+    /// The historical codec is reading or writing a pre-manager-store layout
+    /// whose six manager caches lived on `GameEntity` rather than in the
+    /// envelope `ManagerStores` block.
+    static HISTORICAL_LAYOUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether [`serialize_previous`] or [`deserialize_previous_with_removals`] is
+/// running for a pre-manager-store layout whose manager caches lived on
+/// `GameEntity`.
+pub fn historical_layout() -> bool {
+    HISTORICAL_LAYOUT.get()
+}
+
+struct HistoricalLayoutGuard(bool);
+
+impl HistoricalLayoutGuard {
+    fn enter(active: bool) -> Self {
+        Self(HISTORICAL_LAYOUT.replace(active))
+    }
+}
+
+impl Drop for HistoricalLayoutGuard {
+    fn drop(&mut self) {
+        HISTORICAL_LAYOUT.set(self.0);
+    }
+}
+
+/// Whether some entry of `absent_fields` names struct `owner`'s `field`.
+fn lacks(
+    absent_fields: &[(&'static str, &'static [&'static str])],
+    owner: &str,
+    field: &str,
+) -> bool {
+    absent_fields
+        .iter()
+        .any(|&(name, fields)| name == owner && fields.contains(&field))
+}
+
+fn removes(layout: &PreviousLayout, owner: &str, field: &str) -> bool {
+    lacks(layout.removed_fields, owner, field)
+}
+
+fn widens(layout: &PreviousLayout, owner: &str, field: &str) -> bool {
+    layout
+        .widened_fields
+        .iter()
+        .any(|&(name, widened)| name == owner && widened == field)
+}
+
+/// Bytes a historical field stored as one-byte elements, and the bytes the
+/// current writer stores for the same decoded value.
+#[derive(Debug)]
+pub struct RewrittenField {
+    pub offset: usize,
+    pub span: usize,
+    pub replacement: Vec<u8>,
+}
+
+/// Read the old layout and record each missing field's wire offset and the
+/// bytes it read as. The caller can then preserve every original byte,
+/// including normalized values.
+#[cfg(any(test, feature = "test-support"))]
+pub fn deserialize_previous<'de, T: serde::Deserialize<'de>>(
+    bytes: &'de [u8],
+    layout: PreviousLayout,
+    missing_fields: &mut Vec<(usize, &'static [u8])>,
+) -> Result<(T, &'de [u8]), Error> {
+    let mut removed_fields = Vec::new();
+    let mut rewritten_fields = Vec::new();
+    let (value, rest) = deserialize_previous_with_removals(
+        bytes,
+        layout,
+        missing_fields,
+        &mut removed_fields,
+        &mut rewritten_fields,
+    )?;
+    Ok((value, rest))
+}
+
+/// Decode an old layout and record both the bytes a new field adds and the
+/// spans of fields the current type no longer stores.
+pub fn deserialize_previous_with_removals<'de, T: serde::Deserialize<'de>>(
+    bytes: &'de [u8],
+    layout: PreviousLayout,
+    missing_fields: &mut Vec<(usize, &'static [u8])>,
+    removed_fields: &mut Vec<(usize, usize)>,
+    rewritten_fields: &mut Vec<RewrittenField>,
+) -> Result<(T, &'de [u8]), Error> {
+    let _historical = HistoricalLayoutGuard::enter(layout.uses_legacy_entity_manager_caches());
+    let mut decoder = Deserializer {
+        input: bytes,
+        previous: Some(PreviousInput {
+            layout,
+            input_len: bytes.len(),
+            missing_fields,
+            removed_fields,
+            rewritten_fields,
+        }),
+    };
     let value = T::deserialize(&mut decoder)?;
     Ok((value, decoder.input))
 }
 
 struct Serializer {
     output: Vec<u8>,
+    /// Fields [`serialize_previous`] leaves out; empty for every save.
+    absent_fields: &'static [(&'static str, &'static [&'static str])],
+    /// Fields absent from every converted layout, on top of `absent_fields`.
+    common_absent_fields: &'static [(&'static str, &'static [&'static str])],
+    /// Fields absent from every converted layout, whatever the source's own
+    /// list says.
+    always_absent_fields: &'static [(&'static str, &'static [&'static str])],
+    /// Fields whose elements an older writer stored as bytes.
+    widened_fields: &'static [(&'static str, &'static str)],
+    /// The structs being written, innermost last, kept only while a historical
+    /// field list is active.
+    structs: Vec<&'static str>,
 }
 
 impl Serializer {
@@ -107,6 +298,106 @@ impl Serializer {
     fn write_variant(&mut self, index: u32) {
         self.output.extend_from_slice(&index.to_le_bytes());
     }
+
+    fn enter_struct(&mut self, name: &'static str) {
+        if !self.absent_fields.is_empty()
+            || !self.common_absent_fields.is_empty()
+            || !self.always_absent_fields.is_empty()
+            || !self.widened_fields.is_empty()
+        {
+            self.structs.push(name);
+        }
+    }
+
+    fn leave_struct(&mut self) {
+        self.structs.pop();
+    }
+
+    /// Whether the innermost struct's `field` is one the old writer lacked.
+    fn absent(&self, field: &'static str) -> bool {
+        self.structs.last().is_some_and(|name| {
+            lacks(self.absent_fields, name, field)
+                || lacks(self.common_absent_fields, name, field)
+                || lacks(self.always_absent_fields, name, field)
+        })
+    }
+
+    /// Whether the innermost struct's `field` was a byte list in the old
+    /// writer but is a word list now.
+    fn widened(&self, field: &'static str) -> bool {
+        self.structs.last().is_some_and(|name| {
+            self.widened_fields
+                .iter()
+                .any(|&(owner, widened)| owner == *name && widened == field)
+        })
+    }
+
+    /// Write a widened field as the older writer did: the current encoding is
+    /// a `u64` length followed by one little-endian `u16` per element; drop
+    /// the high byte of each element after proving it was zero.
+    fn write_widened<T: Serialize + ?Sized>(&mut self, name: &str, value: &T) -> Result<(), Error> {
+        let mut current = Serializer {
+            output: Vec::new(),
+            absent_fields: self.absent_fields,
+            common_absent_fields: self.common_absent_fields,
+            always_absent_fields: self.always_absent_fields,
+            widened_fields: &[],
+            structs: Vec::new(),
+        };
+        value.serialize(&mut current)?;
+        let encoded = current.output;
+        let (prefix, payload) = encoded.split_at_checked(8).ok_or(Error::UnexpectedEnd)?;
+        let len = u64::from_le_bytes(prefix.try_into().map_err(|_| Error::UnexpectedEnd)?);
+        let len = usize::try_from(len).map_err(|_| Error::LengthOverflow(len))?;
+        if payload.len()
+            != len
+                .checked_mul(2)
+                .ok_or(Error::LengthOverflow(len as u64))?
+        {
+            return Err(Error::Custom(format!(
+                "widened {name} is not a list of 16-bit elements"
+            )));
+        }
+        let mut narrow = Vec::with_capacity(8 + len);
+        narrow.extend_from_slice(prefix);
+        for pair in payload.chunks_exact(2) {
+            let value = u16::from_le_bytes([pair[0], pair[1]]);
+            let byte = u8::try_from(value).map_err(|_| {
+                Error::Custom(format!(
+                    "widened {name} holds {value}, which the older byte list cannot store"
+                ))
+            })?;
+            narrow.push(byte);
+        }
+        self.output.extend_from_slice(&narrow);
+        Ok(())
+    }
+}
+
+/// A map being written. Entries buffer until [`ser::SerializeMap::end`],
+/// which writes them sorted by their encoded key: a `HashMap` iterates in an
+/// order that differs between runs, while two saves of one state must match,
+/// since a save is compared and frozen byte for byte.
+struct SortedMap<'a> {
+    serializer: &'a mut Serializer,
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    pending_key: Option<Vec<u8>>,
+}
+
+impl SortedMap<'_> {
+    /// Encode one key or value on its own, as the same writer would.
+    fn encode<T: Serialize + ?Sized>(&self, value: &T) -> Result<Vec<u8>, Error> {
+        let mut serializer = Serializer {
+            output: Vec::new(),
+            absent_fields: self.serializer.absent_fields,
+            common_absent_fields: self.serializer.common_absent_fields,
+            always_absent_fields: self.serializer.always_absent_fields,
+            widened_fields: self.serializer.widened_fields,
+            structs: Vec::new(),
+        };
+        value.serialize(&mut serializer)?;
+        Ok(serializer.output)
+    }
 }
 
 macro_rules! serialize_le {
@@ -118,14 +409,14 @@ macro_rules! serialize_le {
     )*};
 }
 
-impl ser::Serializer for &mut Serializer {
+impl<'a> ser::Serializer for &'a mut Serializer {
     type Ok = ();
     type Error = Error;
     type SerializeSeq = Self;
     type SerializeTuple = Self;
     type SerializeTupleStruct = Self;
     type SerializeTupleVariant = Self;
-    type SerializeMap = Self;
+    type SerializeMap = SortedMap<'a>;
     type SerializeStruct = Self;
     type SerializeStructVariant = Self;
 
@@ -228,23 +519,29 @@ impl ser::Serializer for &mut Serializer {
         Ok(self)
     }
 
-    fn serialize_map(self, len: Option<usize>) -> Result<Self, Error> {
-        self.write_len(len)?;
-        Ok(self)
+    fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Error> {
+        let len = len.ok_or(Error::UnknownLength)?;
+        Ok(SortedMap {
+            serializer: self,
+            entries: Vec::with_capacity(len),
+            pending_key: None,
+        })
     }
 
-    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Self, Error> {
+    fn serialize_struct(self, name: &'static str, _len: usize) -> Result<Self, Error> {
+        self.enter_struct(name);
         Ok(self)
     }
 
     fn serialize_struct_variant(
         self,
-        _name: &'static str,
+        name: &'static str,
         index: u32,
         _variant: &'static str,
         _len: usize,
     ) -> Result<Self, Error> {
         self.write_variant(index);
+        self.enter_struct(name);
         Ok(self)
     }
 
@@ -305,19 +602,37 @@ impl ser::SerializeTupleVariant for &mut Serializer {
     }
 }
 
-impl ser::SerializeMap for &mut Serializer {
+impl ser::SerializeMap for SortedMap<'_> {
     type Ok = ();
     type Error = Error;
 
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Error> {
-        key.serialize(&mut **self)
+        self.pending_key = Some(self.encode(key)?);
+        Ok(())
     }
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
-        value.serialize(&mut **self)
+        let key = self
+            .pending_key
+            .take()
+            .ok_or_else(|| Error::Custom("a map value precedes its key".to_string()))?;
+        let value = self.encode(value)?;
+        self.entries.push((key, value));
+        Ok(())
     }
 
     fn end(self) -> Result<(), Error> {
+        if self.pending_key.is_some() {
+            return Err(Error::Custom("a map key has no value".to_string()));
+        }
+        let mut entries = self.entries;
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let serializer = self.serializer;
+        serializer.write_len(Some(entries.len()))?;
+        for (key, value) in entries {
+            serializer.output.extend_from_slice(&key);
+            serializer.output.extend_from_slice(&value);
+        }
         Ok(())
     }
 }
@@ -328,13 +643,22 @@ impl ser::SerializeStruct for &mut Serializer {
 
     fn serialize_field<T: Serialize + ?Sized>(
         &mut self,
-        _key: &'static str,
+        key: &'static str,
         value: &T,
     ) -> Result<(), Error> {
+        if self.absent(key) {
+            return Ok(());
+        }
+        if self.widened(key) {
+            let name = self.structs.last().copied().unwrap_or("");
+            let name = format!("{name}.{key}");
+            return self.write_widened(&name, value);
+        }
         value.serialize(&mut **self)
     }
 
     fn end(self) -> Result<(), Error> {
+        self.leave_struct();
         Ok(())
     }
 }
@@ -352,15 +676,25 @@ impl ser::SerializeStructVariant for &mut Serializer {
     }
 
     fn end(self) -> Result<(), Error> {
+        self.leave_struct();
         Ok(())
     }
 }
 
-struct Deserializer<'de> {
-    input: &'de [u8],
+struct PreviousInput<'a> {
+    layout: PreviousLayout,
+    input_len: usize,
+    missing_fields: &'a mut Vec<(usize, &'static [u8])>,
+    removed_fields: &'a mut Vec<(usize, usize)>,
+    rewritten_fields: &'a mut Vec<RewrittenField>,
 }
 
-impl<'de> Deserializer<'de> {
+struct Deserializer<'de, 'a> {
+    input: &'de [u8],
+    previous: Option<PreviousInput<'a>>,
+}
+
+impl<'de> Deserializer<'de, '_> {
     fn take(&mut self, len: usize) -> Result<&'de [u8], Error> {
         let (head, tail) = self
             .input
@@ -393,7 +727,7 @@ macro_rules! deserialize_le {
     )*};
 }
 
-impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
+impl<'de> de::Deserializer<'de> for &mut Deserializer<'de, '_> {
     type Error = Error;
 
     deserialize_le! {
@@ -523,19 +857,77 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     fn deserialize_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
+        if let Some(previous) = &self.previous
+            && (previous.layout.absent_fields.iter().any(|p| p.0 == name)
+                || previous
+                    .layout
+                    .common_absent_fields
+                    .iter()
+                    .any(|p| p.0 == name)
+                || previous
+                    .layout
+                    .always_absent_fields
+                    .iter()
+                    .any(|p| p.0 == name)
+                || previous.layout.removed_fields.iter().any(|p| p.0 == name)
+                || previous.layout.widened_fields.iter().any(|p| p.0 == name))
+        {
+            let mut missing = previous
+                .layout
+                .absent_fields
+                .iter()
+                .chain(previous.layout.common_absent_fields)
+                .chain(previous.layout.always_absent_fields)
+                .filter(|p| p.0 == name);
+            if let Some(field) =
+                missing.find_map(|p| p.1.iter().find(|field| !fields.contains(field)))
+            {
+                return Err(Error::Custom(format!("missing {name}.{field} in reader")));
+            }
+            return visitor.visit_seq(HistoricalFields {
+                de: self,
+                name,
+                fields: fields.iter(),
+            });
+        }
         self.deserialize_tuple(fields.len(), visitor)
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
         self,
-        _name: &'static str,
-        _variants: &'static [&'static str],
+        name: &'static str,
+        variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
+        // The variants an enum gained since the saved layout, in declaration
+        // order: they must be its last ones, and no saved tag can name one.
+        let mut absent = self.previous.iter().flat_map(|old| {
+            old.layout
+                .absent_variants
+                .iter()
+                .filter(move |&&(old_enum, _)| old_enum == name)
+                .map(|&(_, variant)| variant)
+        });
+        if let Some(first) = absent.next() {
+            let tag = u32::from_le_bytes(*self.input.first_chunk().ok_or(Error::UnexpectedEnd)?);
+            let start = variants.iter().position(|&variant| variant == first);
+            let appended = start.is_some_and(|start| {
+                variants
+                    .iter()
+                    .skip(start)
+                    .copied()
+                    .eq(std::iter::once(first).chain(absent))
+            });
+            if !appended || start.is_some_and(|start| tag as usize >= start) {
+                return Err(Error::Custom(format!(
+                    "invalid {name} tag {tag} for the saved layout"
+                )));
+            }
+        }
         visitor.visit_enum(self)
     }
 
@@ -544,13 +936,213 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 }
 
+/// Supply new fields to serde at their declared positions without
+/// consuming the following fields' bytes from the historical record.
+struct HistoricalFields<'a, 'de, 'layout> {
+    de: &'a mut Deserializer<'de, 'layout>,
+    name: &'static str,
+    fields: std::slice::Iter<'static, &'static str>,
+}
+
+impl<'de> de::SeqAccess<'de> for HistoricalFields<'_, 'de, '_> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Error> {
+        let Some(&field) = self.fields.next() else {
+            return Ok(None);
+        };
+        if let Some(previous) = self.de.previous.as_ref()
+            && removes(&previous.layout, self.name, field)
+        {
+            let start = previous.input_len - self.de.input.len();
+            let missing = previous.missing_fields.len();
+            let value = seed.deserialize(&mut *self.de)?;
+            if let Some(previous) = &mut self.de.previous {
+                // The decoded value includes defaults for its newer fields.
+                // Its old bytes are removed as a whole, so never insert those
+                // defaults there as well (e.g. sight words in an entity bomb).
+                previous.missing_fields.truncate(missing);
+                let end = previous.input_len - self.de.input.len();
+                previous.removed_fields.push((start, end - start));
+            }
+            return Ok(Some(value));
+        }
+        if let Some(previous) = &mut self.de.previous
+            && (lacks(previous.layout.absent_fields, self.name, field)
+                || lacks(previous.layout.common_absent_fields, self.name, field)
+                || lacks(previous.layout.always_absent_fields, self.name, field))
+        {
+            // The widest absent field is the Wasm modules' saved state
+            // (`SavedExtModules`, 170 bytes of empty lengths, a None tag and a false).
+            // Each field is decoded independently.
+            static ZEROS: [u8; 256] = [0; 256];
+            let fill: &'static [u8] = previous
+                .layout
+                .absent_fills
+                .iter()
+                .find(|&&(owner, name, _)| owner == self.name && name == field)
+                .map_or(ZEROS.as_slice(), |&(_, _, fill)| fill);
+            let mut absent = Deserializer {
+                input: fill,
+                previous: None,
+            };
+            let value = seed.deserialize(&mut absent)?;
+            // The bytes the field read, which a conversion inserts.
+            let read = fill.strip_suffix(absent.input).ok_or_else(|| {
+                Error::Custom(format!("{}.{field} read past its absent bytes", self.name))
+            })?;
+            previous
+                .missing_fields
+                .push((previous.input_len - self.de.input.len(), read));
+            return Ok(Some(value));
+        }
+        if let Some(previous) = &self.de.previous
+            && widens(&previous.layout, self.name, field)
+        {
+            let start = previous.input_len - self.de.input.len();
+            let len = self.de.read_len()?;
+            if len > self.de.input.len() {
+                return Err(Error::UnexpectedEnd);
+            }
+            let capacity = len
+                .checked_mul(2)
+                .and_then(|bytes| bytes.checked_add(8))
+                .ok_or(Error::LengthOverflow(len as u64))?;
+            let mut replacement = Vec::with_capacity(capacity);
+            replacement.extend_from_slice(&(len as u64).to_le_bytes());
+            let value = seed.deserialize(WidenedList {
+                inner: &mut *self.de,
+                remaining: len,
+                replacement: &mut replacement,
+            })?;
+            if replacement.len() != capacity {
+                return Err(Error::Custom(format!(
+                    "widened {}.{field} left unread bytes",
+                    self.name
+                )));
+            }
+            if len > 0
+                && let Some(previous) = &mut self.de.previous
+            {
+                let end = previous.input_len - self.de.input.len();
+                previous.rewritten_fields.push(RewrittenField {
+                    offset: start,
+                    span: end - start,
+                    replacement,
+                });
+            }
+            return Ok(Some(value));
+        }
+        seed.deserialize(&mut *self.de).map(Some)
+    }
+}
+
+/// Deserialize a widened list's current `Vec<u16>` from the older byte wire
+/// format while recording the current bytes for conversion.
+struct WidenedList<'a, 'de, 'b> {
+    inner: &'a mut Deserializer<'de, 'b>,
+    remaining: usize,
+    replacement: &'a mut Vec<u8>,
+}
+
+impl<'de> de::Deserializer<'de> for WidenedList<'_, 'de, '_> {
+    type Error = Error;
+
+    fn deserialize_any<V: de::Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Error> {
+        Err(Error::Custom(
+            "a widened historical field is not a list of 16-bit elements".into(),
+        ))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+
+    fn deserialize_seq<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        let mut elements = WidenedElements {
+            inner: self.inner,
+            remaining: self.remaining,
+            replacement: self.replacement,
+        };
+        let value = visitor.visit_seq(&mut elements)?;
+        if elements.remaining != 0 {
+            return Err(Error::Custom(
+                "a widened historical list left unread elements".into(),
+            ));
+        }
+        Ok(value)
+    }
+}
+
+struct WidenedElements<'a, 'de, 'b> {
+    inner: &'a mut Deserializer<'de, 'b>,
+    remaining: usize,
+    replacement: &'a mut Vec<u8>,
+}
+
+impl<'de> de::SeqAccess<'de> for WidenedElements<'_, 'de, '_> {
+    type Error = Error;
+
+    fn next_element_seed<T: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Error> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        self.remaining -= 1;
+        seed.deserialize(WidenedElement {
+            inner: self.inner,
+            replacement: self.replacement,
+        })
+        .map(Some)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.remaining)
+    }
+}
+
+struct WidenedElement<'a, 'de, 'b> {
+    inner: &'a mut Deserializer<'de, 'b>,
+    replacement: &'a mut Vec<u8>,
+}
+
+impl<'de> de::Deserializer<'de> for WidenedElement<'_, 'de, '_> {
+    type Error = Error;
+
+    fn deserialize_any<V: de::Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Error> {
+        Err(Error::Custom(
+            "a widened historical element is not a 16-bit integer".into(),
+        ))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u32 u64 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+
+    fn deserialize_u16<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        let byte = *self.inner.take(1)?.first().ok_or(Error::UnexpectedEnd)?;
+        let word = u16::from(byte);
+        self.replacement.extend_from_slice(&word.to_le_bytes());
+        visitor.visit_u16(word)
+    }
+}
+
 /// The remaining elements of a sequence, tuple, struct or map.
-struct Elements<'a, 'de> {
-    de: &'a mut Deserializer<'de>,
+struct Elements<'a, 'de, 'layout> {
+    de: &'a mut Deserializer<'de, 'layout>,
     remaining: usize,
 }
 
-impl<'de> de::SeqAccess<'de> for Elements<'_, 'de> {
+impl<'de> de::SeqAccess<'de> for Elements<'_, 'de, '_> {
     type Error = Error;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(
@@ -569,7 +1161,7 @@ impl<'de> de::SeqAccess<'de> for Elements<'_, 'de> {
     }
 }
 
-impl<'de> de::MapAccess<'de> for Elements<'_, 'de> {
+impl<'de> de::MapAccess<'de> for Elements<'_, 'de, '_> {
     type Error = Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
@@ -592,7 +1184,7 @@ impl<'de> de::MapAccess<'de> for Elements<'_, 'de> {
     }
 }
 
-impl<'de> de::EnumAccess<'de> for &mut Deserializer<'de> {
+impl<'de> de::EnumAccess<'de> for &mut Deserializer<'de, '_> {
     type Error = Error;
     type Variant = Self;
 
@@ -603,7 +1195,7 @@ impl<'de> de::EnumAccess<'de> for &mut Deserializer<'de> {
     }
 }
 
-impl<'de> de::VariantAccess<'de> for &mut Deserializer<'de> {
+impl<'de> de::VariantAccess<'de> for &mut Deserializer<'de, '_> {
     type Error = Error;
 
     fn unit_variant(self) -> Result<(), Error> {
@@ -629,11 +1221,11 @@ impl<'de> de::VariantAccess<'de> for &mut Deserializer<'de> {
 
 #[cfg(all(test, tests_util))]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
 
     use serde::{Deserialize, Serialize};
 
-    use super::{Error, deserialize, serialize};
+    use super::{Error, PreviousLayout, deserialize, deserialize_previous, serialize};
 
     #[derive(Serialize, Deserialize, PartialEq, Debug)]
     enum Shape {
@@ -724,6 +1316,34 @@ mod tests {
         assert_eq!(deserialize::<Sample>(SAMPLE_BYTES).unwrap(), sample());
     }
 
+    /// A save is compared and frozen byte for byte, but `HashMap` iteration
+    /// order differs between runs; the writer orders map entries itself.
+    #[test]
+    fn hash_maps_encode_in_one_order() {
+        let entries = [
+            ("Zulu", 26u32),
+            ("Alpha", 1),
+            ("Mike", 13),
+            ("Echo", 5),
+            ("Sierra", 19),
+            ("Bravo", 2),
+            ("Tango", 20),
+            ("Foxtrot", 6),
+        ];
+        let mut first = HashMap::new();
+        let mut second = HashMap::new();
+        for &(key, value) in &entries {
+            first.insert(key.to_string(), value);
+            second.insert(key.to_string(), value);
+        }
+        let encoded = serialize(&first).unwrap();
+        assert_eq!(encoded, serialize(&second).unwrap());
+        assert_eq!(
+            deserialize::<HashMap<String, u32>>(&encoded).unwrap(),
+            first
+        );
+    }
+
     #[test]
     fn decodes_a_prefix_and_leaves_trailing_bytes() {
         let mut bytes = serialize(&(7u32, "header")).unwrap();
@@ -757,6 +1377,70 @@ mod tests {
         assert!(matches!(
             deserialize::<Shape>(&[9, 0, 0, 0]),
             Err(Error::Custom(_))
+        ));
+    }
+
+    /// An older layout that lacked the last two `Shape` variants reads the
+    /// first two as saved and refuses either newer tag.
+    #[test]
+    fn a_previous_layout_refuses_every_appended_variant() {
+        fn layout(absent_variants: &'static [(&'static str, &'static str)]) -> PreviousLayout {
+            PreviousLayout {
+                absent_fields: &[],
+                common_absent_fields: &[],
+                always_absent_fields: &[],
+                absent_fills: &[],
+                removed_fields: &[],
+                widened_fields: &[],
+                absent_variants,
+            }
+        }
+        let read = |layout, shape: &Shape| {
+            deserialize_previous::<Shape>(&serialize(shape).unwrap(), layout, &mut Vec::new())
+                .map(|(shape, _)| shape)
+        };
+        let older = layout(&[("Shape", "Tuple"), ("Shape", "Struct")]);
+        for shape in [Shape::Unit, Shape::Newtype(3)] {
+            assert_eq!(read(older, &shape).unwrap(), shape);
+        }
+        for shape in [Shape::Tuple(1, true), Shape::Struct { corner: 'B' }] {
+            assert!(matches!(read(older, &shape), Err(Error::Custom(_))));
+        }
+        // Absent variants must be the enum's last ones, in order.
+        for misplaced in [
+            layout(&[("Shape", "Newtype"), ("Shape", "Tuple")]),
+            layout(&[("Shape", "Struct"), ("Shape", "Tuple")]),
+        ] {
+            assert!(matches!(
+                read(misplaced, &Shape::Unit),
+                Err(Error::Custom(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_widened_list_refuses_a_length_past_its_input() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct WideList {
+            walls: Vec<u16>,
+        }
+
+        let layout = PreviousLayout {
+            absent_fields: &[],
+            common_absent_fields: &[],
+            always_absent_fields: &[],
+            absent_fills: &[],
+            removed_fields: &[],
+            widened_fields: &[("WideList", "walls")],
+            absent_variants: &[],
+        };
+        let absurd = (isize::MAX as usize / 2 + 1) as u64;
+        let mut bytes = absurd.to_le_bytes().to_vec();
+        bytes.push(7);
+        assert!(matches!(
+            deserialize_previous::<WideList>(&bytes, layout, &mut Vec::new()),
+            Err(Error::UnexpectedEnd)
         ));
     }
 }

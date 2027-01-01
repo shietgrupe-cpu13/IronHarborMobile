@@ -4,7 +4,12 @@ use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::crates::CrateSlot;
 use crate::sim::intern::InternedId;
+use crate::sim::native_identity::native_identity_cursor;
 use crate::sim::rng::SimRng;
+use crate::sim::trigger_runtime::dispatch::trigger_action_context;
+use crate::sim::trigger_runtime::events::has_occurred;
+use crate::sim::trigger_runtime::lifecycle::shared_trigger_tag;
+use crate::sim::world::intern_rule_type_ids;
 use serde_json::{Value, json};
 
 fn fixture() -> (Simulation, RuleSet, OverlayTypeRegistry, InternedId, u64) {
@@ -162,7 +167,7 @@ fn authored_placement_matches_eight_original_controls_and_all_rng_streams() {
             let speed_rules =
                 TerrainRules::from_ini(&crate::rules::ini_parser::IniFile::from_str(&text));
             let costs = speed_rules.semantics_for_land_type(2).unwrap().speed_costs;
-            let terrain = sim.resolved_terrain.as_mut().unwrap();
+            let terrain = sim.map.resolved_terrain.as_mut().unwrap();
             terrain.set_land_speed_rules_for_test(&speed_rules);
             for y in 0..33 {
                 for x in 0..33 {
@@ -177,7 +182,11 @@ fn authored_placement_matches_eight_original_controls_and_all_rng_streams() {
         if input["all_occupied"] == true {
             for y in 0..33 {
                 for x in 0..33 {
-                    sim.overlay_grid.as_mut().unwrap().place_overlay(x, y, 0, 0);
+                    sim.map
+                        .overlay_grid
+                        .as_mut()
+                        .unwrap()
+                        .place_overlay(x, y, 0, 0);
                 }
             }
         }
@@ -200,12 +209,8 @@ fn authored_placement_matches_eight_original_controls_and_all_rng_streams() {
                 case["native_read"]["raw"].as_str().unwrap()
             ),
         );
-        let typ = sim
-            .trigger_runtime
-            .definitions
-            .trigger_type("CREATE")
-            .unwrap();
-        let action = sim.trigger_runtime.definitions.trigger_types[typ].actions[0].clone();
+        let typ = sim.trigger_runtime.trigger_type_for_test("CREATE").unwrap();
+        let action = sim.trigger_runtime.tables().trigger_types[typ].actions[0].clone();
         assert_eq!(
             action.value.unwrap(),
             integer(&case["native_read"]["value"])
@@ -225,7 +230,15 @@ fn authored_placement_matches_eight_original_controls_and_all_rng_streams() {
         let registries_before = sim.load_objects.registry_counts();
         let result = sim.apply_live_trigger_action(
             &action,
-            sim.trigger_action_context(typ, None, TagEventInput::default(), &rules),
+            trigger_action_context(
+                &sim.interner,
+                &sim.houses,
+                &sim.trigger_runtime,
+                typ,
+                None,
+                TagEventInput::default(),
+                &rules,
+            ),
             &mut Vec::new(),
             &rules,
             Some(&registry),
@@ -257,7 +270,7 @@ fn authored_placement_matches_eight_original_controls_and_all_rng_streams() {
         );
         if input["all_occupied"] != true {
             let mut cells = Vec::new();
-            let grid = sim.overlay_grid.as_ref().unwrap();
+            let grid = sim.map.overlay_grid.as_ref().unwrap();
             for y in 0..grid.height() {
                 for x in 0..grid.width() {
                     let c = grid.cell(x, y);
@@ -274,7 +287,7 @@ fn authored_placement_matches_eight_original_controls_and_all_rng_streams() {
         }
         assert_rng(&sim, &case["rng_after"], name);
         assert_eq!(
-            json!(sim.native_identity_cursor().unwrap()),
+            json!(native_identity_cursor(sim.native_unique_ids.as_ref()).unwrap()),
             case["output"]["scenario_id_cursor"],
             "{name}: constructor identity continuation"
         );
@@ -305,7 +318,7 @@ fn authored_placement_matches_eight_original_controls_and_all_rng_streams() {
                     "{name}: {phase} retained Overlay tickets"
                 );
                 assert_eq!(
-                    json!(sim.native_identity_cursor().unwrap()),
+                    json!(native_identity_cursor(sim.native_unique_ids.as_ref()).unwrap()),
                     lifetime[phase]["cursor"],
                     "{name}: {phase} identity continuation"
                 );
@@ -391,14 +404,20 @@ fn money_pickup_matches_original_reentrant_owner_alive_and_notification_controls
             ),
         );
         if input["tag"] != false {
-            sim.attach_object_trigger_tag(actor, Some("PICKTAG"));
+            attach_object_trigger_tag(
+                &sim.session,
+                &mut sim.scenario_rng,
+                &mut sim.trigger_runtime,
+                actor,
+                Some("PICKTAG"),
+            );
         }
         if input["alive"] == false {
             sim.substrate
                 .entities
-                .get_mut(actor)
+                .status_mut_for_test(actor)
                 .unwrap()
-                .lifecycle
+                .lifecycle_mut_for_test()
                 .set_object_alive_for_test(false);
         }
         zero_slot_priors(&mut sim);
@@ -409,7 +428,7 @@ fn money_pickup_matches_original_reentrant_owner_alive_and_notification_controls
             cell_x: 10,
             cell_y: 10,
         };
-        sim.overlay_grid.as_mut().unwrap().place_overlay(
+        sim.map.overlay_grid.as_mut().unwrap().place_overlay(
             10,
             10,
             0,
@@ -427,7 +446,7 @@ fn money_pickup_matches_original_reentrant_owner_alive_and_notification_controls
         assert_eq!(i32::from(result), integer(&case["returned"]), "{name}");
         let entity = sim.substrate.entities.get(actor);
         assert_eq!(
-            entity.is_some_and(|e| e.lifecycle.object_alive()),
+            sim.substrate.entities.is_object_alive(actor),
             case["alive"].as_bool().unwrap(),
             "{name}: Alive"
         );
@@ -451,7 +470,7 @@ fn money_pickup_matches_original_reentrant_owner_alive_and_notification_controls
             integer(&case["dirty34be"]),
             "{name}: notification"
         );
-        let cell = sim.overlay_grid.as_ref().unwrap().cell(10, 10);
+        let cell = sim.map.overlay_grid.as_ref().unwrap().cell(10, 10);
         assert_eq!(
             cell.overlay_id.map_or(-1, i32::from),
             integer(&case["overlay"]),
@@ -500,12 +519,18 @@ fn crate_predicates_match_all_original_controls_and_registration_classes() {
                 case["raw"].as_str().unwrap()
             ),
         );
-        let tag_type = sim.trigger_runtime.definitions.tag_type("TAG").unwrap();
-        let tag = sim.shared_trigger_tag(tag_type);
+        let tag_type = sim.trigger_runtime.tag_type_for_test("TAG").unwrap();
+        let tag = shared_trigger_tag(
+            &sim.session,
+            &mut sim.scenario_rng,
+            &mut sim.trigger_runtime,
+            tag_type,
+        );
         let live = sim.trigger_runtime.tag(tag).unwrap().triggers[0];
         let typ = sim.trigger_runtime.trigger(live).unwrap().type_index;
-        sim.trigger_runtime.definitions.trigger_types[typ].events[0].retained_house =
-            Some(houses[2]);
+        sim.trigger_runtime
+            .definitions
+            .retain_house(typ, 0, Some(houses[2]));
         sim.trigger_runtime.triggers[live].as_mut().unwrap().timer = CdTimer::from_raw(
             integer(&case["timer_before"][0]),
             integer(&case["timer_before"][2]),
@@ -513,7 +538,16 @@ fn crate_predicates_match_all_original_controls_and_registration_classes() {
         let mut persistence = integer(&case["inputs"]["initial_persistence"]) != 0;
         supply_rng(&mut sim, &native["predicate_rng_seed31"]);
         let mut predicate = |sim: &mut Simulation| {
-            sim.has_occurred(
+            has_occurred(
+                sim.buildup_bypass_active(),
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.session,
+                &*sim.team_script_vm,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                &sim.power_states,
+                &mut sim.trigger_runtime,
                 0,
                 TagEventInput {
                     kind: integer(&case["inputs"]["raised"]),
@@ -546,7 +580,7 @@ fn crate_predicates_match_all_original_controls_and_registration_classes() {
         assert_eq!(case["timer_after"][1], 0);
         assert_eq!(case["event54"], case["event54_before"]);
         assert_eq!(
-            sim.trigger_runtime.definitions.trigger_types[typ].events[0].retained_house,
+            sim.trigger_runtime.tables().trigger_types[typ].events[0].retained_house,
             Some(houses[2])
         );
         assert_rng(
@@ -581,6 +615,7 @@ fn crate_logic_histories_reuse_native_lifecycle_driver_and_serialization() {
 /// translating AU/AV to nearby flat cells. This is production integration,
 /// not a whole-map, original-world or gameplay-animation parity claim.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_all07_elapsed_crates_and_money_survive_save_and_notify_logic() {
     use crate::rules::process_owner::NativeScenarioRulesPrefix;
     use crate::sim::snapshot::GameSnapshot;
@@ -617,7 +652,7 @@ fn retail_all07_elapsed_crates_and_money_survive_save_and_notify_logic() {
     let roster =
         crate::map::houses::parse_house_roster(&stock_map.ini, &rules.color_schemes, Some(&rules));
     let (mut sim, _, _) = crate::sim::world::entry_test_fixture::fixture();
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     sim.session
         .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(false));
@@ -644,6 +679,7 @@ fn retail_all07_elapsed_crates_and_money_survive_save_and_notify_logic() {
     for y in 0..33 {
         for x in 0..33 {
             let cell = sim
+                .map
                 .resolved_terrain
                 .as_mut()
                 .unwrap()
@@ -657,7 +693,7 @@ fn retail_all07_elapsed_crates_and_money_survive_save_and_notify_logic() {
     // Terrain/path caches are deliberately not serialized. The app reattaches
     // its immutable map grid after every load; retain this explicitly cropped
     // flat template and exercise the same map-authority restore owners below.
-    let map_terrain = sim.resolved_terrain.as_ref().unwrap().clone();
+    let map_terrain = sim.map.resolved_terrain.as_ref().unwrap().clone();
     let id = retail["trigger_id"].as_str().unwrap();
     let mut body = String::new();
     // The notification consumer is an authored test observer, not an extra
@@ -709,29 +745,21 @@ fn retail_all07_elapsed_crates_and_money_survive_save_and_notify_logic() {
         ));
     }
     let map = install(&mut sim, &rules, &body);
-    let observer_type = sim
-        .trigger_runtime
-        .definitions
-        .trigger_type("PICKED")
-        .unwrap();
-    let observer = &sim.trigger_runtime.definitions.trigger_types[observer_type];
+    let observer_type = sim.trigger_runtime.trigger_type_for_test("PICKED").unwrap();
+    let observer = &sim.trigger_runtime.tables().trigger_types[observer_type];
     assert_eq!(observer.events.len(), 1);
     assert_eq!(observer.events[0].condition.kind, 50);
     assert_eq!(observer.actions.len(), 1);
     assert_eq!(observer.actions[0].entry.kind, 28);
     assert_eq!(observer.actions[0].value, Some(7));
-    let observer_tag_type = sim
-        .trigger_runtime
-        .definitions
-        .tag_type("PICKEDTAG")
-        .unwrap();
+    let observer_tag_type = sim.trigger_runtime.tag_type_for_test("PICKEDTAG").unwrap();
     assert!(sim.trigger_runtime.logic_tags.iter().any(|&tag| {
         sim.trigger_runtime
             .tag(tag)
             .is_some_and(|live| live.type_index == observer_tag_type)
     }));
-    let typ = sim.trigger_runtime.definitions.trigger_type(id).unwrap();
-    let definition = &sim.trigger_runtime.definitions.trigger_types[typ];
+    let typ = sim.trigger_runtime.trigger_type_for_test(id).unwrap();
+    let definition = &sim.trigger_runtime.tables().trigger_types[typ];
     assert_eq!(
         definition.events[0].condition.kind,
         integer(&retail["native_events"]["kind"])
@@ -822,7 +850,7 @@ fn retail_all07_elapsed_crates_and_money_survive_save_and_notify_logic() {
         .id_for_name(rules.crate_rules.wood_crate_img.as_deref().unwrap())
         .unwrap();
     for (x, y) in [(16, 15), (17, 15)] {
-        let cell = sim.overlay_grid.as_ref().unwrap().cell(x, y);
+        let cell = sim.map.overlay_grid.as_ref().unwrap().cell(x, y);
         assert_eq!(cell.overlay_id, Some(wood));
         assert_eq!(cell.overlay_data, 0);
     }
@@ -846,7 +874,12 @@ fn retail_all07_elapsed_crates_and_money_survive_save_and_notify_logic() {
     );
     assert!(sim.trigger_runtime.dirty[3]);
     assert_eq!(
-        sim.overlay_grid.as_ref().unwrap().cell(16, 15).overlay_id,
+        sim.map
+            .overlay_grid
+            .as_ref()
+            .unwrap()
+            .cell(16, 15)
+            .overlay_id,
         None
     );
     // Save the notification between pickup and Logic, preserving the owner

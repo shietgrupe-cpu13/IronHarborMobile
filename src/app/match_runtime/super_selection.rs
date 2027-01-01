@@ -35,7 +35,7 @@ fn chrono_warp_selection(rules: &RuleSet) -> Option<&str> {
 /// Ares hook 6CBCDE (10035870), when the Rules were read the Ares way
 /// (`RuleSet::ares_form`), asks instead whether the selected type's `Type=`
 /// is ChronoWarp.
-pub(crate) fn chrono_warp_selected(targeting: Option<&TargetingMode>, rules: &RuleSet) -> bool {
+pub fn chrono_warp_selected(targeting: Option<&TargetingMode>, rules: &RuleSet) -> bool {
     let selected = targeting.and_then(TargetingMode::as_super_weapon);
     if rules.ares_form() {
         selected.is_some_and(|name| {
@@ -61,9 +61,8 @@ pub(crate) fn chrono_warp_selected(targeting: Option<&TargetingMode>, rules: &Ru
 /// `0x006CDA53`, `0x006CD2CB`, `0x006CD7D3`), and the revoke/suspend pass
 /// clears it when the selected Super's hold changes or it is lost
 /// (`HouseClass @ 0x0050AF10`, `0x0050B181..0x0050B190`). Other houses'
-/// Supers leave it alone. Case 0's tail also follows a launch that finds no
-/// silo, which VERA does not report (`superweapon/nuke.rs` RESIDUAL).
-pub(super) fn follow_selection_writes(
+/// Supers leave it alone. The stock nuclear tail also runs without a silo.
+pub fn follow_selection_writes(
     targeting: &mut Option<TargetingMode>,
     events: &[SimSoundEvent],
     sim: &Simulation,
@@ -73,6 +72,7 @@ pub(super) fn follow_selection_writes(
     let ares = rules.ares_form();
     for event in events {
         let (SimSoundEvent::SuperWeaponLaunched { owner, sw_type, .. }
+        | SimSoundEvent::NuclearLaunchFinished { owner, sw_type }
         | SimSoundEvent::SuperWeaponStatusChanged { owner, sw_type }) = event
         else {
             continue;
@@ -83,6 +83,14 @@ pub(super) fn follow_selection_writes(
             continue;
         }
         let selected = targeting.as_ref().and_then(TargetingMode::as_super_weapon);
+        // 6CDCC3 / 6CDE16 writes -1 for any selected Super. Ares can resume
+        // this stock tail after its nuclear handler refuses (100355FE).
+        if matches!(event, SimSoundEvent::NuclearLaunchFinished { .. }) {
+            if selected.is_some() {
+                *targeting = None;
+            }
+            continue;
+        }
         if let SimSoundEvent::SuperWeaponStatusChanged { .. } = event {
             // An old cancel/hold can precede a new Begin in one slow-frame
             // batch. The saved current ticket wins over that transient event;
@@ -183,8 +191,7 @@ pub(super) fn follow_selection_writes(
                 *targeting = warp.map(|name| TargetingMode::SuperWeapon(name.to_string()));
             }
             Some(
-                SuperWeaponKind::MultiMissile
-                | SuperWeaponKind::IronCurtain
+                SuperWeaponKind::IronCurtain
                 | SuperWeaponKind::LightningStorm
                 | SuperWeaponKind::ChronoWarp
                 | SuperWeaponKind::ParaDrop
@@ -193,7 +200,9 @@ pub(super) fn follow_selection_writes(
                 | SuperWeaponKind::SpyPlane
                 | SuperWeaponKind::GeneticConverter
                 | SuperWeaponKind::ForceShield
-                | SuperWeaponKind::PsychicReveal,
+                | SuperWeaponKind::PsychicReveal
+                // Firestorm 2.0 SuperClass::Place case 3 (0x60BE8D).
+                | SuperWeaponKind::IonCannon,
             ) if selected.is_some() => {
                 *targeting = None;
             }
@@ -213,7 +222,7 @@ pub(super) fn follow_selection_writes(
 /// (AnimClass `+0x19D`) has no other writer for this anim, so a hidden one
 /// stays hidden after its Super lets it go. `hidden` keeps the client's
 /// bytes; anims that are gone leave it.
-pub(super) fn hide_placement_anims(
+pub fn hide_placement_anims(
     hidden: &mut BTreeSet<AnimId>,
     sim: &Simulation,
     chrono_warp_selected: bool,
@@ -239,7 +248,7 @@ pub(super) fn hide_placement_anims(
     }
 }
 
-#[cfg(all(test, tests_app_match))]
+#[cfg(all(test, tests_app_input_d_z))]
 mod tests {
     use super::*;
     use crate::sim::superweapon::chronosphere_tests::{
@@ -248,152 +257,6 @@ mod tests {
 
     fn warp_selected() -> Option<TargetingMode> {
         Some(TargetingMode::SuperWeapon("ChronoWarpSpecial".to_string()))
-    }
-
-    #[test]
-    fn paid_superweapon_selection_tracks_the_ticket_and_never_revives_cancelled_source() {
-        let _ares = crate::rules::ares_switch::read_ares_way(true);
-        use crate::sim::command::Command;
-        let Some((mut rules, mut sim, owner)) = retail_world() else {
-            return;
-        };
-        let source_type = rules
-            .super_weapons
-            .values_mut()
-            .find(|sw| sw.kind == SuperWeaponKind::ChronoSphere)
-            .unwrap();
-        source_type.money_amount = 500;
-        source_type.is_powered = false;
-        sim.spawn_object("GACSPH", "Americans", 5, 5, 0, &rules)
-            .unwrap();
-        let source = charge_chronosphere(&mut sim, owner);
-        let ticket = sim
-            .next_paid_super_weapon_selection(&rules, owner, source)
-            .unwrap();
-        assert!(sim.apply_command(
-            "Americans",
-            &Command::BeginPaidSuperWeapon {
-                selection: ticket,
-                target_rx: SOURCE.0,
-                target_ry: SOURCE.1,
-            },
-            Some(&rules),
-        ));
-        let source_events = sim.sound_events().to_vec();
-        let mut targeting = Some(TargetingMode::SuperWeapon("ChronoSphereSpecial".into()));
-        follow_selection_writes(
-            &mut targeting,
-            &source_events,
-            &sim,
-            &rules,
-            Some("Americans"),
-        );
-        assert_eq!(targeting, warp_selected());
-        sim.take_sound_events_for_test();
-        assert!(sim.apply_command(
-            "Americans",
-            &Command::CancelPaidSuperWeapon { selection: ticket },
-            Some(&rules),
-        ));
-        follow_selection_writes(
-            &mut targeting,
-            sim.sound_events(),
-            &sim,
-            &rules,
-            Some("Americans"),
-        );
-        assert!(targeting.is_none());
-        follow_selection_writes(
-            &mut targeting,
-            &source_events,
-            &sim,
-            &rules,
-            Some("Americans"),
-        );
-        assert!(targeting.is_none());
-        assert!(sim.paid_super_weapon_selection(owner).is_none());
-        assert_eq!(sim.houses()[&owner].economy().credits(), 0);
-        // Source -> cancel -> same source again before presentation catches
-        // up: the older cancel event must not erase the new destination.
-        sim.take_sound_events_for_test();
-        let first = sim
-            .next_paid_super_weapon_selection(&rules, owner, source)
-            .unwrap();
-        for command in [
-            Command::BeginPaidSuperWeapon {
-                selection: first,
-                target_rx: SOURCE.0,
-                target_ry: SOURCE.1,
-            },
-            Command::CancelPaidSuperWeapon { selection: first },
-            Command::BeginPaidSuperWeapon {
-                selection: crate::sim::superweapon::PaidSuperWeaponSelection {
-                    sequence: first.sequence + 1,
-                    ..first
-                },
-                target_rx: SOURCE.0,
-                target_ry: SOURCE.1,
-            },
-        ] {
-            assert!(sim.apply_command("Americans", &command, Some(&rules),));
-        }
-        targeting = Some(TargetingMode::SuperWeapon("ChronoSphereSpecial".into()));
-        follow_selection_writes(
-            &mut targeting,
-            sim.sound_events(),
-            &sim,
-            &rules,
-            Some("Americans"),
-        );
-        assert_eq!(targeting, warp_selected());
-    }
-
-    #[test]
-    fn extensions_only_clear_the_matching_local_selection() {
-        let _ares = crate::rules::ares_switch::read_ares_way(true);
-        for kind in ["GenericWarhead", "UnitDelivery"] {
-            let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(&format!(
-            "[SuperWeaponTypes]\n0=Strike\n1=Other\n[Strike]\nType={kind}\n[Other]\nType=GenericWarhead\n",
-        ))).unwrap();
-            let mut sim = Simulation::with_seed(0);
-            let local = sim.intern("Local");
-            let remote = sim.intern("Remote");
-            let sw_type = sim.intern("Strike");
-            let launched = |owner| SimSoundEvent::SuperWeaponLaunched {
-                owner,
-                sw_type,
-                world: crate::sim::components::DriveCoord::cell(10, 10, 0).into(),
-            };
-            let mut selected = Some(TargetingMode::SuperWeapon("Other".to_owned()));
-            follow_selection_writes(
-                &mut selected,
-                &[launched(local)],
-                &sim,
-                &rules,
-                Some("Local"),
-            );
-            assert_eq!(
-                selected,
-                Some(TargetingMode::SuperWeapon("Other".to_owned()))
-            );
-            selected = Some(TargetingMode::SuperWeapon("Strike".to_owned()));
-            follow_selection_writes(
-                &mut selected,
-                &[launched(remote)],
-                &sim,
-                &rules,
-                Some("Local"),
-            );
-            assert!(selected.is_some());
-            follow_selection_writes(
-                &mut selected,
-                &[launched(local)],
-                &sim,
-                &rules,
-                Some("Local"),
-            );
-            assert!(selected.is_none());
-        }
     }
 
     /// Case 3 selects the Chrono Warp for its player (`0x006CC46E`), case 4
@@ -454,7 +317,7 @@ mod tests {
             7,
             crate::sim::intern::InternedId::from_index(0)
         ));
-        let mut placing = input.targeting_mode;
+        let mut placing = input.targeting_mode().cloned();
         follow_selection_writes(
             &mut placing,
             &[launched(local, warp)],
@@ -503,16 +366,9 @@ mod tests {
         assert_eq!(targeting, None);
     }
 
-    /// Cases 1 and 9 clear the local player's Super selection on their tails
-    /// (`0x006CD04F`, `0x006CDA53`), whichever Super is selected: in
-    /// `tools/superweapon_oracle.json` `iron_curtain_launch` and
-    /// `genetic_launch`, each charged row of the player's ends with the
-    /// selection at -1 and every other row leaves it, and VERA's launches
-    /// report every charged row once (`iron_curtain_tests`,
-    /// `genetic_converter_tests`); so for case 11 (`0x006CD7D3`,
-    /// `psychic_launch`, `psychic_reveal_tests`) and for case 0's launches
-    /// with a silo (`0x006CDE16`, `nuke_launch`, `nuke_tests`). The player's
-    /// charged case 0 rows without one pin the `nuke.rs` RESIDUAL.
+    /// The local targeting writes of stock Launch cases 0, 1, 9 and 11
+    /// against their captured selection at return. The charged nuclear tail
+    /// runs independently of the availability of a silo (6CDD44, 6CDE16).
     #[test]
     fn the_local_launch_tails_of_cases_0_1_9_and_11_clear_the_selection() {
         let Some((rules, mut sim, local)) = retail_world() else {
@@ -541,38 +397,32 @@ mod tests {
             assert!(rows.len() > 10);
             for row in rows {
                 let owner = if row["player"] == true { local } else { remote };
-                let silo = section != "nuke_launch"
-                    || row["events"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|event| event[0] == "queue_mission");
-                // ClickFire admits only a charged Super, and case 0 launches
-                // only with a silo: no launch, no report.
-                let events = if row["charged"] == true && silo {
-                    vec![SimSoundEvent::SuperWeaponLaunched {
-                        owner,
-                        sw_type,
-                        world: crate::sim::components::DriveCoord::cell(40, 40, 0).into(),
-                    }]
-                } else {
-                    Vec::new()
-                };
+                let events = (row["charged"] == true).then(|| {
+                    if section == "nuke_launch" {
+                        SimSoundEvent::NuclearLaunchFinished { owner, sw_type }
+                    } else {
+                        SimSoundEvent::SuperWeaponLaunched {
+                            owner,
+                            sw_type,
+                            world: crate::sim::components::DriveCoord::cell(40, 40, 0).into(),
+                        }
+                    }
+                });
                 let mut targeting = selected();
-                follow_selection_writes(&mut targeting, &events, &sim, &rules, Some("Americans"));
+                follow_selection_writes(
+                    &mut targeting,
+                    events.as_slice(),
+                    &sim,
+                    &rules,
+                    Some("Americans"),
+                );
                 let native = if row["selected_super"] == -1 {
                     None
                 } else {
                     assert_eq!(row["selected_super"], 9, "{row}");
                     selected()
                 };
-                if row["charged"] == true && !silo && row["player"] == true {
-                    // nuke.rs RESIDUAL: native's tail clears the selection
-                    // without a silo; VERA reports no launch and keeps it.
-                    assert_eq!((targeting, native), (selected(), None), "{row}");
-                } else {
-                    assert_eq!(targeting, native, "{section} {row}");
-                }
+                assert_eq!(targeting, native, "{section} {row}");
             }
         }
     }
@@ -638,6 +488,154 @@ mod tests {
                 Some("Americans"),
             );
             assert_eq!(targeting, None, "{name}");
+        }
+    }
+
+    /// A map trigger launches for the player's House (Phobos action 506) with
+    /// Launch's player argument 0: whichever Super it fires, the player goes
+    /// on aiming the one selected and no queued Ready line is dropped. The
+    /// same launch by click does both (`0x006CC463..0x006CC46E`,
+    /// `0x006CCD08`, `0x006CDE06`).
+    #[test]
+    fn a_trigger_launch_for_the_player_leaves_the_selection_and_ready_lines() {
+        use crate::app::match_runtime::sound_dispatch::dispatch_sim_sound_events;
+        use crate::sim::world::FrameEffects;
+
+        for ares in [false, true] {
+            let _form = crate::rules::ares_switch::read_ares_way(ares);
+            // The rules a match plays, with their EVA lines bound.
+            let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+                return;
+            };
+            let mut rules = retail.rules;
+            assert_eq!(rules.ares_form(), ares);
+            rules.set_phobos_for_test(true);
+            let (mut fired, mut lines) = (Vec::new(), 0);
+            let (mut moved_by_click, mut dropped_by_click) = (0, 0);
+            for (index, name) in rules.super_weapon_order.clone().iter().enumerate() {
+                let aimed = if name == "PsychicRevealSpecial" {
+                    "NukeSpecial"
+                } else {
+                    "PsychicRevealSpecial"
+                };
+                let aimed = Some(TargetingMode::SuperWeapon(aimed.to_string()));
+                for by_trigger in [true, false] {
+                    let (_, mut sim, local) = retail_world().unwrap();
+                    let map = crate::map::map_file::MapFile::from_bytes(
+                        format!(
+                            "[Map]\nTheater=TEMPERATE\nSize=0,0,32,32\nLocalSize=0,0,32,32\n\
+                             [IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n\
+                             [Triggers]\nT=Americans,<none>,T,0,1,1,1,0\n[Events]\nT=1,8,0,0\n\
+                             [Actions]\nT=1,506,0,0,{index},-3,3,0,A\n[Tags]\nTAG=0,T,T\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                    sim.install_playfield_from_map_header(&map.header);
+                    sim.install_waypoints(&std::collections::HashMap::from([(
+                        3,
+                        crate::map::waypoints::Waypoint {
+                            index: 3,
+                            rx: 21,
+                            ry: 21,
+                        },
+                    )]));
+                    if by_trigger {
+                        sim.initialize_trigger_definitions(
+                            &map,
+                            &Default::default(),
+                            None,
+                            None,
+                            None,
+                        );
+                        sim.classify_map_triggers(&rules);
+                        sim.advance_triggers(&rules, None, &mut FrameEffects::default());
+                    }
+                    // A click after the trigger's launch is a click again.
+                    let mut launch = |sim: &mut Simulation| {
+                        let events = sim.sound_events_mut_for_test().take_for_test();
+                        let mut targeting = aimed.clone();
+                        follow_selection_writes(
+                            &mut targeting,
+                            &events,
+                            sim,
+                            &rules,
+                            Some("Americans"),
+                        );
+                        let mut output = SoundEventQueue::new();
+                        let launched = events.iter().any(|event| {
+                            matches!(event, SimSoundEvent::SuperWeaponLaunchedByTrigger { .. })
+                        });
+                        dispatch_sim_sound_events(
+                            events,
+                            sim.client_world(),
+                            &rules,
+                            Some("Americans"),
+                            &mut |_| true,
+                            &mut output,
+                            None,
+                        );
+                        let output = output.drain();
+                        let dropped = output
+                            .iter()
+                            .any(|event| matches!(event, GameSoundEvent::EvaRemove { .. }));
+                        lines += usize::from(
+                            launched
+                                && output.iter().any(|event| {
+                                    matches!(
+                                        event,
+                                        GameSoundEvent::SuperWeaponActivated {
+                                            eva_event: Some(_),
+                                            ..
+                                        }
+                                    )
+                                }),
+                        );
+                        (targeting != aimed, dropped, launched)
+                    };
+                    if by_trigger {
+                        let (moved, dropped, launched) = launch(&mut sim);
+                        assert!(!moved && !dropped, "Ares {ares}: {name}");
+                        if launched {
+                            fired.push(name.clone());
+                        }
+                    }
+                    let id = sim.interner().get(name).unwrap();
+                    assert!(sim.trigger_grant_super_for_test(&rules, local, id, true));
+                    sim.sound_events_mut_for_test().clear_for_test();
+                    sim.fire_super_weapon(
+                        &rules,
+                        local,
+                        id,
+                        (21, 21),
+                        None,
+                        &mut FrameEffects::default(),
+                        false,
+                    );
+                    let (moved, dropped, launched) = launch(&mut sim);
+                    assert!(!launched, "Ares {ares}: {name} by click");
+                    if !by_trigger {
+                        moved_by_click += usize::from(moved);
+                        dropped_by_click += usize::from(dropped);
+                    }
+                }
+            }
+            // Without Ares the nuclear missile needs a silo, and there is none.
+            let all: Vec<_> = rules
+                .super_weapon_order
+                .iter()
+                .filter(|name| ares || *name != "NukeSpecial")
+                .cloned()
+                .collect();
+            assert_eq!(fired, all, "Ares {ares}");
+            // The activation line still plays. By click, Ares keeps another
+            // Super's selection for four types and drops the Chronosphere's
+            // and the Chrono Warp's Ready line at neither.
+            assert_eq!(
+                (lines, moved_by_click, dropped_by_click),
+                if ares { (5, 8, 10) } else { (5, 12, 11) },
+                "Ares {ares}"
+            );
         }
     }
 

@@ -44,7 +44,7 @@ fn scene() -> Option<(RuleSet, Simulation, InternedId, u64)> {
     sim.fog.set_width_for_test(64);
     sim.fog.set_height_for_test(64);
     sim.set_input_delay_ticks(0);
-    sim.overlay_grid = Some(OverlayGrid::new(64, 64));
+    sim.map.overlay_grid = Some(OverlayGrid::new(64, 64));
     for (kind, house, at) in [
         ("CAAIRP", "Americans", (30, 40)),
         ("GAPOWR", "Americans", (30, 36)),
@@ -90,21 +90,21 @@ fn drop() -> Option<(RuleSet, Simulation, u64, u64, (u16, u16))> {
         dropped = sim
             .substrate
             .entities
-            .values()
-            .find(|e| {
+            .values_with_status()
+            .find(|(e, status)| {
                 sim.interner.resolve(e.type_ref()) == "E1"
                     && e.owner() == owner
-                    && !e.lifecycle.in_limbo()
+                    && !status.in_limbo()
                     && e.is_falling_down()
             })
-            .map(|e| (e.stable_id(), (e.position.rx(), e.position.ry())));
+            .map(|(e, _)| (e.stable_id(), (e.position.rx(), e.position.ry())));
         if dropped.is_some() {
             break;
         }
     }
     let (victim, at) = dropped.expect("the launched plane actually drops an E1");
-    let e = sim.substrate.entities.get(victim).unwrap();
-    assert!(e.lifecycle.object_alive() && e.lifecycle.cell_marked());
+    let (e, e_status) = sim.substrate.entities.get_with_status(victim).unwrap();
+    assert!(e_status.is_object_alive() && e_status.cell_marked());
     assert!(e.position.exact_z_leptons().unwrap() > 0);
     assert!(
         sim.substrate
@@ -136,6 +136,7 @@ fn move_to(sim: &mut Simulation, crusher: u64, at: (u16, u16)) {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn a_vehicle_leaves_a_naturally_paradropped_falling_infantryman_alive() {
     let Some((rules, mut sim, crusher, victim, at)) = drop() else {
         return;
@@ -158,12 +159,16 @@ fn a_vehicle_leaves_a_naturally_paradropped_falling_infantryman_alive() {
         let loco = vehicle.locomotor.as_ref().unwrap();
         moving |= loco.track_head(TrackFamily::Drive).is_some()
             && loco.track_valid(TrackFamily::Drive) == Some(true);
-        let e = sim.substrate.entities.get(victim).unwrap_or_else(|| {
-            panic!(
-                "paratrooper removed at step {n}, before={before:?}, vehicle={:?}",
-                vehicle.position
-            )
-        });
+        let (e, e_status) = sim
+            .substrate
+            .entities
+            .get_with_status(victim)
+            .unwrap_or_else(|| {
+                panic!(
+                    "paratrooper removed at step {n}, before={before:?}, vehicle={:?}",
+                    vehicle.position
+                )
+            });
         assert!(
             e.is_falling_down(),
             "vehicle must reach the victim before landing; step {n}, vehicle={:?}",
@@ -183,7 +188,7 @@ fn a_vehicle_leaves_a_naturally_paradropped_falling_infantryman_alive() {
             && loco.track_valid(TrackFamily::Drive) == Some(false)
             && super::bump_crush::within_crush_distance_sq((x, y), (vx, vy))
         {
-            assert!(e.lifecycle.object_alive() && e.lifecycle.cell_marked());
+            assert!(e_status.is_object_alive() && e_status.cell_marked());
             assert!(e.position.exact_z_leptons().unwrap() > 0);
             assert!(
                 sim.substrate
@@ -242,6 +247,7 @@ fn still_airborne(recent: [Option<bool>; 2]) -> bool {
 /// that entry reachable — and the diagnostics record `fallback=true`, so the
 /// two routes stay distinguishable.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn a_vehicle_driving_through_the_cell_leaves_the_falling_infantryman_alive() {
     let Some((rules, mut sim, _idle, victim, at)) = drop() else {
         return;
@@ -304,13 +310,13 @@ fn a_vehicle_driving_through_the_cell_leaves_the_falling_infantryman_alive() {
          fallback={fallback}, stopped at {last_cell:?}, spawn={spawn:?}, \
          destination={destination:?}"
     );
-    let e = sim
+    let (_, status) = sim
         .substrate
         .entities
-        .get(victim)
+        .get_with_status(victim)
         .unwrap_or_else(|| panic!("the crossed paratrooper is gone after landing"));
     assert!(
-        e.lifecycle.object_alive(),
+        status.is_object_alive(),
         "the paratrooper did not survive the through drive"
     );
 }
@@ -324,6 +330,7 @@ fn a_vehicle_driving_through_the_cell_leaves_the_falling_infantryman_alive() {
 /// arrival loop's `+0x8D` skip (`0x741811..0x741819`), so the chase must not
 /// remove him while he falls.
 #[test]
+#[ignore = "slow; CI runs it"]
 fn a_computer_crusher_chasing_the_falling_target_leaves_him_alive_while_he_falls() {
     let Some((rules, mut sim, crusher, victim, _at)) = drop() else {
         return;
@@ -335,9 +342,8 @@ fn a_computer_crusher_chasing_the_falling_target_leaves_him_alive_while_he_falls
         .set_is_human_for_test(false);
     sim.substrate
         .entities
-        .get_mut(crusher)
+        .attack_target_mut_for_test(crusher)
         .unwrap()
-        .attack_target
         .set_for_test(Some(crate::sim::combat::TargetKind::Entity(victim)));
     let now = sim.session.binary_frame();
     sim.substrate
@@ -355,9 +361,8 @@ fn a_computer_crusher_chasing_the_falling_target_leaves_him_alive_while_he_falls
         // are live on every tick the man spends low enough to be in reach.
         sim.substrate
             .entities
-            .get_mut(crusher)
+            .attack_target_mut_for_test(crusher)
             .unwrap()
-            .attack_target
             .set_for_test(Some(crate::sim::combat::TargetKind::Entity(victim)));
         frame(&mut sim, &rules);
         let vehicle = sim.substrate.entities.get(crusher).unwrap();
@@ -385,6 +390,7 @@ fn a_computer_crusher_chasing_the_falling_target_leaves_him_alive_while_he_falls
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn the_same_vehicle_crushes_a_naturally_landed_paratrooper() {
     let Some((rules, mut sim, crusher, victim, at)) = drop() else {
         return;
@@ -401,8 +407,8 @@ fn the_same_vehicle_crushes_a_naturally_landed_paratrooper() {
         }
         frame(&mut sim, &rules);
     }
-    let e = sim.substrate.entities.get(victim).unwrap();
-    assert!(e.lifecycle.object_alive() && !e.is_falling_down());
+    let (e, status) = sim.substrate.entities.get_with_status(victim).unwrap();
+    assert!(status.is_object_alive() && !e.is_falling_down());
     assert_eq!(e.position.exact_z_leptons(), Some(0));
     assert_eq!((e.position.rx(), e.position.ry()), at);
     move_to(&mut sim, crusher, at);
@@ -418,4 +424,104 @@ fn the_same_vehicle_crushes_a_naturally_landed_paratrooper() {
         }
     }
     panic!("the unarmed MCV must still crush the landed soldier");
+}
+
+/// An Allied rifleman falling 300 leptons above the returned cell.
+fn falling_friend() -> Option<(RuleSet, Simulation, u64, (u16, u16))> {
+    let (rules, mut sim, owner, _) = scene()?;
+    let house = sim.interner.resolve(owner).to_string();
+    let at = (40, 32);
+    let man = sim
+        .spawn_object("E1", &house, at.0, at.1, 0, &rules)
+        .unwrap();
+    // As a plane drops him: he falls before he is put on the map.
+    let _ = sim.techno_limbo_with_rules(man, &rules);
+    let store = &mut sim.substrate.entities;
+    assert!(super::parachute_descent::begin_parachute_descent(
+        store, man, 300
+    ));
+    let _ = sim.reveal(man);
+    assert!(!sim.substrate.entities.status(man).unwrap().in_limbo());
+    // A falling man holds no mark in his cell, so it looks free to him.
+    let terrain = sim.map.resolved_terrain.as_ref().unwrap();
+    let cell = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain).lookup((40, 32));
+    let key = crate::sim::occupancy::RawCellKey::from_native(terrain, cell);
+    let raw = &mut sim.substrate.raw_cell_occupation;
+    raw.write_occupant(key, MovementLayer::Ground, 0x1F, None, false);
+    Some((rules, sim, man, at))
+}
+
+/// `InfantryClass::Scatter` calls the locomotor's Process itself
+/// (`0x0051D478`), without FootClass::AI's falling test. The man finds no path
+/// from the air to his own cell and, close to it, gives the move up
+/// (`0x0075B046..0x0075B061`). FootClass::AI still leaves him alone.
+#[test]
+fn a_falling_soldier_told_to_scatter_gives_the_move_up_at_once() {
+    let Some((rules, mut sim, man, _)) = falling_friend() else {
+        return;
+    };
+    let flags = super::scatter::ScatterFlags::new(true, true);
+    let effects = &mut crate::sim::world::FrameEffects::default();
+    sim.scatter(man, None, flags, &rules, None, effects)
+        .unwrap();
+    let soldier = sim.substrate.entities.get(man).unwrap();
+    assert!(soldier.is_falling_down());
+    assert_eq!(soldier.navigation.nav_com(), None);
+    let ctx = &mut crate::sim::world::ObjectAiCtx::default();
+    let own = sim.process_active_locomotor(man, &rules, ctx).unwrap();
+    assert!(!own.is_admitted());
+    let ctx = &mut crate::sim::world::ObjectAiCtx::default();
+    let called = sim.process_active_locomotor_now(man, &rules, ctx).unwrap();
+    assert!(called.is_admitted());
+}
+
+/// A module's push waits until he has landed: his fall stays straight.
+#[test]
+fn a_push_does_not_move_a_falling_soldier_told_to_scatter() {
+    let Some((rules, mut sim, man, (rx, ry))) = falling_friend() else {
+        return;
+    };
+    let target = (rx as i16 + 3, ry as i16);
+    let status = sim.start_module_push(man, target, 200, 4);
+    assert_eq!(status, vera20k_wasm_ext_abi::Status::Ok);
+    let pushes = |sim: &mut Simulation| sim.ext_modules.motions_mut().clone();
+    let waiting = pushes(&mut sim);
+    assert!(!waiting.is_empty());
+    let before = sim.substrate.entities.get(man).unwrap().position.clone();
+    let ctx = &mut crate::sim::world::ObjectAiCtx::default();
+    let _ = sim.process_active_locomotor_now(man, &rules, ctx).unwrap();
+    let after = &sim.substrate.entities.get(man).unwrap().position;
+    assert_eq!((after.rx(), after.ry()), (before.rx(), before.ry()));
+    assert_eq!(
+        (after.sub_x(), after.sub_y()),
+        (before.sub_x(), before.sub_y())
+    );
+    assert_eq!(pushes(&mut sim), waiting, "no frame of the push is spent");
+}
+
+/// So he never looks as if he were walking away: the vehicle that wants his
+/// cell has to ask again on every frame, and he lands where he was dropped.
+#[test]
+fn a_falling_soldier_stays_in_the_way_however_often_he_is_asked() {
+    let Some((rules, mut sim, man, at)) = falling_friend() else {
+        return;
+    };
+    let flags = super::scatter::ScatterFlags::new(true, true);
+    for asked in 0..400 {
+        if !sim.substrate.entities.get(man).unwrap().is_falling_down() {
+            assert!(asked > 2);
+            let man = &sim.substrate.entities.get(man).unwrap().position;
+            assert_eq!((man.rx(), man.ry()), at);
+            return;
+        }
+        let before = sim.scenario_rng.logical_state();
+        let effects = &mut crate::sim::world::FrameEffects::default();
+        sim.scatter(man, None, flags, &rules, None, effects)
+            .unwrap();
+        assert_ne!(sim.scenario_rng.logical_state(), before, "asked {asked}");
+        let soldier = sim.substrate.entities.get(man).unwrap();
+        assert_eq!(super::motion_query::is_moving(soldier), Some(false));
+        frame(&mut sim, &rules);
+    }
+    panic!("the soldier never lands");
 }

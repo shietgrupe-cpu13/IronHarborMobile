@@ -3,6 +3,8 @@ use crate::map::entities::EntityCategory;
 use crate::rules::{
     art_data::ArtRegistry, foundation::FOUNDATION_TABLE, ini_parser::IniFile, ruleset::RuleSet,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::world::set_next_stable_object_id_for_test;
 use crate::sim::{
     components::NavTargetRef, game_entity::GameEntity, intern::test_interner,
     snapshot::GameSnapshot, world::Simulation,
@@ -106,6 +108,7 @@ fn building_navigation_matches_all_native_dispatch_and_direction_rows() {
             object,
             &contacts(input),
             requester,
+            false,
             || {
                 let mut c = coord(&input["requester"]);
                 match input["requester_kind"].as_str() {
@@ -160,10 +163,9 @@ fn building_navigation_capture_command_preserves_the_native_dock_coordinate() {
         .seldom
         .type_facts
         .set_foundation_for_test(rules.object("BUILDING").unwrap().foundation.clone().into());
-    building.seldom.radio_contacts = contacts(input);
-    building.lifecycle.set_in_limbo_for_test(false);
+    *building.seldom.radio_contacts = contacts(input);
     position(&mut building, coord(&input["current"]));
-    let mut engineer = GameEntity::new_at_frame_zero_for_test(
+    let (mut engineer, engineer_hot) = GameEntity::new_at_frame_zero_for_test(
         1,
         10,
         10,
@@ -177,7 +179,6 @@ fn building_navigation_capture_command_preserves_the_native_dock_coordinate() {
         5,
         true,
     );
-    engineer.lifecycle.set_in_limbo_for_test(false);
     engineer.locomotor = Some(
         crate::sim::movement::locomotor::LocomotorState::from_object_type(
             rules.object("ENGI").unwrap(),
@@ -185,8 +186,22 @@ fn building_navigation_capture_command_preserves_the_native_dock_coordinate() {
         ),
     );
     position(&mut engineer, coord(&input["requester"]));
+    let building_id = building.stable_id();
+    let engineer_id = engineer.stable_id();
     sim.substrate.entities.insert(building);
-    sim.substrate.entities.insert(engineer);
+    sim.substrate
+        .entities
+        .status_mut_for_test(building_id)
+        .unwrap()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
+    sim.substrate.entities.insert_pair((engineer, engineer_hot));
+    sim.substrate
+        .entities
+        .status_mut_for_test(engineer_id)
+        .unwrap()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
     sim.interner = test_interner();
     let accepted = sim.apply_command(
         "Americans",
@@ -236,7 +251,7 @@ fn building_navcom_reads_live_type_requester_and_radio_slots_after_restore() {
             .seldom
             .type_facts
             .set_foundation_for_test(rules.object("BUILDING").unwrap().foundation.clone().into());
-        building.seldom.radio_contacts = contacts(input);
+        *building.seldom.radio_contacts = contacts(input);
         position(&mut building, current);
         sim.substrate.entities.insert(building);
         if let Some(c) = requester {
@@ -267,11 +282,13 @@ fn building_navcom_reads_live_type_requester_and_radio_slots_after_restore() {
             }
         }
         sim.interner = test_interner();
-        sim.set_next_stable_object_id_for_test(200);
+        set_next_stable_object_id_for_test(&mut sim.substrate.next_stable_object_id, 200);
         let before = super::super::nav_target_coordinate(
             NavTargetRef::object(2),
             requester.map(|_| 1),
-            &sim,
+            &sim.substrate.entities,
+            &sim.substrate.voxel_anims,
+            &sim.terrain_objects,
             None,
             Some((&rules, &sim.interner)),
         )
@@ -285,7 +302,9 @@ fn building_navcom_reads_live_type_requester_and_radio_slots_after_restore() {
             let result = super::super::nav_target_coordinate(
                 NavTargetRef::Object { id: 2 },
                 requester.map(|_| 1),
-                &restored,
+                &restored.substrate.entities,
+                &restored.substrate.voxel_anims,
+                &restored.terrain_objects,
                 None,
                 Some((&rules, &restored.interner)),
             )
@@ -295,4 +314,78 @@ fn building_navcom_reads_live_type_requester_and_radio_slots_after_restore() {
         checked += 1;
     }
     assert_eq!(checked, 136, "representable live Foot-requester cases");
+}
+
+/// Phobos 0x447BE3: `GetDockCoord` returns `GetCenterCoords()` for a bunker
+/// whose foundation width is odd. `GetCenterCoords` is the centre cell of a
+/// discrete foundation, so the requester-coordinate callback must not run.
+#[test]
+fn odd_width_bunker_docks_at_the_center_without_asking_for_the_requester() {
+    let ini = IniFile::from_str(
+        "[BuildingTypes]\n0=BUILDING\n\
+         [BUILDING]\nStrength=1000\nArmor=heavy\nBunker=yes\n",
+    );
+    let art = IniFile::from_str("[BUILDING]\nFoundation=3x3\n");
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
+    let object = rules.object("BUILDING").unwrap();
+    let center = DriveCoord {
+        x: 10 * 256 + 128,
+        y: 10 * 256 + 128,
+        z: 3,
+    };
+    let mut asked = false;
+    let result = dock_coordinate(
+        DriveCoord {
+            x: center.x - 500,
+            y: center.y - 500,
+            z: center.z,
+        },
+        center,
+        object,
+        &Contacts::with_capacity(0),
+        Some(1),
+        true,
+        || {
+            asked = true;
+            Ok(center)
+        },
+    );
+    assert_eq!(result.unwrap(), center);
+    assert!(
+        !asked,
+        "odd foundations have no approach-dependent sub-cell"
+    );
+}
+
+/// game.exe's Mission_Unload (`0x00449530`) sends a non-Drive product to
+/// its factory's Location Cell + (5, 1); gamemd's (`0x0044DF37`) + (4, 1).
+#[test]
+fn ra2_war_factory_exit_cell_matches_native_execution() {
+    let fixture: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/ra2_ai_oracle/war_factory_exit.json",
+    ))
+    .unwrap();
+    let cases = fixture["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for case in cases {
+        let (x, y) = (
+            case["anchor"][0].as_i64().unwrap() as i32,
+            case["anchor"][1].as_i64().unwrap() as i32,
+        );
+        let location = DriveCoord {
+            x: x * 256 + 128,
+            y: y * 256 + 128,
+            z: 0,
+        };
+        let unload = (
+            case["unload"][0].as_u64().unwrap() as u16,
+            case["unload"][1].as_u64().unwrap() as u16,
+        );
+        assert_eq!(war_factory_exit_cell(location, true), unload, "{case}");
+        assert_eq!(
+            war_factory_exit_cell(location, false),
+            (unload.0 - 1, unload.1),
+            "{case}"
+        );
+    }
 }

@@ -3,6 +3,10 @@
 //! receipts; additional radio/docking class branches remain required ports.
 use super::*;
 use crate::sim::components::FootPathQueue;
+use crate::sim::game_entity::GameEntityFixtures;
+#[cfg(any(test, feature = "test-support"))]
+use crate::sim::movement::foot_speed::current_speed_for_test;
+use crate::sim::movement::infantry_scatter::infantry_destination_inputs_available;
 use crate::sim::movement::locomotor::LocomotorState;
 use crate::sim::movement::teleport_movement::{TeleportPhase, TeleportState};
 use crate::sim::movement::{DriveLocomotionRuntime, ShipLocomotionRuntime};
@@ -49,13 +53,13 @@ fn shared_null_destination_matches_original_gate_and_timer_boundaries() {
         )
         .unwrap();
         rules.general.blockage_path_delay_ticks = input["blockage"].as_i64().unwrap() as i32;
-        let mut e = actor(input);
+        let (mut e, mut hot) = actor(input);
         let aircraft = input["entry"] == "aircraft";
         if aircraft {
             e.set_category_for_test(crate::map::entities::EntityCategory::Aircraft);
         }
         let current = input["mission"].as_i64().unwrap() as i32;
-        e.mission.apply_test_fixture(MissionTestFixture {
+        hot.mission_mut_for_test().apply_test_fixture(MissionTestFixture {
             current: MissionId::from_raw(current),
             queued: MissionId::from_raw(input["queued"].as_i64().unwrap() as i32),
             suspended: MissionId::NONE,
@@ -65,12 +69,9 @@ fn shared_null_destination_matches_original_gate_and_timer_boundaries() {
             ai_counter: 0,
             dispatch_timer: MissionDispatchTimer::at_frame(0),
         });
-        e.attack_target.set_for_test(
-            (input["target"] == true).then(|| crate::sim::combat::TargetKind::Cell(11, 10)),
-        );
         e.navigation
             .set_nav_com_for_test((input["nav"] != false).then(|| NavTargetRef::cell(11, 10)));
-        e.lift.set_swap_active_for_test(input["swap"] == true);
+        e.lift_mut().set_swap_active_for_test(input["swap"] == true);
         if input["bunker"] == true {
             e.bunker.set_bunker_link_for_test(
                 crate::sim::docking::bunker_link::BunkerLink::Installed(2),
@@ -81,21 +82,18 @@ fn shared_null_destination_matches_original_gate_and_timer_boundaries() {
                 2, true,
             ));
         }
-        sim.substrate.entities.insert(e);
+        sim.substrate.entities.insert_with_hot_for_test(e, hot);
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(1)
+            .unwrap()
+            .set_for_test(
+                (input["target"] == true).then(|| crate::sim::combat::TargetKind::Cell(11, 10)),
+            );
         if aircraft {
-            sim.assign_null_destination(
-                1,
-                &rules,
-                None,
-                &mut crate::sim::world::FrameEffects::default(),
-            );
+            sim.assign_null_destination(1, &rules);
         } else {
-            sim.foot_null_destination(
-                1,
-                &rules,
-                None,
-                &mut crate::sim::world::FrameEffects::default(),
-            );
+            sim.foot_null_destination(1, &rules);
         }
         let e = sim.substrate.entities.get(1).unwrap();
         let (destination, head) = if input["family"] == "drive" {
@@ -121,11 +119,11 @@ fn shared_null_destination_matches_original_gate_and_timer_boundaries() {
             "{input}"
         );
         assert_eq!(head.unwrap_or(ZERO), coord(&row["head"]), "{input}");
-        let path = &e.navigation.path_runtime;
+        let path = e.navigation.path_runtime();
         for (key, actual) in [
             ("nav", json!(e.navigation.nav_com().is_some())),
             ("aux", json!(e.navigation.nav_com_aux().is_some())),
-            ("path", json!(e.navigation.path_replay.directions())),
+            ("path", json!(e.navigation.path_replay().directions())),
             ("blocked", json!(path.path_blocked())),
             ("retries", json!(path.retries_left())),
             (
@@ -172,7 +170,7 @@ fn terrain(bridge: bool) -> ResolvedTerrainGrid {
     )
 }
 
-fn actor(input: &Value) -> GameEntity {
+fn actor(input: &Value) -> (GameEntity, crate::sim::entity_store::HotRow) {
     let mut e = GameEntity::test_default(1, "MOVER", "Americans", 10, 10);
     e.set_category_for_test(crate::map::entities::EntityCategory::Unit);
     e.position.set_sub_x_for_test(SimFixed::from_num(128));
@@ -235,21 +233,28 @@ fn actor(input: &Value) -> GameEntity {
         NavTargetRef::cell(11, 10);
         input["nav_queue"].as_u64().unwrap_or(0) as usize
     ]);
-    e.navigation.path_replay = {
+    e.navigation.set_path_replay_for_test({
         let mut value = FootPathQueue::default();
         value.set_directions_for_test(vec![2, 3, 4, 5]);
         value.set_reference_cell_for_test(Some((9, 8)));
         value
-    };
-    let path_runtime = &mut e.navigation.path_runtime;
+    });
+    let path_runtime = e.navigation.path_runtime_mut();
     path_runtime.set_movement_timer_for_test(CdTimer::started(50, 5));
     path_runtime.set_blocked_timer_for_test(CdTimer::started(40, 6));
     path_runtime.set_path_blocked_for_test(true);
     path_runtime.set_retries_left_for_test(7);
+    let mut hot = crate::sim::entity_store::HotRow::constructed(
+        e.construction_frame_hint(),
+        100,
+    );
     // `+0x270` through a Temporal chain's head (any id); `+0x271` through
     // the teleport's warp-in.
     if input["warp_out"] == true {
-        e.set_temporal_for_test(crate::sim::temporal::TemporalState::warped_by_for_test(99));
+        e.set_temporal_for_test(
+            hot.status_mut_for_test(),
+            crate::sim::temporal::TemporalState::warped_by_for_test(99),
+        );
     }
     if input["warp_in"] == true {
         e.install_teleport_state_for_test(Some(TeleportState::for_test(
@@ -259,7 +264,7 @@ fn actor(input: &Value) -> GameEntity {
             3,
         )));
     }
-    e
+    (e, hot)
 }
 
 fn destination_fixture(
@@ -268,14 +273,18 @@ fn destination_fixture(
     crate::sim::world::Simulation,
     crate::rules::ruleset::RuleSet,
 ) {
-    let mut entity = actor(input);
-    entity.lifecycle.set_in_limbo_for_test(false);
+    let (entity, mut hot) = actor(input);
+    hot.status_mut_for_test()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
     let mut sim = crate::sim::world::Simulation::new();
     sim.interner = crate::sim::intern::test_interner();
     sim.session.set_binary_frame_for_test(100);
     sim.install_resolved_terrain_for_new_map(terrain(input["bridge"] == true));
     sim.install_fixture_path_grid(Some(&crate::sim::pathfinding::PathGrid::new(32, 32)));
-    sim.substrate.entities.insert(entity);
+    sim.substrate
+        .entities
+        .insert_with_hot_for_test(entity, hot);
     // The concrete dispatch preflight needs the supplied actor's type
     // identity in the registry. Native boundary fields remain the fixture
     // inputs above; this minimal INI is not a native reader comparison.
@@ -327,7 +336,7 @@ fn compare(e: &GameEntity, row: &Value) {
             "{row}"
         );
     }
-    let p = &e.navigation.path_runtime;
+    let p = e.navigation.path_runtime();
     let nav = e.navigation.nav_com().map(|n| match n {
         NavTargetRef::Cell { rx, ry } => [rx, ry],
         _ => panic!("cell fixture"),
@@ -339,7 +348,7 @@ fn compare(e: &GameEntity, row: &Value) {
             "path",
             json!(
                 e.navigation
-                    .path_replay
+                    .path_replay()
                     .directions()
                     .iter()
                     .map(|&v| { if v == u8::MAX { -1 } else { i32::from(v) } })
@@ -348,7 +357,7 @@ fn compare(e: &GameEntity, row: &Value) {
         ),
         (
             "reference",
-            json!(e.navigation.path_replay.reference_cell()),
+            json!(e.navigation.path_replay().reference_cell()),
         ),
         (
             "movement_timer",
@@ -460,8 +469,12 @@ fn repeated_move_orders_sample_live_native_speed() {
         } else {
             TrackFamily::Ship
         };
+        sim.substrate
+            .entities
+            .mover_facts_mut_for_test(1)
+            .unwrap()
+            .set_drive_accelerates_for_test(false);
         let entity = sim.substrate.entities.get_mut(1).unwrap();
-        entity.mover_facts.set_drive_accelerates_for_test(false);
         entity.foot_speed.set_speed_fraction(SIM_ONE);
         let loco = entity.locomotor.as_mut().unwrap();
         let mut progress = loco.track_progress(family).unwrap();
@@ -519,7 +532,7 @@ fn repeated_move_orders_sample_live_native_speed() {
                 NavTargetRef::Cell { rx, ry } => [rx, ry],
                 _ => panic!("cell fixture"),
             });
-            let path = &entity.navigation.path_runtime;
+            let path = entity.navigation.path_runtime();
             assert_eq!(
                 json!({
                     "rank_bits": format!("{:08x}", entity.veterancy.raw().bits()),
@@ -540,16 +553,30 @@ fn repeated_move_orders_sample_live_native_speed() {
             );
             let native_speed = step["current_speed"].as_i64().unwrap() as i32;
             assert_eq!(
-                sim.current_speed_for_test(1, &rules),
+                current_speed_for_test(
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    &sim.houses,
+                    1,
+                    &rules
+                ),
                 native_speed,
                 "{step}"
             );
+            let mover_facts = sim.substrate.entities.mover_facts(1).unwrap_or_default();
+            let (entity, status) = sim
+                .substrate
+                .entities
+                .get_mut_with_status_for_test(1)
+                .unwrap();
             let (speed, _) = super::super::track_speed::advance(
-                sim.substrate.entities.get_mut(1).unwrap(),
+                entity,
+                status.on_bridge(),
+                mover_facts,
                 rules.object("MOVER"),
                 &rules,
                 &sim.houses,
-                sim.resolved_terrain.as_ref(),
+                sim.map.resolved_terrain.as_ref(),
                 None,
             );
             assert_eq!(
@@ -619,7 +646,7 @@ fn command_move_matches_native_action_line_destination_inputs() {
             NavTargetRef::Cell { rx, ry } => [rx, ry],
             _ => panic!("cell fixture"),
         });
-        let path = &entity.navigation.path_runtime;
+        let path = entity.navigation.path_runtime();
         assert_eq!(
             json!({
                 "source": [source.x, source.y, source.z],
@@ -655,117 +682,162 @@ fn command_move_matches_native_action_line_destination_inputs() {
 }
 
 #[test]
-fn track_move_to_and_accepted_foot_calls_match_original_warp_and_zero_semantics() {
-    let rows = corpus();
-    assert_eq!(rows.len(), 132);
-    let mut counts = [0, 0, 0];
-    for row in rows {
-        let input = &row["input"];
-        // These36 original full Unit calls preserve the still-required class
-        // queue/force/one-shot latch evidence; no Rust whole-Unit claim here.
-        if input["entry"] == "unit" {
-            counts[2] += 1;
-            continue;
-        }
-        let mut e = actor(input);
-        let terrain = terrain(input["bridge"] == true);
-        if input["entry"] == "move" {
-            counts[0] += 1;
-            if input["family"] == "drive" {
-                drive_set_destination(&mut e, coord(&input["request"]), Some(&terrain), 0);
-            } else {
-                ship_set_destination(&mut e, coord(&input["request"]), Some(&terrain), 0);
-            }
-        } else {
-            counts[1] += 1;
-            set_destination_internal_cell(&mut e, (11, 10), Some(&terrain), 0);
-            super::super::DestinationTiming::new(100, 22).accept(&mut e);
-        }
-        compare(&e, &row);
-        let restored: GameEntity =
-            serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
-        compare(&restored, &row);
-    }
-    assert_eq!(counts, [72, 24, 36]);
-}
+fn a_frozen_or_unpowered_jumpjet_releases_its_old_landing_cell_on_reassignment() {
+    use crate::rules::ruleset::RuleSet;
+    use crate::sim::movement::jumpjet_movement::jumpjet_flight::{STATE_ASCEND, STATE_DESCEND};
+    use crate::sim::occupancy::VEHICLE_OCCUPATION_BIT;
+    use crate::sim::world::{FrameEffects, Simulation};
 
-/// The Unit Cell setter clears NavQueue behind its flag (0x7422E8..0x7422F4)
-/// and the NULL setter at 0x7423BE; the NULL rows start with a NavCom, since
-/// 0x741A80 returns before any write without one. Ordinary Move passes1;
-/// shared class callers such as Foot Approach pass0 to retain the queue.
-#[test]
-fn unit_setters_clear_navqueue_like_the_original() {
-    let mut checked = 0;
-    for row in corpus() {
-        let input = &row["input"];
-        if input.get("nav_queue").is_none() {
-            continue;
+    let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(&format!(
+        "[Clear]\nHover=100%\n[VehicleTypes]\n0=SHAD\n\
+         [SHAD]\nStrength=175\nSpeed=14\nJumpJet=yes\nMovementZone=Fly\nLocomotor={}\n",
+        LocomotorKind::Jumpjet.clsid()
+    )))
+    .unwrap();
+    for (powered, warp_out, warp_in) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 7);
+        let id = sim
+            .spawn_object("SHAD", "Americans", 10, 10, 0, &rules)
+            .unwrap();
+        let old = DriveCoord::cell(14, 10, 0);
+        let (unit, status) = sim
+            .substrate
+            .entities
+            .get_mut_with_status_for_test(id)
+            .unwrap();
+        status.set_warped_out_for_test(warp_out);
+        if warp_in {
+            unit.install_teleport_state_for_test(Some(TeleportState::for_test(
+                TeleportPhase::ChronoDelay,
+                10,
+                10,
+                3,
+            )));
         }
-        let (mut sim, rules) = destination_fixture(input);
-        if input["null"] == true {
-            assert!(sim.set_unit_null_destination(
-                1,
-                &rules,
-                None,
-                &mut crate::sim::world::FrameEffects::default()
-            ));
-        } else {
-            assert!(sim.set_unit_destination(
-                1,
-                NavTargetRef::cell(11, 10),
-                &rules,
-                input["flag"] != 0,
-                &mut crate::sim::world::FrameEffects::default(),
-            ));
-        }
-        compare(sim.substrate.entities.get(1).unwrap(), &row);
-        checked += 1;
-    }
-    assert_eq!(checked, 6);
-}
-
-#[test]
-fn refused_track_request_does_not_allocate_payload_or_stamp_dummy() {
-    for family in ["drive", "ship"] {
-        let mut e = actor(&json!({"family":family,"warp_out":true}));
-        if let Some(loco) = e.locomotor.as_mut() {
-            let _ = loco.install_drive_state_for_test(None);
-        };
-        if let Some(loco) = e.locomotor.as_mut() {
-            let _ = loco.install_ship_state_for_test(None);
-        };
-        let terrain = ResolvedTerrainGrid::from_cells(1, 1, Vec::new());
-        terrain.stamp_dummy_cell_requested_coord(7, 8);
-        let before = terrain.shared_cell_dummy().snapshot();
-        let coord = DriveCoord {
-            x: -4096,
-            y: 800000,
-            z: 17,
-        };
-        if family == "drive" {
-            assert!(!drive_set_destination(&mut e, coord, Some(&terrain), 0));
-        } else {
-            ship_set_destination(&mut e, coord, Some(&terrain), 0);
-        }
-        assert!(
-            e.locomotor
-                .as_ref()
-                .and_then(|l| l.selected_drive_runtime())
-                .and_then(|r| r.retained())
-                .is_none()
-                && e.locomotor
-                    .as_ref()
-                    .and_then(|l| l.selected_ship_runtime())
-                    .and_then(|r| r.retained())
-                    .is_none()
+        let loco = unit.locomotor.as_mut().unwrap();
+        loco.set_powered_for_test(powered);
+        let jet = loco.jumpjet_runtime_mut().unwrap();
+        *jet = jet
+            .clone()
+            .with_phase_for_test(STATE_DESCEND)
+            .with_landing_latched_for_test(true)
+            .with_moving_for_test(true)
+            .with_destination_for_test(old);
+        unit.navigation
+            .set_nav_com_for_test(Some(NavTargetRef::cell(14, 10)));
+        Simulation::object_raw_receiver_at(
+            &mut sim.substrate,
+            &sim.map.path_grid,
+            &sim.map.resolved_terrain,
+            id,
+            old,
+            true,
+            rules.ares_form(),
         );
-        assert_eq!(terrain.shared_cell_dummy().snapshot(), before);
+        let reservation = |sim: &Simulation| {
+            sim.substrate.raw_cell_occupation.ground_bits(14, 10) & VEHICLE_OCCUPATION_BIT
+        };
+        assert_ne!(reservation(&sim), 0);
+
+        let goal = NavTargetRef::cell(11, 10);
+        assert!(sim.set_unit_destination(id, goal, &rules, true, &mut FrameEffects::default()));
+        assert_eq!(reservation(&sim), 0);
+        let (unit, status) = sim.entities().get_with_status(id).unwrap();
+        let loco = unit.locomotor.as_ref().unwrap();
+        let jet = loco.jumpjet_runtime().unwrap();
+        assert_eq!(unit.navigation.nav_com(), Some(goal));
+        assert_eq!(jet.destination(), DriveCoord::cell(11, 10, 0));
+        assert_eq!(jet.phase(), STATE_ASCEND);
+        assert!(!jet.landing_latched());
+        assert_eq!(loco.is_powered(), powered);
+        assert_eq!(status.is_warped_out(), warp_out);
+        assert_eq!(unit.is_warping_in(), warp_in);
     }
+}
+
+#[test]
+fn a_queued_chopper_move_survives_the_last_tick_of_a_temporal_beam() {
+    use crate::sim::command::{Command, CommandEnvelope};
+    let Some(stock) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+        return;
+    };
+    let rules = &stock.rules;
+    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 7);
+    sim.intern_rule_type_ids(rules);
+    sim.resolve_type_handles(rules);
+    let allied = sim.intern("Americans");
+    let soviet = sim.intern("Russians");
+    let house = sim.houses.get_mut(&soviet).unwrap();
+    house.set_is_human_for_test(true);
+    house.set_current_iq_for_test(0);
+    let legionary = sim
+        .spawn_object("CLEG", "Americans", 12, 13, 192, rules)
+        .unwrap();
+    let chopper = sim
+        .spawn_object("SCHP", "Russians", 15, 13, 64, rules)
+        .unwrap();
+    let path = sim.path_grid_snapshot().unwrap();
+    // All orders are on the queue before the beam starts. With this seed,
+    // the target gets its last frozen turn just before the Move executes.
+    sim.queue_command(CommandEnvelope::new(
+        allied,
+        1,
+        Command::Attack {
+            attacker_id: legionary,
+            target_id: chopper,
+        },
+    ));
+    sim.queue_command(CommandEnvelope::new(
+        allied,
+        21,
+        Command::Stop {
+            entity_id: legionary,
+        },
+    ));
+    sim.queue_command(CommandEnvelope::new(
+        soviet,
+        33,
+        Command::Move {
+            entity_id: chopper,
+            target_rx: 24,
+            target_ry: 13,
+        },
+    ));
+    for frame in 1..=200 {
+        let commands = sim.take_due_commands();
+        let tick = sim.advance_tick(
+            &commands,
+            Some(rules),
+            Some(&path),
+            Some(rules.overlay_registry()),
+            67,
+        );
+        let (unit, status) = sim.entities().get_with_status(chopper).unwrap();
+        let at = (unit.position.rx(), unit.position.ry());
+        if frame == 33 {
+            assert_eq!(tick.executed_commands, 1);
+            assert!(status.is_warped_out());
+            assert_eq!(at, (15, 13));
+            assert_eq!(unit.navigation.nav_com(), Some(NavTargetRef::cell(24, 13)));
+        }
+        if frame == 34 {
+            assert!(!status.is_warped_out());
+        }
+        if at == (24, 13) {
+            assert!(frame > 33);
+            return;
+        }
+    }
+    panic!("the released chopper lost its queued destination");
 }
 
 #[test]
 fn live_drive_target_refresh_resumes_after_owner_warp_ends() {
-    let mut e = actor(&json!({"family":"drive","warp_in":true}));
+    let (mut e, hot) = actor(&json!({"family":"drive","warp_in":true}));
     let before = e
         .locomotor
         .as_ref()
@@ -780,9 +852,11 @@ fn live_drive_target_refresh_resumes_after_owner_warp_ends() {
     };
     assert!(!refresh_drive_destination_coord(
         &mut e,
+        hot.status(),
         destination,
         Some(&terrain),
-        0
+        0,
+        crate::sim::entity_store::ParasiteFacts::default(),
     ));
     assert_eq!(
         e.locomotor
@@ -798,9 +872,11 @@ fn live_drive_target_refresh_resumes_after_owner_warp_ends() {
         .set_ticks_for_test(0);
     assert!(refresh_drive_destination_coord(
         &mut e,
+        hot.status(),
         destination,
         Some(&terrain),
-        0
+        0,
+        crate::sim::entity_store::ParasiteFacts::default(),
     ));
     assert_eq!(
         e.locomotor
@@ -878,7 +954,7 @@ fn destination_receipt_actor(
     id: u64,
     family: &str,
     before: &Value,
-) -> GameEntity {
+) -> (GameEntity, crate::sim::entity_store::HotRow) {
     use crate::map::entities::EntityCategory;
     use crate::sim::combat::Health;
     use crate::sim::mission::state::MissionTestFixture;
@@ -888,6 +964,7 @@ fn destination_receipt_actor(
     let object = rules.object(family).unwrap();
     let (rx, ry) = ((xyz.x / 256) as u16, (xyz.y / 256) as u16);
     let level = sim
+        .map
         .resolved_terrain
         .as_ref()
         .unwrap()
@@ -895,7 +972,7 @@ fn destination_receipt_actor(
         .unwrap()
         .level;
     let owner = sim.interner.intern("Americans");
-    let mut actor = GameEntity::new_at_frame_zero_for_test(
+    let (mut actor, mut hot) = GameEntity::new_at_frame_zero_for_test(
         id,
         rx,
         ry,
@@ -913,7 +990,9 @@ fn destination_receipt_actor(
         0,
         family != "E1",
     );
-    actor.lifecycle.set_in_limbo_for_test(false);
+    hot.status_mut_for_test()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
     actor
         .position
         .set_sub_x_for_test(SimFixed::from_num(xyz.x % 256));
@@ -921,7 +1000,8 @@ fn destination_receipt_actor(
         .position
         .set_sub_y_for_test(SimFixed::from_num(xyz.y % 256));
     actor.position.set_exact_z_leptons_for_test(Some(xyz.z));
-    actor.set_on_bridge(before["on_bridge"].as_u64().unwrap() != 0);
+    hot.status_mut_for_test()
+        .set_on_bridge_for_test(before["on_bridge"].as_u64().unwrap() != 0);
     actor.locomotor = Some(LocomotorState::from_object_type(
         object,
         sim.session.binary_frame(),
@@ -956,7 +1036,7 @@ fn destination_receipt_actor(
             .set_infantry_doing_verified(before["doing"].as_i64().unwrap() as i32)
             .unwrap();
     }
-    actor.mission.apply_test_fixture(MissionTestFixture {
+    hot.mission_mut_for_test().apply_test_fixture(MissionTestFixture {
         current: MissionId::from_raw(before["mission"].as_i64().unwrap() as i32),
         suspended: MissionId::NONE,
         queued: MissionId::from_raw(before["queued"].as_i64().unwrap() as i32),
@@ -966,7 +1046,7 @@ fn destination_receipt_actor(
         ai_counter: 0,
         dispatch_timer: MissionDispatchTimer::at_frame(0),
     });
-    actor
+    (actor, hot)
 }
 
 /// Original Unit741970/Infantry51AA40 -> Foot4D94B0 -> target+4C ->
@@ -997,7 +1077,7 @@ fn noncell_foot_destinations_match_original_anytown_class_calls() {
             readback["rules_repath_delay"].as_i64().unwrap() as i32
         );
         let before = &row["before"];
-        let mut actor = destination_receipt_actor(&mut sim, &rules, 1, family, before);
+        let (mut actor, actor_hot) = destination_receipt_actor(&mut sim, &rules, 1, family, before);
         // The vector's two native receivers are the archive Foot and Cell87,53.
         // Neither element is dereferenced in these clear/retain class arms.
         actor.navigation.set_nav_queue_for_test(vec![
@@ -1007,7 +1087,7 @@ fn noncell_foot_destinations_match_original_anytown_class_calls() {
         actor
             .navigation
             .set_nav_com_aux_for_test(Some(NavTargetRef::Object { id: 3 }));
-        actor.navigation.path_replay = {
+        actor.navigation.set_path_replay_for_test({
             let mut value = FootPathQueue::default();
             value.set_directions_for_test(
                 before["path"]
@@ -1022,8 +1102,8 @@ fn noncell_foot_destinations_match_original_anytown_class_calls() {
                 before["reference_cell"][1].as_u64().unwrap() as i16,
             )));
             value
-        };
-        let runtime = &mut actor.navigation.path_runtime;
+        });
+        let runtime = actor.navigation.path_runtime_mut();
         runtime.set_movement_timer_for_test(CdTimer::from_raw(
             before["movement_timer_words"][0].as_i64().unwrap() as i32,
             before["movement_timer_words"][2].as_i64().unwrap() as i32,
@@ -1036,14 +1116,18 @@ fn noncell_foot_destinations_match_original_anytown_class_calls() {
         runtime.set_retries_left_for_test(before["retry"].as_u64().unwrap() as u32);
         let mut archive = readback["archive_object"].clone();
         archive["locomotor"] = readback["archive_locomotor"].clone();
-        let archive = destination_receipt_actor(&mut sim, &rules, 2, "MTNK", &archive);
-        sim.substrate.entities.insert(archive);
+        let (archive, archive_hot) = destination_receipt_actor(&mut sim, &rules, 2, "MTNK", &archive);
+        sim.substrate
+            .entities
+            .insert_with_hot_for_test(archive, archive_hot);
         let queue = actor.navigation.nav_queue().to_vec();
         assert_eq!(
             actor.navigation.nav_queue().len(),
             before["nav_queue"]["count"].as_u64().unwrap() as usize
         );
-        sim.substrate.entities.insert(actor);
+        sim.substrate
+            .entities
+            .insert_with_hot_for_test(actor, actor_hot);
         let events = row["events"].as_array().unwrap();
         let class = events
             .iter()
@@ -1062,7 +1146,15 @@ fn noncell_foot_destinations_match_original_anytown_class_calls() {
         sim.mapgen_rng = serde_json::from_value::<SimRng>(entry["mapgen"].clone()).unwrap();
         let requested = NavTargetRef::Object { id: 2 };
         if family == "E1" {
-            assert!(sim.infantry_destination_inputs_available(
+            assert!(infantry_destination_inputs_available(
+                &sim.substrate.entities,
+                &sim.substrate.voxel_anims,
+                &sim.interner,
+                &sim.terrain_objects,
+                &sim.session,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
                 1,
                 requested,
                 &rules,
@@ -1110,7 +1202,7 @@ fn noncell_foot_destinations_match_original_anytown_class_calls() {
                 query["cell"][0].as_i64().unwrap() as i16,
                 query["cell"][1].as_i64().unwrap() as i16,
             );
-            let terrain = sim.resolved_terrain.as_ref().unwrap();
+            let terrain = sim.map.resolved_terrain.as_ref().unwrap();
             assert_eq!(
                 terrain.native_cell_flags(terrain.native_cell_identity(xy)) & 0x100,
                 query["flags"].as_u64().unwrap() as u32 & 0x100,
@@ -1171,7 +1263,7 @@ fn noncell_foot_destinations_match_original_anytown_class_calls() {
             assert_eq!(
                 actor
                     .navigation
-                    .path_replay
+                    .path_replay()
                     .directions()
                     .iter()
                     .map(|&v| if v == u8::MAX { -1 } else { i32::from(v) })
@@ -1180,7 +1272,7 @@ fn noncell_foot_destinations_match_original_anytown_class_calls() {
                 "{input}"
             );
             assert_eq!(
-                json!(actor.navigation.path_replay.reference_cell()),
+                json!(actor.navigation.path_replay().reference_cell()),
                 after["reference_cell"],
                 "{input}"
             );
@@ -1192,7 +1284,7 @@ fn noncell_foot_destinations_match_original_anytown_class_calls() {
             if family == "E1" {
                 assert_eq!(actor.navigation.nav_queue(), queue, "{input}");
             }
-            let runtime = &actor.navigation.path_runtime;
+            let runtime = actor.navigation.path_runtime();
             // Native timer auxiliary words copy stack residue. Only their
             // native-significant start and duration are represented in Rust.
             for (key, timer) in [
@@ -1238,9 +1330,10 @@ fn noncell_foot_destinations_match_original_anytown_class_calls() {
 #[test]
 fn paralyzed_track_move_to_retains_destination_but_foot_publishes_navcom() {
     for (name, family) in [("drive", TrackFamily::Drive), ("ship", TrackFamily::Ship)] {
-        let mut e = actor(&json!({"family":name}));
+        let (mut e, hot) = actor(&json!({"family":name}));
         let paralysis = CdTimer::started(100, 30);
-        e.parasite.set_paralysis_for_test(paralysis);
+        let mut parasite = crate::sim::combat::parasite_state::FootParasite::UNLINKED;
+        parasite.set_paralysis_for_test(paralysis);
         let loco = e.locomotor.as_ref().unwrap();
         let original_destination = loco.track_destination(family);
         let original_head = loco.track_head(family);
@@ -1254,7 +1347,16 @@ fn paralyzed_track_move_to_retains_destination_but_foot_publishes_navcom() {
         terrain.stamp_dummy_cell_requested_coord(7, 8);
         let dummy = terrain.shared_cell_dummy().snapshot();
 
-        set_destination_internal_coord(&mut e, target, requested, Some(&terrain), 129);
+        set_destination_internal_coord(
+            &mut e,
+            hot.status(),
+            crate::sim::animation::UnitDeathCounter::default(),
+            target,
+            requested,
+            Some(&terrain),
+            129,
+            crate::sim::entity_store::ParasiteFacts::from_parasite(&parasite, 129),
+        );
         assert_eq!(e.navigation.nav_com(), Some(target), "{name}");
         assert_eq!(e.navigation.nav_com_aux(), None, "{name}");
         assert_eq!(
@@ -1274,7 +1376,14 @@ fn paralyzed_track_move_to_retains_destination_but_foot_publishes_navcom() {
         );
 
         // A zero Move_To is not Stop_Moving. Paralysis precedes its write too.
-        track_move_to(&mut e, ZERO, None, 129);
+        track_move_to(
+            &mut e,
+            hot.status(),
+            ZERO,
+            None,
+            129,
+            crate::sim::entity_store::ParasiteFacts::from_parasite(&parasite, 129),
+        );
         assert_eq!(
             e.locomotor.as_ref().unwrap().track_destination(family),
             original_destination,
@@ -1298,7 +1407,14 @@ fn paralyzed_track_move_to_retains_destination_but_foot_publishes_navcom() {
         );
 
         // Move_To reads the current frame, not timer duration or a cached flag.
-        track_move_to(&mut e, requested, None, 130);
+        track_move_to(
+            &mut e,
+            hot.status(),
+            requested,
+            None,
+            130,
+            crate::sim::entity_store::ParasiteFacts::from_parasite(&parasite, 130),
+        );
         assert_eq!(
             e.locomotor.as_ref().unwrap().track_destination(family),
             Some(requested),
@@ -1310,7 +1426,7 @@ fn paralyzed_track_move_to_retains_destination_but_foot_publishes_navcom() {
             "{name}"
         );
         assert_eq!(
-            e.parasite.paralysis(),
+            parasite.paralysis(),
             paralysis,
             "admission must not rewrite timer: {name}"
         );
@@ -1321,9 +1437,10 @@ fn paralyzed_track_move_to_retains_destination_but_foot_publishes_navcom() {
 /// reissue both enter the same Move_To gate, without another Foot publication.
 #[test]
 fn paralyzed_live_drive_refresh_and_process_reissue_resume_at_timer_expiry() {
-    let mut e = actor(&json!({"family":"drive", "same_nav":true}));
+    let (mut e, hot) = actor(&json!({"family":"drive", "same_nav":true}));
     let paralysis = CdTimer::started(100, 30);
-    e.parasite.set_paralysis_for_test(paralysis);
+    let mut parasite = crate::sim::combat::parasite_state::FootParasite::UNLINKED;
+    parasite.set_paralysis_for_test(paralysis);
     let before = e
         .locomotor
         .as_ref()
@@ -1338,9 +1455,21 @@ fn paralyzed_live_drive_refresh_and_process_reissue_resume_at_timer_expiry() {
         z: -123,
     };
     assert!(!refresh_drive_destination_coord(
-        &mut e, requested, None, 129
+        &mut e,
+        hot.status(),
+        requested,
+        None,
+        129,
+        crate::sim::entity_store::ParasiteFacts::from_parasite(&parasite, 129),
     ));
-    track_move_to(&mut e, requested, None, 129);
+    track_move_to(
+        &mut e,
+        hot.status(),
+        requested,
+        None,
+        129,
+        crate::sim::entity_store::ParasiteFacts::from_parasite(&parasite, 129),
+    );
     assert_eq!(
         e.locomotor
             .as_ref()
@@ -1352,7 +1481,12 @@ fn paralyzed_live_drive_refresh_and_process_reissue_resume_at_timer_expiry() {
         before
     );
     assert!(refresh_drive_destination_coord(
-        &mut e, requested, None, 130
+        &mut e,
+        hot.status(),
+        requested,
+        None,
+        130,
+        crate::sim::entity_store::ParasiteFacts::from_parasite(&parasite, 130),
     ));
     assert_eq!(
         e.locomotor
@@ -1366,5 +1500,5 @@ fn paralyzed_live_drive_refresh_and_process_reissue_resume_at_timer_expiry() {
         before.unwrap().head_to()
     );
     assert_eq!(e.navigation.nav_com(), Some(NavTargetRef::cell(11, 10)));
-    assert_eq!(e.parasite.paralysis(), paralysis);
+    assert_eq!(parasite.paralysis(), paralysis);
 }

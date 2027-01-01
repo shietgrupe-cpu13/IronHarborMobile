@@ -1,54 +1,61 @@
-//! The in-battle Diplomacy dialog 0x73 (in-scenario state 8): its entry
-//! requests, its rows from the simulation and its physical input.
-//!
-//! Entry: the sidebar Diplomacy gadget (`0x006538FE`, input 0x80F2) and the
-//! Tab fallback (`Process_Command` 0x0055E08A -> `Request_Diplomacy_Menu`
-//! 0x006ABC40). Rows: the proc's 0x497 arm (0x00657DEB) and its 250 ms
-//! refresh `UpdateDiplomacyDialog` 0x00658640 -> 0x00658330. The rows are
-//! recomputed from the simulation at every use instead of on that timer: in
-//! skirmish the world is frozen under the dialog, and in LAN/WOL a frame-rate
-//! refresh shows the same values up to 250 ms earlier.
+//! In-battle Diplomacy dialog: entry resolution, live house row projection,
+//! alliance command scheduling, and pointer input (`Layer::Menus`).
 
 use super::dialog_page::InGameDialog;
-use crate::app::match_runtime::session::SessionMode;
-use crate::app::match_runtime::sim_host::SimWrite;
+use crate::app::PlatformState;
+use crate::app::audio_runtime::AppAudioRuntime;
+use crate::app::input::menus_state::MatchMenusState;
+use crate::app::input::messages::MatchMessagesState;
+use crate::app::input::state::MatchInputState;
+use crate::app::maps::Maps;
+use crate::app::match_runtime::scenario_pause::held_session_mode;
+use crate::app::match_runtime::session::{MatchSession, SessionMode, map_display_name};
+use crate::app::match_runtime::sim_host::{SimHost, SimWrite};
+use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::house_ui::HouseUiSources;
-use crate::app::{App, AppState};
+use crate::app::presentation::state::MatchPresentationState;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::shell_rules::{RulesSource, ShellRules, active_rules};
+use crate::app::strings::Strings;
+use crate::app::ui_sound::{UiSound, UiSounds, play_ui_sounds};
+use crate::map::source::LoadedMapSource;
 use crate::rules::rule_policy::RulePolicy;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::command::{Command, HouseController};
+use crate::sim::house_state::HouseState;
 use crate::sim::intern::InternedId;
 use crate::sim::scenario_session::ExecutionTopology;
+use crate::sim::stand_in::AiDifficulty;
 use crate::sim::world::Simulation;
+use crate::ui::game_screen::GameScreen;
 use crate::ui::pause_menu::InGameMenuState;
 use crate::ui::shell::diplomacy::{
     self, DIPLOMACY_ROWS, DiplomacyAlliesBox, DiplomacyChatBox, DiplomacyControl, DiplomacyLayout,
-    DiplomacyRow, DiplomacyView, diplomacy_layout,
+    DiplomacyPlayedBy, DiplomacyRow, DiplomacyView, diplomacy_layout,
 };
 use crate::ui::shell::page::PageEvent;
 
-/// Which control asked for the dialog.
+/// Which control requested the Diplomacy / Mission Briefing dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DiplomacyRequest {
-    /// The sidebar Diplomacy gadget, input 0x80F2.
+pub enum DiplomacyRequest {
+    /// Sidebar Diplomacy button.
     SidebarButton,
-    /// The Tab key's fallback.
+    /// Tab hotkey fallback.
     Hotkey,
 }
 
-/// The in-scenario state a request writes.
+/// Which modal state a Diplomacy request maps to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RequestedState {
+pub enum RequestedState {
     Nothing,
-    /// State 8.
     Diplomacy,
-    /// State 9: `ShowMissionRestateBriefing`.
     MissionBriefing,
 }
 
-/// The sidebar gadget (`0x00653905..0x65394A`) writes state 9 in campaign
-/// and in LAN/WOL Cooperative, else 8. `Request_Diplomacy_Menu` writes 8
-/// whenever GameMode is not 0, co-op included, and nothing in campaign.
-pub(crate) fn requested_state(
+/// Decide whether a Diplomacy request opens Diplomacy, Mission Briefing, or
+/// nothing for the active topology and rule policy.
+pub fn requested_state(
     request: DiplomacyRequest,
     topology: ExecutionTopology,
     rule_policy: RulePolicy,
@@ -69,10 +76,18 @@ pub(crate) fn requested_state(
     }
 }
 
-/// Write the requested state; `State_Machine` admits it on the way in.
-pub(crate) fn open(state: &mut AppState, request: DiplomacyRequest) {
-    let mode = state.match_state.session_mode();
-    let (topology, rule_policy) = state.match_state.sim_runtime.runtime().map_or_else(
+/// Prepare any briefing text and return the menu state to enter for `request`.
+pub fn open_plan(
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    loaded_map_source: Option<&LoadedMapSource>,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    menus: &mut MatchMenusState,
+    request: DiplomacyRequest,
+) -> Option<InGameMenuState> {
+    let mode = held_session_mode(session, sim_runtime.runtime().map(|rt| rt.simulation.session()));
+    let (topology, rule_policy) = sim_runtime.runtime().map_or_else(
         || (mode.execution_topology(), mode.stock_rule_policy(None)),
         |runtime| {
             let session = runtime.simulation.session();
@@ -82,43 +97,47 @@ pub(crate) fn open(state: &mut AppState, request: DiplomacyRequest) {
     if request == DiplomacyRequest::SidebarButton
         && topology.is_lockstep()
         && rule_policy.restates_mission_for_network_diplomacy()
-        && crate::app::input::briefing_diplomacy::open(state)
+        && crate::app::input::briefing_diplomacy::prepare(
+            session,
+            sim_runtime,
+            loaded_map_source,
+            process_assets,
+            strings,
+            menus,
+        )
     {
-        return;
+        return Some(InGameMenuState::MissionBriefing);
     }
     match requested_state(request, topology, rule_policy) {
-        RequestedState::Nothing => {}
-        RequestedState::Diplomacy => {
-            App::enter_in_game_menu_state(state, InGameMenuState::Diplomacy);
+        RequestedState::Nothing => None,
+        RequestedState::Diplomacy => Some(InGameMenuState::Diplomacy),
+        RequestedState::MissionBriefing => {
+            crate::app::input::restate::prepare(sim_runtime, process_assets, strings, menus)
+                .then_some(InGameMenuState::MissionBriefing)
         }
-        RequestedState::MissionBriefing => crate::app::input::restate::open(state),
     }
 }
 
-/// The per-match switches the rows read besides the houses.
+/// Per-match switches read alongside the simulation houses when building rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DiplomacyRules<'a> {
-    /// `Rules+0x14B5` AlliesAllowed, layered through the mode INI.
+pub struct DiplomacyRules<'a> {
+    /// Rules `AlliesAllowed`, layered through the active mode INI.
     pub allies_allowed: bool,
-    /// `[0xA8B244] == 2`: WOL Quick Co-op.
+    /// Online quick cooperative match.
     pub quick_coop: bool,
-    /// `[0xA8B538]`: the local player is defeated (or observing).
+    /// Local player is defeated or observing.
     pub local_inactive: bool,
-    /// The chat mask `0xA8D108`, by House array index.
+    /// Chat receive mask indexed by house order.
     pub listeners: &'a [bool],
 }
 
-/// The rows and the headers they decide.
-pub(crate) struct ResolvedRows {
+/// Resolved diplomacy rows and column-header visibility flags.
+pub struct ResolvedRows {
     pub rows: Vec<Option<DiplomacyRow>>,
-    /// 0x597: some row showed an Allies box at init.
     pub allies_header: bool,
-    /// 0x425: some row is human-controlled.
     pub chat_header: bool,
 }
 
-/// The House array index row `row` shows. Init 0x00657E8B: the player's
-/// own slot shows House 0 and row 0 the player.
 fn house_for_row(row: usize, player_index: usize) -> usize {
     match row {
         0 => player_index,
@@ -127,8 +146,8 @@ fn house_for_row(row: usize, player_index: usize) -> usize {
     }
 }
 
-/// The rows, named and coloured as the score rows are.
-pub(crate) fn resolve_rows(
+/// Build the full list of diplomacy rows from the simulation state.
+pub fn resolve_rows(
     sim: &Simulation,
     rules: &RuleSet,
     switches: DiplomacyRules,
@@ -167,13 +186,10 @@ pub(crate) fn resolve_rows(
         switches.allies_allowed && !sim.session().is_observer_house(local) && !switches.quick_coop;
     let mut allies_header = false;
     let mut chat_header = false;
-    // VERA extends the native eight rows using the same House-order swap.
     let mut rows: Vec<_> = (0..order.len().max(DIPLOMACY_ROWS))
         .map(|row| {
             let house = *order.get(house_for_row(row))?;
             let state = sim.houses().get(&house)?;
-            // Init hides rows 1..=7 whose House type lacks Multiplay; 0x00658330
-            // blanks row 0's texts for such a type.
             if !multiplay(house) {
                 return None;
             }
@@ -189,10 +205,6 @@ pub(crate) fn resolve_rows(
             if row > 0 && human {
                 chat_header = true;
             }
-            // Only LAN/WOL human rows show the box, and 0x00658525 hides it once
-            // the House sent EXIT (House+0x248). 0x00657F8E..0x00657FCC checks
-            // it from the mask byte of the row's House, or always once the
-            // local player is out.
             let chat = (row > 0 && human && !state.left_game()).then(|| DiplomacyChatBox {
                 checked: switches.local_inactive
                     || switches
@@ -202,8 +214,6 @@ pub(crate) fn resolve_rows(
                         .unwrap_or(false),
                 enabled: !switches.local_inactive,
             });
-            // UpdateDiplomacyDialog skips a non-player MultiplayPassive House, so
-            // its row keeps the init texts: empty, with the init box state.
             if house != local && state.multiplay_passive() {
                 return Some(DiplomacyRow {
                     insignia: None,
@@ -215,8 +225,6 @@ pub(crate) fn resolve_rows(
                 });
             }
             let is_observer = sim.session().is_observer_house(house);
-            // 0x00658393..0x006583CF: "LightGrey" for the observer, "Grey" once
-            // defeated, else the House's own scheme.
             let named = |name| sources.named_scheme_rgb(name).unwrap_or([0xFF; 3]);
             let rgb = if is_observer {
                 named("LightGrey")
@@ -226,7 +234,7 @@ pub(crate) fn resolve_rows(
                 sources.text_rgb(sim, house)
             };
             let insignia = if is_observer {
-                crate::app::frontend::skirmish_shell_render::flag_pcx_for_side_item_data(-3)
+                crate::app::frontend::shell_layout::flag_pcx_for_side_item_data(-3)
                     .map(str::to_owned)
             } else {
                 state
@@ -241,7 +249,7 @@ pub(crate) fn resolve_rows(
                                 rules.country_index(sim.interner().resolve(country))
                             })
                             .and_then(|index| {
-                                crate::app::frontend::skirmish_shell_render::flag_pcx_for_side_item_data(
+                                crate::app::frontend::shell_layout::flag_pcx_for_side_item_data(
                                     i32::from(index.0),
                                 )
                             })
@@ -255,14 +263,12 @@ pub(crate) fn resolve_rows(
                 // The Kills total (`0x00658330`), `%d`. VERA counts every
                 // victim House, including those past native's 20-entry tables.
                 kills: Some(state.stats().kills() as i32),
-                // 0x00658330 hides a defeated House's box; nothing re-shows it.
                 allies: allies.filter(|_| !state.is_defeated()),
                 chat,
             })
         })
         .collect();
-    // Neutral/Special often follow the playable Houses. They must not add a
-    // blank page to the retail eight-row dialog.
+    // Neutral/Special houses after the playable houses must not add a blank page.
     while rows.len() > DIPLOMACY_ROWS && rows.last().is_some_and(Option::is_none) {
         rows.pop();
     }
@@ -273,43 +279,73 @@ pub(crate) fn resolve_rows(
     }
 }
 
-/// The open dialog's contents from the running match.
-pub(crate) fn view(state: &AppState) -> DiplomacyView {
+/// Build the visible Diplomacy page view from the running match.
+pub fn view(
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    messages: &MatchMessagesState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    maps: &Maps,
+    rules: Option<&RuleSet>,
+    strings: &Strings,
+    taunts_on: Option<bool>,
+    skirmish_selected_map_name: Option<&str>,
+) -> DiplomacyView {
     let mut view = DiplomacyView::default();
-    let mode = state.match_state.session_mode();
-    let (Some(sim), Some(rules)) = (
-        state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .map(|runtime| &runtime.simulation),
-        state.rules(),
-    ) else {
+    let mode = held_session_mode(session, sim_runtime.runtime().map(|rt| rt.simulation.session()));
+    let (Some(sim), Some(rules)) = (sim_runtime.runtime().map(|runtime| &runtime.simulation), rules)
+    else {
         return view;
     };
-    let computer = state.csf_text("TXT_COMPUTER");
+    let computer = strings.text("TXT_COMPUTER");
     let listeners: Vec<_> = (0..sim.houses().order().len())
-        .map(|index| state.match_state.match_presentation.chat.listens(index))
+        .map(|index| messages.chat().listens(index))
         .collect();
     let switches = DiplomacyRules {
         allies_allowed: rules.general.allies_allowed,
         quick_coop: mode == SessionMode::Wol
-            && state
-                .match_state
-                .session
+            && session
                 .network_wol_start()
                 .is_some_and(|terms| terms.quick_coop),
         local_inactive: sim.local_player_defeated(),
         listeners: &listeners,
     };
-    let resolved = resolve_rows(
+    let mut resolved = resolve_rows(
         sim,
         rules,
         switches,
-        &HouseUiSources::from_state(state, &computer),
-        |country| crate::app::presentation::house_ui::country_display_name(state, sim, country),
+        &HouseUiSources::new(
+            presentation.house_color_map(),
+            Some(rules),
+            strings.table(),
+            &computer,
+        ),
+        |country| {
+            crate::app::presentation::house_ui::country_display_name(
+                Some(rules),
+                strings.table(),
+                sim,
+                country,
+            )
+        },
     );
-    let paging = state.match_state.match_presentation.diplomacy_page;
+    if messages.chat_box_on() {
+        view.chat_mutes = true;
+        let player = sim
+            .session()
+            .current_house()
+            .and_then(|local| sim.houses().index_of(local));
+        for (index, row) in resolved.rows.iter_mut().enumerate() {
+            if let (Some(player), Some(chat)) =
+                (player, row.as_mut().and_then(|row| row.chat.as_mut()))
+            {
+                let house = house_for_row(index, player);
+                chat.checked &= !super::chat::house_muted(messages, session, sim_runtime, house);
+            }
+        }
+    }
+    let paging = menus.diplomacy_page();
     let range = paging.range(resolved.rows.len(), DIPLOMACY_ROWS);
     view.first_row = range.start;
     view.page_index = paging.index(resolved.rows.len(), DIPLOMACY_ROWS);
@@ -319,88 +355,346 @@ pub(crate) fn view(state: &AppState) -> DiplomacyView {
     view.allies_header = resolved.allies_header;
     view.chat_header = resolved.chat_header;
     if mode.execution_topology().is_lockstep() {
-        // 0x00658126: the MPGameMode title.
-        view.mode_name = state
-            .match_state
-            .session
+        view.mode_name = session
             .network_setup()
-            .and_then(|launch| {
-                crate::skirmish_modes::mode_by_id(&state.frontend.skirmish_modes, launch.mode.id)
-            })
-            .map(|mode| state.csf_text(&mode.ui_name_key));
+            .and_then(|launch| crate::skirmish_modes::mode_by_id(maps.modes(), launch.mode.id))
+            .map(|mode| strings.text(&mode.ui_name_key));
     }
-    // 0x006580E0..0x0065810C: TauntsOn shows in LAN/WOL with LANTaunts /
-    // WOLTaunts; the 250 ms refresh never touches it.
-    view.taunts = state.frontend.multiplayer_shell_runtime.taunts_on(mode);
+    view.taunts = taunts_on;
     view.map_name = if mode.execution_topology().is_lockstep() {
-        crate::app::shell_network_setup::map_display_name(state)
+        map_display_name(maps.catalog(), session)
     } else {
-        crate::app::frontend::skirmish_shell_render::skirmish_selected_map_name(state)
+        skirmish_selected_map_name
     }
     .unwrap_or_default()
     .to_string();
+    view.played_by = played_by(sim, menus.base_pick());
     view
 }
 
-/// 0x73: title 0x694 and Return as the lower right-panel button.
-pub(crate) const DIALOG: InGameDialog = InGameDialog {
+/// VERA: the computers a player can hand their own base to, in the list's
+/// order after the player themself.
+const LEVELS: [AiDifficulty; 4] = [
+    AiDifficulty::Easy,
+    AiDifficulty::Normal,
+    AiDifficulty::Hard,
+    AiDifficulty::Vera,
+];
+
+/// VERA: the list's row for who plays `house` now.
+fn played_by_row(house: &HouseState) -> usize {
+    house
+        .stand_in_level()
+        .and_then(|level| LEVELS.iter().position(|row| *row == level))
+        .map_or(0, |level| level + 1)
+}
+
+/// VERA: who plays the player's own base, for the page's list: the player or
+/// a computer at one of [`LEVELS`], and `pick` once they chose another.
+/// `None` outside an offline skirmish, for an observer and once the base has
+/// fallen, where nothing can change hands.
+fn played_by(sim: &Simulation, pick: Option<usize>) -> Option<DiplomacyPlayedBy> {
+    let session = sim.session();
+    let house = sim.houses().get(&session.current_house()?)?;
+    if !session.is_offline_skirmish()
+        || session.is_observer_view()
+        || house.is_defeated()
+        || !house.is_player_seat()
+    {
+        return None;
+    }
+    // The lobby's names call these computers enemies.
+    let levels = LEVELS.map(|level| match level {
+        AiDifficulty::Easy => "VERA:BasePlayedByEasy",
+        AiDifficulty::Normal => "VERA:BasePlayedByMedium",
+        AiDifficulty::Hard => "VERA:BasePlayedByBrutal",
+        AiDifficulty::Vera => "VERA:DifficultyVera",
+    });
+    Some(DiplomacyPlayedBy {
+        names: std::iter::once("VERA:BasePlayedByYou")
+            .chain(levels)
+            .map(crate::i18n::tr)
+            .collect(),
+        selected: pick.unwrap_or_else(|| played_by_row(house)),
+    })
+}
+
+/// VERA: the page closed with `row` of the list picked: the order that hands
+/// the player's own base to the computer at that level, or back to them.
+pub fn hand_base_over(sim_runtime: &mut SimHost, row: usize) {
+    let controller = match row.checked_sub(1) {
+        None => HouseController::Player,
+        Some(level) => match LEVELS.get(level) {
+            Some(level) => HouseController::Computer {
+                level: level.seat_code() as u8,
+            },
+            None => return,
+        },
+    };
+    let Some(local) = crate::app::input::commands::preferred_command_owner(sim_runtime) else {
+        return;
+    };
+    let Some(runtime) = sim_runtime.write_sim(SimWrite::Command) else {
+        return;
+    };
+    let sim = &mut runtime.simulation;
+    let Some((index, house)) = sim.session().current_house().and_then(|owner| {
+        let houses = sim.houses();
+        Some((houses.index_of(owner)?, houses.get(&owner)?))
+    }) else {
+        return;
+    };
+    if played_by_row(house) == row {
+        return;
+    }
+    crate::app::input::commands::schedule_command_in_sim(
+        sim,
+        &local,
+        Command::HandOver {
+            house_index: index as i32,
+            controller,
+        },
+    );
+}
+
+/// Diplomacy dialog descriptor: title and Return as the lower right button.
+pub const DIALOG: InGameDialog = InGameDialog {
     id: diplomacy::DIALOG,
     title: Some(diplomacy::TITLE_LABEL),
     lower: (0x423, diplomacy::RETURN_LABEL),
     label: "Active Diplomacy Shell 73",
-    ui: super::dialog_page::shared_ui,
-    ui_mut: super::dialog_page::shared_ui_mut,
-    // The boxes play GUICheckboxSound where their proc cases do, below.
+    controller: super::dialog_page::InGameDialogController::Shared,
     own_checkbox_sound: true,
+    help_under_held: false,
+    help_fallback: |_| "",
 };
 
-pub(crate) fn layout(state: &AppState) -> Option<DiplomacyLayout> {
-    super::dialog_page::layout(state, diplomacy_layout)
+pub fn layout(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    sim_runtime: &SimHost,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    rules: Option<&RuleSet>,
+    settings: &RetailOptionsProfile,
+) -> Option<DiplomacyLayout> {
+    super::dialog_page::layout(
+        platform,
+        renderer,
+        screen,
+        sim_runtime,
+        presentation,
+        menus,
+        rules,
+        settings,
+        diplomacy_layout,
+    )
 }
 
-/// One pointer message on 0x73 (`down`: `None` moves), over the rows as
-/// they stand now.
-pub(super) fn pointer(state: &mut AppState, down: Option<bool>) {
-    let Some(layout) = layout(state) else {
-        return;
-    };
-    let view = view(state);
+/// Synchronize the Diplomacy dialog's nodes before painting.
+pub fn sync(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    messages: &MatchMessagesState,
+    presentation: &mut MatchPresentationState,
+    menus: &mut MatchMenusState,
+    maps: &Maps,
+    rules: Option<&RuleSet>,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
+    taunts_on: Option<bool>,
+    skirmish_selected_map_name: Option<&str>,
+) -> Option<(DiplomacyLayout, DiplomacyView)> {
+    let layout = layout(
+        platform,
+        renderer,
+        screen,
+        sim_runtime,
+        presentation,
+        menus,
+        rules,
+        settings,
+    )?;
+    let view = view(
+        session,
+        sim_runtime,
+        messages,
+        presentation,
+        menus,
+        maps,
+        rules,
+        strings,
+        taunts_on,
+        skirmish_selected_map_name,
+    );
     let rect = |id| view.rect(&layout, id);
     let sync = |gui: &mut vera20k_gui::Gui, root| view.sync(&layout, gui, root);
-    for event in DIALOG.route(state, down, diplomacy::spec, rect, sync) {
+    DIALOG.sync(presentation, menus, diplomacy::spec, rect, sync);
+    Some((layout, view))
+}
+
+/// Host effects emitted by one Diplomacy pointer event.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiplomacyPointerEffect {
+    /// Return button activated; close the in-game menu.
+    pub close_menu: bool,
+    /// Updated TauntsOn toggle state when toggled by the user.
+    pub set_taunts: Option<bool>,
+}
+
+/// Route one pointer message (`down`: `None` for move) on the Diplomacy dialog.
+pub fn pointer(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    session: &MatchSession,
+    sim_runtime: &mut SimHost,
+    input: &MatchInputState,
+    messages: &mut MatchMessagesState,
+    presentation: &mut MatchPresentationState,
+    menus: &mut MatchMenusState,
+    maps: &Maps,
+    rules_source: RulesSource,
+    shell_rules: &ShellRules,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+    taunts_on: Option<bool>,
+    skirmish_selected_map_name: Option<&str>,
+    down: Option<bool>,
+) -> DiplomacyPointerEffect {
+    let mut effect = DiplomacyPointerEffect::default();
+    let (view, events) = {
+        let rules = active_rules(rules_source, shell_rules, sim_runtime.rules());
+        let Some(layout) = layout(
+            platform,
+            renderer,
+            screen,
+            sim_runtime,
+            presentation,
+            menus,
+            rules,
+            settings,
+        ) else {
+            return effect;
+        };
+        let view = view(
+            session,
+            sim_runtime,
+            messages,
+            presentation,
+            menus,
+            maps,
+            rules,
+            strings,
+            taunts_on,
+            skirmish_selected_map_name,
+        );
+        let rect = |id| view.rect(&layout, id);
+        let sync = |gui: &mut vera20k_gui::Gui, root| view.sync(&layout, gui, root);
+        let mut sounds = UiSounds::default();
+        let events = DIALOG.route(
+            platform,
+            renderer,
+            screen,
+            input,
+            presentation,
+            menus,
+            &mut sounds,
+            settings,
+            down,
+            diplomacy::spec,
+            rect,
+            sync,
+        );
+        play_ui_sounds(
+            rules,
+            process_assets.audio_catalog(),
+            &mut audio.sfx_player,
+            sounds,
+        );
+        (view, events)
+    };
+    let mut current_taunts = taunts_on;
+    for event in events {
+        if let PageEvent::Picked(id, row) = event {
+            if id == DiplomacyControl::PlayedBy.id()
+                && let Ok(row) = usize::try_from(row)
+            {
+                menus.set_base_pick(row);
+            }
+            continue;
+        }
         let (PageEvent::Activated(id) | PageEvent::Toggled(id, _)) = event else {
             continue;
         };
         match DiplomacyControl::from_id(id) {
-            // 0x006581AD: Return ends the modal; State_Machine leaves state 8.
-            Some(DiplomacyControl::Return) => {
-                App::enter_in_game_menu_state(state, InGameMenuState::Closed);
-            }
+            Some(DiplomacyControl::Return) => effect.close_menu = true,
             Some(control @ (DiplomacyControl::PreviousPage | DiplomacyControl::NextPage)) => {
-                state.match_state.match_presentation.diplomacy_page.change(
+                menus.diplomacy_page_mut().change(
                     control == DiplomacyControl::NextPage,
                     view.page_count * DIPLOMACY_ROWS,
                     DIPLOMACY_ROWS,
                 );
-                state.platform.window.request_redraw();
+                platform.window.request_redraw();
             }
-            Some(DiplomacyControl::Chat(row)) => toggle_chat_box(state, &view, row),
-            Some(DiplomacyControl::Allies(row)) => press_allies_box(state, &view, row),
-            Some(DiplomacyControl::Taunts) => toggle_taunts_box(state),
+            Some(DiplomacyControl::Chat(row)) => {
+                let mut sounds = UiSounds::default();
+                toggle_chat_box(session, sim_runtime, messages, &mut sounds, &view, row);
+                let rules = active_rules(rules_source, shell_rules, sim_runtime.rules());
+                play_ui_sounds(
+                    rules,
+                    process_assets.audio_catalog(),
+                    &mut audio.sfx_player,
+                    sounds,
+                );
+            }
+            Some(DiplomacyControl::Allies(row)) => {
+                let mut sounds = UiSounds::default();
+                press_allies_box(sim_runtime, &mut sounds, &view, row);
+                let rules = active_rules(rules_source, shell_rules, sim_runtime.rules());
+                play_ui_sounds(
+                    rules,
+                    process_assets.audio_catalog(),
+                    &mut audio.sfx_player,
+                    sounds,
+                );
+            }
+            Some(DiplomacyControl::Taunts) => {
+                if let Some(on) = current_taunts {
+                    let next = !on;
+                    current_taunts = Some(next);
+                    effect.set_taunts = Some(next);
+                    let mut sounds = UiSounds::default();
+                    sounds.push(UiSound::GuiCheckbox);
+                    let rules = active_rules(rules_source, shell_rules, sim_runtime.rules());
+                    play_ui_sounds(
+                        rules,
+                        process_assets.audio_catalog(),
+                        &mut audio.sfx_player,
+                        sounds,
+                    );
+                }
+            }
             _ => {}
         }
     }
+    effect
 }
 
-/// A press on an enabled Allies box. The checkbox proc flips the box and
-/// plays GUICheckboxSound; dialog 0x73 flips it straight back
-/// (`0x00658245..0x00658261`) and calls `Ally` with the row's House
-/// (`0x00658269`). The box shows the sim's mask again at the next refresh,
-/// so VERA, which draws the box from the mask, keeps no box state. A hidden
-/// or disabled box takes no click.
-fn press_allies_box(state: &mut AppState, view: &DiplomacyView, row: usize) {
+fn press_allies_box(
+    sim_runtime: &mut SimHost,
+    sounds: &mut UiSounds,
+    view: &DiplomacyView,
+    row: usize,
+) {
     let logical_row = view.first_row + row;
-    let Some(house) = state.match_state.sim_runtime.runtime().and_then(|runtime| {
+    let Some(house) = sim_runtime.runtime().and_then(|runtime| {
         let sim = &runtime.simulation;
         let player = sim.houses().index_of(sim.session().current_house()?)?;
         sim.houses()
@@ -410,32 +704,17 @@ fn press_allies_box(state: &mut AppState, view: &DiplomacyView, row: usize) {
     }) else {
         return;
     };
-    play_checkbox_sound(state);
-    ally(state, house);
+    sounds.push(UiSound::GuiCheckbox);
+    ally(sim_runtime, house);
 }
 
-fn play_checkbox_sound(state: &mut AppState) {
-    let sound = state
-        .rules()
-        .and_then(|rules| rules.general.gui_checkbox_sound.clone());
-    App::play_shell_ui_sound_by_id(state, sound.as_deref());
-}
-
-/// `Ally 0x00731840`: queue EVENT_ALLY toward `house` for the player's
-/// House. Gates (`0x00731840..0x00731877`): a nonzero GameMode, the
-/// Scenario's FixedAlliance bit (`0x400`) clear, AlliesAllowed and
-/// AllyChangeAllowed. VERA's room adds its In-game Allying checkbox
-/// (`GameOptions::ally_change_allowed`) beside the rules' AllyChangeAllowed.
-/// FixedAlliance is set only by a WOL clan game's
-/// Apply_Squad_Alliances (`0x0069B170`); `SpecialClass::Init 0x006B8AE0`
-/// clears it.
-/// Sim-scale deviation: a full OutList (128 records, `[0xA802C8]`) drops the
-/// event natively; VERA's far larger queue refuses the click instead.
-pub(crate) fn ally(state: &mut AppState, house: InternedId) {
-    let Some(local) = crate::app::input::commands::preferred_command_owner(state) else {
+/// Queue an alliance toggle command toward `house` for the local player when
+/// permitted by the active session and rules.
+pub fn ally(sim_runtime: &mut SimHost, house: InternedId) {
+    let Some(local) = crate::app::input::commands::preferred_command_owner(sim_runtime) else {
         return;
     };
-    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+    let Some(runtime) = sim_runtime.write_sim(SimWrite::Command) else {
         return;
     };
     let rules = &runtime.resources.rules;
@@ -466,23 +745,26 @@ fn alliance_change_allowed(
         && session.game_options().ally_change_allowed
 }
 
-/// `AllianceCommandClass::Execute 0x00536F20` → `0x007318F0`: toggle the
-/// alliance with the owner of the first selected object, when the player is
-/// not defeated and that owner is another human House; then `Ally`'s gates.
-pub(crate) fn toggle_alliance_hotkey(state: &mut AppState) {
-    let first = crate::app::input::dispatch::selected_stable_ids_in_order(
-        state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .map(|runtime| &runtime.simulation),
-        state.rules(),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
-    )
-    .first()
-    .copied();
-    let Some(owner) = state.match_state.sim_runtime.runtime().and_then(|runtime| {
+/// Toggle alliance with the owner of the first selected object when the local
+/// player is active and that owner is another human house.
+pub fn toggle_alliance_hotkey(
+    sim_runtime: &mut SimHost,
+    input: &MatchInputState,
+    rules_source: RulesSource,
+    shell_rules: &ShellRules,
+) {
+    let first = {
+        let rules = active_rules(rules_source, shell_rules, sim_runtime.rules());
+        crate::app::input::dispatch::selected_stable_ids_in_order(
+            sim_runtime.runtime().map(|runtime| &runtime.simulation),
+            rules,
+            input.selection_order(),
+            input.selection_order_pending(),
+        )
+        .first()
+        .copied()
+    };
+    let Some(owner) = sim_runtime.runtime().and_then(|runtime| {
         let sim = &runtime.simulation;
         let local = sim.session().current_house()?;
         if sim.houses().get(&local)?.is_defeated() {
@@ -493,49 +775,32 @@ pub(crate) fn toggle_alliance_hotkey(state: &mut AppState) {
     }) else {
         return;
     };
-    ally(state, owner);
+    ally(sim_runtime, owner);
 }
 
-/// A press on an enabled chat box: the checkbox proc flips its state, plays
-/// GUICheckboxSound and notifies the dialog with the new state
-/// (`0x0061670E..0x0061678B`); 0x73 writes it to the mask byte of the row's
-/// House (`0x0065827A..0x006582C3`). A hidden or disabled box takes no click.
-fn toggle_chat_box(state: &mut AppState, view: &DiplomacyView, row: usize) {
+fn toggle_chat_box(
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    messages: &mut MatchMessagesState,
+    sounds: &mut UiSounds,
+    view: &DiplomacyView,
+    row: usize,
+) {
     let logical_row = view.first_row + row;
     let Some(chat) = view.rows.get(row).and_then(|row| row.as_ref()?.chat) else {
         return;
     };
-    let Some(index) = state.match_state.sim_runtime.runtime().and_then(|runtime| {
+    let Some(index) = sim_runtime.runtime().and_then(|runtime| {
         let sim = &runtime.simulation;
         let player = sim.houses().index_of(sim.session().current_house()?)?;
-        // The writer maps the slot the same way (0x006582B5..0x006582BF).
         Some(house_for_row(logical_row, player))
     }) else {
         return;
     };
-    state
-        .match_state
-        .match_presentation
-        .chat
-        .set_listens(index, !chat.checked);
-    play_checkbox_sound(state);
+    super::chat::set_house_chat(messages, session, sim_runtime, index, !chat.checked);
+    sounds.push(UiSound::GuiCheckbox);
 }
 
-/// A press on the TauntsOn box: the checkbox proc flips it only for a press
-/// on its 18x18 icon (client x and y below `0x12`, `0x00616700..0x00616708`),
-/// plays GUICheckboxSound and notifies with the new state; 0x73 writes it to
-/// the mode's byte (`0x006582F9` LANTaunts, `0x00658313` WOLTaunts), live
-/// for both send and receive. It is never disabled.
-fn toggle_taunts_box(state: &mut AppState) {
-    let mode = state.match_state.session_mode();
-    let runtime = &mut state.frontend.multiplayer_shell_runtime;
-    let Some(on) = runtime.taunts_on(mode) else {
-        return;
-    };
-    runtime.set_taunts_on(mode, !on);
-    play_checkbox_sound(state);
-}
-
-#[cfg(all(test, tests_app_input_d_z))]
+#[cfg(all(test, tests_app_menus))]
 #[path = "diplomacy_tests.rs"]
 mod tests;

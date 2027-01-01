@@ -16,13 +16,11 @@
 //! copied as -1 and the game uses its absolute value, so an Armory without an
 //! explicit Ammo promotes exactly one soldier. `Ammo=0` promotes none.
 
-use crate::rules::overlay_types::OverlayTypeRegistry;
-use crate::rules::ruleset::RuleSet;
+use crate::sim::entity_store::EntityStore;
 use crate::sim::game_entity::GameEntity;
-use crate::sim::mission::authority::LiveReadyInputProvider;
-use crate::sim::mission::{MissionId, MissionType};
-use crate::sim::passenger::{DepartureRoute, depart_cargo_head};
-use crate::sim::world::{FrameEffects, Simulation};
+use crate::sim::mission::MissionType;
+use crate::sim::world::CallFollowUp;
+use crate::sim::world::CallFollowUps;
 use crate::util::native_x87::{
     MaskedX87Chop53 as X87, MaskedX87Ordering as Ordering, NativeF64Bits,
 };
@@ -55,21 +53,23 @@ fn spend_promotion(building: &mut GameEntity) {
 
 /// The Armory arm of `BuildingClass::MissionRepairAndProduce`. Its cadence is
 /// the same Repair stage as the Hospital arm; on completion the cargo head is
-/// promoted and exits through the shared produced-object exit.
+/// promoted and exits through the shared produced-object exit, and the
+/// Armory queues Guard. Both are left for the world caller, in that order
+/// ([`CallFollowUp::HospitalExit`], [`CallFollowUp::QueueMission`]).
 pub(super) fn mission_repair(
-    sim: &mut Simulation,
-    rules: &RuleSet,
+    entities: &mut EntityStore,
+    call_follow_ups: &mut CallFollowUps,
+    binary_frame: u32,
     armory: u64,
-    registry: Option<&OverlayTypeRegistry>,
-    effects: &mut FrameEffects<'_>,
+    repair_rate: f64,
 ) -> i32 {
-    let now = sim.session.binary_frame();
-    let Some(building) = sim.substrate.entities.get_mut(armory) else {
+    let now = binary_frame;
+    let Some((building, mission)) = entities.get_mut_with_mission(armory) else {
         return 1;
     };
-    let state = building.mission.handler_state();
+    let state = mission.handler_state();
     if state == 0 {
-        building.mission.set_handler_state(2);
+        mission.set_handler_state(2);
         building.mission_leaf.set_building_ready_latch(0);
         building
             .mission_leaf
@@ -84,9 +84,7 @@ pub(super) fn mission_repair(
         .mission_leaf
         .advance_building_repair_progress(now as i32);
     let threshold = X87::mul(
-        X87::load_f64(NativeF64Bits::from_bits(
-            rules.general.infantry_repair_rate.to_bits(),
-        )),
+        X87::load_f64(NativeF64Bits::from_bits(repair_rate.to_bits())),
         X87::load_i32(900),
     );
     if X87::compare(threshold, X87::load_i32(progress)) == Ordering::Greater {
@@ -98,34 +96,14 @@ pub(super) fn mission_repair(
     // is the shape the native Armory's shared exit uses. We deliberately do
     // not reproduce the retail "trainee sticks at the upper-left corner"
     // bug: a refused exit still leaves the promoted soldier removed.
-    let _ = depart_cargo_head(
-        sim,
-        rules,
-        armory,
-        DepartureRoute::Hospital,
-        |sim, trainee, effects| {
-            if let Some(entity) = sim.substrate.entities.get_mut(trainee) {
-                entity.veterancy.set_elite();
-            }
-            let _ = crate::sim::production::exit_produced_object(
-                sim,
-                rules,
-                armory,
-                trainee,
-                (0, 0),
-                registry,
-                effects,
-            );
-            Ok(())
-        },
-        effects,
-    );
-    let _ = sim.mission_queue_exact(
-        armory,
-        MissionId::from_known(MissionType::Guard),
-        0,
-        now,
-        &LiveReadyInputProvider { rules },
-    );
+    call_follow_ups.push(CallFollowUp::HospitalExit {
+        building: armory,
+        promote: true,
+    });
+    call_follow_ups.push(CallFollowUp::QueueMission {
+        id: armory,
+        mission: MissionType::Guard,
+        commence: false,
+    });
     1
 }

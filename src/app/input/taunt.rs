@@ -19,33 +19,14 @@
 //! ## Dependency rules
 //! - Part of the app layer — may depend on everything.
 
-use crate::app::AppState;
+use crate::app::audio_runtime::AppAudioRuntime;
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
+use crate::app::input::chat::ChatState;
+use crate::app::match_runtime::session::{MatchSession, SessionMode};
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::process_assets::ProcessAssets;
 
-/// The rate limit `[0x00825C88]`: a taunt is sent at most once per 5000 ms
-/// of `timeGetTime`.
-const TAUNT_INTERVAL_MS: i32 = 5000;
-
-/// The process-static `timeGetTime` of the last sent taunt, `[0x00825C88]`.
-/// It starts at -1 (`None`) and nothing resets it between games; its only
-/// writer runs once every gate has passed (`0x005363C6`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct TauntClock {
-    last_ms: Option<u32>,
-}
-
-impl TauntClock {
-    /// `last == -1 || now - last > 5000`: a 32-bit subtraction and a signed
-    /// compare (`0x0053638C..0x00536394`), so the gap survives the
-    /// `timeGetTime` wrap.
-    pub(crate) fn admits(self, now_ms: u64) -> bool {
-        self.last_ms
-            .is_none_or(|last| (now_ms as u32).wrapping_sub(last) as i32 > TAUNT_INTERVAL_MS)
-    }
-
-    pub(crate) fn sent(&mut self, now_ms: u64) {
-        self.last_ms = Some(now_ms as u32);
-    }
-}
+// TauntClock lives in `crate::app::types`.
 
 /// The taunt byte `(country << 4) | (n & 0xF)` (`0x0053641E..0x00536432`).
 /// The country is the local node's `+0x4B`, its `[Countries]` index.
@@ -60,12 +41,21 @@ fn taunt_byte(country: u16, number: u8) -> u8 {
 /// plays locally before any send (`0x00536438`), and the packet goes to
 /// every Multiplay House whose chat-mask byte is set
 /// (`0x0053645A..0x0053652B`); alliance does not matter.
-pub(crate) fn execute(state: &mut AppState, number: u8, now_ms: u64) {
-    let mode = state.match_state.session_mode();
+pub fn execute(
+    shell_runtime: &mut MultiplayerShellRuntime,
+    mode: SessionMode,
+    session: &mut MatchSession,
+    sim_runtime: &SimHost,
+    chat: &ChatState,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    number: u8,
+    now_ms: u64,
+) {
     if !mode.is_network() {
         return;
     }
-    let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+    let Some(runtime) = sim_runtime.runtime() else {
         return;
     };
     let sim = &runtime.simulation;
@@ -85,11 +75,7 @@ pub(crate) fn execute(state: &mut AppState, number: u8, now_ms: u64) {
                 .rules
                 .country_index(sim.interner().resolve(country))
         });
-    if !state
-        .frontend
-        .multiplayer_shell_runtime
-        .admit_taunt(mode, now_ms)
-    {
+    if !shell_runtime.admit_taunt(mode, now_ms) {
         return;
     }
     // RESIDUAL: a House with no resolved country stands as 0; the local
@@ -100,22 +86,26 @@ pub(crate) fn execute(state: &mut AppState, number: u8, now_ms: u64) {
         .rules
         .country_taunt_pattern_by_index(u16::from(byte >> 4))
         .map(str::to_owned);
-    play(state, byte, pattern.as_deref());
-    let recipients = crate::app::input::chat::listener_peers(state, local);
+    play(process_assets, audio, byte, pattern.as_deref());
+    let recipients = crate::app::input::chat::listener_peers(session, sim_runtime, chat, local);
     if !recipients.is_empty() {
-        state.match_state.session.request_taunt(recipients, byte);
+        session.request_taunt(recipients, byte);
     }
 }
 
 /// Receive `0x0048D9BD..0x0048DA35`: the receiver's own TauntsOn is the only
 /// gate; it plays the sender's country voice from the byte, whoever sent it
 /// and whatever the receiver's chat mask, alliances or defeat.
-pub(crate) fn receive(state: &mut AppState, byte: u8) {
-    let mode = state.match_state.session_mode();
-    if state.frontend.multiplayer_shell_runtime.taunts_on(mode) == Some(true) {
-        let pattern = state
-            .match_state
-            .sim_runtime
+pub fn receive(
+    shell_runtime: &MultiplayerShellRuntime,
+    mode: SessionMode,
+    sim_runtime: &SimHost,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    byte: u8,
+) {
+    if shell_runtime.taunts_on(mode) == Some(true) {
+        let pattern = sim_runtime
             .runtime()
             .and_then(|runtime| {
                 runtime
@@ -124,15 +114,17 @@ pub(crate) fn receive(state: &mut AppState, byte: u8) {
                     .country_taunt_pattern_by_index(u16::from(byte >> 4))
             })
             .map(str::to_owned);
-        play(state, byte, pattern.as_deref());
+        play(process_assets, audio, byte, pattern.as_deref());
     }
 }
 
-fn play(state: &mut AppState, byte: u8, pattern: Option<&str>) {
-    if let (Some(sfx), Some(assets)) = (
-        state.audio.sfx_player.as_mut(),
-        state.process_assets.manager(),
-    ) {
+fn play(
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    byte: u8,
+    pattern: Option<&str>,
+) {
+    if let (Some(sfx), Some(assets)) = (audio.sfx_player.as_mut(), process_assets.manager()) {
         sfx.play_taunt(byte, assets, pattern);
     }
 }
@@ -140,6 +132,7 @@ fn play(state: &mut AppState, byte: u8, pattern: Option<&str>) {
 #[cfg(all(test, tests_app_input_d_z))]
 mod tests {
     use super::*;
+    use crate::app::types::TauntClock;
 
     #[test]
     fn the_clock_admits_the_first_taunt_then_one_per_five_seconds() {

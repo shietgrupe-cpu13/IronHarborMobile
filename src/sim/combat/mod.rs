@@ -29,58 +29,74 @@ mod airburst;
 mod ares_warhead_effects;
 mod attack_target;
 pub(crate) mod base_defense_response;
-pub mod burst;
-pub(crate) mod cell_spread;
-pub(crate) mod combat_aoe;
+pub use vera20k_sim_world::sim::combat::burst;
+pub use vera20k_sim_world::sim::combat::parasite_state;
+
+pub(crate) use vera20k_sim_world::sim::combat::combat_state::health_in_threshold;
+pub(crate) use vera20k_sim_world::sim::combat::combat_state::vehicle_like;
+
+#[cfg(all(test, tests_sim_combat_a_c))]
+mod burst_tests;
+pub use vera20k_sim_combat_core::sim::combat::cell_spread;
+pub mod combat_aoe;
 pub(crate) mod combat_targeting;
-pub mod combat_weapon;
-#[cfg(feature = "phobos")]
+pub mod damage_text;
+pub use vera20k_sim_combat_core::sim::combat::combat_weapon;
 pub(crate) mod crit;
-#[cfg(all(test, tests_sim_combat_a_c, feature = "phobos"))]
+#[cfg(all(test, tests_sim_combat_a_c))]
 mod crit_tests;
 pub(crate) mod damage;
-pub(crate) mod destruction_effects;
+mod damage_incoming;
+mod death_plan;
+pub mod destruction_effects;
 pub(crate) mod detonation_anim;
 mod effects;
 pub mod electric_bolt;
 pub mod fire_coord;
-pub mod fire_error;
-pub(crate) mod fire_error_world;
+pub mod phobos_multiweapon;
+pub use vera20k_sim_combat_core::sim::combat::fire_error;
+pub mod fire_error_world;
+mod fire_plan;
 pub mod gattling;
 pub(crate) mod greatest_threat;
 pub mod in_range;
-pub(crate) mod inviso_scatter;
+pub mod module_projectile;
+pub(crate) use vera20k_sim_world::sim::combat::inviso_scatter;
 pub mod laser;
-pub mod line_of_fire;
+pub use vera20k_sim_combat_core::sim::combat::line_of_fire;
+#[cfg(all(test, tests_sim_combat_d_z))]
+mod multi_weapon_tests;
 mod object_health;
+pub(crate) mod parallel_bullets;
+pub mod parallel_fire;
 pub(crate) mod parasite;
-#[cfg(feature = "phobos")]
-mod phobos_airburst;
+pub use parasite::parasite_can_infect;
+pub(crate) mod phobos_airburst;
 mod projectile_delivery;
 pub mod radiation_beam;
 pub(crate) mod railgun;
 mod receiver_call;
 mod receiver_health;
 mod record_kill;
-pub(crate) mod rof;
+pub(crate) use vera20k_sim_world::sim::combat::rof;
 mod shrapnel;
 pub mod smudge_dispatch;
 mod techno_death;
-mod threat_mask;
-pub(crate) use threat_mask::quarry_mask;
-mod threat_posed;
-pub(crate) mod threat_range;
+pub use threat_mask::quarry_mask;
+use vera20k_sim_combat_core::sim::combat::threat_posed;
+pub(crate) use vera20k_sim_combat_core::sim::combat::threat_range;
+use vera20k_sim_world::sim::combat::threat_mask;
 mod unit_damage_response;
-pub mod veterancy;
+pub use vera20k_sim_combat_core::sim::combat::veterancy;
 pub mod world_fire;
-pub(crate) mod world_receiver;
+pub mod world_receiver;
 
-#[cfg(test)] // shared by test groups
-pub(crate) mod receiver_fixture;
+#[cfg(any(test, feature = "test-support"))] // shared by test groups
+pub mod receiver_fixture;
 
 #[cfg(all(test, tests_sim_combat_a_c))]
 mod aegis_launch_tests;
-#[cfg(all(test, tests_sim_combat_a_c, feature = "phobos"))]
+#[cfg(all(test, tests_sim_combat_a_c))]
 mod airstrike_target_tests;
 #[cfg(all(test, tests_sim_combat_a_c))]
 mod ares_armor_tests;
@@ -95,8 +111,6 @@ mod bridge_cluster_tests;
 #[cfg(all(test, tests_sim_combat_a_c))]
 mod bridge_launch_tests;
 #[cfg(all(test, tests_sim_combat_a_c))]
-mod bridge_live_chain_tests;
-#[cfg(all(test, tests_sim_combat_a_c))]
 mod combat_cloak_damage_tests;
 #[cfg(all(test, tests_sim_combat_a_c))]
 mod combat_cloak_fire_tests;
@@ -109,11 +123,19 @@ mod electric_bolt_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod fire_particles_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
+mod fire_plan_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
 mod fireat_launch_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod garrison_oracle_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod homing_shipyard_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
+mod jumpjet_override_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
+mod kratos_warhead_money_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
+mod phobos_turret_recoil_tests;
 // Phobos `ROF.RandomDelay` (`0x006FD0B5`) redraws the full-rearm jitter, so
 // this stock golden only holds without the capability.
 #[cfg(all(test, tests_sim_combat_d_z, not(feature = "phobos")))]
@@ -128,52 +150,65 @@ mod laser_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod mirage_disguise_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
-mod open_topped_fire_tests;
-#[cfg(all(test, tests_sim_combat_d_z))]
 mod prone_damage_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod radiation_beam_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod railgun_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
+mod record_kill_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
 mod screen_shake_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod shrapnel_chain_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
+mod ts_web_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
 mod unit_damage_response_tests;
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod walk_attack_tests;
+#[cfg(all(test, tests_sim_combat_d_z))]
+mod weapon_selection_world_tests;
 
-pub use attack_target::{TarCom, TargetKind};
 pub use attack_target::object_distance_to;
-pub(crate) use attack_target::{resolve_target_coords, target_present};
+pub use attack_target::object_distance_to_point;
+pub use attack_target::{TarCom, TargetKind};
+pub(crate) use attack_target::{
+    resolve_target_coords, resolved_target_coords, target_cell_target_coord, target_present,
+    target_projectile_target,
+};
 pub(crate) use combat_targeting::build_attacker_snapshot;
 pub(crate) use detonation_anim::projectile_impact_cell;
 pub(crate) use effects::DeathEffects;
 pub use effects::{
-    AresUnitLost, CombatLightRequest, ExplosionEffect, ScreenShakeUpdate, SmudgeSpawnRequest,
-    TiberiumReductionRequest, UnderAttackEvent, UnderAttackLine, UnitLostEvent,
+    AresUnitLost, CombatLightRequest, ExplosionEffect, LocalTacticalView, ScreenShakeUpdate,
+    SmudgeSpawnRequest, TiberiumReductionRequest, UnderAttackEvent, UnderAttackLine, UnitLostEvent,
 };
 pub use in_range::can_fire_at_target;
 pub use in_range::{MaplessTarget, can_fire_at_target_in_query, mapless_in_range};
 pub use object_health::{Health, health_category};
-pub(crate) use projectile_delivery::{FiredBullet, admit_fired_bullet, admit_techno_fired_bullet};
-pub(crate) use receiver_call::{
+pub(crate) use projectile_delivery::{FiredBullet, admit_fired_bullet};
+pub(crate) use receiver_call::current_armor_multiplier;
+pub use receiver_call::{
     BaseDefenseResponseCallSite, EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags,
     receiver_divisors,
 };
 pub use receiver_call::{DamageWriteback, TerrainDamageEvent};
-pub(crate) use receiver_health::BerserkState;
-pub(crate) use record_kill::{KillCallback, KillRecord, KillSource};
+pub use record_kill::{KillCallback, KillRecord, KillSource};
 pub use techno_death::FatalLifecycleStage;
 pub(crate) use techno_death::{
     death_announcement_event, death_arm_explodes, death_weapon_detonation, select_death_sound,
 };
 pub(crate) use threat_posed::live_threat_posed;
+pub use threat_range::PhobosTargetType;
 /// The threat mask an acquisition callsite pushes into
 /// `TechnoClass::Greatest_Threat @ 0x006F8DF0`. Re-exported because the mask
 /// is chosen by the mission handlers in `sim/world/`, not inside `combat/`.
 pub use threat_range::ScanMission;
+pub use threat_range::ThreatOrder;
+/// The guard scan range a techno of a type reaches in a given scan mode, for
+/// callers outside the crate that plan round it (the commander's spy watch).
+pub use threat_range::threat_range_leptons;
 pub(crate) use world_fire::estimated_damage_on;
 
 // Shared between combat's children, which reach them through `super::`.
@@ -181,16 +216,19 @@ use attack_target::{attack_world_z_leptons, cell_center_coords, target_coords};
 use projectile_delivery::{
     ProjectileDelivery, bullet_type, classify_projectile_delivery, projectile_arm_delay,
 };
-#[cfg(feature = "phobos")]
-use receiver_call::resolve_receive_damage_with_input;
+#[cfg(test)]
+use receiver_call::apply_building_receive_prelude;
+#[cfg(test)]
+use receiver_call::resolve_receive_damage;
 use receiver_call::{
-    BuildingReceivePrelude, ResolvedReceiveDamage, apply_building_receive_prelude,
-    area_near_center_ic_isolation_armed, near_center_ic_isolation_armed,
-    postmortem_duration_for_event, receiver_anger_delta, resolve_receive_damage,
+    BuildingReceivePrelude, ResolvedReceiveDamage, area_near_center_ic_isolation_armed,
+    postmortem_duration_for_event, receiver_anger_delta,
 };
 use shrapnel::emit_projectile_shrapnel;
-use techno_death::{ConcreteDeathSmudgePlan, throw_debris_for_death};
+use techno_death::ConcreteDeathSmudgePlan;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use vera20k_sim_world::sim::combat::BerserkState;
 #[cfg(any(test, feature = "test-support"))]
 pub use attack_target::{
     install_cell_attack_target_for_test, install_entity_attack_target_for_test,
@@ -204,9 +242,9 @@ pub(crate) use effects::ReceiverStageTrace;
 #[cfg(any(test, feature = "test-support"))]
 use effects::tiberium_reduction_amount;
 #[cfg(any(test, feature = "test-support"))]
-use receiver_call::infantry_prone_raw_damage;
-#[cfg(test)]
-pub(crate) use receiver_fixture::{
+use receiver_call::{infantry_prone_raw_damage, near_center_ic_isolation_armed};
+#[cfg(any(test, feature = "test-support"))]
+pub use receiver_fixture::{
     BaseDefenseResponseTraceEntry, FixtureTrace, commit_area_damage_receivers,
     commit_damage_events, emit_projectile_detonations, handle_entity_deaths, resolve_attacker_fire,
     tick_combat, tick_combat_with_fog, tick_combat_with_fog_and_main_rng,
@@ -217,13 +255,14 @@ use techno_death::fire_death_weapon_payload;
 use std::collections::BTreeSet;
 
 use self::combat_targeting::{AttackerSnapshot, GarrisonSnapshot};
+#[cfg(test)]
 use self::combat_weapon::WeaponSlot;
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::animation_sequence::SequenceSet;
 use crate::rules::object_type::ObjectType;
 use crate::rules::overlay_types::OverlayTypeRegistry;
-use crate::rules::ruleset::{HouseCostFactors, RuleSet};
+use crate::rules::ruleset::RuleSet;
 use crate::rules::warhead_type::WarheadType;
 use crate::rules::weapon_type::WeaponType;
 use crate::sim::bridge_state::BridgeDamageEvent;
@@ -231,7 +270,6 @@ use crate::sim::bridge_state::BridgeDamageEvent;
 use crate::sim::bridge_state::BridgeRuntimeState;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::house_diplomacy::HouseAlliances;
-use crate::sim::house_state::HouseState;
 use crate::sim::house_strategy::update_anger_nodes;
 use crate::sim::infantry;
 use crate::sim::intern::{InternedId, StringInterner};
@@ -269,66 +307,11 @@ use crate::util::native_x87::{NativeF32Bits, NativeF64Bits, X87Chop53};
 use super::game_entity::GameEntity;
 #[cfg(any(test, feature = "test-support"))]
 use super::occupancy::OccupancyGrid;
+pub(crate) use projectile_delivery::ares_inviso_obstacle;
+pub(crate) use projectile_delivery::ares_shrapnel_flak_placement;
+pub(crate) use techno_death::building_death_announcement;
 
-/// One Unit's post-Foot Facing slot output for this tick — the write half of
-/// `UnitClass::Facing_Update @ 0x00736990` plus the `Fire_At_Target @
-/// 0x00736DF0` case-2 hull turn, carried from the combat read window to
-/// `unit_post::apply_unit_facing`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnitFacingUpdate {
-    pub entity_id: u64,
-    /// Turret (`+0x3A0`) destination. `None` means native calls no `Set` on the
-    /// turret this frame — the difference between holding an aim and swinging
-    /// back to the hull.
-    pub turret_destination: Option<u16>,
-    /// Apply the native `TurretSpins` arm after the optional arm-A aim Set.
-    /// The writer samples the barrel's Current and performs this second Set.
-    pub turret_spins: bool,
-    /// Hull (`+0x388`) destination. Set by `Fire_At_Target` case 2 when a
-    /// TURRETLESS vehicle is refused for facing while stationary, and by the
-    /// `Facing_Update` arm-A mid-arc pin.
-    pub hull_destination: Option<u16>,
-    /// True when `turret_destination` is arm B's idle return (`Set` at
-    /// `0x00736BDD`), which native runs AFTER the `+0x6AF` store at
-    /// `0x00736B16`; false for arm A's aim `Set` at `0x00736A89`, which runs
-    /// before it. `apply_unit_facing` commits the latch between the two.
-    pub turret_destination_is_idle_return: bool,
-}
-
-impl UnitFacingUpdate {
-    fn from_facing_update(
-        entity_id: u64,
-        update: crate::sim::movement::turret::FacingUpdate,
-    ) -> Self {
-        Self {
-            entity_id,
-            turret_destination: update.turret_destination,
-            turret_spins: update.turret_spins,
-            hull_destination: update.hull_destination,
-            turret_destination_is_idle_return: update.turret_destination_is_idle_return,
-        }
-    }
-}
-
-/// TechnoClass vt+0x80, whether an object counts as a vehicle, by its class:
-/// a Unit that is not `NonVehicle=` (`0x00746400`, UnitType `+0xE1B`), a
-/// building that is a 1x1 `UndeploysInto=` (`0x00457620` → `0x00465D40`,
-/// [`ObjectType::is_1x1_with_undeploy`]), an aircraft its vt+0x50 calls low
-/// (`0x0041B910`), never an infantryman (`0x004263B0`). `low_flying` is that
-/// vt+0x50 in the caller's own map lookup, asked only for an aircraft.
-pub(crate) fn vehicle_like(
-    class: EntityCategory,
-    non_vehicle: bool,
-    is_1x1_with_undeploy: bool,
-    low_flying: impl FnOnce() -> bool,
-) -> bool {
-    match class {
-        EntityCategory::Unit => !non_vehicle,
-        EntityCategory::Structure => is_1x1_with_undeploy,
-        EntityCategory::Aircraft => low_flying(),
-        EntityCategory::Infantry => false,
-    }
-}
+pub use crate::sim::movement::turret::UnitFacingUpdate;
 
 /// Call-local arguments of Building Update's two native FireAt sites.
 /// This value is delivered immediately; no future-shot queue retains it.
@@ -354,7 +337,7 @@ impl BuildingShot {
 
 /// What the receiver fixture's combat pass (`world_fire::tick_combat`) did:
 /// its observations plus one consuming deferred-consequence packet.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct CombatTickResult {
     /// Test adapter observations of actual inline AnimStore construction.
     pub(crate) fixture_anims: Vec<receiver_fixture::ConstructedAnimObservation>,
@@ -369,7 +352,7 @@ pub struct CombatTickResult {
 /// Never stored on `Simulation`, serialized or hashed. Hosts destructure all
 /// fields so adding an output requires an explicit delivery decision.
 #[derive(Default)]
-pub(crate) struct CombatEmit {
+pub struct CombatEmit {
     /// One receiver-ordered consequence accumulator shared by weapon emission
     /// and fatal damage. Radiation is drained at its earlier ordinary phase.
     pub(crate) effects: DeathEffects,
@@ -377,9 +360,6 @@ pub(crate) struct CombatEmit {
     pub(crate) damage_events: Vec<combat_aoe::AreaDamageReceiver>,
     pub(crate) remove_attack: Vec<u64>,
     pub(crate) fire_events: Vec<SimFireEvent>,
-    /// Unit Facing outputs committed immediately at each live object slot.
-    /// Component fixtures retain them here for observation.
-    pub(crate) unit_facing: Vec<UnitFacingUpdate>,
     /// (parent_id, target) — a `Spawner=yes` weapon reached its fire point.
     /// gamemd's `Fire_At` hands the target to the parent's `SpawnManager` and
     /// returns NULL, so no bullet, damage or rearm follows.
@@ -396,32 +376,115 @@ pub(crate) struct CombatEmit {
 /// have committed, but before the world retires the Bullet object itself.
 pub(crate) struct LogicProjectileCommit {
     pub(crate) effects: DeathEffects,
+    /// Every receiver the detonations' area damage collected, in order.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) damage_events: Vec<combat_aoe::AreaDamageReceiver>,
     pub(crate) under_attack_events: Vec<UnderAttackEvent>,
 }
 
-/// `TechnoExt::IsHealthInThreshold` (`Ext/Techno/Body.cpp:752..759`): the
-/// interval `(above, below]`, `above` inclusive at zero health; a
-/// zero-health, zero-strength object matches unconditionally. A positive
-/// health over a zero strength is the native `inf` and misses every finite
-/// bound.
-#[cfg(feature = "phobos")]
-pub(crate) fn health_in_threshold(health: i32, strength: i32, above: f64, below: f64) -> bool {
-    if health == 0 && strength == 0 {
+/// Phobos `EnumFunctions::CanTargetVeterancy` (`EnumFunctions.cpp:18`): the
+/// target's rank must be in the mask; `All` short-circuits.
+pub(crate) fn affected_veterancy_allows(
+    flags: crate::rules::phobos_airburst::AffectedVeterancy,
+    rank: crate::sim::combat::veterancy::VeterancyRank,
+) -> bool {
+    use crate::rules::phobos_airburst::AffectedVeterancy;
+    if flags == AffectedVeterancy::ALL {
         return true;
     }
-    let ratio = f64::from(health) / f64::from(strength);
-    (if ratio > 0.0 {
-        ratio > above
-    } else {
-        ratio >= above
-    }) && ratio <= below
+    let bit = match rank {
+        crate::sim::combat::veterancy::VeterancyRank::Elite => AffectedVeterancy::ELITE,
+        crate::sim::combat::veterancy::VeterancyRank::Veteran => AffectedVeterancy::VETERAN,
+        crate::sim::combat::veterancy::VeterancyRank::Rookie => AffectedVeterancy::ROOKIE,
+    };
+    flags.contains(bit)
+}
+
+/// `WarheadTypeExt::IsHealthInThreshold` (`Ext/WarheadType/Body.cpp:59-65`):
+/// `HealthCheck` is on only for a non-default `AffectsAbovePercent=`/
+/// `AffectsBelowPercent=` pair, and an unset pair leaves every target in.
+pub(crate) fn warhead_health_in_threshold(
+    warhead: &crate::rules::warhead_type::WarheadType,
+    health: Health,
+    object: &crate::rules::object_type::ObjectType,
+) -> bool {
+    !warhead.health_check()
+        || health_in_threshold(
+            health.current(),
+            object.strength,
+            warhead.affects_above_percent,
+            warhead.affects_below_percent,
+        )
+}
+
+/// `WarheadTypeExt::IsVeterancyInThreshold` (`Ext/WarheadType/Body.cpp:67-73`).
+pub(crate) fn warhead_veterancy_in_threshold(
+    warhead: &crate::rules::warhead_type::WarheadType,
+    target: &crate::sim::game_entity::GameEntity,
+) -> bool {
+    !warhead.veterancy_check()
+        || affected_veterancy_allows(warhead.affects_veterancy, target.veterancy.rank_kind())
+}
+
+/// `WarheadTypeExt::IsInvokerAllowed` (`Ext/WarheadType/Body.cpp:75-94`): with
+/// `AffectsInvokerOnly=`, a present invoker must be (or, reversed, must not be)
+/// the target; without one the type's `IgnoreInvokerState` or the
+/// `[CombatDamage]` fallback decides.
+pub(crate) fn warhead_invoker_allows(
+    warhead: &crate::rules::warhead_type::WarheadType,
+    target: u64,
+    invoker: Option<u64>,
+    global_ignore_invoker_state: bool,
+) -> bool {
+    if !warhead.affects_invoker_only {
+        return true;
+    }
+    match invoker {
+        Some(invoker) => {
+            let is_target = invoker == target;
+            if warhead.affects_invoker_only_reverse {
+                !is_target
+            } else {
+                is_target
+            }
+        }
+        None => !warhead
+            .affects_invoker_only_ignore_invoker_state
+            .unwrap_or(global_ignore_invoker_state),
+    }
+}
+
+/// `WarheadTypeExt::CanAffectTarget`'s first three gates
+/// (`Ext/WarheadType/Body.cpp:37-51`), in native order.
+pub(crate) fn warhead_triggers_allow(
+    warhead: &crate::rules::warhead_type::WarheadType,
+    target: &crate::sim::game_entity::GameEntity,
+    target_health: Health,
+    object: Option<&crate::rules::object_type::ObjectType>,
+    invoker: Option<u64>,
+    global_ignore_invoker_state: bool,
+) -> bool {
+    if warhead.health_check() {
+        let Some(object) = object else {
+            return false;
+        };
+        if !warhead_health_in_threshold(warhead, target_health, object) {
+            return false;
+        }
+    }
+    warhead_veterancy_in_threshold(warhead, target)
+        && warhead_invoker_allows(
+            warhead,
+            target.stable_id(),
+            invoker,
+            global_ignore_invoker_state,
+        )
 }
 
 /// `EnumFunctions::CanTargetHouse` (`EnumFunctions.cpp:5..16`): `All` always
 /// matches, the owner takes its bucket, a neutral target its Neutral flag, an
 /// ally's, otherwise the enemy's. Presentation's DigitalDisplay visibility
 /// asks it with the viewer as the target.
-#[cfg(feature = "phobos")]
 pub fn can_target_house(
     flags: crate::rules::phobos_shields::AffectedHouse,
     source: InternedId,
@@ -429,6 +492,23 @@ pub fn can_target_house(
     houses: &crate::sim::houses::Houses,
     alliances: &HouseAlliances,
     interner: &StringInterner,
+) -> bool {
+    can_target_house_with_ally(
+        flags,
+        source,
+        target,
+        houses,
+        alliances.is_allied(interner, source, target),
+    )
+}
+
+/// [`can_target_house`] with the source-to-target ally answer already known.
+pub fn can_target_house_with_ally(
+    flags: crate::rules::phobos_shields::AffectedHouse,
+    source: InternedId,
+    target: InternedId,
+    houses: &crate::sim::houses::Houses,
+    is_ally: bool,
 ) -> bool {
     use crate::rules::phobos_shields::AffectedHouse;
     if flags == AffectedHouse::ALL {
@@ -444,9 +524,95 @@ pub fn can_target_house(
     {
         return true;
     }
-    if alliances.is_allied(interner, source, target) {
+    if is_ally {
         flags.contains(AffectedHouse::ALLIES)
     } else {
         flags.contains(AffectedHouse::ENEMIES)
     }
+}
+
+/// Read-only estimate of one stock direct-centre area receiver. No RNG,
+/// event dispatch, HP mutation or simulation clone. Mirrors native
+/// `stock_strike_damage_on_building` (AP022 combat/mod.rs:211): stock
+/// non-Ares only, positive damage, live non-limbo Structure, resolved
+/// warhead, then the shared `ReceiveDamage` receiver. The caller must
+/// establish that the target occupies the actual strike cell and that the
+/// warning is legitimately observed. Extension shields/area hooks are not
+/// certified; returns `None` for unsupported/mod/unknown input.
+pub fn stock_strike_damage_on_building(
+    entities: &crate::sim::entity_store::EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    houses: &crate::sim::houses::Houses,
+    alliances: &HouseAlliances,
+    session: &crate::sim::scenario_session::ScenarioSession,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    rules: &crate::rules::ruleset::RuleSet,
+    target: u64,
+    damage: i32,
+    warhead: &str,
+) -> Option<i32> {
+    if rules.ares() || rules.ares_form() || cfg!(feature = "phobos") || damage <= 0 {
+        return None;
+    }
+    let entity = entities.get(target)?;
+    if entity.category() != crate::map::entities::EntityCategory::Structure
+        || !entities.is_alive(target)
+        || entities.in_limbo(target)
+    {
+        return None;
+    }
+    // Stock-only guarantee: never let hidden Wasm module modifiers or Phobos
+    // AttachEffect armor stages affect this prediction (the receiver would
+    // otherwise fold them into the defence divisors). Unsupported => None.
+    if entity.module_terms().is_some() || entity.phobos_armor_multiplier() != 1.0 {
+        return None;
+    }
+    // Stock strike warheads (e.g. Lightning) may never have been used by a
+    // fired weapon, so their name is not in the live interner yet. Resolve
+    // through a read-only copy that adds the name without changing sim state.
+    let cloned;
+    let interner = if interner.get(warhead).is_some() {
+        interner
+    } else {
+        cloned = interner.clone_with_extra_for_read(warhead);
+        &cloned
+    };
+    let id = interner.get(warhead)?;
+    let event = EntityDamageEvent::area(target, damage, 0, RAD_NO_ATTACKER, None, id);
+    let predicted = receiver_call::resolve_receive_damage(
+        &event,
+        entities,
+        rules,
+        interner,
+        houses,
+        alliances,
+        session.no_damage(),
+        session.tick(),
+        terrain,
+        None,
+    )?;
+    Some(if predicted.outcome.apply_object_damage {
+        predicted.outcome.hp_delta.max(0)
+    } else {
+        0
+    })
+}
+
+/// Preview a single receiver packet without mutating health or firing callbacks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forecast_packet(
+    event: &EntityDamageEvent,
+    entities: &EntityStore,
+    rules: &crate::rules::ruleset::RuleSet,
+    interner: &StringInterner,
+    houses: &crate::sim::houses::Houses,
+    alliances: &HouseAlliances,
+    no_damage: bool,
+    tick: u64,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+) -> Option<i32> {
+    let hit = receiver_call::resolve_receive_damage(
+        event, entities, rules, interner, houses, alliances, no_damage, tick, terrain, None,
+    )?.outcome;
+    hit.apply_object_damage.then_some(hit.hp_delta)
 }

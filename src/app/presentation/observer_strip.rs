@@ -13,9 +13,12 @@
 //! too, with the time counter, in the place of the player it last followed,
 //! who stays listed ([`shows_observer_sidebar`]).
 
-use crate::app::AppState;
+use crate::app::presentation::state::MatchPresentationState;
+pub(crate) use crate::app::match_runtime::tactical_queries::{
+    ObserverHouse, observer_houses, shows_observer_sidebar,
+};
+use crate::app::strings::Strings;
 use crate::assets::csf_file::{CsfArg, format_csf};
-use crate::sim::intern::InternedId;
 use crate::sim::scenario_session::ScenarioGameMode;
 use crate::sim::world::Simulation;
 use crate::ui::sidebar::ObserverEntry;
@@ -96,16 +99,23 @@ pub(crate) fn observer_houses(sim: &Simulation, local: InternedId) -> Option<Vec
 /// only online and VERA keeps no ladder rank, so it is always
 /// `TXT_UNRANKED`.
 pub(crate) fn observer_entries(
-    state: &AppState,
+    presentation: &MatchPresentationState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
     sim: &Simulation,
     houses: &[ObserverHouse],
 ) -> Vec<ObserverEntry> {
-    let Some(rules) = state.rules() else {
+    let Some(rules) = rules else {
         return Vec::new();
     };
-    let computer = state.csf_text("TXT_COMPUTER");
-    let sources = crate::app::presentation::house_ui::HouseUiSources::from_state(state, &computer);
-    let text = |key| state.csf_text(key);
+    let computer = strings.text("TXT_COMPUTER");
+    let sources = crate::app::match_protocol::house_ui::HouseUiSources::new(
+        presentation.house_color_map(),
+        Some(rules),
+        strings.table(),
+        &computer,
+    );
+    let text = |key| strings.text(key);
     let online = sim.session().game_mode() == ScenarioGameMode::Wol;
     houses
         .iter()
@@ -131,7 +141,12 @@ pub(crate) fn observer_entries(
                     .country_index(country_name)
                     .map_or(-1, |index| i32::from(index.0)),
                 name: sources.ui_name(sim, listed.house, country, |country| {
-                    crate::app::presentation::house_ui::country_display_name(state, sim, country)
+                    crate::app::presentation::house_ui::country_display_name(
+                        Some(rules),
+                        strings.table(),
+                        sim,
+                        country,
+                    )
                 }),
                 rgb: if listed.defeated {
                     sources.named_scheme_rgb("Grey").unwrap_or([0xFF; 3])
@@ -147,6 +162,8 @@ pub(crate) fn observer_entries(
 #[cfg(all(test, tests_app_presentation))]
 mod tests {
     use super::*;
+    use crate::app::match_runtime::tactical_queries::OBSERVER_HOUSES;
+    use crate::sim::intern::InternedId;
 
     /// Two humans, an observer, a passive civilian and a computer, in that
     /// House order, with the observer the local player.
@@ -184,5 +201,26 @@ mod tests {
         assert_eq!(observer_houses(&sim, host), None);
         let (sim, observer) = room(ScenarioGameMode::Skirmish);
         assert_eq!(observer_houses(&sim, observer), Some(Vec::new()));
+    }
+
+    #[test]
+    fn replay_lists_the_full_roster_including_computer_players() {
+        let (mut sim, observer) = room(ScenarioGameMode::Skirmish);
+        let extra: Vec<_> = (0..OBSERVER_HOUSES)
+            .map(|index| {
+                let id = sim.intern(&format!("extra-{index}"));
+                sim.houses_mut_for_test()
+                    .register(crate::sim::house_state::HouseState::new(id, 0, None, false, 0, 10));
+                id
+            })
+            .collect();
+        sim.set_replay_observer(true);
+        let listed: Vec<_> = observer_houses(&sim, observer)
+            .unwrap()
+            .iter()
+            .map(|house| house.house)
+            .collect();
+        let initial = ["Host", "Guest", "Computer"].map(|name| sim.interner().get(name).unwrap());
+        assert_eq!(listed, [initial.as_slice(), extra.as_slice()].concat());
     }
 }

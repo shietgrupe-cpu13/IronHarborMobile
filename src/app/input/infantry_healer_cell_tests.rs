@@ -10,6 +10,7 @@ use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::world::Simulation;
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn retail_healing_infantry_ctrl_cell_guards_the_clicked_post() {
     let patch = IniFile::from_str("[E1]\nPrimary=RepairBullet\n");
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map_with_patch(
@@ -79,9 +80,9 @@ fn retail_healing_infantry_ctrl_cell_guards_the_clicked_post() {
         "input queries must not change gameplay or RNG"
     );
     assert!(sim.apply_command("Local", &click.commands[0], Some(&rules)));
-    let actor = sim.entities().get(actor).unwrap();
+    let (actor, actor_hot) = sim.entities().get_with_hot(actor).unwrap();
     assert_eq!(
-        actor.mission.queued(),
+        actor_hot.mission().queued(),
         MissionId::from_known(MissionType::AreaGuard)
     );
     assert_eq!(actor.archive_target(), Some(TargetKind::Cell(5, 6)));
@@ -89,7 +90,7 @@ fn retail_healing_infantry_ctrl_cell_guards_the_clicked_post() {
         actor.navigation.nav_com(),
         Some(TargetKind::Cell(5, 6).into())
     );
-    assert!(actor.attack_target.target().is_none());
+    assert!(sim.entities().attack_target_of(actor.stable_id()).is_none());
 }
 
 #[test]

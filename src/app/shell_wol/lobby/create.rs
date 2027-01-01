@@ -2,8 +2,12 @@
 //! record and its ExInfo, a room's republished limits, and the leave before
 //! a create.
 
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
+use crate::app::maps::Maps;
+use crate::app::match_runtime::session::MatchSession;
+use crate::app::process_assets::ProcessAssets;
 use crate::app::shell_wol::service::WolServiceRequest;
-use crate::app::{App, AppState};
+use crate::app::shell_wol::{WolEffects, WolRuntime, WolShellOwners, WolVisit};
 use crate::ui::wol_lobby::*;
 use crate::util::time::Instant;
 
@@ -14,19 +18,69 @@ use super::{
 };
 
 /// Create's slide has run: `UI__BeginDialog(0xC2)` over a hidden `0x113`.
-pub(crate) fn commit_create(state: &mut AppState, observe: bool) {
-    commit_hide(state);
-    if App::open_host_setup(state, observe) && modern_lobby(state) {
-        message_line(state, crate::i18n::tr(HOST_ROOM_LINE));
+pub fn commit_create(
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
+    effects: &mut WolEffects,
+    observe: bool,
+) {
+    commit_hide(owners, rt, effects);
+    let opened = match crate::app::shell_network_setup::open_host_setup(
+        rt.platform,
+        rt.config,
+        rt.shell_art,
+        owners.chrome,
+        owners.skirmish_shell_state,
+        owners.skirmish_aux,
+        owners.multiplayer_shell_runtime,
+        owners.room_prefs,
+        owners.lan,
+        owners.multiplayer_setup,
+        owners.network_setup_protocol,
+        owners.wol.as_ref(),
+        rt.dialogs,
+        rt.shell_layout,
+        rt.maps,
+        rt.session,
+        rt.session_mode,
+        rt.sim_runtime,
+        rt.process_assets,
+        rt.random,
+        observe,
+    ) {
+        Ok(()) => true,
+        Err(dialog) => {
+            if dialog.wol() {
+                super::host_setup_left(owners.wol.as_mut());
+                crate::app::shell_wol::open_lobby(owners, rt, effects, false);
+            }
+            false
+        }
+    };
+    if opened && modern_lobby(owners.wol.as_ref()) {
+        message_line(
+            &mut owners.chat_targets(),
+            rt.dialogs,
+            rt.shell_layout,
+            rt.session,
+            rt.session_mode,
+            rt.renderer,
+            crate::i18n::tr(HOST_ROOM_LINE),
+        );
     }
 }
 
 /// API+0x1C, then `GUI:CreatingChannel` in a box created with flag 1 whose
 /// modal loop waits for the result. The session preparation `0x00789B60`
 /// runs before it (GameMode options, the host node, `[0x8316A4]`) belongs
-/// to the setup owner that creates C2 ([`App::open_host_setup`]).
+/// to the setup owner that creates C2 (`shell_network_setup::open_host_setup`).
 pub(super) fn send_create(
-    state: &mut AppState,
+    mut wol: Option<&mut WolVisit>,
+    wol_account: &crate::app::frontend::online_owners::WolAccountOwner,
+    multiplayer_shell_runtime: &mut crate::app::frontend::skirmish_session::MultiplayerShellRuntime,
+    game_config: Option<&crate::util::config::GameConfig>,
+    dialogs: &mut crate::ui::shell::controller::DialogController,
+    strings: &crate::app::strings::Strings,
     channel: WolChannel,
     key: String,
     observe: bool,
@@ -35,9 +89,17 @@ pub(super) fn send_create(
     // 0x00789F55..0x00789FB4: with registry Options bit 1 clear (VERA reads
     // no registry), the nickname's persona Country and Color become the
     // MultiPlayer picks the host node then takes (0x0069B700/0x0069B720).
-    let nickname = nickname(state);
-    super::persona::take_side_and_color(state, &nickname);
-    if let Some(lobby) = lobby_mut(state) {
+    let nickname = nickname(wol_account);
+    super::persona::take_side_and_color(
+        wol.as_deref(),
+        multiplayer_shell_runtime,
+        game_config,
+        strings,
+        &nickname,
+    );
+    if let Some(lobby) = lobby_mut(wol.as_deref_mut()) {
+        // VERA: a player who makes their own room no longer waits for another.
+        lobby.next_room = None;
         lobby.step = Step::Creating {
             observe,
             channel: channel.clone(),
@@ -45,14 +107,14 @@ pub(super) fn send_create(
         };
     }
     request(
-        state,
+        wol.as_deref_mut(),
         WolServiceRequest::CreateChannel {
             channel,
             key,
             ranked,
         },
     );
-    show_wait(state, "GUI:CreatingChannel");
+    show_wait(wol, dialogs, strings, "GUI:CreatingChannel");
 }
 
 /// `0x00789B60`'s record (`0x10C` bytes): type `0x29`, `"%s's_game"` of the
@@ -98,19 +160,23 @@ pub(super) fn created_channel(
 /// observer and no open observer slot.
 /// RESIDUAL: a setup earlier in the visit leaves its own slots, which
 /// native's Create publishes instead.
-pub(super) fn ex_info(state: &AppState) -> String {
-    let index = state.frontend.multiplayer_shell_runtime.scenario_index();
-    let scenario = state
-        .frontend
-        .scenario_catalog
+pub(super) fn ex_info(
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    maps: &Maps,
+    session: &MatchSession,
+    process_assets: &ProcessAssets,
+) -> String {
+    let index = multiplayer_shell_runtime.scenario_index();
+    let scenario = maps
+        .catalog()
         .records()
         .get(index)
         .map(|record| record.file_name.clone())
         .unwrap_or_default();
-    let (ai_players, observer_taken, observer_open) = slot_ex_info(&state.match_state.session);
+    let (ai_players, observer_taken, observer_open) = slot_ex_info(session);
     ExInfo {
         version: EX_INFO_VERSION,
-        hash: local_ini_hash(state).unwrap_or(0),
+        hash: local_ini_hash(process_assets).unwrap_or(0),
         ai_players,
         observer_taken,
         observer_open,
@@ -185,17 +251,19 @@ pub(super) fn republished_limit(
 /// RESIDUAL: API+0xFC's count (the limit plus the AI rows,
 /// `0x0078F1D9..0x0078F1E5`) has no field in VERA's channel record, so a
 /// native room's list adds its AI to the count but not to the capacity.
-pub(crate) fn republish_channel(state: &mut AppState) -> Option<WolChannel> {
-    let observer = state
-        .frontend
-        .multiplayer_shell_runtime
-        .lan_create_observer();
-    let session = &state.match_state.session;
+pub fn republish_channel(
+    wol: Option<&mut WolVisit>,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    maps: &Maps,
+    session: &MatchSession,
+    process_assets: &ProcessAssets,
+) -> Option<WolChannel> {
+    let observer = multiplayer_shell_runtime.lan_create_observer();
     let max_users = session
         .network_people_capacity()
         .or_else(|| republished_limit(session, observer))?;
-    let ex_info = ex_info(state);
-    let current = lobby_mut(state)?.current.as_mut()?;
+    let ex_info = ex_info(multiplayer_shell_runtime, maps, session, process_assets);
+    let current = lobby_mut(wol)?.current.as_mut()?;
     current.max_users = max_users;
     current.ex_info = ex_info;
     Some(current.clone())
@@ -203,7 +271,8 @@ pub(crate) fn republish_channel(state: &mut AppState) -> Option<WolChannel> {
 
 /// `0x00789B60` after `0xC3` OK.
 pub(super) fn create_confirmed(
-    state: &mut AppState,
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
     password: String,
     name: Option<String>,
     clan: bool,
@@ -211,12 +280,17 @@ pub(super) fn create_confirmed(
     observe: bool,
     ranked: bool,
 ) {
-    let nickname = nickname(state);
-    let (width, _) = options_screen(state);
-    let globals = &mut state.frontend.wol_lobby_globals;
+    let nickname = nickname(owners.wol_account);
+    let (width, _) = options_screen(&rt.renderer.gpu, rt.settings);
+    let globals = &mut *owners.wol_lobby_globals;
     globals.limit_resolution = limit;
     let lobby_number = globals.lobby_number;
-    let ex_info = ex_info(state);
+    let ex_info = ex_info(
+        owners.multiplayer_shell_runtime,
+        rt.maps,
+        rt.session,
+        rt.process_assets,
+    );
     let mut channel = created_channel(&nickname, clan, limit, width, lobby_number, ex_info);
     // VERA's online lobby names the room as its host typed.
     if let Some(name) = name {
@@ -224,17 +298,14 @@ pub(super) fn create_confirmed(
     }
     // The key goes to +0xD7 with spaces made '_'; the popup's observe byte
     // becomes the observer preference [0xAC10C8].
-    let key = password.replace(' ', "_");
-    state
-        .frontend
-        .multiplayer_shell_runtime
-        .set_lan_observer(observe);
-    let Some(lobby) = lobby_mut(state) else {
+    let key = crate::app::shell_wol::live_service::requests::normalize_room_password(&password);
+    owners.multiplayer_shell_runtime.set_lan_observer(observe);
+    let Some(lobby) = lobby_mut(owners.wol.as_mut()) else {
         return;
     };
     lobby.ui.close_popup();
     lobby.ui.set_observer(observe);
-    leave_then_create(state, channel, key, observe, ranked);
+    leave_then_create(owners, rt, channel, key, observe, ranked);
 }
 
 /// `0x00789B60`'s leave and create: API+0x24 runs unconditionally, and
@@ -242,13 +313,14 @@ pub(super) fn create_confirmed(
 /// while still joined.
 /// `ranked` false asks VERA's lobby to keep the room's games unranked.
 pub(super) fn leave_then_create(
-    state: &mut AppState,
+    owners: &mut WolShellOwners<'_>,
+    rt: &mut WolRuntime<'_>,
     channel: WolChannel,
     key: String,
     observe: bool,
     ranked: bool,
 ) {
-    let Some(lobby) = lobby_mut(state) else {
+    let Some(lobby) = lobby_mut(owners.wol.as_mut()) else {
         return;
     };
     let joined = lobby.current.is_some();
@@ -263,30 +335,38 @@ pub(super) fn leave_then_create(
             },
         };
     }
-    request(state, WolServiceRequest::LeaveChannel);
+    request(owners.wol.as_mut(), WolServiceRequest::LeaveChannel);
     if joined {
-        request(state, WolServiceRequest::LeaveChannel);
-        retext_wait(state, "WOL:LeavingChannel");
+        request(owners.wol.as_mut(), WolServiceRequest::LeaveChannel);
+        retext_wait(owners.wol.as_mut(), rt.strings, "WOL:LeavingChannel");
     } else {
-        send_create(state, channel, key, observe, ranked);
+        send_create(
+            owners.wol.as_mut(),
+            owners.wol_account,
+            owners.multiplayer_shell_runtime,
+            rt.config.game_config(),
+            rt.dialogs,
+            rt.strings,
+            channel,
+            key,
+            observe,
+            ranked,
+        );
     }
 }
 
 /// Create ended without C2: the commands back with Join disabled
 /// (`0x0078AC10`'s 0x62B tail), focus on the chat edit. The Buddy List
 /// runner takes its stop path back to `0x116`.
-pub(super) fn create_ended(state: &mut AppState) {
-    if buddy_runner(state) {
-        super::buddy::stopped(state);
+pub(super) fn create_ended(owners: &mut WolShellOwners<'_>, rt: &mut WolRuntime<'_>) {
+    if buddy_runner(owners.wol.as_ref()) {
+        super::buddy::stopped(owners, rt);
         return;
     }
-    if let Some(lobby) = lobby_mut(state) {
+    if let Some(lobby) = lobby_mut(owners.wol.as_mut()) {
         lobby.covered = false;
         lobby.step = Step::Ready;
         lobby.ui.set_commands(true, false, false);
     }
-    state
-        .frontend
-        .shell_controller
-        .reset_to(super::WOL_LOBBY_DIALOG);
+    rt.dialogs.reset_to(super::WOL_LOBBY_DIALOG);
 }

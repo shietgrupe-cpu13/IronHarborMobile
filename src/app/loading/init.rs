@@ -6,7 +6,7 @@
 //! ## Dependency rules
 //! - Part of the app layer — may depend on everything.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -21,16 +21,16 @@ use crate::app::loading::init_helpers::{
     DebugSpawnMarch, build_tile_atlas, cells_by_distance_from, debug_spawn_owner,
     parse_debug_spawn_march_env, parse_debug_spawn_units_env, theater_ext_for,
 };
+use crate::app::loading::part::{InPart, LoadPart};
 use crate::app::match_bootstrap::LoadingStartup;
 use crate::sim::scenario_bootstrap::{
     FreshScenarioPrefix, ScenarioBootstrapRng, StockOfflinePrefixProjection,
     apply_pre_fill_scenario_prefix_launch_session, initialize_skirmish_launch_houses,
 };
+use vera20k_core::sim_ext::SimExtModulesExt;
 
 #[cfg(test)]
-use crate::app::presentation::lighting::rebuild_lighting_grid_from_sim;
-#[cfg(test)]
-use crate::app::presentation::lighting::{build_lighting_grid_from_view, derive_lighting_view};
+use crate::app::presentation::lighting::derive_lighting_view;
 use crate::assets::asset_manager::AssetManager;
 #[cfg(test)]
 use crate::assets::asset_manager::MediaArchiveMode;
@@ -49,7 +49,7 @@ use crate::map::waypoints;
 use crate::render::batch::BatchRenderer;
 use crate::render::bridge_atlas::BridgeAtlas;
 use crate::render::gpu::GpuContext;
-use crate::render::overlay_atlas::OverlayAtlas;
+use crate::render::overlay_atlas::{OverlayAtlas, OverlayRadarColors};
 use crate::render::sidebar_cameo_atlas::SidebarCameoAtlas;
 use crate::render::sidebar_chrome::SidebarChromeSet;
 use crate::render::sprite_atlas::SpriteAtlas;
@@ -57,7 +57,6 @@ use crate::render::tile_atlas::TileAtlas;
 use crate::render::unit_atlas::UnitAtlas;
 #[cfg(test)]
 use crate::rules::art_data::ArtRegistry;
-use crate::rules::effect_asset_catalog::resolved_overlay_shp_ids;
 #[cfg(test)]
 use crate::rules::ini_parser::IniFile;
 use crate::rules::overlay_types::OverlayTypeRegistry;
@@ -105,6 +104,7 @@ mod map_wall_owner_candidate_tests {
     use crate::rules::terrain_rules::LandType;
     use crate::sim::combat::Health;
     use crate::sim::components::BuildingUp;
+    use crate::sim::game_entity::EntityStoreFixtures;
     use crate::sim::game_entity::GameEntity;
     use crate::sim::overlay_grid::{MapWallOwnerCandidate, OverlayGrid};
     use crate::sim::power_system::PowerState;
@@ -159,8 +159,6 @@ mod map_wall_owner_candidate_tests {
             .seldom
             .type_facts
             .set_foundation_for_test(foundation.to_string().into());
-        entity.lifecycle.set_object_alive_for_test(true);
-        entity.lifecycle.set_cell_marked_for_test(true);
         entity
     }
 
@@ -169,8 +167,14 @@ mod map_wall_owner_candidate_tests {
         let terrain = flat_terrain(15, 10);
         let gacnst = building(1, "GACNST", "GDI", 8, 8, "4x4");
         let cabhut = building(2, "CABHUT", "Neutral", 14, 9, "1x1");
-        let gacnst_candidate = map_wall_owner_candidate_from_building(&gacnst, &terrain, true);
-        let cabhut_candidate = map_wall_owner_candidate_from_building(&cabhut, &terrain, true);
+        let mut status = crate::sim::entity_store::HotStatus::default();
+        let lifecycle = status.lifecycle_mut_for_test();
+        lifecycle.set_in_limbo_for_test(false);
+        lifecycle.set_cell_marked_for_test(true);
+        let gacnst_candidate =
+            map_wall_owner_candidate_from_building(&gacnst, status, &terrain, true);
+        let cabhut_candidate =
+            map_wall_owner_candidate_from_building(&cabhut, status, &terrain, true);
 
         assert_eq!(
             (gacnst_candidate.world_x, gacnst_candidate.world_y),
@@ -232,6 +236,7 @@ mod map_wall_owner_candidate_tests {
     /// Native47D278 passes the Cell to Building5F6360, whose foundation
     /// discount tests the target's RTTI. Cell487E60 returns11, not Building6.
     #[test]
+    #[ignore = "slow; CI runs it"]
     fn retail_authored_wall_owner_measures_building_to_cell() {
         use crate::skirmish_launch::{AiDifficulty, LaunchCountry};
 
@@ -269,39 +274,39 @@ mod map_wall_owner_candidate_tests {
             ("GAPOWR", computer, (84, 46)),
             ("SPY", current, (90, 41)),
         ] {
-            let entity = sim
+            let (entity, status) = sim
                 .entities()
-                .iter_sorted()
-                .find_map(|(_, entity)| {
+                .iter_with_status()
+                .find_map(|(_, entity, status)| {
                     (sim.interner().resolve(entity.type_ref()) == name
                         && entity.owner() == owner
                         && (entity.position.rx(), entity.position.ry()) == origin)
-                        .then_some(entity)
+                        .then_some((entity, status))
                 })
                 .unwrap_or_else(|| {
                     let observed: Vec<_> = sim
                         .entities()
-                        .iter_sorted()
-                        .filter(|(_, entity)| {
+                        .iter_with_status()
+                        .filter(|(_, entity, _)| {
                             entity.owner() == current
                                 || sim.interner().resolve(entity.type_ref()) == name
                         })
-                        .map(|(id, entity)| {
+                        .map(|(id, entity, status)| {
                             (
                                 id,
                                 sim.interner().resolve(entity.type_ref()),
-                                sim.interner().resolve(entity.owner()),
+                                sim.house_display_name(entity.owner()),
                                 (entity.position.rx(), entity.position.ry()),
-                                entity.lifecycle.in_limbo(),
+                                status.in_limbo(),
                             )
                         })
                         .collect();
                     panic!("normal authored {name}/{origin:?} admission; observed {observed:?}")
                 });
-            assert!(entity.lifecycle.object_alive());
-            assert!(entity.lifecycle.cell_marked());
-            assert!(!entity.lifecycle.in_limbo());
-            if entity.category() == EntityCategory::Structure {
+            assert!(status.is_object_alive());
+            assert!(status.cell_marked());
+            assert!(!status.in_limbo());
+            if entity.category().is_structure() {
                 for (dx, dy) in entity.seldom.type_facts.foundation().cell_offsets() {
                     let cell = terrain
                         .cell((origin.0 as i16 + dx) as u16, (origin.1 as i16 + dy) as u16)
@@ -413,8 +418,8 @@ mod map_wall_owner_candidate_tests {
             Some(product),
             "foreign-wall refusal keeps the same completed product"
         );
-        let held = scene.sim().entities().get(product).unwrap();
-        assert!(held.lifecycle.object_alive() && held.lifecycle.in_limbo());
+        let held_status = scene.sim().entities().status(product).unwrap();
+        assert!(held_status.is_object_alive() && held_status.in_limbo());
         let wall = scene.sim().overlay_grid().unwrap().cell(90, 44);
         assert_eq!(wall.wall_owner, Some(neutral));
         assert_eq!(
@@ -490,7 +495,7 @@ mod map_wall_owner_candidate_tests {
         let mut id = 100;
         for ry in [24, 64, 104] {
             for rx in [24, 64, 104] {
-                let mut lamp = GameEntity::new_at_frame_zero_for_test(
+                let (lamp, mut lamp_hot) = GameEntity::new_at_frame_zero_for_test(
                     id,
                     rx,
                     ry,
@@ -504,10 +509,15 @@ mod map_wall_owner_candidate_tests {
                     0,
                     false,
                 );
-                lamp.lifecycle.set_object_alive_for_test(true);
-                lamp.lifecycle.set_in_limbo_for_test(false);
-                lamp.lifecycle.set_cell_marked_for_test(true);
-                sim.entities_mut_for_test().insert(lamp);
+                let status = lamp_hot.status_mut_for_test();
+                status
+                    .lifecycle_mut_for_test()
+                    .set_object_alive_for_test(true);
+                status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+                status
+                    .lifecycle_mut_for_test()
+                    .set_cell_marked_for_test(true);
+                sim.entities_mut_for_test().insert_pair((lamp, lamp_hot));
                 sim.light_building_for_test(id, &rules);
                 id += 1;
             }
@@ -578,66 +588,6 @@ mod map_wall_owner_candidate_tests {
         );
     }
 
-    // Exercise the exact owner called by handoff, restore and the frame driver.
-    // Reuse the live-world fixtures below rather than testing forwarded fields.
-    #[test]
-    fn match_lighting_global_refresh_publishes_before_the_next_draw() {
-        use crate::app::presentation::lighting::MatchLighting;
-        let terrain = flat_terrain(128, 128);
-        let mut sim = Simulation::with_seed(0x1a);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_current_ambient_for_test(30);
-        let mut lights = MatchLighting::default();
-        lights.install(
-            CellLightGrid::new(),
-            LightingConfig::default(),
-            2,
-            Some((&terrain, &sim)),
-            None,
-        );
-        let tint_a = lights.grid().terrain_tile_tint_at((1, 1));
-        lights.refresh(&terrain, &sim, 2);
-        assert_eq!(lights.grid().terrain_tile_tint_at((1, 1)), tint_a);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_current_ambient_for_test(60);
-        let grid_b =
-            rebuild_lighting_grid_from_sim(&terrain, &LightingConfig::default(), Some(&sim), 2);
-        lights.refresh(&terrain, &sim, 2);
-        for cell in [(1, 1), (127, 127)] {
-            assert_eq!(
-                lights.grid().terrain_tile_tint_at(cell),
-                grid_b.terrain_tile_tint_at(cell)
-            );
-        }
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_current_ambient_for_test(90);
-        let grid_c =
-            rebuild_lighting_grid_from_sim(&terrain, &LightingConfig::default(), Some(&sim), 2);
-        lights.refresh(&terrain, &sim, 2);
-        assert_ne!(tint_a, grid_b.terrain_tile_tint_at((1, 1)));
-        assert_ne!(
-            grid_b.terrain_tile_tint_at((1, 1)),
-            grid_c.terrain_tile_tint_at((1, 1))
-        );
-        for cell in [(1, 1), (127, 127)] {
-            assert_eq!(
-                lights.grid().terrain_tile_tint_at(cell),
-                grid_c.terrain_tile_tint_at(cell)
-            );
-        }
-        // An unchanged view must not replay an obsolete earlier global state.
-        lights.refresh(&terrain, &sim, 2);
-        for cell in [(1, 1), (127, 127)] {
-            assert_eq!(
-                lights.grid().terrain_tile_tint_at(cell),
-                grid_c.terrain_tile_tint_at(cell)
-            );
-        }
-    }
-
     #[test]
     fn match_lighting_restore_discards_outgoing_pending_samples() {
         use crate::app::presentation::lighting::MatchLighting;
@@ -704,59 +654,6 @@ mod map_wall_owner_candidate_tests {
             lights.refresh(&terrain, &sim, 2);
         }
         assert_eq!(lights.grid().terrain_tile_tint_at((1, 1)), restored_tint);
-    }
-
-    #[test]
-    fn match_lighting_installs_selected_detail_and_removes_live_source_area() {
-        use crate::app::presentation::lighting::MatchLighting;
-        let terrain = flat_terrain(32, 32);
-        let rules = lighting_rules();
-        let mut sim = Simulation::with_seed(0x1c);
-        seed_live_lamp(&mut sim, &rules);
-        let mut lights = MatchLighting::default();
-        lights.install(
-            CellLightGrid::new(),
-            LightingConfig::default(),
-            1,
-            Some((&terrain, &sim)),
-            None,
-        );
-        assert_eq!(
-            lights
-                .grid()
-                .cell_light_at((4, 5))
-                .unwrap()
-                .raw_additive_intensity,
-            0
-        );
-        lights.refresh(&terrain, &sim, 2);
-        assert!(
-            lights
-                .grid()
-                .cell_light_at((4, 5))
-                .unwrap()
-                .raw_additive_intensity
-                > 0
-        );
-        let distant = lights.grid().cell_light_at((31, 31)).unwrap().clone();
-        sim.lighting_sources_mut_for_test()
-            .destroy_building_light(41);
-        sim.entities_mut_for_test()
-            .remove(41)
-            .expect("remove live lamp");
-        lights.refresh(&terrain, &sim, 2);
-        let rebuilt =
-            rebuild_lighting_grid_from_sim(&terrain, &LightingConfig::default(), Some(&sim), 2);
-        for (cell, light) in rebuilt.cells() {
-            let actual = lights.grid().cell_light_at(cell).unwrap();
-            assert_eq!(actual.raw_additive_intensity, light.raw_additive_intensity);
-            assert_eq!(actual.raw_rgb, light.raw_rgb);
-            assert_eq!(
-                lights.grid().terrain_tile_tint_at(cell),
-                rebuilt.terrain_tile_tint_at(cell)
-            );
-        }
-        assert_eq!(lights.grid().cell_light_at((31, 31)).unwrap(), &distant);
     }
 
     /// A full cell relight's Ground/Level in each storm and Dominator state
@@ -895,296 +792,6 @@ mod map_wall_owner_candidate_tests {
         );
     }
 
-    #[test]
-    fn match_lighting_fatal_then_global_survives_production_frame_output() {
-        use crate::app::presentation::lighting::MatchLighting;
-        use crate::sim::light_sources::LightingEvent;
-        let rules = lighting_rules();
-        let terrain = flat_terrain(16, 16);
-        let mut sim = Simulation::with_seed(0x1d);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .normal_mut_for_test()
-            .red_percent = 0;
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .normal_mut_for_test()
-            .green_percent = 0;
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .normal_mut_for_test()
-            .blue_percent = 0;
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .normal_mut_for_test()
-            .ground_units = 0;
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .normal_mut_for_test()
-            .level_units = 0;
-        seed_live_lamp(&mut sim, &rules);
-        let mut lights = MatchLighting::default();
-        lights.install(
-            CellLightGrid::new(),
-            LightingConfig::default(),
-            2,
-            Some((&terrain, &sim)),
-            None,
-        );
-        sim.lighting_sources_mut_for_test().discard_pending();
-
-        // The building's fatal callback must publish disable before a later
-        // global operation; the frame transaction must retain both.
-        fatal_lamp_stage(&mut sim, &rules, 41);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_current_ambient_for_test(30);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_target_ambient_for_test(30);
-        sim.publish_global_lighting(crate::sim::light_sources::PaletteUpdate::from_scenario(
-            sim.session().lighting(),
-        ));
-        let mut rt = crate::sim::runtime::SimRuntime::from_simulation(sim);
-        rt.resources_mut().rules = rules;
-        let frame = rt
-            .advance_frame(
-                &[],
-                16,
-                crate::sim::world::TickLane::Ordinary,
-                &mut crate::sim::world::FrameEffects::default(),
-            )
-            .expect("fixture frame must complete");
-        assert!(matches!(frame.lighting_events.as_slice(),
-            [LightingEvent::Building { id: 41, source: Some(source) },
-             LightingEvent::Global { .. }] if !source.active));
-        lights.apply_events(&terrain, &frame.lighting_events);
-        let cell = lights.grid().cell_light_at((4, 5)).unwrap();
-        assert_eq!(cell.raw_rgb, [0; 3]);
-        assert_eq!(cell.additive_intensity, 0);
-        // Near-black full sampling clears common, whereas native484680
-        // retains identity scale and publishes the new ambient (oracle case7).
-        assert_eq!(cell.common_scalar, 300);
-        let final_rebuild = rebuild_lighting_grid_from_sim(
-            &terrain,
-            &LightingConfig::default(),
-            Some(&rt.simulation),
-            2,
-        );
-        assert_eq!(
-            final_rebuild.cell_light_at((4, 5)).unwrap().common_scalar,
-            0
-        );
-        let next = rt
-            .advance_frame(
-                &[],
-                16,
-                crate::sim::world::TickLane::Ordinary,
-                &mut crate::sim::world::FrameEffects::default(),
-            )
-            .expect("fixture frame must complete");
-        assert!(
-            next.lighting_events.is_empty(),
-            "outgoing history is consumed once"
-        );
-
-        // An on/off pair has the same final owner state but MUST resample its
-        // area, replacing the retained-global common with full-sampling zero.
-        rt.simulation
-            .lighting_sources_mut_for_test()
-            .set_building_light_active(41, true);
-        rt.simulation
-            .lighting_sources_mut_for_test()
-            .set_building_light_active(41, false);
-        apply_lighting_events(&mut lights, &terrain, &mut rt.simulation);
-        assert_eq!(
-            lights.grid().cell_light_at((4, 5)).unwrap().common_scalar,
-            0
-        );
-        assert_eq!(
-            lights.grid().cell_light_at((15, 15)).unwrap().common_scalar,
-            300,
-            "a source refresh must not rebuild distant retained cells"
-        );
-    }
-
-    #[test]
-    fn match_lighting_source_global_source_uses_the_new_sampling_ambient() {
-        use crate::app::presentation::lighting::MatchLighting;
-        use crate::sim::light_sources::LightingEvent;
-        let rules = lighting_rules();
-        let terrain = flat_terrain(16, 16);
-        let mut sim = Simulation::with_seed(0x1e);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .normal_mut_for_test()
-            .red_percent = 20;
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .normal_mut_for_test()
-            .green_percent = 20;
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .normal_mut_for_test()
-            .blue_percent = 20;
-        seed_live_lamp(&mut sim, &rules);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_current_ambient_for_test(30);
-        let mut lights = MatchLighting::default();
-        lights.install(
-            CellLightGrid::new(),
-            LightingConfig::default(),
-            2,
-            Some((&terrain, &sim)),
-            None,
-        );
-        sim.lighting_sources_mut_for_test().discard_pending();
-        sim.lighting_sources_mut_for_test()
-            .set_building_light_active(41, false);
-        let radiation = RadDetonation {
-            rx: 15,
-            ry: 15,
-            rad_level: 500,
-            spread: 1,
-            rad_type: None,
-            firing_house: None,
-            invoker: None,
-        };
-        detonate_radiation(&mut sim, radiation.clone(), &rules);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_current_ambient_for_test(250);
-        sim.publish_global_lighting(crate::sim::light_sources::PaletteUpdate::from_scenario(
-            sim.session().lighting(),
-        ));
-        sim.lighting_sources_mut_for_test()
-            .set_building_light_active(41, true);
-        detonate_radiation(&mut sim, radiation, &rules);
-        assert!(matches!(
-            sim.lighting_sources().pending(),
-            [
-                LightingEvent::Building { .. },
-                LightingEvent::Radiation { .. },
-                LightingEvent::Global { .. },
-                LightingEvent::Building { .. },
-                LightingEvent::Radiation { .. }
-            ]
-        ));
-        apply_lighting_events(&mut lights, &terrain, &mut sim);
-        let expected =
-            rebuild_lighting_grid_from_sim(&terrain, &LightingConfig::default(), Some(&sim), 2);
-        let actual = lights.grid().cell_light_at((4, 5)).unwrap();
-        let expected = expected.cell_light_at((4, 5)).unwrap();
-        assert_eq!(actual.raw_rgb, expected.raw_rgb);
-        assert_eq!(actual.scale16, expected.scale16);
-        assert_eq!(actual.raw_rgb, [300, 400, 500]);
-        assert_eq!(actual.scale16, 32768);
-        assert_eq!(actual.common_scalar, expected.common_scalar);
-        assert_eq!(actual.common_scalar, 1000);
-        assert_eq!(actual.raw_top_scalar, expected.raw_top_scalar);
-        assert!(actual.raw_top_scalar > 2000);
-        let mut incorrectly_global_last = actual.clone();
-        incorrectly_global_last.refresh_retained_scalars(
-            derive_lighting_view(&LightingConfig::default(), Some(&sim), 2)
-                .profile
-                .units,
-            0,
-        );
-        assert_eq!(incorrectly_global_last.common_scalar, 1325);
-        assert_ne!(
-            actual.common_scalar, incorrectly_global_last.common_scalar,
-            "this fixture distinguishes full-sample cap-before-scale from retained refresh"
-        );
-    }
-
-    #[test]
-    fn match_lighting_ion_new_source_keeps_normal_profile_and_palette_rows() {
-        use crate::app::presentation::lighting::MatchLighting;
-        use crate::render::palette_light::PaletteLight;
-        use crate::sim::scenario_session::ScenarioLightingProfile;
-        let rules = lighting_rules();
-        let terrain = flat_terrain(16, 16);
-        let mut sim = Simulation::with_seed(0x1f);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_current_ambient_for_test(30);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .ion_mut_for_test()
-            .red_percent = 20;
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .ion_mut_for_test()
-            .green_percent = 90;
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .ion_mut_for_test()
-            .blue_percent = 40;
-        let mut lights = MatchLighting::default();
-        lights.install(
-            CellLightGrid::new(),
-            LightingConfig::default(),
-            2,
-            Some((&terrain, &sim)),
-            None,
-        );
-        let original_key = lights.grid().cell_light_at((4, 5)).unwrap().rgb_key;
-        //555E50 reads the live storm flag when constructing a new Convert;
-        // selecting a scenario profile alone does not create that condition.
-        let owner = sim.intern("LightingFixture");
-        *sim.lightning_storm_mut_for_test() =
-            crate::sim::superweapon::lightning_storm::LightningStorm::raging_for_test(
-                owner,
-                (0, 0),
-            );
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .select(ScenarioLightingProfile::Ion);
-        sim.publish_global_lighting(crate::sim::light_sources::PaletteUpdate::from_scenario(
-            sim.session().lighting(),
-        ));
-        seed_live_lamp(&mut sim, &rules);
-        apply_lighting_events(&mut lights, &terrain, &mut sim);
-        let normal_cell = lights.grid().cell_light_at((4, 5)).unwrap().clone();
-        assert_eq!(
-            normal_cell.raw_rgb,
-            [1100, 1200, 1300],
-            "full source sampling uses normal scenario RGB even during Ion"
-        );
-        assert_ne!(
-            normal_cell.rgb_key, original_key,
-            "new Convert identity is created during Ion"
-        );
-        let rows = if normal_cell.rgb_key.iter().sum::<i32>() < 2000 {
-            27
-        } else {
-            53
-        };
-        assert_eq!(
-            PaletteLight::cell(lights.grid(), (4, 5), false),
-            PaletteLight::new([200, 900, 400], rows, normal_cell.common_scalar, false)
-        );
-        let ion_tint = lights.grid().body_tint_at((4, 5), 0);
-        *sim.lightning_storm_mut_for_test() = Default::default();
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .select(ScenarioLightingProfile::Normal);
-        sim.publish_global_lighting(crate::sim::light_sources::PaletteUpdate::from_scenario(
-            sim.session().lighting(),
-        ));
-        apply_lighting_events(&mut lights, &terrain, &mut sim);
-        let restored = lights.grid().cell_light_at((4, 5)).unwrap();
-        assert_eq!(restored.rgb_key, normal_cell.rgb_key);
-        assert_eq!(restored.profile_id, normal_cell.profile_id);
-        assert_eq!(restored.scale16, normal_cell.scale16);
-        assert_eq!(
-            PaletteLight::cell(lights.grid(), (4, 5), false),
-            PaletteLight::new(normal_cell.rgb_key, rows, restored.common_scalar, false)
-        );
-        assert_ne!(lights.grid().body_tint_at((4, 5), 0), ion_tint);
-    }
-
     fn fatal_lamp_stage(sim: &mut Simulation, rules: &RuleSet, id: u64) {
         sim.apply_fatal_lifecycle_stage(
             rules,
@@ -1232,7 +839,7 @@ mod map_wall_owner_candidate_tests {
     fn seed_live_lamp(sim: &mut Simulation, rules: &RuleSet) -> crate::sim::intern::InternedId {
         let owner = sim.intern("House");
         let type_ref = sim.intern("LAMP");
-        let mut lamp = GameEntity::new_at_frame_zero_for_test(
+        let (lamp, lamp_hot) = GameEntity::new_at_frame_zero_for_test(
             41,
             4,
             5,
@@ -1246,11 +853,20 @@ mod map_wall_owner_candidate_tests {
             0,
             false,
         );
-        lamp.lifecycle.set_object_alive_for_test(true);
-        lamp.lifecycle.set_in_limbo_for_test(false);
-        lamp.lifecycle.set_cell_marked_for_test(false);
-        lamp.install_building_up(BuildingUp::completing_in_ticks(9, 0), 0);
-        sim.entities_mut_for_test().insert(lamp);
+        sim.entities_mut_for_test().insert_pair((lamp, lamp_hot));
+        let status = sim.entities_mut_for_test().status_mut_for_test(41).unwrap();
+        status
+            .lifecycle_mut_for_test()
+            .set_object_alive_for_test(true);
+        status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+        status
+            .lifecycle_mut_for_test()
+            .set_cell_marked_for_test(false);
+        sim.entities_mut_for_test().install_building_up_for_test(
+            41,
+            BuildingUp::completing_in_ticks(9, 0),
+            0,
+        );
         sim.add_entity_occupancy(41);
         sim.light_building_for_test(41, rules);
         owner
@@ -1349,95 +965,6 @@ mod map_wall_owner_candidate_tests {
         assert!(sold.point_lights.is_empty());
         assert_ne!(captured_online, sold);
     }
-
-    #[test]
-    fn gsi_04_20_composed_scenario_lamp_and_radiation_reach_world_tint_consumer() {
-        let rules = lighting_rules();
-        let mut sim = Simulation::with_seed(0x4202);
-        seed_live_lamp(&mut sim, &rules);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_current_ambient_for_test(80);
-        let ion_ambient = sim.session().lighting().ion().ambient_percent;
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_target_ambient_for_test(ion_ambient);
-        sim.session_mut_for_test()
-            .lighting_mut()
-            .set_selected_profile_for_test(
-                crate::sim::scenario_session::ScenarioLightingProfile::Ion,
-            );
-        detonate_radiation(
-            &mut sim,
-            RadDetonation {
-                rx: 4,
-                ry: 5,
-                rad_level: 500,
-                spread: 10,
-                rad_type: None,
-                firing_house: None,
-                invoker: None,
-            },
-            &rules,
-        );
-
-        let terrain = flat_terrain(10, 10);
-        let view = derive_lighting_view(&LightingConfig::default(), Some(&sim), 2);
-        assert_eq!(view.profile.units.ambient_percent, 80);
-        assert_eq!(
-            view.point_lights.len(),
-            2,
-            "lamp and RadSite are both present"
-        );
-
-        let base = lighting::build_cell_light_grid_from_heights_and_units_with_detail(
-            terrain.iter().map(|cell| ((cell.rx, cell.ry), cell.level)),
-            view.profile,
-            view.detail_level,
-        );
-        let composed = build_lighting_grid_from_view(&terrain, &view);
-        let center = composed.cell_light_at((4, 5)).expect("composed cell light");
-        assert_eq!(
-            center.raw_additive_intensity,
-            view.point_lights
-                .iter()
-                .map(|light| light.intensity)
-                .sum::<i32>(),
-            "both centered sources accumulate over the selected scenario profile"
-        );
-        assert_ne!(
-            composed.body_tint_at((4, 5), 0),
-            base.body_tint_at((4, 5), 0),
-            "the world-instance unit tint consumer observes the composed grid"
-        );
-    }
-
-    #[test]
-    fn gsi_04_20_same_cell_radiation_merge_changes_the_light_view() {
-        let rules = lighting_rules();
-        let mut sim = Simulation::with_seed(0x421);
-        let detonation = RadDetonation {
-            rx: 10,
-            ry: 11,
-            rad_level: 500,
-            spread: 10,
-            rad_type: None,
-            firing_house: None,
-            invoker: None,
-        };
-        detonate_radiation(&mut sim, detonation.clone(), &rules);
-        let first = derive_lighting_view(&LightingConfig::default(), Some(&sim), 2);
-        assert_eq!(first.point_lights.len(), 1);
-
-        detonate_radiation(&mut sim, detonation, &rules);
-        let merged = derive_lighting_view(&LightingConfig::default(), Some(&sim), 2);
-        assert_eq!(merged.point_lights.len(), 1);
-        assert_ne!(first, merged);
-        assert_ne!(
-            first.point_lights[0].intensity,
-            merged.point_lights[0].intensity
-        );
-    }
 }
 
 /// Scenario/runtime inputs produced by loading a map (F11): everything the
@@ -1476,14 +1003,20 @@ pub struct ScenarioLoadInputs {
     /// transition, which knows the scaled sidebar width and the live zoom.
     pub camera_anchor_x: f32,
     pub camera_anchor_y: f32,
+    /// The match's client modules (`ui.wasm`) and the map's `[VeraUI]`
+    /// parts, read with the scenario; built once the world is installed
+    /// (`ui_modules::install`).
+    pub(crate) ui_modules: crate::app::ui_modules::UiModuleSources,
 }
 
 /// Presentation assets produced by loading a map (F11): atlases, chrome,
 /// fonts, and derived display tables. Built FROM the constructed scenario;
 /// nothing here feeds back into it.
+#[derive(Default)]
 pub struct PresentationLoadAssets {
     pub tile_atlas: Option<TileAtlas>,
-    /// BUILDNGZ.SHA z-shape every building body writes its depth through.
+    /// BUILDNGZ z-shape (`.SHA`, or `.SHP` in RA2 Mode) every building body
+    /// writes its depth through.
     /// `None` falls back to the neutral z-shape (flat building depth).
     pub building_zshape: Option<crate::render::building_zshape::BuildingZShape>,
     pub unit_atlas: Option<UnitAtlas>,
@@ -1499,25 +1032,23 @@ pub struct PresentationLoadAssets {
     /// The mod's `veraui.ini`, parsed; the match lays the player's own over
     /// it (`presentation::player_layout`).
     pub match_layout_ini: Option<crate::rules::ini_parser::IniFile>,
-    #[cfg(feature = "phobos")]
     pub sw_sidebar_ui: crate::rules::phobos_sw_sidebar::SuperWeaponSidebarUi,
+    /// Phobos `uimd.ini [Sidebar] WeedsCounter.Show`, read from the same file.
+    pub weeds_counter_ui: crate::rules::phobos_weeds_counter::WeedsCounterUi,
     /// Phobos `uimd.ini [Sidebar] CenterPauseMenuBackground`, read from the
     /// same file as the superweapon sidebar settings.
-    #[cfg(feature = "phobos")]
     pub center_pause_menu_background: bool,
-    #[cfg(feature = "phobos")]
     pub sw_sidebar_art: Option<crate::render::sw_sidebar_art::SwSidebarArt>,
     /// This match's Ares `GraphicalText.Image/Palette` overlay art. `None`
     /// keeps the process InitGame art.
-    pub(crate) outcome_banner_side_art:
-        Option<crate::app::presentation::outcome_banner::OutcomeBannerArt>,
+    pub(crate) outcome_banner_side_art: Option<crate::app::outcome_banner_art::OutcomeBannerArt>,
     /// The local country's `[EndGameScreens]` card for the in-game banner.
     pub(crate) end_game_banner: Option<crate::app::presentation::outcome_banner::EndGameBanner>,
     pub(crate) software_cursor: Option<crate::app::presentation::render::SoftwareCursor>,
     /// Overlay ID → type name mapping (from rules.ini [OverlayTypes]).
-    pub overlay_names: BTreeMap<u8, String>,
-    /// Exact SHP frame-header radar RGB for each native-selected overlay frame.
-    pub overlay_radar_colors: HashMap<(u8, u8), [u8; 3]>,
+    pub overlay_names: BTreeMap<crate::rules::overlay_types::OverlayId, String>,
+    /// Resolved radar RGB table for each native-selected overlay type/frame.
+    pub overlay_radar_colors: OverlayRadarColors,
     /// Owner name → house color index mapping (from map [Houses] sections).
     pub house_color_map: HouseColorMap,
     /// Per-cell RGB tint from map [Lighting] section.
@@ -1549,6 +1080,7 @@ pub(crate) struct MapLoadInitial {
     retained_process_mapgen: Option<crate::rng_continuation::MapGenRngContinuation>,
     /// Inactive current-bit defaults from the outgoing Scenario's owners.
     retained_campaign_special_flags: Option<crate::map::basic::SpecialFlagsSection>,
+    pub(super) supplied_tiberium: Option<crate::sim::scenario_session::TiberiumFlags>,
     /// ClearScene retains local values across fresh Scenario reads.
     retained_local_variables: Option<crate::sim::trigger_runtime::RetainedLocalVariables>,
     /// Ordered launch-generation Building constructor effects. Preview traces
@@ -1559,38 +1091,72 @@ pub(crate) struct MapLoadInitial {
     generated_rules: Option<PreparedScenarioRules>,
 }
 
-struct PreparedScenarioRules {
+pub(super) struct PreparedScenarioRules {
     native: crate::rules::process_owner::NativeScenarioRulesLoad,
     team_ai_registry: crate::rules::team_ai_ini::TeamAiIniRegistry,
     rules_at_ai_read: Option<RuleSet>,
+    /// The Wasm extension modules that ran `on_rules` in this load.
+    ext_modules: crate::sim::ext_modules::PreparedExtModules,
 }
 
+/// The rules, AI registry, AI-read rules, fixed Art, receipt, Wasm modules
+/// and merged rules text of one scenario rules load.
+pub(super) type ScenarioRulesParts = (
+    RuleSet,
+    crate::rules::team_ai_ini::TeamAiIniRegistry,
+    Option<RuleSet>,
+    crate::rules::ini_parser::IniFile,
+    crate::rules::process_owner::NativeScenarioRulesReceipt,
+    crate::sim::ext_modules::PreparedExtModules,
+    crate::rules::ini_parser::IniFile,
+);
+
 impl PreparedScenarioRules {
-    fn into_parts(
-        self,
-    ) -> (
-        RuleSet,
-        crate::rules::team_ai_ini::TeamAiIniRegistry,
-        Option<RuleSet>,
-        crate::rules::ini_parser::IniFile,
-        crate::rules::process_owner::NativeScenarioRulesReceipt,
-    ) {
-        let (rules, _, art, receipt) = self.native.into_parts();
+    pub(super) fn into_parts(self) -> ScenarioRulesParts {
+        let (rules, processed_ini, art, receipt) = self.native.into_parts();
         (
             rules,
             self.team_ai_registry,
             self.rules_at_ai_read,
             art,
             receipt,
+            self.ext_modules,
+            processed_ini,
         )
     }
+}
+
+/// The scenario's Wasm extension modules (RFC 0001): the selected mod's
+/// `rules.wasm`, then the map's, under the mod's `[VeraWasm]` policy.
+fn load_scenario_ext_modules(
+    owner: &crate::rules::process_owner::NativeRulesProcessOwner,
+    assets: &AssetManager,
+    map_ini: &crate::rules::ini_parser::IniFile,
+    mod_ai_seats: usize,
+) -> Result<crate::sim::ext_modules::PreparedExtModules> {
+    let mod_modules = crate::sim::ext_modules::PreparedExtModules::read_mod_files(assets)
+        .map_err(anyhow::Error::msg)?;
+    let borrowed: Vec<(Option<String>, &[u8])> = mod_modules
+        .iter()
+        .map(|(name, bytes)| (name.clone(), bytes.as_ref()))
+        .collect();
+    let mut modules = crate::sim::ext_modules::PreparedExtModules::load_many(
+        owner.selected_rules_root(),
+        &borrowed,
+        map_ini,
+        owner.personal_rules().wasm_budget(),
+        mod_ai_seats,
+    )
+    .map_err(|e| anyhow::anyhow!("Wasm extension module: {e}"))?;
+    modules.set_automation_allowed(owner.personal_rules().automation_allowed());
+    Ok(modules)
 }
 
 /// The shared Rules/AI ordering for ordinary Full_Init and its early .SED arm.
 /// Process state remains in `owner`; this value carries immutable projections
 /// and the constructor receipt, never another live registry. VERA: `ai_file`
 /// is the AI INI the load reads (`LoadingStartup::ai_file`).
-fn prepare_scenario_rules(
+pub(super) fn prepare_scenario_rules(
     owner: &mut crate::rules::process_owner::NativeRulesProcessOwner,
     assets: &mut AssetManager,
     prefix: crate::rules::process_owner::NativeScenarioRulesPrefix<'_>,
@@ -1598,28 +1164,50 @@ fn prepare_scenario_rules(
     tmcj4f: Option<&crate::rules::ini_parser::IniFile>,
     rule_policy: RulePolicy,
     ai_file: crate::rules::retail_sources::AiFile,
+    mod_ai_seats: usize,
 ) -> Result<PreparedScenarioRules> {
     if ai_file == crate::rules::retail_sources::AiFile::Original {
         log::info!("Network match AI file: the original game's; it seats no computer");
     }
+    let mut ext_modules = load_scenario_ext_modules(owner, assets, map_ini, mod_ai_seats)?;
+    // VERA: a dropship loadout brings the engine's own dropship along.
+    // The scenario root carries the Options switches, the Dropships box too.
+    let with_dropship = crate::map::default_dropship::added_to(
+        map_ini,
+        std::iter::once(&*owner.scenario_root()).chain(prefix.named_rules()),
+    );
+    let map_ini = with_dropship.as_ref().unwrap_or(map_ini);
     let (native, team_ai_registry, rules_at_ai_read) = if let Some(tmcj4f) = tmcj4f {
-        let (loaded, (ai, rules_at_read)) = owner
-            .load_scenario_with_post_map(prefix, map_ini, tmcj4f, |rules_at_read| {
-                (
-                    crate::rules::team_ai_ini::TeamAiIniRegistry::load_for_match(
-                        assets,
-                        map_ini,
-                        rule_policy,
-                        ai_file,
-                    ),
-                    rules_at_read,
-                )
-            })
+        let after_map = |rules_at_read| {
+            (
+                crate::rules::team_ai_ini::TeamAiIniRegistry::load_for_match(
+                    assets,
+                    map_ini,
+                    rule_policy,
+                    ai_file,
+                ),
+                rules_at_read,
+            )
+        };
+        let (loaded, after_map_result) = owner
+            .load_scenario_with_ext_rules(
+                prefix,
+                map_ini,
+                Some((tmcj4f, after_map)),
+                &mut ext_modules,
+            )
             .map_err(|error| anyhow::anyhow!("failed native scenario rules rebuild: {error}"))?;
+        let (ai, rules_at_read) =
+            after_map_result.expect("TMCJ4F Rules stack includes the map boundary");
         (loaded, ai.map_err(anyhow::Error::msg)?, Some(rules_at_read))
     } else {
-        let loaded = owner
-            .load_scenario(prefix, map_ini)
+        let (loaded, _) = owner
+            .load_scenario_with_ext_rules(
+                prefix,
+                map_ini,
+                None::<(&crate::rules::ini_parser::IniFile, fn(RuleSet))>,
+                &mut ext_modules,
+            )
             .map_err(|error| anyhow::anyhow!("failed native scenario rules rebuild: {error}"))?;
         let ai = crate::rules::team_ai_ini::TeamAiIniRegistry::load_for_match(
             assets,
@@ -1634,6 +1222,7 @@ fn prepare_scenario_rules(
         native,
         team_ai_registry,
         rules_at_ai_read,
+        ext_modules,
     })
 }
 
@@ -1646,35 +1235,24 @@ impl MapLoadInitial {
     /// the one process owner for this inactive attempt. Authored loading does
     /// not reset or advance MapGen before installation (ReadScenario684620 ->
     /// Full_Init/Fill); failures can discard this snapshot without losing it.
-    /// The same inactive transfer retains current SpecialFlags and offline local
-    /// values. ClearScene6851F0 clears globals, but ReadLocal689B20 retains
-    /// unassigned locals. VERA starts fresh LAN/WOL worlds from map assignments
-    /// only: peers cannot share prior-match locals. Replays and rejoins run in
-    /// a newly started process and never had any; a watch loads in the running
-    /// game and starts fresh too.
-    ///
-    /// RESIDUAL (VERA network adaptation): a LAN/WOL co-op campaign's next
-    /// mission and a retried mission are such starts too, so they drop the
-    /// previous mission's unassigned locals, which gamemd's ReadLocal689B20
-    /// keeps. Trigger: a co-op stage whose triggers test a local its map does
-    /// not assign; effect: that local reads cleared instead of carried.
-    /// Frequency over the retail co-op maps is not counted.
+    /// Offline campaigns keep omitted SpecialFlags (Read_SpecialFlags 0x006B8CA0)
+    /// and unassigned locals (ReadLocal 0x00689B20) from their resident world.
+    /// Fresh LAN/WOL campaigns use the map and the shared scenario defaults.
+    /// Each peer may have played a different match before entering the room.
+    /// Continuing LAN peers and their replays receive the prior mission's
+    /// locals from the launch, independently of any resident world.
+    /// Replays supply the ore flags recorded at frame zero.
     pub(super) fn retain_process_state(
         &mut self,
         retention: &mut crate::app::shell_random_map::RandomMapGenerationRetention,
         mut resident: Option<&mut crate::sim::world::Simulation>,
         topology: crate::sim::scenario_session::ExecutionTopology,
     ) {
-        self.retained_campaign_special_flags = resident
-            .as_deref()
-            .map(crate::sim::world::Simulation::retained_campaign_special_flags);
-        self.retained_local_variables = if topology.is_lockstep() {
-            None
-        } else {
-            resident
-                .as_deref()
-                .map(crate::sim::world::Simulation::retain_local_variables_for_fresh_load)
-        };
+        let offline_history = resident.as_deref().filter(|_| !topology.is_lockstep());
+        self.retained_campaign_special_flags =
+            offline_history.map(crate::sim::world::Simulation::retained_campaign_special_flags);
+        self.retained_local_variables = offline_history
+            .map(crate::sim::world::Simulation::retain_local_variables_for_fresh_load);
         if let Some(generated) = self.mapgen_rng_continuation.take() {
             retention.publish_mapgen_continuation(resident.as_deref_mut(), generated);
             self.mapgen_rng_continuation =
@@ -1710,76 +1288,6 @@ impl MapLoadInitial {
         Ok(self)
     }
 
-    /// `-ra2` translation of the retail Allied mission ALL02S ("Hail to the
-    /// Chief"): its Chapel trigger uses an RA2 event kind whose stock YR
-    /// descendant the engine evaluates differently.
-    ///
-    /// `Chapel Destroyed` uses event 57, "the trigger's House owns no
-    /// BuildingTypes[186]". An engineer capture moves the only Chapel out of
-    /// NeutralA's registration and zeroes that House-scoped count, which the
-    /// trigger cannot distinguish from the Chapel being destroyed. The YR
-    /// campaign master rewrites that trigger to event 61, "no TechnoType
-    /// named CACOLO01 exists anywhere" — still true when the Chapel is
-    /// destroyed, false while the captured building lives on.
-    ///
-    /// Tanya's `1,11,0,3` is deliberately left alone: event 11 is "the
-    /// trigger's House is destroyed", and Germans owns only TANY on this
-    /// map, so the stock event is already correct. Limboed passengers keep
-    /// their tracking count, so entering a transport does not fake her death.
-    ///
-    /// This is map data, applied after every other map source has been merged
-    /// and before anything reads the map's rules or triggers. It never runs in
-    /// YR mode, on another map, or on a network map.
-    pub(crate) fn with_ra2_campaign_fixups(mut self, map_file: &str) -> Result<Self> {
-        use crate::rules::ini_parser::{IniFile, IniSection};
-
-        if !crate::util::ra2_launch::enabled() {
-            return Ok(self);
-        }
-        let base_name = map_file.rsplit(['/', '\\']).next().unwrap_or(map_file);
-        if !base_name.eq_ignore_ascii_case("ALL02S.MAP") {
-            return Ok(self);
-        }
-        // Each entry as `map::events::parse_events` reads it, through the
-        // 512-byte buffer of TriggerType Read7274A6.
-        let edits: Vec<String> = self
-            .map_data
-            .ini
-            .section("Events")
-            .into_iter()
-            .flat_map(|section| {
-                section
-                    .keys()
-                    .map(move |key| (key, section.read_string(key, "", 512)))
-            })
-            .filter_map(|(key, value)| {
-                let translated = if value.eq_ignore_ascii_case("1,57,0,186") {
-                    Some("1,61,2,0,CACOLO01")
-                } else {
-                    None
-                };
-                translated.map(|value| format!("{key}={value}"))
-            })
-            .collect();
-        if edits.is_empty() {
-            return Ok(self);
-        }
-        let mut patch_events = IniSection::new("Events".to_owned());
-        for edit in &edits {
-            let (key, value) = edit.split_once('=').expect("built as key=value");
-            patch_events.set(key, value);
-        }
-        let patch = IniFile::from_sections([patch_events]);
-        let mut ini = std::mem::replace(&mut self.map_data.ini, IniFile::empty());
-        ini.merge(&patch);
-        self.map_data = crate::map::map_file::MapFile::from_ini(ini)?;
-        log::info!(
-            "-ra2 ALL02S campaign translation applied: {}",
-            edits.join(", ")
-        );
-        Ok(self)
-    }
-
     /// Physical cached .SED names must not become shared Scenario identity.
     /// ReadScenario684620 regenerates from the supplied path, while the
     /// accepted network record remains the common logical seed name.
@@ -1806,6 +1314,7 @@ impl MapLoadInitial {
             mapgen_rng_continuation: None,
             retained_process_mapgen: None,
             retained_campaign_special_flags: None,
+            supplied_tiberium: None,
             retained_local_variables: None,
             generated_construction_trace: None,
             generated_rules: None,
@@ -1887,15 +1396,21 @@ mod match_theater_tests {
         };
         // A cell without a tile names none.
         let original_tiles = [0, theater::NO_TILE, i32::from(u16::MAX)];
-        let original = load_match_theater(&mut assets, &map_naming(&original_tiles), true).unwrap();
+        let original = load_match_theater(&mut assets, &map_naming(&original_tiles), true)
+            .unwrap()
+            .unwrap();
         assert!(assets.names_pinned());
         assert!(!original.lookup.is_morphable(0));
 
-        let skirmish = load_match_theater(&mut assets, &map_naming(&[0]), false).unwrap();
+        let skirmish = load_match_theater(&mut assets, &map_naming(&[0]), false)
+            .unwrap()
+            .unwrap();
         assert!(!assets.names_pinned());
         assert!(skirmish.lookup.is_morphable(0));
 
-        let folder = load_match_theater(&mut assets, &map_naming(&[0, 1]), true).unwrap();
+        let folder = load_match_theater(&mut assets, &map_naming(&[0, 1]), true)
+            .unwrap()
+            .unwrap();
         assert!(!assets.names_pinned());
         assert!(folder.lookup.is_morphable(0));
     }
@@ -1987,6 +1502,46 @@ mod fresh_transport_tests {
         assert!(!after_history.trigger_runtime().local_variable_is_set(7));
         assert!(!after_history.trigger_runtime().local_variable_is_set(8));
         assert!(after_history.trigger_runtime().local_variable_is_set(9));
+    }
+
+    #[test]
+    fn fresh_campaign_ore_flags_use_local_history_only_in_offline_play() {
+        use crate::sim::scenario_session::{ExecutionTopology, ScenarioDescriptor};
+
+        let launch_flags = |topology, prior_growth, map_growth| {
+            let mut resident = Simulation::from_descriptor(&ScenarioDescriptor {
+                tiberium_grows_flag: prior_growth,
+                tiberium_spreads_flag: true,
+                ..Default::default()
+            });
+            let mut map = map_with_locals("");
+            map.special_flags.tiberium_grows = map_growth;
+            let mut load = MapLoadInitial::from_test_map_source(
+                map,
+                LoadedMapSource::Loose {
+                    cache_lease: Default::default(),
+                    path: PathBuf::from("CAMPAIGN.MAP"),
+                    payload_len: 1,
+                    source_sha256: crate::util::sha256::sha256_hex(b"campaign flags"),
+                },
+            );
+            load.retain_process_state(&mut Default::default(), Some(&mut resident), topology);
+            load.map_data
+                .special_flags
+                .resolve_campaign_defaults(load.retained_campaign_special_flags.as_ref());
+            load.map_data.special_flags.tiberium_grows
+        };
+        let lockstep = ExecutionTopology::LockstepNetwork;
+        assert_eq!(
+            launch_flags(lockstep, true, None),
+            launch_flags(lockstep, false, None)
+        );
+        assert_eq!(launch_flags(lockstep, true, None), Some(false));
+        assert_eq!(launch_flags(lockstep, false, Some(true)), Some(true));
+        assert_eq!(
+            launch_flags(ExecutionTopology::LocalOffline, true, None),
+            Some(true)
+        );
     }
 
     #[test]
@@ -2143,7 +1698,7 @@ pub(crate) struct RandomMapProjection {
     pub(crate) header: (String, String, i32, u32, u32, u32, u32, u32, u32),
     cells: Vec<(u16, u16, i32, u8, u8)>,
     entities: Vec<RandomMapEntityProjection>,
-    overlays: Vec<(u16, u16, u8, u8, u8)>,
+    overlays: Vec<(u16, u16, crate::rules::overlay_types::OverlayId, u8, u8)>,
     smudges: Vec<(String, u16, u16)>,
     terrain_objects: Vec<(String, u16, u16)>,
     waypoints: Vec<(u32, u16, u16)>,
@@ -2160,10 +1715,10 @@ pub(crate) struct RandomMapStartupCrateProjection {
     pub(crate) wood_name: Option<String>,
     pub(crate) common_name: Option<String>,
     pub(crate) water_name: Option<String>,
-    pub(crate) wood_id: Option<u8>,
-    pub(crate) common_id: Option<u8>,
-    pub(crate) water_id: Option<u8>,
-    pub(crate) presented: Vec<(u16, u16, u8, u8)>,
+    pub(crate) wood_id: Option<crate::rules::overlay_types::OverlayId>,
+    pub(crate) common_id: Option<crate::rules::overlay_types::OverlayId>,
+    pub(crate) water_id: Option<crate::rules::overlay_types::OverlayId>,
+    pub(crate) presented: Vec<(u16, u16, crate::rules::overlay_types::OverlayId, u8)>,
     pub(crate) body_frame: u8,
 }
 
@@ -2172,7 +1727,7 @@ pub(crate) struct RandomMapStartupCrateProjection {
 type StartupCrateSlot = (
     usize,
     crate::sim::crates::CrateSlot,
-    Option<(u8, u8)>,
+    Option<(crate::rules::overlay_types::OverlayId, u8)>,
     Option<u8>,
 );
 
@@ -2215,6 +1770,7 @@ impl MapLoadInitial {
             mapgen_rng_continuation,
             retained_process_mapgen: _,
             retained_campaign_special_flags: _,
+            supplied_tiberium,
             retained_local_variables: _,
             generated_construction_trace,
             generated_rules,
@@ -2320,7 +1876,13 @@ impl MapLoadInitial {
         // constructor replay on that owner, the GPU-free population funnel,
         // standard Battle launch application, and the shared Post_Map_Init
         // finalizer.
-        let theater_result = theater::load_theater(asset_manager, &map_data.header.theater);
+        let theater_result = theater::load_scenario_theater(
+            asset_manager,
+            &map_data.header.theater,
+            &map_data.ini,
+            false,
+        )
+        .expect("generated fixture theater");
         let (mut rules, _, art_ini, native_rules_receipt) = generated_rules
             .expect("generated-map receipt includes its early Full_Init Rules")
             .native
@@ -2350,10 +1912,6 @@ impl MapLoadInitial {
                 .unwrap_or_default(),
             theater: map_data.header.theater.clone(),
             rule_policy,
-            no_damage: false,
-            // Same nonzero-mode replacement as the match load: the launch
-            // session's Harvester Truce byte, not the map's key.
-            harvester_immune: match_launch_descriptor.session().options.harvester_truce,
             free_radar: map_data.basic.free_radar.unwrap_or(false),
             ignore_global_ai_triggers: map_data.basic.ignore_global_ai_triggers.unwrap_or(false),
             timer_inherit: map_data.basic.timer_inherit.unwrap_or(false),
@@ -2363,10 +1921,6 @@ impl MapLoadInitial {
             truck_crate: map_data.basic.truck_crate.unwrap_or(false),
             ice_growth_enabled: map_data.basic.ice_growth_enabled,
             vein_growth_enabled: map_data.basic.vein_growth_enabled,
-            // Skirmish start forces `TiberiumGrows|TiberiumSpreads` (`OR 0xC0`
-            // at `0x005E74CD`), copied into the scenario at `0x00687C23`.
-            tiberium_grows_flag: rule_policy.uses_room_options(),
-            tiberium_spreads_flag: rule_policy.uses_room_options(),
             // Native Resize constructs a square cell-array extent of SizeW+SizeH.
             map_width: scenario_cell_extent,
             map_height: scenario_cell_extent,
@@ -2378,7 +1932,14 @@ impl MapLoadInitial {
             lighting: crate::sim::scenario_session::ScenarioLightingState::from_map(
                 &lighting_profiles,
             ),
-        };
+            ..Default::default()
+        }
+        .with_authored_special_flags(
+            &map_data.special_flags,
+            match_launch_descriptor.session().options.harvester_truce,
+            crate::sim::scenario_session::ScenarioGameMode::Skirmish,
+            supplied_tiberium,
+        );
         let (mut simulation, scenario_prefix_projection) = bootstrap_rng
             .into_stock_offline_staged_simulation(&scenario_descriptor, bound_scenario_prefix)
             .expect("matching stock-offline Scenario prefix");
@@ -2539,7 +2100,7 @@ impl MapLoadInitial {
             &map_data,
             &house_roster,
             &rules,
-            &resolved_terrain,
+            Some(&resolved_terrain),
             &match_launch_descriptor,
             &scenario_prefix_projection,
         );
@@ -2634,12 +2195,12 @@ pub(crate) fn load_csf(
         "Loaded CSF string table: {}; supplements={supplements:?}",
         crate::assets::csf_file::CsfFile::active_csf_name()
     );
+    // The mods' `strings.ini` files, read as game files, so the game
+    // folder's and the selected mod's answer.
+    crate::i18n::load_mod_strings(|name| asset_manager.get(name));
     crate::i18n::apply(&mut csf);
     Ok(csf)
 }
-
-// Scenario-menu metadata is map-owned (F06); re-exported for app callers.
-pub use crate::map::scenario_menu::MapMenuEntry;
 
 /// InitMap5997AB..59985E writes these sections before its accepted Full_Init
 /// at599A56. Keep the current first Country identity, including bytes that a
@@ -2698,9 +2259,11 @@ pub(crate) fn load_map_initial_with_assets(
     if full_init_entry_mode.is_network() {
         native_rules
             .as_deref_mut()
-            .ok_or_else(|| anyhow::anyhow!("network loading requires the Rules owner"))?
+            .ok_or_else(|| anyhow::anyhow!("network loading requires the Rules owner"))
+            .in_part(LoadPart::Rules)?
             .reset_for_network_match()
-            .map_err(|error| anyhow::anyhow!("reset network Rules: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("reset network Rules: {error}"))
+            .in_part(LoadPart::Rules)?;
     }
     // Check RA2_QUICKPLAY env var: if it names a .map/.mpr file, load that directly.
     // UI-selected map name/path (requested_map) takes precedence.
@@ -2767,7 +2330,8 @@ pub(crate) fn load_map_initial_with_assets(
             theater_name,
             full_init_entry_mode.is_network(),
         )
-        .ok_or_else(|| anyhow::anyhow!("random map: theater {theater_name} unavailable"))?;
+        .ok_or_else(|| anyhow::anyhow!("random map: theater {theater_name} unavailable"))
+        .in_part(LoadPart::Assets)?;
 
         // Generate598A74 -> InitMap599A56 completes Full_Init before terrain
         // generation. Offline loads transfer outgoing writes; network loads
@@ -2803,7 +2367,11 @@ pub(crate) fn load_map_initial_with_assets(
             tmcj4f.as_ref(),
             full_init_entry_mode.stock_rule_policy(None),
             ai_file,
-        )?;
+            // RESIDUAL: a random map's load has no launch session here, so
+            // its "mod AI" seats get no extra module memory.
+            0,
+        )
+        .in_part(LoadPart::Rules)?;
         let terrain_rules = &generated_rules.native.rules().terrain_rules;
         let resolved = crate::map::rmg::build::ResolvedTheaterInputs::from_theater(
             &theater,
@@ -2819,10 +2387,17 @@ pub(crate) fn load_map_initial_with_assets(
 
         // Tile-block layouts (sub-cell height/terrain grids) from the theater's
         // real TMP data — the shore tiler and zone classifier read these.
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         let blocks =
             crate::map::rmg::theater_blocks::TheaterTileBlocks::build(&theater.lookup, |name| {
                 asset_manager.get_ref(name)
             });
+        // The browser build's: each TMP read for its block alone, not kept.
+        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+        let blocks = crate::map::rmg::theater_blocks::TheaterTileBlocks::build_shared(
+            &theater.lookup,
+            |name| asset_manager.get_shared(name),
+        );
         if let Some(missing) =
             blocks.missing_cliff_tile(&theater.lookup, resolved.ids.cliffs.cliff_set)
         {
@@ -2917,6 +2492,7 @@ pub(crate) fn load_map_initial_with_assets(
             mapgen_rng_continuation: Some(mapgen_rng_continuation),
             retained_process_mapgen: None,
             retained_campaign_special_flags: None,
+            supplied_tiberium: None,
             retained_local_variables: None,
             generated_construction_trace: Some(generated_construction_trace),
             generated_rules: Some(generated_rules),
@@ -2982,6 +2558,7 @@ pub(crate) fn load_map_initial_with_assets(
         mapgen_rng_continuation: None,
         retained_process_mapgen: None,
         retained_campaign_special_flags: None,
+        supplied_tiberium: None,
         retained_local_variables: None,
         generated_construction_trace: None,
         generated_rules: None,
@@ -3157,6 +2734,8 @@ pub(crate) fn load_map_from_initial(
     );
     loop {
         if let Some(result) = job.step(FreshMapLoadServices {
+            world_only_preview: false,
+            purpose: crate::sim::runtime::ScenarioPurpose::Play,
             gpu,
             batch,
             asset_manager,
@@ -3183,25 +2762,41 @@ pub(crate) fn load_map_from_initial(
 /// the game folder's terrain, as a selected mod's game and every other load
 /// do; its start then agrees on those files
 /// (`ProcessAssets::match_terrain_digest`).
-fn load_match_theater(
+pub(super) fn load_match_theater(
     asset_manager: &mut crate::assets::asset_manager::AssetManager,
     map: &crate::map::map_file::MapFile,
     network: bool,
-) -> Option<theater::TheaterData> {
-    let loaded = theater::load_theater_for_play(asset_manager, &map.header.theater, network)?;
-    if !asset_manager.names_pinned() {
-        return Some(loaded);
+) -> Result<Option<theater::TheaterData>> {
+    let Some(loaded) =
+        theater::load_scenario_theater(asset_manager, &map.header.theater, &map.ini, network)?
+    else {
+        return Ok(None);
+    };
+    if loaded.uses_bundled_ice() || !asset_manager.names_pinned() {
+        return Ok(Some(loaded));
     }
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     if crate::map::resolved_terrain::map_tiles_exist(map, &loaded.lookup, |name| {
         asset_manager.get_ref(name).is_some()
     }) {
         log::info!("Network match terrain: the original game's files");
-        return Some(loaded);
+        return Ok(Some(loaded));
+    }
+    // The browser build reads each tile for this yes or no alone: a borrowed
+    // lookup would have its archive keep every TMP the map names in wasm
+    // memory, which never shrinks, and the tile atlas reads them again
+    // through shares of its own.
+    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+    if crate::map::resolved_terrain::map_tiles_exist(map, &loaded.lookup, |name| {
+        asset_manager.get_shared(name).is_some()
+    }) {
+        log::info!("Network match terrain: the original game's files");
+        return Ok(Some(loaded));
     }
     log::info!(
         "Network match terrain: the game folder's files; the map names a tile the original game lacks"
     );
-    theater::load_theater(asset_manager, &map.header.theater)
+    Ok(theater::load_theater(asset_manager, &map.header.theater))
 }
 
 fn load_map_first_step(
@@ -3218,6 +2813,7 @@ fn load_map_first_step(
         mapgen_rng_continuation,
         retained_process_mapgen,
         retained_campaign_special_flags,
+        supplied_tiberium,
         retained_local_variables,
         generated_construction_trace,
         generated_rules,
@@ -3291,6 +2887,7 @@ fn load_map_first_step(
     let map_hash = match &map_source {
         LoadedMapSource::Loose { .. }
         | LoadedMapSource::Mix { .. }
+        | LoadedMapSource::Bundled { .. }
         | LoadedMapSource::Generated { .. } => Some(map_data.ini.content_hash()),
         LoadedMapSource::LegacyFallback { .. } => None,
     };
@@ -3300,7 +2897,7 @@ fn load_map_first_step(
         services.asset_manager,
         &map_data,
         startup.session_mode().is_network(),
-    );
+    )?;
     if theater_cache_mismatch {
         services.progress.milestone(12)?;
         // Native advances while rebuilding each color scheme. Rust's theater
@@ -3398,6 +2995,7 @@ fn load_map_first_step(
                     tmcj4f_ini.as_ref(),
                     rule_policy,
                     ai_file,
+                    skirmish_launch_session.map_or(0, |launch| launch.mod_ai_slots.len()),
                 )?
             };
             let (
@@ -3406,6 +3004,8 @@ fn load_map_first_step(
                 team_ai_rules_at_read,
                 fixed_art_ini,
                 native_rules_receipt,
+                ext_modules,
+                processed_rules_ini,
             ) = prepared_rules.into_parts();
             Ok(FreshMapLoadStep::Continue(FreshMapLoadContinuation::new(
                 "art-metadata",
@@ -3449,9 +3049,10 @@ fn load_map_first_step(
                             // Parse Scenario-owned lighting before Fill so the one authoritative
                             // Simulation can be constructed and receive the prefix cursors first.
                             // Presentation milestones remain at their native-shaped point below.
-                            let lighting_config = lighting::parse_lighting(&map_data.ini);
-                            let lighting_profiles =
-                                lighting::parse_lighting_profiles(&map_data.ini);
+                            let lighting::ParsedMapLighting {
+                                config: lighting_config,
+                                profiles: lighting_profiles,
+                            } = lighting::parse_map_lighting(&map_data.ini);
                             let native_start_bounds =
                                 crate::sim::scenario_bootstrap::NativeStartBounds::from_map_header(
                                     &map_data.header,
@@ -3576,6 +3177,8 @@ fn load_map_first_step(
                         &map_data.special_flags,
                         skirmish_launch_session
                             .is_some_and(|launch| launch.options.harvester_truce),
+                        full_init_entry_mode,
+                        supplied_tiberium,
                     );
                             log::info!("Match seed: 0x{:08X}", scenario_descriptor.seed);
                             // Consume the paired RNG/native-ID prefix here: Fill and every later load
@@ -3590,7 +3193,11 @@ fn load_map_first_step(
                             staged_simulation
                                 .bind_shared_cell_dummy(services.shared_cell_dummy.clone());
                             staged_simulation.install_waypoints(&map_data.waypoints);
-                            if let Some(prior) = retained_local_variables {
+                            let locals = match_launch_descriptor
+                                .as_ref()
+                                .and_then(|launch| launch.continuation_locals())
+                                .or(retained_local_variables);
+                            if let Some(prior) = locals {
                                 staged_simulation.inherit_local_variables_for_fresh_load(prior);
                             }
                             staged_simulation.initialize_trigger_definitions(
@@ -3604,6 +3211,26 @@ fn load_map_first_step(
                                     .map(crate::app::process_assets::ProcessAudioCatalog::sounds),
                                 services.themes,
                             );
+                            // Wasm extension modules (RFC 0001), which ran
+                            // `on_rules` with the rules, and the launch's
+                            // bots (RFC 0001 6j), which never run there. One
+                            // that cannot start stops the match before it
+                            // starts.
+                            let mut ext_modules = ext_modules;
+                            if let Some(launch) = skirmish_launch_session {
+                                ext_modules
+                                    .add_launch_bots(launch)
+                                    .map_err(|e| anyhow::anyhow!("Wasm bot module: {e}"))
+                                    .in_part(LoadPart::Rules)?;
+                            }
+                            staged_simulation
+                                .install_scenario_ext_modules(
+                                    &rules,
+                                    ext_modules,
+                                    processed_rules_ini,
+                                )
+                                .map_err(|e| anyhow::anyhow!("Wasm extension module: {e}"))
+                                .in_part(LoadPart::Rules)?;
                             let (mut scenario_fill_rng, variant_main_rng) =
                                 staged_simulation.terrain_load_draws();
                             let mut scenario_fill_ranged =
@@ -3620,7 +3247,8 @@ fn load_map_first_step(
                             let (mut resolved_terrain, mut authored_terrain_fill) = match materialization {
                         FreshMapMaterialization::Authored => {
                             let fill =
-                ResolvedTerrainGrid::build_pending_authored_with_variant_selector_and_shared_dummy(
+                ResolvedTerrainGrid::build_pending_authored(
+                    services.purpose == crate::sim::runtime::ScenarioPurpose::MapPicture,
                     &map_data,
                     theater_result.as_ref(),
                     Some(services.asset_manager),
@@ -3794,13 +3422,13 @@ fn load_map_first_step(
                                             let fill = authored_terrain_fill.take().expect(
                                         "authored materialization retained its pending Fill owner",
                                     );
-                                            let overlay_shp_ids = resolved_overlay_shp_ids(
-                                                rules.overlay_registry(),
+                                            let overlay_shp_ids = rules.resolved_overlay_shp_ids(
                                                 services.asset_manager,
                                                 theater_ext,
                                                 &map_data.header.theater,
                                             );
                                             let terrain = crate::sim::runtime::finalize_and_populate_staged_authored_scenario(
+                services.purpose,
                 &mut staged_simulation,
                 &mut map_data,
                 fill,
@@ -3816,13 +3444,18 @@ fn load_map_first_step(
                 &scenario_descriptor.theater,
                 bridge_destroyability_mode,
                 &scenario_descriptor,
+                startup.smudge_placement(),
                 |sim, ruleset| {
                     if let Some(launch) = match_launch_descriptor.as_ref() {
                         initialize_skirmish_launch_houses(sim, &house_roster, ruleset, launch);
                     }
                 },
             )?;
-                                            resolved_terrain = Some(terrain);
+                                            // A still scene never restores a snapshot. Keep its
+                                            // only persistent terrain grid on the simulation.
+                                            resolved_terrain = (services.purpose
+                                                == crate::sim::runtime::ScenarioPurpose::Play)
+                                                .then(|| terrain.clone());
                                         }
                                         FreshMapMaterialization::AcceptedGenerated => {
                                             let resolved_terrain = resolved_terrain.as_mut().expect(
@@ -3859,9 +3492,7 @@ fn load_map_first_step(
                                         .overlay_grid()
                                         .expect("populated scenario has live overlays")
                                         .occupied_entries();
-                                    let resolved_terrain = resolved_terrain.expect(
-                                "authored or generated materialization produced final terrain",
-                            );
+                                    let terrain_template = resolved_terrain;
 
                                     Ok(FreshMapLoadStep::Continue(FreshMapLoadContinuation::new(
                                         "terrain-presentation",
@@ -3874,7 +3505,9 @@ fn load_map_first_step(
                                     );
                                             let grid: TerrainGrid =
                                                 terrain::build_terrain_grid_from_resolved(
-                                                    &resolved_terrain,
+                                                    terrain_template.as_ref()
+                                                        .or_else(|| staged_simulation.resolved_terrain())
+                                                        .expect("materialized terrain"),
                                                     bridge_middle_tiles,
                                                 );
                                             services.progress.milestone(50)?;
@@ -3954,7 +3587,7 @@ fn load_map_first_step(
             &map_data,
             &house_roster,
             &rules,
-            &resolved_terrain,
+            terrain_template.as_ref(),
             launch,
             projection,
         );
@@ -3984,7 +3617,7 @@ fn load_map_first_step(
             .entities
             .iter()
             .find(|e| {
-                e.category == crate::map::entities::EntityCategory::Structure
+                e.category.is_structure()
                     && e.owner.eq_ignore_ascii_case(&owner)
             })
             .map(|e| (e.cell_x, e.cell_y))
@@ -4109,11 +3742,44 @@ fn load_map_first_step(
                                                             }
                                                         }
 
-                                                        // F09 seam: presentation derives from the one staged Simulation and never
-                                                        // feeds state back into it. The entity atlases are built once, after the
-                                                        // launch session has seeded its starting MCVs and units (and any debug
-                                                        // spawns): one pack then holds what the opening world draws, and later
-                                                        // arrivals grow it.
+                                                        // A preview selects animation frames from the finished scene. Start-up
+                                                        // crates, ore twinkles and their follow-ups can introduce new types.
+                                                        // The pre-crate overlay list is already captured for art selection.
+                                                        let picture_start = if services.purpose == crate::sim::runtime::ScenarioPurpose::MapPicture {
+                                                            let output = crate::sim::runtime::finalize_constructed_scenario_for(
+                                                                services.purpose,
+                                                                &mut staged_simulation,
+                                                                &map_data,
+                                                                &rules,
+                                                                &house_roster,
+                                                                rule_policy,
+                                                                match_launch_descriptor.as_ref(),
+                                                                startup.authored_campaign().map(|campaign| campaign.start.carry_over()),
+                                                            )?;
+                                                            staged_simulation.freeze_picture_terrain();
+                                                            map_data.cells = Vec::new();
+                                                            map_data.iso_map_pack_lookups = Vec::new();
+                                                            map_data.entities = Vec::new();
+                                                            map_data.overlays = Vec::new();
+                                                            Some(output)
+                                                        } else {
+                                                            None
+                                                        };
+                                                        // A replay that continues a saved game plays and draws with the rules
+                                                        // that its loads left.
+                                                        let rules = if startup.saved_loads() == 0 {
+                                                            rules
+                                                        } else {
+                                                            crate::sim::snapshot::player_restore::rules_after_loads(
+                                                                services.native_rules_owner,
+                                                                &rules,
+                                                                startup.saved_loads(),
+                                                                services.asset_manager,
+                                                                &map_data.header.theater,
+                                                            )?
+                                                        };
+                                                        // Playable maps prepare their initial atlases before the post-map
+                                                        // steps and can grow them as new objects appear.
                                                         let prepared_manifest = crate::app::loading::init_helpers::prepare_presentation_manifest(
         &staged_simulation,
         services.asset_manager,
@@ -4127,11 +3793,14 @@ fn load_map_first_step(
         overlay_iso_palette.as_ref(),
     );
                                                         // Display-only workers do not own the native Rules/process lease or
-                                                        // advance the staged world. Keep the existing network timing path intact.
+                                                        // advance the staged world. Browser picture uploads must yield to the network event loop.
                                                         let (manifest, pending_atlases) = if matches!(
                                                             startup,
                                                             LoadingStartup::Network(_)
-                                                        ) {
+                                                        )
+                                                            && !prepared_manifest
+                                                                .has_picture_batches()
+                                                        {
                                                             (
                                                                 prepared_manifest.finish(
                                                                     services.gpu,
@@ -4162,8 +3831,17 @@ fn load_map_first_step(
                                                                     // `PostDestructionWallCleanup @ 0x00480630` in that grid. Taken before
                                                                     // the post-map tail places scenario-start crates, which are appended
                                                                     // from the live grid below.
+                                                                    // The browser build's: rubble for the match's
+                                                                    // building types alone.
+                                                                    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+                                                                    let match_types = simulation.as_ref().map(|sim| {
+                                                                        crate::render::sprite_atlas_demand::sim_match_object_types(sim, &rules)
+                                                                    });
                                                                     let overlay_assets =
                                                             build_overlay_presentation(
+                                                                terrain_template.as_ref()
+                                                                    .or_else(|| simulation.as_ref()?.resolved_terrain())
+                                                                    .is_some_and(ResolvedTerrainGrid::has_high_bridge_tiles),
                                                                 &overlays_connected,
                                                                 &map_data.terrain_objects,
                                                                 services.asset_manager,
@@ -4172,9 +3850,12 @@ fn load_map_first_step(
                                                                 theater_ext,
                                                                 &map_data.header.theater,
                                                                 &rules,
+                                                                &house_color_map,
                                                                 overlay_iso_palette.as_ref(),
                                                                 unit_palette.as_ref(),
                                                                 overlay_tiberium_palette.as_ref(),
+                                                                #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+                                                                match_types.as_ref(),
                                                             );
 
                                                                     Ok(FreshMapLoadStep::Continue(
@@ -4190,22 +3871,28 @@ fn load_map_first_step(
                                                                         if let Some(sim) =
                                                                             &mut simulation
                                                                         {
-                                                                            let output = crate::sim::runtime::finalize_constructed_scenario(
-            sim,
-            &map_data,
-            rules_for_post_map,
-            &house_roster,
-            rule_policy,
-            match_launch_descriptor.as_ref(),
-            startup.authored_campaign().map(|campaign| campaign.start.carry_over()),
-        )?;
+                                                                            let output = match picture_start {
+                                                                                Some(output) => output,
+                                                                                None => crate::sim::runtime::finalize_constructed_scenario_for(
+                                                                                    services.purpose,
+                                                                                    sim,
+                                                                                    &map_data,
+                                                                                    rules_for_post_map,
+                                                                                    &house_roster,
+                                                                                    rule_policy,
+                                                                                    match_launch_descriptor.as_ref(),
+                                                                                    startup.authored_campaign().map(|campaign| campaign.start.carry_over()),
+                                                                                )?,
+                                                                            };
                                                                             if let LoadingStartup::AuthoredCampaignReplay { native_id_prefix, .. } = &startup {
             anyhow::ensure!(
                 sim.native_identity_prefix_checkpoint() == Some(*native_id_prefix),
                 "replay campaign native-ID prefix differs from the reconstructed House roster"
             );
         }
-                                                                            if !output.navigation_published {
+                                                                            if services.purpose == crate::sim::runtime::ScenarioPurpose::Play
+                                                                                && !output.navigation_published
+                                                                            {
             log::error!("Initial navigation rebuild failed: resolved terrain is unavailable");
         }
                                                                             let connected_crates = connect_startup_crate_overlays(&mut overlays_connected, sim);
@@ -4219,6 +3906,10 @@ fn load_map_first_step(
                                                                         } else {
                                                                             (None, None)
                                                                         };
+
+                                                                    let resolved_terrain = terrain_template.as_ref()
+                                                                        .or_else(|| simulation.as_ref()?.resolved_terrain())
+                                                                        .expect("materialized terrain");
 
                                                                     // Campaigns open on the shared post-map owner's HomeCell (684C30,
                                                                     // through `RadarClass::SetTacticalPosition @ 0x00653F70`, a plain
@@ -4253,12 +3944,13 @@ fn load_map_first_step(
             (area_x + area_w / 2.0, area_y + area_h / 2.0)
         };
                                                                     let presentation = crate::app::loading::init_helpers::finish_presentation_assets(
+        services.world_only_preview,
         services.gpu,
         services.batch,
         services.asset_manager,
         simulation.as_ref().expect("freshly constructed simulation"),
         &rules,
-        &resolved_terrain,
+        resolved_terrain,
         &lighting_config,
         2,
         tile_atlas,
@@ -4289,6 +3981,16 @@ fn load_map_first_step(
                                                                         .progress
                                                                         .milestone(98)?;
 
+                                                                    // The client modules (`ui.wasm`) beside the
+                                                                    // rules modules: the mod's loose one and the
+                                                                    // map's embedded one, read before map_data's
+                                                                    // fields move out below.
+                                                                    let ui_modules =
+                                                                        crate::app::ui_modules::UiModuleSources::read(
+                                                                            services.asset_manager,
+                                                                            &map_data.ini,
+                                                                            &map_source,
+                                                                        );
                                                                     // Move fields out of map_data (last use) instead of cloning.
                                                                     let theater_name =
                                                                         map_data.header.theater;
@@ -4302,7 +4004,7 @@ fn load_map_first_step(
             basic: map_data.basic,
             ranking: map_data.ranking,
             terrain_grid: Some(grid),
-            resolved_terrain: Some(resolved_terrain),
+            resolved_terrain: terrain_template,
             simulation,
             overlays: overlays_connected,
             terrain_objects: map_data.terrain_objects,
@@ -4315,6 +4017,7 @@ fn load_map_first_step(
             opening_view_cell,
             camera_anchor_x,
             camera_anchor_y,
+            ui_modules,
         },
         presentation,
         // The app loading job retains the one process-lifetime manager while
@@ -4430,7 +4133,6 @@ mod random_map_retail_tests {
     //! never that it matches the original.
 
     use super::*;
-    use crate::map::entities::EntityCategory;
     use crate::map::rmg::RmgOptions;
 
     struct SilentProgress;
@@ -4503,13 +4205,12 @@ mod random_map_retail_tests {
                 let mut asset_manager = AssetManager::new(&ra2, MediaArchiveMode::STOCK_DIGITAL)
                     .expect("AssetManager::new");
                 let audio = crate::rules::audio_sources::AudioDefinitions::select(&asset_manager);
-                let (_, _, mut native_rules) = crate::rules::retail_sources::load_startup_rules(
+                let mut native_rules = crate::rules::retail_sources::load_startup_rules(
                     &asset_manager,
                     std::sync::Arc::clone(audio.sounds()),
                     std::sync::Arc::clone(audio.eva()),
                 )
-                .expect("retail startup Rules")
-                .into_parts();
+                .expect("retail startup Rules");
                 let initial = load_map_initial_with_assets(
                     seed_dir,
                     &mut asset_manager,
@@ -4582,7 +4283,7 @@ mod random_map_retail_tests {
                     .map_data
                     .entities
                     .iter()
-                    .filter(|entity| entity.category == EntityCategory::Structure)
+                    .filter(|entity| entity.category.is_structure())
                     .count();
             }
         }

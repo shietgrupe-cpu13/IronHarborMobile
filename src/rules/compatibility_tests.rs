@@ -3,7 +3,7 @@ use crate::rules::ini_parser::IniFile;
 use crate::rules::native_processing::{ProcessedRulesLayers, RulesLayerStack};
 use crate::rules::ruleset::RuleSet;
 use crate::rules::superweapon_type::SuperWeaponKind;
-use crate::rules::{PHOBOS_ENABLED, VERAX_ENABLED};
+use crate::rules::PHOBOS_ENABLED;
 
 fn processed() -> ProcessedRulesLayers {
     RulesLayerStack::new(IniFile::from_str(
@@ -62,7 +62,11 @@ fn compiled_capability_controls_real_readers_and_roundtrip() {
             );
             assert_eq!(delivery.unit_delivery.as_ref().unwrap().types.len(), 1);
         } else {
-            assert_eq!(reveal.money_amount, 0);
+            // `Money.Amount` is also a Phobos key, so it is read when Ares is
+            // absent; the remaining Ares-only payloads stay at their stock
+            // values, and Phobos still opens from this key.
+            assert!(rules.phobos(), "Money.Amount opens the Phobos switch");
+            assert_eq!(reveal.money_amount, -500);
             assert!(reveal.building_requirements.is_none());
             for id in ["STRIKE", "DELIVERY"] {
                 let sw = rules.super_weapon(id).unwrap();
@@ -109,7 +113,7 @@ fn stock_rules_hash_records_the_compiled_capability() {
     // Each build configuration's validation receipts compare this actual
     // production hash for identical stock input. No extension tags decide the mode.
     println!(
-        "BUILD_CAPABILITY_HASH phobos={PHOBOS_ENABLED} verax={VERAX_ENABLED} hash={}",
+        "BUILD_CAPABILITY_HASH phobos={PHOBOS_ENABLED} hash={}",
         rules.simulation_config_hash()
     );
 }
@@ -119,9 +123,7 @@ fn stock_rules_hash_records_the_compiled_capability() {
 /// while the features themselves stay mixable.
 #[test]
 fn all_capability_combinations_round_trip_and_describe_themselves() {
-    // save_codec writes a fixed little-endian u32 variant index. Appending
-    // VeraX and NPBUG modes must not reinterpret the existing Ares+Phobos
-    // wire tag.
+    // VeraX modes must not reinterpret the existing Ares+Phobos wire tag.
     let legacy = [4, 0, 0, 0];
     assert_eq!(
         crate::util::save_codec::serialize(&RulesCompatibility::AresPhobos).unwrap(),
@@ -136,28 +138,18 @@ fn all_capability_combinations_round_trip_and_describe_themselves() {
         crate::util::save_codec::serialize(&RulesCompatibility::AresPhobosNpatchVeraX).unwrap(),
         verax_last
     );
-    let npbug_first = [16, 0, 0, 0];
-    assert_eq!(
-        crate::util::save_codec::serialize(&RulesCompatibility::Npbug).unwrap(),
-        npbug_first
-    );
     for ares in [false, true] {
         for phobos in [false, true] {
             for npatch in [false, true] {
                 for verax in [false, true] {
-                    for npbug in [false, true] {
-                        let mode = RulesCompatibility::from_capabilities(
-                            ares, phobos, npatch, verax, npbug,
-                        );
-                        assert_eq!(mode.has_ares(), ares);
-                        assert_eq!(mode.has_phobos(), phobos);
-                        assert_eq!(mode.has_npatch(), npatch);
-                        assert_eq!(mode.has_verax(), verax);
-                        assert_eq!(mode.has_npbug(), npbug);
-                        let wire = serde_json::to_value(mode).unwrap();
-                        let restored: RulesCompatibility = serde_json::from_value(wire).unwrap();
-                        assert_eq!(restored, mode, "{mode:?} must survive the wire");
-                    }
+                    let mode = RulesCompatibility::from_capabilities(ares, phobos, npatch, verax);
+                    assert_eq!(mode.has_ares(), ares);
+                    assert_eq!(mode.has_phobos(), phobos);
+                    assert_eq!(mode.has_npatch(), npatch);
+                    assert_eq!(mode.has_verax(), verax);
+                    let wire = serde_json::to_value(mode).unwrap();
+                    let restored: RulesCompatibility = serde_json::from_value(wire).unwrap();
+                    assert_eq!(restored, mode, "{mode:?} must survive the wire");
                 }
             }
         }
@@ -181,6 +173,11 @@ fn all_capability_combinations_round_trip_and_describe_themselves() {
         !VERAX_ENABLED,
         !crate::rules::NPBUG_ENABLED,
     );
+    assert!(
+        !RulesCompatibility::default().has_verax(),
+        "no build records VeraX any more"
+    );
+    let other = RulesCompatibility::from_capabilities(true, !PHOBOS_ENABLED, true, true);
     assert!(
         !other.matches_build(),
         "a different combination must be refused"

@@ -2,24 +2,33 @@
 //!
 //! Covers Choose Map and validation modal instance construction.
 
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::input::menus_state::MatchMenusState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::state::MatchPresentationState;
+use crate::app::renderer_state::RendererState;
+use crate::app::saved_games_page::SavedGamesPage;
+use crate::app::state::PlatformState;
+use crate::app::strings::Strings;
 use crate::render::batch::SpriteInstance;
 use crate::render::shell_paint;
 use crate::render::skirmish_shell_chrome::{SkirmishShellChromeAtlas, SkirmishShellChromeEntry};
+use crate::ui::game_screen::GameScreen;
+use crate::ui::shell::controller::DialogController;
 use crate::ui::shell::geom::LOWER_STRIP_H;
-use crate::ui::skirmish_shell::{
-    ChooseMapModalLayout, RandomMapSetupLayout, RandomMapSetupModalState, RectPx,
-    SkirmishShellLayout,
-};
+use crate::ui::skirmish_shell::{ChooseMapModalLayout, RectPx, SkirmishShellLayout};
 
 use super::chrome::{
     common_shell_origin, push_entry_grown, push_lower_strip_instance, push_rect_outline,
     push_right_panel_base_instances, push_solid_rect,
 };
-use super::controls::{ControlPaint, paint_control};
 use super::draw_order::{GenericBackgroundRole, generic_background_role};
 use super::{
-    OWNERDRAW_BEVEL_DARK_RGB_FROM_PACKED_00807A68, SHELL_DROPDOWN_DEPTH, SHELL_LABEL_TEXT_RGB,
-    SHELL_MODAL_BG_RGB, SHELL_MODAL_PANEL_RGB, SHELL_PARENT_BACKGROUND_DEPTH,
+    OWNERDRAW_BEVEL_DARK_RGB_FROM_PACKED_00807A68, SHELL_DROPDOWN_DEPTH, SHELL_MODAL_BG_RGB,
+    SHELL_PARENT_BACKGROUND_DEPTH,
 };
 
 const VALIDATION_MODAL_SPRITE_DEPTHS: shell_paint::ModalDepths = shell_paint::ModalDepths {
@@ -32,8 +41,21 @@ const VALIDATION_MODAL_SPRITE_DEPTHS: shell_paint::ModalDepths = shell_paint::Mo
 /// copies its existing AlternateSurface backing, overlays the selected side's
 /// PUDLGBG frame, and paints the plain left/top Static. It neither regenerates a
 /// parent shell nor draws Cancel. Executed controls: saved_game_layout.json.
-pub(crate) fn render_saved_game_loading(
-    state: &mut crate::app::AppState,
+pub fn render_saved_game_loading(
+    platform: &mut PlatformState,
+    renderer: &mut RendererState,
+    shell_art: &ShellArt,
+    screen: &GameScreen,
+    dialogs: &DialogController,
+    shell_layout: &ShellLayout,
+    sim_runtime: &SimHost,
+    input: &mut MatchInputState,
+    match_presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
+    saved_games: &mut SavedGamesPage,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> anyhow::Result<()> {
@@ -44,16 +66,18 @@ pub(crate) fn render_saved_game_loading(
 
     // An in-match load paints over the match frame at its source size and
     // zooms with it; a menu load paints over the menu at the window's size.
-    let frame = (state.render_width(), state.render_height());
-    let restored = state
-        .renderer
+    let frame = (
+        renderer.window_chrome_width(screen),
+        renderer.window_chrome_height(screen),
+    );
+    let restored = renderer
         .shell_surface_presenter
         .restore_cursor_free_composition(
-            &state.renderer.retail_screenshot_frame_cache,
-            &state.renderer.gpu.device,
+            &renderer.retail_screenshot_frame_cache,
+            renderer.gpu.device(),
             encoder,
             frame,
-            state.renderer.upscale_pass.as_ref(),
+            renderer.upscale_pass.as_ref(),
         );
     let art = match restored {
         Ok(true) => ShellFrameArt::Retained,
@@ -63,16 +87,17 @@ pub(crate) fn render_saved_game_loading(
             ShellFrameArt::Clear
         }
     };
-    let atlas = state
-        .frontend
-        .skirmish_shell_chrome
-        .as_ref()
-        .expect("loading shell chrome");
+    let atlas = shell_art.skirmish_chrome().expect("loading shell chrome");
     // 559D60 shows F0 before 69BB40 clears Session+30D8. An active load thus
     // starts with its current side; a menu load starts with the neutral assets.
-    let in_match = state.frontend.screen == crate::ui::game_screen::GameScreen::InGame;
-    let side =
-        in_match.then(|| crate::app::presentation::sidebar_render::current_sidebar_theme(state));
+    let in_match = *screen == GameScreen::InGame;
+    let side = in_match.then(|| {
+        crate::app::presentation::sidebar_render::current_sidebar_theme_parts(
+            sim_runtime,
+            match_presentation,
+            rules,
+        )
+    });
     let (width, height) = (frame.0 as i32, frame.1 as i32);
     // F0 is CE's box: its body over a Cancel it keeps hidden.
     let area = match in_match {
@@ -80,31 +105,56 @@ pub(crate) fn render_saved_game_loading(
         false => menu_area(width, height),
     };
     let layout = message_box_parts(1, area);
-    let labels = [shell_paint::PaintLabel {
-        text: state
-            .csf_label("TXT_LOADING", "Mission is loading. Please wait...")
-            .into(),
-        rect: layout.body,
-        rgb: SHELL_LABEL_TEXT_RGB,
-        align: crate::ui::shell::geom::ShellAlign::NONE,
-        path_a_reveal: None,
-    }];
+    let body = strings.label("TXT_LOADING", "Mission is loading. Please wait...");
+    let shell_box = crate::ui::shell::modal::ShellBox::new(
+        crate::ui::shell::descriptor::DialogResourceId(0xF0),
+        body,
+    );
+    // Its widgets, which only this paint keeps.
+    let loading_box = saved_games.lay_out_loading_box(&shell_box, &layout);
     // A zoomed match's text is drawn in the window (`window_ui`).
-    let raster = crate::app::presentation::window_ui::shell_raster(state, false)
-        .unwrap_or(crate::render::bit_font::TextRaster::NATIVE);
-    let frame_raster = state.renderer.bit_font.set_raster(raster);
-    let modal = shell_paint::paint_modal_shp(
-        &state.renderer.bit_font,
+    let raster = crate::app::presentation::window_ui::shell_raster(
+        platform,
+        renderer,
+        screen,
+        match_presentation,
+        settings,
+        false,
+    )
+    .unwrap_or(crate::render::bit_font::TextRaster::NATIVE);
+    let frame_raster = renderer.bit_font.set_raster(raster);
+    let look = super::BoxLook::new(
         atlas.mode_two_dialog_background(side),
-        shell_paint::ModalButtonFrames::default(),
-        layout.dialog,
-        &[],
-        &labels,
-        crate::ui::shell::geom::RETAIL_SCALE,
         VALIDATION_MODAL_SPRITE_DEPTHS,
     );
+    let tree = super::controller_tree(loading_box, shell_box.dialog);
+    let modal = super::paint_shell_box(
+        &platform.ime,
+        &renderer.bit_font,
+        shell_art,
+        dialogs,
+        rules,
+        strings,
+        Some(atlas),
+        tree,
+        &shell_box,
+        &layout,
+        |_| false,
+        look,
+    );
     let painted = super::in_game_shell::render_shell_frame(
-        state,
+        platform,
+        renderer,
+        shell_art,
+        screen,
+        None,
+        shell_layout,
+        sim_runtime,
+        input,
+        match_presentation,
+        menus,
+        rules,
+        settings,
         encoder,
         destination,
         InGameShellFrame {
@@ -117,34 +167,11 @@ pub(crate) fn render_saved_game_loading(
         ShellFrameOverlay::default(),
         ShellFrameCursor::Hidden,
     );
-    state.renderer.bit_font.set_raster(frame_raster);
+    renderer.bit_font.set_raster(frame_raster);
     painted
 }
 
-/// Native owner-draw listboxes preserve a composed backing surface. On the
-/// exact-800 chooser that backing is the Customize Battle artwork; the solid
-/// interior exists only to keep the asset-missing fallback readable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BackdropInteriorPaint {
-    PreserveBacking,
-    OpaqueFallback,
-}
-
-impl BackdropInteriorPaint {
-    const fn paints_solid_fill(self) -> bool {
-        matches!(self, Self::OpaqueFallback)
-    }
-}
-
-const fn backdrop_interior(retail_background_available: bool) -> BackdropInteriorPaint {
-    if retail_background_available {
-        BackdropInteriorPaint::PreserveBacking
-    } else {
-        BackdropInteriorPaint::OpaqueFallback
-    }
-}
-
-pub(super) fn choose_map_background_entry(
+pub fn choose_map_background_entry(
     atlas: &SkirmishShellChromeAtlas,
     layout: &ChooseMapModalLayout,
 ) -> Option<SkirmishShellChromeEntry> {
@@ -158,7 +185,7 @@ pub(super) fn choose_map_background_entry(
     }
 }
 
-pub(super) fn shell_content_fallback_rect(layout: &SkirmishShellLayout) -> RectPx {
+pub fn shell_content_fallback_rect(layout: &SkirmishShellLayout) -> RectPx {
     let (origin_x, origin_y) = layout.shell_origin();
     let strip_h = (LOWER_STRIP_H as f32 * layout.scale.factor()).round() as i32;
     RectPx::new(
@@ -172,18 +199,16 @@ pub(super) fn shell_content_fallback_rect(layout: &SkirmishShellLayout) -> RectP
 /// VERA: how bright Choose Map draws its background art, so list text
 /// reads over it. gamemd draws it at full brightness, as the saved-seed
 /// browser on the same art still does.
-pub(super) const CHOOSE_MAP_BACKGROUND_BRIGHTNESS: f32 = 0.8;
+pub const CHOOSE_MAP_BACKGROUND_BRIGHTNESS: f32 = 0.8;
 
-pub(super) fn push_choose_map_background_instances(
+pub fn push_choose_map_background_instances(
     out: &mut Vec<SpriteInstance>,
     atlas: &SkirmishShellChromeAtlas,
     shell_layout: &SkirmishShellLayout,
     modal_layout: &ChooseMapModalLayout,
     brightness: f32,
-) -> BackdropInteriorPaint {
-    let background = choose_map_background_entry(atlas, modal_layout);
-    let interior = backdrop_interior(background.is_some());
-    if let Some(background) = background {
+) {
+    if let Some(background) = choose_map_background_entry(atlas, modal_layout) {
         let (x, y) = modal_layout
             .scale
             .dialog_origin_or((modal_layout.screen.x, modal_layout.screen.y));
@@ -215,44 +240,170 @@ pub(super) fn push_choose_map_background_instances(
             SHELL_DROPDOWN_DEPTH - 0.00009,
         );
     }
-    interior
 }
 
-/// Choose Map's own art beside its widgets ([`super::text::choose_map_paint`]).
-pub(super) fn push_choose_map_modal_control_instances(
+/// Subtle translucent dark tint inside classic 4:3 Choose Map's lists so
+/// yellow bitmap text stays crisp over bright backdrop highlights while
+/// letting the original artwork show through.
+const CHOOSE_MAP_LIST_SHADE: f32 = 0.45;
+/// Slightly deeper tint inside the search and filter wells, strictly inside
+/// their two-pixel bevels, to ground the bottom control bar.
+const CHOOSE_MAP_CONTROL_SHADE: f32 = 0.55;
+
+/// VERA: classic 4:3 Choose Map's translucent dark wells inside both lists,
+/// the search box and the filter combos, drawn only when the backdrop art is
+/// present.
+pub fn push_choose_map_control_shades(
     out: &mut Vec<SpriteInstance>,
     atlas: &SkirmishShellChromeAtlas,
-    font: &crate::render::bit_font::BitFont,
     layout: &ChooseMapModalLayout,
-    interior: BackdropInteriorPaint,
-    search_display: &str,
-    steady: bool,
 ) {
-    // VERA: the search box wears the list's frame, with a caret after its
-    // text. It has no focus to lose, so the caret does not blink.
-    if interior.paints_solid_fill() {
-        push_solid_rect(
-            out,
-            atlas,
+    if choose_map_background_entry(atlas, layout).is_none() {
+        return;
+    }
+    let Some(pixel) = atlas.white_pixel else {
+        return;
+    };
+    let depth = SHELL_PARENT_BACKGROUND_DEPTH;
+    for window in [layout.mode_list, layout.map_list] {
+        let inside = RectPx::new(
+            window.x + 1,
+            window.y + 1,
+            (window.w - 1).max(0),
+            (window.h - 1).max(0),
+        );
+        out.push(shell_paint::wide_shade(
+            pixel,
+            inside,
+            CHOOSE_MAP_LIST_SHADE,
+            depth,
+        ));
+    }
+    push_beveled_control_shades(
+        out,
+        pixel,
+        &[
             layout.map_search,
-            SHELL_MODAL_PANEL_RGB,
-            SHELL_DROPDOWN_DEPTH - 0.00010,
+            layout.map_filters[0],
+            layout.map_filters[1],
+        ],
+        CHOOSE_MAP_CONTROL_SHADE,
+        depth,
+    );
+}
+
+fn push_beveled_control_shades(
+    out: &mut Vec<SpriteInstance>,
+    pixel: SkirmishShellChromeEntry,
+    rects: &[RectPx],
+    alpha: f32,
+    depth: f32,
+) {
+    for &rect in rects {
+        let inside = RectPx::new(
+            rect.x + 2,
+            rect.y + 2,
+            (rect.w - 4).max(0),
+            (rect.h - 4).max(0),
         );
+        if inside.w > 0 && inside.h > 0 {
+            out.push(shell_paint::wide_shade(pixel, inside, alpha, depth));
+        }
     }
-    super::list::paint_list_frame(out, atlas, layout.map_search);
-    if let Some(caret) =
-        super::text::map_search_caret_rect(font, search_display, layout.map_search, layout.scale)
-    {
-        push_solid_rect(
-            out,
-            atlas,
-            caret,
-            SHELL_LABEL_TEXT_RGB,
-            SHELL_DROPDOWN_DEPTH - 0.00012,
-        );
+}
+
+/// VERA: the darker grounds of the wide chooser's lists, search box and
+/// filter combos, over the picture drawn under this batch in place of its
+/// background.
+pub fn push_wide_choose_map_list_shades(
+    out: &mut Vec<SpriteInstance>,
+    atlas: &SkirmishShellChromeAtlas,
+    layout: &ChooseMapModalLayout,
+) {
+    let windows = [layout.mode_list, layout.map_list];
+    push_wide_shades(out, atlas, &windows);
+    let Some(pixel) = atlas.white_pixel else {
+        return;
+    };
+    push_beveled_control_shades(
+        out,
+        pixel,
+        &[
+            layout.map_search,
+            layout.map_filters[0],
+            layout.map_filters[1],
+        ],
+        CHOOSE_MAP_CONTROL_SHADE,
+        SHELL_PARENT_BACKGROUND_DEPTH,
+    );
+}
+
+/// VERA: a wide page's darker grounds, `windows`, over its picture.
+pub fn push_wide_shades(
+    out: &mut Vec<SpriteInstance>,
+    atlas: &SkirmishShellChromeAtlas,
+    windows: &[RectPx],
+) {
+    let Some(pixel) = atlas.white_pixel else {
+        return;
+    };
+    for &window in windows {
+        out.push(crate::render::shell_paint::wide_list_shade(
+            pixel,
+            window,
+            SHELL_PARENT_BACKGROUND_DEPTH,
+        ));
     }
-    // While a slide runs the preview static is validate-only (`0x00606800`).
-    if steady {
+}
+
+/// VERA: the same ground behind the wide chooser's headings and the author's
+/// name, each as wide as its words.
+pub fn push_wide_choose_map_text_shades(
+    out: &mut Vec<SpriteInstance>,
+    atlas: &SkirmishShellChromeAtlas,
+    bit_font: &crate::render::bit_font::BitFont,
+    controller: &DialogController,
+    layout: &ChooseMapModalLayout,
+) {
+    use crate::ui::skirmish_shell::choose_map_page;
+    let Some(pixel) = atlas.white_pixel else {
+        return;
+    };
+    let factor = layout.scale.factor();
+    for (text, rect, centred) in choose_map_page::shown_texts(controller, layout) {
+        let lines = bit_font.wrap_layout(text, (rect.w as f32 / factor).max(1.0) as u32);
+        let size = [lines.width, lines.height].map(|side| (side as f32 * factor).ceil() as i32);
+        let window = choose_map_page::text_shade(rect, (size[0], size[1]), centred, layout.scale);
+        out.push(crate::render::shell_paint::wide_list_shade(
+            pixel,
+            window,
+            SHELL_PARENT_BACKGROUND_DEPTH,
+        ));
+    }
+}
+
+/// Only regular maps have a preview outline. A campaign with no emblem
+/// leaves the monitor blank, including when a search has no matches.
+pub fn push_choose_map_preview(
+    out: &mut Vec<SpriteInstance>,
+    atlas: &SkirmishShellChromeAtlas,
+    layout: &ChooseMapModalLayout,
+    modal: Option<&crate::ui::skirmish_shell::ChooseMapModalState>,
+) {
+    if let Some(modal) = modal.filter(|m| m.campaigns_selected()) {
+        if let Some(index) = modal.highlighted_filtered_index
+            && let Some(side) = modal.mission_row(index).and_then(|row| row.emblem)
+            && let Some(Some(emblem)) = atlas.campaign_emblems.get(side.slot())
+        {
+            shell_paint::push_entry_fitted(
+                out,
+                *emblem,
+                layout.preview,
+                layout.scale,
+                super::SHELL_CONTROL_DEPTH,
+            );
+        }
+    } else {
         push_rect_outline(
             out,
             atlas,
@@ -268,7 +419,7 @@ pub(super) fn push_choose_map_modal_control_instances(
 /// `0x0072E820`): the generic shell background and `RightPanel__Draw(0)`
 /// (`0x0072E450`: top cap, tiles with every slot shuttered by SDBTNANM frame
 /// 10, bottom cap, lower strip). The dialog behind does not show.
-pub(super) fn push_message_box_backdrop_instances(
+pub fn push_message_box_backdrop_instances(
     out: &mut Vec<SpriteInstance>,
     atlas: &SkirmishShellChromeAtlas,
     layout: &SkirmishShellLayout,
@@ -278,34 +429,10 @@ pub(super) fn push_message_box_backdrop_instances(
     push_lower_strip_instance(out, atlas, layout);
 }
 
-/// VERA's download boxes show how much has arrived: an outlined bar under
-/// the box's text, filled in the label colour.
-pub(super) fn push_download_progress_bar(
-    out: &mut Vec<SpriteInstance>,
-    atlas: &SkirmishShellChromeAtlas,
-    body: RectPx,
-    (completed, total): (u64, u64),
-    depth: f32,
-) {
-    let track = RectPx::new(body.x, body.y + body.h + 6, body.w, 10);
-    push_rect_outline(out, atlas, track, SHELL_LABEL_TEXT_RGB, depth);
-    let inner = track.w - 4;
-    let filled = (inner as u64 * completed.min(total) / total.max(1)) as i32;
-    if filled > 0 {
-        push_solid_rect(
-            out,
-            atlas,
-            RectPx::new(track.x + 2, track.y + 2, filled, track.h - 4),
-            SHELL_LABEL_TEXT_RGB,
-            depth,
-        );
-    }
-}
-
 /// The generic shell background (MNSCRNS/MNSCRNL through SHELL.PAL): the
 /// random-map dialog `0x105`'s and the empty backdrop's
 /// (`0x0072AB49..0x0072AB7E`), also selected for the RA2 skirmish skin.
-pub(super) fn generic_shell_background_entry(
+pub fn generic_shell_background_entry(
     atlas: &SkirmishShellChromeAtlas,
     layout: &SkirmishShellLayout,
 ) -> Option<SkirmishShellChromeEntry> {
@@ -317,7 +444,7 @@ pub(super) fn generic_shell_background_entry(
 
 /// The offline Skirmish `0x102` backdrop selected by the atlas's shell style:
 /// YR's Cooperative setup art, or the shared RA2 MNSCRN pair.
-pub(super) fn offline_setup_background_entry(
+pub fn offline_setup_background_entry(
     atlas: &SkirmishShellChromeAtlas,
     layout: &SkirmishShellLayout,
 ) -> Option<SkirmishShellChromeEntry> {
@@ -345,14 +472,12 @@ pub(super) fn offline_setup_background_entry(
         .or(atlas.setup_backgrounds[index])
 }
 
-pub(super) fn push_generic_shell_background_instances(
+pub fn push_generic_shell_background_instances(
     out: &mut Vec<SpriteInstance>,
     atlas: &SkirmishShellChromeAtlas,
     layout: &SkirmishShellLayout,
-) -> BackdropInteriorPaint {
-    let background = generic_shell_background_entry(atlas, layout);
-    let interior = backdrop_interior(background.is_some());
-    if let Some(background) = background {
+) {
+    if let Some(background) = generic_shell_background_entry(atlas, layout) {
         let (x, y) = common_shell_origin(layout);
         push_entry_grown(
             out,
@@ -377,72 +502,6 @@ pub(super) fn push_generic_shell_background_instances(
             fallback,
             OWNERDRAW_BEVEL_DARK_RGB_FROM_PACKED_00807A68,
             SHELL_DROPDOWN_DEPTH - 0.00009,
-        );
-    }
-    interior
-}
-
-/// The random-map dialog `0x105`'s own art beside its widgets
-/// ([`super::text::random_map_paint`]): VERA's Advanced scrollbar, Ares'
-/// Urban Areas box and the progress bar while a map generates.
-pub(super) fn push_random_map_setup_modal_control_instances(
-    out: &mut Vec<SpriteInstance>,
-    atlas: &SkirmishShellChromeAtlas,
-    layout: &RandomMapSetupLayout,
-    modal: &RandomMapSetupModalState,
-    // The Advanced scrollbar's widget.
-    scrollbar: Option<vera20k_gui::ScrollBarView>,
-) {
-    use crate::ui::skirmish_shell::AdvancedField;
-    let chrome = atlas.control_chrome();
-    // The native vertical scrollbar the dropdowns use, paging the seven
-    // reusable rows over every Advanced slider.
-    if let Some(bar) = scrollbar
-        .filter(|_| modal.advanced && modal.extras_page.is_none() && AdvancedField::PAGE_COUNT > 1)
-    {
-        paint_control(
-            out,
-            &chrome,
-            ControlPaint::ScrollBar {
-                scrollbar: bar.bar,
-                thumb: bar.thumb,
-                pressed_part: None,
-            },
-            layout.scale,
-        );
-    }
-    // Ares' Urban Areas box (control 5000 of Ares' dialog 261), drawn as the
-    // shell's own checkbox when Ares.dll is loaded; the Advanced view's
-    // seventh slider takes its place.
-    if modal.ares && !modal.advanced {
-        paint_control(
-            out,
-            &chrome,
-            ControlPaint::Checkbox {
-                checked: modal.options.urban_areas,
-                rect: layout.rect(5000),
-            },
-            layout.scale,
-        );
-    }
-    // The preview `0x468` is an SS_BLACKRECT static in the top panel: black,
-    // with no frame of its own (retail `rmg-steady.png`). The progress
-    // widgets are hidden in the resource and shown only while the
-    // synchronous generate block owns the dialog.
-    if modal.generating {
-        push_solid_rect(
-            out,
-            atlas,
-            layout.rect(RandomMapSetupLayout::PROGRESS_BAR),
-            SHELL_MODAL_PANEL_RGB,
-            SHELL_DROPDOWN_DEPTH - 0.00013,
-        );
-        push_rect_outline(
-            out,
-            atlas,
-            layout.rect(RandomMapSetupLayout::PROGRESS_BAR),
-            OWNERDRAW_BEVEL_DARK_RGB_FROM_PACKED_00807A68,
-            SHELL_DROPDOWN_DEPTH - 0.00014,
         );
     }
 }

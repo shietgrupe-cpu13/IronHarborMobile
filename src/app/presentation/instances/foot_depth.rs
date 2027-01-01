@@ -2,7 +2,6 @@
 //! Native identities and pure arithmetic live in render::foot_depth. All unit
 //! pieces consume one result; camera visibility never mutates the sim's dummy.
 
-use crate::app::AppState;
 use crate::app::presentation::frame::{ObjectRecord, PresentationFrame};
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
@@ -40,7 +39,7 @@ pub(crate) fn depth_cell(
     registry: Option<&OverlayTypeRegistry>,
     coord: [i16; 2],
 ) -> DepthCell {
-    let rock = |id: Option<u8>| {
+    let rock = |id: Option<crate::rules::overlay_types::OverlayId>| {
         id.map(|id| {
             registry
                 .and_then(|r| r.flags(id))
@@ -48,7 +47,7 @@ pub(crate) fn depth_cell(
         })
     };
     if let Some(index) = terrain.native_fixed_cell_index(coord[0], coord[1]) {
-        let cell = &terrain.cells()[index];
+        let cell = terrain.draw_cell_at(index);
         let overlay_id = overlays.and_then(|o| o.cell(cell.rx, cell.ry).overlay_id);
         DepthCell {
             coord: [cell.rx as i16, cell.ry as i16],
@@ -113,96 +112,66 @@ pub(crate) struct DepthWorld<'a> {
     pub(crate) frame: Option<&'a PresentationFrame>,
 }
 
-impl<'a> DepthWorld<'a> {
-    pub(crate) fn of(state: &'a AppState) -> Self {
-        Self {
-            runtime: state.match_state.sim_runtime.presentation(),
-            frame: state.match_state.sim_runtime.frame(),
-        }
-    }
+/// The body and any lifted shadow share the depth at the displayed
+/// position. A projected aircraft shadow has its own point instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UnitDepth {
+    pub z_adjust: i32,
+    pub split: bool,
+    /// Nonzero when the voxel shader adds the terrain term to `z_adjust`.
+    pub terrain_bits: u32,
 }
 
-/// Raw Unit composite predicate (0x73B1A8..0x73B207), not a draw-layer route.
-/// SHP infantry and aircraft never pass through this Unit vtable slot +0x55C.
-pub(crate) fn unit_bridge_split(
-    state: &AppState,
-    entity: &ObjectRecord,
-    unloading_body: bool,
-) -> bool {
-    unit_bridge_split_in(DepthWorld::of(state), entity, unloading_body)
-}
-
-/// [`unit_bridge_split`] in a given world.
-pub(super) fn unit_bridge_split_in(
-    world: DepthWorld<'_>,
-    entity: &ObjectRecord,
-    unloading_body: bool,
-) -> bool {
-    unit_bridge_condition(world, entity, unloading_body, true)
+fn navigating_to_factory(runtime: &crate::sim::runtime::SimRuntime, entity: &ObjectRecord) -> bool {
+    entity.has_destination
+        && entity
+            .first_contact()
+            .filter(|contact| contact.category.is_structure())
+            .and_then(|contact| {
+                runtime
+                    .resources
+                    .rules
+                    .object(runtime.view().interner().resolve(contact.type_ref))
+            })
+            .is_some_and(|object| object.weapons_factory)
 }
 
 /// Direct SHP Unit no-turret branch 0x73CE0D..0x73CE7F (stock SQD).
 /// It changes the whole body's a7 by -16 and a8 to gradient zero, with
 /// neither the composite's factory alternative nor its height > 16 test.
-pub(super) fn shp_unit_bridge_fudge(world: DepthWorld<'_>, entity: &ObjectRecord) -> bool {
-    if world
-        .runtime
-        .and_then(|rt| draw_type(rt, entity, true))
-        .is_some_and(|object| object.has_turret)
-    {
-        // SHP+Turret uses the offscreen composite instead; that missing SHP
-        // composition path is not replaced by the direct-body treatment.
-        return false;
-    }
-    unit_bridge_condition(world, entity, true, false)
-}
-
-fn unit_bridge_condition(
+pub(super) fn shp_unit_bridge_fudge(
     world: DepthWorld<'_>,
     entity: &ObjectRecord,
-    unloading_body: bool,
-    allow_factory: bool,
+    draw_coord: Option<[i32; 3]>,
 ) -> bool {
-    if entity.category() != EntityCategory::Unit {
+    if !entity.category().is_unit() {
         return false;
     }
     let Some(runtime) = world.runtime else {
         return false;
     };
-    let Some(object) = draw_type(runtime, entity, unloading_body) else {
+    let Some(object) = draw_type(runtime, entity, true) else {
         return false;
     };
-    if !object.too_big_to_fit_under_bridge {
+    if object.has_turret || !object.too_big_to_fit_under_bridge {
         return false;
     }
     let view = runtime.view();
-    let factory = allow_factory
-        && entity.navigation.nav_com().is_some()
-        && entity
-            .place
-            .contact0
-            .as_ref()
-            .filter(|contact| contact.category == EntityCategory::Structure)
-            .and_then(|contact| {
-                runtime
-                    .resources
-                    .rules
-                    .object(view.interner().resolve(contact.type_ref))
-            })
-            .is_some_and(|object| object.weapons_factory);
     let Some(terrain) = view.resolved_terrain() else {
-        return factory;
+        return false;
     };
-    let xy = crate::sim::movement::ground_pose::position_world_xy(&entity.position);
+    let [x, y] = draw_coord.map_or([entity.hud.location.x, entity.hud.location.y], |p| {
+        [p[0], p[1]]
+    });
     crate::render::foot_depth::unit_composite_split(
         FootDepthContext {
-            cell: [(xy[0] / 256) as i16, (xy[1] / 256) as i16],
+            cell: [(x / 256) as i16, (y / 256) as i16],
             on_bridge: entity.on_bridge(),
             bridge_set_base: terrain.concrete_bridge_set_base(),
             ..Default::default()
         },
         object.too_big_to_fit_under_bridge,
-        factory,
+        false,
         |coord| {
             depth_cell(
                 terrain,
@@ -220,13 +189,21 @@ fn unit_bridge_condition(
 /// 00825500 at005195AF. TechnoClass::DrawSHP @00705E00 includes that caller
 /// input in both Foot (00706024) and height-only (0070603D) body depth before
 /// the common -2 (00706430); its separate shadow depth does not use it.
-pub(super) fn shp_z_adjust(world: DepthWorld<'_>, entity: &ObjectRecord) -> f32 {
-    let caller_z_adjust: i32 = if entity.category() == EntityCategory::Infantry {
+pub(super) fn shp_z_adjust(
+    world: DepthWorld<'_>,
+    entity: &ObjectRecord,
+    draw_coord: Option<[i32; 3]>,
+) -> f32 {
+    let caller_z_adjust: i32 = if entity.category().is_infantry() {
         -10
     } else {
         0
     };
-    let world_z = entity.place.world_z_leptons_off_map;
+    let [x, y, world_z] = draw_coord.unwrap_or([
+        entity.hud.location.x,
+        entity.hud.location.y,
+        entity.place.world_z_leptons_off_map,
+    ]);
     let height_only = caller_z_adjust
         .wrapping_sub(adjust_for_z_standard(world_z))
         .wrapping_sub(2);
@@ -239,7 +216,7 @@ pub(super) fn shp_z_adjust(world: DepthWorld<'_>, entity: &ObjectRecord) -> f32 
     let Some(terrain) = world.runtime.and_then(|rt| rt.view().resolved_terrain()) else {
         return height_only as f32;
     };
-    let xy = crate::sim::movement::ground_pose::position_world_xy(&entity.position);
+    let xy = [x, y];
     let cell = depth_cell(
         terrain,
         None,
@@ -268,7 +245,7 @@ pub(super) fn shp_z_adjust(world: DepthWorld<'_>, entity: &ObjectRecord) -> f32 
         )
     };
     if height_above_ground == 0 {
-        unit_z_adjust_in(world, entity, true, None)
+        unit_z_adjust(world, entity, true, draw_coord)
             .wrapping_add(caller_z_adjust)
             .wrapping_sub(2) as f32
     } else {
@@ -276,60 +253,133 @@ pub(super) fn shp_z_adjust(world: DepthWorld<'_>, entity: &ObjectRecord) -> f32 
     }
 }
 
-/// Foot 0x4DAFC0 used by VXL body/shadow and OREGATH. `unloading_body` selects
-/// only the proven Unit+6C4 temporary UnloadingClass substitution at 0x73D2C4;
-/// camouflage/NoSpawnAlt art must not replace the depth coefficients.
-/// Aircraft keep Foot's vt+0x2EC (vtable `0x7E22A4` slot = 0x4DAFC0), which
-/// Render 0x707206 asks for every class. Aircraft's shadow caller temporarily
-/// SetHeights the object; its read-only adapter supplies that world Z here
-/// instead of changing the simulation.
-pub(crate) fn unit_z_adjust(
-    state: &AppState,
-    entity: &ObjectRecord,
-    unloading_body: bool,
-    world_z_override: Option<i32>,
-) -> i32 {
-    unit_z_adjust_in(
-        DepthWorld::of(state),
-        entity,
-        unloading_body,
-        world_z_override,
-    )
+/// Kratos `FootClass_GetZAdjustment` hook (`0x4DB091`): a non-train Stand
+/// returns its master's `GetZAdjustment` instead of its own Foot value. With a
+/// building master, `ZOffset < 0` adds 3; otherwise it adds
+/// `-AdjustForZ(stand.GetZ())`, the building's minimum `BuildingAnim[0..0x15].ZAdjust`
+/// (including slot 9), and -14.
+fn kratos_stand_z_adjust_in(world: DepthWorld<'_>, entity: &ObjectRecord) -> Option<i32> {
+    let stand = entity.details().stand?;
+    if stand.is_train {
+        return None;
+    }
+    let master = world.frame?.object(stand.master)?;
+    let mut z = unit_z_adjust(world, master, false, None);
+    if master.category() == EntityCategory::Structure {
+        if stand.z_offset < 0 {
+            z = z.wrapping_add(3);
+        } else {
+            z = z.wrapping_sub(adjust_for_z_standard(entity.place.world_z_leptons_off_map));
+            let mut min_z_adjust = 0i32;
+            if let Some(runtime) = world.runtime {
+                let view = runtime.view();
+                let rules = &runtime.resources.rules;
+                let type_name = view.interner().resolve(master.type_ref());
+                if let Some(object) = rules.object(type_name) {
+                    (_, min_z_adjust) = crate::rules::art_data::building_anim_sort_and_z_extremes(
+                        rules.art(),
+                        type_name,
+                        object,
+                    );
+                }
+            }
+            z = z.wrapping_add(min_z_adjust).wrapping_sub(14);
+        }
+    }
+    Some(z)
 }
 
-pub(super) fn unit_z_adjust_in(
+/// Draw the unloading body with its own depth coefficients. Camouflage
+/// and alternative art keep the actor's coefficients. Aircraft shadows
+/// supply their projected height through the draw coordinate.
+pub(super) fn unit_z_adjust(
     world: DepthWorld<'_>,
     entity: &ObjectRecord,
     unloading_body: bool,
-    world_z_override: Option<i32>,
+    draw_coord: Option<[i32; 3]>,
 ) -> i32 {
-    let world_z = world_z_override.unwrap_or(entity.place.world_z_leptons_off_map);
+    unit_depth(world, entity, unloading_body, draw_coord).z_adjust
+}
+
+/// One terrain walk supplies both the vertical adjustment and the raw
+/// bridge tests. The split uses the column score before any type multipliers.
+pub(super) fn unit_depth(
+    world: DepthWorld<'_>,
+    entity: &ObjectRecord,
+    unloading_body: bool,
+    draw_coord: Option<[i32; 3]>,
+) -> UnitDepth {
+    let mut depth = resolve_depth(world, entity, unloading_body, draw_coord, None, None);
+    if let Some(z) = kratos_stand_z_adjust_in(world, entity) {
+        depth.z_adjust = z;
+    }
+    depth
+}
+
+/// Keep the tile cache inside the visitor that borrows this picture.
+pub(super) fn voxel_depths<'a>(
+    runtime: &'a crate::sim::runtime::SimRuntime,
+    frame: &'a PresentationFrame,
+) -> impl FnMut(
+    &ObjectRecord,
+    [i32; 3],
+    Option<&mut crate::render::foot_depth::gpu::DepthPages>,
+) -> UnitDepth
++ 'a {
+    let world = DepthWorld {
+        runtime: Some(runtime),
+        frame: Some(frame),
+    };
+    let mut grid = crate::render::foot_depth::DepthGrid::default();
+    move |entity, xyz, pages| resolve_depth(world, entity, true, Some(xyz), Some(&mut grid), pages)
+}
+
+fn resolve_depth(
+    world: DepthWorld<'_>,
+    entity: &ObjectRecord,
+    unloading_body: bool,
+    draw_coord: Option<[i32; 3]>,
+    grid: Option<&mut crate::render::foot_depth::DepthGrid>,
+    pages: Option<&mut crate::render::foot_depth::gpu::DepthPages>,
+) -> UnitDepth {
+    // Shadows and bodies query the cell under the displayed world position.
+    let [x, y, world_z] = draw_coord.unwrap_or_else(|| {
+        [
+            entity.hud.location.x,
+            entity.hud.location.y,
+            entity.place.world_z_leptons_off_map,
+        ]
+    });
+    let height_only = |split| UnitDepth {
+        z_adjust: adjust_for_z_standard(world_z).wrapping_neg(),
+        split,
+        terrain_bits: 0,
+    };
     if !matches!(
         entity.category(),
         EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
     ) {
-        return adjust_for_z_standard(world_z).wrapping_neg();
+        return height_only(false);
     }
     let Some(runtime) = world.runtime else {
-        return adjust_for_z_standard(world_z).wrapping_neg();
+        return height_only(false);
     };
     let view = runtime.view();
+    let object = draw_type(runtime, entity, unloading_body);
+    let too_big = entity.category().is_unit()
+        && object.is_some_and(|o| o.too_big_to_fit_under_bridge);
+    let factory = too_big && navigating_to_factory(runtime, entity);
     let Some(terrain) = view.resolved_terrain() else {
-        return adjust_for_z_standard(world_z).wrapping_neg();
+        return height_only(factory);
     };
     let sim = &runtime.simulation;
-    let object = draw_type(runtime, entity, unloading_body);
-    let xy = crate::sim::movement::ground_pose::position_world_xy(&entity.position);
+    let xy = [x, y];
     // ObjectClass cell getter 0x41BEA0 truncates signed coordinates toward zero.
     let coord = [(xy[0] / 256) as i16, (xy[1] / 256) as i16];
-    let special = if entity.category() == EntityCategory::Unit {
-        let contact = entity
-            .place
-            .contact0
-            .as_ref()
-            .filter(|_| entity.tether.has_partner());
+    let special = if entity.category().is_unit() {
+        let contact = entity.first_contact().filter(|_| entity.tethered);
         if contact.is_some_and(|other| {
-            other.category == EntityCategory::Structure && other.mission.effective().raw() == 16
+            other.category.is_structure() && other.mission.effective().raw() == 16
         }) {
             Some(-3)
         } else if object.is_some_and(|o| o.harvester) {
@@ -355,37 +405,57 @@ pub(super) fn unit_z_adjust_in(
     } else {
         None
     };
+    let body_facing_now = entity.primary_facing;
     let context = FootDepthContext {
         cell: coord,
         on_bridge: entity.on_bridge(),
-        facing_u16: entity.body_facing_current(view.session().binary_frame()),
+        facing_u16: body_facing_now,
         world_z_leptons: world_z,
         // Drive 0x4B4870, Ship 0x6A3EA0, and the shared 0x55ABA0 inherited
         // by Walk/Hover/Fly/Jumpjet/Teleport all return zero at loco slot +0x38.
         // Tunnel overrides it with Z_Adjust 0x00729E50, which also adds how
         // far the owner's Z projects below the floor Map 0x00578080 reads.
-        locomotor_z: entity
-            .locomotor
-            .as_ref()
-            .and_then(|loco| loco.tunnel_runtime())
-            .map_or(0, |tunnel| {
-                let floor_rows = floor_probe(terrain, xy[0], xy[1]).map_or(0, |(floor, _)| {
-                    adjust_for_z_standard(floor).wrapping_sub(adjust_for_z_standard(world_z))
-                });
-                let frame = view.session().binary_frame();
-                tunnel.draw_z_adjust(frame, entity.body_facing_current(frame), floor_rows)
-            }),
+        locomotor_z: entity.tunnel().map_or(0, |tunnel| {
+            let floor_rows = floor_probe(terrain, xy[0], xy[1]).map_or(0, |(floor, _)| {
+                adjust_for_z_standard(floor).wrapping_sub(adjust_for_z_standard(world_z))
+            });
+            let frame = view.session().binary_frame();
+            tunnel.draw_z_adjust(frame, body_facing_now, floor_rows)
+        }),
         bridge_set_base: terrain.concrete_bridge_set_base(),
         unit_special_adjustment: special,
     };
-    crate::render::foot_depth::foot_z_adjust(context, coefficients(object), |requested| {
-        depth_cell(
-            terrain,
-            view.overlay_grid(),
-            Some(runtime.resources.rules.overlay_registry()),
-            requested,
-        )
-    })
+    let overlays = view.overlay_grid();
+    let registry = Some(runtime.resources.rules.overlay_registry());
+    let lookup = |requested| depth_cell(terrain, overlays, registry, requested);
+    let coeff = coefficients(object);
+    // Ordinary units can send one terrain address for the body and its
+    // shadows. The page rejects bridges, tunnels, map edges and aliases.
+    if let Some(pages) = pages
+        && entity.category().is_unit()
+        && !factory
+        && !context.on_bridge
+        && context.locomotor_z == 0
+        && special.is_none()
+        && coeff.cliff == 10
+    {
+        let mut depth = height_only(false);
+        if depth.z_adjust.unsigned_abs() <= crate::render::foot_depth::gpu::MAX_ADJUST as u32 {
+            depth.terrain_bits = pages.gradient(coord, body_facing_now, lookup);
+            if depth.terrain_bits != 0 {
+                return depth;
+            }
+        }
+    }
+    let terms = match grid {
+        Some(grid) => grid.terms(context, coeff, lookup),
+        None => crate::render::foot_depth::foot_depth_terms(context, coeff, lookup),
+    };
+    UnitDepth {
+        z_adjust: terms.z_adjust,
+        terrain_bits: 0,
+        split: factory || (too_big && terms.near_bridge && terms.column_score == 0),
+    }
 }
 
 #[cfg(all(test, tests_app_presentation_instances))]

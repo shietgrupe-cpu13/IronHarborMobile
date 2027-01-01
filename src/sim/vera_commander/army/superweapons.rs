@@ -1,0 +1,1042 @@
+//! Commander-driven tactical superweapons for Brutal VERA AI (`MultiTactics=yes`).
+//!
+//! Retail `AI_TryFireSW` skips Iron Curtain and Chronosphere because original
+//! AI fired them through team scripts, which Brutal VERA AI disables. This
+//! module uses the exact player `Command::LaunchSuperWeapon` path for:
+//! - **Iron Curtain**: shields advancing armored spearheads (never hitting any
+//!   3x3 box containing friendly infantry) or saves a threatened key building.
+//! - **Chronosphere**: sinks visible clusters of enemy heavy armor into deep
+//!   water, or warps a friendly armored strike group behind enemy lines onto a
+//!   passable 3x3 landing zone (never hitting friendly infantry).
+
+mod grid;
+
+pub(super) fn imminent_sphere(sim: &Simulation, rules: &RuleSet, owner: InternedId) -> bool {
+    find_ready_super(sim, rules, owner, SuperWeaponKind::ChronoSphere).is_some()
+        || sphere_eta(sim, rules, owner).is_some_and(|eta| eta <= 180)
+}
+
+pub(super) fn staging(order: &LastOrder, frame: u32) -> bool {
+    grid::staging(order, frame)
+}
+use super::tactics::friendly_infantry_in_3x3;
+use super::*;
+use crate::rules::superweapon_type::SuperWeaponKind;
+
+/// Minimum vehicle cluster worth before launching Iron Curtain or Chronosphere.
+pub(super) const MIN_CLUSTER_VALUE: i64 = 2400;
+/// Minimum friendly vehicles in a Chronosphere backdoor drop.
+const MIN_CHRONO_DROP_UNITS: usize = 3;
+/// Minimum friendly vehicles in an Iron Curtain armored push.
+const MIN_IC_PUSH_UNITS: usize = 2;
+
+/// Runs Iron Curtain and Chronosphere tactics.
+///
+/// Returns unit IDs newly warped into `state.raiders` on this think (excluded
+/// from `main` immediately; `transports::air_drops` leads `state.raiders` on
+/// subsequent thinks).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "commander superweapon pass inputs, kept explicit"
+)]
+pub(super) fn manage_superweapons(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    memory: &Memory,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    state: &mut ArmyState,
+    orders: &mut Orders<'_>,
+    main: &[&Own],
+    enemy_buildings: &[(u64, (u16, u16), InternedId)],
+    log: &mut Vec<String>,
+) -> Vec<u64> {
+    if !tuning.multi_tactics
+        || tuning.turtle
+        || !sim.session().game_options().super_weapons
+        || module_claims(
+            sim.houses(),
+            sim.ext_modules(),
+            view.owner,
+            vera20k_wasm_ext_abi::DOMAIN_SUPER_WEAPONS,
+        )
+    {
+        return Vec::new();
+    }
+
+    try_iron_curtain(sim, rules, view, profiles, state, orders, main, tuning.next_gen, log);
+    try_chronosphere(
+        sim,
+        rules,
+        view,
+        memory,
+        profiles,
+        tuning,
+        state,
+        orders,
+        main,
+        enemy_buildings,
+        log,
+    )
+}
+
+/// Start buying the strike group while the sphere is charging.
+pub(crate) fn sphere_eta(sim: &Simulation, rules: &RuleSet, owner: InternedId) -> Option<i32> {
+    let supers = sim.super_weapons().get(&owner)?;
+    let frame = sim.session().binary_frame() as i32;
+    rules
+        .super_weapon_order
+        .iter()
+        .filter_map(|name| {
+            let ty = rules.super_weapon(name)?;
+            if ty.kind != SuperWeaponKind::ChronoSphere
+                || ty.use_charge_drain
+                || (rules.ares_form() && ty.money_amount != 0)
+            {
+                return None;
+            }
+            let instance = supers.get(&sim.interner().get(name)?)?;
+            (instance.is_active() && !instance.is_ready() && !instance.is_suspended())
+                .then(|| instance.charge_remaining(frame))
+                .filter(|&eta| eta > 0)
+        })
+        .min()
+}
+
+/// Finds a ready, launchable superweapon of `kind` owned by `view.owner`.
+fn find_ready_super<'a>(
+    sim: &Simulation,
+    rules: &'a RuleSet,
+    owner: InternedId,
+    kind: SuperWeaponKind,
+) -> Option<(
+    InternedId,
+    &'a crate::rules::superweapon_type::SuperWeaponType,
+)> {
+    let house_supers = sim.super_weapons().get(&owner)?;
+    let ares = rules.ares_form();
+    for name in &rules.super_weapon_order {
+        let Some(sw) = rules.super_weapon(name) else {
+            continue;
+        };
+        if sw.kind != kind || sw.use_charge_drain || (ares && sw.money_amount != 0) {
+            continue;
+        }
+        let Some(sw_type_id) = sim.interner().get(name) else {
+            continue;
+        };
+        if house_supers
+            .get(&sw_type_id)
+            .is_some_and(|inst| inst.is_active() && inst.is_ready() && !inst.is_suspended())
+        {
+            return Some((sw_type_id, sw));
+        }
+    }
+    None
+}
+
+/// Resolves the paired ChronoWarp superweapon type ID for a ChronoSphere.
+fn find_chrono_warp(
+    sim: &Simulation,
+    rules: &RuleSet,
+    sphere: &crate::rules::superweapon_type::SuperWeaponType,
+) -> Option<InternedId> {
+    if rules.ares_form() {
+        let name = crate::sim::superweapon::ares_chrono_warp_for(rules, sphere)?;
+        return sim.interner().get(name);
+    }
+    for name in &rules.super_weapon_order {
+        let Some(sw) = rules.super_weapon(name) else {
+            continue;
+        };
+        if sw.kind != SuperWeaponKind::ChronoWarp {
+            continue;
+        }
+        let matches_pre = crate::sim::superweapon::pre_dependent(rules, sw)
+            .is_none_or(|(_, pre)| pre.id.eq_ignore_ascii_case(&sphere.id));
+        if matches_pre && let Some(id) = sim.interner().get(name) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "superweapon evaluation inputs, kept explicit"
+)]
+fn try_iron_curtain(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    profiles: &Profiles,
+    state: &mut ArmyState,
+    orders: &mut Orders<'_>,
+    main: &[&Own],
+    assemble: bool,
+    log: &mut Vec<String>,
+) {
+    let Some((sw_type_id, _)) =
+        find_ready_super(sim, rules, view.owner, SuperWeaponKind::IronCurtain)
+    else {
+        return;
+    };
+
+    // Priority 1: Shield an advancing armored spearhead closing on enemy fire.
+    if state.mode == Mode::Advance {
+        let candidates: Vec<&Own> = main
+            .iter()
+            .copied()
+            .filter(|u| {
+                u.kind == Kind::Vehicle
+                    && !u.invulnerable
+                    && !u.docked
+                    && (state.wave.contains(&u.id) || state.relief.contains(&u.id))
+            })
+            .filter(|u| {
+                distance_sq(u.cell, state.target_cell) <= 20 * 20
+                    || view.contacts().any(|e| {
+                        (e.kind == Kind::Defense || e.kind.fights())
+                            && distance_sq(e.cell, u.cell) <= 12 * 12
+                    })
+            })
+            .collect();
+
+        if assemble && grid::gather(sim, view, profiles, state, orders, &candidates, false) {
+            return;
+        }
+        let mut best: Option<(i64, usize, (u16, u16))> = None;
+        for &anchor in &candidates {
+            let center = anchor.cell;
+            if friendly_infantry_in_3x3(view, profiles, center) {
+                continue;
+            }
+            let (cx, cy) = (i32::from(center.0), i32::from(center.1));
+            // Never grant 45s invulnerability to an adjacent enemy tank or building.
+            let enemy_shielded = view.contacts().any(|e| {
+                if e.kind.building() {
+                    building_overlaps_3x3(sim, rules, e.cell, e.type_id, center)
+                } else {
+                    e.kind != Kind::Infantry
+                        && (i32::from(e.cell.0) - cx).abs() <= 1
+                        && (i32::from(e.cell.1) - cy).abs() <= 1
+                }
+            });
+            if enemy_shielded {
+                continue;
+            }
+            let mut value: i64 = 0;
+            let mut count: usize = 0;
+            for &unit in &candidates {
+                if (i32::from(unit.cell.0) - cx).abs() <= 1
+                    && (i32::from(unit.cell.1) - cy).abs() <= 1
+                {
+                    value += i64::from(profiles.get(unit.type_id).map_or(0, |p| p.cost));
+                    count += 1;
+                }
+            }
+            if count >= MIN_IC_PUSH_UNITS
+                && value >= MIN_CLUSTER_VALUE
+                && best.is_none_or(|(v, c, cell)| {
+                    (value, count, std::cmp::Reverse(center)) > (v, c, std::cmp::Reverse(cell))
+                })
+            {
+                best = Some((value, count, center));
+            }
+        }
+        if let Some((value, count, cell)) = best {
+            orders.launch_super_weapon(sw_type_id, cell);
+            if assemble {
+                let push: Vec<_> = candidates.iter().copied()
+                    .filter(|u| grid::inside(u.cell, cell)).collect();
+                for u in &push { state.orders.remove(&u.id); }
+                orders.attack_move(state, &push, state.target_cell);
+                for u in push { orders.hold(u.id); }
+            }
+            log.push(format!(
+                "superweapon: Iron Curtain on {} advancing vehicles worth {} at {:?}",
+                count, value, cell
+            ));
+            return;
+        }
+    }
+
+    // Priority 2: Save a critical friendly building under heavy attack.
+    let best_building = view
+        .own
+        .iter()
+        .filter(|b| b.kind.building() && !b.invulnerable)
+        .filter(|b| !friendly_infantry_in_3x3(view, profiles, b.cell))
+        .filter_map(|b| {
+            let profile = profiles.get(b.type_id)?;
+            if b.hp * 100 >= profile.hp.max(1) * 55 {
+                return None;
+            }
+            let ty = sim.interner().object_type(b.type_id, rules)?;
+            let critical = ty.construction_yard
+                || ty.super_weapon.is_some()
+                || ty.factory_type().is_some()
+                || profile.refinery
+                || rules
+                    .build_tech_types
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&ty.id));
+            if !critical {
+                return None;
+            }
+            let threatened = view
+                .contacts()
+                .any(|e| e.kind.fights() && distance_sq(e.cell, b.cell) <= 12 * 12);
+            threatened.then_some((building_worth(profiles, b.type_id), b.id, b.cell, b.type_id))
+        })
+        .max_by_key(|&(worth, id, _, _)| (worth, std::cmp::Reverse(id)));
+
+    if let Some((_, _, cell, type_id)) = best_building {
+        orders.launch_super_weapon(sw_type_id, cell);
+        log.push(format!(
+            "superweapon: Iron Curtain saves {} at {:?}",
+            sim.interner().resolve(type_id),
+            cell
+        ));
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "superweapon evaluation inputs, kept explicit"
+)]
+fn try_chronosphere(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    memory: &Memory,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    state: &mut ArmyState,
+    orders: &mut Orders<'_>,
+    main: &[&Own],
+    enemy_buildings: &[(u64, (u16, u16), InternedId)],
+    log: &mut Vec<String>,
+) -> Vec<u64> {
+    let Some((sphere_id, sphere_sw)) =
+        find_ready_super(sim, rules, view.owner, SuperWeaponKind::ChronoSphere)
+    else {
+        if tuning.next_gen && !enemy_buildings.is_empty()
+            && sphere_eta(sim,rules,view.owner).is_some_and(|eta| eta<=450)
+            && state.mode != Mode::Retreat
+        {
+            let waiting: Vec<_> = main.iter().copied().filter(|u| {
+                !out_with_attack(state, u.id) && !orders.held(u.id)
+                    && distance_sq(u.cell, view.base_center) <= 32 * 32
+            }).collect();
+            if !grid::gather(sim,view,profiles,state,orders,&waiting,true)
+                && let Some((_,ids,_))=find_friendly_chrono_cluster(view, profiles, &waiting, true)
+                && ids.len()==9 {
+                for &id in &ids {
+                    if view.unit(id).is_some_and(|u| u.mission == Some(MissionType::Move)) {
+                        orders.push([Command::Stop { entity_id: id }]);
+                    }
+                    orders.hold(id);
+                }
+                return ids;
+            }
+            return grid::assembling(&waiting, state, orders);
+        }
+        return Vec::new();
+    };
+    let Some(warp_id) = find_chrono_warp(sim, rules, sphere_sw) else {
+        return Vec::new();
+    };
+
+    let armor = enemy_cluster(view, profiles, false, tuning.next_gen)
+        .filter(|&(cell, _, _)| !tuning.next_gen || !pure_terrain(sim, cell, true));
+    let navy = tuning.next_gen.then(|| enemy_cluster(view, profiles, true, true)).flatten();
+    let remove_enemy = |orders: &mut Orders<'_>, log: &mut Vec<String>| {
+        let beach = || {
+            let cluster = navy?;
+            let obstacles = LandingObstacles::read(sim, rules, view, memory, false);
+            let land = find_square(view, |cell| {
+                !grid::inside(cell, cluster.0) && is_clear_land_3x3(sim, rules, view, &obstacles, cell)
+                    && pure_terrain(sim, cell, false)
+            })?;
+            Some((cluster, land, "beaches"))
+        };
+        let sink = || {
+            let cluster = armor?;
+            let water = find_water_3x3(sim, view)?;
+            (!tuning.next_gen || !grid::inside(water, cluster.0)).then_some((cluster, water, "sinks"))
+        };
+        let target = if navy.map(|c| c.1) > armor.map(|c| c.1) {
+            beach().or_else(sink)
+        } else {
+            sink().or_else(beach)
+        };
+        if let Some(((src, value, count), dest, action)) = target {
+            orders.launch_super_weapon(sphere_id, src);
+            orders.launch_super_weapon(warp_id, dest);
+            log.push(format!("superweapon: Chronosphere {action} {count} enemy units scored {value} from {src:?} to {dest:?}"));
+        }
+        Vec::new()
+    };
+    if (!tuning.next_gen && armor.is_some() && find_water_3x3(sim, view).is_some()) || (tuning.next_gen && state.mode == Mode::Retreat) {
+        return remove_enemy(orders, log);
+    }
+    let available: Vec<_> = main.iter().copied()
+        .filter(|u| !orders.held(u.id) && !out_with_attack(state, u.id))
+        .collect();
+    let main = if tuning.next_gen { &available[..] } else { main };
+    if tuning.next_gen && !enemy_buildings.is_empty()
+        && grid::gather(sim, view, profiles, state, orders, main, true)
+    {
+        return grid::assembling(main, state, orders);
+    }
+    let Some((src, squad_ids, value)) = find_friendly_chrono_cluster(view, profiles, main, tuning.next_gen) else {
+        return remove_enemy(orders, log);
+    };
+    let offsets: Vec<_> = squad_ids
+        .iter()
+        .filter_map(|&id| view.unit(id))
+        .map(|u| {
+            (
+                i32::from(u.cell.0) - i32::from(src.0),
+                i32::from(u.cell.1) - i32::from(src.1),
+            )
+        })
+        .collect();
+    let Some((target_id, target_cell, landing)) = find_chrono_landing(
+        sim,
+        rules,
+        view,
+        memory,
+        profiles,
+        tuning,
+        state,
+        enemy_buildings,
+        value,
+        &offsets,
+    ) else {
+        return remove_enemy(orders, log);
+    };
+
+    orders.launch_super_weapon(sphere_id, src);
+    orders.launch_super_weapon(warp_id, landing);
+    state.wave.retain(|id| !squad_ids.contains(id));
+    for &id in &squad_ids {
+        state.raiders.insert(id, target_id);
+    }
+    log.push(format!(
+        "superweapon: Chronosphere drops {} vehicles worth {} from {:?} to {:?} onto {} at {:?}",
+        squad_ids.len(),
+        value,
+        src,
+        landing,
+        memory
+            .objects
+            .get(&target_id)
+            .map_or("?", |o| sim.interner().resolve(o.type_id)),
+        target_cell
+    ));
+    squad_ids
+}
+
+fn is_sinkable_enemy_vehicle(profile: &Profile) -> bool {
+    matches!(profile.kind, Kind::Vehicle | Kind::Harvester | Kind::Mcv)
+        && !profile.flies
+        && !profile.naval
+        && !matches!(
+            profile.zone,
+            MovementZone::Amphibious
+                | MovementZone::AmphibiousCrusher
+                | MovementZone::AmphibiousDestroyer
+                | MovementZone::Water
+                | MovementZone::WaterBeach
+        )
+}
+
+fn enemy_cluster(view: &View, profiles: &Profiles, ships: bool, adaptive: bool) -> Option<((u16, u16), i64, usize)> {
+    // Tally each cell once. Score the nine cells around each tank,
+    // keeping friendly fire exclusions and a total tie break by cell.
+    use vera20k_util::util::lookup_hash::LookupMap;
+    let mut cells = LookupMap::<(u16, u16), (i64, usize, bool)>::default();
+    for enemy in view.contacts().filter(|e| !e.invulnerable) {
+        if let Some(profile) = profiles
+            .get(enemy.type_id)
+            .filter(|p| if ships {
+                p.naval && matches!(p.zone, MovementZone::Water | MovementZone::WaterBeach)
+                    && p.kind == Kind::Naval
+            } else {
+                is_sinkable_enemy_vehicle(p)
+            })
+        {
+            let (worth, count, _) = cells.entry(enemy.cell).or_default();
+            *worth += if adaptive && profile.kind == Kind::Harvester {
+                i64::from(profile.cost) / 4
+            } else {
+                i64::from(profile.cost)
+            };
+            *count += 1;
+        }
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    for unit in view.own.iter().filter(|u| !u.kind.building()) {
+        cells.entry(unit.cell).or_default().2 = true;
+    }
+    for ally in view
+        .allies
+        .iter()
+        .filter(|u| !u.category.is_structure())
+    {
+        cells.entry(ally.cell).or_default().2 = true;
+    }
+    cells
+        .iter()
+        .filter_map(|(&(x, y), &(_, count, _))| {
+            if count == 0 {
+                return None;
+            }
+            let (mut value, mut tanks) = (0, 0);
+            for row in y.saturating_sub(1)..=y.saturating_add(1) {
+                for col in x.saturating_sub(1)..=x.saturating_add(1) {
+                    if let Some(&(worth, n, friendly)) = cells.get(&(col, row)) {
+                        if friendly {
+                            return None;
+                        }
+                        value += worth;
+                        tanks += n;
+                    }
+                }
+            }
+            (value >= if ships { 2000 } else { MIN_CLUSTER_VALUE }).then_some((value, tanks, std::cmp::Reverse((x, y))))
+        })
+        .max()
+        .map(|(value, count, std::cmp::Reverse(cell))| (cell, value, count))
+}
+
+fn is_pure_water_3x3(sim: &Simulation, center: (u16, u16)) -> bool {
+    pure_terrain(sim, center, true)
+}
+
+fn pure_terrain(sim: &Simulation, center: (u16, u16), water: bool) -> bool {
+    let Some(grid) = sim.zone_grid() else {
+        return false;
+    };
+    let (Some(water_map), Some(land_map)) = (
+        grid.map_for(MovementZone::Water),
+        grid.map_for(MovementZone::Normal),
+    ) else {
+        return false;
+    };
+    let terrain = sim.resolved_terrain();
+    let (cx, cy) = (i32::from(center.0), i32::from(center.1));
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let (x, y) = (cx + dx, cy + dy);
+            if x < 1 || y < 1 || x > i32::from(u16::MAX) || y > i32::from(u16::MAX) {
+                return false;
+            }
+            let (ux, uy) = (x as u16, y as u16);
+            if (water_map.zone_at(ux, uy, MovementLayer::Ground) != ZONE_INVALID) != water
+                || (land_map.zone_at(ux, uy, MovementLayer::Ground) != ZONE_INVALID) == water
+            {
+                return false;
+            }
+            if terrain
+                .and_then(|t| t.cell(ux, uy))
+                .is_some_and(|c| c.bridge_facts.has_structural_bridge())
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn find_water_3x3(sim: &Simulation, view: &View) -> Option<(u16, u16)> {
+    find_square(view, |cell| is_pure_water_3x3(sim, cell))
+}
+
+fn find_square(view: &View, accepts: impl Fn((u16, u16)) -> bool) -> Option<(u16, u16)> {
+    let (w, h) = view.map_size;
+    if w < 4 || h < 4 {
+        return None;
+    }
+    // Coarse deterministic lattice scan (step 4 cells) keeps cost negligible.
+    let mut y = 2u16;
+    while y.saturating_add(2) < h {
+        let mut x = 2u16;
+        while x.saturating_add(2) < w {
+            let cell = (x, y);
+            if accepts(cell) {
+                return Some(cell);
+            }
+            let Some(next_x) = x.checked_add(4) else {
+                break;
+            };
+            x = next_x;
+        }
+        let Some(next_y) = y.checked_add(4) else {
+            break;
+        };
+        y = next_y;
+    }
+    None
+}
+
+fn find_friendly_chrono_cluster(
+    view: &View,
+    profiles: &Profiles,
+    main: &[&Own],
+    prefer_strikers: bool,
+) -> Option<((u16, u16), Vec<u64>, i64)> {
+    let vehicles: Vec<&Own> = main
+        .iter()
+        .copied()
+        .filter(|u| {
+            u.kind == Kind::Vehicle
+                && !u.docked
+                && !u.deployed
+                && !u.deploy_transitioning
+                && !u.invulnerable
+        })
+        .collect();
+    let mut best: Option<(usize, i64, usize, (u16, u16), Vec<u64>)> = None;
+    for &anchor in &vehicles {
+        let center = anchor.cell;
+        // CRITICAL: Chronosphere kills infantry and organic units in the 3x3 box!
+        if friendly_infantry_in_3x3(view, profiles, center) {
+            continue;
+        }
+        let (cx, cy) = (i32::from(center.0), i32::from(center.1));
+        // Never warp allied units, non-combat/excluded own units (Harvester,
+        // MCV, Transport, scout, etc.), or enemy vehicles along with our squad.
+        let bystander_inside = view.allies.iter().any(|a| {
+            !a.category.is_structure()
+                && (i32::from(a.cell.0) - cx).abs() <= 1
+                && (i32::from(a.cell.1) - cy).abs() <= 1
+        }) || view.own.iter().any(|u| {
+            !u.kind.building()
+                && (i32::from(u.cell.0) - cx).abs() <= 1
+                && (i32::from(u.cell.1) - cy).abs() <= 1
+                && !vehicles.iter().any(|v| v.id == u.id)
+        }) || view.contacts().any(|e| {
+            !e.kind.building()
+                && (i32::from(e.cell.0) - cx).abs() <= 1
+                && (i32::from(e.cell.1) - cy).abs() <= 1
+        });
+        if bystander_inside {
+            continue;
+        }
+        let mut strikers = 0;
+        let mut ids = Vec::new();
+        let mut value: i64 = 0;
+        for &u in &vehicles {
+            if (i32::from(u.cell.0) - cx).abs() <= 1 && (i32::from(u.cell.1) - cy).abs() <= 1 {
+                ids.push(u.id);
+                if let Some(profile) = profiles.get(u.type_id) {
+                    strikers += usize::from(prefer_strikers && profile.chrono_striker);
+                    value += i64::from(profile.cost);
+                }
+            }
+        }
+        ids.sort_unstable();
+        if ids.len() >= MIN_CHRONO_DROP_UNITS
+            && value >= MIN_CLUSTER_VALUE
+            && best.as_ref().is_none_or(|&(p, v, c, cell, _)| {
+                (strikers, value, ids.len(), std::cmp::Reverse(center)) > (p, v, c, std::cmp::Reverse(cell))
+            })
+        {
+            best = Some((strikers, value, ids.len(), center, ids));
+        }
+    }
+    best.map(|(_, v, _, cell, ids)| (cell, ids, v))
+}
+
+fn building_overlaps_3x3(
+    sim: &Simulation,
+    rules: &RuleSet,
+    origin: (u16, u16),
+    type_id: InternedId,
+    center: (u16, u16),
+) -> bool {
+    let (fw, fh) = sim
+        .interner()
+        .object_type(type_id, rules)
+        .map_or((3i32, 3i32), |ty| {
+            let (w, h) = ty.foundation.dimensions();
+            (i32::from(w.max(1)), i32::from(h.max(1)))
+        });
+    let (bx, by) = (i32::from(origin.0), i32::from(origin.1));
+    let (cx, cy) = (i32::from(center.0), i32::from(center.1));
+    bx <= cx + 1 && bx + fw - 1 >= cx - 1 && by <= cy + 1 && by + fh - 1 >= cy - 1
+}
+
+/// The occupants do not change between candidate landing cells. Keep
+/// building footprints as rectangles and index mobile blockers by cell.
+struct LandingObstacles {
+    cells: BTreeSet<(u16, u16)>,
+    buildings: BTreeSet<((u16, u16), InternedId)>,
+}
+
+impl LandingObstacles {
+    fn read(sim: &Simulation, rules: &RuleSet, view: &View, memory: &Memory, crush: bool) -> Self {
+        let mut cells = BTreeSet::new();
+        let mut buildings = BTreeSet::new();
+        for b in memory.objects.values().filter(|b| b.building) {
+            buildings.insert((b.cell, b.type_id));
+        }
+        for unit in &view.own {
+            if unit.kind.building() {
+                buildings.insert((unit.cell, unit.type_id));
+            } else {
+                cells.insert(unit.cell);
+            }
+        }
+        for unit in &view.allies {
+            if unit.category.is_structure() {
+                buildings.insert((unit.cell, unit.type_id));
+            } else {
+                cells.insert(unit.cell);
+            }
+        }
+        let mut occupied = BTreeSet::new();
+        for e in view.contacts() {
+            if e.kind.building() {
+                buildings.insert((e.cell, e.type_id));
+            } else if !crush || e.invulnerable || e.on_bridge || e.hp <= 0
+                // A warp removes only one occupant. The bridge layer also
+                // takes precedence over any unit standing underneath it.
+                || !occupied.insert(e.cell)
+                || sim.resolved_terrain().and_then(|terrain| terrain.cell(e.cell.0, e.cell.1))
+                    .is_some_and(|cell| cell.bridge_facts.has_structural_bridge())
+                || !matches!(e.kind, Kind::Infantry | Kind::Vehicle | Kind::Harvester
+                    | Kind::Engineer | Kind::Mcv)
+                || sim.interner().object_type(e.type_id, rules)
+                    .is_none_or(|ty| ty.considered_aircraft || ty.jumpjet || ty.naval)
+            {
+                cells.insert(e.cell);
+            }
+        }
+        Self { cells, buildings }
+    }
+}
+
+fn is_clear_land_3x3(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    obstacles: &LandingObstacles,
+    center: (u16, u16),
+) -> bool {
+    let Some(land_map) = sim
+        .zone_grid()
+        .and_then(|g| g.map_for(MovementZone::Normal))
+    else {
+        return false;
+    };
+    let (w, h) = view.map_size;
+    let (cx, cy) = (i32::from(center.0), i32::from(center.1));
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let (x, y) = (cx + dx, cy + dy);
+            if x < 1 || y < 1 || x > i32::from(u16::MAX) || y > i32::from(u16::MAX) {
+                return false;
+            }
+            let (ux, uy) = (x as u16, y as u16);
+            if (w > 0 && ux >= w) || (h > 0 && uy >= h) {
+                return false;
+            }
+            if obstacles.cells.contains(&(ux, uy))
+                || land_map.zone_at(ux, uy, MovementLayer::Ground) == ZONE_INVALID
+            {
+                return false;
+            }
+        }
+    }
+    !obstacles.buildings.iter().any(|&(cell, id)| {
+        building_overlaps_3x3(sim, rules, cell, id, center)
+    })
+}
+
+// Compare the best approach to each building. Every 10 credits of net
+// landing value contribute one point alongside the strategic target score.
+fn destination_score(priority: i64, defense: i64, quality: i64) -> i64 {
+    priority * 1000 / (500 + defense) + quality / 10
+}
+
+/// Only the occupied source offsets land a vehicle. A victim in an empty
+/// corner of the square contributes nothing. Count return fire per arrival.
+fn landing_score(
+    contacts: &[&Seen],
+    profiles: &Profiles,
+    center: (u16, u16),
+    offsets: &[(i32, i32)],
+) -> i64 {
+    let mut score = 0;
+    for &e in contacts {
+        let Some(p) = profiles.get(e.type_id) else {
+            continue;
+        };
+        let dx = i32::from(e.cell.0) - i32::from(center.0);
+        let dy = i32::from(e.cell.1) - i32::from(center.1);
+        if dx.abs() > 32 || dy.abs() > 32 {
+            continue;
+        }
+        if offsets.contains(&(dx, dy))
+            && !e.invulnerable
+            && !e.on_bridge
+            && !p.flies
+            && !e.kind.building()
+        {
+            score += i64::from(p.cost.max(0));
+        } else if p.ground_range > 0 {
+            for &(x, y) in offsets {
+                if (x - dx).pow(2) + (y - dy).pow(2) <= p.ground_range.saturating_add(1).saturating_pow(2) {
+                    score -= i64::from(p.cost.clamp(100, 3000)) / 12;
+                }
+            }
+        }
+    }
+    score
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "landing site selection inputs, kept explicit"
+)]
+fn find_chrono_landing(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    memory: &Memory,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    state: &ArmyState,
+    enemy_buildings: &[(u64, (u16, u16), InternedId)],
+    squad_value: i64,
+    offsets: &[(i32, i32)],
+) -> Option<(u64, (u16, u16), (u16, u16))> {
+    let mut best: Option<(i64, u64, (u16, u16), (u16, u16))> = None;
+    let obstacles = LandingObstacles::read(sim, rules, view, memory, tuning.next_gen && !rules.ares());
+    for &(id, cell, type_id) in enemy_buildings {
+        let Some(ty) = sim.interner().object_type(type_id, rules) else {
+            continue;
+        };
+        let priority = if ty.construction_yard || ty.super_weapon.is_some() {
+            400
+        } else if rules
+            .build_tech_types
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&ty.id))
+        {
+            360
+        } else if tuning.next_gen && (ty.refinery || ty.ore_purifier || ty.factory_plant) {
+            385
+        } else if ty.power > 0 {
+            320
+        } else if super::super::model::is_refinery(rules, ty) || ty.factory_type().is_some() {
+            300
+        } else {
+            continue;
+        };
+        let local_def = enemy_near(memory, profiles, cell, tuning.guard_radius, true);
+        let max_def = if state.mode == Mode::Advance {
+            squad_value * 110 / 100
+        } else {
+            squad_value * 75 / 100
+        };
+        if local_def.value > max_def {
+            continue;
+        }
+        // Look for a clear 3x3 land patch 4..=7 cells away.
+        let mut landing = None;
+        // A ring reaches seven cells on each axis. The score looks another
+        // 32 cells out, so a 56-cell search covers even the opposite corners.
+        let contacts = if tuning.next_gen {
+            view.nearby(std::iter::once((cell, 56)), |_| true)
+        } else {
+            Vec::new()
+        };
+        let mut quality = i64::MIN;
+        'ring: for r in 4..=7i32 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dy.abs() != r {
+                        continue;
+                    }
+                    let (x, y) = (i32::from(cell.0) + dx, i32::from(cell.1) + dy);
+                    if x < 2 || y < 2 || x > i32::from(u16::MAX) || y > i32::from(u16::MAX) {
+                        continue;
+                    }
+                    let cand = (x as u16, y as u16);
+                    let score = if tuning.next_gen {
+                        landing_score(&contacts, profiles, cand, offsets)
+                            - i64::from((dx * dx + dy * dy).saturating_sub(49)) * 4
+                    } else {
+                        0
+                    };
+                    if score > quality && is_clear_land_3x3(sim, rules, view, &obstacles, cand) {
+                        quality = score;
+                        landing = Some(cand);
+                        if !tuning.next_gen {
+                            break 'ring;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(landing) = landing else {
+            continue;
+        };
+        let score = destination_score(priority, local_def.value, quality);
+        if best.is_none_or(|(s, other_id, _, _)| score > s || (score == s && id < other_id)) {
+            best = Some((score, id, cell, landing));
+        }
+    }
+    best.map(|(_, id, cell, landing)| (id, cell, landing))
+}
+
+#[cfg(all(test, tests_sim_commander))]
+pub(super) fn find_enemy_armor_cluster_for_test(
+    view: &View,
+    profiles: &Profiles,
+) -> Option<((u16, u16), i64, usize)> {
+    enemy_cluster(view, profiles, false, true)
+}
+
+#[cfg(all(test, tests_sim_commander))]
+pub(super) fn find_friendly_chrono_cluster_for_test(
+    view: &View,
+    profiles: &Profiles,
+    main: &[&Own],
+) -> Option<((u16, u16), Vec<u64>, i64)> {
+    find_friendly_chrono_cluster(view, profiles, main, false)
+}
+
+#[cfg(all(test, tests_sim_commander))]
+pub(super) fn is_clear_land_3x3_for_test(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    memory: &Memory,
+    center: (u16, u16),
+) -> bool {
+    let obstacles = LandingObstacles::read(sim, rules, view, memory, false);
+    is_clear_land_3x3(sim, rules, view, &obstacles, center)
+}
+
+#[cfg(all(test, tests_sim_commander))]
+pub(super) fn is_pure_water_3x3_for_test(sim: &Simulation, center: (u16, u16)) -> bool {
+    is_pure_water_3x3(sim, center)
+}
+
+#[cfg(all(test, tests_sim_commander))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test wrapper mirroring try_iron_curtain"
+)]
+pub(super) fn try_iron_curtain_for_test(
+    sim: &Simulation,
+    rules: &RuleSet,
+    view: &View,
+    profiles: &Profiles,
+    state: &mut ArmyState,
+    orders: &mut Orders<'_>,
+    main: &[&Own],
+) {
+    try_iron_curtain(sim, rules, view, profiles, state, orders, main, true, &mut Vec::new());
+}
+
+#[cfg(all(test, tests_sim_commander))]
+#[test]
+fn warp_values_only_enemies_under_actual_tank_offsets() {
+    use crate::sim::arena_fixture::{clear_ground_ini, rival_arena_with_size};
+    let rules=RuleSet::from_ini(&clear_ground_ini(
+        "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=300\nCost=900\nSpeed=5\n[InfantryTypes]\n0=GI\n[GI]\nStrength=100\nCost=200\nSpeed=4\n"
+    )).unwrap();
+    let mut sim = rival_arena_with_size(&rules, 5, 64);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let profiles = Profiles::new(sim.interner(), &rules);
+    let mut terrain = sim.resolved_terrain().unwrap().clone();
+    terrain.cell_mut_for_test(20, 19).unwrap().bridge_facts = crate::map::bridge_facts::BridgeCellFacts {
+        raw_flags: crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL,
+        fixed_deck_level: Some(4),
+        ..Default::default()
+    };
+    sim.install_resolved_terrain_for_new_map(terrain);
+    let mut view = super::tests::huts_view(500, vec![], vec![]);
+    for (id, name, kind, x) in [
+        (1, "TANK", Kind::Vehicle, 20),
+        (2, "GI", Kind::Infantry, 21),
+    ] {
+        view.seen.push(Seen {
+            id,
+            owner: sim.interner().get("Americans").unwrap(),
+            type_id: sim.interner().get(name).unwrap(),
+            kind,
+            cell: (x, 20),
+            hp: 100,
+            on_bridge: false,
+            cargo: vec![],
+            invulnerable: false,
+        });
+    }
+    let allowed = |view: &View| {
+        let obstacles = LandingObstacles::read(&sim, &rules, view, &Memory::default(), true);
+        is_clear_land_3x3(&sim, &rules, view, &obstacles, (20, 20))
+    };
+    let contacts = view.nearby(std::iter::once(((20, 20), 56)), |_| true);
+    assert!(allowed(&view));
+    assert_eq!(landing_score(&contacts, &profiles, (20, 20), &[(0, 0)]), 900);
+    assert_eq!(landing_score(&contacts, &profiles, (20, 20), &[(1, 0)]), 200);
+    assert_eq!(
+        landing_score(&contacts, &profiles, (20, 20), &[(0, 0), (1, 0)]),
+        1100
+    );
+    let yard = destination_score(400, 0, 0);
+    let ore = destination_score(385, 0, landing_score(&contacts, &profiles, (20, 20), &[(0, 0)]));
+    assert!(ore > yard);
+    assert!(destination_score(385, 0, -500) < yard);
+    view.seen[1].cell = (20, 20);
+    assert!(!allowed(&view), "the second occupant survives");
+    view.seen[1].cell = (20, 19);
+    assert!(!allowed(&view), "a unit under the deck is not a landing victim");
+    view.seen[1].cell = (21, 20);
+    view.seen[0].invulnerable = true;
+    assert!(!allowed(&view));
+    view.seen[0].invulnerable = false;
+    view.seen[0].on_bridge = true;
+    assert!(!allowed(&view));
+    view.seen[0].on_bridge = false;
+    view.seen[0].kind = Kind::Air;
+    assert!(!allowed(&view));
+    view.seen[0].cell = (22, 20);
+    assert!(allowed(&view));
+}
+
+#[cfg(all(test, tests_sim_commander))]
+#[test]
+fn chrono_targets_warships_and_discounts_miners() {
+    use crate::sim::arena_fixture::{clear_ground_ini, rival_arena_with_size};
+    use super::tests::huts_view;
+    let rules = RuleSet::from_ini(&clear_ground_ini(
+        "[VehicleTypes]\n0=SHIP\n1=MINER\n[SHIP]\nPrimary=Gun\nNaval=yes\nMovementZone=Water\nCost=2000\nStrength=600\nSpeed=4\n[Gun]\nDamage=50\nRange=5\nROF=20\nProjectile=SHELL\nWarhead=AP\n[SHELL]\nAG=yes\n[Warheads]\n0=AP\n[AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n[MINER]\nHarvester=yes\nCost=1400\nStrength=600\nSpeed=4\n"
+    )).unwrap();
+    let mut sim = rival_arena_with_size(&rules, 7, 40);
+    sim.intern_rule_type_ids(&rules);
+    let profiles = Profiles::new(sim.interner(), &rules);
+    let mut v = huts_view(500, Vec::new(), Vec::new());
+    for (id, name, kind) in [(1, "MINER", Kind::Harvester), (2, "MINER", Kind::Harvester), (3, "SHIP", Kind::Naval)] {
+        v.seen.push(Seen {
+            id, owner: sim.interner_mut_for_test().intern("Enemy"), kind, cell: (10, 10),
+            type_id: sim.interner().get(name).unwrap(), hp: 600, on_bridge: false,
+            cargo: Vec::new(), invulnerable: false,
+        });
+    }
+    assert!(enemy_cluster(&v, &profiles, false, false).is_some());
+    assert!(enemy_cluster(&v, &profiles, false, true).is_none());
+    assert_eq!(enemy_cluster(&v, &profiles, true, true), Some(((10, 10), 2000, 1)));
+}

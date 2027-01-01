@@ -1,0 +1,47 @@
+; Copy to VERA.INI in your working folder or use the game's settings folder.
+; GameDir is relative to this file unless absolute. Windows backslashes are literal.
+[Paths]
+GameDir=C:\Westwood\RA2
+; On first start, import the original game's options and hotkeys once.
+ImportSettings=yes
+; The Mods menu saves the selected folder name here. Blank means no mod.
+;Mod=MyMod
+
+; See docs/en/ini-roots.md. Custom requires Rules, Art and AI.
+[INI]
+Profile=yr
+;Rules=my-rules.ini
+;Art=my-art.ini
+;AI=my-ai.ini
+;Sound=my-sound.ini
+;EVA=my-eva.ini
+;Theme=my-theme.ini
+;Battle=my-campaigns.ini
+;Mission=my-missions.ini
+;MapSel=my-map-select.ini
+;Modes=my-modes.ini
+;MapCatalog=my-maps.pkt
+;TheaterSuffix=md
+
+[VERA]
+; Desktop only. Share game mode, map, player count and elapsed time with Discord.
+DiscordPresence=yes
+TranslucentFog=no
+HighTerrainBuildingLift=no
+InputDelayTicks=15
+PauseOnFocusLoss=no
+; Retain finished diagnostic replays in replays/. When no, every segment in
+; replays/ stays plain .json (never gzipped, never deleted) so the newest match
+; is easy to spot in Explorer by name and modification time. When yes, older
+; segments are gzipped and the oldest pruned. The separate replays/recent/
+; history used by the in-game replay list is unaffected and stays compressed.
+CompressReplays=yes
+;ReplayKeepSegments=20       ; total segments kept when CompressReplays=yes
+;ReplayKeepPlain=5           ; newest segments left as plain .json
+;PlayerName=Commander
+; These need a mod or map with its own end-game screens or computer commanders.
+; No menu shows them. Edit them here while the game is closed.
+CommanderFeedback=yes
+CustomEndGameBanner=no
+CustomEndGameScore=no
+CustomEndGameMovie=no

@@ -74,13 +74,17 @@ fn first_shot(
     let palette = palette();
     for _ in 0..300 {
         sim.advance_tick(&[], Some(rules), None, None, 67);
-        let entity = sim.entities().get(firer).unwrap();
-        if entity.last_fire_frame.frame() >= 0 {
-            return entity.last_fire_frame.frame() as u32;
+        let last_fire = sim
+            .entities()
+            .last_fire_frame(firer)
+            .unwrap_or_default()
+            .frame();
+        if last_fire >= 0 {
+            return last_fire as u32;
         }
         let frame = PresentationFrame::of_test(sim, rules);
         let record = frame.object(firer).unwrap();
-        assert!(target_laser_draws(record, sim, rules, || Some(&palette), view()).is_empty());
+        assert!(target_laser_draws(None, record, sim, rules, || Some(&palette), view()).is_empty());
     }
     panic!("{shooter}'s {firer} never fired");
 }
@@ -107,9 +111,10 @@ fn the_players_apocalypse_marks_its_target_for_fourteen_frames() {
     let record = presentation.object(apoc).unwrap();
     // The first render after the shot reads the committed frame.
     assert_eq!(sim.session().binary_frame(), shot + 1);
-    let at = |frame| target_laser_draws_at(record, &sim, rules, || Some(&palette), view(), frame);
+    let at =
+        |frame| target_laser_draws_at(None, record, &sim, rules, || Some(&palette), view(), frame);
     assert_eq!(
-        target_laser_draws(record, &sim, rules, || Some(&palette), view()),
+        target_laser_draws(None, record, &sim, rules, || Some(&palette), view()),
         at(shot + 1)
     );
 
@@ -148,14 +153,23 @@ fn the_players_apocalypse_marks_its_target_for_fourteen_frames() {
     assert_eq!(lit(shot + 14), second, "the 14th render");
     assert!(at(shot + 15).is_empty(), "the timer ran out");
 
-    sim.entity_mut_for_test(apoc)
+    sim.entities_mut_for_test()
+        .attack_target_mut_for_test(apoc)
         .unwrap()
-        .attack_target
         .set_for_test(None);
     let presentation = PresentationFrame::of_test(&sim, rules);
     let record = presentation.object(apoc).unwrap();
     assert!(
-        target_laser_draws_at(record, &sim, rules, || Some(&palette), view(), shot + 1).is_empty(),
+        target_laser_draws_at(
+            None,
+            record,
+            &sim,
+            rules,
+            || Some(&palette),
+            view(),
+            shot + 1
+        )
+        .is_empty(),
         "6FF960 needs a Target"
     );
 }
@@ -172,12 +186,11 @@ fn neither_a_computer_apocalypse_nor_the_players_rhino_draws_a_laser() {
     for (kind, shooter) in [("APOC", "Russians"), ("HTNK", "Americans")] {
         let (mut sim, firer, target) = duel(rules, kind, shooter);
         first_shot(&mut sim, rules, shooter, firer, target);
-        let entity = sim.entities().get(firer).unwrap();
-        assert!(entity.attack_target.target().is_some());
+        assert!(sim.entities().attack_target_of(firer).is_some());
         let presentation = PresentationFrame::of_test(&sim, rules);
         let record = presentation.object(firer).unwrap();
         assert!(
-            target_laser_draws(record, &sim, rules, || Some(&palette), view()).is_empty(),
+            target_laser_draws(None, record, &sim, rules, || Some(&palette), view()).is_empty(),
             "{shooter}'s {kind}"
         );
     }
@@ -216,6 +229,10 @@ fn an_infantry_attack_line_starts_where_its_shot_leaves() {
         crate::util::lepton::absolute_leptons_to_screen(x, y, z).into()
     };
     assert_eq!(start, at(muzzle.x, muzzle.y, muzzle.z));
-    let feet = crate::sim::movement::ground_pose::object_location(entity, sim.resolved_terrain());
+    let feet = crate::sim::movement::ground_pose::object_location(
+        entity,
+        sim.entities().on_bridge(gi),
+        sim.resolved_terrain(),
+    );
     assert_ne!(start, at(feet.x, feet.y, feet.z));
 }

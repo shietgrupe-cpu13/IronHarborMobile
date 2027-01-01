@@ -23,6 +23,17 @@
 //!
 //! The English retail file holds only its mark; localized releases fill it.
 //! VERA's own language files can bring theirs ([`crate::i18n::subtitle_file`]).
+//! VERA also ships proofread English cues for both editions, held as i18n
+//! data ([`crate::i18n::builtin_english_subtitles`]): they are the last
+//! fallback, so an English install with a mark-only game file still shows
+//! dialogue. The two editions name many movies alike with different lines,
+//! so each mode reads its own table rather than a merged one.
+//!
+//! Sources are consulted per movie at descending priority: the interface
+//! language's own cues, the selected mod's file, the installation's file,
+//! then the built-in English table. A higher source that does not name a
+//! movie never hides a lower one. The built-in lines are the retail movies',
+//! so a movie the mod brings itself never gets them.
 
 use crate::assets::asset_manager::AssetManager;
 use crate::util::native_string::{
@@ -31,13 +42,37 @@ use crate::util::native_string::{
 
 /// The file `Subtitle_LookupByKey` `0x006C9B70` opens through the loose-file
 /// and MIX search. YR ships `subtitlemd.txt`; an original-RA2 launch reads the
-/// base `subtitle.txt` and falls back to the MD file when it has no cues.
+/// base `subtitle.txt`.
 const SUBTITLE_FILE: &str = "subtitlemd.txt";
 const SUBTITLE_FILE_RA2: &str = "subtitle.txt";
 
+/// Upper bound on a subtitle table we read. Retail tables are tens of
+/// kilobytes; this only guards against a corrupt or oversized file.
+const MAX_SUBTITLE_FILE: usize = 16 * 1024 * 1024;
+
+/// The subtitle table one source holds for this launch's edition, and never
+/// the other edition's: the two name many movies alike, with other lines.
+///
+/// `from_mod = false` reads the installation's copy — even when a mod shadows
+/// its loose file, `base_asset_candidates` yields the saved installation copy.
+/// `from_mod = true` reads the selected mod's copy.
+fn source_subtitle_file<'a>(assets: &'a AssetManager, from_mod: bool) -> Option<&'a [u8]> {
+    let name = if crate::util::ra2_launch::enabled() {
+        SUBTITLE_FILE_RA2
+    } else {
+        SUBTITLE_FILE
+    };
+    let table = if from_mod {
+        assets.mod_asset_candidates(name, MAX_SUBTITLE_FILE).next()
+    } else {
+        assets.base_asset_candidates(name, MAX_SUBTITLE_FILE).next()
+    };
+    table.map(|(bytes, _)| bytes)
+}
+
 /// The subtitle surface `0x006C99D0` allocates (`BSurface(640, 255, 2)`).
-pub(crate) const BAND_WIDTH: i32 = 640;
-pub(crate) const BAND_HEIGHT: i32 = 255;
+pub const BAND_WIDTH: i32 = 640;
+pub const BAND_HEIGHT: i32 = 255;
 
 /// `0x006CA940` (and its inline copy at `0x006CA00D`) store at most this
 /// many units per line.
@@ -55,7 +90,7 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SubtitleAlign {
+pub enum SubtitleAlign {
     Left,
     Right,
     Center,
@@ -64,19 +99,19 @@ pub(crate) enum SubtitleAlign {
 /// One `SubTitle` (0x18 bytes) with its constructor's defaults
 /// (`0x006C9900`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Subtitle {
+pub struct Subtitle {
     /// Shown from this movie time, in 1/60 s (+0x0).
-    pub(crate) time: u32,
+    pub time: u32,
     /// Shown for this long, in 1/60 s (+0x4).
-    pub(crate) duration: u32,
+    pub duration: u32,
     /// `0xRRGGBB` (+0x8).
-    pub(crate) color: u32,
+    pub color: u32,
     /// One-based text line from the top of the band (+0xC).
-    pub(crate) line: i32,
+    pub line: i32,
     /// (+0x10)
-    pub(crate) align: SubtitleAlign,
+    pub align: SubtitleAlign,
     /// (+0x14); `None` when the cue has no `Text=`.
-    pub(crate) text: Option<String>,
+    pub text: Option<String>,
 }
 
 impl Default for Subtitle {
@@ -94,7 +129,7 @@ impl Default for Subtitle {
 
 impl Subtitle {
     /// The cue's colour as bytes.
-    pub(crate) fn rgb(&self) -> [u8; 3] {
+    pub fn rgb(&self) -> [u8; 3] {
         [
             (self.color >> 16) as u8,
             (self.color >> 8) as u8,
@@ -131,33 +166,55 @@ impl Lines<'_> {
     }
 }
 
-/// `movie`'s cues for the interface language: its own subtitles, then the
-/// game's `subtitlemd.txt` (`0x006C99D0`).
-pub(crate) fn cues_for_movie(assets: Option<&AssetManager>, movie: &str) -> Option<Vec<Subtitle>> {
-    // `-ra2` reads `subtitle.txt` first; the MD table remains a fallback so
-    // movies absent from the base table still get their cues.
-    let game_file = assets.and_then(|assets| {
-        if crate::util::ra2_launch::enabled() {
-            assets
-                .get_ref(SUBTITLE_FILE_RA2)
-                .or_else(|| assets.get_ref(SUBTITLE_FILE))
-        } else {
-            assets.get_ref(SUBTITLE_FILE)
-        }
-    });
-    cues_from(crate::i18n::subtitle_file().as_deref(), game_file, movie)
+/// `movie`'s cues at descending priority: the interface language, the
+/// selected mod, the installation, then VERA's built-in English table.
+pub fn cues_for_movie(assets: Option<&AssetManager>, movie: &str) -> Option<Vec<Subtitle>> {
+    let (mod_file, game_file) = match assets {
+        Some(assets) => (
+            source_subtitle_file(assets, true),
+            source_subtitle_file(assets, false),
+        ),
+        None => (None, None),
+    };
+    let retail_movie = !assets.is_some_and(|assets| mod_brings_movie(assets, movie));
+    cues_from(
+        crate::i18n::subtitle_file().as_deref(),
+        mod_file,
+        game_file,
+        retail_movie.then(crate::i18n::builtin_english_subtitles),
+        movie,
+    )
 }
 
-fn cues_from(language: Option<&[u8]>, game: Option<&[u8]>, movie: &str) -> Option<Vec<Subtitle>> {
-    language
-        .and_then(|file| movie_subtitles(file, movie))
-        .or_else(|| game.and_then(|file| movie_subtitles(file, movie)))
+/// Whether the selected mod supplies `movie` itself, as Bink or as its WebM
+/// replacement: a mod can reuse a retail name for a movie with other lines.
+fn mod_brings_movie(assets: &AssetManager, movie: &str) -> bool {
+    [format!("{movie}.bik"), format!("{movie}.webm")]
+        .iter()
+        .any(|file| assets.mod_supplies(file))
+}
+
+/// The sources in priority order: the interface language's own cues, the
+/// selected mod's file, the installation's file, then VERA's built-in English
+/// cues for this edition. Each is consulted for `movie`; one that omits it
+/// never hides a lower source.
+fn cues_from(
+    language: Option<&[u8]>,
+    mod_file: Option<&[u8]>,
+    game: Option<&[u8]>,
+    builtin: Option<&[u8]>,
+    movie: &str,
+) -> Option<Vec<Subtitle>> {
+    [language, mod_file, game, builtin]
+        .into_iter()
+        .flatten()
+        .find_map(|file| movie_subtitles(file, movie))
 }
 
 /// The cues `0x006C9F10` collects for `movie` (the movie file's name without
 /// directory or extension, compared case-insensitively); `None` when the file
 /// names no such movie or the movie has no cue.
-fn movie_subtitles(file: &[u8], movie: &str) -> Option<Vec<Subtitle>> {
+pub fn movie_subtitles(file: &[u8], movie: &str) -> Option<Vec<Subtitle>> {
     // mbstowcs(name, fname, 0x20)
     let movie: Vec<u16> = movie.encode_utf16().take(0x20).collect();
     let (begin, end) = (wide("BeginMovie"), wide("EndMovie"));
@@ -307,7 +364,7 @@ fn clock(value: &[u16]) -> u32 {
 
 /// One movie's cues and the one on screen: `0x006C99D0`'s owner (list +0x0,
 /// next index +0x4, shown cue +0x8).
-pub(crate) struct SubtitleTrack {
+pub struct SubtitleTrack {
     cues: Vec<Subtitle>,
     next: usize,
     shown: Option<usize>,
@@ -318,7 +375,7 @@ pub(crate) struct SubtitleTrack {
 impl SubtitleTrack {
     /// RESIDUAL: a movie slower than one frame per second makes gamemd divide
     /// by zero there; VERA shows no subtitles for it.
-    pub(crate) fn new(cues: Vec<Subtitle>, fps_num: u32, fps_den: u32) -> Option<Self> {
+    pub fn new(cues: Vec<Subtitle>, fps_num: u32, fps_den: u32) -> Option<Self> {
         let fps = fps_num.checked_div(fps_den)?;
         Some(Self {
             cues,
@@ -329,12 +386,12 @@ impl SubtitleTrack {
     }
 
     /// `0x006C9C60` after BinkDoFrame of the one-based Bink `frame`.
-    pub(crate) fn advance(&mut self, frame: u32) {
+    pub fn advance(&mut self, frame: u32) {
         self.advance_with(frame, |_| {});
     }
 
     /// `0x006C9C96`: radar movies deliver every due cue to their HUD callback.
-    pub(crate) fn advance_with(&mut self, frame: u32, mut on_cue: impl FnMut(&Subtitle)) {
+    pub fn advance_with(&mut self, frame: u32, mut on_cue: impl FnMut(&Subtitle)) {
         let now = frame.wrapping_mul(self.ticks_per_frame);
         while self.cues.get(self.next).is_some_and(|cue| cue.time <= now) {
             self.shown = Some(self.next);
@@ -349,7 +406,7 @@ impl SubtitleTrack {
         }
     }
 
-    pub(crate) fn shown(&self) -> Option<&Subtitle> {
+    pub fn shown(&self) -> Option<&Subtitle> {
         self.shown.map(|index| &self.cues[index])
     }
 }
@@ -357,7 +414,7 @@ impl SubtitleTrack {
 /// Where `0x006C9D40` draws a cue whose text measures `text_width` wide, and
 /// `0x00433270` copies it: relative to the movie's top-left, with the band
 /// centred on the movie and bottom-aligned to it.
-pub(crate) fn text_origin(
+pub fn text_origin(
     cue: &Subtitle,
     text_width: i32,
     line_height: i32,
@@ -375,7 +432,7 @@ pub(crate) fn text_origin(
     ]
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use super::*;
 
@@ -383,6 +440,38 @@ mod tests {
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
         bytes
+    }
+
+    // A temporary subtitle root that removes itself on drop. Kept local so the
+    // test needs no extra crate feature for a shared test-directory helper.
+    struct SubtitleRoot(std::path::PathBuf);
+
+    impl SubtitleRoot {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let path = std::env::temp_dir().join(format!(
+                "vera20k-subtitle-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).expect("create subtitle test root");
+            Self(path)
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.0.join(name), file(text)).expect("write subtitle test file");
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for SubtitleRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -423,15 +512,202 @@ mod tests {
         };
         let language = cue("ALLIES1", "own");
         let game = [cue("ALLIES1", "game"), cue("SOV01", "game")];
+        let builtin = file("");
         let text = |movie: &str, game: &[u8]| {
-            cues_from(Some(&language), Some(game), movie).unwrap()[0]
+            cues_from(Some(&language), None, Some(game), Some(&builtin), movie).unwrap()[0]
                 .text
                 .clone()
                 .unwrap()
         };
         assert_eq!(text("ALLIES1", &game[0]), "own");
         assert_eq!(text("SOV01", &game[1]), "game");
-        assert!(cues_from(None, None, "ALLIES1").is_none());
+        assert!(cues_from(None, None, None, Some(&builtin), "ALLIES1").is_none());
+    }
+
+    /// The built-in English table is the last source: it answers only when
+    /// the language, game and mod files all omit the movie.
+    #[test]
+    fn a_builtin_english_table_answers_when_others_do_not() {
+        let builtin = file("BeginMovie SOV01\r\n<Text=\"builtin\">\r\nEndMovie\r\n");
+        let game = file("BeginMovie ALLIES1\r\n<Text=\"game\">\r\nEndMovie\r\n");
+        let text = |movie: &str| {
+            cues_from(None, None, Some(&game), Some(&builtin), movie).unwrap()[0]
+                .text
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(text("SOV01"), "builtin");
+        assert_eq!(text("ALLIES1"), "game");
+        assert!(cues_from(None, None, None, Some(&file("")), "SOV01").is_none());
+        assert!(cues_from(None, None, Some(&game), None, "SOV01").is_none());
+    }
+
+    /// Sources answer in priority order (language, mod, installation,
+    /// built-in), and one that omits a movie never hides a lower source.
+    #[test]
+    fn sources_fall_through_per_movie_in_priority_order() {
+        let cue = |movie: &str, text: &str| {
+            file(&format!(
+                "BeginMovie {movie}\r\n<Text=\"{text}\">\r\nEndMovie\r\n"
+            ))
+        };
+        let language = cue("ALLIES1", "language");
+        let game = cue("ALLIES1", "game");
+        let mod_file = cue("ALLIES1", "mod");
+        let builtin = file("BeginMovie ALLIES1\r\n<Text=\"builtin\">\r\nEndMovie\r\n");
+        let text = |language, mod_file, game, movie| {
+            cues_from(language, mod_file, game, Some(&builtin), movie).unwrap()[0]
+                .text
+                .clone()
+                .unwrap()
+        };
+        // Each higher source wins when it names the movie.
+        assert_eq!(
+            text(Some(&language), Some(&mod_file), Some(&game), "ALLIES1"),
+            "language"
+        );
+        assert_eq!(text(None, Some(&mod_file), Some(&game), "ALLIES1"), "mod");
+        assert_eq!(text(None, None, Some(&game), "ALLIES1"), "game");
+        assert_eq!(text(None, None, None, "ALLIES1"), "builtin");
+        // A source that omits the movie falls through to the next one.
+        let other = cue("OTHER", "other");
+        assert_eq!(
+            text(Some(&other), Some(&mod_file), Some(&game), "ALLIES1"),
+            "mod",
+            "language file without the movie must not hide the mod's"
+        );
+        assert_eq!(
+            text(None, Some(&other), Some(&game), "ALLIES1"),
+            "game",
+            "mod file without the movie must not hide the game's"
+        );
+        assert_eq!(
+            text(None, Some(&other), Some(&other), "ALLIES1"),
+            "builtin",
+            "game file without the movie must not hide the built-in table"
+        );
+    }
+
+    /// The two sources are really read from separate places: the installation
+    /// keeps its copy when a mod shadows the loose file, and a mod only sees
+    /// its own. This guards the `base_asset_candidates` /
+    /// `mod_asset_candidates` split `source_subtitle_file` depends on.
+    #[test]
+    fn installation_and_mod_tables_are_read_from_their_own_roots() {
+        crate::util::ra2_launch::set_override(false); // YR: one file, subtitlemd.txt
+        let game = SubtitleRoot::new("game");
+        let mod_root = SubtitleRoot::new("mod");
+        game.write(
+            "subtitlemd.txt",
+            "BeginMovie A\r\n<Text=\"game\">\r\nEndMovie\r\n",
+        );
+        mod_root.write(
+            "subtitlemd.txt",
+            "BeginMovie A\r\n<Text=\"mod\">\r\nEndMovie\r\n",
+        );
+        let assets = AssetManager::from_loose_roots_with_mod_for_test(game.path(), mod_root.path());
+
+        let line = |bytes: Option<&[u8]>| {
+            movie_subtitles(bytes.expect("source has a table"), "A").unwrap()[0]
+                .text
+                .clone()
+                .unwrap()
+        };
+        // The installation still yields its own copy even though the mod's
+        // loose file shadowed it in the winning lookup.
+        assert_eq!(line(source_subtitle_file(&assets, false)), "game");
+        assert_eq!(line(source_subtitle_file(&assets, true)), "mod");
+        // RA2 mode leaves YR's table alone, whoever supplies it.
+        crate::util::ra2_launch::set_override(true);
+        assert!(source_subtitle_file(&assets, false).is_none());
+        assert!(source_subtitle_file(&assets, true).is_none());
+        crate::util::ra2_launch::clear_override();
+    }
+
+    /// The built-in lines belong to the retail movies: a movie the mod brings
+    /// under a retail name does not get them, and its other movies still do.
+    #[test]
+    fn a_movie_the_mod_brings_gets_no_builtin_lines() {
+        crate::util::ra2_launch::set_override(false);
+        let game = SubtitleRoot::new("game-movies");
+        let mod_root = SubtitleRoot::new("mod-movies");
+        game.write("A00_F00E.BIK", "retail");
+        let cues = || {
+            let assets =
+                AssetManager::from_loose_roots_with_mod_for_test(game.path(), mod_root.path());
+            cues_for_movie(Some(&assets), "A00_F00E")
+        };
+        assert!(cues().is_some(), "the installation's movie keeps its lines");
+        for own in ["A00_F00E.BIK", "a00_f00e.webm"] {
+            mod_root.write(own, "mod");
+            assert!(cues().is_none(), "{own}");
+            std::fs::remove_file(mod_root.path().join(own)).unwrap();
+        }
+        crate::util::ra2_launch::clear_override();
+    }
+
+    /// The launch's edition picks the built-in table, so RA2 mode never
+    /// shows YR's opening line for a shared movie name (and vice versa).
+    #[test]
+    fn the_edition_selects_its_own_builtin_table() {
+        let first = |file: &[u8]| {
+            movie_subtitles(file, "A00_F00E").unwrap()[0]
+                .text
+                .clone()
+                .unwrap()
+        };
+        crate::util::ra2_launch::set_override(false);
+        let yr = first(crate::i18n::builtin_english_subtitles());
+        crate::util::ra2_launch::set_override(true);
+        let ra2 = first(crate::i18n::builtin_english_subtitles());
+        crate::util::ra2_launch::clear_override();
+        assert!(yr.contains("DEF-CON"), "YR mode reads subtitlemd.txt");
+        assert!(ra2.contains("Carville"), "RA2 mode reads subtitle.txt");
+    }
+
+    /// The public entry point reaches the i18n-built English table as its
+    /// last fallback: with no installation or mod files and English having
+    /// no language-owned subtitles, the built-in cues answer, per edition.
+    #[test]
+    fn cues_for_movie_reaches_builtin_english_per_edition() {
+        let first = || {
+            cues_for_movie(None, "A00_F00E").unwrap()[0]
+                .text
+                .clone()
+                .unwrap()
+        };
+        crate::util::ra2_launch::set_override(false);
+        let yr = first();
+        crate::util::ra2_launch::set_override(true);
+        let ra2 = first();
+        crate::util::ra2_launch::clear_override();
+        assert!(
+            yr.contains("DEF-CON"),
+            "YR falls through to the built-in MD table"
+        );
+        assert!(
+            ra2.contains("Carville"),
+            "RA2 falls through to the built-in RA2 table"
+        );
+    }
+
+    /// Both shipped tables are valid UTF-16 with a mark and parse into cues,
+    /// and they give the same movie name different lines per edition.
+    #[test]
+    fn shipped_english_tables_have_distinct_movie_cues() {
+        // A00_F00E is the opening cinematic in both editions, with different
+        // dialogue: RA2 at the Pentagon, YR at DEF-CON 2. A merged table
+        // would cross-wire the two modes.
+        crate::util::ra2_launch::set_override(true);
+        let ra2 = movie_subtitles(crate::i18n::builtin_english_subtitles(), "A00_F00E").unwrap();
+        crate::util::ra2_launch::set_override(false);
+        let yr = movie_subtitles(crate::i18n::builtin_english_subtitles(), "A00_F00E").unwrap();
+        crate::util::ra2_launch::clear_override();
+        assert!(!ra2.is_empty());
+        assert!(!yr.is_empty());
+        assert_ne!(ra2[0].text, yr[0].text);
+        assert!(ra2[0].text.as_deref().unwrap().contains("Carville"));
+        assert!(yr[0].text.as_deref().unwrap().contains("DEF-CON"));
     }
 
     #[test]

@@ -6,16 +6,19 @@
 //! private channels end with the match, but the socket keeps its LAN scope
 //! and the admitted setup, so the round's records reach the same peers and
 //! the next mission loads over the same admission. The round state belongs
-//! to `MatchSession`'s `CooperativeRound` phase; this module only moves its
-//! records.
+//! to `MatchSession`'s `CooperativeRound` phase; this module encodes/decodes
+//! its records and manages transport release.
 
 use super::*;
 use crate::app::match_runtime::session::{
-    CooperativeRoundEvent, CooperativeRoundOptions, NetworkAiOptions, NetworkSendRequest,
+    CooperativeRoundEvent, CooperativeRoundOptions, CooperativeRoundStep, MatchSession,
+    NetworkAiOptions, NetworkSendRequest,
 };
+use crate::app::match_runtime::sim_host::SimHost;
 use crate::net::lan_messages::cooperative::{
     CooperativeAiWords, CooperativeHumanWords, CooperativeOptionsRecord, CooperativeSignal,
 };
+use crate::net::live_commands::LiveCommandSession;
 use crate::skirmish_launch::{
     LaunchCountry, LaunchStartPosition, LaunchTeam, SkirmishAiSlot, SkirmishLaunchSession,
     SkirmishLocalSlot,
@@ -26,16 +29,37 @@ use crate::skirmish_launch::{
 /// RESIDUAL: the `0x24` gets one transmission here; native's global manager
 /// keeps retrying it from the shell. A lost one leaves the partner on BC6
 /// until it quits too.
-pub(crate) fn release_transport(state: &mut AppState) {
-    if state.match_state.session_mode() != SessionMode::Lan {
+pub fn release_transport(
+    window_hidden: bool,
+    mut lan_service: Option<&mut LanService>,
+    mut live_network: Option<&mut LiveCommandSession>,
+    session: &mut MatchSession,
+    sim_runtime: &mut SimHost,
+    fallback_local_name: &str,
+) {
+    if session.active_mode(sim_runtime.runtime().map(|rt| rt.simulation.session()))
+        != SessionMode::Lan
+    {
         return;
     }
-    drain_match_requests(state);
-    let now = super::super::match_runtime::frame_pacer::frame_bucket(
-        super::super::match_runtime::frame_pacer::wall_clock_ms(),
+    drain_match_requests(
+        lan_service.as_deref_mut(),
+        live_network.as_deref_mut(),
+        session,
+        sim_runtime,
+        || fallback_local_name.to_owned(),
     );
-    service_transport(state, now);
-    if let Some(service) = state.match_state.lan_service.as_mut() {
+    let now = crate::app::match_runtime::frame_pacer::frame_bucket(
+        crate::app::match_runtime::frame_pacer::wall_clock_ms(),
+    );
+    service_transport(
+        window_hidden,
+        lan_service.as_deref_mut(),
+        live_network,
+        sim_runtime,
+        now,
+    );
+    if let Some(service) = lan_service {
         if let Some(transport) = service.transport.as_mut() {
             transport.connections_mut().reset();
             transport.clear_lan_scope();
@@ -44,63 +68,24 @@ pub(crate) fn release_transport(state: &mut AppState) {
     }
 }
 
-/// One service pass while the round is open; false outside it.
-pub(super) fn poll(state: &mut AppState, now: u32) -> bool {
-    if state.match_state.live_network.is_some()
-        || state.match_state.session.cooperative_round().is_none()
-    {
-        return false;
-    }
-    crate::app::cooperative_round::poll_start_deadline(state, now);
-    if state.match_state.session.cooperative_round().is_none() {
-        return false;
-    }
-    loop {
-        let Some(incoming) = state
-            .match_state
-            .lan_service
-            .as_mut()
-            .and_then(|service| service.transport.as_mut()?.pop_global_received())
-        else {
-            break;
-        };
-        if let Err(error) = receive(state, incoming, now) {
-            log::debug!("Ignored co-op round packet: {error:#}");
-        }
-        service_transport(state, now);
-        // Go or Quit closed the round: later packets (the next mission's
-        // loading) belong to the ordinary service.
-        if state.match_state.session.cooperative_round().is_none() {
-            return false;
-        }
-    }
-    drain_match_requests(state);
-    true
-}
-
 /// The loop's dispatch (`0x0047009F`) for a packet from a round participant.
-fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::Result<()> {
+/// Returns `Ok(None)` when a chat packet belongs to another game.
+pub fn decode_packet(
+    lan_service: Option<&LanService>,
+    session: &MatchSession,
+    incoming: &GlobalMessage,
+    now: u32,
+) -> anyhow::Result<Option<CooperativeRoundEvent>> {
     anyhow::ensure!(
         incoming.product_id == LAN_PRODUCT_ID,
         "different LAN product"
     );
-    let source = state
-        .match_state
-        .session
+    let source = session
         .network_endpoint_source(incoming.source)
-        .filter(|source| {
-            state
-                .match_state
-                .session
-                .network_connected_source_indices()
-                .contains(source)
-        })
+        .filter(|source| session.network_connected_source_indices().contains(source))
         .ok_or_else(|| anyhow::anyhow!("not a round participant"))?;
-    let from_host = !state.match_state.session.host()
-        && state
-            .match_state
-            .lan_service
-            .as_ref()
+    let from_host = !session.host()
+        && lan_service
             .and_then(|service| service.admitted_host.as_ref())
             .is_some_and(|(_, endpoint)| *endpoint == incoming.source);
     let event = if let Some(signal) = CooperativeSignal::decode(&incoming.payload) {
@@ -111,22 +96,17 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
             CooperativeSignal::Ready => CooperativeRoundEvent::PeerReady { source },
             CooperativeSignal::Go if from_host => CooperativeRoundEvent::Go,
             CooperativeSignal::Begin if from_host => CooperativeRoundEvent::Begin { now },
-            CooperativeSignal::Go | CooperativeSignal::Begin => anyhow::bail!("not the round host"),
+            CooperativeSignal::Go | CooperativeSignal::Begin => {
+                anyhow::bail!("not the round host")
+            }
         }
     } else {
         let message = LanMessage::decode(&incoming.payload)?;
         if message.kind() == LanMessageKind::Departure {
-            let source = state
-                .match_state
-                .lan_service
-                .as_ref()
+            let source = lan_service
                 .and_then(|service| {
                     service
-                        .loading_departure_source(
-                            &state.match_state.session,
-                            incoming.source,
-                            &message,
-                        )
+                        .loading_departure_source(session, incoming.source, &message)
                         .ok()
                         .flatten()
                 })
@@ -134,9 +114,7 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
             CooperativeRoundEvent::PeerLeft { source }
         } else if let Some(record) = CooperativeOptionsRecord::decode(&message) {
             anyhow::ensure!(from_host, "not the round host");
-            let launch = state
-                .match_state
-                .session
+            let launch = session
                 .network_setup()
                 .ok_or_else(|| anyhow::anyhow!("no round roster"))?;
             CooperativeRoundEvent::Options {
@@ -144,9 +122,9 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                 now,
             }
         } else if let Some(chat) = message.in_game_chat_fields() {
-            let game = super::active_game_name(state).unwrap_or_default();
+            let game = active_game_name(lan_service, session).unwrap_or_default();
             let Some(event) = chat_event(source, &chat, &game) else {
-                return Ok(());
+                return Ok(None);
             };
             event
         } else {
@@ -155,7 +133,31 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
             CooperativeRoundEvent::KeepAlive
         }
     };
-    crate::app::cooperative_round::service_event(state, event)
+    Ok(Some(event))
+}
+
+/// Read one received packet against the open round and take it: the round's
+/// next step, or none when the packet is not the round's or the round
+/// refuses it.
+pub fn receive(
+    lan_service: Option<&LanService>,
+    session: &mut MatchSession,
+    difficulty: i32,
+    incoming: &GlobalMessage,
+    now: u32,
+) -> Option<CooperativeRoundStep> {
+    let event = match decode_packet(lan_service, session, incoming, now) {
+        Ok(Some(event)) => event,
+        Ok(None) => return None,
+        Err(error) => {
+            log::debug!("Ignored co-op round packet: {error:#}");
+            return None;
+        }
+    };
+    session
+        .cooperative_round_event(event, difficulty)
+        .inspect_err(|error| log::debug!("Ignored co-op round packet: {error:#}"))
+        .ok()
 }
 
 /// `0x0C` (`0x004706E3`): only this game's hash posts a line, in the
@@ -175,25 +177,31 @@ fn chat_event(
 }
 
 /// A queued round record to every other node.
-pub(super) fn send(state: &mut AppState, request: NetworkSendRequest) {
-    if state.match_state.session_mode() != SessionMode::Lan {
+pub fn send(
+    lan_service: Option<&mut LanService>,
+    live_network: Option<&mut LiveCommandSession>,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    fallback_local_name: &str,
+    request: NetworkSendRequest,
+) {
+    if session_mode != SessionMode::Lan {
         return;
     }
     if request == NetworkSendRequest::CooperativeAbort {
-        let now = super::super::match_runtime::frame_pacer::wall_clock_bucket();
-        if let Some(service) = state.match_state.lan_service.as_mut()
-            && let Err(error) = service.queue_departure(&state.match_state.session, now)
+        let now = crate::app::match_runtime::frame_pacer::wall_clock_bucket();
+        if let Some(service) = lan_service
+            && let Err(error) = service.queue_departure(session, now)
         {
             log::warn!("Co-op handoff departure did not queue: {error:#}");
         }
         return;
     }
-    let name = local_name(state);
-    let peers: Vec<_> =
-        super::super::match_runtime::network_match::nodes(&state.match_state.session)
-            .into_iter()
-            .skip(1)
-            .collect();
+    let name = local_name_or(session, fallback_local_name);
+    let peers: Vec<_> = crate::app::match_runtime::network_match::nodes(session)
+        .into_iter()
+        .skip(1)
+        .collect();
     let signal = match request {
         NetworkSendRequest::CooperativeReady => CooperativeSignal::Ready,
         NetworkSendRequest::CooperativeLeave => CooperativeSignal::Left,
@@ -202,14 +210,14 @@ pub(super) fn send(state: &mut AppState, request: NetworkSendRequest) {
         NetworkSendRequest::CooperativeGo => CooperativeSignal::Go,
         NetworkSendRequest::CooperativeOptions(options) => {
             if let Ok(message) = options_record(&options).encode(&name) {
-                send_sources(state, message.as_bytes(), peers);
+                send_sources(lan_service, live_network, session, message.as_bytes(), peers);
             }
             return;
         }
         _ => return,
     };
     if let Ok(bytes) = signal.encode(&name) {
-        send_sources(state, &bytes, peers);
+        send_sources(lan_service, live_network, session, &bytes, peers);
     }
 }
 
@@ -272,7 +280,7 @@ fn round_options(
         if words.country == -1 {
             continue;
         }
-        let choices = options::decoded_choices(
+        let choices = super::picks::decoded_pick(
             &human.slot,
             words.country,
             words.color,
@@ -296,7 +304,7 @@ fn round_options(
             start_position: LaunchStartPosition::Auto,
             team: LaunchTeam::None,
         };
-        let choices = options::decoded_choices(
+        let choices = super::picks::decoded_pick(
             &placeholder,
             words.country,
             words.color,
@@ -322,7 +330,7 @@ fn round_options(
     })
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_services))]
 mod tests {
     use super::*;
     use crate::skirmish_launch::AiDifficulty;

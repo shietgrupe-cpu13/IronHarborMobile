@@ -1,4 +1,5 @@
 use super::*;
+use crate::map::entities::EntityCategory;
 use crate::rules::locomotor_type::LocomotorKind;
 use crate::rules::{art_data::ArtRegistry, ini_parser::IniFile, ruleset::RuleSet};
 use crate::sim::anim_class::AnimWorldCoord;
@@ -36,7 +37,7 @@ fn each_display_member_is_filed_under_its_store_and_terrain_is_left_out() {
     let owner = sim.intern("Americans");
     let tank = sim.intern("MTNK");
     sim.entities_mut_for_test()
-        .insert(GameEntity::new_at_frame_zero_for_test(
+        .insert_pair(GameEntity::new_at_frame_zero_for_test(
             tank_id,
             20,
             20,
@@ -63,15 +64,19 @@ fn each_display_member_is_filed_under_its_store_and_terrain_is_left_out() {
     let frame = PresentationFrame::of_test(&sim, &rules);
     let members = frame.display_members(&sim);
     assert_eq!(
-        members.objects(),
+        members.objects(None).copied().collect::<Vec<_>>(),
         [ObjectMember {
             layer: DisplayLayer::GROUND,
             id: tank_id,
             kind: ObjectKind::Record {
                 slot: 0,
-                span: ScreenSpan::of(frame.object(tank_id).unwrap()),
+                span: screen_span_of(frame.object(tank_id).unwrap()),
             },
         }]
+    );
+    assert_eq!(
+        members.pick_spans().collect::<Vec<_>>(),
+        [(&tank_id, screen_span_of(frame.object(tank_id).unwrap()))],
     );
     // The Anim is filed with the point it draws at.
     assert!(
@@ -136,7 +141,7 @@ fn an_aircraft_span_covers_its_shadow_on_the_ground() {
     let mut sim = Simulation::new();
     let owner = sim.intern("Americans");
     let plane = sim.intern("ORCA");
-    let mut entity = GameEntity::new_at_frame_zero_for_test(
+    let (mut entity, _hot) = GameEntity::new_at_frame_zero_for_test(
         1,
         30,
         30,
@@ -152,12 +157,12 @@ fn an_aircraft_span_covers_its_shadow_on_the_ground() {
     );
     entity.position.set_exact_z_leptons_for_test(Some(1500));
     let record = ObjectRecord::of_test(&entity);
-    let span = ScreenSpan::of(&record);
+    let span = screen_span_of(&record);
     let [x, y] = crate::sim::movement::ground_pose::position_world_xy(&record.position);
     for locomotor in [LocomotorKind::Fly, LocomotorKind::Rocket] {
         let shadow = crate::render::aircraft_shadow::pose(
             crate::render::aircraft_shadow::AircraftShadowContext {
-                xyz: [x, y, record.place.world_z_leptons],
+                xyz: [x, y, record.hud.location.z],
                 on_bridge: false,
                 locomotor,
                 is_dropship: false,
@@ -177,5 +182,70 @@ fn an_aircraft_span_covers_its_shadow_on_the_ground() {
             "{locomotor:?}: {span:?} {shadow_y}"
         );
         assert!((shadow_x - span.x).abs() <= 1.0, "{locomotor:?}");
+    }
+}
+
+/// A match's presentation particle system and its particles, which hold no
+/// Display slot, are filed as effects with the point their draw is tested
+/// at, each particle at its place in its system, and the draw order places
+/// the system where Ground would hold it and its particles where Air would.
+#[test]
+fn a_presentation_particle_system_and_its_particles_are_filed_as_effects() {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[Particles]\n0=Spark\n[ParticleSystems]\n0=SparkSys\n\
+         [SparkSys]\nHoldsWhat=Spark\nBehavesLike=Spark\nParticleCap=6\nSparkSpawnFrames=1\n\
+         [Spark]\nBehavesLike=Spark\nMaxEC=500\nMinZVelocity=40\n",
+    ))
+    .unwrap();
+    let mut sim = Simulation::with_seed(31);
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    // A spark's collision reads the overlay grid every map has; without one
+    // it retires on its first visit.
+    *sim.overlay_grid_mut_for_test() = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
+    sim.present_effect_anims();
+    sim.spawn_effect_particle_system(
+        rules.ps_type_id_by_name("SparkSys").unwrap(),
+        glam::IVec3::new(10 * 256 + 128, 10 * 256 + 128, 0),
+        None,
+        None,
+        glam::IVec3::ZERO,
+        None,
+        &rules,
+    );
+    sim.advance_tick(&[], Some(&rules), None, None, 67);
+    let (system, body) = sim
+        .particle_systems()
+        .presented_systems()
+        .next()
+        .expect("a presentation system");
+    let sparks: Vec<_> = body
+        .particles()
+        .iter()
+        .map(|spark| spark.stable_id())
+        .collect();
+    assert!(!sparks.is_empty(), "its first visit bursts");
+
+    let frame = PresentationFrame::of_test(&sim, &rules);
+    let members = frame.display_members(&sim);
+    let filed = |id| {
+        members
+            .effects()
+            .iter()
+            .find(|member| member.id == id)
+            .map(|member| member.kind)
+    };
+    let order = frame.display_order();
+    let layer = |id| order.position(id).map(|(layer, _)| layer.0);
+    assert!(
+        matches!(filed(system), Some(EffectKind::ParticleSystem(Some(_)))),
+        "{:?}",
+        members.effects()
+    );
+    assert_eq!(layer(system), Some(DisplayLayer::GROUND.index()));
+    for (index, &spark) in sparks.iter().enumerate() {
+        let place = DisplayParticlePlace::InSystem { system, index };
+        assert_eq!(members.particle_place(spark), Some(place));
+        assert!(matches!(filed(spark), Some(EffectKind::Particle(at, Some(_))) if at == place));
+        assert_eq!(layer(spark), Some(DisplayLayer::AIR.index()));
     }
 }

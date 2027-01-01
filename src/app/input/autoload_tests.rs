@@ -1,4 +1,4 @@
-//! VeraX AutoLoad assignment tests: grouping, capacity, range and the
+//! VERA AutoLoad assignment tests: grouping, capacity, range and the
 //! carrier/passenger exclusion.
 
 use super::autoload_orders;
@@ -131,7 +131,7 @@ fn add(sim: &mut Simulation, rules: &RuleSet, id: u64, name: &str, x: u16) {
     } else {
         EntityCategory::Unit
     };
-    let entity = GameEntity::new_at_frame_zero_for_test(
+    let (entity, hot) = GameEntity::new_at_frame_for_test(
         id,
         x,
         10,
@@ -144,8 +144,10 @@ fn add(sim: &mut Simulation, rules: &RuleSet, id: u64, name: &str, x: u16) {
         0,
         5,
         false,
+        0,
     );
-    sim.entities_mut_for_test().insert(entity);
+    sim.entities_mut_for_test()
+        .insert_with_hot_for_test(entity, hot);
 }
 
 fn pairs(sim: &Simulation, rules: &RuleSet, selected: &[u64]) -> Vec<(u64, u64)> {
@@ -166,6 +168,7 @@ fn pairs(sim: &Simulation, rules: &RuleSet, selected: &[u64]) -> Vec<(u64, u64)>
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn production_assignments_keep_each_passenger_within_range() {
     let Some((mut sim, rules)) = scene() else {
         return;
@@ -178,6 +181,7 @@ fn production_assignments_keep_each_passenger_within_range() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn production_admission_runs_before_reserving_capacity() {
     let Some((mut sim, rules)) = scene() else {
         return;
@@ -200,6 +204,7 @@ fn production_admission_runs_before_reserving_capacity() {
 }
 
 #[test]
+#[ignore = "slow; CI runs it"]
 fn production_carrier_already_ordered_aboard_receives_no_passengers() {
     let Some((mut sim, rules)) = scene() else {
         return;
@@ -207,8 +212,6 @@ fn production_carrier_already_ordered_aboard_receives_no_passengers() {
     add(&mut sim, &rules, 10, "LCRF", 10);
     add(&mut sim, &rules, 11, "LCRF", 12);
     add(&mut sim, &rules, 1, "E1", 10);
-    assert!(crate::sim::passenger::can_enter_transport(
-        &sim, &rules, 10, 11
-    ));
+    assert!(sim.can_enter_transport(&rules, 10, 11));
     assert_eq!(pairs(&sim, &rules, &[10, 11, 1]), [(10, 11), (1, 11)]);
 }

@@ -74,9 +74,38 @@ fn fixture(input: &Value) -> (Simulation, RuleSet, u64) {
     let (mut sim, _, id) = slot_test_fixture();
     for slot in input["live_slots"].as_array().unwrap() {
         let slot = integer(slot) as u8;
-        let anim = sim
-            .set_building_anim_slot(id, slot, false, false, 0, &rules)
-            .unwrap();
+        let anim = set_building_anim_slot(
+            sim.object_placement_scope_depth(),
+            &mut sim.substrate,
+            &mut sim.interner,
+            &sim.building_upgrade_art_names,
+            &mut sim.terrain_objects,
+            &sim.ore_growth_config,
+            &mut sim.ore_growth_state,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            &mut sim.fog,
+            &mut sim.lifecycle_test_events,
+            &mut sim.sound_events,
+            &mut sim.projectiles,
+            &mut sim.waves,
+            &mut sim.expiry_listeners,
+            &mut sim.map.resolved_terrain,
+            &sim.map.shared_cell_dummy,
+            &mut sim.map.overlay_grid,
+            &mut sim.map.smudge_grid,
+            &mut sim.dirty_cells,
+            &sim.power_states,
+            &mut sim.alpha_shapes,
+            id,
+            slot,
+            false,
+            false,
+            0,
+            &rules,
+        )
+        .unwrap();
         sim.substrate
             .anims
             .get_mut(anim)
@@ -131,13 +160,15 @@ fn fixture(input: &Value) -> (Simulation, RuleSet, u64) {
         sim.substrate.entities.insert(occupant);
         occupants.push(occupant_id);
     }
-    let building = sim.substrate.entities.get_mut(id).unwrap();
+    let (building, mut hot) = sim.substrate.entities.hot_slot_mut_for_test(id).unwrap();
     building
         .passenger_role_mut_for_test()
         .occupants_mut()
         .set_ids_for_test(occupants);
-    building.health.set_for_test(integer(&input["current_hp"]));
-    building.building_art.damage_state_active = input["retained_damage_state"].as_bool().unwrap();
+    hot.health_mut().set_for_test(integer(&input["current_hp"]));
+    building
+        .building_art
+        .set_damage_state_active_for_test(input["retained_damage_state"].as_bool().unwrap());
     (sim, rules, id)
 }
 
@@ -160,9 +191,35 @@ fn native_refresh_corpus_replays_through_live_animation_slots() {
             continue;
         }
         let (mut sim, rules, id) = fixture(input);
-        let before = sim.entities().get(id).unwrap().building_art.anim_slots;
-        sim.refresh_garrison_anims(id, &rules);
-        let after = sim.entities().get(id).unwrap().building_art.anim_slots;
+        let before = *sim.entities().get(id).unwrap().building_art.anim_slots();
+        refresh_garrison_anims(
+            sim.object_placement_scope_depth(),
+            &mut sim.substrate,
+            &mut sim.interner,
+            &sim.building_upgrade_art_names,
+            &mut sim.terrain_objects,
+            &sim.ore_growth_config,
+            &mut sim.ore_growth_state,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &mut sim.native_unique_ids,
+            &mut sim.fog,
+            &mut sim.lifecycle_test_events,
+            &mut sim.sound_events,
+            &mut sim.projectiles,
+            &mut sim.waves,
+            &mut sim.expiry_listeners,
+            &mut sim.map.resolved_terrain,
+            &sim.map.shared_cell_dummy,
+            &mut sim.map.overlay_grid,
+            &mut sim.map.smudge_grid,
+            &mut sim.dirty_cells,
+            &sim.power_states,
+            &mut sim.alpha_shapes,
+            id,
+            &rules,
+        );
+        let after = *sim.entities().get(id).unwrap().building_art.anim_slots();
         let expected_calls = output["calls"].as_array().unwrap();
         let mut replaced = BTreeSet::new();
         let mut last_replacement = None;

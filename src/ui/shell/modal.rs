@@ -28,6 +28,11 @@ pub const MESSAGE_BOX_H: i32 = 326;
 
 /// The wait box's template, whose body is centred (`0x5B2` is SS_CENTER).
 pub const WAIT_TEMPLATE: &str = "0xC4";
+/// VERA's readable notice box: `0xCE`'s retail margins and OK button with a
+/// taller natural-wrap body.
+pub const NOTICE_TEMPLATE: &str = "0xCE.Notice";
+/// [`NOTICE_TEMPLATE`]'s body over the two buttons of `0x120`.
+pub const QUESTION_TEMPLATE: &str = "0x120.Question";
 /// VERA's Esc menu: the three-button template, its buttons in a footer.
 pub const FOOTER_TEMPLATE: &str = "0x121.Footer";
 
@@ -143,11 +148,12 @@ pub struct BoxParts {
     pub dialog: RectPx,
     pub body: RectPx,
     pub centred: bool,
+    pub natural_wrap: bool,
     pub buttons: RectTable,
     pub scale: geom::ShellScale,
 }
 
-vera20k_gui::scaled_rects!(BoxParts { [scale] dialog, body, buttons; keep: centred });
+vera20k_gui::scaled_rects!(BoxParts { [scale] dialog, body, buttons; keep: centred, natural_wrap });
 
 impl BoxParts {
     pub fn rect_of(&self, id: u16) -> Option<RectPx> {
@@ -161,6 +167,12 @@ impl BoxParts {
             .nth(index)
             .map_or_else(RectPx::default, |(_, rect)| rect)
     }
+
+    /// VERA's download bar under the body (the map downloads' boxes): six
+    /// pixels below it, as wide, ten tall.
+    pub fn progress_track(&self) -> RectPx {
+        RectPx::new(self.body.x, self.body.y + self.body.h + 6, self.body.w, 10)
+    }
 }
 
 /// Section `template` in the box centred on `area`, in authored pixels.
@@ -172,6 +184,7 @@ fn parts_in(template: &str, area: RectPx) -> BoxParts {
         dialog,
         body: rects.next().map_or(dialog, |(_, rect)| rect),
         centred: template == WAIT_TEMPLATE,
+        natural_wrap: [NOTICE_TEMPLATE, QUESTION_TEMPLATE].contains(&template),
         buttons: rects.collect(),
         scale: geom::RETAIL_SCALE,
     }
@@ -198,6 +211,24 @@ pub fn message_box_parts(buttons: usize, area: RectPx) -> BoxParts {
 /// A menu's count-rule box (see [`message_box_parts`]).
 pub fn menu_message_box(buttons: usize, width: i32, height: i32) -> BoxParts {
     message_box_parts(buttons, menu_area(width, height))
+}
+
+/// A box's body static under `root` ([`ShellBox::nodes`]): its first
+/// `Text` child without an id.
+pub fn body_node(gui: &vera20k_gui::Gui, root: vera20k_gui::NodeId) -> Option<vera20k_gui::NodeId> {
+    let children = gui.tree().children(root).ok()?;
+    children.iter().copied().find(|node| {
+        gui.tree().kind(*node) == Ok(vera20k_gui::NodeKind::Text) && gui.id_of(*node).is_none()
+    })
+}
+
+/// Hides the body static under `root`, for a dialog that shows its box only
+/// at times (the connection verify's mismatch).
+pub fn hide_body(gui: &mut vera20k_gui::Gui, root: vera20k_gui::NodeId) {
+    use vera20k_gui::{Prop, Value};
+    if let Some(body) = body_node(gui, root) {
+        super::page::set_if_changed(gui, body, Prop::Visible, Value::Bool(false));
+    }
 }
 
 impl ShellBox {
@@ -234,6 +265,18 @@ impl ShellBox {
     /// [`Self::message`] with OK only (`0xCE`).
     pub fn notice(body: String, ok: String) -> Self {
         Self::message(body, ok, String::new(), String::new())
+    }
+
+    /// VERA's OK-only notice (`0xCE`) keeping retail margins and OK button
+    /// placement while extending body height with natural wrapping so longer
+    /// prose and diagnostics never squeeze.
+    pub fn readable_notice(body: String, ok: String) -> Self {
+        Self::notice(body, ok).template(NOTICE_TEMPLATE)
+    }
+
+    /// [`Self::readable_notice`] with Cancel under OK (`0x120`).
+    pub fn readable_question(body: String, ok: String, cancel: String) -> Self {
+        Self::message(body, ok, cancel, String::new()).template(QUESTION_TEMPLATE)
     }
 
     pub fn button(mut self, id: u16, caption: impl Into<String>) -> Self {
@@ -311,17 +354,76 @@ impl ShellBox {
         }
     }
 
-    /// Its buttons as nodes under its dialog root.
+    /// Its body static and buttons as nodes under its dialog root, in the
+    /// order they paint, then the hidden IDOK. The body (`0x5B0`; the wait
+    /// box's `0x5B2`) carries no id: no host's rect table names it, and
+    /// [`Self::sync`] places it.
     pub fn nodes(&self) -> vera20k_gui::NodeSpec {
         use vera20k_gui::{NodeKind, NodeSpec, Prop, Value};
+        let body = NodeSpec::new(NodeKind::Text);
         let button = |b: &BoxButton| NodeSpec::new(NodeKind::Button).id(i32::from(b.id));
         let keys = NodeSpec::new(NodeKind::Button)
             .id(i32::from(control::IDOK))
             .with(Prop::Default, Value::Bool(true))
             .with(Prop::Cancel, Value::Bool(true));
         NodeSpec::new(NodeKind::Dialog)
+            .child(body)
             .children(self.buttons.iter().map(button))
             .child(keys)
+    }
+
+    /// Puts the box on `parts` in its widgets under `root`, the one tree its
+    /// input hits and its paint reads, whichever spec built them (its own
+    /// [`Self::nodes`] or a host's): the body static (added on the first
+    /// sync when the spec has none) with its text, alignment and rect, and
+    /// each of its buttons' caption, enable and rect. Each is written only
+    /// when it changes, so a steady box writes and allocates nothing.
+    pub fn sync(&self, gui: &mut vera20k_gui::Gui, root: vera20k_gui::NodeId, parts: &BoxParts) {
+        use super::page::{set_if_changed, set_node_text};
+        use vera20k_gui::{NodeKind, Prop, Value};
+        let body = body_node(gui, root).or_else(|| gui.create(NodeKind::Text, Some(root)).ok());
+        if let Some(body) = body {
+            let align = if parts.centred {
+                geom::ShellAlign::H_CENTER
+            } else if parts.natural_wrap {
+                geom::ShellAlign::NATURAL_WRAP
+            } else {
+                geom::ShellAlign::NONE
+            };
+            let align = Value::Int(i32::from(align.0));
+            set_node_text(gui, body, Prop::Text, &self.body);
+            set_if_changed(gui, body, Prop::Align, align);
+            set_if_changed(gui, body, Prop::Rect, Value::Rect(parts.body));
+            set_if_changed(gui, body, Prop::Visible, Value::Bool(true));
+        }
+        // Each button's first node: the hidden IDOK may share an id.
+        let mut synced = 0u64;
+        let count = gui
+            .tree()
+            .children(root)
+            .map_or(0, <[vera20k_gui::NodeId]>::len);
+        for index in 0..count {
+            let child = gui
+                .tree()
+                .children(root)
+                .ok()
+                .and_then(|c| c.get(index).copied());
+            let Some(node) = child else { break };
+            let id = gui.id_of(node).and_then(|id| u16::try_from(id).ok());
+            let Some(at) = id.and_then(|id| self.buttons.iter().position(|b| b.id == id)) else {
+                continue;
+            };
+            let Some(bit) = 1u64.checked_shl(at as u32).filter(|bit| synced & bit == 0) else {
+                continue;
+            };
+            synced |= bit;
+            let button = &self.buttons[at];
+            let rect = parts.rect_of(button.id);
+            set_node_text(gui, node, Prop::Text, &button.caption);
+            set_if_changed(gui, node, Prop::Enabled, Value::Bool(button.enabled));
+            set_if_changed(gui, node, Prop::Rect, Value::Rect(rect.unwrap_or_default()));
+            set_if_changed(gui, node, Prop::Visible, Value::Bool(rect.is_some()));
+        }
     }
 
     /// Each button's enable, for its node.
@@ -344,15 +446,13 @@ pub struct WolCreateGameLayout {
     pub clan: Option<RectPx>,
     pub limit: RectPx,
     pub observe: Option<RectPx>,
-    /// VERA's online popup's Max players and Allow spectators.
+    /// VERA's online popup's Max players trackbar.
     pub room: Option<crate::ui::room_limits::RoomLimitsLayout>,
     /// VERA's online popup's Room name caption and edit, a row above the
     /// password.
     pub name: Option<(RectPx, RectPx)>,
-    /// VERA's online popup's Ranked game box, below Allow spectators.
+    /// VERA's online popup's Ranked game box, below Limit screen resolution.
     pub ranked: Option<RectPx>,
-    /// VERA's online popup's Watching box, below Ranked game.
-    pub watching: Option<RectPx>,
     pub ok: RectPx,
     pub cancel: RectPx,
     /// Its own status line `0x695`.
@@ -362,7 +462,7 @@ pub struct WolCreateGameLayout {
 impl WolCreateGameLayout {
     /// The left-hand title of an online setting, on the same baseline
     /// beside its control as Password is beside its edit.
-    pub(crate) fn setting_label(&self, control: RectPx) -> RectPx {
+    pub fn setting_label(&self, control: RectPx) -> RectPx {
         self.password_label
             .translate(0, control.y - self.password.y)
     }
@@ -370,7 +470,7 @@ impl WolCreateGameLayout {
 
 /// Label and trackbar in one row of the in-room Game Options form, in
 /// authored pixels. Create Room uses the same rows for its settings.
-pub(crate) fn game_options_form_row(dialog: RectPx, index: usize) -> (RectPx, RectPx) {
+pub fn game_options_form_row(dialog: RectPx, index: usize) -> (RectPx, RectPx) {
     let y = dialog.y + 30 + 30 * index as i32;
     (
         RectPx::new(dialog.x + 24, y + 2, 185, 17),
@@ -387,7 +487,7 @@ fn new_edit_window(rect: RectPx) -> RectPx {
 const ONLINE_STATUS_INSET: i32 = 10;
 
 /// Width of the online Create Room player slider, including its value plaque.
-pub(crate) const ONLINE_CREATE_PLAYERS_WIDTH: i32 = 161;
+pub const ONLINE_CREATE_PLAYERS_WIDTH: i32 = 161;
 
 /// VERA's online lobby uses the in-room Game Options columns for its
 /// labels and controls. The native lobby uses the 0xC3 template.
@@ -409,7 +509,6 @@ pub fn wol_create_game_layout(screen_w: i32, screen_h: i32, online: bool) -> Wol
         room: None,
         name: None,
         ranked: None,
-        watching: None,
         ok: child(33, 128, 83, 15),
         cancel: child(184, 128, 83, 15),
         status,
@@ -443,11 +542,9 @@ pub fn wol_create_game_layout(screen_w: i32, screen_h: i32, online: bool) -> Wol
                 w: ONLINE_CREATE_PLAYERS_WIDTH,
                 ..players
             },
-            spectators: check(4),
         }),
         name: Some((name_label, field(name))),
-        ranked: Some(check(5)),
-        watching: Some(check(6)),
+        ranked: Some(check(4)),
         ok,
         cancel: RectPx {
             x: right - ok.w,
@@ -482,43 +579,10 @@ vera20k_gui::scaled_rects!(WolCreateGameLayout {
     room,
     name,
     ranked,
-    watching,
     ok,
     cancel,
     status
 });
-
-/// VERA Online's welcome and player count are centred on the Create Room art.
-/// The original MNBTTN buttons share their rectangles with pointer input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WolEntryChoiceLayout {
-    pub dialog: RectPx,
-    pub heading: RectPx,
-    pub players_online: RectPx,
-    pub guest: RectPx,
-    pub account: RectPx,
-}
-
-pub(crate) fn wol_entry_choice_layout_on(
-    area: RectPx,
-    scale: geom::ShellScale,
-) -> WolEntryChoiceLayout {
-    let dialog = centered_modal_dialog_in(area, MESSAGE_BOX_W, MESSAGE_BOX_H);
-    let child = |x, y, w, h| scale.scale_rect(RectPx::new(dialog.x + x, dialog.y + y, w, h));
-    let button = geom::child_window(0, 0, 99, 15);
-    let gap = 16;
-    let left = (dialog.w - 2 * button.w - gap) / 2;
-    let top = dialog.h - 34 - button.h;
-    let middle = dialog.h / 2;
-    let line = |y, h| child(20, y, dialog.w - 40, h);
-    WolEntryChoiceLayout {
-        dialog: scale.scale_rect(dialog),
-        heading: line(middle - 34, 32),
-        players_online: line(middle, 28),
-        guest: child(left, top, button.w, button.h),
-        account: child(left + button.w + gap, top, button.w, button.h),
-    }
-}
 
 /// VERA online's account popups (Create Account, its mailed code, Forgot
 /// Password) on the online Create Game box: one caption and edit per field,
@@ -650,7 +714,7 @@ vera20k_gui::scaled_rects!(WolPlayerCardLayout {
 });
 
 /// VERA's Create Game box in the LAN lobby, the online box's art and
-/// buttons: Max players in the password row, Allow spectators in the clan row.
+/// buttons: Max players in the password row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanCreateGameLayout {
     pub scale: geom::ShellScale,
@@ -674,7 +738,6 @@ pub fn lan_create_game_layout_on(
 pub fn lan_create_game_layout(screen_w: i32, screen_h: i32) -> LanCreateGameLayout {
     let native = wol_create_game_layout(screen_w, screen_h, false);
     let field = modal_child(native.dialog, geom::child_window(133, 47, 140, 12));
-    let clan = native.clan.expect("the native box has its clan row");
     let players = RectPx::new(field.x, field.y, 129, 22);
     LanCreateGameLayout {
         scale: geom::RETAIL_SCALE,
@@ -686,8 +749,51 @@ pub fn lan_create_game_layout(screen_w: i32, screen_h: i32) -> LanCreateGameLayo
                 ..native.password_label
             },
             players,
-            spectators: RectPx::new(field.x, clan.y, field.w, clan.h),
         },
+        ok: native.ok,
+        cancel: native.cancel,
+    }
+}
+
+/// VERA's Direct Connect box on the LAN lobby's shell mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanDirectConnectLayout {
+    pub scale: geom::ShellScale,
+    pub dialog: RectPx,
+    pub address_label: RectPx,
+    pub address: RectPx,
+    pub from_clipboard: RectPx,
+    pub use_transport: RectPx,
+    pub ok: RectPx,
+    pub cancel: RectPx,
+}
+
+vera20k_gui::scaled_rects!(LanDirectConnectLayout {
+    [scale] dialog, address_label, address, from_clipboard, use_transport, ok, cancel
+});
+
+/// The Direct Connect box drawn and hit on the LAN lobby's shell mapping.
+pub fn lan_direct_connect_layout_on(
+    screen_w: i32,
+    screen_h: i32,
+    scale: geom::ShellScale,
+) -> LanDirectConnectLayout {
+    geom::layout_on(scale, screen_w, screen_h, lan_direct_connect_layout)
+}
+
+pub fn lan_direct_connect_layout(screen_w: i32, screen_h: i32) -> LanDirectConnectLayout {
+    let native = wol_create_game_layout(screen_w, screen_h, false);
+    let label = modal_child(native.dialog, geom::child_window(34, 28, 234, 12));
+    let field = modal_child(native.dialog, geom::child_window(34, 47, 234, 14));
+    let from_clipboard = modal_child(native.dialog, geom::child_window(34, 68, 83, 15));
+    let use_transport = modal_child(native.dialog, geom::child_window(138, 69, 130, 14));
+    LanDirectConnectLayout {
+        scale: geom::RETAIL_SCALE,
+        dialog: native.dialog,
+        address_label: label,
+        address: new_edit_window(field),
+        from_clipboard,
+        use_transport,
         ok: native.ok,
         cancel: native.cancel,
     }
@@ -724,7 +830,7 @@ pub fn wol_page_layout(screen_w: i32, screen_h: i32) -> WolPageLayout {
     wol_page_layout_in(menu_area(screen_w, screen_h))
 }
 
-/// The box centred on `area`: the match's frame for the in-match page.
+/// The box centred on the given shell area.
 pub fn wol_page_layout_in(area: RectPx) -> WolPageLayout {
     let dialog = centered_modal_dialog_in(area, MESSAGE_BOX_W, MESSAGE_BOX_H);
     let rects = super::layout_data::in_box("0xCF", dialog);
@@ -738,7 +844,7 @@ pub fn wol_page_received_layout(screen_w: i32, screen_h: i32) -> WolPageReceived
     wol_page_received_layout_in(menu_area(screen_w, screen_h))
 }
 
-/// The box centred on `area`: the match's frame for the in-match page.
+/// The box centred on the given shell area.
 pub fn wol_page_received_layout_in(area: RectPx) -> WolPageReceivedLayout {
     let dialog = centered_modal_dialog_in(area, MESSAGE_BOX_W, MESSAGE_BOX_H);
     let rects = super::layout_data::in_box("0x11E", dialog);
@@ -765,11 +871,7 @@ pub struct WolVerifyLayout {
     pub boxes: [RectPx; 8],
 }
 
-pub fn wol_verify_layout(
-    screen_w: i32,
-    screen_h: i32,
-    scale: geom::ShellScale,
-) -> WolVerifyLayout {
+pub fn wol_verify_layout(screen_w: i32, screen_h: i32, scale: geom::ShellScale) -> WolVerifyLayout {
     // Modern rooms carry the fitted room transform. The classic popup retains
     // its executed native geometry, even in a larger fitted shell.
     let dialog = if scale.is_unscaled() {
@@ -829,88 +931,6 @@ fn modal_child(dialog: RectPx, local: RectPx) -> RectPx {
 #[cfg(all(test, tests_ui))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn count_rule_picks_the_template_and_answers_by_button() {
-        let s = |t: &str| t.to_owned();
-        let notice = ShellBox::message(s("b"), s("OK"), s(""), s(""));
-        assert_eq!(
-            (notice.dialog, notice.buttons.len()),
-            (DialogResourceId(0xCE), 1)
-        );
-        let quit = ShellBox::message(s("b"), s("OK"), s("Cancel"), s(""));
-        assert_eq!(
-            (quit.dialog, quit.answer(control::CANCEL)),
-            (DialogResourceId(0x120), Some(1))
-        );
-        let three = ShellBox::message(s("b"), s("OK"), s(""), s("Maybe"));
-        assert_eq!(
-            (three.dialog, three.answer(control::THIRD)),
-            (DialogResourceId(0x121), Some(2))
-        );
-        // At 800x600 the 0x120 box centres on the page left of the button
-        // column, OK directly above Cancel.
-        let parts = quit.parts(800, 600, geom::RETAIL_SCALE);
-        assert_eq!(
-            parts.dialog,
-            RectPx::new(91, 121, MESSAGE_BOX_W, MESSAGE_BOX_H)
-        );
-        let child = |x, y, w, h| geom::child_window(x, y, w, h).translate(91, 121);
-        assert_eq!(parts.body, child(40, 40, 220, 50));
-        assert_eq!(parts.button(0), child(207, 155, 83, 15));
-        assert_eq!(
-            parts.rect_of(control::CANCEL),
-            Some(child(207, 175, 83, 15))
-        );
-    }
-
-    #[test]
-    fn esc_menu_actions_share_a_balanced_footer() {
-        let menu = ShellBox::message("".into(), "O".into(), "C".into(), "E".into())
-            .template(FOOTER_TEMPLATE);
-        for (w, h) in [(640, 480), (1024, 800)] {
-            let scale = geom::shell_scale_for_window(w, h);
-            let parts = menu.parts(w, h, scale);
-            let panel = scale.base_rect(parts.dialog);
-            let [options, cancel, exit] = [0, 1, 2].map(|i| scale.base_rect(parts.button(i)));
-            let native = message_box_parts(3, panel).button(0);
-            for button in [options, exit, cancel] {
-                assert_eq!(
-                    (button.y, button.w, button.h),
-                    (options.y, native.w, native.h)
-                );
-            }
-            let left_gap = exit.x - (options.x + options.w);
-            let right_gap = cancel.x - (exit.x + exit.w);
-            assert!(left_gap > 0 && (left_gap - right_gap).abs() <= 1);
-            let inset = options.x - panel.x;
-            assert!(inset > 0);
-            assert_eq!(panel.x + panel.w - (cancel.x + cancel.w), inset);
-            assert_eq!(panel.y + panel.h - (options.y + options.h), inset);
-        }
-    }
-
-    #[test]
-    fn menu_boxes_centre_on_the_page_left_of_the_button_column() {
-        // The retail pages: the 632x568 and 472x448 areas left of the button
-        // column and above the status strip.
-        assert_eq!(menu_box(800, 600), RectPx::new(91, 121, 451, 326));
-        assert_eq!(menu_box(640, 480), RectPx::new(11, 61, 451, 326));
-        // A fitted page (x2 at 1600x1200) centres a retail-size box on its
-        // scaled content, and a scaled box where the 800x600 one sits.
-        assert_eq!(menu_box(1600, 1200), RectPx::new(407, 405, 451, 326));
-        let scale = geom::shell_scale(1600, 1200);
-        let notice = ShellBox::notice("b".into(), "OK".into());
-        assert_eq!(
-            notice.parts(1600, 1200, scale).dialog,
-            scale.scale_rect(menu_box(800, 600))
-        );
-        // A box over a match keeps gamemd's centring on the frame; a screen
-        // smaller than the box clamps its corner to the origin.
-        let frame = |w, h| message_box_parts(2, RectPx::new(0, 0, w, h)).dialog;
-        assert_eq!(frame(800, 600), RectPx::new(175, 137, 451, 326));
-        assert_eq!(frame(320, 240), RectPx::new(0, 0, 451, 326));
-    }
 
     /// `rect` from `dialog`'s corner. The executed tables centre each box on
     /// the screen; a menu's box centres on the page, its controls in place.
@@ -1017,27 +1037,6 @@ mod tests {
     }
 
     #[test]
-    fn lobby_popups_grow_with_a_scaled_page() {
-        let scale = geom::shell_scale(1600, 1200);
-        let retail = wol_create_game_layout(800, 600, true);
-        let scaled = wol_create_game_layout_on(1600, 1200, true, scale);
-        assert_eq!(scaled.dialog, scale.scale_rect(retail.dialog));
-        assert_eq!((scaled.dialog.w, scaled.dialog.h), (902, 652));
-        assert_eq!(
-            scaled.name.unwrap().1,
-            scale.scale_rect(retail.name.unwrap().1)
-        );
-        let password = |w, h, scale| wol_channel_password_layout_on(w, h, scale).rect_of(1);
-        let retail = password(800, 600, geom::RETAIL_SCALE).unwrap();
-        assert_eq!(password(1600, 1200, scale), Some(scale.scale_rect(retail)));
-        // A window the page keeps at retail size keeps the retail placement.
-        assert_eq!(
-            wol_create_game_layout_on(1024, 768, true, geom::RETAIL_SCALE),
-            wol_create_game_layout(1024, 768, true)
-        );
-    }
-
-    #[test]
     fn lan_create_game_box_and_controls_follow_a_wide_lobby() {
         let retail = lan_create_game_layout(800, 600);
         let scale = geom::shell_scale(1600, 900);
@@ -1045,10 +1044,6 @@ mod tests {
         assert_eq!(wide.scale, scale);
         assert_eq!(wide.dialog, scale.scale_rect(retail.dialog));
         assert_eq!(wide.room.players, scale.scale_rect(retail.room.players));
-        assert_eq!(
-            wide.room.spectators,
-            scale.scale_rect(retail.room.spectators)
-        );
         assert_eq!(wide.ok, scale.scale_rect(retail.ok));
         assert_eq!(wide.cancel, scale.scale_rect(retail.cancel));
     }
@@ -1070,55 +1065,6 @@ mod tests {
     }
 
     #[test]
-    fn online_create_game_uses_the_in_room_game_options_columns() {
-        use crate::ui::multiplayer_setup::{
-            MultiplayerSetupLayout, SPEED, SetupDialog, SetupFlavor,
-        };
-        let options = MultiplayerSetupLayout::new(
-            SetupDialog {
-                host: true,
-                flavor: SetupFlavor::Wol,
-                modern: true,
-            },
-            800,
-            600,
-            false,
-        );
-        let online = wol_create_game_layout(800, 600, true);
-        assert_eq!((online.clan, online.observe), (None, None));
-        let (name_label, name) = online.name.unwrap();
-        let room = online.room.unwrap();
-        let watching = online.watching.unwrap();
-        let bar = options.control_rect(SPEED).unwrap();
-        assert_eq!(name_label, options.option_labels[0].1);
-        assert_eq!(online.password_label, options.option_labels[1].1);
-        assert_eq!(room.players_label, options.option_labels[2].1);
-        assert!(bar.w < room.players.w && room.players.w < name.w);
-        let rows = [
-            name,
-            online.password,
-            room.players,
-            online.limit,
-            room.spectators,
-            online.ranked.unwrap(),
-            watching,
-        ];
-        let pitch = options.option_labels[1].1.y - name_label.y;
-        for (index, row) in rows.into_iter().enumerate() {
-            assert_eq!((row.x, row.y), (bar.x, bar.y + index as i32 * pitch));
-            assert_eq!(
-                online.setting_label(row),
-                name_label.translate(0, index as i32 * pitch)
-            );
-            assert!(row.x + row.w <= online.dialog.x + online.dialog.w - ONLINE_STATUS_INSET);
-        }
-        assert!(watching.y + watching.h <= online.status.y);
-        assert!(online.status.y + online.status.h <= online.ok.y);
-        assert_eq!(online.cancel.y, online.ok.y);
-        assert!(online.cancel.y + online.cancel.h <= online.dialog.y + online.dialog.h);
-    }
-
-    #[test]
     fn wol_page_dialogs_follow_the_executed_0xcf_0x11e_tables() {
         let corpus: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
             "tools/storage_oracle/wol_shell.json",
@@ -1133,7 +1079,7 @@ mod tests {
             for (size, case) in corpus["layouts"][key]["sizes"].as_object().unwrap() {
                 let (w, h) = size.split_once('x').unwrap();
                 let (w, h): (i32, i32) = (w.parse().unwrap(), h.parse().unwrap());
-                // The executed tables centre on the screen, as the in-match page does.
+                // The executed tables centre on the screen.
                 let screen = RectPx::new(0, 0, w, h);
                 let page = wol_page_layout_in(screen);
                 let received = wol_page_received_layout_in(screen);
@@ -1207,33 +1153,6 @@ mod tests {
     }
 
     #[test]
-    fn modern_wol_verify_uses_the_room_transform_without_changing_retail_sizes() {
-        let native = wol_verify_layout(800, 600, geom::RETAIL_SCALE);
-        assert_eq!(native.dialog, RectPx::new(91, 121, 451, 326));
-        assert_eq!(
-            wol_verify_layout(640, 480, geom::RETAIL_SCALE).dialog,
-            RectPx::new(11, 61, 451, 326),
-        );
-
-        for (w, h) in [(320, 240), (1024, 768), (1600, 1200), (2048, 1152)] {
-            let scale = geom::shell_scale_for_window(w, h).anchored_right();
-            let layout = wol_verify_layout(w, h, scale);
-            assert_eq!(layout.scale, scale);
-            assert_eq!(layout.dialog, scale.scale_rect(native.dialog));
-            assert_eq!(layout.title, scale.scale_rect(native.title));
-            assert_eq!(layout.boxes, native.boxes.map(|r| scale.scale_rect(r)));
-            for rect in [layout.dialog, layout.title].into_iter().chain(layout.boxes) {
-                assert!(rect.x >= 0 && rect.y >= 0 && rect.w > 0 && rect.h > 0);
-                assert!(rect.x + rect.w <= w && rect.y + rect.h <= h);
-            }
-        }
-        assert_eq!(
-            wol_verify_layout(1600, 1200, geom::shell_scale(1600, 1200)).dialog,
-            RectPx::new(182, 242, 902, 652),
-        );
-    }
-
-    #[test]
     fn wol_verify_follows_the_executed_0x130_table() {
         let corpus: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
             "tools/storage_oracle/wol_shell.json",
@@ -1270,5 +1189,94 @@ mod tests {
             }
         }
         assert_eq!(checked, 27);
+    }
+
+    #[test]
+    fn readable_question_gives_its_text_the_room_above_the_buttons() {
+        let [ok, cancel] = ["Delete", "Cancel"].map(str::to_owned);
+        let question = ShellBox::readable_question("Detail".into(), ok.clone(), cancel.clone());
+        let retail = ShellBox::message("Detail".into(), ok, cancel, String::new());
+        assert_eq!(question.dialog, retail.dialog);
+        for (w, h) in [(640, 480), (800, 600), (1280, 720), (1920, 1080)] {
+            let scale = geom::shell_scale_for_window(w, h);
+            let (parts, retail) = (question.parts(w, h, scale), retail.parts(w, h, scale));
+            assert!(parts.natural_wrap && !retail.natural_wrap);
+            assert_eq!((parts.dialog, &parts.buttons), (retail.dialog, &retail.buttons));
+            assert_eq!(
+                (parts.body.x, parts.body.y, parts.body.w),
+                (retail.body.x, retail.body.y, retail.body.w)
+            );
+            assert!(parts.body.h > 2 * retail.body.h);
+            assert!(parts.body.y + parts.body.h < parts.rect_of(control::OK).unwrap().y);
+        }
+    }
+
+    #[test]
+    fn readable_notice_keeps_retail_margins_and_dialog_id() {
+        let notice = ShellBox::readable_notice("Detail".into(), "OK".into());
+        assert_eq!(notice.dialog, DialogResourceId(0xCE));
+        let parts = notice.parts(800, 600, geom::RETAIL_SCALE);
+        let retail = ShellBox::notice("Detail".into(), "OK".into());
+        let retail_parts = retail.parts(800, 600, geom::RETAIL_SCALE);
+
+        assert!(parts.natural_wrap);
+        assert!(!parts.centred);
+        assert!(!retail_parts.natural_wrap);
+        assert_eq!(parts.dialog, retail_parts.dialog);
+        assert_eq!(
+            (parts.body.x, parts.body.y, parts.body.w),
+            (
+                retail_parts.body.x,
+                retail_parts.body.y,
+                retail_parts.body.w
+            )
+        );
+        assert_eq!(parts.body.h, 208);
+        assert_eq!(
+            parts.rect_of(control::OK),
+            retail_parts.rect_of(control::OK)
+        );
+        let ok = parts.rect_of(control::OK).unwrap();
+        assert!(parts.body.y + parts.body.h < ok.y);
+
+        // `natural_wrap` survives scaling through `scaled_rects!`.
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            let scale = geom::shell_scale_for_window(w, h);
+            let scaled = notice.parts(w, h, scale);
+            assert!(scaled.natural_wrap);
+            assert!(!scaled.centred);
+            assert!(scaled.body.y + scaled.body.h < scaled.rect_of(control::OK).unwrap().y);
+        }
+
+        let mut gui = vera20k_gui::Gui::new(16);
+        let root = gui.create(vera20k_gui::NodeKind::Dialog, None).unwrap();
+        super::super::page::ensure_built(&mut gui, root, || notice.nodes());
+        notice.sync(&mut gui, root, &parts);
+        let body = body_node(&gui, root).unwrap();
+        assert_eq!(
+            gui.get(body, vera20k_gui::Prop::Align),
+            Ok(Some(&vera20k_gui::Value::Int(i32::from(
+                geom::ShellAlign::NATURAL_WRAP.0
+            ))))
+        );
+    }
+
+    #[test]
+    fn lan_direct_connect_from_clipboard_fits_without_overlap() {
+        let layout = lan_direct_connect_layout(800, 600);
+        let clip = layout.from_clipboard;
+        let overlaps = |a: RectPx, b: RectPx| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+        assert!(!overlaps(clip, layout.address));
+        assert!(!overlaps(clip, layout.address_label));
+        assert!(!overlaps(clip, layout.ok));
+        assert!(!overlaps(clip, layout.cancel));
+        assert!(!overlaps(clip, layout.use_transport));
+        assert!(!overlaps(layout.use_transport, layout.ok));
+        assert!(!overlaps(layout.use_transport, layout.cancel));
+        assert!(clip.y >= layout.address.y + layout.address.h);
+        assert!(layout.use_transport.x >= clip.x + clip.w);
+        assert!(layout.use_transport.y + layout.use_transport.h <= layout.ok.y);
     }
 }

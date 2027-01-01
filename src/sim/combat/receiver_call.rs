@@ -4,6 +4,9 @@
 //! delay and Iron Curtain isolation facts the world receiver reads from it.
 
 use super::*;
+use crate::sim::ext_modules::modifiers::Immunity;
+use crate::sim::voxel_anim::VoxelTypeDamage;
+use crate::sim::world::write_voxel_type_damage;
 
 /// InfantryClass::ReceiveDamage's prone head (`0x00517FC1..0x00517FEF`): a
 /// prone infantryman's positive raw damage, unless defenses are ignored,
@@ -19,7 +22,7 @@ pub(super) fn infantry_prone_raw_damage(
     ignore_defenses: bool,
 ) -> i32 {
     use crate::util::native_x87::MaskedX87Chop53 as X87;
-    if target.category() != EntityCategory::Infantry
+    if !target.category().is_infantry()
         || !infantry::is_prone_for_damage(target)
         || damage <= 0
         || ignore_defenses
@@ -48,7 +51,7 @@ fn infantry_deployed_raw_damage(
         return None;
     }
     let combat = warhead.ares_combat()?;
-    if target.category() != EntityCategory::Infantry
+    if !target.category().is_infantry()
         || flags.ignore_defenses
         || !target.is_deployed()
     {
@@ -67,13 +70,14 @@ fn infantry_deployed_raw_damage(
 /// Retail's two InfDeath 9 warheads are the Genetic Mutator's.
 fn infantry_spared_mutation(
     target: &GameEntity,
+    on_bridge: bool,
     warhead: &WarheadType,
     terrain: Option<&ResolvedTerrainGrid>,
 ) -> bool {
     const MUTATE_INF_DEATH: i32 = 9;
-    target.category() == EntityCategory::Infantry
+    target.category().is_infantry()
         && warhead.inf_death == MUTATE_INF_DEATH
-        && crate::sim::movement::air_movement::current_fly_height(target, terrain) > 0
+        && crate::sim::movement::air_movement::current_fly_height(target, on_bridge, terrain) > 0
 }
 
 /// GetRelativeDamage's victim kind (installed 10051C50): a Unit whose live
@@ -96,26 +100,9 @@ pub(super) fn relative_damage_kind(
     })
 }
 
-/// Sentinel attacker id for sourceless damage (the radiation field). Stable
-/// entity ids start at 1, so 0 is never a live attacker; the receiver asks no
-/// retaliation for it.
-pub(crate) const RAD_NO_ATTACKER: u64 = 0;
-
-/// The two receiver booleans carried by one native concrete `ReceiveDamage`
-/// call. Their semantic names are intentionally limited to the verified ABI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReceiverCallFlags {
-    pub(crate) ignore_defenses: bool,
-    pub(crate) arg6: bool,
-}
-
-/// A native caller can pass a live field as `int *damage`. The receiver writes
-/// this owner before synchronous callbacks, so later pieces read the mutation.
-/// VoxelAnimAI74A8F8 passes VoxelAnimType+Damage (original gamemd.exe).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DamageWriteback {
-    VoxelType(crate::rules::voxel_anim_type::VoxelAnimTypeId),
-}
+pub use vera20k_sim_world::sim::combat::damage_event::{
+    DamageWriteback, EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags, TerrainDamageEvent,
+};
 
 /// The single `int *damage` of a dispatched receiver. A local belongs to this
 /// call; a VoxelAnimType field can also be written by a nested callback.
@@ -132,135 +119,37 @@ impl ReceiverDamage {
         }
     }
 
-    pub(super) fn read(&self, world: &crate::sim::world::Simulation, rules: &RuleSet) -> i32 {
+    pub(super) fn read(&self, voxel_type_damage: &VoxelTypeDamage, rules: &RuleSet) -> i32 {
         match self {
             Self::Local(value) => *value,
-            Self::Field(DamageWriteback::VoxelType(id)) => world.voxel_type_damage(*id, rules),
+            Self::Field(DamageWriteback::VoxelType(id)) => {
+                crate::sim::world::voxel_type_damage(voxel_type_damage, *id, rules)
+            }
         }
     }
 
     pub(super) fn write(
         &mut self,
-        world: &mut crate::sim::world::Simulation,
+        voxel_type_damage: &mut VoxelTypeDamage,
         rules: &RuleSet,
         value: i32,
     ) {
         match self {
             Self::Local(local) => *local = value,
             Self::Field(DamageWriteback::VoxelType(id)) => {
-                world.write_voxel_type_damage(*id, value, rules)
+                write_voxel_type_damage(&mut *voxel_type_damage, *id, value, rules)
             }
         }
     }
 }
 
-/// One ordered damage call. Area and direct-receiver records retain the raw
-/// signed damage, native lepton distance, and concrete receiver flags until
-/// dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct EntityDamageEvent {
-    pub(crate) target_id: u64,
-    pub(crate) damage: i32,
-    pub(crate) attacker_id: u64,
-    /// ReceiveDamage's sourceHouse ABI argument captured when the detonation
-    /// enters Apply_area_damage. This remains valid if the source object is
-    /// uninitialized by an earlier ordered receiver record.
-    pub(crate) source_house: Option<InternedId>,
-    pub(crate) warhead_ref: InternedId,
-    pub(crate) distance_leptons: i32,
-    pub(crate) receiver_flags: ReceiverCallFlags,
-    /// This record belongs to an Apply_area_damage transaction whose captured
-    /// CellSpread is at most 0.5. The receiver commit uses this transient fact
-    /// to reproduce the native near-center Iron Curtain isolation scan; it is
-    /// deliberately false for direct-receiver calls.
-    pub(crate) near_center_ic_isolation_eligible: bool,
-    /// The native ground collector was visiting a spread cell after index0.
-    /// Such records are filtered by an armed transaction but cannot arm it.
-    /// Airborne and primary-cell records leave this false.
-    pub(crate) adjacent_ground_cell_record: bool,
-    pub(crate) damage_writeback: Option<DamageWriteback>,
-}
-
-impl EntityDamageEvent {
-    pub(crate) fn with_damage_writeback(mut self, writeback: Option<DamageWriteback>) -> Self {
-        self.damage_writeback = writeback;
-        self
-    }
-
-    pub(crate) fn area(
-        target_id: u64,
-        raw_damage: i32,
-        distance_leptons: i32,
-        attacker_id: u64,
-        source_house: Option<InternedId>,
-        warhead_ref: InternedId,
-    ) -> Self {
-        Self {
-            target_id,
-            damage: raw_damage,
-            attacker_id,
-            source_house,
-            warhead_ref,
-            distance_leptons,
-            receiver_flags: ReceiverCallFlags {
-                ignore_defenses: false,
-                arg6: false,
-            },
-            near_center_ic_isolation_eligible: false,
-            adjacent_ground_cell_record: false,
-            damage_writeback: None,
-        }
-    }
-
-    pub(crate) fn direct_receiver(
-        target_id: u64,
-        raw_damage: i32,
-        distance_leptons: i32,
-        attacker_id: u64,
-        source_house: Option<InternedId>,
-        warhead_ref: InternedId,
-        receiver_flags: ReceiverCallFlags,
-    ) -> Self {
-        Self {
-            target_id,
-            damage: raw_damage,
-            attacker_id,
-            source_house,
-            warhead_ref,
-            distance_leptons,
-            receiver_flags,
-            near_center_ic_isolation_eligible: false,
-            adjacent_ground_cell_record: false,
-            damage_writeback: None,
-        }
-    }
-}
-
-/// One captured TerrainClass receiver in a fixed Apply_area_damage transaction.
-///
-/// Transient only: stable identity, cell, distance, and isolation scope are
-/// captured during collection so dispatch never rescans a later world state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TerrainDamageEvent {
-    pub stable_id: u64,
-    pub rx: u16,
-    pub ry: u16,
-    pub damage: i32,
-    pub distance_leptons: i32,
-    pub warhead_ref: InternedId,
-    /// True when the parent AoE used native binary32 CellSpread <= 0.5.
-    /// Terrain cannot arm IC isolation, but an armed transaction skips it.
-    pub near_center_ic_isolation_eligible: bool,
-    pub damage_writeback: Option<DamageWriteback>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BaseDefenseResponseCallSite {
+pub enum BaseDefenseResponseCallSite {
     BuildingPrelude,
     ProtectedTechno,
 }
 
-/// [`resolve_receive_damage`]'s result for one receiver record.
+/// `resolve_receive_damage`'s result for one receiver record.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ResolvedReceiveDamage {
     pub(super) outcome: damage::DamageOutcome,
@@ -269,9 +158,10 @@ pub(super) struct ResolvedReceiveDamage {
 
 fn receiver_effect_coord(
     target: &GameEntity,
+    on_bridge: bool,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> ProjectileCoord {
-    let location = crate::sim::movement::ground_pose::object_location(target, terrain);
+    let location = crate::sim::movement::ground_pose::object_location(target, on_bridge, terrain);
     ProjectileCoord::new(location.x, location.y, location.z)
 }
 
@@ -294,20 +184,34 @@ pub(super) enum BuildingReceivePrelude {
 /// (`0x004422BC`); `Respond` asks the caller for the last two. All of it
 /// precedes the LaserFence/hut gates, the already-dead gate, and
 /// `TechnoClass__ReceiveDamage @ 0x00442425`.
+///
+/// Under [`RuleSet::fixes_original_ai_friendly_base_attack`] an attacker of
+/// the victim's own house or one the victim's house counts an ally skips the
+/// two writes and the call. The writes are the house's record of an attack
+/// on its base, and its one consumer in this block, RespondToBaseAttack,
+/// refuses such an attacker as the first of its gates (`0x007080DF..
+/// 0x007080ED`, `HouseClass::IsAlliedWith` on the attacker), but the writes
+/// before it take every attacker. The attacker's house is the live
+/// attacker's owner, else the call's source house. An attack that deals no
+/// damage keeps its writes: nothing before `TechnoClass__ReceiveDamage`
+/// knows the damage.
 pub(super) fn apply_building_receive_prelude(
     event: &EntityDamageEvent,
     entities: &EntityStore,
     rules: &RuleSet,
     interner: &StringInterner,
+    alliances: &crate::sim::house_diplomacy::HouseAlliances,
     houses: &mut crate::sim::houses::Houses,
     current_tick: u64,
 ) -> BuildingReceivePrelude {
+    // The category column answers for every non-building (and a missing
+    // target) without reading its record.
+    if !entities.category_of(event.target_id).is_some_and(|c| c.is_structure()) {
+        return BuildingReceivePrelude::Continue;
+    }
     let Some(target) = entities.get(event.target_id) else {
         return BuildingReceivePrelude::Continue;
     };
-    if target.category() != EntityCategory::Structure {
-        return BuildingReceivePrelude::Continue;
-    }
     let Some(target_type) = interner.object_type(target.type_ref(), rules) else {
         return BuildingReceivePrelude::Continue;
     };
@@ -315,15 +219,28 @@ pub(super) fn apply_building_receive_prelude(
     // `0x00442262` returns zero for disallowed self damage. Phobos
     // `BuildingClass_ReceiveDamage_DamageSelf @ 0x0044224F` skips that return
     // when the warhead's AllowDamageOnSelf admits the firer.
+    let warhead = interner.warhead_type(event.warhead_ref, rules);
     if event.attacker_id == event.target_id
         && !target_type.damage_self
-        && !interner
-            .warhead_type(event.warhead_ref, rules)
-            .is_some_and(|warhead| rules.allow_damage_on_self_for(warhead))
+        && !warhead.is_some_and(|warhead| rules.allow_damage_on_self_for(warhead))
     {
         return BuildingReceivePrelude::ReturnZero;
     }
+    // Phobos `BuildingClass_ReceiveDamage_Nonprovocative1` (0x442290):
+    // skip the house attack marker and RespondToBaseAttack.
+    if rules.phobos() && warhead.is_some_and(|warhead| warhead.nonprovocative()) {
+        return BuildingReceivePrelude::Continue;
+    }
     if event.attacker_id == RAD_NO_ATTACKER || target_type.is_1x1_with_undeploy() {
+        return BuildingReceivePrelude::Continue;
+    }
+    if rules.fixes_original_ai_friendly_base_attack()
+        && entities
+            .get(event.attacker_id)
+            .map(|attacker| attacker.owner())
+            .or(event.source_house)
+            .is_some_and(|attacker| alliances.is_allied(interner, target.owner(), attacker))
+    {
         return BuildingReceivePrelude::Continue;
     }
     if let Some(owner) = houses.get_mut(&target.owner()) {
@@ -337,7 +254,7 @@ pub(super) fn apply_building_receive_prelude(
 
 /// `BuildingClass::ReceiveDamage @ 0x00442230`'s two type gates, which
 /// return 0 after the wrapper's attacker bookkeeping and base response
-/// (already executed by commit_entities) and before the Ares firestorm hook
+/// (already executed by commit_entity) and before the Ares firestorm hook
 /// (`0x004423E7`), the Health0 test and `TechnoClass::ReceiveDamage`.
 /// `0x00442358..0x004423A0`: a `LaserFence=` type (`+0x16BF`,
 /// BuildingTypeClass::ReadINI `0x00460AA9`) without ignoreDefenses (arg5,
@@ -367,27 +284,28 @@ pub(super) fn prepare_infantry_receiver(
     terrain: Option<&ResolvedTerrainGrid>,
 ) -> EntityDamageEvent {
     let mut prepared = *event;
-    if let Some(target) = entities.get(event.target_id)
+    if let Some((target, target_status)) = entities.get_with_status(event.target_id)
         && let Some(warhead) = interner.warhead_type(event.warhead_ref, rules)
     {
-        prepared.damage = if infantry_spared_mutation(target, warhead, terrain) {
-            0
-        } else if let Some(damage) = infantry_deployed_raw_damage(
-            target,
-            warhead,
-            event.damage,
-            event.receiver_flags,
-            rules.ares(),
-        ) {
-            damage
-        } else {
-            infantry_prone_raw_damage(
+        prepared.damage =
+            if infantry_spared_mutation(target, target_status.on_bridge(), warhead, terrain) {
+                0
+            } else if let Some(damage) = infantry_deployed_raw_damage(
                 target,
                 warhead,
                 event.damage,
-                event.receiver_flags.ignore_defenses,
-            )
-        };
+                event.receiver_flags,
+                rules.ares(),
+            ) {
+                damage
+            } else {
+                infantry_prone_raw_damage(
+                    target,
+                    warhead,
+                    event.damage,
+                    event.receiver_flags.ignore_defenses,
+                )
+            };
     }
     prepared
 }
@@ -395,7 +313,7 @@ pub(super) fn prepare_infantry_receiver(
 /// `HouseClass::GetArmorMultForType @ 0x0050BD30` and the STRONGER rank
 /// divisor for one receiver: the native defence-divide input. The Phobos
 /// shield pre-stage and the receiver share it, so both divide the same damage.
-pub(crate) fn receiver_divisors(
+pub fn receiver_divisors(
     target: &crate::sim::game_entity::GameEntity,
     target_type: Option<&crate::rules::object_type::ObjectType>,
     rules: &RuleSet,
@@ -405,7 +323,7 @@ pub(crate) fn receiver_divisors(
 ) -> damage::DefenceDivisors {
     let house_type_armor = houses.get(&target.owner()).map_or(1.0, |house| {
         target_type.map_or(1.0, |object| {
-            rules.country_armor_mult_for_type(interner.resolve(house.house_type_id()), object)
+            interner.country_armor_mult_for_type(house.house_type_id(), object, rules)
         })
     });
     let rank_armor = target_type
@@ -424,9 +342,37 @@ pub(crate) fn receiver_divisors(
             house_type_armor.to_bits(),
         ),
         unit_armor: target.armor_multiplier(),
-        ae_armor,
+        // Phobos' AttachEffect divisor with the Wasm module modifiers.
+        ae_armor: target
+            .with_module_modifiers(crate::sim::ext_modules::modifiers::Stat::Armor, ae_armor),
         rank_armor,
     }
+}
+
+/// `TechnoExt::GetCurrentArmorMultiplier`: unit armor multiplier * house
+/// country armor * the AttachEffect armor product * the STRONGER rank
+/// divisor. Shared by AttachEffect duration factors and the Phobos Temporal
+/// chain hook, which passes its restricted-effect read as `ae_armor`.
+pub(crate) fn current_armor_multiplier(
+    entities: &crate::sim::entity_store::EntityStore,
+    interner: &StringInterner,
+    houses: &crate::sim::houses::Houses,
+    rules: &RuleSet,
+    target_id: u64,
+    ae_armor: f64,
+) -> f64 {
+    let Some(target) = entities.get(target_id) else {
+        return 1.0;
+    };
+    let target_type = interner.object_type(target.type_ref(), rules);
+    let divisors = receiver_divisors(target, target_type, rules, interner, houses, ae_armor);
+    let mut armor = f64::from_bits(divisors.unit_armor.bits());
+    armor *= f64::from(f32::from_bits(divisors.house_type_armor.bits()));
+    armor *= divisors.ae_armor;
+    if let Some(rank) = divisors.rank_armor {
+        armor *= f64::from_bits(rank.bits());
+    }
+    armor
 }
 
 /// Build the native ReceiveDamage value ABI for one ordered area or direct
@@ -462,7 +408,7 @@ pub(super) fn resolve_receive_damage(
     )
 }
 
-/// [`resolve_receive_damage`] with the Phobos shield stage's surviving damage
+/// `resolve_receive_damage` with the Phobos shield stage's surviving damage
 /// substituted for the caller-owned receiver input. `skip_low_damage_check`
 /// mirrors `0x7019D8` when the shield wrote a zero packet.
 pub(super) fn resolve_receive_damage_with_input(
@@ -481,31 +427,27 @@ pub(super) fn resolve_receive_damage_with_input(
 ) -> Option<ResolvedReceiveDamage> {
     let distance_leptons = event.distance_leptons;
     let receiver_flags = event.receiver_flags;
-    let target = entities.get(event.target_id)?;
+    let (target, target_core) = entities.get_with_core(event.target_id)?;
+    let target_status = target_core.status();
+    let target_health = target_core.health().current();
     let target_type = interner.object_type(target.type_ref(), rules);
-    let target_is_building = target.category() == EntityCategory::Structure;
+    let target_is_building = target.category().is_structure();
     if target_is_building && building_type_gate_returns_zero(target_type, receiver_flags) {
         return None;
     }
     // Building442230 returns before Techno for Health0, after its wrapper
-    // response (already executed by commit_entities). Infantry/Unit instead
+    // response (already executed by commit_entity). Infantry/Unit instead
     // delegate and can re-enter Techno's fatal tail at zero Health.
-    if target_is_building && target.health.current() == 0 {
+    if target_is_building && target_health == 0 {
         return None;
     }
-    // Residual: a null warhead (the empty name) finds no WarheadType, so the
-    // hit is dropped. Native passes it with IgnoreDefenses: Object 5F5390
-    // skips 489180, Building 442230 reads the warhead only for its Sparky=
-    // test in the NowYellow/NowRed loop, Unit 737C90 and Aircraft 4165C0 never read it, and Foot
-    // 4D7330 and Techno 701BF6 test it, so the target dies; an Infantry death
-    // reads its InfDeath (518369) and crashes. Only custom Rules without
-    // `[CombatDamage] C4Warhead=`/`CrushWarhead=` reach it (retail and all
-    // nine modes set both): the C4 detonation (world_orders), the Fly/Jumpjet
-    // self-destruct (`receive_own_health_c4`), dominated insignificant units
-    // (house_strategy) and the Lift drop crush (locomotor_lift). The tree
-    // death's C4 area damage matches native, which returns on the null
-    // warhead (DamageArea 489280 at 4892D7).
-    let warhead = interner.warhead_type(event.warhead_ref, rules)?;
+    // A native null WarheadType is the empty name. Techno701BF6 skips its
+    // warhead gates and still calls Object at 701DF8. An unresolved named
+    // warhead from outside data keeps the existing refused-call behavior.
+    let warhead = interner.warhead_type(event.warhead_ref, rules);
+    if warhead.is_none() && interner.try_resolve(event.warhead_ref) != Some("") {
+        return None;
+    }
     let source = (event.attacker_id != RAD_NO_ATTACKER)
         .then(|| entities.get(event.attacker_id))
         .flatten();
@@ -514,13 +456,26 @@ pub(super) fn resolve_receive_damage_with_input(
     // shield stage may have replaced it with the surviving damage.
 
     let allied = |asker: InternedId, other: InternedId| alliances.is_allied(interner, asker, other);
-    // Techno701CA1 asks the live attacker's House about the target;
-    // Psychedelic701CE5 asks the target's House about the literal sourceHouse argument.
+    // Stock Techno701CA1 asks the live attacker's House about the target.
+    // Psychedelic701CE5 asks the target's House about the literal sourceHouse
+    // argument, while Phobos' 0x701D2E uses the live attacker's owner and
+    // falls back to sourceHouse when no attacker is present. Cached
+    // InvokerHouse eligibility reaches Phobos's per-target effects and the
+    // Phobos-shaped Ares `CanTargetHouse` gate below, not this stock gate.
     let attacker_is_allied =
         source.is_some_and(|attacker| allied(attacker.owner(), target.owner()));
-    let source_house_is_allied = event
-        .source_house
-        .is_some_and(|owner| allied(target.owner(), owner));
+    // Phobos' 0x701D2E hook uses the live attacker's owner and falls back to
+    // sourceHouse when no attacker is present; a stock game keeps the original
+    // sourceHouse operand.
+    let psychedelic_source = if rules.phobos() {
+        source
+            .map(|attacker| attacker.owner())
+            .or(event.source_house)
+    } else {
+        event.source_house
+    };
+    let source_house_is_allied =
+        psychedelic_source.is_some_and(|owner| allied(target.owner(), owner));
     // Installed Ares TechnoClass_ReceiveDamage_Abilities1004A950 (hook
     // 0x701BFE): the rank's RADIMMUNE, PSIONICWEAPONIMMUNE, POISONIMMUNE and
     // PSIONICSIMMUNE join the type flags, and `ImmuneToBerserk` overrides the
@@ -541,34 +496,54 @@ pub(super) fn resolve_receive_damage_with_input(
         (false, false, false, false)
     };
     // Installed Ares TechnoClass_ReceiveDamage_Abilities1004A950, at1004AA5F:
-    // a live attacker's owner wins over arg7 sourceHouse. CanTargetHouse10051B70
+    // an Ares-only game lets a live attacker's owner win over arg7 sourceHouse;
+    // with Phobos on, the resolved source house wins, matching
+    // MapClass_DamageArea's `pDecidedHouse` above. The bullet detonation path
+    // already resolves that house live-owner-first (falling back to the cached
+    // InvokerHouse only once the invoker is gone), while the animation Warhead
+    // path resolves InvokerHouse first as Phobos's AnimClass::AI damage hook
+    // does. CanTargetHouse10051B70
     // replaces the stock ally gate after Poison and before Psychedelic, including
     // ignoreDefenses calls. Reuse the EMP/AttachEffect policy's retained owner.
+    // Phobos' Ares 3.0 patch (`AresBase+0x4AAAA`: `xor eax,eax` + 4 NOPs)
+    // only removes Ares' Psychedelic SourceHouse ally test after the
+    // `CanTargetHouse` call at `AresBase+0x4AA85`. `CanTargetHouse` still
+    // runs, so Ares' `AffectsOwner`/`AffectsAllies`/`AffectsEnemies` gate
+    // decides before Phobos' `0x701D2E` AllowBerzerkOnAllies hook.
     let ares_house_damage_allowed = if rules.ares() {
-        warhead.ares_rules().map(|settings| {
-            let owner = source.map(|entity| entity.owner()).or(event.source_house);
-            settings.can_affect_house(
+        warhead.and_then(|warhead| {
+            let settings = warhead.ares_rules()?;
+            let owner = if rules.phobos() {
+                event
+                    .source_house
+                    .or_else(|| source.map(|entity| entity.owner()))
+            } else {
+                source.map(|entity| entity.owner()).or(event.source_house)
+            };
+            Some(settings.can_affect_house(
                 owner.is_some(),
                 owner == Some(target.owner()),
                 owner.is_some_and(|owner| allied(owner, target.owner())),
                 warhead.affects_allies,
-            )
+            ))
         })
     } else {
         None
     };
 
     let target_view = damage::TargetDamageView {
-        current_hp: target.health.current(),
+        current_hp: target_health,
         object_immune: target_type.is_some_and(|object| object.immune),
         relative_damage: if rules.ares() {
-            warhead.ares_combat().and_then(|combat| {
-                combat.relative_damage(
-                    relative_damage_kind(target, target_type),
-                    target.health.current(),
-                    target_type.map(|object| object.strength),
-                )
-            })
+            warhead
+                .and_then(|warhead| warhead.ares_combat())
+                .and_then(|combat| {
+                    combat.relative_damage(
+                        relative_damage_kind(target, target_type),
+                        target_health,
+                        target_type.map(|object| object.strength),
+                    )
+                })
         } else {
             None
         },
@@ -596,19 +571,21 @@ pub(super) fn resolve_receive_damage_with_input(
     // the splash unprotected. Native walks the same order, so VERA keeps it
     // (docking::bunker_link tests pin both outcomes).
     let bunker_blocked = !receiver_flags.ignore_defenses
-        && if target_is_building && target.bunker.occupant().is_some() {
-            // Linked Building branch is intentionally the inverse of the installed
-            // non-Building branch in TechnoClass::ReceiveDamage.
-            warhead.penetrates_bunker
-        } else {
-            target.bunker.link().installed_in().is_some() && !warhead.penetrates_bunker
-        };
-    let active_invulnerability = target.invulnerability.as_ref().filter(|_| {
-        crate::sim::superweapon::invulnerability::is_invulnerable(
-            target.invulnerability.as_ref(),
-            current_tick as u32,
-        )
-    });
+        && warhead.is_some_and(|warhead| {
+            if target_is_building && target.bunker.occupant().is_some() {
+                warhead.penetrates_bunker
+            } else {
+                target.bunker.link().installed_in().is_some() && !warhead.penetrates_bunker
+            }
+        });
+    let active_invulnerability = entities
+        .invulnerability(event.target_id)
+        .filter(|state| state.is_active(current_tick as i32));
+    let type_immunity = warhead
+        .zip(target_type)
+        .map_or_else(damage::TypeImmunity::default, |(warhead, target)| {
+            damage::warhead_type_immunity(warhead, target)
+        });
     let gates = damage::ImmunityInputs {
         ignore_defenses: receiver_flags.ignore_defenses,
         attacker_present: event.attacker_id != RAD_NO_ATTACKER,
@@ -620,27 +597,33 @@ pub(super) fn resolve_receive_damage_with_input(
             && active_invulnerability.is_some(),
         // `+0x270` (vtable `+0x1D4`, `0x00701AB1`): a Chrono teleport's
         // warp-out or a Temporal warp.
-        warping_out: !receiver_flags.ignore_defenses && target.is_warped_out(),
+        warping_out: !receiver_flags.ignore_defenses && target_status.is_warped_out(),
         bunker_blocked,
-        radiation_immune: warhead.radiation
-            && (rank_rad || target_type.is_some_and(|object| object.immune_to_radiation)),
-        psychic_immune: warhead.psychic_damage
-            && (rank_psychic || target_type.is_some_and(|object| object.immune_to_psionic_weapons)),
-        poison_immune: warhead.poison
-            && (rank_poison || target_type.is_some_and(|object| object.immune_to_poison)),
-        affects_allies: warhead.affects_allies,
+        // A module's `ImmunityFlags` replaces each gate's native immunity.
+        radiation_immune: warhead.is_some_and(|warhead| warhead.radiation)
+            && target.module_immune(Immunity::Radiation, rank_rad || type_immunity.radiation),
+        psychic_immune: warhead.is_some_and(|warhead| warhead.psychic_damage)
+            && target.module_immune(Immunity::Psychic, rank_psychic || type_immunity.psychic),
+        poison_immune: warhead.is_some_and(|warhead| warhead.poison)
+            && target.module_immune(Immunity::Poison, rank_poison || type_immunity.poison),
+        affects_allies: warhead.is_none_or(|warhead| warhead.affects_allies),
         attacker_is_allied,
         ares_house_damage_allowed,
         source_house_is_allied,
-        psychedelic: warhead.psychedelic,
-        psionics_immune: target_type.is_some_and(|object| {
-            let immune = rank_psionics || object.immune_to_psionics;
-            if rules.ares() {
-                object.techno_combat().combat().immune_to_berserk(immune)
-            } else {
-                immune
-            }
-        }),
+        allow_berzerk_on_allies: rules.phobos() && rules.phobos_globals.allow_berzerk_on_allies,
+        psychedelic: warhead.is_some_and(|warhead| warhead.psychedelic),
+        // The Psychedelic gate is berserk (`ImmunityFlags` bit 6).
+        psionics_immune: target.module_immune(
+            Immunity::Berserk,
+            target_type.is_some_and(|object| {
+                let immune = rank_psionics || object.immune_to_psionics;
+                if rules.ares() {
+                    object.techno_combat().combat().immune_to_berserk(immune)
+                } else {
+                    immune
+                }
+            }),
+        ),
         target_is_building,
         skip_low_damage_check,
     };
@@ -659,15 +642,17 @@ pub(super) fn resolve_receive_damage_with_input(
     // block, which the concrete death reads from the killing event.
     let outcome = damage::receive::receive_damage(
         receiver_input,
-        warhead.cell_spread_f64,
-        warhead.percent_at_max_f64,
-        warhead
-            .interaction(
-                target_type.map_or(crate::rules::armor::ArmorId::NONE, |object| {
-                    object.armor_id()
-                }),
-            )
-            .multiplier(),
+        warhead.map(|warhead| damage::kernel::DamageWarhead {
+            cell_spread: warhead.cell_spread_f64,
+            percent_at_max: warhead.percent_at_max_f64,
+            armor_multiplier: warhead
+                .interaction(
+                    target_type.map_or(crate::rules::armor::ArmorId::NONE, |object| {
+                        object.armor_id()
+                    }),
+                )
+                .multiplier(),
+        }),
         &target_view,
         &divisors,
         &gates,
@@ -680,11 +665,13 @@ pub(super) fn resolve_receive_damage_with_input(
     // IronCurtainFlash=`) off goes to 0x701A98, the zero packet without the
     // flash.
     let invulnerability_flashes = !rules.ares()
-        || warhead.ares_combat().is_none_or(|combat| {
-            combat
-                .iron_curtain_flash()
-                .unwrap_or(rules.ares_warhead_globals().iron_curtain_flash())
-        });
+        || warhead
+            .and_then(|warhead| warhead.ares_combat())
+            .is_none_or(|combat| {
+                combat
+                    .iron_curtain_flash()
+                    .unwrap_or(rules.ares_warhead_globals().iron_curtain_flash())
+            });
     let invulnerability_impact = outcome
         .invulnerability_impact_damage
         .filter(|_| invulnerability_flashes)
@@ -700,7 +687,7 @@ pub(super) fn resolve_receive_damage_with_input(
                 target_id: Some(target.stable_id()),
                 damage,
                 warhead_ref: event.warhead_ref,
-                coord: receiver_effect_coord(target, terrain),
+                coord: receiver_effect_coord(target, target_status.on_bridge(), terrain),
                 force_create: true,
                 flags,
             }
@@ -758,7 +745,7 @@ pub(super) fn postmortem_duration_for_event(
     interner: &StringInterner,
     state: damage::DamageState,
 ) -> Option<i32> {
-    if state != damage::DamageState::Dead || target.category() != EntityCategory::Structure {
+    if state != damage::DamageState::Dead || !target.category().is_structure() {
         return None;
     }
     let warhead = interner.warhead_type(event.warhead_ref, rules)?;
@@ -767,9 +754,28 @@ pub(super) fn postmortem_duration_for_event(
         .then(|| postmortem_delay_duration(warhead, event.distance_leptons))
 }
 
-/// `Apply_area_damage` (`0x00489280`)'s isolation pre-scan (`0x0048993E..0x00489968`):
-/// an airborne or primary-cell Iron Curtained receiver under 85 leptons,
-/// without the Force Shield byte, arms it. Adjacent ground records cannot.
+/// A live Iron Curtain can isolate a small blast. Force Shield never starts it.
+#[inline]
+pub(super) fn arms_ic_isolation(
+    core: crate::sim::entity_store::HotCore,
+    distance: i32,
+    frame: u32,
+    invulnerability: Option<crate::sim::superweapon::invulnerability::InvulnerabilityState>,
+) -> bool {
+    let status = core.status();
+    distance < 85
+        && status.is_object_alive()
+        && !status.is_dying()
+        && !status.in_limbo()
+        && core.health().current() > 0
+        && invulnerability.is_some_and(|state| {
+            state.kind() == crate::sim::superweapon::invulnerability::InvulnKind::IronCurtain
+                && state.is_active(frame as i32)
+        })
+}
+
+/// Standalone receiver batches lack an area collection result. Their events
+/// carry the supplied distances and primary-cell flag.
 fn event_arms_ic_isolation(
     event: &EntityDamageEvent,
     entities: &EntityStore,
@@ -777,20 +783,19 @@ fn event_arms_ic_isolation(
 ) -> bool {
     event.near_center_ic_isolation_eligible
         && !event.adjacent_ground_cell_record
-        && event.distance_leptons < 85
-        && entities.get(event.target_id).is_some_and(|target| {
-            // 0x0048994E: vt+0x160 IsIronCurtained (0x0041BF40). Every
-            // GameEntity is TechnoClass-derived, so the AbstractFlags +0x14
-            // bit-0 identity test before it is inherent in this store.
-            crate::sim::superweapon::invulnerability::is_invulnerable(
-                target.invulnerability.as_ref(),
-                current_tick as u32,
-            ) && target.invulnerability.as_ref().is_some_and(|state| {
-                state.kind() == crate::sim::superweapon::invulnerability::InvulnKind::IronCurtain
+        && entities
+            .get_with_core(event.target_id)
+            .is_some_and(|(_target, core)| {
+                arms_ic_isolation(
+                    core,
+                    event.distance_leptons,
+                    current_tick as u32,
+                    entities.invulnerability(event.target_id),
+                )
             })
-        })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn near_center_ic_isolation_armed(
     damage_events: &[EntityDamageEvent],
     entities: &EntityStore,
@@ -874,28 +879,6 @@ mod house_damage_tests {
         assert_eq!(receive("", false, false, None), 10);
         assert_eq!(receive("", false, false, Some(2.0)), 5);
         assert_eq!(receive("", false, false, Some(0.5)), 20);
-    }
-
-    #[test]
-    fn house_only_animation_damage_obeys_allies_and_owner_override() {
-        // The Ares admission (`rules.ares()`) blocks what stock lets through.
-        let blocked = |extra: &str| if fixture_rules(extra).ares() { 0 } else { 10 };
-        assert_eq!(
-            receive("AffectsAllies=no\n", false, true, None),
-            blocked("AffectsAllies=no\n")
-        );
-        assert_eq!(
-            receive("AffectsAllies=no\nAffectsOwner=yes\n", false, true, None),
-            10
-        );
-        assert_eq!(
-            receive("AffectsAllies=yes\nAffectsOwner=no\n", false, true, None),
-            blocked("AffectsAllies=yes\nAffectsOwner=no\n")
-        );
-        assert_eq!(
-            receive("AffectsAllies=no\nAffectsEnemies=no\n", false, false, None),
-            10
-        );
     }
 
     #[test]

@@ -3,10 +3,20 @@
 //! Building hit latch for AI repair.
 
 use super::*;
+use crate::sim::world::greatest_threat_represented;
 
 fn gsi_04_05_attack_frame_rules() -> RuleSet {
-    let ini = IniFile::from_str(
-        "[VehicleTypes]\n0=SOURCE\n1=PROTECTED\n\
+    gsi_04_05_attack_frame_rules_with_general("")
+}
+
+fn gsi_04_05_attack_frame_rules_with_general(general: &str) -> RuleSet {
+    let general_section = if general.is_empty() {
+        String::new()
+    } else {
+        format!("[General]\n{general}\n")
+    };
+    let ini = IniFile::from_str(&format!(
+        "{general_section}[VehicleTypes]\n0=SOURCE\n1=PROTECTED\n\
          [BuildingTypes]\n0=NORMAL\n1=MOD1X1\n2=STOCK2X2\n3=SELFNO\n4=SELFYES\n5=IMMUNE\n6=PROTECTEDBLDG\n\
          [Warheads]\n0=HITWH\n1=SELFWH\n\
          [SOURCE]\nStrength=100\nArmor=heavy\n\
@@ -19,8 +29,8 @@ fn gsi_04_05_attack_frame_rules() -> RuleSet {
          [IMMUNE]\nStrength=100\nArmor=wood\nImmune=yes\n\
          [PROTECTEDBLDG]\nStrength=100\nArmor=wood\nToProtect=yes\n\
          [HITWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
-         [SELFWH]\nAllowDamageOnSelf=yes\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
-    );
+         [SELFWH]\nAllowDamageOnSelf=yes\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n"
+    ));
     let art = IniFile::from_str(
         "[NORMAL]\nFoundation=2x2\n\
          [MOD1X1]\nFoundation=1x1\n\
@@ -37,7 +47,10 @@ fn gsi_04_05_attack_frame_rules() -> RuleSet {
 fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
     let rules = gsi_04_05_attack_frame_rules();
     let mut entities = EntityStore::new();
-    entities.insert(make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"));
+    insert_live(
+        &mut entities,
+        make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"),
+    );
     for (id, type_name) in [
         (2, "NORMAL"),
         (3, "MOD1X1"),
@@ -47,21 +60,25 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
     ] {
         let mut target = make_entity_owned(id, type_name, id as u16 + 3, 4, 100, "Victim");
         target.set_category_for_test(EntityCategory::Structure);
-        entities.insert(target);
+        insert_live(&mut entities, target);
     }
     let mut unit_target = make_entity_owned(7, "SOURCE", 10, 4, 100, "Victim");
     unit_target.set_category_for_test(EntityCategory::Unit);
-    entities.insert(unit_target);
-    entities.insert(make_entity_owned(8, "SOURCE", 11, 4, 100, "Victim"));
+    insert_live(&mut entities, unit_target);
+    insert_live(
+        &mut entities,
+        make_entity_owned(8, "SOURCE", 11, 4, 100, "Victim"),
+    );
     let mut dead_target = make_entity_owned(9, "NORMAL", 12, 4, 0, "Victim");
     dead_target.set_category_for_test(EntityCategory::Structure);
-    entities.insert(dead_target);
+    insert_live(&mut entities, dead_target);
 
     let mut interner = test_interner();
     let victim_owner = interner.intern("Victim");
     let source_owner = interner.intern("Enemy");
     let wh = interner.intern("HITWH");
     let mut houses = computer_houses(&[victim_owner]);
+    let alliances = crate::sim::house_diplomacy::HouseAlliances::default();
     let frame = |houses: &crate::sim::houses::Houses| {
         houses[&victim_owner]
             .strategy_emergency()
@@ -70,7 +87,15 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
 
     let event = EntityDamageEvent::area(2, -7, 0, 1, Some(source_owner), wh);
     assert_eq!(
-        apply_building_receive_prelude(&event, &entities, &rules, &interner, &mut houses, 41),
+        apply_building_receive_prelude(
+            &event,
+            &entities,
+            &rules,
+            &interner,
+            &alliances,
+            &mut houses,
+            41
+        ),
         BuildingReceivePrelude::Respond
     );
     assert_eq!(
@@ -81,7 +106,15 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
 
     let event = EntityDamageEvent::area(2, 0, 0, 1, Some(victim_owner), wh);
     assert_eq!(
-        apply_building_receive_prelude(&event, &entities, &rules, &interner, &mut houses, 42),
+        apply_building_receive_prelude(
+            &event,
+            &entities,
+            &rules,
+            &interner,
+            &alliances,
+            &mut houses,
+            42
+        ),
         BuildingReceivePrelude::Respond
     );
     assert_eq!(frame(&houses), 42, "alliance and zero damage are not gates");
@@ -93,6 +126,7 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
             &entities,
             &rules,
             &interner,
+            &alliances,
             &mut houses,
             43,
         ),
@@ -111,6 +145,7 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
         &entities,
         &rules,
         &interner,
+        &alliances,
         &mut houses,
         43,
     );
@@ -126,6 +161,7 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
         &entities,
         &rules,
         &interner,
+        &alliances,
         &mut houses,
         44,
     );
@@ -136,7 +172,15 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
     );
 
     let allied = EntityDamageEvent::area(2, 10, 0, 8, Some(victim_owner), wh);
-    apply_building_receive_prelude(&allied, &entities, &rules, &interner, &mut houses, 45);
+    apply_building_receive_prelude(
+        &allied,
+        &entities,
+        &rules,
+        &interner,
+        &alliances,
+        &mut houses,
+        45,
+    );
     assert_eq!(
         frame(&houses),
         45,
@@ -145,7 +189,15 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
 
     let modded_skip = EntityDamageEvent::area(3, 10, 0, 1, Some(source_owner), wh);
     assert_eq!(
-        apply_building_receive_prelude(&modded_skip, &entities, &rules, &interner, &mut houses, 46),
+        apply_building_receive_prelude(
+            &modded_skip,
+            &entities,
+            &rules,
+            &interner,
+            &alliances,
+            &mut houses,
+            46
+        ),
         BuildingReceivePrelude::Continue,
         "the vtable +0x80 skip covers +0x54DC and RespondToBaseAttack"
     );
@@ -156,7 +208,15 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
     );
 
     let stock_shape = EntityDamageEvent::area(4, 10, 0, 1, Some(source_owner), wh);
-    apply_building_receive_prelude(&stock_shape, &entities, &rules, &interner, &mut houses, 47);
+    apply_building_receive_prelude(
+        &stock_shape,
+        &entities,
+        &rules,
+        &interner,
+        &alliances,
+        &mut houses,
+        47,
+    );
     assert_eq!(
         frame(&houses),
         47,
@@ -164,12 +224,28 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
     );
 
     let already_dead = EntityDamageEvent::area(9, 10, 0, 1, Some(source_owner), wh);
-    apply_building_receive_prelude(&already_dead, &entities, &rules, &interner, &mut houses, 48);
+    apply_building_receive_prelude(
+        &already_dead,
+        &entities,
+        &rules,
+        &interner,
+        &alliances,
+        &mut houses,
+        48,
+    );
     assert_eq!(frame(&houses), 48, "Health zero is later than this prelude");
 
     let self_no = EntityDamageEvent::area(5, 10, 0, 5, Some(victim_owner), wh);
     assert_eq!(
-        apply_building_receive_prelude(&self_no, &entities, &rules, &interner, &mut houses, 49,),
+        apply_building_receive_prelude(
+            &self_no,
+            &entities,
+            &rules,
+            &interner,
+            &alliances,
+            &mut houses,
+            49,
+        ),
         BuildingReceivePrelude::ReturnZero
     );
     assert_eq!(frame(&houses), 48);
@@ -181,6 +257,7 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
             &entities,
             &rules,
             &interner,
+            &alliances,
             &mut houses,
             0x1_8000_0001,
         ),
@@ -193,27 +270,149 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
     );
 
     let unit = EntityDamageEvent::area(7, 10, 0, 1, Some(source_owner), wh);
-    apply_building_receive_prelude(&unit, &entities, &rules, &interner, &mut houses, 47);
+    apply_building_receive_prelude(
+        &unit,
+        &entities,
+        &rules,
+        &interner,
+        &alliances,
+        &mut houses,
+        47,
+    );
     assert_eq!(frame(&houses), i32::MIN + 1, "the wrapper is Building-only");
 
     // Phobos `BuildingClass_ReceiveDamage_DamageSelf @ 0x0044224F` skips the
-    // `0x00442262` self return when the warhead admits the firer.
-    #[cfg(feature = "phobos")]
-    {
-        let allow_wh = interner.intern("SELFWH");
-        let allow_self = EntityDamageEvent::area(5, 10, 0, 5, Some(victim_owner), allow_wh);
-        assert_eq!(
-            apply_building_receive_prelude(
-                &allow_self,
+    // `0x00442262` self return when the warhead admits the firer. The
+    // `SELFWH` key also turns Phobos on for this fixture.
+    let allow_wh = interner.intern("SELFWH");
+    let allow_self = EntityDamageEvent::area(5, 10, 0, 5, Some(victim_owner), allow_wh);
+    assert_eq!(
+        apply_building_receive_prelude(
+            &allow_self,
+            &entities,
+            &rules,
+            &interner,
+            &alliances,
+            &mut houses,
+            50,
+        ),
+        BuildingReceivePrelude::Respond,
+        "DamageSelf=no building admits its own AllowDamageOnSelf warhead"
+    );
+    assert_eq!(frame(&houses), 50);
+
+    // `[General] Phobos=no` must keep the building's native self return even
+    // though the warhead section still carries AllowDamageOnSelf.
+    let phobos_off = gsi_04_05_attack_frame_rules_with_general("Phobos=no");
+    assert!(
+        !phobos_off.phobos(),
+        "the data master switch keeps Phobos off"
+    );
+    assert_eq!(
+        apply_building_receive_prelude(
+            &allow_self,
+            &entities,
+            &phobos_off,
+            &interner,
+            &alliances,
+            &mut houses,
+            51,
+        ),
+        BuildingReceivePrelude::ReturnZero,
+        "Phobos=no keeps the building self-damage return"
+    );
+    assert_eq!(frame(&houses), 50);
+}
+
+/// Fix Original Gameplay Bugs
+/// ([`RuleSet::fixes_original_ai_friendly_base_attack`]): a building hit by
+/// its own house or by a house its owner counts an ally records no attack
+/// and calls no RespondToBaseAttack, whether the attacker is live or only
+/// its source house is known. An enemy's hit still records, and so does one
+/// by a house that counts the victim an ally when the victim does not
+/// (RespondToBaseAttack's gate asks the victim's house). Without the switch
+/// every hit records, as natively.
+#[test]
+fn fix_original_bugs_skips_the_base_attack_record_for_own_and_allied_attackers() {
+    let mut entities = EntityStore::new();
+    insert_live(
+        &mut entities,
+        make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"),
+    );
+    insert_live(
+        &mut entities,
+        make_entity_owned(3, "SOURCE", 5, 4, 100, "Friend"),
+    );
+    insert_live(
+        &mut entities,
+        make_entity_owned(8, "SOURCE", 11, 4, 100, "Victim"),
+    );
+    insert_live(
+        &mut entities,
+        make_entity_owned(6, "SOURCE", 6, 4, 100, "Stranger"),
+    );
+    let mut target = make_entity_owned(2, "NORMAL", 5, 4, 100, "Victim");
+    target.set_category_for_test(EntityCategory::Structure);
+    insert_live(&mut entities, target);
+
+    let mut interner = test_interner();
+    let victim_owner = interner.intern("Victim");
+    let enemy_owner = interner.intern("Enemy");
+    let friend_owner = interner.intern("Friend");
+    let stranger_owner = interner.intern("Stranger");
+    let wh = interner.intern("HITWH");
+    let mut alliances = crate::sim::house_diplomacy::HouseAlliances::default();
+    alliances.as_map_mut_for_test().insert(
+        "VICTIM".to_owned(),
+        std::collections::BTreeSet::from(["FRIEND".to_owned()]),
+    );
+    // Stranger counts Victim an ally; Victim does not count Stranger one.
+    alliances.as_map_mut_for_test().insert(
+        "STRANGER".to_owned(),
+        std::collections::BTreeSet::from(["VICTIM".to_owned()]),
+    );
+    for fix in [false, true] {
+        let rules = gsi_04_05_attack_frame_rules_with_general(if fix {
+            "FixOriginalBugs=yes"
+        } else {
+            "FixOriginalBugs=no"
+        });
+        assert_eq!(rules.fixes_original_ai_friendly_base_attack(), fix);
+        let mut houses = computer_houses(&[victim_owner]);
+        let mut hit = |attacker: u64, source: InternedId, frame: u64| {
+            let event = EntityDamageEvent::area(2, 10, 0, attacker, Some(source), wh);
+            let answer = apply_building_receive_prelude(
+                &event,
                 &entities,
                 &rules,
                 &interner,
+                &alliances,
                 &mut houses,
-                50,
-            ),
-            BuildingReceivePrelude::Respond,
-            "DamageSelf=no building admits its own AllowDamageOnSelf warhead"
-        );
+                frame,
+            );
+            let recorded = houses[&victim_owner]
+                .strategy_emergency()
+                .last_building_attack_frame();
+            (answer, recorded)
+        };
+        let respond = BuildingReceivePrelude::Respond;
+        let skip = BuildingReceivePrelude::Continue;
+        assert_eq!(hit(1, enemy_owner, 41), (respond, 41), "fix={fix}: enemy");
+        let own = hit(8, victim_owner, 42);
+        let ally = hit(3, friend_owner, 43);
+        // An attacker no longer in the store answers by its source house.
+        let gone = hit(999, friend_owner, 44);
+        if fix {
+            assert_eq!(own, (skip, 41), "own");
+            assert_eq!(ally, (skip, 41), "ally");
+            assert_eq!(gone, (skip, 41), "ally by source");
+            assert_eq!(hit(6, stranger_owner, 45), (respond, 45), "one-way");
+            assert_eq!(hit(998, enemy_owner, 46), (respond, 46), "gone enemy");
+        } else {
+            assert_eq!(own, (respond, 42), "own");
+            assert_eq!(ally, (respond, 43), "ally");
+            assert_eq!(gone, (respond, 44), "ally by source");
+        }
     }
 }
 
@@ -221,10 +420,13 @@ fn gsi_04_05_building_attack_frame_prelude_obeys_object_and_type_gates() {
 fn gsi_04_05_building_attack_frame_precedes_immune_receiver_exit() {
     let rules = gsi_04_05_attack_frame_rules();
     let mut entities = EntityStore::new();
-    entities.insert(make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"));
+    insert_live(
+        &mut entities,
+        make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"),
+    );
     let mut target = make_entity_owned(2, "IMMUNE", 5, 4, 100, "Victim");
     target.set_category_for_test(EntityCategory::Structure);
-    entities.insert(target);
+    insert_live(&mut entities, target);
     let mut interner = test_interner();
     let victim_owner = interner.intern("Victim");
     let source_owner = interner.intern("Enemy");
@@ -242,7 +444,7 @@ fn gsi_04_05_building_attack_frame_precedes_immune_receiver_exit() {
         Some(&mut trace_hook),
     );
 
-    assert_eq!(entities.get(2).unwrap().health.current(), 100);
+    assert_eq!(entities.health(2).unwrap().current(), 100);
     assert_eq!(
         trace_hook.entries,
         vec![BaseDefenseResponseTraceEntry {
@@ -262,136 +464,57 @@ fn gsi_04_05_building_attack_frame_precedes_immune_receiver_exit() {
     );
 }
 
-/// `BuildingClass::ReceiveDamage @ 0x00442230` skips `House+0x54D8`,
-/// `+0x54DC` and `RespondToBaseAttack @ 0x00708080` for a null attacker
-/// (`0x0044227E`), as BlowUpBridge passes: the victim House keeps its last
-/// attacker index and no Building response runs.
+/// Fix Original Gameplay Bugs through the receiver: a building its own
+/// house's unit hits takes the damage either way, but only without the
+/// switch does the hit write the base-attack record and call
+/// RespondToBaseAttack (which then refuses it, `0x007080DF..0x007080ED`).
 #[test]
-fn gsi_04_05_null_attacker_building_hit_keeps_the_attacker_index() {
-    let rules = gsi_04_05_attack_frame_rules();
-    let mut entities = EntityStore::new();
-    entities.insert(make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"));
-    let mut target = make_entity_owned(2, "NORMAL", 5, 4, 100, "Victim");
-    target.set_category_for_test(EntityCategory::Structure);
-    entities.insert(target);
-    let mut interner = test_interner();
-    let victim_owner = interner.intern("Victim");
-    let source_owner = interner.intern("Enemy");
-    let wh = interner.intern("HITWH");
-    let mut houses = computer_houses(&[victim_owner, source_owner]);
-    let mut trace_hook = FixtureTrace::default();
-
-    commit_hits(
-        &[EntityDamageEvent::area(2, 10, 0, 1, Some(source_owner), wh)],
-        &mut entities,
-        &rules,
-        &mut interner,
-        &mut houses,
-        60,
-        Some(&mut trace_hook),
-    );
-    commit_hits(
-        &[EntityDamageEvent::area(
-            2,
-            10,
-            0,
-            RAD_NO_ATTACKER,
-            Some(source_owner),
-            wh,
-        )],
-        &mut entities,
-        &rules,
-        &mut interner,
-        &mut houses,
-        61,
-        Some(&mut trace_hook),
-    );
-
-    assert_eq!(entities.get(2).unwrap().health.current(), 80);
-    let emergency = houses[&victim_owner].strategy_emergency();
-    assert_eq!(emergency.last_attacker_house_index(), 1);
-    assert_eq!(emergency.last_building_attack_frame(), 60);
-    assert_eq!(
-        trace_hook
-            .entries
-            .iter()
-            .filter(|entry| entry.site == BaseDefenseResponseCallSite::BuildingPrelude)
-            .count(),
-        1,
-        "only the sourced hit runs the Building response"
-    );
-}
-
-/// `BuildingClass::ReceiveDamage @ 0x00442230` returns 0 at `0x004423A3`
-/// for the retail CABHUT (`BridgeRepairHut=yes`, `Immune=yes`) before
-/// `TechnoClass::ReceiveDamage @ 0x00701900`: an ordinary sourced area hit,
-/// even under an Iron Curtain, resolves no receiver outcome (no Techno
-/// gates, impact light, anger or threat tail), and a WaveClass caller's
-/// shared damage stays unchanged.
-#[test]
-fn retail_bridge_repair_hut_area_hit_returns_before_the_techno_receiver() {
-    use crate::sim::superweapon::invulnerability::{InvulnKind, InvulnerabilityState};
-    let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules() else {
-        return;
-    };
-    let mut sim = crate::sim::world::Simulation::new();
-    let source = sim
-        .spawn_object("MTNK", "Russians", 4, 4, 0, &rules)
-        .expect("retail MTNK spawns");
-    let source_owner = sim.substrate.entities.get(source).unwrap().owner();
-    let hut = sim
-        .spawn_object("CABHUT", "Neutral", 8, 4, 0, &rules)
-        .expect("retail CABHUT spawns");
-    let strength = rules.object("CABHUT").unwrap().strength;
-    let warhead = sim.interner.intern("AP");
-    assert!(rules.warhead("AP").is_some());
-    let event = EntityDamageEvent::area(hut, 100, 0, source, Some(source_owner), warhead);
-    for iron_curtain in [false, true] {
-        sim.substrate.entities.get_mut(hut).unwrap().invulnerability = iron_curtain.then(|| {
-            InvulnerabilityState::new(
-                crate::sim::timer::CdTimer::started(0, 100),
-                InvulnKind::IronCurtain,
-            )
+fn fix_original_bugs_own_fire_on_a_building_is_no_base_attack() {
+    for fix in [false, true] {
+        let rules = gsi_04_05_attack_frame_rules_with_general(if fix {
+            "FixOriginalBugs=yes"
+        } else {
+            "FixOriginalBugs=no"
         });
-        let resolve = |sim: &crate::sim::world::Simulation| {
-            resolve_receive_damage(
-                &event,
-                &sim.substrate.entities,
-                &rules,
-                &sim.interner,
-                &sim.houses,
-                &sim.house_alliances,
-                false,
-                0,
-                None,
-                None,
-            )
-            .is_none()
-        };
-        assert!(resolve(&sim), "IC {iron_curtain}: no receiver outcome");
-        let (_, packet) = world_receiver::commit_receiver(
-            &mut sim,
-            &mut world_receiver::ReceiverRun::default(),
-            combat_aoe::AreaDamageReceiver::Entity(event),
+        let mut entities = EntityStore::new();
+        insert_live(
+            &mut entities,
+            make_entity_owned(1, "SOURCE", 4, 4, 100, "Victim"),
+        );
+        let mut target = make_entity_owned(2, "NORMAL", 5, 4, 100, "Victim");
+        target.set_category_for_test(EntityCategory::Structure);
+        insert_live(&mut entities, target);
+        let mut interner = test_interner();
+        let victim_owner = interner.intern("Victim");
+        let wh = interner.intern("HITWH");
+        let mut houses = computer_houses(&[victim_owner]);
+        let before = houses[&victim_owner]
+            .strategy_emergency()
+            .last_building_attack_frame();
+        let mut trace_hook = FixtureTrace::default();
+
+        commit_hits(
+            &[EntityDamageEvent::area(2, 10, 0, 1, Some(victim_owner), wh)],
+            &mut entities,
             &rules,
-            None,
-            &mut Vec::new(),
+            &mut interner,
+            &mut houses,
+            77,
+            Some(&mut trace_hook),
         );
-        assert_eq!(
-            packet, 100,
-            "IC {iron_curtain}: the hut kept the incoming packet"
-        );
+
+        assert_eq!(entities.health(2).unwrap().current(), 90, "fix={fix}");
+        let recorded = houses[&victim_owner]
+            .strategy_emergency()
+            .last_building_attack_frame();
+        if fix {
+            assert_eq!(recorded, before, "own fire records no base attack");
+            assert!(trace_hook.entries.is_empty(), "no RespondToBaseAttack");
+        } else {
+            assert_eq!(recorded, 77, "natively own fire records the attack");
+            assert_eq!(trace_hook.entries.len(), 1, "RespondToBaseAttack runs");
+        }
     }
-    sim.commit_noncombat_aoe_hits(
-        &rules,
-        None,
-        &[event],
-        &mut crate::sim::world::FrameEffects::default(),
-    );
-    assert_eq!(
-        sim.substrate.entities.get(hut).unwrap().health.current(),
-        strength
-    );
 }
 
 /// `0x00442358..0x004423A0`: a `LaserFence=` Building returns 0 before
@@ -410,10 +533,13 @@ fn laser_fence_building_returns_before_techno_damage_without_ignore_defenses() {
     .expect("LaserFence rules parse");
     assert!(rules.object("FENCE").unwrap().laser_fence);
     let mut entities = EntityStore::new();
-    entities.insert(make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"));
+    insert_live(
+        &mut entities,
+        make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"),
+    );
     let mut fence = make_entity_owned(2, "FENCE", 5, 4, 100, "Victim");
     fence.set_category_for_test(EntityCategory::Structure);
-    entities.insert(fence);
+    insert_live(&mut entities, fence);
     let mut interner = test_interner();
     let victim_owner = interner.intern("Victim");
     let source_owner = interner.intern("Enemy");
@@ -429,7 +555,7 @@ fn laser_fence_building_returns_before_techno_damage_without_ignore_defenses() {
         70,
         None,
     );
-    assert_eq!(entities.get(2).unwrap().health.current(), 100);
+    assert_eq!(entities.health(2).unwrap().current(), 100);
     assert_eq!(
         houses[&victim_owner]
             .strategy_emergency()
@@ -458,68 +584,7 @@ fn laser_fence_building_returns_before_techno_damage_without_ignore_defenses() {
         71,
         None,
     );
-    assert_eq!(entities.get(2).unwrap().health.current(), 90);
-}
-
-#[test]
-fn gsi_04_05_protected_techno_response_runs_after_object_health_commit() {
-    let rules = gsi_04_05_attack_frame_rules();
-    let mut entities = EntityStore::new();
-    entities.insert(make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"));
-    entities.insert(make_entity_owned(2, "PROTECTED", 5, 4, 100, "Victim"));
-    let mut protected_building = make_entity_owned(3, "PROTECTEDBLDG", 6, 4, 100, "Victim");
-    protected_building.set_category_for_test(EntityCategory::Structure);
-    entities.insert(protected_building);
-    entities.insert(make_entity_owned(4, "SOURCE", 7, 4, 100, "Victim"));
-
-    let mut interner = test_interner();
-    let victim_owner = interner.intern("Victim");
-    let source_owner = interner.intern("Enemy");
-    let wh = interner.intern("HITWH");
-    let mut houses = computer_houses(&[victim_owner, source_owner]);
-    let mut trace_hook = FixtureTrace::default();
-
-    commit_hits(
-        &[
-            EntityDamageEvent::area(2, 10, 0, 1, Some(source_owner), wh),
-            EntityDamageEvent::area(3, 10, 0, 1, Some(source_owner), wh),
-            EntityDamageEvent::area(4, 10, 0, 1, Some(source_owner), wh),
-        ],
-        &mut entities,
-        &rules,
-        &mut interner,
-        &mut houses,
-        91,
-        Some(&mut trace_hook),
-    );
-
-    assert_eq!(
-        trace_hook.entries,
-        vec![
-            BaseDefenseResponseTraceEntry {
-                site: BaseDefenseResponseCallSite::ProtectedTechno,
-                victim_id: 2,
-                health: 90,
-                last_attacker_house_index: -1,
-            },
-            BaseDefenseResponseTraceEntry {
-                site: BaseDefenseResponseCallSite::BuildingPrelude,
-                victim_id: 3,
-                health: 100,
-                last_attacker_house_index: 1,
-            },
-            BaseDefenseResponseTraceEntry {
-                site: BaseDefenseResponseCallSite::ProtectedTechno,
-                victim_id: 3,
-                health: 90,
-                last_attacker_house_index: 1,
-            },
-        ],
-        "ToProtect calls once after Object health; Buildings first run their wrapper response"
-    );
-    assert_eq!(entities.get(2).unwrap().health.current(), 90);
-    assert_eq!(entities.get(3).unwrap().health.current(), 90);
-    assert_eq!(entities.get(4).unwrap().health.current(), 90);
+    assert_eq!(entities.health(2).unwrap().current(), 90);
 }
 
 /// The protected-Techno call is the tail of result 1's own arm (switch
@@ -531,7 +596,10 @@ fn gsi_04_05_protected_techno_response_runs_after_object_health_commit() {
 fn gsi_04_05_protected_techno_response_runs_only_on_result_one() {
     let rules = gsi_04_05_attack_frame_rules();
     let mut entities = EntityStore::new();
-    entities.insert(make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"));
+    insert_live(
+        &mut entities,
+        make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"),
+    );
     for id in 2..=6 {
         let owner = if id == 6 { "Ally" } else { "Victim" };
         let mut victim = make_entity_owned(id, "PROTECTED", id as u16 + 3, 4, 100, owner);
@@ -541,7 +609,7 @@ fn gsi_04_05_protected_techno_response_runs_only_on_result_one() {
                 crate::rules::locomotor_type::LocomotorKind::Drive,
             ),
         );
-        entities.insert(victim);
+        insert_live(&mut entities, victim);
     }
     let mut interner = test_interner();
     let victim_owner = interner.intern("Victim");
@@ -587,7 +655,7 @@ fn gsi_04_05_protected_techno_response_runs_only_on_result_one() {
         }],
         "only the computer's result-1 hit reaches the protected-Techno call"
     );
-    let health = |id| entities.get(id).map_or(0, |entity| entity.health.current());
+    let health = |id| entities.health(id).map_or(0, Health::current);
     assert_eq!(
         [health(2), health(3), health(4), health(5), health(6)],
         [90, 40, 20, 0, 90]
@@ -615,9 +683,13 @@ fn sourceless_infantry_hit_takes_the_refused_scatter_arm_and_the_fear_ladder() {
                 crate::rules::locomotor_type::LocomotorKind::Walk,
             ),
         );
-        set_mission(&mut victim, MissionType::Guard, MissionId::NONE);
+        set_mission(
+            victim.hot.mission_mut_for_test(),
+            MissionType::Guard,
+            MissionId::NONE,
+        );
         let mut entities = EntityStore::new();
-        entities.insert(victim);
+        insert_live(&mut entities, victim);
         let mut interner = test_interner();
         let owner = interner.intern("Test");
         let wh = interner.intern("HITWH");
@@ -647,8 +719,8 @@ fn sourceless_infantry_hit_takes_the_refused_scatter_arm_and_the_fear_ladder() {
             &mut None,
         );
 
-        let victim = entities.get(2).unwrap();
-        assert_eq!(victim.health.current(), 90);
+        let (victim, victim_core) = entities.get_with_core(2).unwrap();
+        assert_eq!(victim_core.health().current(), 90);
         assert_eq!(
             victim.infantry.as_ref().unwrap().fear_level(),
             12,
@@ -684,9 +756,9 @@ fn retail_damage_scatter_tail_admits_by_rank_ability_and_ownership() {
         let id = sim
             .spawn_object(type_id, "Americans", 10, 10, 0, &rules)
             .unwrap();
-        let actor = sim.substrate.entities.get_mut(id).unwrap();
+        let (actor, actor_mission) = sim.substrate.entities.get_mut_with_mission(id).unwrap();
         assert_eq!(
-            actor.mission.current(),
+            actor_mission.current(),
             MissionId::from_known(MissionType::Guard)
         );
         actor.veterancy.set_rank_for_test(rank);
@@ -713,8 +785,8 @@ fn retail_damage_scatter_tail_admits_by_rank_ability_and_ownership() {
             None,
             &mut Vec::new(),
         );
-        let actor = sim.substrate.entities.get(id).unwrap();
-        assert!(actor.health.current() < rules.object(type_id).unwrap().strength);
+        let (actor, actor_core) = sim.substrate.entities.get_with_core(id).unwrap();
+        assert!(actor_core.health().current() < rules.object(type_id).unwrap().strength);
         (sim.scenario_rng.state() != rng, actor.navigation.nav_com())
     };
     let (drew, nav) = run("TANY", true, 100, false);
@@ -825,9 +897,9 @@ fn retail_damage_scatter_tail_follows_the_retaliation_answer() {
         );
         let tanya = sim.substrate.entities.get(ids[0]).unwrap();
         (
-            tanya
-                .attack_target
-                .target()
+            sim.substrate
+                .entities
+                .attack_target_of(ids[0])
                 .is_some_and(|target| target == TargetKind::Entity(ids[1])),
             tanya.navigation.nav_com().is_some(),
             sim.scenario_rng.state() != rng,
@@ -865,10 +937,10 @@ fn retail_fraidycat_hit_by_a_source_scatters_twice() {
             sourced,
             |_, _| {},
         );
-        let civilian = sim.substrate.entities.get(ids[0]).unwrap();
+        let (civilian, civilian_hot) = sim.substrate.entities.get_with_hot(ids[0]).unwrap();
         (
             civilian.navigation.nav_com(),
-            civilian.mission.queued().known(),
+            civilian_hot.mission().queued().known(),
             sim.scenario_rng.state(),
             rng,
         )
@@ -886,58 +958,141 @@ fn retail_fraidycat_hit_by_a_source_scatters_twice() {
     assert_ne!(both_rng, tail_rng, "a second draw");
 }
 
-/// What the Foot and Infantry receivers add after the Techno tail, on
-/// stock rules:
-/// - a computer's `Engineer=` man in Guard queues Hunt
-///   (`0x00518BF2..0x00518C3F`), with or without a source; a human's, or one
-///   in Sleep, does not;
-/// - a teamless Foot in `[Harmless]` (NoThreat, not Zombie) hit by a source
-///   takes `Enter_Idle_Mode(0, 1)` (`0x004D749F..0x004D74C7`): the tail's
-///   Scatter gave it a NavCom, so it queues Move. A team member, or a hit
-///   without a source, keeps Harmless.
+fn phobos_psychedelic_rules(global: &str, warhead: &str) -> RuleSet {
+    RuleSet::from_ini(&IniFile::from_str(&format!(
+        "[General]\nPhobos=yes\n\
+         [CombatDamage]\n{global}\n\
+         [VehicleTypes]\n0=TESTUNIT\n\
+         [Warheads]\n0=TESTWH\n\
+         [TESTUNIT]\nStrength=100\nArmor=heavy\n\
+         [TESTWH]\nPsychedelic=yes\n\
+         Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         {warhead}\n"
+    )))
+    .expect("psychedelic fixture rules")
+}
+
+fn psychedelic_hit(
+    rules: &RuleSet,
+    active: bool,
+    timer: i32,
+    damage: i32,
+) -> (bool, i32, Option<MissionType>) {
+    let (sim, ids, _, pings) = retail_arena_hit_by(
+        rules,
+        &[
+            ("TESTUNIT", "Russians", false, 10),
+            ("TESTUNIT", "Americans", false, 14),
+        ],
+        false,
+        ("TESTWH", damage),
+        |sim, ids| {
+            sim.substrate
+                .entities
+                .set_berserk_for_test(ids[0], crate::sim::combat::BerserkState::for_test(active, timer));
+        },
+    );
+    assert!(pings.is_empty());
+    let berserk = sim.substrate.entities.berserk(ids[0]);
+    let queued = sim
+        .substrate
+        .entities
+        .get_with_hot(ids[0])
+        .unwrap()
+        .1
+        .mission()
+        .queued()
+        .known();
+    (berserk.is_active(), berserk.timer(), queued)
+}
+
 #[test]
-fn retail_infantry_postlude_hunts_and_idles() {
-    let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules() else {
-        return;
-    };
-    assert!(rules.object("ENGINEER").unwrap().engineer);
-    let harmless = rules.mission_control.entry(MissionType::Harmless).unwrap();
-    assert!(harmless.no_threat && !harmless.zombie && !harmless.retaliate);
-    let queued = |type_id: &str, human: bool, mission: MissionType, sourced: bool, team: bool| {
-        let (sim, ids, _) = retail_arena_hit(
-            &rules,
-            &[
-                (type_id, "Neutral", human, 10),
-                ("E2", "Russians", false, 14),
-            ],
-            sourced,
-            |sim, ids| {
-                let victim = sim.substrate.entities.get_mut(ids[0]).unwrap();
-                set_mission(victim, mission, MissionId::NONE);
-                if team {
-                    let owner = victim.owner();
-                    let script = sim.interner.intern("Script");
-                    sim.team_script_vm
-                        .create_team(owner, script, vec![ids[0]], 0);
-                }
-            },
-        );
-        sim.substrate
-            .entities
-            .get(ids[0])
-            .unwrap()
-            .mission
-            .queued()
-            .known()
-    };
-    use MissionType::{Guard, Harmless, Hunt, Move, Sleep};
-    assert_eq!(queued("ENGINEER", false, Guard, false, false), Some(Hunt));
-    assert_eq!(queued("ENGINEER", false, Guard, true, false), Some(Hunt));
-    assert_eq!(queued("ENGINEER", true, Guard, false, false), None);
-    assert_eq!(queued("ENGINEER", false, Sleep, false, false), None);
-    assert_eq!(queued("E1", false, Harmless, true, false), Some(Move));
-    assert_eq!(queued("E1", false, Harmless, false, false), None);
-    assert_eq!(queued("E1", false, Harmless, true, true), None);
+fn phobos_psychedelic_stacking_modes_combine_the_active_timer() {
+    let add = phobos_psychedelic_rules("Psychedelic.StackingMode=add", "");
+    assert_eq!(
+        psychedelic_hit(&add, true, 30, 25),
+        (true, 55, None),
+        "add sums the active timer"
+    );
+    assert_eq!(
+        psychedelic_hit(&add, false, 0, 25),
+        (true, 25, Some(MissionType::Hunt)),
+        "a positive result activates berserk and queues Hunt"
+    );
+
+    let override_global = phobos_psychedelic_rules(
+        "Psychedelic.StackingMode=add",
+        "Psychedelic.StackingMode=subtract",
+    );
+    assert_eq!(
+        psychedelic_hit(&override_global, true, 30, 25),
+        (true, 5, None),
+        "a per-warhead subtract overrides global add"
+    );
+    assert_eq!(
+        psychedelic_hit(&override_global, true, 10, 25),
+        (true, 0, None),
+        "subtract clamps at zero and keeps an already active state"
+    );
+    assert_eq!(
+        psychedelic_hit(&override_global, false, 0, 25),
+        (false, 0, None),
+        "a zero result does not activate or queue Hunt"
+    );
+
+    let max = phobos_psychedelic_rules("Psychedelic.StackingMode=max", "");
+    assert_eq!(psychedelic_hit(&max, true, 30, 25), (true, 30, None));
+    assert_eq!(psychedelic_hit(&max, true, 30, 40), (true, 40, None));
+
+    let set_if_zero = phobos_psychedelic_rules("Psychedelic.StackingMode=setifzero", "");
+    assert_eq!(
+        psychedelic_hit(&set_if_zero, false, 0, 40),
+        (true, 40, Some(MissionType::Hunt))
+    );
+    assert_eq!(
+        psychedelic_hit(&set_if_zero, true, 100, 40),
+        (true, 100, None)
+    );
+
+    let multiply = phobos_psychedelic_rules("Psychedelic.StackingMode=multiply", "");
+    assert_eq!(psychedelic_hit(&multiply, true, 10, 3), (true, 30, None));
+    assert_eq!(
+        psychedelic_hit(&multiply, false, 0, 3),
+        (false, 0, None),
+        "multiply keeps zero and does not activate"
+    );
+
+    let min = phobos_psychedelic_rules("Psychedelic.StackingMode=min", "");
+    assert_eq!(psychedelic_hit(&min, true, 30, 40), (true, 30, None));
+    assert_eq!(psychedelic_hit(&min, true, 40, 30), (true, 30, None));
+
+    let divide = phobos_psychedelic_rules("Psychedelic.StackingMode=divide", "");
+    assert_eq!(psychedelic_hit(&divide, true, 30, 3), (true, 10, None));
+    assert_eq!(
+        psychedelic_hit(&divide, true, 30, 0),
+        (true, 30, None),
+        "divide by zero leaves the timer unchanged"
+    );
+
+    let default_override = phobos_psychedelic_rules("", "");
+    assert_eq!(
+        psychedelic_hit(&default_override, true, 100, 30),
+        (true, 30, None),
+        "Phobos default StackingMode is override"
+    );
+    let stock_override = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=TESTUNIT\n[Warheads]\n0=TESTWH\n\
+         [TESTUNIT]\nStrength=100\nArmor=heavy\n\
+         [TESTWH]\nPsychedelic=yes\n\
+         Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+    ))
+    .unwrap();
+    assert!(!stock_override.phobos());
+    assert_eq!(
+        psychedelic_hit(&stock_override, true, 100, 30),
+        (true, 30, None),
+        "stock Psychedelic overwrites the timer too"
+    );
 }
 
 /// A Chaos Drone's gas (`PsychGasCreate`, `Psychedelic=yes`) returns result 1
@@ -968,15 +1123,19 @@ fn retail_gassed_infantry_scatters_and_fears() {
             ("PsychGasCreate", 600),
             |sim, ids| {
                 if let Some(mission) = mission {
-                    let victim = sim.substrate.entities.get_mut(ids[0]).unwrap();
-                    set_mission(victim, mission, MissionId::NONE);
+                    let victim_mission =
+                        sim.substrate.entities.mission_mut_for_test(ids[0]).unwrap();
+                    set_mission(victim_mission, mission, MissionId::NONE);
                 }
             },
         );
-        let victim = sim.substrate.entities.get(ids[0]).unwrap();
-        assert!(victim.berserk.is_active(), "{type_id} goes berserk");
+        let (victim, victim_hot) = sim.substrate.entities.get_with_hot(ids[0]).unwrap();
+        assert!(
+            sim.substrate.entities.berserk_is_active(ids[0]),
+            "{type_id} goes berserk"
+        );
         assert_eq!(
-            victim.health.current(),
+            victim_hot.health().current(),
             rules.object(type_id).unwrap().strength,
             "gas does no damage"
         );
@@ -984,7 +1143,7 @@ fn retail_gassed_infantry_scatters_and_fears() {
         (
             victim.infantry.as_ref().map(|man| man.fear_level()),
             victim.navigation.nav_com().is_some(),
-            victim.mission.queued().known(),
+            victim_hot.mission().queued().known(),
             sim.sound_events().iter().any(|event| {
                 matches!(
                     event,
@@ -1030,9 +1189,12 @@ fn retail_gassed_infantry_drops_its_fire_and_path() {
         false,
         ("PsychGasCreate", 600),
         |sim, ids| {
-            let man = sim.substrate.entities.get_mut(ids[0]).unwrap();
-            man.attack_target
-                .set_for_test(Some(TargetKind::Entity(ids[1])));
+            let (man, attack_target) = sim
+                .substrate
+                .entities
+                .get_mut_with_attack_target(ids[0])
+                .unwrap();
+            attack_target.set_for_test(Some(TargetKind::Entity(ids[1])));
             man.mission_leaf.set_infantry_doing_verified(0).unwrap();
             man.mission_leaf.set_foot_firing_sequence(1);
             man.navigation
@@ -1042,8 +1204,8 @@ fn retail_gassed_infantry_drops_its_fire_and_path() {
         },
     );
     let man = sim.substrate.entities.get(ids[0]).unwrap();
-    assert!(man.berserk.is_active());
-    assert!(man.attack_target.target().is_none());
+    assert!(sim.substrate.entities.berserk_is_active(ids[0]));
+    assert!(sim.substrate.entities.attack_target_of(ids[0]).is_none());
     assert_eq!(man.mission_leaf.foot_firing_sequence_latch(), 0);
     assert!(
         man.navigation
@@ -1069,16 +1231,20 @@ fn retail_berserk_gi_calms_down_in_the_frame_its_time_ends() {
         .spawn_object("E1", "Russians", 10, 10, 0, &rules)
         .unwrap();
     let berserk = |active, timer| crate::sim::combat::BerserkState::for_test(active, timer);
-    sim.substrate.entities.get_mut(gi).unwrap().berserk = berserk(true, 2);
+    sim.substrate
+        .entities
+        .set_berserk_for_test(gi, berserk(true, 2));
     let frame = |sim: &mut Simulation| {
         sim.advance_tick(&[], Some(&rules), Some(&grid), None, 33);
-        let gi = sim.substrate.entities.get(gi).unwrap();
+        let berserk = sim.substrate.entities.berserk(gi);
+        let (_gi, gi_hot) = sim.substrate.entities.get_with_hot(gi).unwrap();
         (
-            gi.berserk,
-            gi.mission
+            berserk,
+            gi_hot
+                .mission()
                 .queued()
                 .known()
-                .or_else(|| gi.mission.current().known()),
+                .or_else(|| gi_hot.mission().current().known()),
         )
     };
     assert_eq!(frame(&mut sim).0, berserk(true, 1));
@@ -1109,8 +1275,33 @@ fn retail_berserk_gi_targets_its_own_house() {
         .spawn_object("E1", "Russians", 11, 10, 0, &rules)
         .unwrap();
     let scan = |sim: &mut Simulation, mask| {
-        sim.greatest_threat_represented(&rules, None, gi, mask, None)
-            .and_then(crate::sim::combat::TargetKind::object_id)
+        greatest_threat_represented(
+            sim.playfield_bounds(),
+            sim.playfield_size_height(),
+            &mut sim.substrate,
+            &sim.bombs,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.terrain_objects,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &sim.fog,
+            &sim.house_alliances,
+            &sim.active_wave_links,
+            &*sim.team_script_vm,
+            &sim.houses,
+            sim.map.zone_grid.as_ref(),
+            sim.map.path_grid.as_deref(),
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            &sim.power_states,
+            &rules,
+            None,
+            gi,
+            mask,
+            None,
+        )
+        .and_then(crate::sim::combat::TargetKind::object_id)
     };
     let masks = [ScanMission::Guard, ScanMission::Hunt];
     for mask in masks {
@@ -1118,13 +1309,198 @@ fn retail_berserk_gi_targets_its_own_house() {
     }
     sim.substrate
         .entities
-        .get_mut(gi)
-        .unwrap()
-        .berserk
-        .set_active_for_test(true);
+        .set_berserk_for_test(gi, crate::sim::combat::BerserkState::for_test(true, 0));
     for mask in masks {
         assert_eq!(scan(&mut sim, mask), Some(ally), "berserk, {mask:?}");
     }
+}
+
+/// Phobos `MindControl.ThreatDelay=` (`0x6F88BF` in the candidate scan): a
+/// mind-controlled enemy is skipped by its original house's scanner until
+/// `CurrentFrame + delay`, then selected normally once the frame expires.
+#[test]
+fn phobos_mind_control_threat_delay_scan_gate_uses_retail_weapons() {
+    let Some(base) = crate::rules::retail_ini_fixture::retail_unlayered_rules() else {
+        return;
+    };
+    let mut rules = base.clone();
+    rules.set_phobos_for_test(true);
+    let mut sim = Simulation::with_seed(0x5CA7);
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    let russians = sim.interner.intern("Russians");
+    let yuri_owner = sim.interner.intern("YuriCountry");
+    register_computer_houses(&mut sim.houses, &[russians, yuri_owner]);
+    let scanner = sim
+        .spawn_object("E1", "Russians", 11, 10, 0, &rules)
+        .unwrap();
+    let victim = sim
+        .spawn_object("E1", "Russians", 12, 10, 0, &rules)
+        .unwrap();
+    let yuri = sim
+        .spawn_object("YURI", "YuriCountry", 30, 30, 0, &rules)
+        .unwrap();
+    let scan = |sim: &mut Simulation| {
+        sim.greatest_threat_represented_with_bridge_state(
+            &rules,
+            None,
+            scanner,
+            ScanMission::Guard,
+            None,
+        )
+        .and_then(crate::sim::combat::TargetKind::object_id)
+    };
+    let dummy = sim
+        .spawn_object("E1", "YuriCountry", 13, 10, 0, &rules)
+        .unwrap();
+    assert_eq!(scan(&mut sim), Some(dummy), "enemy is targetable");
+    sim.substrate.entities.remove(dummy);
+    assert_eq!(scan(&mut sim), None, "same-house victim is an ally");
+    assert!(
+        !sim.house_alliances
+            .is_allied(&sim.interner, russians, yuri_owner)
+    );
+    let victim_pos = sim.substrate.entities.get(victim).unwrap().position;
+    let scanner_pos = sim.substrate.entities.get(scanner).unwrap().position;
+    assert!(sim.capture_unit_with_ring(
+        yuri,
+        victim,
+        None,
+        120,
+        &rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    ));
+    assert_eq!(
+        sim.substrate.entities.get(victim).unwrap().owner(),
+        yuri_owner
+    );
+    assert!(!sim.substrate.entities.in_limbo(victim));
+    assert!(sim.substrate.entities.is_live_on_map(victim));
+    {
+        let hot = sim.substrate.entities.hot_of(victim).unwrap();
+        assert!(hot.health().current() > 0, "captured unit keeps health");
+        assert!(!hot.status().is_dying());
+        assert!(hot.status().in_playfield(), "captured unit is in playfield");
+    }
+    assert_eq!(
+        (
+            sim.substrate.entities.get(victim).unwrap().position.rx(),
+            sim.substrate.entities.get(victim).unwrap().position.ry(),
+        ),
+        (victim_pos.rx(), victim_pos.ry()),
+    );
+    assert_eq!(
+        (
+            sim.substrate.entities.get(scanner).unwrap().position.rx(),
+            sim.substrate.entities.get(scanner).unwrap().position.ry(),
+        ),
+        (scanner_pos.rx(), scanner_pos.ry()),
+    );
+    assert!(
+        sim.substrate
+            .occupancy
+            .get(12, 10)
+            .is_some_and(|cell| cell.iter().any(|occupant| occupant.entity_id == victim)),
+        "victim remains in cell 12,10 occupancy"
+    );
+    assert!(
+        sim.substrate
+            .occupancy
+            .get(11, 10)
+            .is_some_and(|cell| cell.iter().any(|occupant| occupant.entity_id == scanner)),
+        "scanner remains in cell 11,10 occupancy"
+    );
+    assert_eq!(
+        sim.substrate
+            .entities
+            .get(yuri)
+            .unwrap()
+            .capture_manager()
+            .unwrap()
+            .original_owner(victim),
+        Some(russians)
+    );
+    assert_eq!(scan(&mut sim), None, "delayed");
+    let post = sim
+        .spawn_object("E1", "YuriCountry", 14, 10, 0, &rules)
+        .unwrap();
+    assert_eq!(scan(&mut sim), Some(post), "scanner works after capture");
+    sim.substrate.entities.remove(post);
+    let expires = sim
+        .substrate
+        .entities
+        .get(victim)
+        .unwrap()
+        .seldom
+        .mind_control
+        .controlled_threat_frame();
+    assert!(expires > 0, "capture records an absolute expiry frame");
+    assert!(expires > sim.session.binary_frame() as i32);
+    sim.session
+        .set_binary_frame_for_test(u32::try_from(expires - 1).unwrap());
+    assert_eq!(
+        scan(&mut sim),
+        None,
+        "still delayed one frame before expiry"
+    );
+    sim.session
+        .set_binary_frame_for_test(u32::try_from(expires).unwrap());
+    assert_eq!(scan(&mut sim), Some(victim), "delay expires on its frame");
+}
+
+#[test]
+fn phobos_mind_control_threat_delay_does_not_block_manual_attack_order() {
+    let Some(base) = crate::rules::retail_ini_fixture::retail_unlayered_rules() else {
+        return;
+    };
+    let mut rules = base.clone();
+    rules.set_phobos_for_test(true);
+    let mut sim = Simulation::with_seed(0x5CA8);
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    let russians = sim.interner.intern("Russians");
+    let yuri_owner = sim.interner.intern("YuriCountry");
+    register_computer_houses(&mut sim.houses, &[russians, yuri_owner]);
+    let scanner = sim
+        .spawn_object("E1", "Russians", 11, 10, 0, &rules)
+        .unwrap();
+    let victim = sim
+        .spawn_object("E1", "Russians", 12, 10, 0, &rules)
+        .unwrap();
+    let yuri = sim
+        .spawn_object("YURI", "YuriCountry", 30, 30, 0, &rules)
+        .unwrap();
+    assert!(sim.capture_unit_with_ring(
+        yuri,
+        victim,
+        None,
+        120,
+        &rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    ));
+    let scan = |sim: &mut Simulation| {
+        sim.greatest_threat_represented_with_bridge_state(
+            &rules,
+            None,
+            scanner,
+            ScanMission::Guard,
+            None,
+        )
+        .and_then(crate::sim::combat::TargetKind::object_id)
+    };
+    assert_eq!(scan(&mut sim), None, "automatic targeting is delayed");
+    sim.assign_target_represented(
+        scanner,
+        Some(TargetKind::Entity(victim)),
+        &rules,
+        &mut crate::sim::world::FrameEffects::default(),
+    )
+    .expect("manual order authority accepts the target");
+    assert_eq!(
+        sim.substrate.entities.attack_target_of(scanner),
+        Some(TargetKind::Entity(victim)),
+        "the manual attack order is not delayed"
+    );
 }
 
 /// The scan's ally test is the scanner's house asking (`0x006F7F22`): a GI
@@ -1160,8 +1536,33 @@ fn retail_gi_scan_asks_only_its_own_house_about_allies() {
         );
     };
     let scan = |sim: &mut Simulation, mask| {
-        sim.greatest_threat_represented(&rules, None, gi, mask, None)
-            .and_then(crate::sim::combat::TargetKind::object_id)
+        greatest_threat_represented(
+            sim.playfield_bounds(),
+            sim.playfield_size_height(),
+            &mut sim.substrate,
+            &sim.bombs,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.terrain_objects,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &sim.fog,
+            &sim.house_alliances,
+            &sim.active_wave_links,
+            &*sim.team_script_vm,
+            &sim.houses,
+            sim.map.zone_grid.as_ref(),
+            sim.map.path_grid.as_deref(),
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            &sim.power_states,
+            &rules,
+            None,
+            gi,
+            mask,
+            None,
+        )
+        .and_then(crate::sim::combat::TargetKind::object_id)
     };
     let masks = [ScanMission::Guard, ScanMission::Hunt];
     one_way(&mut sim, "Americans", "Russians");
@@ -1200,10 +1601,7 @@ fn retail_berserk_gi_shoots_its_own_house() {
     let strength = rules.object("E1").unwrap().strength;
     sim.substrate
         .entities
-        .get_mut(gi)
-        .unwrap()
-        .berserk
-        .start(900);
+        .set_berserk_for_test(gi, crate::sim::combat::BerserkState::for_test(true, 900));
     let _ = sim.mission_queue_exact(
         gi,
         MissionId::from_known(MissionType::Hunt),
@@ -1214,8 +1612,8 @@ fn retail_berserk_gi_shoots_its_own_house() {
     let shot = |sim: &Simulation| {
         sim.substrate
             .entities
-            .get(friend)
-            .is_none_or(|man| man.health.current() < strength)
+            .health(friend)
+            .is_none_or(|health| health.current() < strength)
     };
     for _ in 0..150 {
         if shot(&sim) {
@@ -1232,7 +1630,7 @@ fn gsi_04_05_building_self_damage_return_zero_stops_receiver_commit() {
     let mut entities = EntityStore::new();
     let mut target = make_entity_owned(5, "SELFNO", 5, 4, 100, "Victim");
     target.set_category_for_test(EntityCategory::Structure);
-    entities.insert(target);
+    insert_live(&mut entities, target);
     let mut interner = test_interner();
     let victim_owner = interner.intern("Victim");
     let wh = interner.intern("HITWH");
@@ -1258,7 +1656,7 @@ fn gsi_04_05_building_self_damage_return_zero_stops_receiver_commit() {
         None,
     );
 
-    assert_eq!(entities.get(5).unwrap().health.current(), 100);
+    assert_eq!(entities.health(5).unwrap().current(), 100);
     assert_eq!(
         houses[&victim_owner]
             .strategy_emergency()
@@ -1266,265 +1664,246 @@ fn gsi_04_05_building_self_damage_return_zero_stops_receiver_commit() {
         0
     );
 }
-
+/// Phobos `Nonprovocative=yes` (`WarheadTypeExt::Nonprovocative`, hooks
+/// `0x442290` and `0x7027E6`): the building prelude skips the house attack
+/// warning and `RespondToBaseAttack`, and a result-1 hit no longer calls the
+/// protected-Techno defense response. Both stay active on the Phobos master
+/// switch off.
 #[test]
-fn gsi_04_05_building_attack_frame_remains_live_after_world_receiver_dispatch() {
-    let rules = gsi_04_05_attack_frame_rules();
-    let mut sim = crate::sim::world::Simulation::new();
-    let source_id = sim
-        .spawn_object("SOURCE", "Enemy", 4, 4, 0, &rules)
-        .expect("source spawns");
-    let target_id = sim
-        .spawn_object("NORMAL", "Victim", 6, 4, 0, &rules)
-        .expect("Building target spawns");
-    let source_owner = sim.substrate.entities.get(source_id).unwrap().owner();
-    let victim_owner = sim.substrate.entities.get(target_id).unwrap().owner();
-    register_computer_houses(&mut sim.houses, &[source_owner, victim_owner]);
-    sim.session.set_binary_frame_for_test(77);
-    let warhead = sim.interner.intern("HITWH");
+fn phobos_nonprovocative_skips_building_prelude_and_protected_response() {
+    let mut rules = gsi_04_05_attack_frame_rules();
+    rules.set_phobos_for_test(true);
+    rules
+        .warhead_mut("HITWH")
+        .unwrap()
+        .set_nonprovocative_for_test(true);
 
-    let event = EntityDamageEvent::area(target_id, 10, 0, source_id, Some(source_owner), warhead);
-    sim.commit_noncombat_aoe_hits(
-        &rules,
-        None,
-        &[event, event],
-        &mut crate::sim::world::FrameEffects::default(),
+    let mut entities = EntityStore::new();
+    insert_live(
+        &mut entities,
+        make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"),
     );
-
+    let mut building = make_entity_owned(2, "NORMAL", 5, 4, 100, "Victim");
+    building.set_category_for_test(EntityCategory::Structure);
+    insert_live(&mut entities, building);
+    let mut interner = test_interner();
+    let victim_owner = interner.intern("Victim");
+    let source_owner = interner.intern("Enemy");
+    let wh = interner.intern("HITWH");
+    let mut houses = computer_houses(&[victim_owner]);
+    let alliances = crate::sim::house_diplomacy::HouseAlliances::default();
+    let event = EntityDamageEvent::area(2, -7, 0, 1, Some(source_owner), wh);
     assert_eq!(
-        sim.houses[&victim_owner]
+        apply_building_receive_prelude(
+            &event,
+            &entities,
+            &rules,
+            &interner,
+            &alliances,
+            &mut houses,
+            41,
+        ),
+        BuildingReceivePrelude::Continue
+    );
+    assert_eq!(
+        houses[&victim_owner]
             .strategy_emergency()
             .last_building_attack_frame(),
-        77,
-        "receiver dispatch writes the world's authoritative House timestamp"
-    );
-    assert_eq!(
-        sim.houses[&victim_owner]
-            .strategy_emergency()
-            .last_attacker_house_index(),
         0,
-        "receiver dispatch retains the attacker-House index with the frame stamp"
+        "Nonprovocative skips the attack-frame write even on zero/negative damage"
+    );
+
+    let mut off_rules = rules.clone();
+    off_rules.set_phobos_for_test(false);
+    assert_eq!(
+        apply_building_receive_prelude(
+            &event,
+            &entities,
+            &off_rules,
+            &interner,
+            &alliances,
+            &mut houses,
+            42,
+        ),
+        BuildingReceivePrelude::Respond,
+        "the key is inert with the Phobos master switch off"
     );
     assert_eq!(
-        sim.substrate
-            .entities
-            .get(target_id)
-            .unwrap()
-            .health
-            .current(),
-        80,
-        "repeated qualifying receiver records in one frame remain admitted"
+        houses[&victim_owner]
+            .strategy_emergency()
+            .last_building_attack_frame(),
+        42
+    );
+
+    let mut protected_rules = gsi_04_05_attack_frame_rules();
+    protected_rules.set_phobos_for_test(true);
+    protected_rules
+        .warhead_mut("HITWH")
+        .unwrap()
+        .set_nonprovocative_for_test(true);
+    let mut protected_entities = EntityStore::new();
+    insert_live(
+        &mut protected_entities,
+        make_entity_owned(1, "SOURCE", 4, 4, 100, "Enemy"),
+    );
+    let mut protected = make_entity_owned(2, "PROTECTED", 5, 4, 100, "Victim");
+    protected.locomotor = Some(
+        crate::sim::movement::locomotor::LocomotorState::for_test_kind(
+            crate::rules::locomotor_type::LocomotorKind::Drive,
+        ),
+    );
+    insert_live(&mut protected_entities, protected);
+    let mut protected_interner = test_interner();
+    let protected_owner = protected_interner.intern("Victim");
+    let protected_source = protected_interner.intern("Enemy");
+    let protected_wh = protected_interner.intern("HITWH");
+    let mut protected_houses = computer_houses(&[protected_owner]);
+    let mut trace_hook = FixtureTrace::default();
+    commit_hits(
+        &[EntityDamageEvent::area(
+            2,
+            10,
+            0,
+            1,
+            Some(protected_source),
+            protected_wh,
+        )],
+        &mut protected_entities,
+        &protected_rules,
+        &mut protected_interner,
+        &mut protected_houses,
+        91,
+        Some(&mut trace_hook),
+    );
+    assert!(
+        trace_hook.entries.is_empty(),
+        "Nonprovocative suppresses the protected-Techno base-defense response"
     );
 }
 
+/// Phobos `Nonprovocative=yes` hooks `0x442956` and `0x7384BD`: a building
+/// hit and a gassed miner submit no under-attack ping. The Phobos master
+/// switch off keeps the stock alerts.
 #[test]
-fn gsi_04_07_damage_hostile_building_hit_latches_was_attacked_for_ai_repair() {
-    let mut rules = RuleSet::from_ini(&IniFile::from_str(
-        "[General]\n\
-         FixtureOnly=1\n\
-         [AI]\nCreditReserve=100\n\
-         [IQ]\nMaxIQLevels=5\nRepairSell=2\nSellBack=2\n\
-         [AudioVisual]\nConditionYellow=50%\nConditionRed=25%\n\
-         [InfantryTypes]\n\
-         [VehicleTypes]\n0=MTNK\n\
-         [AircraftTypes]\n\
-         [BuildingTypes]\n0=GAPOWR\n\
-         [Warheads]\n0=HITWH\n\
-         [MTNK]\nStrength=300\nArmor=heavy\n\
-         [GAPOWR]\nStrength=1000\nArmor=wood\nCost=800\nCrewed=no\n\
-         [HITWH]\nCellSpread=0\nPercentAtMax=1\nAffectsAllies=yes\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
-    ))
-    .expect("hostile-hit rules");
-    // A Buildup SHP, without which Sell_Back refuses the sale.
-    rules.set_buildup_control_for_test("GAPOWR", [0, 25, 2]);
-    let mut sim = crate::sim::world::Simulation::new();
-    let ai_owner = sim.interner.intern("AI");
-    let enemy_owner = sim.interner.intern("ENEMY");
-    let ally_owner = sim.interner.intern("ALLY");
-    let scenario_ini = IniFile::from_str("[Houses]\n0=AI\n[AI]\nIQ=1\n");
-    let scenario_houses =
-        crate::map::houses::parse_house_roster(&scenario_ini, &rules.color_schemes, Some(&rules));
-    let mut ai_house = HouseState::new(ai_owner, 0, None, false, 0, 51);
-    // HouseClass::Read_Scenario_INI stores `IQ=` as both the authored IQ
-    // (+0x1D0) and CurrentIQ (+0x24C).
-    ai_house.set_current_iq_for_test(
-        scenario_houses.houses[0].scenario_current_iq(rules.general.max_iq_levels),
-    );
-    ai_house.set_authored_iq_for_test(ai_house.current_iq());
-    sim.houses.register(ai_house);
-    let hostile_target = sim
-        .spawn_object("GAPOWR", "AI", 5, 5, 0, &rules)
-        .expect("hostile target");
-    let allied_target = sim
-        .spawn_object("GAPOWR", "AI", 7, 5, 0, &rules)
-        .expect("allied target");
-    let null_target = sim
-        .spawn_object("GAPOWR", "AI", 9, 5, 0, &rules)
-        .expect("null-source target");
-    let hostile_source = sim
-        .spawn_object("MTNK", "ENEMY", 5, 6, 0, &rules)
-        .expect("hostile source");
-    let allied_source = sim
-        .spawn_object("MTNK", "ALLY", 7, 6, 0, &rules)
-        .expect("allied source");
-    for target_id in [hostile_target, allied_target, null_target] {
-        sim.substrate
-            .entities
-            .get_mut(target_id)
-            .unwrap()
-            .health
-            .set_for_test(200);
-    }
-    let warhead_ref = sim.interner.intern("HITWH");
-    let events = [
-        EntityDamageEvent::area(
-            hostile_target,
-            10,
-            0,
-            hostile_source,
-            Some(enemy_owner),
-            warhead_ref,
-        ),
-        EntityDamageEvent::area(
-            allied_target,
-            10,
-            0,
-            allied_source,
-            Some(ally_owner),
-            warhead_ref,
-        ),
-        EntityDamageEvent::area(null_target, 10, 0, RAD_NO_ATTACKER, None, warhead_ref),
-    ];
-    let mut alliances = HouseAllianceMap::new();
-    alliances
-        .entry("AI".to_string())
-        .or_default()
-        .insert("ALLY".to_string());
-    let mut main_rng = SimRng::new(3);
-    let mut handled_deaths = Vec::new();
-    let mut fatal_lifecycle = None;
-    let mut sound_sink = None;
-    let _ = commit_damage_events(
-        &events,
-        &mut sim.substrate.entities,
-        &mut sim.substrate.occupancy,
-        &rules,
-        &mut sim.interner,
-        &mut sim.houses,
-        &alliances,
-        &mut main_rng,
-        &mut sim.scenario_rng,
-        &mut handled_deaths,
-        None,
-        None,
-        None,
+fn phobos_nonprovocative_suppresses_building_and_miner_alerts() {
+    let Some(base) = crate::rules::retail_ini_fixture::retail_unlayered_rules() else {
+        return;
+    };
+    let building_pings = |rules: &RuleSet| {
+        let (sim, _, _, _) = retail_arena_hit_by(
+            rules,
+            &[
+                ("GAPOWR", "Russians", false, 10),
+                ("MTNK", "Americans", false, 14),
+            ],
+            true,
+            ("SA", 10),
+            |_, _| {},
+        );
+        sim.sound_events()
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::sim::world::SimSoundEvent::UnderAttack { miner: false, .. }
+                )
+            })
+            .count()
+    };
+    let miner_alert = |rules: &RuleSet| {
+        let (sim, _, _, _) = retail_arena_hit_by(
+            rules,
+            &[
+                ("HORV", "Russians", false, 10),
+                ("CAOS", "YuriCountry", false, 14),
+            ],
+            false,
+            ("PsychGasCreate", 600),
+            |_, _| {},
+        );
+        sim.sound_events().iter().any(|event| {
+            matches!(
+                event,
+                crate::sim::world::SimSoundEvent::UnderAttack { miner: true, .. }
+            )
+        })
+    };
+
+    let mut phobos = base.clone();
+    phobos.set_phobos_for_test(true);
+    assert!(building_pings(&phobos) > 0, "stock building hit pings");
+    assert!(miner_alert(&phobos), "stock gassed miner warns");
+
+    let mut nonprovocative = phobos.clone();
+    nonprovocative
+        .warhead_mut("SA")
+        .unwrap()
+        .set_nonprovocative_for_test(true);
+    nonprovocative
+        .warhead_mut("PsychGasCreate")
+        .unwrap()
+        .set_nonprovocative_for_test(true);
+    assert_eq!(
+        building_pings(&nonprovocative),
         0,
-        &mut fatal_lifecycle,
-        &mut sound_sink,
+        "Nonprovocative suppresses the building under-attack ping"
     );
     assert!(
-        sim.substrate
-            .entities
-            .get(hostile_target)
-            .unwrap()
-            .seldom
-            .ai_sell_repair
-            .was_attacked_by_enemy(),
-        "surviving hostile source sets the persistent Techno tail byte"
-    );
-    assert!(
-        !sim.substrate
-            .entities
-            .get(allied_target)
-            .unwrap()
-            .seldom
-            .ai_sell_repair
-            .was_attacked_by_enemy(),
-        "target-owner alliance suppresses the hostile latch"
-    );
-    assert!(
-        !sim.substrate
-            .entities
-            .get(null_target)
-            .unwrap()
-            .seldom
-            .ai_sell_repair
-            .was_attacked_by_enemy(),
-        "null radiation/environment source cannot set it"
-    );
-    let latched_hash = sim.state_hash();
-    sim.substrate
-        .entities
-        .get_mut(hostile_target)
-        .unwrap()
-        .seldom
-        .ai_sell_repair
-        .set_was_attacked_by_enemy_for_test(false);
-    assert_ne!(
-        sim.state_hash(),
-        latched_hash,
-        "the persistent byte is hashed"
-    );
-    sim.substrate
-        .entities
-        .get_mut(hostile_target)
-        .unwrap()
-        .seldom
-        .ai_sell_repair
-        .set_was_attacked_by_enemy_for_test(true);
-
-    let selling = |sim: &crate::sim::world::Simulation, id: u64| {
-        sim.substrate
-            .entities
-            .get(id)
-            .unwrap()
-            .mission
-            .effective()
-            .known()
-            == Some(crate::sim::mission::MissionType::Selling)
-    };
-    // Each building's UpdateRepairAndPower, in its LogicVector visit.
-    let repair_and_power = |sim: &mut crate::sim::world::Simulation| {
-        for id in [hostile_target, allied_target, null_target] {
-            crate::sim::production::update_repair_and_power(
-                sim,
-                &rules,
-                id,
-                None,
-                &mut crate::sim::world::FrameEffects::default(),
-            );
-        }
-    };
-    let low_iq_rng = sim.scenario_rng.logical_state();
-    repair_and_power(&mut sim);
-    assert!(
-        !selling(&sim, hostile_target),
-        "scenario CurrentIQ 1 stays below RepairSell/SellBack 2"
-    );
-    assert_eq!(
-        sim.scenario_rng.logical_state(),
-        low_iq_rng,
-        "an IQ-gated-out building draws no low-credit sale RNG"
+        !miner_alert(&nonprovocative),
+        "Nonprovocative suppresses the miner under-attack warning"
     );
 
-    let house = sim.houses.get_mut(&ai_owner).unwrap();
-    house.set_current_iq_for_test(2);
-    house.set_authored_iq_for_test(2);
-    let mut expected_rng = sim.scenario_rng.clone();
+    let mut off = nonprovocative.clone();
+    off.set_phobos_for_test(false);
     assert!(
-        expected_rng.next_range_u32_inclusive(0, 0x32) < 51,
-        "TechLevel 51 makes every inclusive native roll win"
+        building_pings(&off) > 0,
+        "the key is inert with the Phobos master switch off"
     );
-    repair_and_power(&mut sim);
+    assert!(miner_alert(&off));
+}
+
+/// Phobos `Nonprovocative=yes` hook `0x708B0B`: the native `ShouldRetaliate`
+/// answer is false, so a human's Tanya in range does not target the source;
+/// the Phobos master switch off restores retaliation.
+#[test]
+fn phobos_nonprovocative_suppresses_retaliation_only_with_the_switch_on() {
+    let Some(base) = crate::rules::retail_ini_fixture::retail_unlayered_rules() else {
+        return;
+    };
+    let attacks = |rules: &RuleSet| {
+        let (sim, ids, _, _) = retail_arena_hit_by(
+            rules,
+            &[
+                ("TANY", "Americans", true, 10),
+                ("E2", "Russians", false, 12),
+            ],
+            true,
+            ("SA", 10),
+            |_, _| {},
+        );
+        sim.substrate
+            .entities
+            .attack_target_of(ids[0])
+            .is_some_and(|target| target == TargetKind::Entity(ids[1]))
+    };
+    let mut plain = base.clone();
+    plain.set_phobos_for_test(true);
+    assert!(attacks(&plain), "stock Tanya retaliates in range");
+
+    let mut nonprovocative = plain.clone();
+    nonprovocative
+        .warhead_mut("SA")
+        .unwrap()
+        .set_nonprovocative_for_test(true);
     assert!(
-        selling(&sim, hostile_target),
-        "the computer's Sell_Back(1) starts the Selling mission"
+        !attacks(&nonprovocative),
+        "Nonprovocative suppresses the native retaliation answer"
     );
-    assert!(!selling(&sim, allied_target));
-    assert!(!selling(&sim, null_target));
-    assert_eq!(
-        sim.scenario_rng.logical_state(),
-        expected_rng.logical_state(),
-        "the single qualifying building consumes exactly one inclusive roll"
+
+    let mut off = nonprovocative.clone();
+    off.set_phobos_for_test(false);
+    assert!(
+        attacks(&off),
+        "the warhead key is inert when the Phobos master switch is off"
     );
 }

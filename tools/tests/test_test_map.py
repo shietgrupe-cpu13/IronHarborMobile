@@ -19,7 +19,12 @@ ROOT = Path(__file__).resolve().parents[2]
 def regenerate(entry) -> bytes:
     """Run the entry's recorded regeneration command in-process."""
     command = list(entry.regenerate)
-    size, starts = 250, None
+    size, starts, battle, airstrike, radiation = 250, None, None, False, False
+    sw_sidebar = False
+    ore_spawners = False
+    power_plant_enhancers = False
+    airburst_splits = False
+    dropship = False
     index = 0
     while index < len(command):
         if command[index] == "--size":
@@ -28,9 +33,39 @@ def regenerate(entry) -> bytes:
         elif command[index] == "--starts":
             starts = int(command[index + 1])
             index += 2
+        elif command[index] == "--battle":
+            battle = int(command[index + 1])
+            index += 2
+        elif command[index] == "--airstrike":
+            airstrike = True
+            index += 1
+        elif command[index] == "--radiation":
+            radiation = True
+            index += 1
+        elif command[index] == "--sw-sidebar":
+            sw_sidebar = True
+            index += 1
+        elif command[index] == "--ore-spawners":
+            ore_spawners = True
+            index += 1
+        elif command[index] == "--power-plant-enhancers":
+            power_plant_enhancers = True
+            index += 1
+        elif command[index] == "--airburst-splits":
+            airburst_splits = True
+            index += 1
+        elif command[index] == "--dropship":
+            dropship = True
+            index += 1
         else:
             index += 1
-    return build_map(size, starts).encode("ascii")
+    return build_map(
+        size, starts, battle=battle, airstrike=airstrike, radiation=radiation,
+        sw_sidebar=sw_sidebar, ore_spawners=ore_spawners,
+        power_plant_enhancers=power_plant_enhancers,
+        airburst_splits=airburst_splits,
+        dropship=dropship,
+    ).encode("ascii")
 
 
 class TestMapRegistryTests(unittest.TestCase):
@@ -88,6 +123,101 @@ class TestMapRegistryTests(unittest.TestCase):
                 else:
                     self.assertEqual(spawns, requested)
 
+    def test_airstrike_preview_does_not_add_the_stock_force(self):
+        executable = ROOT / "target" / "recorded-game"
+        with (
+            mock.patch.dict(run_test_map.os.environ, {}, clear=True),
+            mock.patch.object(run_test_map.cargo_run, "invoke", return_value=0),
+            mock.patch.object(
+                run_test_map.cargo_run, "resolve_binary", return_value=(executable, "fast")
+            ),
+            mock.patch.object(run_test_map.subprocess, "call", return_value=0) as launch,
+        ):
+            self.assertEqual(run_test_map.interactive(run_test_map.BY_NAME["airstrike"], []), 0)
+            self.assertEqual(
+                launch.call_args.kwargs["env"]["RA2_DEBUG_SPAWN_UNITS"], ""
+            )
+
+    def test_radiation_scene_keeps_its_force_and_fills_both_starts_headlessly(self):
+        entry = run_test_map.BY_NAME["radiation"]
+        self.assertEqual(entry.spawn_units, "")
+        self.assertEqual(entry.extra, ("--houses", "2", "--units", "0"))
+
+    def test_sidebar_scene_keeps_its_force_and_fills_both_starts_headlessly(self):
+        entry = run_test_map.BY_NAME["sw-sidebar"]
+        self.assertEqual(entry.spawn_units, "")
+        self.assertEqual(entry.extra, ("--houses", "2", "--units", "0"))
+
+    def test_enhancer_scene_keeps_its_force_and_fills_both_starts_headlessly(self):
+        entry = run_test_map.BY_NAME["phobos-power-plant-enhancer"]
+        self.assertEqual(entry.spawn_units, "")
+        self.assertEqual(entry.extra, ("--houses", "2", "--units", "0"))
+
+    def test_airburst_scene_keeps_its_lanes_and_declares_both_arms(self):
+        entry = run_test_map.BY_NAME["phobos-airburst-splits"]
+        self.assertEqual(entry.spawn_units, "")
+        self.assertEqual(entry.extra, ("--houses", "2", "--units", "0"))
+        text = (ROOT / entry.path).read_text(encoding="ascii")
+        self.assertIn("0=<human player>,AMCV", text)
+        self.assertIn("1=<human player>,MTNK", text)
+        self.assertIn("3=<human player>,FV", text)
+        self.assertIn("2=Neutral,HTNK", text)
+        self.assertIn("FogOfWar=no", text)
+        self.assertIn("[Houses]\n0=VERA-OBSERVER\n1=Neutral", text)
+        self.assertIn("[Neutral]\nCountry=Neutral\nPlayerControl=no\nMultiplayPassive=no", text)
+        self.assertIn("[Structures]\n0=Neutral,GAPOWR", text)
+        self.assertIn("[GACNST]\nStrength=1000000", text)
+        self.assertIn("[AB_SPLIT_SHOT]\nImage=DMISL\nROT=25\nColor=Green", text)
+        self.assertIn(
+            "[AB_AIRBURST_SHOT]\nImage=DMISL\nROT=25\nColor=Green\nAirburst=yes", text
+        )
+        self.assertIn("[AB_CHILD_SHOT]\nImage=ZBOMB\nArm=1\nROT=60", text)
+        self.assertIn(
+            "[AB_CHILD_GUN]\nProjectile=AB_CHILD_SHOT\nWarhead=AB_KIROV_3STAR\nDamage=1", text
+        )
+        self.assertIn("[AB_CHILD_GUN]\nProjectile=AB_CHILD_SHOT", text)
+        self.assertIn("Airburst.UseCluster=yes", text)
+        self.assertIn("Speed=2", text)
+        self.assertIn("AirburstWeapon.SourceScatterMin=2.0", text)
+        self.assertIn("AirburstWeapon.SourceScatterMax=4.0", text)
+        self.assertIn("[AB_SPLIT_GUN]\nProjectile=AB_SPLIT_SHOT\nWarhead=AB_PARENT_WH", text)
+        self.assertIn("[AB_AIRBURST_GUN]\nProjectile=AB_AIRBURST_SHOT\nWarhead=AB_PARENT_WH", text)
+        self.assertIn("[AB_PARENT_WH]\nCellSpread=3.0", text)
+        self.assertIn("AnimList=brrlexp1", text)
+        self.assertIn("[HTNK]\nStrength=1000000\nPrimary=None\nSecondary=None", text)
+        self.assertIn("[MTNK]\nPrimary=AB_SPLIT_GUN\nStrength=3000\nSight=10", text)
+        self.assertIn("[FV]\nPrimary=AB_AIRBURST_GUN\nStrength=3000\nSight=10", text)
+        self.assertIn("[AB_KIROV_3STAR]\nCellSpread=3.0", text)
+        self.assertIn("AnimList=KTSTLEXP", text)
+
+    def test_dropship_scene_doc_matches_its_limits_and_landing_waypoints(self):
+        entry = run_test_map.BY_NAME["dropship"]
+        self.assertEqual(entry.spawn_units, "")
+        self.assertEqual(entry.extra, ("--houses", "2", "--units", "0"))
+        text = (ROOT / entry.path).read_text(encoding="ascii")
+        units = text.split("AllowableUnits=", 1)[1].splitlines()[0].split(",")
+        maximums = [
+            int(value)
+            for value in text.split("AllowableUnitMaximums=", 1)[1].splitlines()[0].split(",")
+        ]
+        caps = dict(zip(units, maximums + [-1] * (len(units) - len(maximums))))
+        self.assertEqual(caps["E1"], 3)
+        self.assertEqual(caps["GGI"], 2)
+        waypoints = {}
+        section = text.split("[Waypoints]\n", 1)[1].split("\n\n", 1)[0]
+        for line in section.splitlines():
+            key, value = line.split("=", 1)
+            waypoints[int(key)] = int(value)
+        self.assertIn(8, waypoints)
+        self.assertIn(9, waypoints)
+        self.assertNotIn(2, waypoints)
+        doc = (ROOT / "tests/maps/dropship.md").read_text(encoding="utf-8")
+        expected = doc.split("## Expected result", 1)[1]
+        self.assertIn("Three GIs are accepted and a fourth GI is refused", expected)
+        self.assertNotIn("A third GI is refused", expected)
+        self.assertIn("lands at\n   waypoint 8 for player A (waypoint 9 for player B)", expected)
+        self.assertNotIn("waypoint 2", expected)
+
     def test_interactive_build_resolves_owned_binary_before_launch(self):
         executable = ROOT / "target" / "recorded-game"
         with (
@@ -97,10 +227,10 @@ class TestMapRegistryTests(unittest.TestCase):
             ) as resolve,
             mock.patch.object(run_test_map.subprocess, "call", return_value=7) as launch,
         ):
-            self.assertEqual(run_test_map.interactive(MAPS[0], ["--features", "phobos"]), 7)
+            self.assertEqual(run_test_map.interactive(MAPS[0], ["--features", "perf"]), 7)
             build.assert_called_once_with(
                 ["build", "-p", "vera20k", "--bin", "vera20k", "--profile", "fast",
-                 "--features", "phobos"], cwd=ROOT,
+                 "--features", "perf"], cwd=ROOT,
             )
             resolve.assert_called_once_with(ROOT, "vera20k", "fast")
             self.assertEqual(launch.call_args.args[0], [str(executable)])

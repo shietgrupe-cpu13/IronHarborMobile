@@ -1,10 +1,14 @@
 //! Read-only mission briefing and source authority for authored campaigns.
 
-use crate::app::{App, AppState};
+use crate::app::input::menus_state::MatchMenusState;
+use crate::app::match_runtime::session::MatchSession;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::strings::Strings;
+use crate::map::source::LoadedMapSource;
 use crate::sim::control_authority::ControlScope;
 use crate::sim::intern::InternedId;
 use crate::sim::world::Simulation;
-use crate::ui::pause_menu::InGameMenuState;
 
 #[derive(Debug, Eq, PartialEq)]
 struct RoleRow {
@@ -74,27 +78,39 @@ fn role_rows(sim: &Simulation) -> Vec<RoleRow> {
         .collect()
 }
 
+/// Populate the authored network-campaign briefing text on `menus`.
+///
 /// Two players can share a House and still see different authority over other
-/// Houses. Use the same command projection as ordinary in-game controls.
-pub(crate) fn open(state: &mut AppState) -> bool {
-    let Some(start) = state.match_state.session.network_authored_start() else {
+/// Houses, so this uses the same command projection as ordinary in-game
+/// controls. Returns `true` when the mission briefing dialog should open.
+pub fn prepare(
+    session: &MatchSession,
+    sim_runtime: &SimHost,
+    loaded_map_source: Option<&LoadedMapSource>,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    menus: &mut MatchMenusState,
+) -> bool {
+    let Some(start) = session.network_authored_start() else {
         return false;
     };
-    let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+    let Some(runtime) = sim_runtime.runtime() else {
         return false;
     };
     let sim = &runtime.simulation;
-    let text = |key| state.csf_text(key);
-    let briefing = match state.match_state.loaded_map_source.as_ref() {
-        Some(crate::map::source::LoadedMapSource::Loose { path, .. }) => {
-            crate::util::file_system::read(path).ok().and_then(|bytes| {
-                crate::map::basic::briefing_text_with_csf(&bytes, state.process_assets.csf.as_ref())
-            })
+    let text = |key| strings.text(key);
+    let briefing = match loaded_map_source {
+        Some(LoadedMapSource::Loose { path, .. }) => {
+            crate::util::content_crypt::read_bounded(path, crate::map::map_file::MAX_MAP_FILE_BYTES)
+                .ok()
+                .and_then(|bytes| {
+                    crate::map::basic::briefing_text_with_csf(&bytes, strings.table())
+                })
         }
         _ => None,
     }
     .or_else(|| {
-        let assets = state.process_assets.manager()?;
+        let assets = process_assets.manager()?;
         let mission =
             crate::rules::retail_sources::select_ini(assets, assets.ini_roots().mission()).ok()?;
         let name = sim.session().map_name();
@@ -110,7 +126,7 @@ pub(crate) fn open(state: &mut AppState) -> bool {
     }
     lines.push(text("VERA:CampaignRoles"));
     for row in role_rows(sim) {
-        let house = sim.resolve(row.house);
+        let house = sim.house_display_name(row.house);
         let access = text(match row.control {
             ControlScope::OwnFull => "VERA:CampaignOwnHouse",
             ControlScope::FullControl => "VERA:CampaignFullControl",
@@ -121,17 +137,24 @@ pub(crate) fn open(state: &mut AppState) -> bool {
         let role = row
             .source
             .and_then(|source| start.authored.roles().get(source));
-        lines.push(match role {
-            Some(role) => format!("{} · {house} · {access}", role.name),
-            None => format!("{house} · {access}"),
+        let player = row
+            .source
+            .filter(|_| start.authored.player_count() > 1)
+            .and_then(|source| session.campaign_room()?.playing_sources().get(source));
+        lines.push(match (player, role) {
+            (Some(seat), Some(role)) => {
+                format!("{} · {} · {house} · {access}", seat.player, role.name)
+            }
+            (Some(seat), None) => format!("{} · {house} · {access}", seat.player),
+            (None, Some(role)) => format!("{} · {house} · {access}", role.name),
+            (None, None) => format!("{house} · {access}"),
         });
     }
-    state.match_state.match_presentation.restate_text = lines.join("\n");
-    App::enter_in_game_menu_state(state, InGameMenuState::MissionBriefing);
+    menus.set_restate_text(lines.join("\n"));
     true
 }
 
-#[cfg(all(test, tests_app_input_a_c))]
+#[cfg(all(test, tests_app_menus))]
 mod tests {
     use super::*;
     use crate::rules::rule_policy::RulePolicy;

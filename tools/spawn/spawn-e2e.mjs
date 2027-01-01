@@ -1,40 +1,50 @@
 #!/usr/bin/env node
-// Local end-to-end driver for multiplayer spawn.ini launches (docs/spawn.md).
+// Local end-to-end driver for multiplayer spawn.ini launches (docs/en/spawn.md).
 //
 //   node tools/spawn/spawn-e2e.mjs relay  --out DIR --ra2 RETAIL [--players 2] [--port 8787]
 //                                         [--relay 127.0.0.1:5000] [--key HEX] [--cors ORIGIN]
 //                                         [--pacing on|off|continuous] (a VO2C certificate; default VO1C)
 //                                         [--gateway ws://localhost:8788] (browser players)
-//                                         [--watchers N] (DIR/w0.. watch as the lowest source; docs/spawn.md "Watching")
+//                                         [--watchers N] (DIR/w0.. watch as the lowest source; docs/en/spawn.md "Watching")
 //                                         [--alone on] (a VO2C certificate the relay orders with one source,
 //                                         OrderingCertificate::ordered_alone; for --players 1 --ai N)
 //   node tools/spawn/spawn-e2e.mjs direct --out DIR --ra2 RETAIL [--players 2] [--base-port 1300]
 //                                         [--ips A,B,...]
 // Both accept --ai N (computer houses after every human; relay mode admits
-// --players 1 with them), --spectators S,T (SourceIndex list, [IsSpectator]) and --speed N
-// (GameSpeed, default 2; one of the selectable speeds, 8 included).
+// --players 1 with them), --spectators S,T (SourceIndex list, [IsSpectator]), --speed N
+// (GameSpeed, default 2; one of the selectable speeds, 8 included) and --starts A,B,...
+// (each source's [SpawnLocations] start, -2 for none; humans on one start share its House).
 // --ips gives each source's address in the other files (default 127.0.0.1).
 // --cors ORIGIN answers the browser's CORS preflight for that page origin.
 // --gateway ORIGIN names the WebSocket gateway browser players reach the relay by.
+// --mod FOLDER copies that mod folder into every player's Mods and plays it
+// (VERA.INI `[Paths] Mod`; browser players import it, browser.mjs).
+// --bots A,B,... copies bot modules into every player's Bots folder and seats
+// them on the computer houses in order ([HouseBots], docs/en/spawn.md "Bot seats").
+// --teams A,B,... puts the sources, then the computers, on these teams ([HouseTeams]).
+// --takeover on turns Computer Takeover on. In relay mode it also gives every
+// player a recovery folder (DIR/pN/rejoin) and `[Relay] LeaveKeepsPlace`, as the
+// launcher does, and GET /return?source=N on the match API writes N's
+// spawn.ini for coming back (docs/en/spawn.md "Coming back").
 //
 // Both write one directory per player (DIR/p0, DIR/p1, ...) holding spawn.ini,
-// the map as spawnmap.ini and a config.toml pointing at RETAIL with settings
+// the map as spawnmap.ini and a VERA.INI pointing at RETAIL with settings
 // kept in that directory. `relay` then serves the match API subset the
 // spawned client uses, signing relay grants in the lobby's format
 // (relay_grant.mjs); it is a test mock, never a deployment.
-import { randomBytes, randomUUID } from 'node:crypto';
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { base64url, relayGrant, watchGrant } from './relay_grant.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 // The rate the lobby signs as `tick_hz` for each selectable GameSpeed, as the
-// game's own test writes it (docs/lobby-protocol.md).
+// game's own test writes it (docs/en/lobby-protocol.md).
 const LAUNCH_HZ = new Map(JSON.parse(readFileSync(join(ROOT, 'tests/fixtures/lobby/game_contract.json'), 'utf8'))
   .game_speeds.map(({ game_speed, tick_hz }) => [game_speed, tick_hz]));
-// docs/lobby-protocol.md: initial and renewed ticket lifetimes.
+// docs/en/lobby-protocol.md: initial and renewed ticket lifetimes.
 const BOOTSTRAP_GRANT_SECONDS = 120;
 const GRANT_SECONDS = 300;
 
@@ -56,20 +66,25 @@ function options(argv) {
   if (!LAUNCH_HZ.has(parsed.speed)) throw new Error(`--speed must be one of ${[...LAUNCH_HZ.keys()].join(', ')}`);
   parsed.spectatorSet = new Set(String(parsed.spectators).split(',').filter(Boolean).map(Number));
   parsed.ipList = String(parsed.ips).split(',').filter(Boolean);
+  parsed.startList = String(parsed.starts ?? '').split(',').filter(Boolean).map(Number);
+  parsed.teamList = String(parsed.teams ?? '').split(',').filter(Boolean).map(Number);
+  parsed.takeover = parsed.takeover === 'on';
+  parsed.botList = String(parsed.bots ?? '').split(',').filter(Boolean).map((file) => resolve(file));
+  if (parsed.botList.length > parsed.ai) throw new Error('--bots names more bots than --ai seats computers');
   return parsed;
 }
 
 // A participant's spawn.ini: SourceIndex s is house Multi1 locally, every
-// other human an [OtherK] in ascending source order (docs/spawn.md).
+// other human an [OtherK] in ascending source order (docs/en/spawn.md).
 function spawnIni(opts, local, extraSettings, otherKeys, relaySection) {
   const name = (source) => `Player${source}`;
   let text = `[Settings]\nName=${name(local)}\nSide=${local % 2}\nColor=${local % 8}\n` +
     `PlayerCount=${opts.players}\nSourceIndex=${local}\nSeed=${opts.seed}\nGameSpeed=${opts.speed}\n` +
     `Scenario=spawnmap.ini\nSpecialHouseIsAlly=No\nCredits=10000\n` +
-    `${opts.ai ? `AIPlayers=${opts.ai}\n` : ''}${extraSettings}`;
+    `${opts.ai ? `AIPlayers=${opts.ai}\n` : ''}${opts.takeover ? 'ComputerTakeover=yes\n' : ''}${extraSettings}`;
   let other = 0;
   // [IsSpectator] names houses by this file's own numbering: local Multi1,
-  // [OtherK] Multi{K+1} (docs/spawn.md).
+  // [OtherK] Multi{K+1} (docs/en/spawn.md).
   const spectators = [];
   if (opts.spectatorSet.has(local)) spectators.push('Multi1=yes');
   for (let source = 0; source < opts.players; source++) {
@@ -80,12 +95,29 @@ function spawnIni(opts, local, extraSettings, otherKeys, relaySection) {
       `SourceIndex=${source}\n${otherKeys(source)}`;
   }
   if (spectators.length) text += `[IsSpectator]\n${spectators.join('\n')}\n`;
-  // AI houses follow every human: Multi{PlayerCount+1}.. (docs/spawn.md).
+  // [SpawnLocations] and [HouseTeams] in this file's numbering too: local
+  // Multi1, then the others by source, then the computers.
+  const order = [local, ...Array.from({ length: opts.players }, (_, source) => source).filter((source) => source !== local)];
+  if (opts.startList.length)
+    text += `[SpawnLocations]\n${order.map((source, house) => `Multi${house + 1}=${opts.startList[source] ?? -2}`).join('\n')}\n`;
+  if (opts.teamList.length) {
+    const seats = [...order, ...Array.from({ length: opts.ai }, (_, index) => opts.players + index)];
+    text += `[HouseTeams]\n${seats.flatMap((seat, house) => opts.teamList[seat] === undefined || opts.spectatorSet.has(seat)
+      ? [] : [`Multi${house + 1}=${opts.teamList[seat]}`]).join('\n')}\n`;
+  }
+  // AI houses follow every human: Multi{PlayerCount+1}.. (docs/en/spawn.md).
   if (opts.ai) {
     const keys = Array.from({ length: opts.ai }, (_, index) => `Multi${opts.players + index + 1}`);
     text += `[HouseHandicaps]\n${keys.map((key) => `${key}=1`).join('\n')}\n`;
     text += `[HouseCountries]\n${keys.map((key, index) => `${key}=${(opts.players + index) % 2}`).join('\n')}\n`;
     text += `[HouseColors]\n${keys.map((key, index) => `${key}=${(opts.players + index) % 8}`).join('\n')}\n`;
+    // Bot seats: the first computers, in order, with each file's digest.
+    if (opts.botList.length) {
+      const bots = opts.botList.map((file, index) => [keys[index], file]);
+      text += `[HouseBots]\n${bots.map(([key, file]) => `${key}=${basename(file)}`).join('\n')}\n`;
+      text += `[HouseBotDigests]\n${bots.map(([key, file]) =>
+        `${key}=${createHash('sha256').update(readFileSync(file)).digest('hex')}`).join('\n')}\n`;
+    }
   }
   return text + (relaySection ?? '');
 }
@@ -96,10 +128,22 @@ function playerDirectory(opts, source, ini, prefix = 'p') {
   writeFileSync(join(directory, 'spawn.ini'), ini);
   copyFileSync(opts.map, join(directory, 'spawnmap.ini'));
   // Machine-specific paths stay in this scratch directory, never the repo.
-  writeFileSync(join(directory, 'config.toml'),
-    `[paths]\nra2_dir = ${JSON.stringify(resolve(opts.ra2))}\nsettings_dir = "."\n`);
-  // A small frontend surface; run.sh keeps the window invisible.
-  writeFileSync(join(directory, 'VERA.INI'), '[Video]\nScreenWidth=640\nScreenHeight=480\n');
+  let mod = '';
+  if (opts.mod) {
+    const name = basename(resolve(opts.mod));
+    rmSync(join(directory, 'Mods', name), { recursive: true, force: true });
+    cpSync(resolve(opts.mod), join(directory, 'Mods', name), { recursive: true });
+    mod = `Mod="${name}"\n`;
+  }
+  for (const file of opts.botList) {
+    mkdirSync(join(directory, 'Bots'), { recursive: true });
+    copyFileSync(file, join(directory, 'Bots', basename(file)));
+  }
+  // Keep the game path and video settings in the same private profile.
+  const game = resolve(opts.ra2);
+  if (/[\r\n]/.test(game + mod.trimEnd())) throw new Error('Invalid line break in profile value');
+  writeFileSync(join(directory, 'VERA.INI'),
+    `[Paths]\nGameDir="${game}"\n${mod}[Video]\nScreenWidth=640\nScreenHeight=480\n`);
   return directory;
 }
 
@@ -129,18 +173,30 @@ async function relay(opts) {
   const grant = (user, lifetime) => relayGrant(key, opts.relay, matchId, user.source, now(),
     user.player_id, 1, payloadKey, lifetime, ordering);
   const service = `http://127.0.0.1:${opts.port}`;
+  // A player's launch file under this grant; `coming` holds the keys of one
+  // who comes back.
+  const launch = (user, relayGrantValue, coming = '') => spawnIni(opts, user.source, '', () => '',
+    `[Relay]\nAddress=${opts.relay}\nMatchId=${matchId}\nPlayerId=${user.player_id}\n` +
+      `Ticket=${relayGrantValue.ticket}\nPacketKey=${relayGrantValue.packet_key}\nPayloadKey=${payloadKey}\n` +
+      `OrderingCertificate=${relayGrantValue.ordering_certificate}\nServiceUrl=${service}\n` +
+      `Token=${user.token}\nAdmissionTimeout=60\n${opts.gateway ? `GatewayUrl=${opts.gateway}\n` : ''}` +
+      `${opts.takeover ? 'LeaveKeepsPlace=Yes\n' : ''}${coming}`);
   let certificate = null;
+  let confirmedPings = null;
   for (const user of users) {
     const relayGrantValue = await grant(user, BOOTSTRAP_GRANT_SECONDS);
     certificate ??= relayGrantValue.ordering_certificate;
-    const section = `[Relay]\nAddress=${opts.relay}\nMatchId=${matchId}\nPlayerId=${user.player_id}\n` +
-      `Ticket=${relayGrantValue.ticket}\nPacketKey=${relayGrantValue.packet_key}\nPayloadKey=${payloadKey}\n` +
-      `OrderingCertificate=${relayGrantValue.ordering_certificate}\nServiceUrl=${service}\n` +
-      `Token=${user.token}\nAdmissionTimeout=60\n${opts.gateway ? `GatewayUrl=${opts.gateway}\n` : ''}`;
-    console.log(`wrote ${playerDirectory(opts, user.source, spawnIni(opts, user.source, '', () => '', section))}`);
+    const directory = playerDirectory(opts, user.source, launch(user, relayGrantValue));
+    console.log(`wrote ${directory}`);
+    if (opts.takeover) {
+      // The launcher's record of the match (src/util/match_rejoin.rs).
+      const rejoin = join(directory, 'rejoin');
+      mkdirSync(rejoin, { recursive: true, mode: 0o700 });
+      writeFileSync(join(rejoin, 'match-v1.json'), JSON.stringify({ match_id: matchId, launch: {}, pings: [] }));
+    }
   }
   // A watcher's file is the lowest source's with a watch ticket and a watch
-  // token, which only renews (docs/spawn.md "Watching").
+  // token, which only renews (docs/en/spawn.md "Watching").
   const watchers = Array.from({ length: opts.watchers }, (_, index) => ({
     index, watcher_id: randomUUID(), token: base64url(randomBytes(32)), renewals: 0,
   }));
@@ -180,6 +236,7 @@ async function relay(opts) {
         const pings = users.map(() => 0);
         for (const other of users) for (const peer of other.latencies)
           pings[peer.source_index] = Math.max(pings[peer.source_index], peer.round_trip_ms);
+        confirmedPings = pings;
         for (const other of users) emit(other, 'timing_confirmed', { match_id: matchId, pings, relay: await grant(other, GRANT_SECONDS) });
       }
     } else if (operation === 'renew_relay') {
@@ -197,7 +254,7 @@ async function relay(opts) {
   }
 
   const server = createServer(async (request, response) => {
-    // A browser page on another origin (docs/spawn.md: ServiceUrl must
+    // A browser page on another origin (docs/en/spawn.md: ServiceUrl must
     // allow the page's origin through CORS).
     const cors = opts.cors ? {
       'access-control-allow-origin': opts.cors,
@@ -215,6 +272,16 @@ async function relay(opts) {
       return response.end();
     }
     try {
+      // Not the lobby's: the launcher's Reconnect to Match, for these runs.
+      const asked = new URL(request.url, service);
+      if (asked.pathname === '/return' && request.method === 'GET') {
+        const user = users[Number(asked.searchParams.get('source') ?? -1)];
+        if (!user || !confirmedPings) return reply(404, { code: 'not_found' });
+        writeFileSync(join(resolve(opts.out), `p${user.source}`, 'spawn.ini'), launch(user, await grant(user, GRANT_SECONDS),
+          `ResumePings=${confirmedPings.join(',')}\nResumeCursor=${user.sequence}\n`));
+        log(`source ${user.source} comes back`);
+        return reply(200, null);
+      }
       const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? '')?.[1];
       const watcher = watchers.find((candidate) => candidate.token === token);
       if (watcher) {

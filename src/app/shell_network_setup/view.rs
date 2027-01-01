@@ -1,29 +1,66 @@
 //! Read-only BC/BD control projection. Native5EB060 builds Player entries;
 //!5EA180/5E9E70 gate their siblings. MatchSession is the sole setup authority.
 
-use crate::app::AppState;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
 use crate::app::frontend::skirmish_shell_render::{
     combo_item_label, flag_pcx_for_side_item_data, side_item_data_for_country,
 };
-use crate::app::match_runtime::session::{MatchSession, NetworkVacancy};
-use crate::app::shell_wol::lobby::player_badge;
+use crate::app::maps::Maps;
+use crate::app::match_runtime::session::{MatchSession, NetworkVacancy, SessionMode};
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::shell_network_setup::NetworkSetupProtocol;
+use crate::app::shell_wol::WolVisit;
+use crate::app::shell_wol::lobby::{WolLobbyGlobals, player_badge};
+use crate::app::strings::Strings;
+use crate::render::gpu::GpuContext;
 use crate::skirmish_launch::{AiDifficulty, LaunchStartPosition, LaunchTeam};
 use crate::skirmish_modes::mode_by_id;
 use crate::ui::multiplayer_setup::*;
+use crate::ui::shell::controller::DialogController;
+use crate::util::play_profiles::{
+    CRATE_COUNT_STEPS, CRATE_REGEN_STEPS, TIBERIUM_PERCENT_STEPS, step_position,
+};
 use crate::ui::skirmish_shell::{
-    self, SkirmishComboItem, SkirmishCountryChoice, SkirmishTrackbarId,
+    self, SkirmishComboItem, SkirmishCountryChoice, SkirmishShellState, SkirmishTrackbarId,
 };
 use vera20k_gui::shell::trackbar::TrackbarRange;
 
-fn label(state: &AppState, key: &str) -> String {
-    state.csf_label(key, key)
+/// Read-only narrow sub-owner projection for building [`SetupView`] and its
+/// room listing without borrowing `FrontendState` or `MatchState`.
+#[derive(Clone, Copy)]
+pub struct SetupViewContext<'a> {
+    pub wol: Option<&'a WolVisit>,
+    pub wol_lobby_globals: &'a WolLobbyGlobals,
+    pub protocol: Option<&'a NetworkSetupProtocol>,
+    pub multiplayer_setup: Option<&'a MultiplayerSetupState>,
+    pub multiplayer_shell_runtime: &'a MultiplayerShellRuntime,
+    pub skirmish_shell_state: &'a SkirmishShellState,
+    pub session: &'a MatchSession,
+    pub session_mode: SessionMode,
 }
-pub(crate) fn choice(state: &AppState, item: SkirmishComboItem) -> SetupChoice {
+
+impl SetupViewContext<'_> {
+    pub fn dialog(&self, shell_layout: &ShellLayout) -> SetupDialog {
+        super::dialog(self.wol, shell_layout, self.session, self.session_mode)
+    }
+}
+
+fn label(strings: &Strings, key: &str) -> String {
+    strings.label(key, key)
+}
+pub fn choice(
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    item: SkirmishComboItem,
+) -> SetupChoice {
     let value = match item {
         SkirmishComboItem::Country(SkirmishCountryChoice::Random) => -2,
         SkirmishComboItem::Country(SkirmishCountryChoice::Country(country)) => {
             side_item_data_for_country(country)
         }
+        SkirmishComboItem::Country(SkirmishCountryChoice::Observer) => -3,
         SkirmishComboItem::ColorSentinel(value) => value,
         SkirmishComboItem::Color(value) => value as i32,
         SkirmishComboItem::Start(start) => start.shell_value(),
@@ -33,10 +70,15 @@ pub(crate) fn choice(state: &AppState, item: SkirmishComboItem) -> SetupChoice {
         SkirmishComboItem::TeamTool { tool, .. } => tool.code(),
         SkirmishComboItem::TeamHeading => -1,
         SkirmishComboItem::SeatAction { action, .. } => action.code(),
+        SkirmishComboItem::ProfileChoice(_)
+        | SkirmishComboItem::CustomizeProfiles
+        | SkirmishComboItem::CopilotAutomation(_)
+        | SkirmishComboItem::CopilotOff
+        | SkirmishComboItem::CopilotChoice(_) => -1,
     };
     SetupChoice {
         value,
-        text: combo_item_label(state, item),
+        text: combo_item_label(rules, strings, item),
         swatch: if let SkirmishComboItem::Color(index) = item {
             Some(index)
         } else {
@@ -47,8 +89,12 @@ pub(crate) fn choice(state: &AppState, item: SkirmishComboItem) -> SetupChoice {
 }
 
 /// A team's letter as the Team list shows it.
-pub(super) fn team_letter(state: &AppState, team: u8) -> String {
-    combo_item_label(state, SkirmishComboItem::Team(i32::from(team)))
+pub(super) fn team_letter(
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    team: u8,
+) -> String {
+    combo_item_label(rules, strings, SkirmishComboItem::Team(i32::from(team)))
 }
 
 /// A row of VERA's room list: a seat or spectator row, a header over the
@@ -65,51 +111,142 @@ enum Listed {
 /// or AI coming in fills one instead of moving the boxes under it.
 const TEAM_BOX_ROWS: usize = 5;
 
-/// VERA's online room: the help under the pointer on the name or badge of
-/// a player with a badge, as the lobby's player list gives it
-/// ([`crate::app::shell_wol::lobby::badge_help`]).
-pub(crate) fn player_help(state: &AppState, view: &SetupView, control: u16) -> Option<String> {
-    let (SetupColumn::Player, row) = SetupColumn::decode(control)? else {
-        return None;
+/// VERA's online room: the one line of the player whose roster row is under
+/// the pointer, in the bottom status bar: their name and badge help, then
+/// what the server says keeps them away, their country and their ping. In the
+/// classic rooms it answers only for the name or badge of a player with a
+/// badge, as before.
+pub fn player_help(
+    lobby_globals: &WolLobbyGlobals,
+    session: &MatchSession,
+    strings: &Strings,
+    view: &SetupView,
+    control: u16,
+) -> Option<String> {
+    let roster = view.dialog.modern;
+    // A Badge node is no column cell; it stands for its row's name cell.
+    let row = match crate::ui::multiplayer_setup::painted_row(control, BADGE) {
+        Some(row) => row,
+        None => match SetupColumn::decode(control) {
+            Some((SetupColumn::Player, row)) => row,
+            Some((_, row)) if roster => row,
+            // The roster's own icons name their player too.
+            None if roster => [
+                crate::ui::multiplayer_setup::ROW_FLAG,
+                crate::ui::multiplayer_setup::ROW_STATUS,
+                crate::ui::multiplayer_setup::ROW_PING,
+                crate::ui::multiplayer_setup::ROW_COUNTRY,
+            ]
+            .into_iter()
+            .find_map(|first| crate::ui::multiplayer_setup::painted_row(control, first))?,
+            _ => return None,
+        },
     };
-    let badge = view.row_icons.get(row)?.as_ref()?.badge?;
-    let row = view.combo(control)?.row;
-    let launch = state.match_state.session.network_setup()?;
-    let human = launch
-        .humans
-        .iter()
-        .find(|human| human.raw_slot_index == Some(row))?;
-    crate::app::shell_wol::lobby::badge_help(state, &human.name, badge)
+    let icon = view.row_icons.get(row).and_then(|icon| icon.as_ref());
+    let launch = session.network_setup()?;
+    // The roster's visible row shows a seat by its raw slot, which the page
+    // may scroll away from row 0.
+    let player = view.combo(SetupColumn::Player.control(row));
+    let slot = player.map(|combo| usize::from(combo.row));
+    let human = slot.and_then(|slot| {
+        launch.humans.iter().find(|human| {
+            human
+                .raw_slot_index
+                .is_some_and(|at| usize::from(at) == slot)
+        })
+    });
+    let name = || {
+        human.map(|human| human.name.clone()).or_else(|| {
+            let combo = player?;
+            let selected = combo.selected.and_then(|row| combo.choices.get(row))?;
+            Some(selected.text.clone())
+        })
+    };
+    let badge = icon.and_then(|icon| icon.badge);
+    let first = match badge {
+        Some(badge) => human
+            .and_then(|human| {
+                crate::app::shell_wol::lobby::badge_help(lobby_globals, strings, &human.name, badge)
+            })
+            .or_else(name)?,
+        // Only a badge's row has help in the classic rooms. VERA's roster
+        // gives every person and AI the same "name: rank" opening.
+        None if roster => {
+            let name = name()?;
+            let ai = slot.is_some_and(|slot| {
+                u8::try_from(slot).is_ok_and(|slot| session.network_display_ai(slot).is_some())
+            });
+            match (human.is_some(), ai) {
+                (true, _) => format!("{name}: {}", crate::i18n::tr("VERA:PlayerUnranked")),
+                (false, true) => format!("{name}: {}", crate::i18n::tr("VERA:PlayerComputer")),
+                (false, false) => name,
+            }
+        }
+        None => return None,
+    };
+    let mut line = first;
+    let part = |line: &mut String, text: String| {
+        if !text.is_empty() {
+            line.push_str(" - ");
+            line.push_str(&text);
+        }
+    };
+    if let Some(icon) = icon {
+        if let Some(busy) = icon.busy {
+            part(&mut line, crate::i18n::tr(busy.label_key()));
+        } else if icon.host {
+            part(&mut line, crate::i18n::tr("VERA:RoomHost"));
+        } else if icon.accepted {
+            part(&mut line, crate::i18n::tr("VERA:RoomReady"));
+        } else if roster && human.is_some() {
+            part(&mut line, crate::i18n::tr("VERA:RoomNotReady"));
+        }
+        if let Some(locale) = icon.locale {
+            let country = strings.label(&format!("WOL:Locale{locale:02}"), "");
+            part(&mut line, country);
+        }
+        if let Some(ms) = icon.ping_ms {
+            part(&mut line, crate::i18n::tr_fill("VERA:Ping", &[("ms", &ms)]));
+        }
+    }
+    Some(line)
+}
+
+/// VERA's online room: the bottom bar's help for a group header's Join (or
+/// Watch) button, which explains what the button does now.
+pub(crate) fn join_help(view: &SetupView, control: u16) -> Option<String> {
+    let row = team_join_row(control)?;
+    view.headers.get(row)?.as_ref()?.join_help.clone()
 }
 
 /// Whether the local player could press Accept (`SetupView::accept_enabled`).
-pub(super) fn accept_enabled(state: &AppState) -> bool {
-    let session = &state.match_state.session;
-    state
-        .frontend
-        .network_setup_protocol
-        .as_ref()
-        .is_some_and(|protocol| protocol.accept_eligible)
+pub(super) fn accept_enabled(
+    wol: Option<&WolVisit>,
+    protocol: Option<&NetworkSetupProtocol>,
+    session: &MatchSession,
+) -> bool {
+    protocol.is_some_and(|protocol| protocol.accept_eligible)
         && session
             .network_setup()
             .is_some_and(|launch| !session.network_player_ready(launch.local_player_index))
-        && crate::app::shell_wol::local_choices_agreed(state)
+        && crate::app::shell_wol::local_options_ready(wol, session)
 }
 
 /// The room's map in the scenario catalog, when this player shows its own
 /// copy of it. A guest shows its own copy only when it verified the map, and
 /// on WOL only from a mixfile (0x005E74E0); otherwise its preview is the
 /// host's Preview.bin.
-pub(super) fn local_map_index(state: &AppState) -> Option<usize> {
-    let session = &state.match_state.session;
-    let protocol = state.frontend.network_setup_protocol.as_ref()?;
+pub(super) fn local_map_index(
+    protocol: Option<&NetworkSetupProtocol>,
+    maps: &Maps,
+    session: &MatchSession,
+) -> Option<usize> {
+    let protocol = protocol?;
     if !session.host() && !protocol.local_preview() {
         return None;
     }
     let file = session.network_setup()?.selected_map_file.as_deref()?;
-    state
-        .frontend
-        .scenario_catalog
+    maps.catalog()
         .shell_maps()
         .iter()
         .position(|map| map.file_name.eq_ignore_ascii_case(file))
@@ -117,13 +254,13 @@ pub(super) fn local_map_index(state: &AppState) -> Option<usize> {
 
 /// The room's rows and the page of them showing: what [`view`] fills in
 /// and [`crate::app::input::multiplayer_setup::layout`] places.
-pub(crate) struct RoomListing {
+pub struct RoomListing {
     capacity: usize,
     observer_row: Option<usize>,
     visible_limit: usize,
     several: bool,
     add_slot: Option<u8>,
-    pub(crate) grouped: bool,
+    pub grouped: bool,
     listed: Vec<Listed>,
     row_count: usize,
     /// The first row of each page.
@@ -132,7 +269,7 @@ pub(crate) struct RoomListing {
     /// The rows (headers too) on the page showing.
     page_len: usize,
     /// In VERA's room, where each of them stands ([`roster_page`]).
-    pub(crate) places: Vec<RosterPlace>,
+    pub places: Vec<RosterPlace>,
     /// In VERA's room, how many places it scrolls through and the last.
     roster_scroll: (usize, usize),
 }
@@ -158,35 +295,42 @@ impl RoomListing {
 /// Whether the host of a VERA room has the team bar's Room size: its Max
 /// players, people who play and watch together. Quick Match's matchbot game
 /// has none.
-pub(crate) fn room_size_shown(state: &AppState) -> bool {
-    let session = &state.match_state.session;
-    session.host() && session.network_people_limit().is_some() && !super::quick_match(state)
+pub fn room_size_shown(
+    protocol: Option<&NetworkSetupProtocol>,
+    session: &MatchSession,
+) -> bool {
+    session.host() && session.network_people_limit().is_some() && !super::quick_match(protocol)
 }
 
-pub(crate) fn room_listing(state: &AppState) -> Option<RoomListing> {
-    let session = &state.match_state.session;
+/// The rows the room list shows: the session's player rows, the number the
+/// seat allocator hands out from. The list and the allocator read one owner,
+/// so a player is never seated in a row the list does not show.
+fn visible_rows(session: &MatchSession) -> usize {
+    usize::from(session.network_player_row_limit())
+}
+
+pub fn room_listing(
+    gpu: &GpuContext,
+    ctx: &SetupViewContext<'_>,
+    dialogs: &DialogController,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
+) -> Option<RoomListing> {
+    let session = ctx.session;
     let launch = session.network_setup()?;
-    mode_by_id(&state.frontend.skirmish_modes, launch.mode.id)?;
+    mode_by_id(maps.modes(), launch.mode.id)?;
     let capacity = session
         .network_setup_capacity()?
         .clamp(0, crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT as i32)
         as usize;
     let observer_row = session.network_observer_row().map(usize::from);
-    let row_limit = session.network_row_limit()?;
-    let visible_limit = if observer_row == Some(0) && (capacity as i32) < row_limit {
-        capacity + 1
-    } else {
-        capacity
-    };
     // VERA's rooms list their seats, the map's players, whether taken or
     // Open, then the spectators. A seat the host removed (Closed) stays
     // hidden until the host's Add slot row, after the seats, opens it.
     let several = session.network_several_observers() && observer_row.is_some();
-    let visible_limit = if several {
-        usize::from(session.network_player_row_limit())
-    } else {
-        visible_limit
-    };
+    // The rows the room seats: the session owns that number, so the list and
+    // the seat allocator never disagree about a row.
+    let visible_limit = visible_rows(session);
     let add_slot = (several && session.host())
         .then(|| {
             (0..visible_limit.min(crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT) as u8)
@@ -229,26 +373,31 @@ pub(crate) fn room_listing(state: &AppState) -> Option<RoomListing> {
         places: Vec::new(),
         roster_scroll: (0, 0),
     };
-    let dialog = super::dialog(state);
-    let ui = state.frontend.multiplayer_setup.as_ref();
+    let dialog = ctx.dialog(shell_layout);
+    let ui = ctx.multiplayer_setup;
     if dialog.modern {
         let items: Vec<RosterItem> = (0..row_count)
             .map(|position| match listing.row_at(position) {
                 Some(Listed::Header(group, _)) => RosterItem::Header(group),
+                Some(Listed::Blank) => RosterItem::Blank,
                 _ => RosterItem::Row,
             })
             .collect();
         // A room with teams, or with the host's Room size, keeps its team
         // bar under the roster.
         let frame = crate::app::input::multiplayer_setup::roster_frame(
-            state,
+            gpu,
+            dialog,
             grouped,
-            room_size_shown(state),
+            room_size_shown(ctx.protocol, session),
+            ctx.multiplayer_setup
+                .is_some_and(|ui| ui.chat_log_expanded),
+            session.campaign_room().is_some(),
         );
         let scroll = roster_scroll(&items, frame);
         // Its scrollbar node keeps the place (none before the room's dialog
         // is built), shown within the places the roster has now.
-        let controller = &state.frontend.shell_controller;
+        let controller = dialogs;
         let top = match controller.prop(dialog.page().dialog, ROSTER_SCROLL, vera20k_gui::Prop::Top)
         {
             Some(vera20k_gui::Value::Int(top)) => usize::try_from(*top).unwrap_or(0),
@@ -269,22 +418,33 @@ pub(crate) fn room_listing(state: &AppState) -> Option<RoomListing> {
     Some(listing)
 }
 
-pub(crate) fn view(state: &AppState) -> Option<SetupView> {
-    let session = &state.match_state.session;
+pub fn view(
+    renderer: &RendererState,
+    ctx: &SetupViewContext<'_>,
+    dialogs: &DialogController,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+) -> Option<SetupView> {
+    let session = ctx.session;
     let launch = session.network_setup()?;
-    let protocol = state.frontend.network_setup_protocol.as_ref()?;
-    let mode = mode_by_id(&state.frontend.skirmish_modes, launch.mode.id)?;
+    let protocol = ctx.protocol?;
+    let mode = mode_by_id(maps.modes(), launch.mode.id)?;
     let host = session.host();
     let host_name = protocol.wol_host.as_deref();
     let local = launch.humans.get(launch.local_player_index)?;
     let room = session.network_room();
-    let dialog = super::dialog(state);
+    let dialog = ctx.dialog(shell_layout);
     let campaign = session.campaign_room().is_some();
     // 0x4E5C5B..0x4E5C90, 0x4E5FD5..0x4E6004: a WOL clan room hides every
     // team combo and the team header 0x794.
     let clan_room = dialog.wol() && room.clan;
-    let map_index = (!campaign).then(|| local_map_index(state)).flatten();
-    let listing = room_listing(state)?;
+    let map_index = (!campaign)
+        .then(|| local_map_index(ctx.protocol, maps, session))
+        .flatten();
+    let listing = room_listing(&renderer.gpu, ctx, dialogs, shell_layout, maps)?;
     let RoomListing {
         capacity,
         observer_row,
@@ -297,15 +457,10 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         ..
     } = listing;
     let cooperative = !campaign && mode.class.uses_cooperative_setup();
-    let coop = cooperative.then(|| {
-        state
-            .frontend
-            .multiplayer_shell_runtime
-            .cooperative_setup_view()
-    });
+    let coop = cooperative.then(|| ctx.multiplayer_shell_runtime.cooperative_setup_view());
     let seats = 0..visible_limit.min(crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT) as u8;
     let removed = |row: &u8| session.network_vacancy(*row) == Some(NetworkVacancy::Closed);
-    let may_remove = seats.filter(|row| !removed(row)).count() > super::team_menus::KEPT_SEATS;
+    let may_remove = super::team_menus::removable_seats(session, seats.filter(removed).count()) > 0;
     // AI play in a VERA room while people watch too, unlike in gamemd's
     // (`0x5EC9F0`'s TXT_NO_AI_WITH_OBSERVER).
     let ai_allowed = !campaign && mode.class.policy().lists_in_skirmish;
@@ -316,15 +471,19 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
     // The local player's Join and Watch on the headers: a seated player
     // joins another team, a guest watching takes a free seat on any, or
     // with none free joins the queue for the next.
-    let starting = super::start_phase(state).in_progress();
+    let starting = super::start_phase(ctx.protocol).in_progress();
     let placed = local.raw_slot_index.is_some();
     let seated = placed && !local.is_observer();
-    let seat_free = !session.network_no_open_player_row();
+    let eligible = session.network_playable_spectator_rows();
+    let local_seat = seated
+        || local
+            .raw_slot_index
+            .is_some_and(|row| eligible.contains(&row));
     let watch_free = session.network_free_row(true).is_some();
     let queued = session
         .network_queue_place(launch.local_player_index)
         .is_some();
-    let queue = !seated && !seat_free && session.network_queue_open();
+    let queue = !local_seat && session.network_queue_open();
     let ai_seat = (host && ai_allowed)
         .then(|| session.network_ai_seat())
         .flatten();
@@ -335,13 +494,21 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
     } else {
         dialog.rows_per_page()
     };
-    let stock_mode_label = label(state, &mode.ui_name_key);
-    let mut combos = super::campaign_room::setup_selectors(
-        &protocol.campaign_catalog,
-        session.campaign_room(),
-        host,
-        &stock_mode_label,
-    );
+    let stock_mode_label = label(strings, &mode.ui_name_key);
+    let online = dialog.modern && dialog.wol();
+    let fixed_role = super::campaign_room::visible_stage(ctx.protocol, session)
+        .and_then(super::campaign_room::fixed_role);
+    let mut combos = if online {
+        Vec::new()
+    } else {
+        super::campaign_room::setup_selectors(
+            &protocol.campaign_catalog,
+            session.campaign_room(),
+            host,
+            &stock_mode_label,
+            |key, fallback| strings.label(key, fallback),
+        )
+    };
     let mut row_icons = std::array::from_fn(|_| None);
     let mut headers = std::array::from_fn(|_| None);
     for visible_row in 0..rows {
@@ -367,14 +534,17 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     if queue {
                         (crate::i18n::tr("VERA:JoinQueue"), !queued)
                     } else {
-                        (crate::i18n::tr("VERA:Join"), seated || seat_free)
+                        (crate::i18n::tr("VERA:Join"), local_seat)
                     }
                 };
                 let (caption, button) = match group {
                     SetupGroup::Team(team) => (
                         crate::i18n::tr_fill(
-                            "VERA:TeamGroup",
-                            &[("letter", &team_letter(state, team))],
+                            "VERA:TeamGroupCount",
+                            &[
+                                ("letter", &team_letter(rules, strings, team)),
+                                ("count", &count.to_string()),
+                            ],
                         ),
                         joins(LaunchTeam::Team(team)).then(join),
                     ),
@@ -415,6 +585,43 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     member_colors,
                     caption,
                     join_enabled: button.as_ref().is_some_and(|(_, enabled)| *enabled) && !starting,
+                    join_help: button.as_ref().map(|(label, enabled)| {
+                        let letter = match group {
+                            SetupGroup::Team(team) => Some(team_letter(rules, strings, team)),
+                            _ => None,
+                        };
+                        if starting {
+                            return crate::i18n::tr("VERA:MatchStartingHelp");
+                        }
+                        if !enabled {
+                            return letter.map_or_else(
+                                || crate::i18n::tr("VERA:NoSeatHelp"),
+                                |letter| {
+                                    crate::i18n::tr_fill(
+                                        "VERA:NoFreeSeatHelp",
+                                        &[("letter", &letter)],
+                                    )
+                                },
+                            );
+                        }
+                        if *label == crate::i18n::tr("VERA:Watch") {
+                            crate::i18n::tr("VERA:WatchHelp")
+                        } else if *label == crate::i18n::tr("VERA:LeaveQueue") {
+                            crate::i18n::tr("VERA:LeaveQueueHelp")
+                        } else if *label == crate::i18n::tr("VERA:JoinQueue") {
+                            crate::i18n::tr("VERA:JoinQueueHelp")
+                        } else {
+                            letter.map_or_else(
+                                || crate::i18n::tr("VERA:TakeSeatHelp"),
+                                |letter| {
+                                    crate::i18n::tr_fill(
+                                        "VERA:JoinTeamHelp",
+                                        &[("letter", &letter)],
+                                    )
+                                },
+                            )
+                        }
+                    }),
                     join: button.map(|(label, _)| label),
                 });
                 // The host's Add AI in a team's box or the one box fills
@@ -436,9 +643,10 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                         selected: Some(0),
                         choices: vec![
                             item(0, crate::i18n::tr("VERA:AddAi")),
-                            item(4, label(state, "GUI:AIEasy")),
-                            item(5, label(state, "GUI:AINormal")),
-                            item(6, label(state, "GUI:AIHard")),
+                            item(4, label(strings, "GUI:AIEasy")),
+                            item(5, label(strings, "GUI:AINormal")),
+                            item(6, label(strings, "GUI:AIHard")),
+                            item(8, label(strings, "VERA:DifficultyVera")),
                         ],
                         list_w: 0,
                     });
@@ -486,6 +694,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 AiDifficulty::Easy => 4,
                 AiDifficulty::Normal => 5,
                 AiDifficulty::Hard => 6,
+                AiDifficulty::Vera => 8,
             }
         } else {
             match vacancy.unwrap_or(NetworkVacancy::Closed) {
@@ -506,19 +715,25 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             })
             .unwrap_or_else(|| {
                 label(
-                    state,
+                    strings,
                     match slot_value {
                         2 => "GUI:Open",
                         3 => "GUI:Closed",
                         4 => "GUI:AIEasy",
                         5 => "GUI:AINormal",
                         6 => "GUI:AIHard",
+                        8 => "VERA:DifficultyVera",
                         7 => "GUI:OpenObserver",
                         _ => "GUI:Waiting",
                     },
                 )
             });
-        let ai_choices = [(4, "GUI:AIEasy"), (5, "GUI:AINormal"), (6, "GUI:AIHard")];
+        let ai_choices = [
+            (4, "GUI:AIEasy"),
+            (5, "GUI:AINormal"),
+            (6, "GUI:AIHard"),
+            (8, "VERA:DifficultyVera"),
+        ];
         let mut players = Vec::new();
         if several {
             // VERA's host kicks a person to an Open seat, puts an AI in an
@@ -538,7 +753,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 players.push(item(
                     if adding { 2 } else { slot_value },
                     if adding {
-                        label(state, "GUI:Open")
+                        label(strings, "GUI:Open")
                     } else {
                         slot_label.clone()
                     },
@@ -546,16 +761,16 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             }
             if host && seat && (ai_allowed || ai.is_some()) {
                 for (value, key) in ai_choices {
-                    players.push(item(value, label(state, key)));
+                    players.push(item(value, label(strings, key)));
                 }
             }
             if host && ai.is_some() {
-                players.push(item(2, label(state, "GUI:Open")));
+                players.push(item(2, label(strings, "GUI:Open")));
             }
             if host && human.is_some() && !is_local {
                 // VERA's host seats a spectator, or moves a player to the
                 // spectators, as their own Side list would.
-                if observer && seat_free {
+                if observer && eligible.contains(&row) {
                     players.push(item(GIVE_SEAT, crate::i18n::tr("VERA:GiveSeat")));
                 }
                 if !observer && watch_free {
@@ -590,7 +805,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 if !observer_only {
                     players.push(SetupChoice {
                         value: 2,
-                        text: label(state, "GUI:Open"),
+                        text: label(strings, "GUI:Open"),
                         swatch: None,
                         greyed: false,
                     });
@@ -598,14 +813,14 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 if observer_row == Some(usize::from(row)) {
                     players.push(SetupChoice {
                         value: 7,
-                        text: label(state, "GUI:OpenObserver"),
+                        text: label(strings, "GUI:OpenObserver"),
                         swatch: None,
                         greyed: false,
                     });
                 }
                 players.push(SetupChoice {
                     value: 3,
-                    text: label(state, "GUI:Closed"),
+                    text: label(strings, "GUI:Closed"),
                     swatch: None,
                     greyed: false,
                 });
@@ -614,7 +829,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     for (value, key) in ai_choices {
                         players.push(SetupChoice {
                             value,
-                            text: label(state, key),
+                            text: label(strings, key),
                             swatch: None,
                             greyed: false,
                         });
@@ -623,6 +838,19 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             }
         }
         let selected = players.iter().position(|item| item.value == slot_value);
+        // VERA: a player the host gave its own starting credits shows them
+        // after its name (`/hc`, `super::seat_credits`).
+        if let (Some(credits), Some(item)) = (
+            super::seat_credits::row_credits(launch, row).filter(|_| {
+                !observer && (ai.is_some() || human.is_some()) && !campaign && !cooperative
+            }),
+            selected.and_then(|index| players.get_mut(index)),
+        ) {
+            item.text = crate::i18n::tr_fill(
+                "VERA:SeatCreditsName",
+                &[("name", &item.text), ("credits", &credits)],
+            );
+        }
         combos.push(SetupCombo {
             id: SetupColumn::Player.control(visible_row),
             row,
@@ -633,8 +861,50 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             list_w: 0,
         });
         if campaign {
+            if online && let Some((index, human)) = human {
+                let is_host = host_name.map_or(row == 0, |name| human.name == name);
+                let ready = session.network_player_ready(index);
+                row_icons[visible_row] = Some(SetupRowIcon {
+                    country: None,
+                    host: is_host,
+                    accepted: ready,
+                    badge: None,
+                    busy: None,
+                    ai: false,
+                    ping_ms: None,
+                    locale: None,
+                    local: is_local,
+                });
+                if fixed_role.is_some() || observer {
+                    let status = if observer {
+                        "GUI:Observer"
+                    } else if is_host {
+                        "VERA:CampaignHost"
+                    } else if ready {
+                        "VERA:RoomReady"
+                    } else {
+                        "VERA:RoomNotReady"
+                    };
+                    combos.push(SetupCombo {
+                        id: SetupColumn::Country.control(visible_row),
+                        row,
+                        enabled: false,
+                        visible,
+                        selected: Some(0),
+                        choices: vec![SetupChoice {
+                            value: -1,
+                            text: label(strings, status),
+                            swatch: None,
+                            greyed: false,
+                        }],
+                        list_w: 0,
+                    });
+                    continue;
+                }
+            }
             if let Some((_, human)) = human.filter(|(_, human)| !human.is_observer()) {
-                let (choices, selected) = super::campaign_room::role_choices(state, &human.name);
+                let (choices, selected) =
+                    super::campaign_room::role_choices(ctx.protocol, session, &human.name);
                 combos.push(SetupCombo {
                     id: SetupColumn::Country.control(visible_row),
                     row,
@@ -648,9 +918,8 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             continue;
         }
         // VERA's room bans leave their countries off the list.
-        let banned = super::bans::banned_countries(state, launch.options.bans);
-        let mut countries: Vec<_> = state
-            .rules()
+        let banned = super::bans::banned_countries(session, rules, launch.options.bans);
+        let mut countries: Vec<_> = rules
             .map(skirmish_shell::country_choices)
             .unwrap_or_default()
             .into_iter()
@@ -658,7 +927,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 !matches!(item, SkirmishComboItem::Country(SkirmishCountryChoice::Country(country))
                     if banned.contains(country))
             })
-            .map(|item| choice(state, item))
+            .map(|item| choice(rules, strings, item))
             .collect();
         if let Some(player_countries) = coop.as_ref().and_then(|coop| coop.player_countries) {
             //5C23B0 rebuilds country entries in the campaign's authored order.
@@ -666,19 +935,19 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             if player_countries.len() > 1 {
                 allowed.push(SetupChoice {
                     value: -2,
-                    text: label(state, "GUI:Random"),
+                    text: label(strings, "GUI:Random"),
                     swatch: None,
                     greyed: false,
                 });
             }
-            for country in state
-                .frontend
+            for country in ctx
                 .multiplayer_shell_runtime
                 .cooperative_player_countries()
                 .unwrap_or_default()
             {
                 allowed.push(choice(
-                    state,
+                    rules,
+                    strings,
                     SkirmishComboItem::Country(SkirmishCountryChoice::Country(country)),
                 ));
             }
@@ -686,7 +955,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         }
         // A spectator in a room with teams plays by joining a team.
         let sides = if switching && observer {
-            !grouped && !session.network_no_open_player_row()
+            !grouped && local_seat
         } else {
             !observer
         };
@@ -696,7 +965,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         if observer || switching && session.network_free_row(true).is_some() {
             countries.push(SetupChoice {
                 value: -3,
-                text: label(state, "GUI:Observer"),
+                text: label(strings, "GUI:Observer"),
                 swatch: None,
                 greyed: false,
             });
@@ -720,7 +989,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     .filter(|ai| ai.raw_slot_index != row && !ai.color_random)
                     .map(|ai| usize::from(ai.color_index)),
             );
-        let lobby_colors = state.lobby_colors();
+        let lobby_colors = crate::app::shell_rules::lobby_colors(rules);
         let color_claims = color_claims.filter(|_| {
             launch.humans.len() + launch.opponents.len() <= lobby_colors.lobby_color_count()
         });
@@ -730,7 +999,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             color_claims,
         )
         .into_iter()
-        .map(|item| choice(state, item))
+        .map(|item| choice(rules, strings, item))
         .collect::<Vec<_>>();
         // VERA shared control: when the mode policy allows shared start
         // positions, a player may pick a start another player holds to join
@@ -756,7 +1025,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         let starts = skirmish_shell::available_start_choices(Some(start), start_claims, capacity)
             .into_iter()
             .map(|item| {
-                let mut choice = choice(state, item);
+                let mut choice = choice(rules, strings, item);
                 if shares
                     && let SkirmishComboItem::Start(held @ LaunchStartPosition::Position(_)) = item
                     && human_starts.contains(&held)
@@ -779,7 +1048,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         };
         let team_items = team_items
             .into_iter()
-            .map(|item| choice(state, item))
+            .map(|item| choice(rules, strings, item))
             .collect::<Vec<_>>();
         for (column, value, choices) in [
             (SetupColumn::Country, country, countries),
@@ -805,7 +1074,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         if visible && !bare {
             let flag = match u16::try_from(country)
                 .ok()
-                .and_then(|index| state.process_assets.country_flag_surface(index))
+                .and_then(|index| process_assets.country_flag_surface(index))
             {
                 Some(flag) => Some(flag),
                 None => flag_pcx_for_side_item_data(country).map(str::to_owned),
@@ -830,12 +1099,19 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 // lobby's player list does.
                 badge: human
                     .filter(|_| dialog.modern && dialog.wol())
-                    .and_then(|(_, human)| player_badge(state, &human.name)),
+                    .and_then(|(_, human)| player_badge(ctx.wol_lobby_globals, &human.name)),
+                // The server sends these with the member list; until it
+                // does, the room shows no hourglass, grey ping bars and no
+                // country flag.
+                busy: None,
+                ai: ai.is_some(),
+                ping_ms: None,
+                locale: None,
                 local: is_local,
             });
         }
     }
-    let bounds = state.frontend.skirmish_shell_state.trackbar_bounds;
+    let bounds = ctx.skirmish_shell_state.trackbar_bounds();
     let options = &launch.options;
     let trackbars = vec![
         SetupTrackbar {
@@ -862,7 +1138,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         },
         SetupTrackbar {
             id: DIFFICULTY,
-            value: super::campaign_room::difficulty(state)
+            value: super::campaign_room::difficulty(session)
                 .unwrap_or_else(|| coop.as_ref().map_or(0, |coop| coop.difficulty)),
             range: TrackbarRange::new(0, 2, 1),
             enabled: host,
@@ -884,7 +1160,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 .map_or(crate::ui::room_limits::PLAYERS.max, i32::from),
             range: crate::ui::room_limits::PLAYERS,
             enabled: host,
-            visible: dialog.modern && room_size_shown(state),
+            visible: dialog.modern && room_size_shown(ctx.protocol, session),
         },
         // The Superweapon Limit, in VERA's Game Options: 1 is Off.
         SetupTrackbar {
@@ -904,6 +1180,57 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 crate::ui::skirmish_shell::game_options::TECH_LEVEL_RANGE.max,
             ),
             range: crate::ui::skirmish_shell::game_options::TECH_LEVEL_RANGE,
+            enabled: host,
+            visible: dialog.modern && !campaign,
+        },
+        // The crate and Tiberium economy sliders, in VERA's Game Options.
+        SetupTrackbar {
+            id: CRATE_MAXIMUM,
+            value: step_position(
+                &CRATE_COUNT_STEPS,
+                options.host_rules.crate_maximum.unwrap_or(0),
+            ),
+            range: TrackbarRange::new(0, CRATE_COUNT_STEPS.len() as i32 - 1, 1),
+            enabled: host,
+            visible: dialog.modern && !campaign,
+        },
+        SetupTrackbar {
+            id: CRATE_MINIMUM,
+            value: step_position(
+                &CRATE_COUNT_STEPS,
+                options.host_rules.crate_minimum.unwrap_or(0),
+            ),
+            range: TrackbarRange::new(0, CRATE_COUNT_STEPS.len() as i32 - 1, 1),
+            enabled: host,
+            visible: dialog.modern && !campaign,
+        },
+        SetupTrackbar {
+            id: CRATE_REGEN,
+            value: step_position(
+                &CRATE_REGEN_STEPS,
+                options.host_rules.crate_regen_minutes.unwrap_or(0),
+            ),
+            range: TrackbarRange::new(0, CRATE_REGEN_STEPS.len() as i32 - 1, 1),
+            enabled: host,
+            visible: dialog.modern && !campaign,
+        },
+        SetupTrackbar {
+            id: TIBERIUM_VALUE_PERCENT,
+            value: step_position(
+                &TIBERIUM_PERCENT_STEPS,
+                i32::from(options.host_rules.tiberium_value_percent.unwrap_or(100)),
+            ),
+            range: TrackbarRange::new(0, TIBERIUM_PERCENT_STEPS.len() as i32 - 1, 1),
+            enabled: host,
+            visible: dialog.modern && !campaign,
+        },
+        SetupTrackbar {
+            id: TIBERIUM_GROWTH_PERCENT,
+            value: step_position(
+                &TIBERIUM_PERCENT_STEPS,
+                i32::from(options.host_rules.tiberium_growth_percent.unwrap_or(100)),
+            ),
+            range: TrackbarRange::new(0, TIBERIUM_PERCENT_STEPS.len() as i32 - 1, 1),
             enabled: host,
             visible: dialog.modern && !campaign,
         },
@@ -941,15 +1268,34 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         })
         .collect();
     combos.extend(super::team_menus::combos(
-        state, grouped, ai_allowed, starting,
+        ctx,
+        shell_layout,
+        maps,
+        grouped,
+        ai_allowed,
+        starting,
     ));
     // VERA's roster opens each list as wide as its widest text needs.
     if dialog.modern {
-        let font = &state.renderer.bit_font;
+        let font = &renderer.bit_font;
         for combo in &mut combos {
             combo.list_w = roster_list_width(&combo.choices, |text| font.text_width(text));
         }
     }
+    let (mode_label, map_label) = if online && let Some(room) = session.campaign_room() {
+        super::campaign_room::online_labels(&protocol.campaign_catalog, room, strings)
+    } else {
+        let mode = if launch.selected_map_file.is_none() {
+            label(strings, "GUI:None")
+        } else {
+            stock_mode_label
+        };
+        let map = super::campaign_room::stage_label(ctx.protocol, session).unwrap_or_else(|| {
+            super::map_display_name(maps.catalog(), session)
+                .map_or_else(|| label(strings, "GUI:None"), str::to_owned)
+        });
+        (mode, map)
+    };
     Some(SetupView {
         campaign,
         first_row,
@@ -958,15 +1304,51 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         roster_scroll: listing.roster_scroll,
         pages: listing.pages,
         places: listing.places,
+        country_flags: false,
         dialog,
         locked: protocol.locked,
         // C2's lockout (0x78F85E..0x78F907, 0x79132A..0x7913D1): Short Game
         // and Bases checked and disabled in a tournament or clan room.
         short_game_locked: host && dialog.wol() && room.tournament_or_clan(),
         team_header: !no_team_lists,
-        accept_enabled: accept_enabled(state),
+        accept_enabled: accept_enabled(ctx.wol, ctx.protocol, session),
+        start_rules_ready: crate::app::shell_wol::host_start_rules_ready(
+            ctx.wol,
+            session,
+            process_assets,
+        ),
+        // VERA's room keeps Start pressable on LAN and to a lobby that
+        // carries `start_prompt`: a press while anyone is not ready asks them
+        // to Accept (gamemd's start prompt, which also calls a player in
+        // another window) and names them to the host. Other lobbies grey
+        // Start until then. A running countdown keeps it pressable, so the
+        // host can cancel.
+        players_ready: !dialog.modern
+            || !dialog.wol()
+            || crate::app::shell_wol::lobby_start_prompt(ctx.wol)
+            || (0..launch.humans.len()).all(|index| session.network_player_ready(index))
+            || ctx
+                .multiplayer_setup
+                .is_some_and(|ui| ui.start_countdown_left(crate::util::time::Instant::now()).is_some()),
+        start_label: dialog.modern.then(|| {
+            let now = crate::util::time::Instant::now();
+            match ctx.multiplayer_setup.and_then(|ui| ui.start_countdown_left(now)) {
+                Some(_) => crate::i18n::tr("VERA:StartCancel"),
+                None => "GUI:StartGame".to_owned(),
+            }
+        }),
         start_requested: protocol.start_requested
             && !session.network_player_ready(launch.local_player_index),
+        auto_ready: crate::ui::multiplayer_setup::AutoReadyView {
+            checked: super::room_policy(ctx.wol, ctx.protocol, dialog).ready_mode.automatic(),
+            switchable: super::ready_policy::auto_ready_switchable(ctx.wol, ctx.protocol, dialog),
+        },
+        ready_toggle: super::ready_policy::ready_toggle(ctx.wol, ctx.protocol, dialog),
+        ready_star: super::ready_policy::ready_toggle(ctx.wol, ctx.protocol, dialog)
+            .then(|| row_icons.iter().position(|icon| icon.as_ref().is_some_and(|icon| icon.local)))
+            .flatten(),
+        local_ready: !host && session.network_player_ready(launch.local_player_index),
+        ready_label: (dialog.modern && !host).then(|| crate::i18n::tr("VERA:RoomReady")),
         combos,
         trackbars,
         checks: [
@@ -981,7 +1363,10 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             options.fog_of_war,
             options.multi_engineer,
             options.harvester_truce,
+            options.no_harvester_auto_attack,
         ],
+        vera_pathfinding: !options.host_rules.retail_pathfinding,
+        offers_takeover: !dialog.wol() || crate::app::shell_wol::lobby_computer_takeover(ctx.wol),
         room_checks: [
             options.bridges_destroyable,
             options.ally_change_allowed,
@@ -991,25 +1376,23 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             options.bans.stolen_tech,
             options.host_rules.terrain_deformation,
             options.host_rules.building_production_queue,
+            options.host_rules.fix_original_bugs,
+            options.host_rules.unit_rebalance,
+            options.host_rules.dropship_loadout,
+            options.computer_takeover,
         ],
         row_icons,
         headers,
-        lobby_enabled: dialog.wol() && crate::app::shell_wol::lobby_visits(state),
+        lobby_enabled: dialog.wol() && crate::app::shell_wol::lobby_visits(ctx.wol),
         drag_rows,
-        mode_label: if launch.selected_map_file.is_none() {
-            label(state, "GUI:None")
-        } else {
-            stock_mode_label
-        },
-        map_label: super::campaign_room::stage_label(state).unwrap_or_else(|| {
-            super::map_display_name(state).map_or_else(|| label(state, "GUI:None"), str::to_owned)
-        }),
+        mode_label,
+        map_label,
         selected_map_index: map_index,
         cooperative,
         cooperative_description: coop.as_ref().and_then(|coop| coop.description).map(
             |(campaign, stage)| {
                 label(
-                    state,
+                    strings,
                     &format!("NAME:COOPDESC{}{}", campaign + 1, stage + 1),
                 )
             },
@@ -1134,7 +1517,7 @@ fn listed_rows(
     listed
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_online))]
 mod tests {
     use super::*;
 
@@ -1165,6 +1548,42 @@ mod tests {
             .unwrap();
         session.set_network_spectators(true).unwrap();
         session
+    }
+
+    /// A WOL tournament room whose host watches lists the row native gives
+    /// the host's observer row: `0x005EC4A3..0x005EC4EF` adds one row when
+    /// the room's capacity is under its row limit (a WOL limit under six
+    /// counts one more). The list reads the session's player rows, so it
+    /// shows the row the room seats and no other.
+    #[test]
+    fn a_wol_tournament_room_where_the_host_watches_lists_its_extra_row() {
+        use crate::app::match_runtime::session::NetworkRoom;
+        let profile: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
+            "tools/map_observation.command-bar.example.json",
+        ))
+        .unwrap();
+        let mut launch: crate::skirmish_launch::SkirmishLaunchSession =
+            serde_json::from_value(profile["launch"].clone()).unwrap();
+        launch.opponents.clear();
+        launch.ai_player_count = 0;
+        launch.local_player_index = 0;
+        let mode = launch.mode.clone();
+        let mut session = MatchSession::default();
+        session.enter_network(crate::app::match_runtime::session::NetworkReturnContext::Wol);
+        // The host watches from row 0 (`open_host_setup`).
+        session
+            .accept_network_setup(launch, true, Some(0), false)
+            .unwrap();
+        session.set_network_room(NetworkRoom {
+            tournament: true,
+            clan: false,
+        });
+        session
+            .select_network_map(mode, "EIGHT.MAP".into(), 8)
+            .unwrap();
+        // A tournament room holds two rows (`0x005EC408`, `0x005E6440`).
+        assert_eq!(session.network_setup_capacity(), Some(2));
+        assert_eq!(visible_rows(&session), 3);
     }
 
     /// In a mode with teams and Teams Off, every seated player lists in one

@@ -1,5 +1,4 @@
-//! Lobby player colours: YR's eight, VERA's extra colours, and Phobos
-//! `SkirmishUnlimitedColors`.
+//! Lobby player colours: YR's eight and VERA's extra colours.
 //!
 //! ## VERA's extra lobby colours
 //!
@@ -9,8 +8,8 @@
 //! VERA seats thirty players, so its lobbies list up to twenty-two more:
 //! priorities 9..=30, each a `[Colors]` entry named by `[SkirmishColors]`.
 //! gamemd has no such list, so nothing here cites a native address beyond the
-//! conversion it extends. Priorities 0..=8 keep their native meaning, and a
-//! priority past the list still passes through the native tail.
+//! conversion it extends. A mod's UIMD [Colors] can assign a display swatch
+//! and a named scheme to each player slot without changing those priorities.
 //!
 //! `[SkirmishColors]` is a registry in the rules INI: `N=Name`, in order, at
 //! most [`MAX_EXTRA_COLORS`] names, each a `[Colors]` entry. Without the
@@ -22,52 +21,17 @@
 //! eight get no built-in colour: an appended entry would land where the
 //! table points and repaint one of the eight.
 //!
-//! ## Phobos `SkirmishUnlimitedColors`
-//!
-//! Native identity: Phobos `Phobos.INI.cpp`, hook
-//! `InitRules_ThingsThatShouldntBeSerailized` (`0x0052D21F`, 6 bytes), reads
-//! `[General] SkirmishUnlimitedColors=` with `CCINIClass::ReadBool`, and while
-//! the value is set it writes seven bytes over the entry of `Game_GetLinkedColor`
-//! (`0x0069A310`):
-//!
-//! ```text
-//! mov eax, [esp+4]   ; the passed colour index
-//! shl eax, 1
-//! inc eax
-//! ```
-//!
-//! The source comment for that patch is "Disable Ares hook at this address so
-//! that our logic can run": Ares hooks the same seven bytes for its customisable
-//! dropdown colours, which is why Phobos lists the two as mutually exclusive.
-//!
-//! The patch has no return of its own, so execution continues into the native
-//! body at `0x0069A317`: its `jne` is always taken (`2 * index + 1` is odd, never
-//! zero), and the tail at `0x0069A328` still reads the SessionClass table for a
-//! value below 9 ([`crate::rules::color_scheme::linked_color_tail`]). From index
-//! 4 on, the runtime scheme index is `2 * index + 1`. gamemd builds two schemes
-//! per `[Colors]` entry and the odd half is the one a player colour selects
-//! ([`crate::rules::color_scheme::scheme_for_priority`]), so the entry is the
-//! index itself: a spawner that sends 6 gets the seventh `[Colors]` entry
-//! (`Orange` in stock rulesmd.ini). Indices 0..=3 read table entries 1, 3, 5 and
-//! 7 instead (schemes 11, 29, 25 and 15), so they resolve to entries 5, 14, 12
-//! and 7.
-//!
-//! Because the hook replaces the whole conversion, this mode also changes the
-//! non-spawner callers that pass a fixed priority (trigger message colours,
-//! production and rally tints): Phobos documents the feature as spawner-only
-//! and warns that the stock launcher's own priorities then draw other colours.
-//! The hook owns every index, so this mode lists no extra lobby colours.
-//!
 //! ## Dependency rules
-//! - Part of rules/ — depends on rules/color_scheme, rules/house_colors and
-//!   rules/ini_parser only.
+//! - The rules projection binds UIMD names against the resolved palette.
 
+use std::hash::Hash;
 use std::sync::LazyLock;
 
 use crate::rules::color_scheme::{
     ColorSchemeEntry, read_scheme_hsv, scheme_entry_by_name, scheme_entry_for_priority,
 };
-use crate::rules::ini_parser::IniFile;
+use crate::rules::ini_parser::{IniFile, IniSection};
+use crate::rules::ruleset::RuleSet;
 
 /// YR's lobby colours: priorities 0..=7 of the SessionClass table.
 pub const RETAIL_COLOR_COUNT: usize = 8;
@@ -78,6 +42,14 @@ pub const FIRST_EXTRA_PRIORITY: u8 = OBSERVER_PRIORITY + 1;
 /// Most extra colours a lobby lists: with YR's eight, one for each of thirty
 /// players.
 pub const MAX_EXTRA_COLORS: usize = 22;
+
+const MAX_PLAYERS: usize = RETAIL_COLOR_COUNT + MAX_EXTRA_COLORS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PlayerColor {
+    entry: u8,
+    swatch: [u8; 3],
+}
 
 const LIST_SECTION: &str = "SkirmishColors";
 /// The buffer the `[Colors]` reader takes its values into (`0x00474C70`); a
@@ -119,9 +91,7 @@ fn built_in_scheme(name: &str) -> Option<ColorSchemeEntry> {
 /// lobby lists.
 ///
 /// `Default` is YR's own: the eight-priority table and no extra colours.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct SkirmishColorMode {
     unlimited: bool,
     /// MO's `[MPColors]` ids address its `[Colors]` entries directly, except
@@ -134,6 +104,34 @@ pub struct SkirmishColorMode {
     extra_entries: [u8; MAX_EXTRA_COLORS],
     #[serde(default)]
     extra_count: u8,
+    /// Presentation only. The seats, random draws and saved priorities stay
+    /// identical with or without the local UI file.
+    #[serde(skip)]
+    player_colors: Option<[PlayerColor; MAX_PLAYERS]>,
+}
+
+// Keep the rules fingerprint about the selectable priorities. Repainting
+// those priorities must not invalidate saves or change the simulation.
+impl Hash for SkirmishColorMode {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.extra_entries.hash(state);
+        self.extra_count.hash(state);
+    }
+}
+
+impl RuleSet {
+    pub(crate) fn apply_player_colors(&mut self, colors: &IniSection) {
+        if let Some(slots) = self
+            .skirmish_color_mode
+            .resolve_slots(colors, &self.color_schemes)
+        {
+            self.skirmish_color_mode.player_colors = Some(slots);
+            self.enemy_team_palette = crate::rules::team_colors::EnemyTeamPalette::from_rules(
+                self.skirmish_color_mode,
+                &self.color_schemes,
+            );
+        }
+    }
 }
 
 impl SkirmishColorMode {
@@ -144,6 +142,7 @@ impl SkirmishColorMode {
         mo_color_order: false,
         extra_entries: [0; MAX_EXTRA_COLORS],
         extra_count: 0,
+        player_colors: None,
     };
 
     /// Phobos `SkirmishUnlimitedColors=true`.
@@ -197,6 +196,77 @@ impl SkirmishColorMode {
         Some(usize::from(*entry))
     }
 
+    /// UIMD numbers players from one. VERA reserves priority eight for
+    /// observers, so the ninth player has priority nine. Keep a malformed
+    /// table from shifting later slots or offering the same scheme twice.
+    fn resolve_slots(
+        &self,
+        colors: &IniSection,
+        schemes: &[ColorSchemeEntry],
+    ) -> Option<[PlayerColor; MAX_PLAYERS]> {
+        let mut slots = [PlayerColor::default(); MAX_PLAYERS];
+        let count = colors
+            .read_int("Count", MAX_PLAYERS as i32)
+            .clamp(0, MAX_PLAYERS as i32) as usize;
+        let limit = self.lobby_color_count();
+        let mut used = 0;
+        for slot in 1..=count.min(limit) {
+            let Some(name) = colors.read_name(&format!("Slot{slot}.ColorScheme"), NAME_CAPACITY)
+            else {
+                break;
+            };
+            let index = scheme_entry_by_name(schemes, name)?;
+            let entry = u8::try_from(index).ok()?;
+            if entry >= crate::rules::house_colors::RELATION_SELF.0
+                || slots[..used].iter().any(|s| s.entry == entry)
+            {
+                return None;
+            }
+            let swatch = colors
+                .read_int_fields_complete::<3>(&format!("Slot{slot}.DisplayColor"), NAME_CAPACITY)
+                .filter(|rgb| rgb.iter().all(|v| (0..=255).contains(v)))
+                .map(|rgb| rgb.map(|v| v as u8))
+                .unwrap_or_else(|| crate::rules::color_scheme::hsv_to_rgb(schemes[index].hsv));
+            slots[used] = PlayerColor { entry, swatch };
+            used += 1;
+        }
+        if used < RETAIL_COLOR_COUNT {
+            return None;
+        }
+        // Retain the rest of the lobby choices, skipping schemes the UI
+        // already lists. Fall back to displaced base colours if necessary.
+        let base = (0..RETAIL_COLOR_COUNT as i32).map(|p| scheme_entry_for_priority(p) as u8);
+        for entry in self.extras().iter().copied().chain(base) {
+            if used == limit {
+                break;
+            }
+            if !slots[..used].iter().any(|s| s.entry == entry) {
+                slots[used] = PlayerColor {
+                    entry,
+                    swatch: crate::rules::color_scheme::hsv_to_rgb(
+                        schemes.get(usize::from(entry))?.hsv,
+                    ),
+                };
+                used += 1;
+            }
+        }
+        (used == limit).then_some(slots)
+    }
+
+    fn player_color(&self, priority: i32) -> Option<PlayerColor> {
+        let slots = self.player_colors.as_ref()?;
+        let index = match priority {
+            0..=7 => priority,
+            9..=30 => priority - 1,
+            _ => return None,
+        } as usize;
+        (index < self.lobby_color_count()).then(|| slots[index])
+    }
+
+    pub fn display_color(&self, priority: i32) -> Option<[u8; 3]> {
+        self.player_color(priority).map(|slot| slot.swatch)
+    }
+
     /// The colour priorities a lobby lists, in order: YR's eight, then the
     /// extra colours. Priority 8 is the observer's and never listed.
     pub fn lobby_priorities(self) -> impl Iterator<Item = u8> + Clone {
@@ -225,16 +295,12 @@ impl SkirmishColorMode {
             .unwrap_or(0)
     }
 
-    /// Native `Game_GetLinkedColor` (`0x0069A310`) as the active build leaves
-    /// it: the priority table, VERA's extra lobby colours, or Phobos'
-    /// `2 * index + 1` run through the native tail (see the module doc).
+    /// Native `Game_GetLinkedColor` (`0x0069A310`) extended with VERA's extra
+    /// lobby colours (see the module doc).
     ///
-    /// All return a scheme index, not an entry: callers divide by two
+    /// Returns a scheme index, not an entry: callers divide by two
     /// ([`Self::entry_for_priority`]). An extra colour answers the odd half of
-    /// its entry's pair, the half a player colour selects. A negative priority
-    /// is the lobby's random/observer marker; the patched function returns a
-    /// negative index for it, which addresses no `[Colors]` entry, so VERA
-    /// clamps it to the first entry.
+    /// its entry's pair, the half a player colour selects.
     pub fn scheme_index_for_priority(self, priority: i32) -> usize {
         if self.mo_color_order {
             Self::mo_entry(priority) * 2 + 1
@@ -247,10 +313,7 @@ impl SkirmishColorMode {
         }
     }
 
-    /// `[Colors]` entry a player colour priority selects under this mode.
-    ///
-    /// The vanilla answer stays owned by
-    /// [`crate::rules::color_scheme::scheme_entry_for_priority`].
+    /// Both halves of a scheme pair refer to the same `[Colors]` entry.
     pub fn entry_for_priority(self, priority: i32) -> usize {
         if self.mo_color_order {
             Self::mo_entry(priority)
@@ -439,6 +502,54 @@ mod tests {
 
     /// The retail `[Colors]` entries YR's eight priorities select.
     const RETAIL_EIGHT: [usize; 8] = [1, 5, 10, 14, 6, 12, 8, 7];
+
+    #[test]
+    fn ui_player_slots_pair_the_display_color_with_the_named_scheme() {
+        let mut text = String::from("[Colors]\n");
+        for index in 0..15 {
+            text.push_str(&format!("Shade{index}={index},200,200\n"));
+        }
+        let ini = IniFile::from_str(&text);
+        let mut schemes = crate::rules::color_scheme::parse_color_schemes(&ini);
+        let mut mode = SkirmishColorMode::from_ini(&ini, &mut schemes);
+        let original = mode;
+        let mut ui = String::from("[Colors]\nCount=10\nSlot3.DisplayColor=15,205,17\n");
+        for slot in 1..=9 {
+            ui.push_str(&format!("Slot{slot}.ColorScheme=shade{}\n", 15 - slot));
+        }
+        let read = |text: &str| {
+            let ui = IniFile::from_str(text);
+            original.resolve_slots(ui.section("Colors").unwrap(), &schemes)
+        };
+        mode.player_colors = read(&ui);
+        assert_eq!(original.display_color(0), None);
+        assert_eq!(
+            mode.display_color(0),
+            Some(crate::rules::color_scheme::hsv_to_rgb(schemes[14].hsv))
+        );
+        assert_eq!(mode.display_color(2), Some([15, 205, 17]));
+        assert_eq!(mode.entry_for_priority(2), 12);
+        assert_eq!(mode.scheme_index_for_priority(2), 25);
+        assert_eq!(mode.entry_for_priority(9), 6);
+        assert_eq!(mode.entry_for_priority(8), original.entry_for_priority(8));
+        assert_eq!(mode.display_color(8), None);
+        assert_eq!(mode.display_color(-2), None);
+        assert_eq!(mode.lobby_color_count(), original.lobby_color_count());
+        let entries: std::collections::BTreeSet<_> = mode
+            .lobby_priorities()
+            .map(|p| mode.entry_for_priority(i32::from(p)))
+            .collect();
+        assert_eq!(entries.len(), mode.lobby_color_count());
+        assert!(read(&ui.replace("Count=10", "Count=7")).is_none());
+        assert!(read(&ui.replace("Count=10", "Count=8")).is_some());
+        assert!(read(&ui.replace("shade12", "missing")).is_none());
+        assert!(read(&ui.replace("shade12", "shade14")).is_none());
+        let malformed = read(&ui.replace("15,205,17", "256,3")).unwrap();
+        assert_eq!(
+            malformed[2].swatch,
+            crate::rules::color_scheme::hsv_to_rgb(schemes[12].hsv)
+        );
+    }
 
     #[test]
     fn retail_rules_list_thirty_colours_none_black_white_or_grey() {

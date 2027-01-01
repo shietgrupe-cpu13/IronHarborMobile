@@ -10,7 +10,6 @@
 //! Otherwise every listed object takes the weapon's `AmbientDamage` in list
 //! order, and the target coordinate is returned for the particle system.
 
-use crate::map::entities::EntityCategory;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::rules::weapon_type::WeaponType;
@@ -18,6 +17,8 @@ use crate::sim::combat::{DeathEffects, EntityDamageEvent, ReceiverCallFlags, Tar
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::occupancy::CellObjectMember;
 use crate::sim::projectile::ProjectileCoord;
+use crate::sim::world::cell_objects;
+use crate::sim::world::effective_shared_cell_dummy;
 use crate::sim::world::{FrameEffects, Simulation};
 use crate::util::native_x87::{NativeF32Bits, X87Chop53 as Fpu, X87Ordering, X87Value};
 
@@ -42,18 +43,29 @@ pub(crate) fn line_damage(
 ) -> ProjectileCoord {
     // 0x0070C6A5..0x0070C6B2: the target's GetCoords (vt+0x48).
     let cells = world
+        .map
         .resolved_terrain
         .as_ref()
         .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
-    let Some(target_coord) =
-        crate::sim::movement::ground_pose::target_get_coords(target, world, cells.as_ref())
-    else {
+    let Some(target_coord) = crate::sim::movement::ground_pose::target_get_coords(
+        target,
+        &world.substrate.entities,
+        &world.substrate.voxel_anims,
+        &world.terrain_objects,
+        cells.as_ref(),
+    ) else {
         // FireAt never reaches here with a target that has no coordinate.
         return source;
     };
     let target_coord = ProjectileCoord::new(target_coord.x, target_coord.y, target_coord.z);
     let line = Line::new(source, target_coord);
     let radius = rules.combat_damage.railgun_damage_radius;
+    // Phobos `AmbientDamage_IgnoreTarget.Get([General] default)`: read once,
+    // as the two railgun hooks each resolve the same weapon answer.
+    let ignore_target = weapon.ambient_damage_ignore_target(
+        rules.phobos(),
+        rules.phobos_globals.ambient_damage_ignore_target,
+    );
 
     let mut previous_cell = cell_of(source);
     let mut target_hit = false;
@@ -79,6 +91,7 @@ pub(crate) fn line_damage(
             // 0x0070C81A..0x0070C846: the deck list when the step is at least
             // four levels above a bridged cell, otherwise the ground list.
             let deck = world
+                .map
                 .resolved_terrain
                 .as_ref()
                 .and_then(|terrain| terrain.cell(rx, ry))
@@ -94,27 +107,45 @@ pub(crate) fn line_damage(
             } else {
                 MovementLayer::Ground
             };
-            let members: Vec<CellObjectMember> = world.cell_objects((rx, ry), layer).collect();
+            let members: Vec<CellObjectMember> = cell_objects(
+                &world.substrate.occupancy,
+                &world.terrain_objects,
+                (rx, ry),
+                layer,
+            )
+            .collect();
             for member in members {
                 let id = match member {
                     CellObjectMember::Entity(id) => id,
                     CellObjectMember::Terrain(id) => {
                         // A terrain object can be the target but is not a
                         // Techno (`+0x14 & 1`), so it is never listed here.
-                        target_hit |= target == TargetKind::Entity(id);
+                        // Phobos 0x70C862 tests the target before the class
+                        // flag, so an ignored target sets no `target_hit`.
+                        let is_target = target == TargetKind::Entity(id);
+                        if !(is_target && ignore_target) {
+                            target_hit |= is_target;
+                        }
                         continue;
                     }
                 };
-                let Some(entity) = world.substrate.entities.get(id) else {
+                let Some((entity, core)) = world.substrate.entities.get_with_core(id) else {
                     continue;
                 };
-                if id == firer_id || !entity.reachable_in_cell_list() {
+                if id == firer_id || !core.status().reachable_in_cell_list(core.is_alive()) {
                     continue;
                 }
                 let is_target = target == TargetKind::Entity(id);
+                // Phobos `TechnoClass_Railgun_AmbientDamageIgnoreTarget1`
+                // (0x70C862, 5 bytes replaced): with IgnoreTarget on the target
+                // leaves the loop before target_hit, distance and the struck
+                // push, so it is never damaged by the line.
+                if is_target && ignore_target {
+                    continue;
+                }
                 target_hit |= is_target;
                 // 0x0070C88A..0x0070C9EC: a building's distance is zero.
-                let distance = if entity.category() == EntityCategory::Structure {
+                let distance = if entity.category().is_structure() {
                     LineDistance::Finite(Fpu::load_i32(0))
                 } else {
                     let location =
@@ -131,8 +162,11 @@ pub(crate) fn line_damage(
         // 0x0070CA64..0x0070CB30: below the ground the shot stops here,
         // perhaps collapsing a destroyable cliff, and damages nothing.
         let ground = crate::sim::projectile::projectile_ground_z(
-            world.resolved_terrain.as_ref(),
-            &world.effective_shared_cell_dummy(),
+            world.map.resolved_terrain.as_ref(),
+            &effective_shared_cell_dummy(
+                world.map.resolved_terrain.as_ref(),
+                &world.map.shared_cell_dummy,
+            ),
             point,
         );
         if ground > point.z {
@@ -158,7 +192,10 @@ pub(crate) fn line_damage(
     // 0x0070CA8B..0x0070CBA9: a target the line never met is still struck
     // when it is an Object. RESIDUAL: a terrain-object target appended here
     // is not damaged; it would need its cell to be the firer's own.
-    if !target_hit
+    // Phobos `TechnoClass_Railgun_AmbientDamageIgnoreTarget2` (0x70CA8B)
+    // skips this append while IgnoreTarget is on.
+    if !ignore_target
+        && !target_hit
         && let TargetKind::Entity(id) = target
         && world.substrate.entities.contains(id)
         && !struck.contains(&id)
@@ -167,9 +204,10 @@ pub(crate) fn line_damage(
     }
 
     // 0x0070CBB0..0x0070CBF5: ReceiveDamage on each in list order, the
-    // weapon's AmbientDamage reloaded per call, distance 0, the weapon's
-    // Warhead, the firer as attacker, no House.
-    if let Some(warhead) = weapon.warhead.as_deref() {
+    // weapon's AmbientDamage reloaded per call, distance 0, the warhead
+    // `0x70CBDA` asks for (Phobos `AmbientDamage_Warhead.Get(Warhead)`), the
+    // firer as attacker, no House.
+    if let Some(warhead) = weapon.ambient_damage_warhead(rules) {
         let warhead_ref = world.interner.intern(warhead);
         for id in struck {
             // Ares 3.0 TechnoClass_DealParticleDamage (1005D260, hook
@@ -195,9 +233,7 @@ pub(crate) fn line_damage(
                     arg6: false,
                 },
             );
-            world
-                .commit_direct_damage_receiver(rules, overlay_registry, event, frame_effects)
-                .retain_frame_notifications(death_effects);
+            world.commit_direct_damage_receiver(rules, overlay_registry, event, frame_effects);
         }
     }
 

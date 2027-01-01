@@ -1,56 +1,146 @@
 //! TAction42's direct detonation uses the existing coordinate, animation,
 //! flash and synchronous area-damage owners. It does not construct a Bullet.
 
-use super::{FrameEffects, Simulation};
+use super::DamageNote;
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
+use crate::map::resolved_terrain::SharedCellDummy;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
-use crate::sim::combat::{CombatLightRequest, RAD_NO_ATTACKER, detonation_anim, world_receiver};
+use crate::rules::warhead_type::WarheadType;
+use crate::rules::weapon_type::WeaponType;
+use crate::sim::anim_class::EffectAnims;
+use crate::sim::combat::world_receiver::apply_area_damage;
+use crate::sim::combat::{CombatLightRequest, RAD_NO_ATTACKER, detonation_anim};
+use crate::sim::dirty_cells::DirtyCells;
+use crate::sim::houses::Houses;
+use crate::sim::intern::InternedId;
+use crate::sim::intern::StringInterner;
+use crate::sim::native_identity::NativeUniqueIdCursor;
+use crate::sim::ore_growth::OreGrowthConfig;
+use crate::sim::ore_growth::OreGrowthState;
+use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::projectile::ProjectileCoord;
+use crate::sim::projectile::ProjectileDetonation;
+use crate::sim::projectile::ProjectileDetonationReason;
+use crate::sim::projectile::ProjectilePayload;
+use crate::sim::projectile::ProjectileStore;
+use crate::sim::projectile::ProjectileTarget;
+use crate::sim::projectile::SpecialDetonationAction;
+use crate::sim::projectile::SpecialDetonationFlags;
+use crate::sim::projectile::SpecialDetonationTarget;
+use crate::sim::projectile::projectile_special_detonation_action;
+use crate::sim::rng::SimRng;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::smudge_grid::SmudgeGrid;
+use crate::sim::superweapon::lightning_storm::LightningStorm;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::world::AlphaShapes;
+use crate::sim::world::FrameChannel;
+use crate::sim::world::ObjectSubstrate;
+use crate::sim::world::SimSoundEvent;
+use crate::sim::world::gated::LifecycleTestEvents;
+use crate::sim::world::trigger_camera::trigger_cell_coord;
 
-impl Simulation {
-    /// Original DoExplosionAt6E2390..6E251B, reached by Execute42 at6DECDD.
-    /// `weapon_index` is an ordinal in the live WeaponType array88756C;
-    /// neither the incoming Trigger House nor an attacker's modifiers apply.
-    /// The array's order, Damage and Warhead are native goldens
-    /// (tools/spatial_oracle/trigger_do_explosion.{json,meta.json}); the
-    /// body's call order and arguments rest on instruction reading.
-    ///
-    /// The result carries the shared area owner's bridge-change receipt to
-    /// the dispatcher. Unavailable safe Rust inputs return None; original
-    /// unchecked array/null accesses are outside the comparison coverage.
-    pub(crate) fn trigger_explosion_at_waypoint(
-        &mut self,
-        rules: &RuleSet,
-        weapon_index: i32,
-        waypoint: i32,
-        overlays: Option<&OverlayTypeRegistry>,
-        frame_effects: &mut FrameEffects<'_>,
-    ) -> Option<bool> {
-        // 6E23A8..6E2426: signed centre, ground, then separate raw bridge
-        // flag queries. Share their existing owner, including Dummy writes.
-        let [x, y, z] = self.trigger_waypoint_coord(waypoint)?;
-        let coordinate = ProjectileCoord::new(x, y, z);
-        let weapon = rules.weapon_by_array_index(weapon_index)?;
-        let damage = weapon.damage;
-        // A null Warhead makes SelectAnim (48A4FF), Flash (48A652) and
-        // AreaDamage (4892D7) each return early; 6E2513 still succeeds.
-        let Some(warhead) = rules.weapon_warhead(weapon) else {
-            return Some(false);
-        };
+/// Original DoExplosionAt6E2390..6E251B, reached by Execute42 at6DECDD.
+/// `weapon_index` is an ordinal in the live WeaponType array88756C;
+/// neither the incoming Trigger House nor an attacker's modifiers apply.
+/// The array's order, Damage and Warhead are native goldens
+/// (tools/spatial_oracle/trigger_do_explosion.{json,meta.json}); the
+/// body's call order and arguments rest on instruction reading.
+///
+/// The area damage is a note the dispatcher commits on return; its commit
+/// asks navigation for any bridge change itself. Unavailable safe Rust
+/// inputs return None; original unchecked array/null accesses are outside
+/// the comparison coverage.
+pub(crate) fn trigger_explosion_at_waypoint(
+    object_placement_scope_depth: u32,
+    substrate: &mut ObjectSubstrate,
+    interner: &mut StringInterner,
+    terrain_objects: &mut TerrainObjectStore,
+    ore_growth_config: &OreGrowthConfig,
+    ore_growth_state: &mut OreGrowthState,
+    session: &ScenarioSession,
+    rng: &mut SimRng,
+    main_rng: &mut SimRng,
+    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<SimSoundEvent>,
+    combat_light_requests: &mut FrameChannel<CombatLightRequest>,
+    projectiles: &mut ProjectileStore,
+    houses: &mut Houses,
+    effect_anims: &EffectAnims,
+    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+    shared_cell_dummy: &SharedCellDummy,
+    overlay_grid: &mut Option<OverlayGrid>,
+    smudge_grid_slot: &mut Option<SmudgeGrid>,
+    dirty_cells: &mut DirtyCells,
+    lightning_storm: &LightningStorm,
+    alpha_shapes: &mut AlphaShapes,
+    rules: &RuleSet,
+    weapon_index: i32,
+    waypoint: i32,
+) -> Option<()> {
+    let cell = session.waypoint_cell(waypoint)?;
+    let weapon = rules.weapon_by_array_index(weapon_index)?;
+    // 6E23A8..6E2426: signed centre, ground, then separate raw bridge
+    // flag queries. Share their existing owner, including Dummy writes.
+    let [x, y, z] = trigger_cell_coord(resolved_terrain.as_ref(), cell)?;
+    let coordinate = ProjectileCoord::new(x, y, z);
+    let damage = weapon.damage;
+    // A null Warhead makes SelectAnim (48A4FF), Flash (48A652) and
+    // AreaDamage (4892D7) each return early; 6E2513 still succeeds.
+    let Some(warhead) = rules.weapon_warhead(weapon) else {
+        return Some(());
+    };
 
-        // 6E244F..6E24B8: raw cell land feeds SelectAnim48A4F0. Construct
-        // immediately (2600h/-15), so Anim.Start precedes the outer damage.
-        let land = detonation_anim::land_at(self, coordinate);
-        if let Some(effect) = detonation_anim::effect(
-            self, rules, warhead, damage, land, coordinate, coordinate, false,
-        ) {
-            super::damage_consequences::admit_explosion_effect(self, rules, effect);
-        }
+    // 6E244F..6E24B8: raw cell land feeds SelectAnim48A4F0. Construct
+    // immediately (2600h/-15), so Anim.Start precedes the outer damage.
+    let land = detonation_anim::land_at(resolved_terrain.as_ref(), shared_cell_dummy, coordinate);
+    if let Some(effect) = detonation_anim::explosion_effect(
+        &mut *interner,
+        &mut *rng,
+        resolved_terrain.as_ref(),
+        shared_cell_dummy,
+        lightning_storm,
+        rules,
+        warhead,
+        damage,
+        land,
+        coordinate,
+        coordinate,
+        false,
+    ) {
+        super::damage_consequences::admit_explosion_effect(
+            object_placement_scope_depth,
+            &mut *substrate,
+            &mut *interner,
+            &mut *terrain_objects,
+            ore_growth_config,
+            &mut *ore_growth_state,
+            session,
+            &mut *rng,
+            &mut *native_unique_ids_slot,
+            &mut *lifecycle_test_events,
+            &mut *sounds,
+            &mut *projectiles,
+            &mut *houses,
+            effect_anims,
+            &mut *resolved_terrain,
+            shared_cell_dummy,
+            &mut *overlay_grid,
+            &mut *smudge_grid_slot,
+            &mut *dirty_cells,
+            &mut *alpha_shapes,
+            rules,
+            effect,
+        );
+    }
 
-        // 6E24BD..6E250B: Flash48A620, then AreaDamage489280. Rules remain
-        // immutable during a VERA action; both consume the same selected WH.
-        let warhead_ref = self.interner.intern(&warhead.id);
-        self.combat_light_requests.emit(CombatLightRequest::Impact {
+    // 6E24BD..6E250B: Flash48A620, then AreaDamage489280. Rules remain
+    // immutable during a VERA action; both consume the same selected WH.
+    let warhead_ref = interner.intern(&warhead.id);
+    if CombatLightRequest::phobos_flash_chance_passes(rules.phobos(), Some(warhead), main_rng) {
+        combat_light_requests.emit(CombatLightRequest::Impact {
             target_id: None,
             damage,
             warhead_ref,
@@ -58,19 +148,169 @@ impl Simulation {
             force_create: false,
             flags: 0,
         });
-        Some(
-            world_receiver::apply_area_damage(
-                self,
-                rules,
-                overlays,
-                coordinate,
-                damage,
-                warhead,
-                true,
-                (RAD_NO_ATTACKER, None, warhead_ref),
-                frame_effects,
-            )
-            .bridge_state_changed,
-        )
+    }
+    substrate.call_follow_ups.damage(DamageNote::Area {
+        impact: coordinate,
+        damage,
+        kind: crate::sim::combat::world_receiver::AreaDamageKind::Direct {
+            affects_tiberium: true,
+        },
+        origin: (RAD_NO_ATTACKER, None, warhead_ref),
+    });
+    Some(())
+}
+
+/// One in-place weapon/warhead detonation request. `weapon == None` uses the
+/// default bullet and `warhead` with `damage` or zero; `warhead == None` uses
+/// the weapon's own warhead. `impact == None` uses the centre of `cell`.
+#[derive(Clone, Copy, Default)]
+pub struct InPlaceDetonation<'a> {
+    pub weapon: Option<&'a WeaponType>,
+    pub warhead: Option<&'a WarheadType>,
+    pub cell: (i16, i16),
+    pub target: Option<u64>,
+    pub source: Option<u64>,
+    pub firing_house: Option<InternedId>,
+    pub damage: Option<i32>,
+    pub impact: Option<ProjectileCoord>,
+}
+
+impl super::Simulation {
+    /// A Wasm module's `DetonateWeapon`: a bullet of `weapon` that is created
+    /// at `impact` (or the centre of `cell`, on a bridge's deck) and explodes
+    /// there at once, as Phobos `WeaponTypeExt::DetonateAt` does. Unlike the
+    /// trigger action above it goes through the Bullet receiver chain, so the
+    /// weapon's radiation, its projectile's shrapnel and its warhead's
+    /// effects apply too; a warhead whose arm claims the impact (mind
+    /// control, Temporal and so on) deals no area damage, as when fired.
+    /// The bullet's target is `target`, an object standing in the cell, or
+    /// the cell. `source` and its house get the credit; an explicit
+    /// `firing_house` credits that house instead. A bridge it breaks
+    /// publishes its own navigation change through the shared bridge driver.
+    /// `false` when the cell has no coordinate.
+    ///
+    /// A `Parasite=` warhead has no source here: its arm takes the owner to
+    /// be in limbo on its way to the victim (LimboLaunch) and puts it back
+    /// on the map or removes it, which would lose a source that never left.
+    ///
+    /// RESIDUAL: an `Airburst=` projectile does not split here; its children
+    /// need the live bullet, which no shot detonated in place has in VERA.
+    pub fn detonate_weapon_at_cell(
+        &mut self,
+        rules: &RuleSet,
+        overlay_registry: Option<&OverlayTypeRegistry>,
+        request: InPlaceDetonation<'_>,
+        frame_effects: &mut super::FrameEffects<'_>,
+    ) -> bool {
+        let impact = match request.impact {
+            Some(impact) => impact,
+            None => {
+                let Some([x, y, z]) =
+                    trigger_cell_coord(self.map.resolved_terrain.as_ref(), request.cell)
+                else {
+                    return false;
+                };
+                ProjectileCoord::new(x, y, z)
+            }
+        };
+        let warhead = match request.warhead {
+            Some(warhead) => warhead,
+            None => {
+                let Some(weapon) = request.weapon else {
+                    return true;
+                };
+                let Some(warhead) = rules.weapon_warhead(weapon) else {
+                    return true;
+                };
+                warhead
+            }
+        };
+        let source_house = request.firing_house.or_else(|| {
+            request
+                .source
+                .and_then(|id| self.substrate.entities.get(id).map(|e| e.owner()))
+        });
+        let parasite = projectile_special_detonation_action(
+            SpecialDetonationFlags::of(warhead),
+            SpecialDetonationTarget::default(),
+        ) == SpecialDetonationAction::Parasite;
+        let source_id = request
+            .source
+            .filter(|_| !parasite)
+            .unwrap_or(RAD_NO_ATTACKER);
+        let damage = request
+            .damage
+            .unwrap_or_else(|| request.weapon.map_or(0, |weapon| weapon.damage));
+        let projectile = request
+            .weapon
+            .and_then(|weapon| weapon.projectile.as_deref())
+            .map(|name| self.interner.intern(name));
+        let bright = request
+            .weapon
+            .map_or(warhead.bright, |weapon| weapon.bright);
+        let mut payload = ProjectilePayload::new(
+            damage,
+            self.interner.intern(&warhead.id),
+            projectile,
+            bright,
+        );
+        if let Some(weapon) = request.weapon {
+            payload = payload.with_installed_weapon(Some(self.interner.intern(&weapon.id)));
+        }
+        payload = payload.with_source_house(source_house);
+        let detonation = ProjectileDetonation {
+            // No bullet flies: like the other shots exploded in place, it
+            // stands at its target, or nowhere for a cell.
+            projectile_id: request.target.unwrap_or(0),
+            source_id,
+            target: request.target.map_or_else(
+                || {
+                    ProjectileTarget::looked_up_cell(
+                        self.map.resolved_terrain.as_ref(),
+                        request.cell.0 as u16,
+                        request.cell.1 as u16,
+                    )
+                },
+                ProjectileTarget::Entity,
+            ),
+            impact,
+            payload,
+            reason: ProjectileDetonationReason::ModuleWeapon,
+        };
+        self.commit_projectile_detonations(rules, overlay_registry, &[detonation], frame_effects);
+        self.apply_call_follow_ups(rules, frame_effects);
+        true
+    }
+
+    /// A Wasm module's `DetonateWarhead`: `damage` of `warhead` around
+    /// `impact` as [`apply_area_damage`] deals it outside a damage
+    /// transaction, crediting `source` and its house.
+    pub fn detonate_warhead_at(
+        &mut self,
+        rules: &RuleSet,
+        overlay_registry: Option<&OverlayTypeRegistry>,
+        impact: ProjectileCoord,
+        damage: i32,
+        warhead: &WarheadType,
+        source: Option<u64>,
+        frame_effects: &mut super::FrameEffects<'_>,
+    ) {
+        let source_house = source.and_then(|id| self.substrate.entities.get(id).map(|e| e.owner()));
+        let warhead_ref = self.interner.intern(&warhead.id);
+        let _ = apply_area_damage(
+            self,
+            rules,
+            overlay_registry,
+            impact,
+            damage,
+            warhead,
+            true,
+            (source.unwrap_or(RAD_NO_ATTACKER), source_house, warhead_ref),
+            frame_effects,
+        );
     }
 }
+
+#[cfg(all(test, tests_sim_world_t_z))]
+#[path = "trigger_explosion_tests.rs"]
+mod tests;

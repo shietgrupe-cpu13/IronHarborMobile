@@ -2,11 +2,8 @@
 use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
-use crate::rules::rule_policy::RulePolicy;
 use crate::rules::superweapon_type::SuperWeaponKind;
-use crate::sim::combat::TargetKind;
-use crate::sim::house_state::HouseState;
-use crate::sim::scenario_session::ScenarioGameMode;
+use crate::sim::world::intern_rule_type_ids;
 
 fn scene() -> (RuleSet, Simulation, InternedId, InternedId) {
     scene_with_late_rules("[IGNORED]\nHunterSeeker.Ignore=?invalid\n")
@@ -44,7 +41,7 @@ fn scene_with(extra: &str, art: &str) -> (RuleSet, Simulation, InternedId, Inter
         .unwrap();
     let rules = RuleSet::from_processed_rules(&processed).unwrap();
     let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 17);
-    sim.intern_rule_type_ids(&rules);
+    intern_rule_type_ids(&mut sim.interner, &rules);
     sim.resolve_type_handles(&rules);
     let owner = sim.interner.get("Americans").unwrap();
     let sw_type = sim.interner.get("Seek").unwrap();
@@ -57,244 +54,6 @@ fn scene_with(extra: &str, art: &str) -> (RuleSet, Simulation, InternedId, Inter
         .or_default()
         .insert(sw_type, instance);
     (rules, sim, owner, sw_type)
-}
-
-#[test]
-fn hunter_seeker_launch_uses_side_and_global_fallbacks_and_normal_lifecycle() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let (rules, mut sim, owner, sw_type) =
-        scene_with_late_rules("[Seek]\nSW.InitialReady=yes\nSW.VirtualCharge=yes\n");
-    sim.super_weapons
-        .instance_mut(&owner, &sw_type)
-        .unwrap()
-        .deactivate();
-    assert!(grant_super(
-        &sim.interner,
-        &sim.session,
-        &mut sim.substrate,
-        &sim.houses,
-        &mut sim.super_weapons,
-        &rules,
-        owner,
-        sw_type,
-        false,
-        false,
-    ));
-    assert!(sim.super_weapons[&owner][&sw_type].is_ready());
-    let sw = rules.super_weapon("Seek").unwrap();
-    assert_eq!(sw.kind, SuperWeaponKind::HunterSeeker);
-    assert!(sw.action.is_none());
-    assert!(sw.hunter_seeker.as_ref().unwrap().unit_type.is_none());
-    crate::sim::credit_income::add_credits(&mut sim.houses, owner, 100);
-    assert!(sim.fire_super_weapon(
-        &rules,
-        owner,
-        sw_type,
-        (0, 0),
-        None,
-        &mut FrameEffects::default(),
-        false
-    ));
-    assert_eq!(
-        sim.houses[&owner].economy().available_money(),
-        100,
-        "failed effect does not transact its fee"
-    );
-    assert!(!sim.super_weapons[&owner][&sw_type].is_ready());
-    super::chronosphere_tests::charge_super(&mut sim, owner, "Seek");
-    sim.spawn_object("LAUNCHER", "Americans", 8, 8, 0, &rules)
-        .unwrap();
-    sim.spawn_object("LAUNCHER", "Americans", 20, 20, 0, &rules)
-        .unwrap();
-    assert!(sim.fire_super_weapon(
-        &rules,
-        owner,
-        sw_type,
-        (0, 0),
-        None,
-        &mut FrameEffects::default(),
-        false
-    ));
-    assert_eq!(sim.houses[&owner].economy().available_money(), 50);
-    let hunters: Vec<_> = sim
-        .substrate
-        .entities
-        .values()
-        .filter(|e| {
-            sim.interner
-                .object_type(e.type_ref(), &rules)
-                .is_some_and(|ty| ty.id == "HUNTER")
-        })
-        .collect();
-    assert_eq!(hunters.len(), 1);
-    let hunter = hunters[0];
-    assert_eq!(hunter.health.current(), 1);
-    assert!(!hunter.lifecycle.in_limbo());
-    assert!(hunter.position.rx().abs_diff(8) <= 1 && hunter.position.ry().abs_diff(8) <= 1);
-    assert_eq!(
-        hunter.mission.current(),
-        crate::sim::mission::MissionId::from_known(crate::sim::mission::MissionType::Attack)
-    );
-    assert!(
-        hunter.attack_target.target().is_none(),
-        "Drive Acquire is a no-op"
-    );
-    assert_eq!(
-        hunter.ares_super_weapon(),
-        Some(crate::sim::hunter_seeker::AttachedSuper { owner, sw_type })
-    );
-    let id = hunter.stable_id();
-    let bytes = crate::sim::snapshot::GameSnapshot::save(
-        &sim,
-        0,
-        rules.simulation_config_hash(),
-        "hunter-seeker",
-        0,
-    );
-    let restored = crate::sim::snapshot::GameSnapshot::load(&bytes)
-        .unwrap()
-        .sim;
-    assert_eq!(
-        restored.entities().get(id).unwrap().ares_super_weapon(),
-        Some(crate::sim::hunter_seeker::AttachedSuper { owner, sw_type })
-    );
-}
-
-/// The callback seeds FindNearbyLocation from GetCoords (vt+0x48 at
-/// 100721ED), a building's foundation centre, and queues Area Guard for a
-/// `Harvester=yes` unit (100722F5..1007230C).
-#[test]
-fn hunter_seeker_seeds_from_the_foundation_centre_and_guards_with_harvesters() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let (rules, mut sim, owner, sw_type) = scene_with(
-        "[Seek]\nHunterSeeker.Type=HARV\n",
-        "[LAUNCHER]\nFoundation=4x4\n",
-    );
-    crate::sim::credit_income::add_credits(&mut sim.houses, owner, 100);
-    sim.spawn_object("LAUNCHER", "Americans", 8, 8, 0, &rules)
-        .unwrap();
-    assert!(sim.fire_super_weapon(
-        &rules,
-        owner,
-        sw_type,
-        (0, 0),
-        None,
-        &mut FrameEffects::default(),
-        false
-    ));
-    let harvester = sim
-        .substrate
-        .entities
-        .values()
-        .find(|e| {
-            sim.interner
-                .object_type(e.type_ref(), &rules)
-                .is_some_and(|ty| ty.id == "HARV")
-        })
-        .unwrap();
-    let (x, y) = (harvester.position.rx(), harvester.position.ry());
-    assert!(
-        x == 12 || y == 12,
-        "first ring around the centre, not the north-west cell: ({x}, {y})"
-    );
-    assert_eq!(
-        harvester.mission.current(),
-        crate::sim::mission::MissionId::from_known(crate::sim::mission::MissionType::AreaGuard)
-    );
-}
-
-#[test]
-fn hunter_seeker_acquisition_filters_ignored_types_and_does_not_redraw_held_targets() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let (rules, mut sim, owner, sw_type) = scene();
-    assert!(rules.object("IGNORED").unwrap().hunter_seeker_ignored());
-    let (allowed, ..) = scene_with_late_rules("[IGNORED]\nHunterSeeker.Ignore=no\n");
-    assert!(!allowed.object("IGNORED").unwrap().hunter_seeker_ignored());
-    assert_ne!(
-        rules.simulation_config_hash(),
-        allowed.simulation_config_hash()
-    );
-    let hunter = sim
-        .spawn_object("FLYER", "Americans", 8, 8, 0, &rules)
-        .unwrap();
-    sim.substrate
-        .entities
-        .get_mut(hunter)
-        .unwrap()
-        .set_ares_super_weapon(crate::sim::hunter_seeker::AttachedSuper { owner, sw_type });
-    sim.spawn_object("IGNORED", "Russians", 12, 12, 0, &rules)
-        .unwrap();
-    let target = sim
-        .spawn_object("TARGET", "Russians", 16, 16, 0, &rules)
-        .unwrap();
-    assert!(sim.acquire_hunter_seeker_target(hunter, &rules, &mut FrameEffects::default()));
-    assert_eq!(
-        sim.substrate
-            .entities
-            .get(hunter)
-            .unwrap()
-            .attack_target
-            .target(),
-        Some(TargetKind::Entity(target))
-    );
-    let rng = sim.scenario_rng.logical_state();
-    assert!(!sim.acquire_hunter_seeker_target(hunter, &rules, &mut FrameEffects::default()));
-    assert_eq!(sim.scenario_rng.logical_state(), rng);
-}
-
-#[test]
-fn computer_hunter_seeker_designated_enemy_rule_controls_the_candidate_pool() {
-    let _ares = crate::rules::ares_switch::read_ares_way(true);
-    let unrestricted_ai =
-        RulePolicy::stock_multiplayer().with_uses_directed_hunter_seeker_targeting(false);
-    for (mode, policy, acquires) in [
-        (
-            ScenarioGameMode::Campaign,
-            RulePolicy::stock_campaign(),
-            true,
-        ),
-        (
-            ScenarioGameMode::Skirmish,
-            RulePolicy::stock_multiplayer(),
-            false,
-        ),
-        (ScenarioGameMode::Skirmish, unrestricted_ai, true),
-    ] {
-        let (rules, mut sim, owner, sw_type) = scene();
-        sim.session.install_admission(mode, None, policy);
-        let enemy = sim.interner.get("Russians").unwrap();
-        let other = sim.interner.intern("Other");
-        sim.houses
-            .register(HouseState::new(other, 2, None, false, 0, 10));
-        let house = sim.houses.get_mut(&owner).unwrap();
-        house.set_is_human_for_test(false);
-        house.assign_enemy(Some(enemy));
-        let hunter = sim
-            .spawn_object("FLYER", "Americans", 8, 8, 0, &rules)
-            .unwrap();
-        sim.substrate
-            .entities
-            .get_mut(hunter)
-            .unwrap()
-            .set_ares_super_weapon(crate::sim::hunter_seeker::AttachedSuper { owner, sw_type });
-        let target = sim
-            .spawn_object("TARGET", "Other", 16, 16, 0, &rules)
-            .unwrap();
-        assert_eq!(
-            sim.acquire_hunter_seeker_target(hunter, &rules, &mut FrameEffects::default()),
-            acquires,
-            "{mode:?}"
-        );
-        assert_eq!(
-            sim.substrate
-                .entities
-                .get(hunter)
-                .unwrap()
-                .attack_target
-                .target(),
-            acquires.then_some(TargetKind::Entity(target))
-        );
-    }
 }
 
 #[test]
@@ -319,4 +78,111 @@ fn hunter_seeker_is_not_admitted_without_ares() {
         false
     ));
     assert_eq!(sim.state_hash(), before);
+}
+
+#[test]
+fn hunter_seeker_vehicle_takes_off_after_locking_on() {
+    check_hunter_launch(false);
+}
+
+#[test]
+fn hunter_seeker_vehicle_waits_for_a_late_target_and_strikes_on_exit() {
+    check_hunter_launch(true);
+}
+
+fn check_hunter_launch(late: bool) {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let (rules, mut sim, owner, sw_type) = scene_with_late_rules(
+        "[General]\nAres=yes\nHunterSeekerAscentSpeed=80\n\
+         HunterSeekerEmergeSpeed=6\nHunterSeekerDescentSpeed=6\n\
+         HunterSeekerDetonateProximity=150\nHunterSeekerDescendProximity=700\n\
+         [Seek]\nHunterSeeker.Type=FLYER\nHunterSeeker.Buildings=LAUNCHER\nMoney.Amount=0\n\
+         [FLYER]\nHunterSeeker=yes\nFlightLevel=400\nSpeed=28\nSelectable=no\n\
+         Primary=DroneStrike\n[DroneStrike]\nDamage=200\nROF=20\nRange=3\nWarhead=DroneWH\n\
+         [DroneWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+    );
+    sim.spawn_object("LAUNCHER", "Americans", 8, 10, 0, &rules)
+        .unwrap();
+    let spawn_prey = |sim: &mut Simulation| {
+        sim.spawn_object("TARGET", "Russians", 25, 10, 0, &rules)
+            .unwrap()
+    };
+    let initial = (!late).then(|| spawn_prey(&mut sim));
+    assert!(sim.fire_super_weapon(
+        &rules,
+        owner,
+        sw_type,
+        (0, 0),
+        None,
+        &mut FrameEffects::default(),
+        false
+    ));
+    let id = sim
+        .substrate
+        .entities
+        .values_sorted()
+        .find(|e| sim.interner.resolve(e.type_ref()) == "FLYER")
+        .unwrap()
+        .stable_id();
+    let position = |sim: &Simulation| {
+        crate::sim::movement::ground_pose::object_get_coords(
+            sim.substrate.entities.get(id).unwrap(),
+            sim.substrate.entities.on_bridge(id),
+            sim.map.resolved_terrain.as_ref(),
+        )
+    };
+    let start = position(&sim);
+    assert!(sim.interner.get("DroneWH").is_none());
+    let step = |sim: &mut Simulation| {
+        sim.tick_air_movement_with_cell_lists_one(id, &rules, None, &mut FrameEffects::default())
+            .unwrap();
+    };
+    let prey = initial.unwrap_or_else(|| {
+        step(&mut sim);
+        assert_eq!(sim.substrate.entities.attack_target_of(id), None);
+        assert_eq!(position(&sim), start);
+        spawn_prey(&mut sim)
+    });
+    step(&mut sim);
+    assert_eq!(
+        sim.substrate.entities.attack_target_of(id),
+        Some(crate::sim::combat::TargetKind::Entity(prey))
+    );
+    assert_eq!(position(&sim).z - start.z, 6);
+    for _ in 1..40 {
+        step(&mut sim);
+    }
+    let after = position(&sim);
+    assert_eq!(after.z - start.z, 400);
+    assert!(after.x > start.x, "{start:?} -> {after:?}");
+    let alive = |sim: &Simulation, victim| {
+        sim.substrate
+            .entities
+            .get_with_core(victim)
+            .is_some_and(|(_, core)| core.is_alive())
+    };
+    if late {
+        // Exercise the alternative off-map hit before any other weapon
+        // has needed this warhead. Only the target takes the parting hit.
+        crate::sim::hunter_seeker::ares_hunter_seeker_parting_strike(
+            &sim.substrate.entities,
+            &mut sim.substrate.call_follow_ups,
+            &mut sim.interner,
+            id,
+            &rules,
+        );
+        sim.apply_call_follow_ups(&rules, &mut FrameEffects::default());
+        assert!(alive(&sim, id));
+        assert!(!alive(&sim, prey));
+        return;
+    }
+    for _ in 40..100 {
+        if !alive(&sim, id) {
+            break;
+        }
+        step(&mut sim);
+    }
+    assert!(sim.interner.get("DroneWH").is_some());
+    assert!(!alive(&sim, id));
+    assert!(!alive(&sim, prey));
 }

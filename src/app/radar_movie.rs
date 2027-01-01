@@ -11,20 +11,31 @@
 //! the full native copy/final-paint remains unproven.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 
-use crate::app::AppState;
+use crate::app::PlatformState;
 use crate::app::audio_runtime::AppAudioRuntime;
-use crate::app::movie_playback::MoviePlayback;
+use crate::app::diagnostics::state::DiagnosticsState;
+use crate::app::match_runtime::session::SessionMode;
+use crate::app::movie_playback::{MovieActivity, MoviePlayback};
 use crate::app::movie_subtitles::{self, SubtitleTrack};
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::state::MatchPresentationState;
+use crate::app::presentation::world::{
+    PresentationFrontend, PresentationMatch, PresentationMatchMut,
+};
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::{UiSounds, play_ui_sounds};
 use crate::assets::asset_manager::AssetManager;
 use crate::assets::audio_bag::AudioIndex;
+use crate::assets::movie_media;
 use crate::audio::arbiter::HandleOwner;
 use crate::audio::sfx::SpatialGain;
 use crate::render::bink_movie::BinkMovieSurface;
 use crate::render::radar::anim::RadarMovieCommand;
 use crate::rules::sound_ini::{EvaPriority, EvaRegistry, EvaType};
-use crate::sim::replay::ScenarioServiceInput;
+use crate::sim::replay::ScenarioPauseInput;
 
 const INCOMING: &str = "EVA_IncomingTransmission"; //652D6E literal8392C0
 
@@ -36,8 +47,8 @@ const RADAR_SOUND: HandleOwner = HandleOwner::Global(0x00880CA8);
 /// the loop when the housing finishes opening or closing (`RadarClass::Draw`
 /// `0x00653267`, `0x0065328C`) and on an availability change
 /// (`ActivateDeactivate` `0x00656C0E`, `0x00656C4E`).
-pub(crate) fn end_radar_sound_loop(state: &mut AppState) {
-    if let Some(sfx) = state.audio.sfx_player.as_mut() {
+pub(crate) fn end_radar_sound_loop(audio: &mut AppAudioRuntime) {
+    if let Some(sfx) = audio.sfx_player.as_mut() {
         end_radar_sound_loop_with(sfx);
     }
 }
@@ -50,9 +61,14 @@ pub(crate) fn end_radar_sound_loop_with(sfx: &mut crate::audio::sfx::SfxPlayer) 
 /// bound to the radar's handle (`VocHandle__SetEvent 0x004060F0`). Retail
 /// `[MovieOn]`/`[MovieOff]` are a `random loop all attack decay` static, so
 /// it runs until the housing settles.
-fn play_radar_sound_loop(state: &mut AppState, movie_on: bool) {
-    end_radar_sound_loop(state);
-    let sound = state.rules().and_then(|rules| {
+fn play_radar_sound_loop(
+    audio: &mut AppAudioRuntime,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    process_assets: &ProcessAssets,
+    movie_on: bool,
+) {
+    end_radar_sound_loop(audio);
+    let sound = rules.and_then(|rules| {
         if movie_on {
             rules.general.movie_on.clone()
         } else {
@@ -61,8 +77,8 @@ fn play_radar_sound_loop(state: &mut AppState, movie_on: bool) {
     });
     if let (Some(sound), Some(catalog), Some(sfx)) = (
         sound,
-        state.process_assets.audio_catalog(),
-        state.audio.sfx_player.as_mut(),
+        process_assets.audio_catalog(),
+        audio.sfx_player.as_mut(),
     ) {
         sfx.play_animation_sound_spatial(
             RADAR_SOUND,
@@ -73,13 +89,26 @@ fn play_radar_sound_loop(state: &mut AppState, movie_on: bool) {
     }
 }
 
-/// The head clip runs only while the window is active (`0x00432E40`'s
-/// BinkPause) and no in-game modal is open: `StateMachine__EnterPause`
-/// pauses it (`0x00683F4D` -> `0x005BF500(1)`) and `ExitPause` resumes it
-/// (`0x0068403C`). Not `MatchState::paused`, which holds the clip's own
-/// action-117 pause.
-pub(crate) fn playback_active(state: &AppState) -> bool {
-    state.platform.window_active && !state.match_state.match_presentation.in_game_menu.is_open()
+/// The radar modal parks the clip (EnterPause 0x00683F4D and ExitPause
+/// 0x0068403C). Its own action-117 scenario hold leaves playback running.
+fn activity(platform: &PlatformState, session: SessionMode, menu_open: bool) -> MovieActivity {
+    if menu_open {
+        MovieActivity::Paused
+    } else {
+        platform.focus.movie_activity(Some(session))
+    }
+}
+
+pub fn sync_activity(
+    platform: &PlatformState,
+    session: SessionMode,
+    menu_open: bool,
+    presentation: &mut MatchPresentationState,
+) {
+    let activity = activity(platform, session, menu_open);
+    if let Some(player) = presentation.radar_mut().radar_movies_mut().playing.as_mut() {
+        player.set_activity(activity);
+    }
 }
 
 struct QueuedMovie {
@@ -91,31 +120,31 @@ struct QueuedMovie {
 /// Match-scoped media resources. VecDeque preserves the native FIFO without
 /// the old vector's capacity limit/growth policy affecting admission.
 #[derive(Default)]
-pub(crate) struct RadarMovies {
+pub struct RadarMovies {
     queue: VecDeque<QueuedMovie>,
     playing: Option<MoviePlayback>,
     /// This FIFO's actual684060 credit, independent of other pause callers.
     scenario_hold: bool,
 }
 impl RadarMovies {
-    pub(crate) const fn scenario_hold(&self) -> bool {
+    pub const fn scenario_hold(&self) -> bool {
         self.scenario_hold
     }
 
-    fn set_scenario_pause(&mut self, paused: bool) -> Option<ScenarioServiceInput> {
+    fn set_scenario_pause(&mut self, paused: bool) -> Option<ScenarioPauseInput> {
         //657C85..657CD4 compares the requested flag with the retained credit.
         if paused == self.scenario_hold {
             return None;
         }
         self.scenario_hold = paused;
         Some(if paused {
-            ScenarioServiceInput::Pause
+            ScenarioPauseInput::Pause
         } else {
-            ScenarioServiceInput::Resume
+            ScenarioPauseInput::Resume
         })
     }
 
-    fn finish_playing(&mut self) -> (bool, Option<ScenarioServiceInput>) {
+    fn finish_playing(&mut self) -> (bool, Option<ScenarioPauseInput>) {
         self.playing = None;
         self.queue.pop_front();
         let has_next = !self.queue.is_empty();
@@ -128,26 +157,26 @@ impl RadarMovies {
         };
         (has_next, service)
     }
-    pub(crate) fn set_active(&mut self, active: bool) {
-        if let Some(player) = self.playing.as_mut() {
-            player.set_active(active);
-        }
-    }
 }
 
 /// Request5BF390: campaign world, fixed catalogue ordinal, unlock progress
 /// before the asset check, source-preserving YR media resolution, then append.
-pub(crate) fn enqueue(state: &mut AppState, index: i32, pause_simulation: bool) {
-    if state
-        .match_state
+pub fn enqueue(
+    match_state: &mut PresentationMatchMut<'_>,
+    settings: &mut crate::app::persistence::options_profile::RetailOptionsProfile,
+    process_assets: &ProcessAssets,
+    renderer: &crate::app::renderer_state::RendererState,
+    index: i32,
+    pause_simulation: bool,
+) {
+    if match_state
         .sim_runtime
         .runtime()
         .is_none_or(|rt| !rt.simulation.session().uses_campaign_world())
     {
         return;
     }
-    let Some(name) = state
-        .process_assets
+    let Some(name) = process_assets
         .native_rules()
         .and_then(|rules| rules.movies().name(index))
         .map(str::to_owned)
@@ -155,12 +184,17 @@ pub(crate) fn enqueue(state: &mut AppState, index: i32, pause_simulation: bool) 
         return;
     };
     let stem = crate::app::frontend::fullscreen_movie::movie_stem(&name);
-    state
-        .persistence
-        .options_profile
-        .movie_progress
-        .note_played(stem);
-    enqueue_file(state, stem, pause_simulation);
+    settings.note_movie_played(
+        crate::ui::movies_credits_shell::MovieCatalog::for_launch(),
+        stem,
+    );
+    enqueue_file(
+        &mut match_state.match_presentation,
+        process_assets,
+        renderer,
+        stem,
+        pause_simulation,
+    );
 }
 
 /// The tail of [`enqueue`], for a caller that already knows the clip's file
@@ -171,43 +205,45 @@ pub(crate) fn enqueue(state: &mut AppState, index: i32, pause_simulation: bool) 
 ///
 /// Returns whether the clip was admitted. `false` means it is missing or
 /// undecodable; the caller decides what to do with the failed request.
-pub(crate) fn enqueue_file(state: &mut AppState, stem: &str, pause_simulation: bool) -> bool {
+pub(crate) fn enqueue_file(
+    presentation: &mut MatchPresentationState,
+    process_assets: &ProcessAssets,
+    renderer: &crate::app::renderer_state::RendererState,
+    stem: &str,
+    pause_simulation: bool,
+) -> bool {
     let file_name = format!("{stem}.BIK");
-    let Some((bytes, source)) = state.process_assets.manager().and_then(|assets| {
-        assets
-            .get_with_source_ref(&file_name)
-            .map(|(bytes, source)| (Arc::<[u8]>::from(bytes), source.to_string()))
-    }) else {
+    // `<stem>.webm` plays in its place when installed (docs/en/webm-movies.md).
+    let Some(media) = process_assets
+        .manager()
+        .and_then(|assets| movie_media::open_movie(assets, &file_name))
+    else {
         log::info!("Radar movie {file_name} is not installed");
         return false;
     };
-    match BinkMovieSurface::from_bytes(
-        &state.renderer.gpu,
-        &state.renderer.batch_renderer,
-        bytes,
-        source,
-        false,
-        wgpu::FilterMode::Nearest,
-    ) {
+    match media.and_then(|(media, source)| {
+        BinkMovieSurface::from_media(
+            &renderer.gpu,
+            &renderer.batch_renderer,
+            media,
+            source,
+            false,
+            wgpu::FilterMode::Nearest,
+        )
+    }) {
         Ok(surface) => {
             // BinkMovie_Open 0x00432750 resolves cues when the clip is admitted.
-            let header = &surface.file().header;
-            let subtitles = movie_subtitles::cues_for_movie(state.process_assets.manager(), stem)
-                .and_then(|cues| SubtitleTrack::new(cues, header.fps_num, header.fps_den));
+            let subtitles = movie_subtitles::cues_for_movie(process_assets.manager(), stem)
+                .and_then(|cues| SubtitleTrack::new(cues, surface.fps_num(), surface.fps_den()));
             log::info!(
                 "Radar movie admitted: {file_name}, source={}, pause={pause_simulation}",
                 surface.source_archive()
             );
-            state
-                .match_state
-                .match_presentation
-                .radar_movies
-                .queue
-                .push_back(QueuedMovie {
-                    surface: Some(surface),
-                    subtitles,
-                    pause_simulation,
-                });
+            presentation.radar_mut().radar_movies_mut().queue.push_back(QueuedMovie {
+                surface: Some(surface),
+                subtitles,
+                pause_simulation,
+            });
             true
         }
         Err(error) => {
@@ -220,48 +256,84 @@ pub(crate) fn enqueue_file(state: &mut AppState, stem: &str, pause_simulation: b
 /// Whether the retail aperture still owes the player a clip: one is queued or
 /// running. A caller that adds its own clips waits for this to clear so it
 /// never stacks behind a transmission.
-pub(crate) fn has_pending(state: &AppState) -> bool {
-    !state
-        .match_state
-        .match_presentation
-        .radar_movies
-        .queue
-        .is_empty()
+pub fn has_pending(presentation: &MatchPresentationState) -> bool {
+    !presentation.radar().radar_movies().queue.is_empty()
 }
 
 /// Reconcile117's pause with an open modal. The existing clock is idempotent;
 /// movie removal never rearms time while another offline pause still exists.
-fn reconcile_pause_clock(state: &mut AppState, wall_ms: u64) {
-    if state
-        .match_state
-        .elapsed_clock_paused(&state.frontend.screen)
-    {
-        state.match_state.scenario_elapsed_clock.pause(wall_ms);
+fn reconcile_pause_clock(
+    screen: &crate::ui::game_screen::GameScreen,
+    match_state: &mut PresentationMatchMut<'_>,
+    wall_ms: u64,
+) {
+    if match_state.elapsed_clock_paused(screen) {
+        match_state.scenario_elapsed_clock.pause(wall_ms);
     } else {
-        state.match_state.scenario_elapsed_clock.resume(wall_ms);
+        match_state.scenario_elapsed_clock.resume(wall_ms);
     }
 }
 
 /// Service outside the simulation gate. Only actual sidebar draws advance the
 /// housing timer; media and its pause must remain live when117 stops simulation.
-pub(crate) fn service(state: &mut AppState, wall_ms: u64) {
-    if state.frontend.screen != crate::ui::game_screen::GameScreen::InGame {
+pub fn service(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    diag: &DiagnosticsState,
+    frontend: PresentationFrontend<'_>,
+    match_state: &mut PresentationMatchMut<'_>,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+    wall_ms: u64,
+) {
+    if *frontend.screen != crate::ui::game_screen::GameScreen::InGame {
         return;
     }
-    if ai_runs(state) {
-        radar_ai(state, wall_ms);
+    if ai_runs(match_state.as_view()) {
+        radar_ai(
+            audio,
+            match_state,
+            rules_source,
+            shell_rules,
+            process_assets,
+            wall_ms,
+        );
     }
-    if state
-        .match_state
-        .match_presentation
-        .radar_movies
-        .queue
-        .is_empty()
-    {
-        wind_down_retired(state, wall_ms);
+    if match_state.match_presentation.radar_mut().radar_movies_mut().queue.is_empty() {
+        wind_down_retired(
+            platform,
+            renderer,
+            diag,
+            frontend,
+            match_state,
+            rules_source,
+            shell_rules,
+            process_assets,
+            strings,
+            audio,
+            settings,
+            wall_ms,
+        );
         return;
     }
-    play_head(state, wall_ms);
+    play_head(
+        platform,
+        renderer,
+        diag,
+        frontend,
+        match_state,
+        rules_source,
+        shell_rules,
+        process_assets,
+        strings,
+        audio,
+        settings,
+        wall_ms,
+    );
 }
 
 /// Whether `RadarClass::AI @ 0x00653850` (vt+0x28) runs this pass. It runs
@@ -281,12 +353,11 @@ fn radar_ai_runs(
         && !crate::app::match_runtime::scenario_pause::blocks_main_tick(mode, scenario_paused)
 }
 
-fn ai_runs(state: &AppState) -> bool {
+fn ai_runs(match_state: PresentationMatch<'_>) -> bool {
     radar_ai_runs(
-        state.match_state.match_presentation.in_game_menu.is_open(),
-        state.match_state.session_mode(),
-        state
-            .match_state
+        match_state.menu_open(),
+        match_state.session_mode(),
+        match_state
             .sim_runtime
             .runtime()
             .is_some_and(|rt| rt.simulation.session().scenario_paused()),
@@ -298,66 +369,101 @@ fn ai_runs(state: &AppState) -> bool {
 /// (`0x0065792B`) and plays MovieOn; the movie-done arm then plays MovieOff
 /// (`0x00657C2C..0x00657C5B`), restores the Normal floor (`0x00657C71`) and
 /// drops the movie's pause (`0x00657C85..0x00657CD4`).
-fn wind_down_retired(state: &mut AppState, wall_ms: u64) {
-    if !state
-        .match_state
+fn wind_down_retired(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    diag: &DiagnosticsState,
+    frontend: PresentationFrontend<'_>,
+    match_state: &mut PresentationMatchMut<'_>,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+    wall_ms: u64,
+) {
+    if !match_state
         .match_presentation
-        .radar_anim
-        .as_ref()
+        .radar().radar_anim()
         .is_some_and(|radar| radar.has_movie())
     {
         return;
     }
-    let ai_runs = ai_runs(state);
-    let eva = state
-        .process_assets
-        .audio_catalog()
-        .map(|catalog| catalog.eva());
-    let (selected_done, _) = prelude_inputs(&state.audio, eva);
-    let Some(movie_on) = state
-        .match_state
+    let ai_runs = ai_runs(match_state.as_view());
+    let eva = process_assets.audio_catalog().map(|catalog| catalog.eva());
+    let (selected_done, _) = prelude_inputs(audio, eva);
+    let Some(movie_on) = match_state
         .match_presentation
-        .radar_anim
-        .as_mut()
+        .radar_mut().radar_anim_mut()
         .and_then(|radar| radar.wind_down_retired_movie(ai_runs, selected_done))
     else {
         return;
     };
-    let pause = state
-        .match_state
+    let pause = match_state
         .match_presentation
-        .radar_movies
+        .radar_mut().radar_movies_mut()
         .set_scenario_pause(false);
     if movie_on {
-        if let Some(sfx) = state.audio.sfx_player.as_mut() {
+        if let Some(sfx) = audio.sfx_player.as_mut() {
             sfx.resume_eva(); //65792B/753580
         }
-        play_radar_sound_loop(state, true);
+        play_radar_sound_loop(
+            audio,
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+            process_assets,
+            true,
+        );
     }
-    play_radar_sound_loop(state, false);
-    set_detail_floor(state, false);
+    play_radar_sound_loop(
+        audio,
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
+        process_assets,
+        false,
+    );
+    set_detail_floor(
+        match_state.as_view(),
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, match_state.sim_runtime.rules()),
+        false,
+    );
     if let Some(input) = pause {
-        crate::app::match_runtime::scenario_pause::apply_service(state, input);
+        match_state.apply_pause_service(
+            platform,
+            renderer,
+            diag,
+            frontend,
+            rules_source,
+            shell_rules,
+            process_assets,
+            strings,
+            audio,
+            settings,
+            input,
+        );
     }
-    reconcile_pause_clock(state, wall_ms);
+    reconcile_pause_clock(frontend.screen, match_state, wall_ms);
 }
 
 /// The movie half of `RadarClass::AI`: admission (`0x00653963`) and, in mode
 /// 4, the prelude (`0x006539A2` -> `0x006578F0`). Every other pass resumes
 /// EVA unless ChronoScreen holds the screen (`0x006539AE..0x006539B7`), so
 /// a prelude's suspend, or one a retired movie left, lifts on the next pass.
-fn radar_ai(state: &mut AppState, wall_ms: u64) {
-    let queued = !state
-        .match_state
+fn radar_ai(
+    audio: &mut AppAudioRuntime,
+    match_state: &mut PresentationMatchMut<'_>,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &ProcessAssets,
+    wall_ms: u64,
+) {
+    let queued = !match_state.match_presentation.radar_mut().radar_movies_mut().queue.is_empty();
+    let prelude = match_state
         .match_presentation
-        .radar_movies
-        .queue
-        .is_empty();
-    let prelude = state
-        .match_state
-        .match_presentation
-        .radar_anim
-        .as_mut()
+        .radar_mut().radar_anim_mut()
         .is_some_and(|radar| {
             if queued {
                 radar.admit_movie();
@@ -365,32 +471,49 @@ fn radar_ai(state: &mut AppState, wall_ms: u64) {
             radar.movie_prelude()
         });
     if !prelude {
-        resume_eva_outside_prelude(state);
+        resume_eva_outside_prelude(audio);
         return;
     }
     if !queued {
         // A stage `retire_for_load` left: `wind_down_retired` steps it.
         return;
     }
-    let catalog = state.process_assets.audio_catalog();
+    let catalog = process_assets.audio_catalog();
     let eva = catalog.map(|catalog| catalog.eva());
-    let (selected_done, streams_ready) = prelude_inputs(&state.audio, eva);
-    let Some(radar) = state.match_state.match_presentation.radar_anim.as_mut() else {
+    let (selected_done, streams_ready) = prelude_inputs(audio, eva);
+    let Some(radar) = match_state.match_presentation.radar_mut().radar_anim_mut() else {
         return;
     };
     let command = radar.movie_command(selected_done, streams_ready);
     apply_prelude_audio(
         command,
-        &mut state.audio,
+        audio,
         eva,
         catalog.and_then(|catalog| catalog.index()),
-        state.process_assets.manager(),
+        process_assets.manager(),
         wall_ms,
     );
     if command == RadarMovieCommand::StartPlayback {
         //6578F0 stage2: SetRadarMode(3), EndLooping, then MovieOn.
-        play_radar_sound_loop(state, true);
-        set_detail_floor(state, true);
+        play_radar_sound_loop(
+            audio,
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+            process_assets,
+            true,
+        );
+        set_detail_floor(
+            match_state.as_view(),
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+            true,
+        );
     }
 }
 
@@ -451,64 +574,81 @@ pub(super) fn apply_prelude_audio(
 }
 
 /// `RadarClass::AI`'s pass outside mode 4.
-pub(crate) fn resume_eva_outside_prelude(state: &mut AppState) {
-    if let Some(sfx) = state.audio.sfx_player.as_mut() {
+pub fn resume_eva_outside_prelude(audio: &mut AppAudioRuntime) {
+    if let Some(sfx) = audio.sfx_player.as_mut() {
         sfx.resume_eva_unless_chrono_screen();
     }
 }
 
 /// Draw and step the FIFO head once Radar has opened for it.
-fn play_head(state: &mut AppState, wall_ms: u64) {
-    let ready = state
-        .match_state
+fn play_head(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    diag: &DiagnosticsState,
+    frontend: PresentationFrontend<'_>,
+    match_state: &mut PresentationMatchMut<'_>,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+    wall_ms: u64,
+) {
+    let ready = match_state
         .match_presentation
-        .radar_anim
-        .as_ref()
+        .radar().radar_anim()
         .is_some_and(|radar| radar.movie_ready_to_draw());
     if !ready {
         return;
     }
-    let pause = state
-        .match_state
+    let pause = match_state
         .match_presentation
-        .radar_movies
+        .radar_mut().radar_movies_mut()
         .queue
         .front()
         .expect("nonempty admitted FIFO")
         .pause_simulation;
-    state
-        .match_state
+    match_state
         .match_presentation
-        .radar_anim
-        .as_mut()
+        .radar_mut().radar_anim_mut()
         .expect("radar admission")
         .set_movie_pause(pause);
-    if let Some(input) = state
-        .match_state
+    if let Some(input) = match_state
         .match_presentation
-        .radar_movies
+        .radar_mut().radar_movies_mut()
         .set_scenario_pause(pause)
     {
-        crate::app::match_runtime::scenario_pause::apply_service(state, input);
+        match_state.apply_pause_service(
+            platform,
+            renderer,
+            diag,
+            frontend,
+            rules_source,
+            shell_rules,
+            process_assets,
+            strings,
+            audio,
+            settings,
+            input,
+        );
     }
-    reconcile_pause_clock(state, wall_ms);
-    let voice_volume = state
-        .persistence
-        .options_profile
-        .voice_volume
-        .clamp(0.0, 1.0);
-    let active = playback_active(state);
-    if state
-        .match_state
+    reconcile_pause_clock(frontend.screen, match_state, wall_ms);
+    let voice_volume = settings.voice_volume().clamp(0.0, 1.0);
+    let activity = activity(
+        platform,
+        match_state.session_mode(),
+        match_state.flags.menu_open,
+    );
+    if match_state
         .match_presentation
-        .radar_movies
+        .radar_mut().radar_movies_mut()
         .playing
         .is_none()
     {
-        let surface = state
-            .match_state
+        let surface = match_state
             .match_presentation
-            .radar_movies
+            .radar_mut().radar_movies_mut()
             .queue
             .front_mut()
             .expect("FIFO head")
@@ -517,26 +657,26 @@ fn play_head(state: &mut AppState, wall_ms: u64) {
             .expect("unstarted head owns video");
         // Radar's 0x005BF360 callback posts HUD rows instead of a movie overlay.
         // Its cue cursor stays with the FIFO head and advances only while active.
-        let playback = MoviePlayback::new(
-            surface,
-            state.audio.movie_mixer(),
-            voice_volume,
-            None,
-            active,
-        );
-        state.match_state.match_presentation.radar_movies.playing = Some(playback);
+        let playback =
+            MoviePlayback::new(surface, audio.movie_mixer(), voice_volume, None, activity);
+        match_state.match_presentation.radar_mut().radar_movies_mut().playing = Some(playback);
     }
-    let playback = state
-        .match_state
+    let movie_origin = match_state
         .match_presentation
-        .radar_movies
+        .sidebar_layout_spec()
+        .radar_movie_origin();
+    let (radar_movies, radar_anim) = match_state
+        .match_presentation
+        .radar_mut()
+        .paint_radar_movie_parts_mut();
+    let playback = radar_movies
         .playing
         .as_mut()
         .expect("started head");
     // Both pauses are separate from scenario pause and the audio service gate.
-    playback.set_active(active);
+    playback.set_activity(activity);
     playback.set_voice_volume(voice_volume);
-    let completed = match playback.step(&state.renderer.gpu) {
+    let completed = match playback.step(&renderer.gpu) {
         Ok(completed) => completed,
         Err(error) => {
             log::warn!("Radar movie playback failed: {error}");
@@ -545,27 +685,18 @@ fn play_head(state: &mut AppState, wall_ms: u64) {
     };
     let surface = playback.surface();
     let movie_frame = surface.next_frame() as u32;
-    state
-        .match_state
-        .match_presentation
-        .radar_anim
-        .as_mut()
+    radar_anim
         .expect("radar draw owner")
         .paint_movie(
             surface.batch_texture(),
             [surface.width(), surface.height()],
-            state
-                .match_state
-                .match_presentation
-                .sidebar_layout_spec
-                .radar_movie_origin(),
+            movie_origin,
         );
     let mut due = Vec::new();
-    if active
-        && let Some(subtitles) = state
-            .match_state
+    if activity.runs()
+        && let Some(subtitles) = match_state
             .match_presentation
-            .radar_movies
+            .radar_mut().radar_movies_mut()
             .queue
             .front_mut()
             .and_then(|movie| movie.subtitles.as_mut())
@@ -577,37 +708,88 @@ fn play_head(state: &mut AppState, wall_ms: u64) {
         });
     }
     for (text, duration) in due {
-        crate::app::input::messages::post_movie_subtitle(state, &text, duration);
+        let mut sounds = UiSounds::default();
+        let mut ctx = match_state.message_ctx(
+            platform,
+            renderer,
+            diag,
+            frontend,
+            shell_rules,
+            settings,
+        );
+        crate::app::input::messages::post_movie_subtitle(&mut ctx, &mut sounds, &text, duration);
+        play_ui_sounds(
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                match_state.sim_runtime.rules(),
+            ),
+            process_assets.audio_catalog(),
+            &mut audio.sfx_player,
+            sounds,
+        );
     }
     if completed {
-        let (has_next, service) = state
-            .match_state
+        let (has_next, service) = match_state.match_presentation.radar_mut().radar_movies_mut().finish_playing();
+        match_state
             .match_presentation
-            .radar_movies
-            .finish_playing();
-        state
-            .match_state
-            .match_presentation
-            .radar_anim
-            .as_mut()
+            .radar_mut().radar_anim_mut()
             .expect("radar retirement")
             .finish_movie(has_next);
         if has_next {
             //657BB9..657BE1: EndLooping, MovieOn, phase4 frame25.
-            play_radar_sound_loop(state, true);
+            play_radar_sound_loop(
+                audio,
+                crate::app::shell_rules::active_rules(
+                    rules_source,
+                    shell_rules,
+                    match_state.sim_runtime.rules(),
+                ),
+                process_assets,
+                true,
+            );
         }
         if let Some(input) = service {
-            crate::app::match_runtime::scenario_pause::apply_service(state, input);
+            match_state.apply_pause_service(
+                platform,
+                renderer,
+                diag,
+                frontend,
+                rules_source,
+                shell_rules,
+                process_assets,
+                strings,
+                audio,
+                settings,
+                input,
+            );
         }
         if !has_next {
             //657C2C..657C5B: ResumeAfterMovie, EndLooping, MovieOff.
-            state.audio.retire_movie_audio(wall_ms);
-            play_radar_sound_loop(state, false);
-            set_detail_floor(state, false);
-            reconcile_pause_clock(state, wall_ms);
+            audio.retire_movie_audio(wall_ms);
+            play_radar_sound_loop(
+                audio,
+                crate::app::shell_rules::active_rules(
+                    rules_source,
+                    shell_rules,
+                    match_state.sim_runtime.rules(),
+                ),
+                process_assets,
+                false,
+            );
+            set_detail_floor(
+                match_state.as_view(),
+                crate::app::shell_rules::active_rules(
+                    rules_source,
+                    shell_rules,
+                    match_state.sim_runtime.rules(),
+                ),
+                false,
+            );
+            reconcile_pause_clock(frontend.screen, match_state, wall_ms);
         }
     }
-    state.platform.window.request_redraw();
+    platform.window.request_redraw();
 }
 
 /// The detail floor a radar movie sets: `PlayRadarMovie` stage 2 calls
@@ -615,10 +797,14 @@ fn play_head(state: &mut AppState, wall_ms: u64) {
 /// `PerFrameMovieUpdate`'s last clip with DetailMinFrameRateNormal
 /// (`0x00657C71`). Retirement (`0x005BF450`) leaves it for the next
 /// scenario's `Fill_In_Data`, or for a failed load's wind-down.
-fn set_detail_floor(state: &AppState, playing: bool) {
-    if let Some(rules) = state.rules() {
+fn set_detail_floor(
+    match_state: PresentationMatch<'_>,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    playing: bool,
+) {
+    if let Some(rules) = rules {
         apply_detail_floor(
-            &mut state.match_state.match_presentation.detail.borrow_mut(),
+            &mut match_state.match_presentation.detail_mut(),
             &rules.general.detail,
             playing,
         );
@@ -642,38 +828,60 @@ fn apply_detail_floor(
 /// and leaves the radar's Mode, MovieStage, EVA suspend and movie pause. A
 /// load that fails keeps the match, and the radar winds down on its own
 /// passes (`wind_down_retired`); one that succeeds retires the rest.
-pub(crate) fn retire_for_load(state: &mut AppState, wall_ms: u64) {
-    let movies = &mut state.match_state.match_presentation.radar_movies;
+pub fn retire_for_load(
+    presentation: &mut MatchPresentationState,
+    audio: &mut AppAudioRuntime,
+    wall_ms: u64,
+) {
+    let movies = presentation.radar_mut().radar_movies_mut();
     movies.queue.clear();
     movies.playing = None;
-    state.audio.retire_movie_audio(wall_ms);
+    audio.retire_movie_audio(wall_ms);
 }
 
 ///5BF450 runs before abort/victory/defeat fades, scene replacement and a
 ///load's world replacement; no radar pass follows it there, so the radar's
 ///own wind-down runs here too. Repeated callers must be harmless.
-pub(crate) fn retire(state: &mut AppState, wall_ms: u64) {
-    let held = state
-        .match_state
-        .match_presentation
-        .radar_movies
-        .scenario_hold;
+pub fn retire(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    diag: &DiagnosticsState,
+    frontend: PresentationFrontend<'_>,
+    match_state: &mut PresentationMatchMut<'_>,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+    wall_ms: u64,
+) {
+    let held = match_state.match_presentation.radar_mut().radar_movies_mut().scenario_hold;
     // Clear Radar's own movie flag before its shared684180 output is applied.
     // 5BF450 leaves a prelude's EVA suspend to RadarClass::AI's next resume.
-    let presentation = &mut state.match_state.match_presentation;
-    presentation.radar_movies = RadarMovies::default();
-    if let Some(radar) = presentation.radar_anim.as_mut() {
+    let presentation = &mut match_state.match_presentation;
+    presentation.radar_mut().reset_radar_movies();
+    if let Some(radar) = presentation.radar_mut().radar_anim_mut() {
         radar.retire_movies();
     }
     if held {
-        crate::app::match_runtime::scenario_pause::apply_service(
-            state,
-            ScenarioServiceInput::Resume,
+        match_state.apply_pause_service(
+            platform,
+            renderer,
+            diag,
+            frontend,
+            rules_source,
+            shell_rules,
+            process_assets,
+            strings,
+            audio,
+            settings,
+            ScenarioPauseInput::Resume,
         );
     }
-    state.audio.retire_movie_audio(wall_ms);
-    if state.frontend.screen == crate::ui::game_screen::GameScreen::InGame {
-        reconcile_pause_clock(state, wall_ms);
+    audio.retire_movie_audio(wall_ms);
+    if *frontend.screen == crate::ui::game_screen::GameScreen::InGame {
+        reconcile_pause_clock(frontend.screen, match_state, wall_ms);
     }
 }
 
@@ -686,18 +894,18 @@ pub(crate) fn retire(state: &mut AppState, wall_ms: u64) {
 /// a pausing clip (action 117) loads paused and nothing in the match lifts
 /// it. A stage still waiting for its clip ends through that arm a few passes
 /// after the load, which lifts it in native too; VERA lifts it at the load.
-pub(crate) fn release_saved_scenario_hold(
+pub fn release_saved_scenario_hold(
     sim: &mut crate::sim::world::Simulation,
     held: bool,
 ) -> Vec<crate::sim::trigger_runtime::TriggerEffect> {
     if held {
-        sim.resume_scenario()
+        sim.resume_scenario().into()
     } else {
         Vec::new()
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, any(tests_app_presentation_chrome, tests_app_presentation)))]
 mod tests {
     use super::*;
     use crate::sim::replay::{ReplayHeader, ReplayLog};
@@ -759,6 +967,7 @@ mod tests {
     /// lifts that under the clip's PauseEVA (`0x005BF580`): a line asked for
     /// during the clip waits, and starts once the hold lifts (`0x005BF530`).
     #[test]
+    #[ignore = "slow; CI runs it"]
     fn a_transmission_refuses_eva_in_its_prelude_and_holds_it_through_the_clip() {
         let Some((_root, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
             return;
@@ -847,8 +1056,8 @@ mod tests {
                     "finish" => movies.finish_playing().1,
                     _ => unreachable!(),
                 };
-                let effects = input.map_or_else(Vec::new, |input| {
-                    log.apply_scenario_service(&mut sim, input)
+                let effects: Vec<TriggerEffect> = input.map_or_else(Vec::new, |input| {
+                    log.apply_scenario_pause(&mut sim, input).into()
                 });
                 let events: Vec<_> = effects
                     .iter()

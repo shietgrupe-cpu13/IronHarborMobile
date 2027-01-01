@@ -8,12 +8,16 @@ use super::{
     healer_object_action_with, infantry_attack_action_with, ivan_cannot_bomb, move_click_command,
     object_click_payload, object_guard_command,
 };
-use crate::app::AppState;
+use crate::app::input::commands::CommandBus;
 use crate::app::input::dispatch::selected_stable_ids_in_order;
 use crate::app::input::entity_pick::HoverTargetKindWithId;
-use crate::app::match_runtime::sim_host::SimWrite;
+use crate::app::input::state::MatchInputState;
+use crate::app::match_audio::MatchAudioState;
+use crate::app::match_runtime::sim_host::{SimHost, SimWrite};
+use crate::app::match_runtime::tactical_queries::TargetLineState;
+use crate::app::strings::Strings;
 use crate::app::types::{HoverTargetKind, OrderMode};
-use crate::map::entities::EntityCategory;
+use crate::app::ui_sound::UiSounds;
 use crate::sim::combat::TargetKind;
 use crate::sim::command::{Command, CommandEnvelope};
 use crate::sim::intern::InternedId;
@@ -26,6 +30,7 @@ use crate::sim::world::ControlProjection;
 /// repair_rows; Unit738890 converts Repair29 to the ordinary Attack mission.
 /// The self gate and DetermineAction read `current_objects`, the whole
 /// selection; only `receivers` (`click_order_receivers`) get orders.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn unit_repair_branch_orders(
     sim: &crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
@@ -45,6 +50,31 @@ pub(super) fn unit_repair_branch_orders(
         select_fallback: false,
         selects: false,
     };
+    // A player-controlled healer vehicle clicking itself while carrying a
+    // detonable bomb answers Select instead of detonating.
+    if current_objects == [target.stable_id]
+        && sim
+            .entities()
+            .get(target.stable_id)
+            .is_some_and(|entity| entity.category().is_unit())
+        && super::self_detonates(sim, rules, current_objects, target.stable_id)
+    {
+        let control = sim.control_projection();
+        if healer_object_action_with(
+            sim,
+            &control,
+            rules,
+            target.stable_id,
+            target.stable_id,
+            issuing_house,
+            OrderModifier::Normal,
+            force_move_key,
+        ) == Some(HealerAction::Unit(UnitRepairAction::Select))
+        {
+            output.selects = true;
+            return output;
+        }
+    }
     if modifier == OrderModifier::Shift
         || current_objects == [target.stable_id]
         || target.kind == HoverTargetKind::HiddenEnemy
@@ -166,7 +196,7 @@ pub(super) fn attack_branch_orders(
         let is_structure = sim
             .entities()
             .get(id)
-            .is_some_and(|entity| entity.category() == EntityCategory::Structure);
+            .is_some_and(|entity| entity.category().is_structure());
         if !(force_fire || is_structure || terrain) {
             continue;
         }
@@ -202,6 +232,15 @@ pub(super) fn attack_branch_orders(
         if action == AttackAction::Attack
             && let TargetKind::Entity(target_id) = attack_target
             && ivan_cannot_bomb(sim, rules, id, target_id)
+        {
+            attack_receivers.insert(id);
+            consumed_attack_action = true;
+            continue;
+        }
+        if action == AttackAction::Attack
+            && let TargetKind::Cell(x, y) = attack_target
+            && sim.sees_ice_charge((x, y))
+            && sim.ivan_ice_target(id, (x, y), rules)
         {
             attack_receivers.insert(id);
             consumed_attack_action = true;
@@ -491,7 +530,13 @@ pub(super) fn restore_selection_dispatch_order(queued: &mut [CommandEnvelope], s
 /// the first entry of the selection array — and it speaks the line for the
 /// mission *it* resolved, not an order-wide line. If that first object resolved
 /// no order (its action mapped to a cursor-only code) nothing is spoken.
-fn emit_resolved_order_voice(state: &mut AppState, speaker_id: u64, queued: &[CommandEnvelope]) {
+fn emit_resolved_order_voice(
+    input: &MatchInputState,
+    sim_runtime: &mut SimHost,
+    match_audio: &mut MatchAudioState,
+    speaker_id: u64,
+    queued: &[CommandEnvelope],
+) {
     let Some(envelope) = queued
         .iter()
         .find(|env| command_actor_id(&env.payload) == Some(speaker_id))
@@ -503,17 +548,32 @@ fn emit_resolved_order_voice(state: &mut AppState, speaker_id: u64, queued: &[Co
     };
     //6FFCEA..6FFCEF passes the committed Attack argument to VoiceAttack,
     // before event encoding. A Move destination and the actor's old TarCom
-    // are different owners; neither supplies this argument.
+    // are different owners; neither supplies this argument. VoiceMove reads
+    // an object target only for Phobos' Carryall VoicePickup, which the
+    // accepted Tote command gives as its destination.
     let target = match &envelope.payload {
         Command::Attack { target_id, .. } => Some(TargetKind::Entity(*target_id)),
+        Command::MoveToObject { target_id, .. } => Some(TargetKind::Entity(*target_id)),
         Command::ForceAttackCell {
             target_rx,
             target_ry,
             ..
         } => Some(TargetKind::Cell(*target_rx, *target_ry)),
+        Command::MegaMission {
+            mission: crate::sim::mission::MissionType::Eaten,
+            destination: Some(destination),
+            ..
+        } => Some(*destination),
         _ => None,
     };
-    emit_entity_order_voice(state, speaker_id, voice_field, target);
+    emit_entity_order_voice(
+        input,
+        sim_runtime,
+        match_audio,
+        speaker_id,
+        voice_field,
+        target,
+    );
 }
 
 /// Play one entity's voice line for the given `Voice*` INI key.
@@ -522,39 +582,42 @@ fn emit_resolved_order_voice(state: &mut AppState, speaker_id: u64, queued: &[Co
 /// entity; retail speaks the object that resolved the order, so order resolution
 /// needs to name the speaker explicitly.
 fn emit_entity_order_voice(
-    state: &mut AppState,
+    input: &MatchInputState,
+    sim_runtime: &mut SimHost,
+    match_audio: &mut MatchAudioState,
     speaker_id: u64,
     voice_field: &str,
     target: Option<TargetKind>,
 ) {
     if voice_field == "VoiceDeploy" {
-        if let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command)
+        if let Some(runtime) = sim_runtime.write_sim(SimWrite::Command)
             && let Some(event) = crate::app::match_runtime::sound_dispatch::deploy_order_voice_event(
                 &mut runtime.simulation,
                 &runtime.resources.rules,
                 speaker_id,
-                state.match_state.input.selection_voice_enabled,
+                input.selection_voice_enabled(),
             )
         {
-            state.match_state.match_audio.sound_events.push(event);
+            match_audio.sound_events_mut().push(event);
         }
         return;
     }
     if voice_field == "VoiceSpecialAttack" {
-        if let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command)
+        if let Some(runtime) = sim_runtime.write_sim(SimWrite::Command)
             && let Some(event) =
                 crate::app::match_runtime::sound_dispatch::default_order_voice_event(
                     &mut runtime.simulation,
                     &runtime.resources.rules,
                     speaker_id,
-                    state.match_state.input.selection_voice_enabled,
+                    target,
+                    input.selection_voice_enabled(),
                 )
         {
-            state.match_state.match_audio.sound_events.push(event);
+            match_audio.sound_events_mut().push(event);
         }
         return;
     }
-    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+    let Some(runtime) = sim_runtime.write_sim(SimWrite::Command) else {
         return;
     };
     let Some(id) = runtime.simulation.order_voice_request(
@@ -562,7 +625,7 @@ fn emit_entity_order_voice(
         speaker_id,
         voice_field,
         target,
-        state.match_state.input.selection_voice_enabled,
+        input.selection_voice_enabled(),
     ) else {
         return;
     };
@@ -578,7 +641,38 @@ fn emit_entity_order_voice(
             sound_id: runtime.resources.rules.sound_name(id),
         }
     };
-    state.match_state.match_audio.sound_events.push(event);
+    match_audio.sound_events_mut().push(event);
+}
+
+/// Keep the actor and destination selected by each ordinary receiver.
+/// A group number identifies the click. No vehicle has to stay in front.
+pub(super) fn coordinate_moves(
+    input: &mut MatchInputState,
+    orders: &mut [CommandEnvelope],
+    feedback: &[CommandEnvelope],
+    eligible: impl Fn(u64) -> bool,
+) -> bool {
+    use crate::sim::command::MoveTogetherRecord;
+    let mut members = feedback.iter().filter(
+        |order| matches!(order.payload, Command::Move { entity_id, .. } if eligible(entity_id)),
+    );
+    if members.nth(1).is_none() {
+        return false;
+    }
+    let group = input.next_move_group();
+    // Same-click moves must stay contiguous for destination spreading.
+    // The simulation admits only eligible members to pacing.
+    let mut changed = false;
+    for (order, known) in orders.iter_mut().zip(feedback) {
+        if matches!(known.payload, Command::Move { .. })
+            && let Command::SynchronizedRecord { record } = &mut order.payload
+            && let Some(next) = MoveTogetherRecord::from_move(record, group)
+        {
+            *record = next;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Commit a resolved context dispatch: one voice line, the queue, then its timer.
@@ -593,15 +687,21 @@ fn emit_entity_order_voice(
 /// admitted an event; an empty batch must not fall through to selection clear.
 /// Friendly click-selection and an empty selection never enter this boundary.
 /// Evidence: tools/procedural_drawing_oracle/action_lines.
+#[allow(clippy::too_many_arguments, reason = "disjoint narrow borrows for order commit")]
 pub(super) fn finish_order(
-    state: &mut AppState,
+    input: &mut MatchInputState,
+    bus: &mut CommandBus<'_>,
+    match_audio: &mut MatchAudioState,
+    target_lines: &mut TargetLineState,
+    strings: &Strings,
+    sounds: &mut UiSounds,
     mut queued: Vec<CommandEnvelope>,
     speaker_id: Option<u64>,
     rally_announce: bool,
-    clicked_cell: Option<(u16, u16)>,
+    clicked_cell: Option<crate::app::input::planning_mode::PlanningCell>,
 ) -> bool {
-    let planning = state.match_state.input.planning.active();
-    if let Some(runtime) = state.match_state.sim_runtime.runtime() {
+    let planning = input.planning().active();
+    if let Some(runtime) = bus.sim_runtime.runtime() {
         let proposed = !queued.is_empty();
         let sim = &runtime.simulation;
         retain_context_orders(sim, &runtime.resources.rules, &mut queued);
@@ -617,16 +717,12 @@ pub(super) fn finish_order(
             return true;
         }
     }
-    let sim = state
-        .match_state
-        .sim_runtime
-        .runtime()
-        .map(|rt| &rt.simulation);
+    let sim = bus.sim_runtime.runtime().map(|rt| &rt.simulation);
     let mut selected = selected_stable_ids_in_order(
         sim,
-        state.rules(),
-        &state.match_state.input.selection_order,
-        state.match_state.input.selection_order_pending,
+        bus.rules(),
+        input.selection_order(),
+        input.selection_order_pending(),
     );
     if let Some(sim) = sim {
         let control = sim.control_projection();
@@ -634,33 +730,47 @@ pub(super) fn finish_order(
     }
     restore_selection_dispatch_order(&mut queued, &selected);
     let admitted = if planning {
-        crate::app::input::planning_mode::queue_orders(state, &selected, queued, clicked_cell)
+        crate::app::input::planning_mode::queue_orders(
+            input,
+            bus,
+            match_audio,
+            strings,
+            &selected,
+            queued,
+            clicked_cell,
+        )
     } else {
         // The local acknowledgement reads the resolved input order before
         // encoding. Only the native record enters the gameplay queue.
-        let (encoded, feedback): (Vec<_>, Vec<_>) = if let Some(sim) = state
-            .match_state
-            .sim_runtime
-            .runtime()
-            .map(|rt| &rt.simulation)
-        {
-            queued
-                .into_iter()
-                .filter_map(|envelope| {
-                    crate::app::input::commands::encode_ordinary_local_command(
-                        sim,
-                        envelope.clone(),
-                    )
-                    .map(|encoded| (encoded, envelope))
+        let (mut encoded, feedback): (Vec<_>, Vec<_>) =
+            if let Some(sim) = bus.sim_runtime.runtime().map(|rt| &rt.simulation) {
+                queued
+                    .into_iter()
+                    .filter_map(|envelope| {
+                        crate::app::input::commands::encode_ordinary_local_command(
+                            sim,
+                            envelope.clone(),
+                        )
+                        .map(|encoded| (encoded, envelope))
+                    })
+                    .unzip()
+            } else {
+                (queued.clone(), queued)
+            };
+        let together = input.move_together_held()
+            && sim.is_some_and(|sim| {
+                use crate::rules::locomotor_type::LocomotorKind;
+                coordinate_moves(input, &mut encoded, &feedback, |id| {
+                    sim.entities().get(id).is_some_and(|actor| {
+                        actor.locomotor.as_ref().is_some_and(|l| {
+                            matches!(l.active_kind(), LocomotorKind::Drive | LocomotorKind::Walk)
+                        })
+                    })
                 })
-                .unzip()
-        } else {
-            (queued.clone(), queued)
-        };
+            });
         let mut accepted = true;
         if !encoded.is_empty() {
-            if let Some(sim) = state
-                .match_state
+            if let Some(sim) = bus
                 .sim_runtime
                 .write_sim(SimWrite::Command)
                 .map(|rt| &mut rt.simulation)
@@ -668,13 +778,26 @@ pub(super) fn finish_order(
                 accepted = sim.issue_local_commands(encoded);
             }
             if accepted {
+                // VERA guard zone: any manual context order (including SetRally
+                // on a guarded factory) replaces its automated guard assignment.
+                crate::app::input::guard_zone::cancel_for_commands(input, &feedback);
+                if together {
+                    super::super::messages::post_move_together(&mut bus.message_ctx(), sounds);
+                }
                 if let Some(speaker_id) = speaker_id {
-                    emit_resolved_order_voice(state, speaker_id, &feedback);
+                    emit_resolved_order_voice(
+                        input,
+                        bus.sim_runtime,
+                        match_audio,
+                        speaker_id,
+                        &feedback,
+                    );
                 }
             }
         }
         if !accepted {
-            super::super::messages::post_command_backpressure(state);
+            let mut ctx = bus.message_ctx();
+            super::super::messages::post_command_backpressure(&mut ctx, sounds);
         }
         accepted
     };
@@ -685,25 +808,19 @@ pub(super) fn finish_order(
     // Sim-scale deviation: a click VERA's larger queue refuses is not
     // admitted, so it does not announce.
     if admitted && rally_announce {
-        crate::app::input::dispatch::push_local_eva(
-            state,
+        match_audio.push_local_eva(
             crate::app::match_runtime::eva_producers::EVA_NEW_RALLY_POINT_ESTABLISHED,
         );
     }
     //4ABF94's admitted planning route joins the same70D150 suffix at
     //4ABFAE;4ABF8E's refusal exits4AC294 without restarting this timer.
     if admitted
-        && let Some(frame) = state
-            .match_state
+        && let Some(frame) = bus
             .sim_runtime
             .runtime()
             .map(|rt| rt.simulation.session().binary_frame())
     {
-        state
-            .match_state
-            .match_presentation
-            .target_lines
-            .start_timer(frame);
+        target_lines.start_timer(frame);
     }
     true
 }

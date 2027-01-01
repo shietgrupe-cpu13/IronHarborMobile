@@ -6,228 +6,172 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 
-use crate::app::AppState;
+use crate::app::frontend::online_owners::MultiplayerSetupOwner;
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::lan_service::LanService;
 use crate::app::match_bootstrap::PreparedCampaignStart;
+pub use crate::app::match_protocol::campaign_room::{
+    CampaignRoom, PlayingSource, stage_player_limit,
+};
+use crate::app::match_runtime::session::{CampaignResume, MatchSession, SessionMode};
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::shell_network_setup::NetworkSetupProtocol;
+use crate::app::shell_route::ShellRoute;
+use crate::app::shell_wol::WolVisit;
+use crate::app::strings::Strings;
 use crate::map::campaign_manifest::{CampaignManifest, CampaignStage};
 use crate::map::houses::HouseRoster;
-use crate::map::source::{LoadedMapIni, LoadedMapSource, is_logical_name, valid_source_sha256};
+use crate::map::source::{LoadedMapIni, LoadedMapSource, is_logical_name};
 use crate::sim::campaign_carry_over::StageCarryOver;
-use crate::sim::scenario_bootstrap::AuthoredCampaignStart;
-use crate::skirmish_launch::{NETWORK_PLAYER_SLOT_COUNT, SkirmishHumanSlot};
+use crate::ui::campaign_shell::CampaignSide;
+use crate::ui::shell::controller::DialogController;
+use crate::ui::skirmish_shell::map_browser::{Campaigns, MissionPick};
+use crate::util::config::GameConfig;
 use crate::util::file_system;
+
+mod briefing;
+mod installed;
+use briefing::MissionKeys;
+pub use briefing::{RoomBriefing, room_briefing};
 
 const CAMPAIGNS: &str = "campaigns";
 const MANIFEST: &str = "campaign.ini";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CampaignRoom {
-    series: String,
-    stage: String,
-    manifest_sha256: String,
-    map_sha256: String,
-    effective_map_digest: String,
-    pub(crate) attempt: u32,
-    player_limit: u8,
-    difficulty: i32,
-    playing_sources: Vec<PlayingSource>,
-    carry_over: StageCarryOver,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlayingSource {
-    player: String,
-    role: String,
-}
-
-impl CampaignRoom {
-    pub(crate) fn carry_over(&self) -> &StageCarryOver {
-        &self.carry_over
-    }
-
-    pub(crate) fn stage(&self) -> &str {
-        &self.stage
-    }
-
-    pub(crate) fn player_names(&self) -> impl Iterator<Item = &str> {
-        self.playing_sources.iter().map(|seat| seat.player.as_str())
-    }
-
-    pub(crate) fn player_limit(&self) -> u8 {
-        self.player_limit
-    }
-
-    pub(crate) fn source(&self, player: &str) -> Option<i8> {
-        self.playing_sources
-            .iter()
-            .position(|seat| seat.player.eq_ignore_ascii_case(player))
-            .and_then(|index| i8::try_from(index).ok())
-    }
-
-    pub(crate) fn player(&self, source: i8) -> Option<&str> {
-        self.playing_sources
-            .get(usize::try_from(source).ok()?)
-            .map(|seat| seat.player.as_str())
-    }
-
-    pub(crate) fn validate(&self) -> Result<()> {
-        ensure!(
-            is_logical_name(&self.series)
-                && is_logical_name(&self.stage)
-                && valid_source_sha256(&self.manifest_sha256)
-                && valid_source_sha256(&self.map_sha256)
-                && valid_source_sha256(&self.effective_map_digest)
-                && (0..=2).contains(&self.difficulty)
-                && self.attempt != 0
-                && (1..=NETWORK_PLAYER_SLOT_COUNT as u8).contains(&self.player_limit),
-            "invalid campaign room identity"
-        );
-        ensure!(
-            !self.playing_sources.is_empty()
-                && self.playing_sources.len() <= NETWORK_PLAYER_SLOT_COUNT
-                && self
-                    .playing_sources
-                    .iter()
-                    .all(|seat| !seat.player.is_empty())
-                && self.playing_sources.windows(2).all(|pair| {
-                    pair[0].player.to_ascii_lowercase() < pair[1].player.to_ascii_lowercase()
-                }),
-            "invalid or noncanonical campaign source roster"
-        );
-        self.carry_over.validate()?;
-        Ok(())
-    }
-
-    fn with_roster<'a>(
-        mut self,
-        humans: impl Iterator<Item = &'a SkirmishHumanSlot>,
-        stage: &CampaignStage,
-    ) -> Self {
-        let mut names = humans
-            .filter(|human| !human.is_observer())
-            .map(|human| human.name.clone())
-            .collect::<Vec<_>>();
-        names.sort_by_cached_key(|name| name.to_ascii_lowercase());
-        let previous = std::mem::take(&mut self.playing_sources);
-        let mut assigned = BTreeSet::new();
-        self.playing_sources = names
-            .into_iter()
-            .map(|player| {
-                let role = previous
-                    .iter()
-                    .find(|seat| seat.player.eq_ignore_ascii_case(&player))
-                    .and_then(|seat| {
-                        stage
-                            .roles
-                            .iter()
-                            .find(|role| role.name.eq_ignore_ascii_case(&seat.role))
-                    })
-                    .filter(|role| assigned.insert(role.name.to_ascii_lowercase()))
-                    .map_or_else(String::new, |role| role.name.clone());
-                PlayingSource { player, role }
-            })
-            .collect();
-        for seat in &mut self.playing_sources {
-            if seat.role.is_empty()
-                && let Some(role) = stage
-                    .roles
-                    .iter()
-                    .find(|role| assigned.insert(role.name.to_ascii_lowercase()))
-            {
-                seat.role.clone_from(&role.name);
-            }
-        }
-        self
-    }
-
-    fn validate_stage_count(&self, stage: &CampaignStage) -> Result<()> {
-        ensure!(
-            (usize::from(stage.min_players.unwrap_or(1))..=usize::from(stage_player_limit(stage)))
-                .contains(&self.playing_sources.len()),
-            "campaign playing roster does not meet stage bounds"
-        );
-        Ok(())
-    }
-
-    fn compile<'a>(
-        &self,
-        mut humans: impl Iterator<Item = &'a SkirmishHumanSlot>,
-        stage: &CampaignStage,
-        stage_index: usize,
-    ) -> Result<AuthoredCampaignStart> {
-        self.validate()?;
-        self.validate_stage_count(stage)?;
-        let count = self.playing_sources.len();
-        let mut admitted = BTreeSet::new();
-        ensure!(
-            humans.all(|human| {
-                !human.is_observer()
-                    && self
-                        .source(&human.name)
-                        .is_some_and(|source| admitted.insert(source))
-            }) && admitted.len() == count,
-            "campaign playing roster does not match admitted participants"
-        );
-        let mut stage = stage.clone();
-        if stage.roles.is_empty() {
-            ensure!(
-                count == 1 && self.playing_sources[0].role.is_empty(),
-                "a campaign stage without roles permits one player"
-            );
-        } else {
-            let mut assigned = BTreeSet::new();
-            stage.roles = self
-                .playing_sources
-                .iter()
-                .map(|seat| {
-                    stage
-                        .roles
-                        .iter()
-                        .find(|role| role.name.eq_ignore_ascii_case(&seat.role))
-                        .filter(|role| assigned.insert(role.name.to_ascii_lowercase()))
-                        .cloned()
-                        .with_context(|| format!("unavailable campaign role for {}", seat.player))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            stage
-                .grants
-                .retain(|grant| assigned.contains(&grant.role.to_ascii_lowercase()));
-        }
-        AuthoredCampaignStart::from_stage(
-            &stage,
-            stage_index,
-            self.difficulty,
-            self.carry_over.clone(),
-        )
-    }
-}
-
 pub(super) struct CampaignSeries {
     id: String,
     manifest: CampaignManifest,
+    installed_label: Option<String>,
+    mission_keys: Vec<MissionKeys>,
 }
 
-fn campaign_roots(state: &AppState) -> Vec<PathBuf> {
-    state
-        .platform
-        .game_config
-        .as_ref()
-        .map_or_else(Vec::new, |config| {
-            crate::map::source::game_folders(&config.paths.ra2_dir)
-                .into_iter()
-                .rev()
-                .map(|root| root.join(CAMPAIGNS))
-                .collect()
-        })
+impl CampaignSeries {
+    fn title(&self, strings: &Strings, locale: &str) -> String {
+        match self.installed_label.as_deref() {
+            Some(key) if !key.is_empty() => {
+                return strings
+                    .table()
+                    .and_then(|csf| csf.get(key))
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or(key)
+                    .to_owned();
+            }
+            None => return self.manifest.title(locale).to_owned(),
+            _ => {}
+        }
+        self.manifest
+            .stages
+            .first()
+            .map_or_else(|| self.id.clone(), |s| s.map.clone())
+    }
+
+    fn mission_title(&self, index: usize, strings: &Strings, locale: &str) -> String {
+        if let Some(keys) = self
+            .mission_keys
+            .get(index)
+            .filter(|keys| !keys.title.is_empty())
+            && let Some(csf) = strings.table()
+        {
+            let key = &keys.title;
+            // The short title after the campaign/number in a save name fits
+            // the room's narrow caption. Other translations keep their UI name.
+            let save_key = format!("{key}Sav");
+            if let Some((_, title)) = csf.get(&save_key).and_then(|s| s.split_once(" - "))
+                && !title.is_empty()
+            {
+                return title.to_owned();
+            }
+            if let Some(title) = csf.get(key).filter(|name| !name.is_empty()) {
+                return title.to_owned();
+            }
+        }
+        self.manifest.stages[index].title(locale).to_owned()
+    }
 }
 
-pub(super) fn discover(state: &AppState) -> Vec<CampaignSeries> {
+/// An installed campaign uses its menu emblem. Authored missions without
+/// one never borrow a previous map's picture.
+pub fn emblem(process: &ProcessAssets, series: &str) -> Option<CampaignSide> {
+    let registry = process.campaigns()?.get(installed::index(series)?)?;
+    CampaignSide::ALL
+        .into_iter()
+        .find(|side| registry.id().eq_ignore_ascii_case(side.campaign_name()))
+}
+
+/// Build the online host's local picker from the same catalog used to
+/// validate room selections. Merely browsing never publishes an option.
+pub(super) fn chooser(
+    entries: &[CampaignSeries],
+    room: Option<&CampaignRoom>,
+    strings: &Strings,
+    process: &ProcessAssets,
+) -> Campaigns {
+    let locale = crate::i18n::selected_language();
+    let mut list = Campaigns::new(room.map(|room| MissionPick {
+        series: room.series().to_owned(),
+        stage: room.stage().to_owned(),
+    }));
+    for entry in entries {
+        list.add_series(
+            &entry.id,
+            entry.title(strings, &locale),
+            emblem(process, &entry.id),
+            entry
+                .manifest
+                .stages
+                .iter()
+                .enumerate()
+                .map(|(index, stage)| {
+                    (
+                        stage.id.clone(),
+                        entry.mission_title(index, strings, &locale),
+                    )
+                }),
+        );
+    }
+    list
+}
+
+pub(super) fn online_labels(
+    entries: &[CampaignSeries],
+    room: &CampaignRoom,
+    strings: &Strings,
+) -> (String, String) {
+    let locale = crate::i18n::selected_language();
+    if let Some(entry) = selected_series(entries, room)
+        && let Some(index) = entry.manifest.stage_index(room.stage())
+    {
+        let mut title = entry.title(strings, &locale);
+        if entry.installed_label.is_some()
+            && let Some(end) = title.find(" - ")
+        {
+            title.truncate(end);
+        }
+        (title, entry.mission_title(index, strings, &locale))
+    } else {
+        (room.series().to_owned(), room.stage().to_owned())
+    }
+}
+
+fn campaign_roots(game_config: Option<&GameConfig>) -> Vec<PathBuf> {
+    game_config.map_or_else(Vec::new, |config| {
+        crate::map::source::game_folders(&config.paths.ra2_dir)
+            .into_iter()
+            .rev()
+            .map(|root| root.join(CAMPAIGNS))
+            .collect()
+    })
+}
+
+pub(super) fn discover(
+    game_config: Option<&GameConfig>,
+    process_assets: &ProcessAssets,
+) -> Vec<CampaignSeries> {
     let mut series = Vec::new();
     let mut seen = BTreeSet::new();
-    for root in campaign_roots(state) {
+    for root in campaign_roots(game_config) {
         let Ok(entries) = file_system::read_dir(&root) else {
             continue;
         };
@@ -245,7 +189,12 @@ pub(super) fn discover(state: &AppState) -> Vec<CampaignSeries> {
             let result = confined_manifest(&root, &series_path)
                 .and_then(|path| Ok(CampaignManifest::load(path)?));
             match result {
-                Ok(manifest) => series.push(CampaignSeries { id, manifest }),
+                Ok(manifest) => series.push(CampaignSeries {
+                    id,
+                    manifest,
+                    installed_label: None,
+                    mission_keys: Vec::new(),
+                }),
                 Err(error) => log::debug!("Campaign series {id} is unavailable: {error:#}"),
             }
         }
@@ -257,6 +206,7 @@ pub(super) fn discover(state: &AppState) -> Vec<CampaignSeries> {
             entry.id.clone(),
         )
     });
+    series.extend(installed::series(process_assets));
     series
 }
 
@@ -275,9 +225,16 @@ fn confined_manifest(root: &Path, series: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn find_manifest(state: &AppState, id: &str) -> Result<(PathBuf, CampaignManifest)> {
+fn find_manifest(
+    game_config: Option<&GameConfig>,
+    process_assets: &ProcessAssets,
+    id: &str,
+) -> Result<(Option<PathBuf>, CampaignManifest)> {
     ensure!(is_logical_name(id), "invalid campaign series");
-    for root in campaign_roots(state) {
+    if let Some(index) = installed::index(id) {
+        return Ok((None, installed::manifest(process_assets, index)?));
+    }
+    for root in campaign_roots(game_config) {
         let Ok(entries) = file_system::read_dir(&root) else {
             continue;
         };
@@ -292,24 +249,32 @@ fn find_manifest(state: &AppState, id: &str) -> Result<(PathBuf, CampaignManifes
             ensure!(matches.next().is_none(), "ambiguous campaign series {id}");
             let path = confined_manifest(&root, &entry.path())?;
             let manifest = CampaignManifest::load(&path)?;
-            return Ok((path, manifest));
+            return Ok((Some(path), manifest));
         }
     }
     anyhow::bail!("campaign series {id} is unavailable")
 }
 
-fn checked_manifest(state: &AppState, room: &CampaignRoom) -> Result<(PathBuf, CampaignManifest)> {
+fn checked_manifest(
+    game_config: Option<&GameConfig>,
+    process_assets: &ProcessAssets,
+    room: &CampaignRoom,
+) -> Result<(Option<PathBuf>, CampaignManifest)> {
     room.validate()?;
-    let (path, manifest) = find_manifest(state, &room.series)?;
+    let (path, manifest) = find_manifest(game_config, process_assets, room.series())?;
     ensure!(
-        manifest.digest == room.manifest_sha256,
+        manifest.digest == room.manifest_sha256(),
         "campaign manifest differs from the host"
     );
     Ok((path, manifest))
 }
 
-pub(crate) fn load_manifest(state: &AppState, room: &CampaignRoom) -> Result<CampaignManifest> {
-    checked_manifest(state, room).map(|(_, manifest)| manifest)
+pub fn load_manifest(
+    game_config: Option<&GameConfig>,
+    process_assets: &ProcessAssets,
+    room: &CampaignRoom,
+) -> Result<CampaignManifest> {
+    checked_manifest(game_config, process_assets, room).map(|(_, manifest)| manifest)
 }
 
 struct CampaignMap {
@@ -319,35 +284,37 @@ struct CampaignMap {
     effective_digest: String,
 }
 
-fn stage_map(state: &AppState, manifest_path: &Path, stage: &CampaignStage) -> Result<CampaignMap> {
-    let series = manifest_path
-        .parent()
-        .context("campaign manifest has no series directory")?;
-    let map = file_system::canonicalize(series.join(&stage.map))?;
-    ensure!(map.starts_with(series), "campaign map escaped its series");
+fn stage_map(
+    game_config: Option<&GameConfig>,
+    process_assets: &ProcessAssets,
+    manifest_path: Option<&Path>,
+    stage: &CampaignStage,
+) -> Result<CampaignMap> {
     let name = Path::new(&stage.map)
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| is_logical_name(name))
         .context("campaign map has no logical name")?;
-    let config = state
-        .platform
-        .game_config
-        .as_ref()
-        .context("campaign has no game configuration")?;
-    let assets = state
-        .process_assets
+    let config = game_config.context("campaign has no game configuration")?;
+    let assets = process_assets
         .manager()
         .context("campaign has no game assets")?;
-    let loaded = crate::map::source::load_network_map_ini(
-        &config.paths.ra2_dir,
-        map.to_str().context("campaign map path is not UTF-8")?,
-        assets,
-    )?;
-    ensure!(
-        matches!(&loaded.source, LoadedMapSource::Loose { path, .. } if path == &map),
-        "campaign map resolved to another file"
-    );
+    let load = |name| crate::map::source::load_network_map_ini(&config.paths.ra2_dir, name, assets);
+    let loaded = if let Some(path) = manifest_path {
+        let series = path
+            .parent()
+            .context("campaign manifest has no series directory")?;
+        let map = file_system::canonicalize(series.join(&stage.map))?;
+        ensure!(map.starts_with(series), "campaign map escaped its series");
+        let loaded = load(map.to_str().context("campaign map path is not UTF-8")?)?;
+        ensure!(
+            matches!(&loaded.source, LoadedMapSource::Loose { path, .. } if path == &map),
+            "campaign map resolved to another file"
+        );
+        loaded
+    } else {
+        load(&stage.map)?
+    };
     crate::map::source::validate_network_map_content(&loaded.ini, false)?;
     let roster = crate::map::houses::parse_house_roster(&loaded.ini, &[], None);
     stage.validate_house_names(roster.houses.iter().map(|house| house.name.as_str()))?;
@@ -372,56 +339,56 @@ fn stage_map(state: &AppState, manifest_path: &Path, stage: &CampaignStage) -> R
     })
 }
 
-fn stage_player_limit(stage: &CampaignStage) -> u8 {
-    let declared = usize::from(stage.max_players.unwrap_or(u8::MAX));
-    declared
-        .min(stage.roles.len().max(1))
-        .min(NETWORK_PLAYER_SLOT_COUNT) as u8
-}
-
 fn verified_map(
-    state: &AppState,
+    game_config: Option<&GameConfig>,
+    process_assets: &ProcessAssets,
     room: &CampaignRoom,
 ) -> Result<(CampaignManifest, usize, CampaignMap)> {
-    let (path, manifest) = checked_manifest(state, room)?;
+    let (path, manifest) = checked_manifest(game_config, process_assets, room)?;
     let index = manifest
-        .stage_index(&room.stage)
+        .stage_index(room.stage())
         .context("unknown campaign stage")?;
     let stage = &manifest.stages[index];
     ensure!(
-        room.player_limit == stage_player_limit(stage),
+        room.player_limit() == stage_player_limit(stage),
         "campaign room player limit differs from its stage"
     );
-    let map = stage_map(state, &path, stage)?;
+    let map = stage_map(game_config, process_assets, path.as_deref(), stage)?;
     ensure!(
         map.loaded
             .source
             .physical_identity()
-            .is_some_and(|(_, digest)| digest == room.map_sha256),
+            .is_some_and(|(_, digest)| digest == room.map_sha256()),
         "campaign map differs from the host"
     );
     ensure!(
-        map.effective_digest == room.effective_map_digest,
+        map.effective_digest == room.effective_map_digest(),
         "campaign map includes differ from the host"
     );
     Ok((manifest, index, map))
 }
 
-pub(crate) fn verify_current(state: &AppState, room: &CampaignRoom) -> Result<()> {
-    verified_map(state, room).map(|_| ())
+pub fn verify_current(
+    game_config: Option<&GameConfig>,
+    process_assets: &ProcessAssets,
+    room: &CampaignRoom,
+) -> Result<()> {
+    verified_map(game_config, process_assets, room).map(|_| ())
 }
 
-pub(crate) fn prepare_current(
-    state: &AppState,
+pub fn prepare_current(
+    game_config: Option<&GameConfig>,
+    session: &MatchSession,
+    process_assets: &ProcessAssets,
     room: &CampaignRoom,
 ) -> Result<PreparedCampaignStart> {
-    let (manifest, index, map) = verified_map(state, room)?;
-    let map_name = format!(
-        "{CAMPAIGNS}/{}/{}",
-        room.series,
-        manifest.stages[index].map.replace('\\', "/")
-    );
-    let session = &state.match_state.session;
+    let (manifest, index, map) = verified_map(game_config, process_assets, room)?;
+    let file = &manifest.stages[index].map;
+    let map_name = if installed::index(room.series()).is_some() {
+        file.clone()
+    } else {
+        format!("{CAMPAIGNS}/{}/{file}", room.series())
+    };
     let launch = session
         .network_setup()
         .context("campaign requires a network setup")?;
@@ -444,47 +411,50 @@ pub(crate) fn prepare_current(
         primary_houses,
         map_name,
         map_source: map.loaded.source,
-        map_effective_digest: room.effective_map_digest.clone(),
+        map_effective_digest: room.effective_map_digest().to_owned(),
         local_source,
         game_speed: launch.options.game_speed,
     })
 }
 
-pub(crate) fn prepared_start(state: &AppState) -> Result<Option<PreparedCampaignStart>> {
-    state
-        .match_state
-        .session
+pub fn prepared_start(
+    game_config: Option<&GameConfig>,
+    session: &MatchSession,
+    process_assets: &ProcessAssets,
+) -> Result<Option<PreparedCampaignStart>> {
+    session
         .campaign_room()
-        .map(|room| prepare_current(state, room))
+        .map(|room| prepare_current(game_config, session, process_assets, room))
         .transpose()
 }
 
 fn selected_room(
-    state: &AppState,
+    game_config: Option<&GameConfig>,
+    session: &MatchSession,
+    process_assets: &ProcessAssets,
     series: &str,
     id: &str,
     previous: Option<&CampaignRoom>,
     carry_over: StageCarryOver,
 ) -> Result<CampaignRoom> {
-    let (path, manifest) = find_manifest(state, series)?;
+    let (path, manifest) = find_manifest(game_config, process_assets, series)?;
     if let Some(previous) = previous {
         ensure!(
-            previous.manifest_sha256 == manifest.digest,
+            previous.manifest_sha256() == manifest.digest,
             "campaign manifest changed"
         );
     }
     let stage = manifest.stage(id).context("unknown campaign stage")?;
-    let map = stage_map(state, &path, stage)?;
+    let map = stage_map(game_config, process_assets, path.as_deref(), stage)?;
     let (_, map_sha256) = map
         .loaded
         .source
         .physical_identity()
         .context("campaign map has no digest")?;
-    let session = &state.match_state.session;
     let (playing_sources, difficulty, attempt) = if let Some(previous) = previous {
         (
-            previous.playing_sources.clone(),
-            previous.difficulty,
+            previous.playing_sources().to_vec(),
+            previous.difficulty(),
             previous
                 .attempt
                 .checked_add(1)
@@ -493,18 +463,18 @@ fn selected_room(
     } else {
         (Vec::new(), 1, 1)
     };
-    let room = CampaignRoom {
-        series: series.to_owned(),
-        stage: stage.id.clone(),
-        manifest_sha256: manifest.digest.clone(),
-        map_sha256: map_sha256.to_owned(),
-        effective_map_digest: map.effective_digest,
+    let room = CampaignRoom::new(
+        series.to_owned(),
+        stage.id.clone(),
+        manifest.digest.clone(),
+        map_sha256.to_owned(),
+        map.effective_digest,
         attempt,
-        player_limit: stage_player_limit(stage),
+        stage_player_limit(stage),
         difficulty,
         playing_sources,
         carry_over,
-    }
+    )
     .with_roster(session.campaign_launch_humans(), stage);
     room.validate()?;
     if session.campaign_result().is_some() {
@@ -513,29 +483,38 @@ fn selected_room(
     Ok(room)
 }
 
-pub(crate) fn prepare_stage(
-    state: &AppState,
+pub fn prepare_stage(
+    game_config: Option<&GameConfig>,
+    session: &MatchSession,
+    process_assets: &ProcessAssets,
     id: &str,
     carry_over: StageCarryOver,
 ) -> Result<CampaignRoom> {
-    let previous = state
-        .match_state
-        .session
-        .campaign_room()
-        .context("no active campaign room")?;
-    selected_room(state, &previous.series, id, Some(previous), carry_over)
+    let previous = session.campaign_room().context("no active campaign room")?;
+    selected_room(
+        game_config,
+        session,
+        process_assets,
+        previous.series(),
+        id,
+        Some(previous),
+        carry_over,
+    )
 }
 
 /// Publication rebinds names against the current admitted participants after
 /// joins or leaves. Source IDs are assigned from this canonical projection.
-pub(crate) fn publication(state: &AppState) -> Result<Option<CampaignRoom>> {
-    let session = &state.match_state.session;
+pub fn publication(
+    game_config: Option<&GameConfig>,
+    process_assets: &ProcessAssets,
+    session: &MatchSession,
+) -> Result<Option<CampaignRoom>> {
     let Some(room) = session.campaign_room() else {
         return Ok(None);
     };
-    let manifest = load_manifest(state, room)?;
+    let manifest = load_manifest(game_config, process_assets, room)?;
     let stage = manifest
-        .stage(&room.stage)
+        .stage(room.stage())
         .context("unknown campaign stage")?;
     let room = room
         .clone()
@@ -544,50 +523,58 @@ pub(crate) fn publication(state: &AppState) -> Result<Option<CampaignRoom>> {
     Ok(Some(room))
 }
 
-pub(crate) fn local_map_verified(
-    session: &crate::app::match_runtime::session::MatchSession,
-) -> Option<bool> {
-    session.campaign_room()?;
-    Some(
-        session
-            .network_setup()
-            .is_some_and(|setup| session.network_map_status(setup.local_player_index) == Some(1)),
-    )
-}
-
-pub(crate) fn report_local_files(state: &mut AppState, verified: bool) -> Result<()> {
-    let session = &mut state.match_state.session;
+pub fn report_local_files(
+    renderer: &RendererState,
+    route: ShellRoute,
+    multiplayer_setup: &mut MultiplayerSetupOwner,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    wol: &mut Option<WolVisit>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    verified: bool,
+) -> Result<()> {
     let local = session
         .network_setup()
         .context("campaign has no network setup")?
         .local_player_index;
     let status = u8::from(verified);
     session.set_network_map_status(local, status)?;
-    if let Some(protocol) = &mut state.frontend.network_setup_protocol {
+    if let Some(protocol) = protocol.as_mut() {
         protocol.accept_eligible = verified;
         if !session.host() && !protocol.external {
-            protocol
-                .requests
-                .retain(|request| !matches!(request, super::NetworkSetupRequest::MapStatus(_)));
-            protocol
-                .requests
-                .push(super::NetworkSetupRequest::MapStatus(status));
+            protocol.report_map_status(status);
         }
     }
     if !verified {
-        super::chat_notice(state, "VERA:CampaignRoomUnavailable", &[]);
+        super::chat_notice(
+            renderer,
+            route,
+            multiplayer_setup,
+            wol,
+            dialogs,
+            shell_layout,
+            session,
+            session_mode,
+            strings,
+            "VERA:CampaignRoomUnavailable",
+            &[],
+        );
     }
     Ok(())
 }
 
-pub(crate) fn online_map_metadata(
-    state: &AppState,
+pub fn online_map_metadata(
+    game_config: Option<&GameConfig>,
+    process_assets: &ProcessAssets,
     room: &CampaignRoom,
 ) -> Result<(
     String,
     crate::app::match_runtime::session::NetworkMapMetadata,
 )> {
-    let (manifest, index, map) = verified_map(state, room)?;
+    let (manifest, index, map) = verified_map(game_config, process_assets, room)?;
     let stage = &manifest.stages[index];
     let (bytes, _) = map
         .loaded
@@ -603,82 +590,201 @@ pub(crate) fn online_map_metadata(
             official: false,
             byte_length: i32::try_from(bytes)?,
             digest: String::new(),
-            source_sha256: room.map_sha256.clone(),
-            effective_digest: room.effective_map_digest.clone(),
+            source_sha256: room.map_sha256().to_owned(),
+            effective_digest: room.effective_map_digest().to_owned(),
         },
     ))
 }
 
-pub(crate) fn online_agreement(room: &CampaignRoom) -> (&str, &str) {
-    (&room.map_sha256, &room.effective_map_digest)
-}
-
-pub(super) fn speed_and_options(state: &AppState) -> Result<i32> {
-    state
-        .match_state
-        .session
+fn speed_and_options(session: &MatchSession) -> Result<i32> {
+    session
         .network_setup()
         .map(|launch| launch.options.game_speed)
         .context("campaign has no setup")
 }
 
-fn committed_room(state: &mut AppState, room: Option<CampaignRoom>) -> Result<()> {
-    let speed = speed_and_options(state)?;
+fn committed_room(
+    renderer: &RendererState,
+    route: ShellRoute,
+    multiplayer_setup: &mut MultiplayerSetupOwner,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    wol: &mut Option<WolVisit>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    room: Option<CampaignRoom>,
+) -> Result<()> {
+    let speed = speed_and_options(session)?;
     let campaign = room.is_some();
-    state
-        .match_state
-        .session
-        .accept_campaign_room(room, speed)?;
-    super::invalidate_network_agreement(state)?;
+    session.accept_campaign_room(room, speed)?;
+    super::invalidate_network_agreement(protocol, session)?;
     if campaign {
-        report_local_files(state, true)?;
+        report_local_files(
+            renderer,
+            route,
+            multiplayer_setup,
+            protocol,
+            wol,
+            dialogs,
+            shell_layout,
+            session,
+            session_mode,
+            strings,
+            true,
+        )?;
     }
-    super::actions::queue(state, super::NetworkSetupRequest::PublishOptions);
+    super::actions::queue(protocol, super::NetworkSetupRequest::PublishOptions);
     Ok(())
 }
 
-pub(super) fn set_difficulty(state: &mut AppState, difficulty: i32) -> Result<()> {
-    let mut room = state
-        .match_state
-        .session
+pub(super) fn set_difficulty(
+    renderer: &RendererState,
+    route: ShellRoute,
+    multiplayer_setup: &mut MultiplayerSetupOwner,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    wol: &mut Option<WolVisit>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    difficulty: i32,
+) -> Result<()> {
+    let mut room = session
         .campaign_room()
         .context("no selected campaign")?
         .clone();
-    if room.difficulty != difficulty {
-        room.difficulty = difficulty;
-        committed_room(state, Some(room))?;
+    if room.set_difficulty(difficulty) {
+        committed_room(
+            renderer,
+            route,
+            multiplayer_setup,
+            protocol,
+            wol,
+            dialogs,
+            shell_layout,
+            session,
+            session_mode,
+            strings,
+            Some(room),
+        )?;
     }
     Ok(())
 }
 
-pub(crate) fn resume_after_wol_result<'a>(
-    state: &mut AppState,
+/// The room its host gets back opens on `room`'s mission, with its difficulty
+/// and carry-over. The host starts it.
+pub fn reopen_on(
+    game_config: Option<&GameConfig>,
+    renderer: &RendererState,
+    route: ShellRoute,
+    multiplayer_setup: &mut MultiplayerSetupOwner,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    wol: &mut Option<WolVisit>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
     room: CampaignRoom,
+) -> Result<()> {
+    verify_current(game_config, process_assets, &room)?;
+    committed_room(
+        renderer,
+        route,
+        multiplayer_setup,
+        protocol,
+        wol,
+        dialogs,
+        shell_layout,
+        session,
+        session_mode,
+        strings,
+        Some(room),
+    )
+}
+
+/// As [`reopen_on`] for a room the lobby gave back, which starts a mission
+/// its players voted for by itself while they are the same.
+pub fn resume_in_wol_room<'a>(
+    game_config: Option<&GameConfig>,
+    renderer: &RendererState,
+    shell_art: &mut ShellArt,
+    route: ShellRoute,
+    multiplayer_setup: &mut MultiplayerSetupOwner,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    wol: &mut Option<WolVisit>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    lan_service: &mut Option<LanService>,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    resume: CampaignResume,
     reopened_players: impl ExactSizeIterator<Item = &'a str> + Clone,
 ) -> Result<()> {
-    verify_current(state, &room)?;
-    let auto_start = same_players(&room, reopened_players)
-        && state
-            .match_state
-            .session
-            .network_setup()
-            .is_some_and(|launch| {
-                same_players(&room, launch.humans.iter().map(|human| human.name.as_str()))
-            });
-    // Keep the selected stage and carry-over in the reopened room even
-    // when a missing player means the host must start it again manually.
-    committed_room(state, Some(room))?;
+    let auto_start = starts_itself(&resume, session, reopened_players);
+    reopen_on(
+        game_config,
+        renderer,
+        route,
+        multiplayer_setup,
+        protocol,
+        wol,
+        dialogs,
+        shell_layout,
+        session,
+        session_mode,
+        process_assets,
+        strings,
+        resume.room,
+    )?;
     if auto_start {
-        super::actions::request_campaign_start(state)?;
+        super::actions::request_campaign_start(
+            game_config,
+            renderer,
+            shell_art,
+            route,
+            multiplayer_setup,
+            protocol,
+            wol,
+            dialogs,
+            shell_layout,
+            lan_service,
+            session,
+            session_mode,
+            process_assets,
+            strings,
+            false,
+        )?;
     }
     Ok(())
+}
+
+/// Whether a reopened room starts its mission without its host: only one the
+/// players voted for, and only while they are all back and nobody else is.
+fn starts_itself<'a>(
+    resume: &CampaignResume,
+    session: &MatchSession,
+    reopened_players: impl ExactSizeIterator<Item = &'a str> + Clone,
+) -> bool {
+    resume.voted
+        && same_players(&resume.room, reopened_players)
+        && session.network_setup().is_some_and(|launch| {
+            let seated = launch.humans.iter().map(|human| human.name.as_str());
+            same_players(&resume.room, seated)
+        })
 }
 
 fn same_players<'a>(
     room: &CampaignRoom,
     players: impl ExactSizeIterator<Item = &'a str> + Clone,
 ) -> bool {
-    players.len() == room.playing_sources.len()
+    players.len() == room.playing_sources().len()
         && room.player_names().all(|expected| {
             players
                 .clone()
@@ -691,34 +797,32 @@ fn selected_series<'a>(
     room: &CampaignRoom,
 ) -> Option<&'a CampaignSeries> {
     entries.iter().find(|entry| {
-        entry.id.eq_ignore_ascii_case(&room.series) && entry.manifest.digest == room.manifest_sha256
+        entry.id.eq_ignore_ascii_case(room.series()) && entry.manifest.digest == room.manifest_sha256()
     })
 }
 
-pub(super) fn visible_stage(state: &AppState) -> Option<&CampaignStage> {
-    let room = state.match_state.session.campaign_room()?;
-    let entries = &state
-        .frontend
-        .network_setup_protocol
-        .as_ref()?
-        .campaign_catalog;
-    selected_series(entries, room)?.manifest.stage(&room.stage)
+pub(super) fn visible_stage<'a>(
+    protocol: Option<&'a NetworkSetupProtocol>,
+    session: &MatchSession,
+) -> Option<&'a CampaignStage> {
+    let room = session.campaign_room()?;
+    let entries = &protocol?.campaign_catalog;
+    selected_series(entries, room)?.manifest.stage(room.stage())
 }
 
-pub(super) fn stage_label(state: &AppState) -> Option<String> {
-    let room = state.match_state.session.campaign_room()?;
-    Some(visible_stage(state).map_or_else(
-        || room.stage.clone(),
+pub(super) fn stage_label(
+    protocol: Option<&NetworkSetupProtocol>,
+    session: &MatchSession,
+) -> Option<String> {
+    let room = session.campaign_room()?;
+    Some(visible_stage(protocol, session).map_or_else(
+        || room.stage().to_owned(),
         |stage| stage.title(&crate::i18n::selected_language()).to_owned(),
     ))
 }
 
-pub(super) fn difficulty(state: &AppState) -> Option<i32> {
-    state
-        .match_state
-        .session
-        .campaign_room()
-        .map(|room| room.difficulty)
+pub(super) fn difficulty(session: &MatchSession) -> Option<i32> {
+    session.campaign_room().map(|room| room.difficulty())
 }
 
 fn choice(value: i32, text: String) -> crate::ui::multiplayer_setup::SetupChoice {
@@ -730,11 +834,26 @@ fn choice(value: i32, text: String) -> crate::ui::multiplayer_setup::SetupChoice
     }
 }
 
+/// Find the selector value without depending on the translated title or
+/// the custom campaigns preceding installed missions in the room catalog.
+pub fn installed_campaign_choice(protocol: &NetworkSetupProtocol, first_map: &str) -> Option<i32> {
+    let index = protocol.campaign_catalog.iter().position(|entry| {
+        entry.installed_label.is_some()
+            && entry
+                .manifest
+                .stages
+                .first()
+                .is_some_and(|stage| stage.map.eq_ignore_ascii_case(first_map))
+    })?;
+    i32::try_from(index + 1).ok()
+}
+
 pub(super) fn setup_selectors(
     entries: &[CampaignSeries],
     room: Option<&CampaignRoom>,
     host: bool,
     stock_mode_label: &str,
+    translate: impl Fn(&str, &str) -> String,
 ) -> Vec<crate::ui::multiplayer_setup::SetupCombo> {
     use crate::ui::multiplayer_setup::{CAMPAIGN_SERIES, CAMPAIGN_STAGE, SetupCombo};
 
@@ -746,18 +865,22 @@ pub(super) fn setup_selectors(
     choices.extend(entries.iter().enumerate().filter_map(|(index, entry)| {
         Some(choice(
             i32::try_from(index + 1).ok()?,
-            entry.manifest.title(&locale).to_owned(),
+            match &entry.installed_label {
+                Some(key) if !key.is_empty() => translate(key, &entry.manifest.stages.first()?.map),
+                Some(_) => entry.manifest.stages.first()?.map.clone(),
+                None => entry.manifest.title(&locale).to_owned(),
+            },
         ))
     }));
     let selected = if let Some(room) = room {
         Some(
             entries
                 .iter()
-                .position(|entry| entry.id.eq_ignore_ascii_case(&room.series))
+                .position(|entry| entry.id.eq_ignore_ascii_case(room.series()))
                 .map_or_else(
                     || {
                         let fallback = choices.len();
-                        choices.push(choice(-1, room.series.clone()));
+                        choices.push(choice(-1, room.series().to_owned()));
                         fallback
                     },
                     |index| index + 1,
@@ -788,14 +911,14 @@ pub(super) fn setup_selectors(
                 .collect::<Vec<_>>()
         });
         let selected = selected_series(entries, room)
-            .and_then(|entry| entry.manifest.stage_index(&room.stage))
+            .and_then(|entry| entry.manifest.stage_index(room.stage()))
             .and_then(|stage| {
                 choices
                     .iter()
                     .position(|choice| i32::try_from(stage).ok() == Some(choice.value))
             });
         let selected = selected.or_else(|| {
-            choices.push(choice(-1, room.stage.clone()));
+            choices.push(choice(-1, room.stage().to_owned()));
             Some(choices.len() - 1)
         });
         selectors.push(SetupCombo {
@@ -812,33 +935,43 @@ pub(super) fn setup_selectors(
 }
 
 pub(super) fn role_choices(
-    state: &AppState,
+    protocol: Option<&NetworkSetupProtocol>,
+    session: &MatchSession,
     name: &str,
 ) -> (
     Vec<crate::ui::multiplayer_setup::SetupChoice>,
     Option<usize>,
 ) {
-    let room = state.match_state.session.campaign_room();
+    let room = session.campaign_room();
     let assigned = room.and_then(|room| {
-        room.playing_sources
+        room.playing_sources()
             .iter()
             .find(|seat| seat.player.eq_ignore_ascii_case(name))
     });
-    stage_role_choices(visible_stage(state), assigned)
+    stage_role_choices(visible_stage(protocol, session), assigned, room)
+}
+
+/// A stage with no assignable roles has one caption for the entire roster.
+pub fn fixed_role(stage: &CampaignStage) -> Option<&'static str> {
+    stage.roles.is_empty().then(|| {
+        if stage_player_limit(stage) > 1 {
+            "VERA:CampaignSharedHouse"
+        } else {
+            "VERA:CampaignOwnHouse"
+        }
+    })
 }
 
 fn stage_role_choices(
     stage: Option<&CampaignStage>,
     assigned: Option<&PlayingSource>,
+    room: Option<&CampaignRoom>,
 ) -> (
     Vec<crate::ui::multiplayer_setup::SetupChoice>,
     Option<usize>,
 ) {
-    if stage.is_some_and(|stage| stage.roles.is_empty()) {
-        return (
-            vec![choice(-1, crate::i18n::tr("VERA:CampaignOwnHouse"))],
-            Some(0),
-        );
+    if let Some(label) = stage.and_then(fixed_role) {
+        return (vec![choice(-1, crate::i18n::tr(label))], Some(0));
     }
     let mut choices = stage.map_or_else(Vec::new, |stage| {
         stage
@@ -846,10 +979,15 @@ fn stage_role_choices(
             .iter()
             .enumerate()
             .filter_map(|(index, role)| {
-                Some(choice(
-                    i32::try_from(index).ok()?,
-                    format!("{} ({})", role.name, role.house),
-                ))
+                let mut label = format!("{} ({})", role.name, role.house);
+                if room.is_some_and(|room| {
+                    room.playing_sources().iter().any(|other| {
+                        Some(other) != assigned && other.role.eq_ignore_ascii_case(&role.name)
+                    })
+                }) {
+                    label.push('+');
+                }
+                Some(choice(i32::try_from(index).ok()?, label))
             })
             .collect::<Vec<_>>()
     });
@@ -869,27 +1007,116 @@ fn stage_role_choices(
     (choices, Some(index))
 }
 
-pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) -> Result<()> {
+pub(super) enum Edit {
+    Mission(MissionPick),
+    Combo { control: u16, row: u8, value: i32 },
+}
+
+fn select_mission(
+    game_config: Option<&GameConfig>,
+    session: &MatchSession,
+    process_assets: &ProcessAssets,
+    entries: &[CampaignSeries],
+    pick: &MissionPick,
+) -> Result<CampaignRoom> {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.id == pick.series)
+        .context("unknown campaign")?;
+    let stage = entry
+        .manifest
+        .stage(&pick.stage)
+        .context("unknown campaign mission")?;
+    let previous = session
+        .campaign_room()
+        .filter(|room| room.series() == entry.id);
+    let room = selected_room(
+        game_config,
+        session,
+        process_assets,
+        &entry.id,
+        &stage.id,
+        previous,
+        Default::default(),
+    )?;
+    ensure!(
+        room.manifest_sha256() == entry.manifest.digest,
+        "campaign catalog changed"
+    );
+    Ok(room)
+}
+
+pub(super) fn select(
+    game_config: Option<&GameConfig>,
+    renderer: &RendererState,
+    route: ShellRoute,
+    multiplayer_setup: &mut MultiplayerSetupOwner,
+    protocol: &mut Option<NetworkSetupProtocol>,
+    wol: &mut Option<WolVisit>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    edit: Edit,
+) -> Result<()> {
     use crate::ui::multiplayer_setup::{CAMPAIGN_SERIES, CAMPAIGN_STAGE};
 
-    ensure!(
-        state.match_state.session.host(),
-        "only the host assigns campaign roles"
-    );
-    if control == CAMPAIGN_SERIES && value == 0 {
-        return committed_room(state, None);
+    ensure!(session.host(), "only the host edits campaigns");
+    if matches!(
+        edit,
+        Edit::Combo {
+            control: CAMPAIGN_SERIES,
+            value: 0,
+            ..
+        }
+    ) {
+        return committed_room(
+            renderer,
+            route,
+            multiplayer_setup,
+            protocol,
+            wol,
+            dialogs,
+            shell_layout,
+            session,
+            session_mode,
+            strings,
+            None,
+        );
     }
-    if super::dialog(state).wol() && !crate::app::shell_wol::lobby_campaign_rooms(state) {
-        super::chat_notice(state, "VERA:CampaignRoomOnlineUnsupported", &[]);
+    if super::dialog(wol.as_ref(), shell_layout, session, session_mode).wol()
+        && !crate::app::shell_wol::lobby_campaign_rooms(wol.as_ref())
+    {
+        super::chat_notice(
+            renderer,
+            route,
+            multiplayer_setup,
+            wol,
+            dialogs,
+            shell_layout,
+            session,
+            session_mode,
+            strings,
+            "VERA:CampaignRoomOnlineUnsupported",
+            &[],
+        );
         return Ok(());
     }
     let next = (|| -> Result<Option<CampaignRoom>> {
-        let entries = &state
-            .frontend
-            .network_setup_protocol
-            .as_ref()
-            .context("no setup")?
-            .campaign_catalog;
+        let entries = &protocol.as_ref().context("no setup")?.campaign_catalog;
+        let (control, row, value) = match edit {
+            Edit::Mission(pick) => {
+                return select_mission(game_config, session, process_assets, entries, &pick)
+                    .map(Some);
+            }
+            Edit::Combo {
+                control,
+                row,
+                value,
+            } => (control, row, value),
+        };
         if control == CAMPAIGN_SERIES {
             let entry = entries
                 .get(usize::try_from(value - 1)?)
@@ -899,28 +1126,39 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
                 .stages
                 .first()
                 .context("campaign has no stages")?;
-            return selected_room(state, &entry.id, &first.id, None, Default::default()).map(Some);
+            return selected_room(
+                game_config,
+                session,
+                process_assets,
+                &entry.id,
+                &first.id,
+                None,
+                Default::default(),
+            )
+            .map(Some);
         }
-        let room = state
-            .match_state
-            .session
-            .campaign_room()
-            .context("no selected campaign")?;
+        let room = session.campaign_room().context("no selected campaign")?;
         let entry = selected_series(entries, room).context("campaign manifest unavailable")?;
         let index = usize::try_from(value)?;
         if control == CAMPAIGN_STAGE {
             let stage = entry.manifest.stages.get(index).context("unknown stage")?;
-            return selected_room(state, &entry.id, &stage.id, Some(room), Default::default())
-                .map(Some);
+            return selected_room(
+                game_config,
+                session,
+                process_assets,
+                &entry.id,
+                &stage.id,
+                Some(room),
+                Default::default(),
+            )
+            .map(Some);
         }
         let mut room = room.clone();
         let stage = entry
             .manifest
-            .stage(&room.stage)
+            .stage(room.stage())
             .context("unknown campaign stage")?;
-        let roster = state
-            .match_state
-            .session
+        let roster = session
             .network_setup()
             .context("no admitted campaign setup")?;
         let player = roster
@@ -934,46 +1172,322 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
             .and_then(|source| usize::try_from(source).ok())
             .context("campaign participant is not playing")?;
         let role = stage.roles.get(index).context("unknown campaign role")?;
-        if let Some(existing) = room
-            .playing_sources
-            .iter()
-            .position(|seat| seat.role.eq_ignore_ascii_case(&role.name))
-        {
-            let previous = room.playing_sources[prior].role.clone();
-            room.playing_sources[existing].role = previous;
-        }
-        room.playing_sources[prior].role.clone_from(&role.name);
+        room.assign_role(prior, &role.name);
         Ok(Some(room))
     })();
     match next {
-        Ok(room) => committed_room(state, room),
+        Ok(room) => committed_room(
+            renderer,
+            route,
+            multiplayer_setup,
+            protocol,
+            wol,
+            dialogs,
+            shell_layout,
+            session,
+            session_mode,
+            strings,
+            room,
+        ),
         Err(error) => {
             log::warn!("Campaign setup edit refused: {error:#}");
-            super::chat_notice(state, "VERA:CampaignRoomUnavailable", &[]);
+            super::chat_notice(
+                renderer,
+                route,
+                multiplayer_setup,
+                wol,
+                dialogs,
+                shell_layout,
+                session,
+                session_mode,
+                strings,
+                "VERA:CampaignRoomUnavailable",
+                &[],
+            );
             Ok(())
         }
     }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_online))]
 mod tests {
     use super::*;
     use crate::skirmish_launch::SkirmishLaunchSession;
 
+    fn two_player_launch() -> SkirmishLaunchSession {
+        let profile = crate::test_fixture::json("tools/map_observation.command-bar.example.json");
+        let mut launch: SkirmishLaunchSession =
+            serde_json::from_value(profile["launch"].clone()).unwrap();
+        launch.opponents.clear();
+        launch.ai_player_count = 0;
+        launch.humans[0].name = "ZHost".into();
+        let mut guest = launch.humans[0].clone();
+        guest.name = "AGuest".into();
+        guest.raw_slot_index = Some(1);
+        launch.humans.push(guest);
+        launch
+    }
+
     #[test]
-    fn a_stage_without_roles_shows_its_implicit_house_as_read_only() {
-        let manifest =
-            CampaignManifest::read("campaign.ini", &b"[Stage First]\nMap=stable.map\n"[..])
-                .unwrap();
+    fn a_stage_without_roles_shares_the_map_faction_unless_explicitly_solo() {
+        let manifest = CampaignManifest::read(
+            "campaign.ini",
+            &b"[Stage First]\nMap=stable.map\n[Stage Solo]\nMap=solo.map\nMaxPlayers=1\n"[..],
+        )
+        .unwrap();
         let assigned = PlayingSource {
             player: "Host".into(),
             role: String::new(),
         };
-        let (choices, selected) = stage_role_choices(Some(&manifest.stages[0]), Some(&assigned));
+        let (choices, selected) =
+            stage_role_choices(Some(&manifest.stages[0]), Some(&assigned), None);
         assert_eq!(selected, Some(0));
         assert_eq!(choices.len(), 1);
         assert_eq!(choices[0].value, -1);
-        assert_eq!(choices[0].text, crate::i18n::tr("VERA:CampaignOwnHouse"));
+        assert_eq!(choices[0].text, crate::i18n::tr("VERA:CampaignSharedHouse"));
+        let (solo, _) = stage_role_choices(manifest.stage("Solo"), Some(&assigned), None);
+        assert_eq!(solo[0].text, crate::i18n::tr("VERA:CampaignOwnHouse"));
+    }
+
+    #[test]
+    fn shared_campaign_seats_respect_stage_and_room_limits() {
+        let manifest = CampaignManifest::read(
+            "campaign.ini",
+            b"[Stage Solo]\nMap=a.map\nMaxPlayers=1\n\
+              [Stage Pair]\nMap=b.map\nMinPlayers=2\n\
+              [Stage Group]\nMap=c.map\nMaxPlayers=128\n\
+              [Stage Named]\nMap=d.map\nMaxPlayers=3\n[Roles Named]\nLead=Blue\nWing=Blue\n"
+                .as_slice(),
+        )
+        .unwrap();
+        let limits = manifest
+            .stages
+            .iter()
+            .map(stage_player_limit)
+            .collect::<Vec<_>>();
+        let cap = crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT as u8;
+        assert_eq!(limits, [1, cap, cap, 3]);
+        let (choices, selected) = stage_role_choices(manifest.stage("Pair"), None, None);
+        assert_eq!(selected, Some(0));
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].value, -1);
+        assert_eq!(choices[0].text, crate::i18n::tr("VERA:CampaignSharedHouse"));
+    }
+
+    #[test]
+    fn shared_campaign_uses_the_map_player_for_each_connected_player() {
+        use crate::app::match_runtime::session::NetworkReturnContext;
+        use crate::rules::ini_parser::IniFile;
+
+        let manifest = CampaignManifest::read(
+            "campaign.ini",
+            b"[Stage First]\nMap=first.map\n[Stage Solo]\nMap=solo.map\nMaxPlayers=1\n".as_slice(),
+        )
+        .unwrap();
+        let stage = &manifest.stages[0];
+        let launch = two_player_launch();
+        let room = CampaignRoom::new(
+            "match".into(),
+            stage.id.clone(),
+            manifest.digest.clone(),
+            "a".repeat(64),
+            "b".repeat(64),
+            1,
+            stage_player_limit(stage),
+            1,
+            Vec::new(),
+            Default::default(),
+        )
+        .with_roster(launch.humans.iter(), stage);
+        assert_eq!(room.player_names().collect::<Vec<_>>(), ["AGuest", "ZHost"]);
+        assert!(
+            room.playing_sources()
+                .iter()
+                .all(|seat| seat.role.is_empty())
+        );
+        assert!(room.validate_stage_count(&manifest.stages[1]).is_err());
+        let mut invalid = room.clone();
+        invalid.assign_role(1, "Extra");
+        assert!(invalid.compile(launch.humans.iter(), stage, 0).is_err());
+
+        let map = IniFile::from_str("[Basic]\nPlayer=Blue\n[Houses]\n0=Red\n1=Blue\n");
+        let roster = crate::map::houses::parse_house_roster(&map, &[], None);
+        let authored = room.compile(launch.humans.iter(), stage, 0).unwrap();
+        let primary_houses = authored.primary_house_names(&roster, &map).unwrap();
+        assert_eq!(primary_houses, ["Blue", "Blue"]);
+        let start = PreparedCampaignStart {
+            authored,
+            primary_houses,
+            map_name: stage.map.clone(),
+            map_source: LoadedMapSource::LegacyFallback {
+                label: stage.map.clone(),
+            },
+            map_effective_digest: room.effective_map_digest().to_owned(),
+            local_source: room.source(&launch.local_player().name),
+            game_speed: 3,
+        };
+        let mut session = MatchSession::default();
+        session.enter_network(NetworkReturnContext::LanLobby);
+        session
+            .accept_network_setup(launch, true, None, false)
+            .unwrap();
+        session.accept_campaign_room(Some(room), 3).unwrap();
+        session.prepare_network_timing(2, || 0).unwrap();
+        session.freeze_network_start(19, Some(start)).unwrap();
+        assert_eq!(session.network_source_sender(0), Some(1));
+        assert_eq!(session.network_source_sender(1), Some(0));
+        assert_eq!(session.network_owner_sources("Blue"), [0, 1]);
+        assert!(session.network_teammate_connected(0));
+        assert!(session.disconnect_network_participant(1));
+        assert!(!session.network_teammate_connected(0));
+        assert_eq!(session.network_source_owner(0).as_deref(), Some("Blue"));
+    }
+
+    #[test]
+    fn players_can_join_a_role_and_keep_it_after_roster_changes() {
+        let manifest = CampaignManifest::read(
+            "campaign.ini",
+            b"[Stage First]\nMap=a.map\n[Roles First]\nLead=Blue\nScout=Red\n\
+              [Stage Second]\nMap=b.map\n[Roles Second]\nLead=Blue\n\
+              [Stage Third]\nMap=c.map\n"
+                .as_slice(),
+        )
+        .unwrap();
+        let [first, second, third] = manifest.stages.as_slice() else {
+            unreachable!()
+        };
+        let launch = two_player_launch();
+        let mut room = CampaignRoom::new(
+            "test".into(),
+            first.id.clone(),
+            manifest.digest.clone(),
+            "a".repeat(64),
+            "b".repeat(64),
+            1,
+            stage_player_limit(first),
+            1,
+            Vec::new(),
+            Default::default(),
+        )
+        .with_roster(launch.humans.iter(), first);
+        let (choices, selected) =
+            stage_role_choices(Some(first), Some(&room.playing_sources()[1]), Some(&room));
+        assert_eq!(selected, Some(1));
+        assert_eq!(choices[0].text, "Lead (Blue)+");
+        room.assign_role(1, "Lead");
+        let room = room.with_roster(launch.humans.iter().rev(), first);
+        let start = room.compile(launch.humans.iter(), first, 0).unwrap();
+        assert_eq!(start.player_count(), 2);
+        assert!(
+            start
+                .roles()
+                .iter()
+                .all(|role| role.name == "Lead" && role.house == "Blue")
+        );
+        let room = room.with_roster(launch.humans.iter(), third);
+        assert!(
+            room.playing_sources()
+                .iter()
+                .all(|seat| seat.role.is_empty())
+        );
+        let room = room.with_roster(launch.humans.iter(), second);
+        assert!(
+            room.playing_sources()
+                .iter()
+                .all(|seat| seat.role == "Lead")
+        );
+        assert_eq!(
+            room.compile(launch.humans.iter(), second, 1)
+                .unwrap()
+                .player_count(),
+            2
+        );
+    }
+
+    #[test]
+    #[ignore = "requires retail RA2_DIR for the installed campaign maps"]
+    fn both_players_can_start_each_installed_campaign_mission_without_a_manifest() {
+        use crate::app::match_runtime::session::NetworkReturnContext;
+        use crate::assets::asset_manager::MediaArchiveMode;
+
+        let (root, assets) =
+            crate::rules::retail_ini_fixture::retail_assets().expect("retail RA2_DIR");
+        let config = GameConfig::load_with_game(Some(&root)).unwrap();
+        let mut process = ProcessAssets::new(MediaArchiveMode::STOCK_DIGITAL, false);
+        process.reload_campaigns(&assets);
+        process.return_from_loading(assets);
+        let mut session = MatchSession::default();
+        session.enter_network(NetworkReturnContext::LanLobby);
+        session
+            .accept_network_setup(two_player_launch(), true, None, false)
+            .unwrap();
+        let entries = discover(Some(&config), &process);
+        for first in ["ALL01UMD.MAP", "SOV01UMD.MAP"] {
+            let entry = entries
+                .iter()
+                .find(|series| series.manifest.stages[0].map.eq_ignore_ascii_case(first))
+                .unwrap();
+            assert_eq!(entry.manifest.stages.len(), 7, "{first}");
+            for (index, stage) in entry.manifest.stages.iter().enumerate() {
+                let pick = MissionPick {
+                    series: entry.id.clone(),
+                    stage: stage.id.clone(),
+                };
+                let room =
+                    select_mission(Some(&config), &session, &process, &entries, &pick).unwrap();
+                assert!(session.campaign_room().is_none());
+                assert_eq!(room.stage(), stage.id);
+                assert_eq!(room.series(), entry.id);
+                assert_eq!(room.attempt, 1);
+                let wire = serde_json::to_vec(&room).unwrap();
+                let received: CampaignRoom = serde_json::from_slice(&wire).unwrap();
+                let start = prepare_current(Some(&config), &session, &process, &received).unwrap();
+                assert_eq!(start.primary_houses.len(), 2);
+                assert_eq!(start.primary_houses[0], start.primary_houses[1]);
+                assert_eq!(start.local_source, Some(1));
+                assert_eq!(start.map_name, stage.map);
+                assert_eq!(start.authored.mission_counter(), (index + 1) as i32);
+                assert_eq!(
+                    stage.routes.get("next").copied(),
+                    (index < 6).then_some(index + 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn installed_campaign_choice_ignores_custom_duplicates_and_translated_names() {
+        use crate::ui::multiplayer_setup::{SetupDialog, SetupFlavor};
+        let mut protocol = NetworkSetupProtocol::new(
+            SetupDialog {
+                host: true,
+                flavor: SetupFlavor::Lan,
+                modern: false,
+            },
+            false,
+        );
+        for (id, label) in [("custom", None), ("installed/0", Some("TITLE"))] {
+            protocol.campaign_catalog.push(CampaignSeries {
+                id: id.into(),
+                manifest: CampaignManifest::read(
+                    "campaign.ini",
+                    &b"[Stage First]\nMap=All01umd.map\n"[..],
+                )
+                .unwrap(),
+                installed_label: label.map(str::to_owned),
+                mission_keys: Vec::new(),
+            });
+        }
+        let selectors = setup_selectors(&protocol.campaign_catalog, None, true, "Spiel", |_, _| {
+            "Alliierte".into()
+        });
+        let installed = &selectors[0].choices[2];
+        assert_eq!(installed.text, "Alliierte");
+        assert_eq!(
+            installed_campaign_choice(&protocol, "ALL01UMD.MAP"),
+            Some(installed.value)
+        );
+        assert_eq!(installed_campaign_choice(&protocol, "Other.map"), None);
     }
 
     #[test]
@@ -986,8 +1500,12 @@ mod tests {
         let series = [CampaignSeries {
             id: "match".into(),
             manifest,
+            installed_label: None,
+            mission_keys: Vec::new(),
         }];
-        let selectors = setup_selectors(&series, None, true, "Kooperativ");
+        let selectors = setup_selectors(&series, None, true, "Kooperativ", |_, fallback| {
+            fallback.to_owned()
+        });
         let combo = &selectors[0];
         assert_eq!(combo.id, crate::ui::multiplayer_setup::CAMPAIGN_SERIES);
         assert_eq!(combo.selected, Some(0));
@@ -1002,24 +1520,17 @@ mod tests {
             &b"[Stage First]\nMap=stable.map\nMinPlayers=2\nMaxPlayers=2\n[Roles First]\nBob=Shared\nAlice=Shared\n[Grants First]\nBob.Third=FullControl\nAlice.Third=UnitsOnly\nAlice.Fourth=FullControl\n"[..],
         ).unwrap();
         let stage = &manifest.stages[0];
-        let profile = crate::test_fixture::json("tools/map_observation.command-bar.example.json");
-        let mut launch: SkirmishLaunchSession =
-            serde_json::from_value(profile["launch"].clone()).unwrap();
-        launch.humans[0].name = "ZHost".into();
-        let mut guest = launch.humans[0].clone();
-        guest.name = "AGuest".into();
-        guest.raw_slot_index = Some(1);
-        launch.humans.push(guest);
-        let room = CampaignRoom {
-            series: "match".into(),
-            stage: "First".into(),
-            manifest_sha256: manifest.digest.clone(),
-            map_sha256: "a".repeat(64),
-            effective_map_digest: "b".repeat(64),
-            attempt: 1,
-            player_limit: 2,
-            difficulty: 2,
-            playing_sources: vec![
+        let mut launch = two_player_launch();
+        let room = CampaignRoom::new(
+            "match".into(),
+            "First".into(),
+            manifest.digest.clone(),
+            "a".repeat(64),
+            "b".repeat(64),
+            1,
+            2,
+            2,
+            vec![
                 PlayingSource {
                     player: "AGuest".into(),
                     role: "Alice".into(),
@@ -1029,8 +1540,8 @@ mod tests {
                     role: "Bob".into(),
                 },
             ],
-            carry_over: Default::default(),
-        };
+            Default::default(),
+        );
         let start = room.compile(launch.humans.iter(), stage, 0).unwrap();
         assert_eq!(room.source("ZHOST"), Some(1));
         assert_eq!(start.roles()[0].name, "Alice");
@@ -1049,9 +1560,7 @@ mod tests {
 
     #[test]
     fn continuation_checks_minimum_against_the_surviving_roster() {
-        use crate::app::match_runtime::session::{
-            CampaignResult, MatchSession, NetworkReturnContext,
-        };
+        use crate::app::match_runtime::session::{CampaignResult, MatchSession, NetworkReturnContext};
         use crate::sim::house_state::HouseOutcomeKind;
         use crate::sim::world::Simulation;
 
@@ -1061,27 +1570,19 @@ mod tests {
         )
         .unwrap();
         let stage = &manifest.stages[0];
-        let profile = crate::test_fixture::json("tools/map_observation.command-bar.example.json");
-        let mut launch: SkirmishLaunchSession =
-            serde_json::from_value(profile["launch"].clone()).unwrap();
-        launch.opponents.clear();
-        launch.ai_player_count = 0;
-        let mut guest = launch.humans[0].clone();
-        guest.name = "Guest".into();
-        guest.raw_slot_index = Some(1);
-        launch.humans.push(guest);
-        let room = CampaignRoom {
-            series: "match".into(),
-            stage: "First".into(),
-            manifest_sha256: manifest.digest.clone(),
-            map_sha256: "a".repeat(64),
-            effective_map_digest: "b".repeat(64),
-            attempt: 1,
-            player_limit: 2,
-            difficulty: 1,
-            playing_sources: Vec::new(),
-            carry_over: Default::default(),
-        }
+        let launch = two_player_launch();
+        let room = CampaignRoom::new(
+            "match".into(),
+            "First".into(),
+            manifest.digest.clone(),
+            "a".repeat(64),
+            "b".repeat(64),
+            1,
+            2,
+            1,
+            Vec::new(),
+            Default::default(),
+        )
         .with_roster(launch.humans.iter(), stage);
         let start = PreparedCampaignStart {
             authored: room.compile(launch.humans.iter(), stage, 0).unwrap(),
@@ -1090,7 +1591,7 @@ mod tests {
             map_source: LoadedMapSource::LegacyFallback {
                 label: "first.map".into(),
             },
-            map_effective_digest: room.effective_map_digest.clone(),
+            map_effective_digest: room.effective_map_digest().to_owned(),
             local_source: room.source(&launch.local_player().name),
             game_speed: 3,
         };
@@ -1115,7 +1616,58 @@ mod tests {
         session.open_campaign_result(result).unwrap();
 
         let retry = room.with_roster(session.campaign_launch_humans(), stage);
-        assert_eq!(retry.player_names().collect::<Vec<_>>(), ["Player"]);
+        assert_eq!(retry.player_names().collect::<Vec<_>>(), ["ZHost"]);
         assert!(retry.validate_stage_count(stage).is_err());
+    }
+
+    /// A voted mission starts once its players, and nobody else, are back in
+    /// their seats. One whose start was called off waits for the host.
+    #[test]
+    fn only_a_voted_mission_with_its_own_players_starts_by_itself() {
+        use crate::app::match_runtime::session::NetworkReturnContext;
+
+        let manifest =
+            CampaignManifest::read("campaign.ini", &b"[Stage First]\nMap=first.map\n"[..]).unwrap();
+        let launch = two_player_launch();
+        let room = CampaignRoom::new(
+            "match".into(),
+            "First".into(),
+            manifest.digest.clone(),
+            "a".repeat(64),
+            "b".repeat(64),
+            1,
+            2,
+            1,
+            Vec::new(),
+            Default::default(),
+        )
+        .with_roster(launch.humans.iter(), &manifest.stages[0]);
+        let seated = |players: usize| {
+            let mut launch = launch.clone();
+            launch.humans.truncate(players);
+            let mut session = MatchSession::default();
+            session.enter_network(NetworkReturnContext::Wol);
+            session
+                .accept_network_setup(launch, true, None, false)
+                .unwrap();
+            session
+        };
+        for (voted, seats, players, starts) in [
+            (true, 2, &["zhost", "aguest"][..], true),
+            (false, 2, &["zhost", "aguest"], false),
+            (true, 1, &["zhost", "aguest"], false),
+            (true, 2, &["zhost"], false),
+            (true, 2, &["zhost", "newguest"], false),
+        ] {
+            let resume = CampaignResume {
+                room: room.clone(),
+                voted,
+            };
+            assert_eq!(
+                starts_itself(&resume, &seated(seats), players.iter().copied()),
+                starts,
+                "voted {voted}, {seats} seated, {players:?} back"
+            );
+        }
     }
 }

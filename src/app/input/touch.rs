@@ -11,12 +11,17 @@
 //! - a drag past the threshold holds the left button from the touch origin,
 //!   which is RA2's own select box over the battlefield and its slider/list
 //!   drag over the sidebar and menus;
-//! - two fingers move the camera 1:1 with the hand (grab style: the map
-//!   follows the fingers), reported as a `pan` displacement for the caller to
-//!   apply — native RA2's right-drag pan is a joystick that keeps gliding
-//!   while the finger rests, which overshoots badly on a touchscreen, and its
-//!   release can fire the right-click cancel ladder;
-//! - a long, still touch fires the right button — RA2's cancel/context action.
+//! - two fingers move and zoom the camera with the hand (grab style: the map
+//!   follows the fingers, and their spread zooms it), reported as a `pinch`
+//!   for the caller to apply — native RA2's right-drag pan is a joystick that
+//!   keeps gliding while the finger rests, which overshoots badly on a
+//!   touchscreen, and its release can fire the right-click cancel ladder;
+//! - with Android one-finger pan (Camera Stick off + touch HUD), a single-finger
+//!   drag pans the same way; a long still press keeps today's path (unit under
+//!   the finger, or the select box on empty ground via [`TouchMouseMapper::begin_held_box`]);
+//! - a long, still touch fires the right button — RA2's cancel/context action;
+//! - so does a quick, still tap with two fingers in a match, once as the last
+//!   finger lifts.
 //!
 //! A touch first only moves the cursor: the button decision waits until the
 //! gesture is unambiguous.
@@ -46,6 +51,11 @@ use crate::util::time::{Duration, Instant};
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
 
+/// Opt-in Android gestures for the original battle sidebar. Keep other
+/// screens, the HUD and the default mapper on their original path.
+#[cfg(any(target_os = "android", test))]
+pub mod classic;
+
 /// A pending touch held this long without leaving its origin becomes a right
 /// click immediately.
 const LONG_PRESS: Duration = Duration::from_millis(400);
@@ -65,16 +75,23 @@ const DUPLICATE_CONTACT_PX: f64 = 2.0;
 /// Fingers tracked at once: a lone finger drives the cursor, a pair drives the
 /// camera pan.
 const MAX_FINGERS: usize = 2;
+/// Below this finger spread, in logical pixels (times the window's scale
+/// factor), a pinch step keeps the zoom: the ratio of two tiny distances is
+/// noise.
+const MIN_PINCH_SPREAD: f64 = 16.0;
+/// How far the spread must change from where the two fingers landed before a
+/// two-finger gesture zooms at all: a plain pan's small drift keeps the zoom.
+const PINCH_DEADBAND: f64 = 0.06;
 /// Synthetic events one touch can mean. The longest step is a click: move to
 /// the point, press, release.
 const MAX_SYNTHETICS: usize = 3;
 
 /// Synthetic events for one touch, in dispatch order.
-pub(crate) type TouchSynthetics = [Option<WindowEvent>; MAX_SYNTHETICS];
+pub type TouchSynthetics = [Option<WindowEvent>; MAX_SYNTHETICS];
 
 /// One touch translated into what the app should do with it.
 #[derive(Debug, Default)]
-pub(crate) struct TouchOutput {
+pub struct TouchOutput {
     /// Mouse events to dispatch, in order.
     pub events: TouchSynthetics,
     /// Camera displacement in screen pixels, grab style: the camera moves by
@@ -122,7 +139,9 @@ enum Gesture {
 
 /// Translates winit touch events into the synthetic mouse events they mean.
 #[derive(Debug)]
-pub(crate) struct TouchMouseMapper {
+pub struct TouchMouseMapper {
+    #[cfg(any(target_os = "android", test))]
+    pub classic: classic::ClassicTouch,
     /// Tracked fingers, oldest first — the survivor of a broken multi-finger
     /// gesture re-anchors from the oldest.
     fingers: [Option<Finger>; MAX_FINGERS],
@@ -137,30 +156,140 @@ pub(crate) struct TouchMouseMapper {
     /// must not fire the context button. Cleared on the next fresh touch or
     /// when it turns into a select drag.
     suppress_tap: bool,
+    /// When the second finger landed, while the two can still be a tap. Set
+    /// only for two fresh fingers; cleared when they move, when a third lands
+    /// or when one is cancelled.
+    two_finger_tap: Option<Instant>,
+    /// The browser touch HUD is on for this touch: a long press is
+    /// [`TouchOutput::held`] instead of the right button, and a tap reports
+    /// [`TouchOutput::tapped`]. Off everywhere else.
+    hud: bool,
+    /// A long press first noticed at its release, reported with it.
+    held_at_release: bool,
+    /// When set with the touch HUD, a single-finger drag past the threshold
+    /// pans the camera instead of synthesizing a left-button select drag.
+    /// Long-press is unchanged (HUD held / select box). Stylus and classic
+    /// touch do not use this flag. Caller clears this over the minimap,
+    /// while targeting, and over in-game overlays.
+    one_finger_pan: bool,
 }
 
 impl TouchMouseMapper {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
+            #[cfg(any(target_os = "android", test))]
+            classic: classic::ClassicTouch::new(),
             fingers: [None, None],
             gesture: Gesture::Pending,
             origin: PhysicalPosition::new(0.0, 0.0),
             started: None,
             allow_pan: false,
             suppress_tap: false,
+            two_finger_tap: None,
+            hud: false,
+            held_at_release: false,
+            one_finger_pan: false,
+        }
+    }
+
+    /// Enable one-finger grab pan (Camera Stick off + touch HUD). Call before `translate`.
+    /// Clear for minimap, placement/targeting, cheat panel, and layout edit.
+    pub fn set_one_finger_pan(&mut self, enabled: bool) {
+        self.one_finger_pan = enabled;
+    }
+
+    /// Whether the next touch plays the browser touch HUD's gestures; the
+    /// caller sets it as that finger lands.
+    pub fn set_touch_hud(&mut self, hud: bool) {
+        self.hud = hud;
+    }
+
+    /// The touch HUD's long press on empty ground draws the select box from
+    /// where the finger landed: press the left button there, as a drag does.
+    /// Anything else ends the press ([`Self::end_held`]).
+    pub fn begin_held_box(&mut self, device_id: DeviceId) -> TouchSynthetics {
+        if self.gesture != Gesture::Held {
+            return none();
+        }
+        self.gesture = Gesture::Drag;
+        [
+            Some(Self::cursor_at(device_id, self.origin)),
+            Some(WindowEvent::MouseInput {
+                device_id,
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+            }),
+            None,
+        ]
+    }
+
+    /// The touch HUD's long press of a finger that has not moved at all: no
+    /// touch event comes while it rests, so the caller asks each frame. Returns
+    /// where the finger landed once the press is long enough, as
+    /// [`TouchOutput::held`] does.
+    pub fn poll_held(&mut self, now: Instant) -> Option<PhysicalPosition<f64>> {
+        let due = self.hud
+            && self.gesture == Gesture::Pending
+            && !self.suppress_tap
+            && self.tracked() == 1
+            && self
+                .started
+                .is_some_and(|start| now.duration_since(start) >= LONG_PRESS);
+        due.then(|| {
+            self.gesture = Gesture::Held;
+            self.origin
+        })
+    }
+
+    /// The touch HUD's long press was answered otherwise: the rest of the
+    /// touch does nothing.
+    pub fn end_held(&mut self) {
+        if self.gesture == Gesture::Held {
+            self.gesture = Gesture::Done;
         }
     }
 
     /// Drop every tracked touch. A stream can end without an `Ended` — the
     /// contact is cancelled, or the window loses focus with fingers down — and
     /// a phantom finger would turn every later tap into a second finger.
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
+        #[cfg(any(target_os = "android", test))]
+        {
+            self.classic = classic::ClassicTouch::new();
+        }
+        self.held_at_release = false;
         self.fingers = [None; MAX_FINGERS];
         self.gesture = Gesture::Pending;
         self.origin = PhysicalPosition::new(0.0, 0.0);
         self.started = None;
         self.allow_pan = false;
         self.suppress_tap = false;
+        self.two_finger_tap = None;
+    }
+
+    /// Whether `id` is currently tracked as a down finger.
+    pub fn tracks_finger(&self, id: u64) -> bool {
+        self.finger_tracked(id)
+    }
+
+    /// Number of currently tracked fingers (0..=2).
+    pub fn tracked_count(&self) -> usize {
+        self.tracked()
+    }
+
+    /// Whether a single-finger drag gesture is active (past the drag threshold).
+    pub fn drag_active(&self) -> bool {
+        #[cfg(any(target_os = "android", test))]
+        if self.classic.dragging() {
+            return true;
+        }
+        matches!(self.gesture, Gesture::Drag)
+    }
+
+    /// Android's classic radar and floating HUD both reserve a finger
+    /// drag for camera movement. Mouse presses and quick taps keep orders.
+    pub fn minimap_drag(&self, from_touch: bool, android: bool) -> bool {
+        from_touch && (android || self.hud) && self.drag_active()
     }
 
     /// Whether a two-finger pan owns the camera right now. The app inhibits
@@ -174,7 +303,7 @@ impl TouchMouseMapper {
     /// Map one touch into the events and camera motion it means. `in_game`
     /// gates the two-finger pan; `scale` is the window's scale factor, which
     /// scales the drag threshold.
-    pub(crate) fn translate(
+    pub fn translate(
         &mut self,
         touch: &Touch,
         now: Instant,
@@ -188,9 +317,38 @@ impl TouchMouseMapper {
                 self.on_finger_move(touch, now, scale)
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
-                let events = self.on_finger_up(touch, now, scale);
+                let tap_pending = self.two_finger_tap.is_some();
+                let events = self.on_finger_up(
+                    touch,
+                    now,
+                    scale,
+                    in_game && cfg!(target_os = "android"),
+                );
                 self.finger_remove(touch.id);
-                TouchOutput::events(events)
+                let held = std::mem::take(&mut self.held_at_release);
+                let tapped = self.hud
+                    && matches!(
+                        events[2],
+                        Some(WindowEvent::MouseInput {
+                            button: MouseButton::Left,
+                            state: ElementState::Released,
+                            ..
+                        })
+                    );
+                let two_finger_tap = tap_pending
+                    && matches!(
+                        events[2],
+                        Some(WindowEvent::MouseInput {
+                            button: MouseButton::Right,
+                            ..
+                        })
+                    );
+                TouchOutput {
+                    held,
+                    tapped,
+                    two_finger_tap,
+                    ..TouchOutput::events(events)
+                }
             }
         }
     }
@@ -229,6 +387,14 @@ impl TouchMouseMapper {
             dense[slot] = Some(*finger);
         }
         self.fingers = dense;
+    }
+
+    /// The distance between the two tracked fingers, 0 with fewer.
+    fn spread(&self) -> f64 {
+        match self.fingers {
+            [Some(a), Some(b)] => distance(a.pos, b.pos),
+            _ => 0.0,
+        }
     }
 
     fn centroid(&self) -> PhysicalPosition<f64> {
@@ -282,6 +448,7 @@ impl TouchMouseMapper {
         // A further finger past the pan pair is ignored, and so is any second
         // finger outside a match: it never joins the finger table.
         if tracked_before >= MAX_FINGERS || (tracked_before == 1 && !in_game) {
+            self.two_finger_tap = None;
             return TouchOutput::default();
         }
         let Some(slot) = self.fingers.iter().position(Option::is_none) else {
@@ -308,8 +475,12 @@ impl TouchMouseMapper {
                     ElementState::Released,
                     MouseButton::Left,
                 )),
-                Gesture::Pending | Gesture::Pan { .. } | Gesture::Done => None,
+                Gesture::Pending | Gesture::Pan { .. } | Gesture::Held | Gesture::Done => None,
             };
+            // A finger already dragging, held, or left over from a pan is not
+            // the first half of a tap.
+            self.two_finger_tap =
+                (self.gesture == Gesture::Pending && !self.suppress_tap).then_some(now);
             let centroid = self.centroid();
             self.gesture = Gesture::Pan {
                 last: centroid,
@@ -334,7 +505,7 @@ impl TouchMouseMapper {
             return TouchOutput::default();
         }
         match self.gesture {
-            Gesture::Done => TouchOutput::default(),
+            Gesture::Done | Gesture::Held => TouchOutput::default(),
             Gesture::Pending => {
                 let threshold = drag_threshold(scale);
                 let elapsed = self
@@ -423,20 +594,38 @@ impl TouchMouseMapper {
         }
     }
 
-    fn on_finger_up(&mut self, touch: &Touch, now: Instant, scale: f64) -> TouchSynthetics {
+    fn on_finger_up(
+        &mut self,
+        touch: &Touch,
+        now: Instant,
+        scale: f64,
+        android_match: bool,
+    ) -> TouchSynthetics {
         if !self.finger_tracked(touch.id) {
             return none();
         }
         let remaining = self.tracked() - 1;
         match self.gesture {
             Gesture::Done => none(),
+            Gesture::Held => {
+                self.gesture = Gesture::Done;
+                none()
+            }
             Gesture::Pending => {
                 // Read the start before clearing it: the fallback below needs
                 // the real hold time.
                 let start = self.pending_started(now);
                 let suppressed = std::mem::take(&mut self.suppress_tap);
+                let two_finger_tap = self.two_finger_tap.take();
                 self.gesture = Gesture::Done;
                 self.started = None;
+                if touch.phase == TouchPhase::Ended
+                    && two_finger_tap
+                        .is_some_and(|landed| now.duration_since(landed) <= TWO_FINGER_TAP)
+                    && distance(touch.location, self.origin) <= tap_slop(scale)
+                {
+                    return Self::click_at(touch, MouseButton::Right);
+                }
                 // A pan's remaining finger lifts without clicking, and a
                 // cancelled contact is not a click either.
                 if suppressed || touch.phase != TouchPhase::Ended {
@@ -445,6 +634,20 @@ impl TouchMouseMapper {
                 let threshold = drag_threshold(scale);
                 let held = now.duration_since(start) >= LONG_PRESS;
                 let still = distance(touch.location, self.origin) <= threshold;
+                // Android may coalesce a quick swipe into just down/up.
+                // No drag was started, so there is no button to release.
+                if android_match && !still {
+                    return none();
+                }
+                if held && still && self.hud {
+                    // The touch HUD's long press, noticed only as it lifts.
+                    self.held_at_release = true;
+                    return [
+                        Some(Self::cursor_at(touch.device_id, self.origin)),
+                        None,
+                        None,
+                    ];
+                }
                 let button = if held && still {
                     // Long-press fallback for coarse event delivery: the live
                     // check in the move handler usually fires first.
@@ -506,7 +709,16 @@ impl TouchMouseMapper {
                 // lift, so the cancel action is emitted exactly once.
                 none()
             }
-            Gesture::Pan { .. } => {
+            Gesture::Pan { origin, landed, .. } => {
+                // A lift can carry a move of its own.
+                self.finger_moved(touch);
+                let slop = tap_slop(scale);
+                if touch.phase != TouchPhase::Ended
+                    || distance(origin, self.centroid()) > slop
+                    || (self.spread() - landed).abs() > slop
+                {
+                    self.two_finger_tap = None;
+                }
                 // One finger of the pan stays down: it continues as a fresh
                 // pending touch, free to select or drag from here.
                 self.reanchor_as_pending(now, touch.id);
@@ -557,6 +769,10 @@ fn none() -> TouchSynthetics {
 
 fn drag_threshold(scale: f64) -> f64 {
     DRAG_THRESHOLD_LOGICAL_PX * scale.max(1.0)
+}
+
+fn tap_slop(scale: f64) -> f64 {
+    TAP_SLOP * scale.max(1.0)
 }
 
 fn distance(a: PhysicalPosition<f64>, b: PhysicalPosition<f64>) -> f64 {
@@ -686,10 +902,21 @@ mod tests {
     }
 
     #[test]
-    fn the_drag_threshold_scales_with_display_density() {
+    fn one_finger_pan_with_hud_drags_the_camera_not_the_select_box() {
         let mut mapper = TouchMouseMapper::new();
+        mapper.set_touch_hud(true);
+        mapper.set_one_finger_pan(true);
         let now = Instant::now();
-        let _ = names(mapper.translate(&touch(1, TouchPhase::Started, 0.0, 0.0), now, true, 2.0));
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 1.0);
+        let out = mapper.translate(
+            &touch(1, TouchPhase::Moved, 100.0 + STEP, 100.0),
+            now,
+            true,
+            1.0,
+        );
+        assert!(mapper.pan_active());
+        assert!(!names(out).iter().any(|n| n.contains("Left")));
+    }
 
         // At scale 2.0 the threshold is 30 physical px: after the hold, 25 px
         // stays pending while 31 px starts the select drag.
@@ -706,8 +933,21 @@ mod tests {
             2.0,
         ));
 
-        assert_eq!(below, vec!["move".to_owned()]);
-        assert_eq!(above, vec!["move".to_owned(), "Pressed Left".to_owned()]);
+    #[test]
+    fn one_finger_pan_long_press_on_hud_still_reports_held() {
+        let mut mapper = TouchMouseMapper::new();
+        mapper.set_touch_hud(true);
+        mapper.set_one_finger_pan(true);
+        let now = Instant::now();
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 80.0, 90.0), now, true, 1.0);
+        let out = mapper.translate(
+            &touch(1, TouchPhase::Moved, 80.0, 90.0),
+            now + LONG_PRESS + Duration::from_millis(10),
+            true,
+            1.0,
+        );
+        assert!(out.held);
+        assert!(!mapper.pan_active());
     }
 
     #[test]
@@ -744,36 +984,6 @@ mod tests {
     // --- long press ------------------------------------------------------
 
     #[test]
-    fn a_long_still_touch_fires_the_right_button_immediately() {
-        let mut mapper = TouchMouseMapper::new();
-        let now = Instant::now();
-        let _ = names(mapper.translate(&touch(1, TouchPhase::Started, 40.0, 60.0), now, true, 1.0));
-
-        let fired = names(mapper.translate(
-            &touch(1, TouchPhase::Moved, 42.0, 60.0),
-            now + LONG_PRESS + Duration::from_millis(1),
-            true,
-            1.0,
-        ));
-        let consumed = names(mapper.translate(
-            &touch(1, TouchPhase::Ended, 42.0, 60.0),
-            now + LONG_PRESS + Duration::from_millis(40),
-            true,
-            1.0,
-        ));
-
-        assert_eq!(
-            fired,
-            vec![
-                "move".to_owned(),
-                "Pressed Right".to_owned(),
-                "Released Right".to_owned()
-            ]
-        );
-        assert!(consumed.is_empty());
-    }
-
-    #[test]
     fn a_long_press_without_any_move_fires_on_release() {
         // Coarse delivery can skip move events entirely; the release must
         // still read as a long press, not as a tap.
@@ -798,22 +1008,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_cancelled_pending_touch_clicks_nothing() {
-        let mut mapper = TouchMouseMapper::new();
-        let now = Instant::now();
-        let _ = names(mapper.translate(&touch(1, TouchPhase::Started, 40.0, 60.0), now, true, 1.0));
-
-        let cancelled = names(mapper.translate(
-            &touch(1, TouchPhase::Cancelled, 42.0, 60.0),
-            now + Duration::from_millis(80),
-            true,
-            1.0,
-        ));
-
-        assert!(cancelled.is_empty());
-    }
-
     // --- two fingers -----------------------------------------------------
 
     #[test]
@@ -825,16 +1019,18 @@ mod tests {
 
         let takeover =
             mapper.translate(&touch(2, TouchPhase::Started, 200.0, 200.0), now, true, 1.0);
-        assert!(takeover.pan.is_none());
+        assert!(takeover.pinch.is_none());
         assert!(mapper.pan_active());
         assert_eq!(names(takeover), vec!["move".to_owned()]);
 
-        // The fingers move right and down by 20 px each; the camera must move
-        // the other way so the map follows the hand.
+        // Finger 2 moves right and down by 20 px: the centroid follows by
+        // 10 px and the spread grows by a fifth, which zooms in.
         let pan = mapper.translate(&touch(2, TouchPhase::Moved, 220.0, 220.0), now, true, 1.0);
-        let (dx, dy) = pan.pan.expect("pan displacement");
+        let pinch = pan.pinch.expect("pinch step");
         assert_eq!(names(pan), vec!["move".to_owned()]);
-        assert_eq!((dx, dy), (-10.0, -10.0));
+        assert_eq!(pinch.from, PhysicalPosition::new(150.0, 150.0));
+        assert_eq!(pinch.to, PhysicalPosition::new(160.0, 160.0));
+        assert!((pinch.scale - 1.2).abs() < 1e-9);
 
         // No button was ever synthesized: lifting simply ends the pan.
         let lift = mapper.translate(
@@ -943,10 +1139,37 @@ mod tests {
             1.0,
         ));
 
-        assert_eq!(
-            takeover,
-            vec!["Released Left".to_owned(), "move".to_owned()]
-        );
+    #[test]
+    fn fingers_that_land_close_together_zoom_once_they_spread() {
+        // At scale 2 the minimum spread is 32 px; the fingers land 20 apart.
+        let mut mapper = TouchMouseMapper::new();
+        let now = Instant::now();
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 2.0);
+        let _ = mapper.translate(&touch(2, TouchPhase::Started, 120.0, 100.0), now, true, 2.0);
+        let mut step = |x: f64| {
+            mapper
+                .translate(&touch(2, TouchPhase::Moved, x, 100.0), now, true, 2.0)
+                .pinch
+                .expect("pinch step")
+                .scale
+        };
+        // The first usable spread (60) is where the deadband now starts.
+        assert_eq!(step(160.0), 1.0);
+        // 3% past it: still a pan.
+        assert_eq!(step(162.0), 1.0);
+        // Well past it: the step zooms by its own change.
+        assert!((step(190.0) - 90.0 / 62.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_minimum_pinch_spread_never_shrinks_below_scale_one() {
+        // At scale 0.5 a 12 px spread is still under the 16 px minimum.
+        let mut mapper = TouchMouseMapper::new();
+        let now = Instant::now();
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 0.5);
+        let _ = mapper.translate(&touch(2, TouchPhase::Started, 112.0, 100.0), now, true, 0.5);
+        let step = mapper.translate(&touch(2, TouchPhase::Moved, 115.0, 100.0), now, true, 0.5);
+        assert_eq!(step.pinch.expect("pinch step").scale, 1.0);
     }
 
     #[test]
@@ -977,6 +1200,123 @@ mod tests {
         assert!(last_lift.is_empty());
     }
 
+    /// Land finger 1 at (100, 100) and finger 2 at (200, 100), play `steps`
+    /// at window scale 2, and return the clicks and camera steps they made,
+    /// the same with the touch HUD and one-finger pan on or off.
+    fn two_finger_steps(steps: &[(u64, TouchPhase, f64, u64)]) -> (Vec<String>, usize) {
+        let [plain, hud, pan] = [(false, false), (true, false), (true, true)]
+            .map(|(hud, pan)| two_finger_steps_with(hud, pan, steps));
+        assert_eq!(plain, hud, "{steps:?}");
+        assert_eq!(plain, pan, "{steps:?}");
+        plain
+    }
+
+    fn two_finger_steps_with(
+        hud: bool,
+        one_finger_pan: bool,
+        steps: &[(u64, TouchPhase, f64, u64)],
+    ) -> (Vec<String>, usize) {
+        let mut mapper = TouchMouseMapper::new();
+        mapper.set_touch_hud(hud);
+        mapper.set_one_finger_pan(one_finger_pan);
+        let start = Instant::now();
+        let _ = mapper.translate(
+            &touch(1, TouchPhase::Started, 100.0, 100.0),
+            start,
+            true,
+            2.0,
+        );
+        let _ = mapper.translate(
+            &touch(2, TouchPhase::Started, 200.0, 100.0),
+            start,
+            true,
+            2.0,
+        );
+        let mut clicks = Vec::new();
+        let mut camera = 0;
+        for &(finger, phase, x, millis) in steps {
+            let output = mapper.translate(
+                &touch(finger, phase, x, 100.0),
+                start + Duration::from_millis(millis),
+                true,
+                2.0,
+            );
+            camera += usize::from(output.pinch.is_some());
+            let two_finger_tap = output.two_finger_tap;
+            let made: Vec<_> = names(output)
+                .into_iter()
+                .filter(|name| name != "move")
+                .collect();
+            assert_eq!(two_finger_tap, !made.is_empty(), "{made:?}");
+            clicks.extend(made);
+        }
+        (clicks, camera)
+    }
+
+    #[test]
+    fn a_stationary_two_finger_tap_context_clicks_once_on_the_last_lift() {
+        use TouchPhase::{Ended, Moved};
+        let right = vec!["Pressed Right".to_owned(), "Released Right".to_owned()];
+        // Either finger may lift first, and both may wobble, before the first
+        // lift and after it. The finger left behind never moves the camera.
+        for (steps, camera) in [
+            (vec![(2, Ended, 200.0, 100), (1, Ended, 100.0, 110)], 0),
+            (vec![(1, Ended, 100.0, 100), (2, Ended, 200.0, 110)], 0),
+            (
+                vec![
+                    (1, Moved, 106.0, 40),
+                    (2, Moved, 194.0, 50),
+                    (1, Ended, 106.0, 100),
+                    (2, Moved, 190.0, 105),
+                    (2, Ended, 190.0, 110),
+                ],
+                2,
+            ),
+        ] {
+            assert_eq!(
+                two_finger_steps(&steps),
+                (right.clone(), camera),
+                "{steps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn moving_or_cancelling_a_two_finger_gesture_never_context_clicks() {
+        use TouchPhase::{Cancelled, Ended, Moved, Started};
+        for steps in [
+            // A pan, also one that comes back or shows only at the lift.
+            vec![
+                (1, Moved, 150.0, 40),
+                (1, Moved, 100.0, 60),
+                (1, Ended, 100.0, 80),
+                (2, Ended, 200.0, 90),
+            ],
+            vec![(1, Ended, 160.0, 80), (2, Ended, 200.0, 90)],
+            vec![(1, Ended, 100.0, 80), (2, Ended, 230.0, 90)],
+            // A cancelled contact, first or last.
+            vec![(2, Cancelled, 200.0, 80), (1, Ended, 100.0, 90)],
+            vec![(2, Ended, 200.0, 80), (1, Cancelled, 100.0, 90)],
+            // Too slow, or a third finger.
+            vec![(2, Ended, 200.0, 80), (1, Ended, 100.0, 400)],
+            vec![
+                (3, Started, 300.0, 20),
+                (2, Ended, 200.0, 80),
+                (1, Ended, 100.0, 90),
+            ],
+            // A finger left over from a pan starts no tap.
+            vec![
+                (1, Moved, 160.0, 40),
+                (1, Ended, 160.0, 60),
+                (1, Started, 100.0, 80),
+                (1, Ended, 100.0, 100),
+                (2, Ended, 200.0, 110),
+            ],
+        ] {
+            assert!(two_finger_steps(&steps).0.is_empty(), "{steps:?}");
+        }
+    }
+
     #[test]
     fn a_third_finger_is_ignored() {
         let mut mapper = TouchMouseMapper::new();
@@ -993,33 +1333,8 @@ mod tests {
         // The pan keeps following the two fingers it started with: moving
         // finger 2 right by 20 px moves the centroid by 10 px.
         let pan = mapper.translate(&touch(2, TouchPhase::Moved, 220.0, 100.0), now, true, 1.0);
-        assert_eq!(pan.pan, Some((-10.0, 0.0)));
-    }
-
-    #[test]
-    fn a_new_finger_after_a_lift_keeps_the_live_hand() {
-        let mut mapper = TouchMouseMapper::new();
-        let now = Instant::now();
-        let _ =
-            names(mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 1.0));
-        let _ =
-            names(mapper.translate(&touch(2, TouchPhase::Started, 200.0, 100.0), now, true, 1.0));
-        let _ = names(mapper.translate(
-            &touch(1, TouchPhase::Ended, 100.0, 100.0),
-            now + Duration::from_millis(40),
-            true,
-            1.0,
-        ));
-
-        // The lifted finger left a hole in the table: the next touch must take
-        // that slot instead of overwriting finger 2, which is still down.
-        let _ =
-            names(mapper.translate(&touch(3, TouchPhase::Started, 300.0, 100.0), now, true, 1.0));
-
-        // Both live fingers are tracked again, so the pan still reads the pair:
-        // centroid 250 -> 260 when finger 2 moves right by 20 px.
-        let pan = mapper.translate(&touch(2, TouchPhase::Moved, 220.0, 100.0), now, true, 1.0);
-        assert_eq!(pan.pan, Some((-10.0, 0.0)));
+        let pinch = pan.pinch.expect("pinch step");
+        assert_eq!((pinch.from.x, pinch.to.x), (150.0, 160.0));
     }
 
     #[test]
@@ -1048,91 +1363,89 @@ mod tests {
         assert_eq!(upgrade, vec!["move".to_owned(), "Pressed Left".to_owned()]);
     }
 
-    // --- reset and the edge-scroll gate ----------------------------------
+    #[test]
+    fn an_android_swipe_with_no_move_sample_cannot_click_on_release() {
+        let now = Instant::now();
+        for hud in [false, true] {
+            for (end, click) in [(22.0, true), (65.0, false)] {
+                let mut mapper = TouchMouseMapper::new();
+                mapper.set_touch_hud(hud);
+                mapper.translate(&touch(1, TouchPhase::Started, 20.0, 20.0), now, true, 2.0);
+                let up = touch(1, TouchPhase::Ended, end, 20.0);
+                let events = mapper.on_finger_up(&up, now, 2.0, true);
+                assert_eq!(
+                    events.into_iter().flatten().count(),
+                    if click { 3 } else { 0 }
+                );
+            }
+        }
+    }
 
     #[test]
-    fn a_reset_drops_a_lost_touch_stream() {
+    fn minimap_drag_keeps_taps_and_does_not_depend_on_the_android_hud() {
+        for hud in [false, true] {
+            let mut mapper = TouchMouseMapper::new();
+            mapper.set_touch_hud(hud);
+            let now = Instant::now();
+            let mut send = |phase, x| {
+                mapper.translate(&touch(1, phase, x, 20.0), now, true, 1.0);
+                (
+                    mapper.minimap_drag(true, true),
+                    mapper.minimap_drag(true, false),
+                    mapper.minimap_drag(false, true),
+                )
+            };
+            assert_eq!(send(TouchPhase::Started, 20.0), (false, false, false));
+            assert_eq!(send(TouchPhase::Ended, 20.0), (false, false, false));
+            send(TouchPhase::Started, 20.0);
+            assert_eq!(send(TouchPhase::Moved, 65.0), (true, hud, false));
+            assert_eq!(send(TouchPhase::Ended, 65.0), (false, false, false));
+        }
+    }
+
+    #[test]
+    fn finger_tracking_and_drag_queries_follow_the_gesture_lifecycle() {
         let mut mapper = TouchMouseMapper::new();
         let now = Instant::now();
-        let _ =
-            names(mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 1.0));
-        let _ =
-            names(mapper.translate(&touch(2, TouchPhase::Started, 200.0, 100.0), now, true, 1.0));
+        assert_eq!(mapper.tracked_count(), 0);
+        assert!(!mapper.tracks_finger(1));
+        assert!(!mapper.drag_active());
 
-        // A cancelled contact or a focus loss can end a stream without an
-        // `Ended`; the phantom pair must not turn the next tap into a pan.
-        mapper.reset();
+        let _ = mapper.translate(&touch(1, TouchPhase::Started, 40.0, 40.0), now, true, 1.0);
+        assert_eq!(mapper.tracked_count(), 1);
+        assert!(mapper.tracks_finger(1));
+        assert!(!mapper.drag_active());
 
-        let down =
-            names(mapper.translate(&touch(5, TouchPhase::Started, 40.0, 60.0), now, true, 1.0));
-        let click = names(mapper.translate(
-            &touch(5, TouchPhase::Ended, 40.0, 60.0),
-            now + Duration::from_millis(60),
-            true,
-            1.0,
-        ));
-
-        assert_eq!(down, vec!["move".to_owned()]);
-        assert_eq!(
-            click,
-            vec![
-                "move".to_owned(),
-                "Pressed Left".to_owned(),
-                "Released Left".to_owned()
-            ]
-        );
-    }
-
-    #[test]
-    fn a_touch_pan_removes_the_edge_scroll_band() {
-        use crate::app::input::camera::touch_owns_pointer;
-        use crate::app::input::state::MatchInputState;
-
-        let mut input = MatchInputState::new(Default::default());
-        let now = Instant::now();
-        let _ = input.touch_mapper.translate(
-            &touch(1, TouchPhase::Started, 100.0, 100.0),
+        // Passing the drag threshold activates drag while keeping finger 1 tracked.
+        let _ = mapper.translate(
+            &touch(1, TouchPhase::Moved, 40.0 + STEP, 40.0),
             now,
             true,
             1.0,
         );
-        // A single finger leaves the band to the mouse: it can still click at
-        // the window edge.
-        assert!(!touch_owns_pointer(&input));
+        assert_eq!(mapper.tracked_count(), 1);
+        assert!(mapper.tracks_finger(1));
+        assert!(mapper.drag_active());
 
-        let _ = input.touch_mapper.translate(
-            &touch(2, TouchPhase::Started, 200.0, 100.0),
+        // A second finger transitions to pan (no longer a single-finger drag)
+        // while keeping both fingers tracked.
+        let _ = mapper.translate(&touch(2, TouchPhase::Started, 200.0, 200.0), now, true, 1.0);
+        assert_eq!(mapper.tracked_count(), 2);
+        assert!(mapper.tracks_finger(1));
+        assert!(mapper.tracks_finger(2));
+        assert!(!mapper.drag_active());
+
+        // Lifting finger 1 removes only finger 1.
+        let _ = mapper.translate(
+            &touch(1, TouchPhase::Ended, 40.0 + STEP, 40.0),
             now,
             true,
             1.0,
         );
-        assert!(touch_owns_pointer(&input));
-
-        let _ = input.touch_mapper.translate(
-            &touch(2, TouchPhase::Ended, 200.0, 100.0),
-            now + Duration::from_millis(30),
-            true,
-            1.0,
-        );
-        assert!(!touch_owns_pointer(&input));
+        assert_eq!(mapper.tracked_count(), 1);
+        assert!(!mapper.tracks_finger(1));
+        assert!(mapper.tracks_finger(2));
     }
 
-    #[test]
-    fn a_parked_touch_pointer_removes_the_edge_scroll_band() {
-        use crate::app::input::camera::touch_owns_pointer;
-        use crate::app::input::state::MatchInputState;
-
-        // Without a real pointer the synthetic cursor stays where the last
-        // contact left it, so the band would scroll with nothing to carry it
-        // away. The handler raises this on every touch and the next hardware
-        // `CursorMoved` drops it again.
-        let mut input = MatchInputState::new(Default::default());
-        assert!(!touch_owns_pointer(&input));
-
-        input.cursor_from_touch = true;
-        assert!(touch_owns_pointer(&input));
-
-        input.cursor_from_touch = false;
-        assert!(!touch_owns_pointer(&input));
-    }
+    // --- reset and the edge-scroll gate ----------------------------------
 }

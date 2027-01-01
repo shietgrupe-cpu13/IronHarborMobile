@@ -1,6 +1,7 @@
 //! Physical RushHr building through the production SHP atlas and emitter.
 //! Component admission and pixels through the actual lowerer, BUILDNGZ, SHP
-//! dispatcher and wheel-zoom pass. This is not a native whole-Display capture.
+//! dispatcher, drawn at a wheel zoom of 4 by the world camera
+//! (`docs/en/zoom-one-pass.md`). This is not a native whole-Display capture.
 
 use super::draw_plan_lowering::{NativeDisplayOrder, PlannedObjects, lower_object_instances};
 use super::merge_passes::{ObjectDrawPhase, draw_native_object_pass};
@@ -10,9 +11,7 @@ use crate::render::batch::{BatchRenderer, DepthAxis, InstanceBufferPool};
 use crate::render::sprite_atlas::build_sprite_atlas;
 use crate::render::terrain_draw::TerrainDrawRenderer;
 use crate::render::terrain_draw_gpu_tests::{Gpu, camera, clear};
-use crate::render::voxel_image_cache::VoxelImageCache;
 use crate::rules::house_colors::NO_REMAP;
-use std::cell::RefCell;
 
 #[test]
 #[ignore = "requires GPU and physical retail RushHr assets; production building viewport admission and raster"]
@@ -26,22 +25,36 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
     let theater = crate::map::theater::load_theater(&mut assets, "NEWURBAN").unwrap();
     let sim = &scene.runtime.simulation;
     let rules = &scene.runtime.resources.rules;
-    let building = sim
+    let (_, building, building_core) = sim
         .entities()
-        .values()
-        .find(|entity| {
+        .iter_with_core()
+        .find(|&(_, entity, _)| {
             sim.interner().resolve(entity.type_ref()) == "CANEWY06"
                 && (entity.position.rx(), entity.position.ry()) == (117, 75)
         })
         .expect("the stock map's healthy Wall Street office");
     assert_eq!(
-        building.health.current(),
+        building_core.health().current(),
         rules.object("CANEWY06").unwrap().strength
     );
     assert!(building.passenger_role().occupants().is_empty());
     let pose = crate::app::presentation::render_pose::RenderPose::read(
         building,
+        sim.entities()
+            .body_facing(building.stable_id())
+            .unwrap_or_default()
+            .current(sim.session().binary_frame()),
+        sim.entities().on_bridge(building.stable_id()),
+        sim.entities().ion_blast_lift_pixels(building.stable_id()),
         sim.session().binary_frame(),
+        crate::render::locomotor_visual::HighTerrainLift::Native,
+        if rules.kratos() {
+            sim.entities().kratos_aircraft_pitch(building.stable_id())
+        } else {
+            0.0
+        },
+        sim.entities().voxel_recoil(building.stable_id()),
+        sim.entities().rocking_angles_native(building.stable_id()),
     );
     let anchor =
         crate::render::locomotor_visual::building_art_anchor(pose.screen[0], pose.screen[1]);
@@ -53,13 +66,10 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
         &gpu.queue,
         wgpu::TextureFormat::Bgra8UnormSrgb,
     );
-    let world_zoom = crate::render::upscale_pass::WorldZoomPass::new(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        [1024, 768],
-        4.,
-    );
+    // The 1024x768 target at zoom 4 shows 256x192 world pixels; its
+    // 856x736 battlefield is 214x184 of them.
+    let (_depth, depth) =
+        crate::render::scaled_copy::create_depth_target(&gpu.device, "Roof", (1024, 768));
     let colors = HouseColorMap::from([("Neutral".to_owned(), NO_REMAP)]);
     // Only this physical building's image is needed, while its simulation
     // still comes from the complete unmodified retail scenario constructor.
@@ -68,6 +78,7 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
         &gpu.queue,
         &batch,
         &crate::sim::entity_store::EntityStore::new(),
+        false,
         &assets,
         &theater.unit_palette,
         "ubn",
@@ -122,13 +133,13 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
     );
     let zbind = batch.create_zshape_bind_group_on_device(&gpu.device, &zview);
     let lighting = CellLightGrid::new();
-    let voxel_images = RefCell::new(VoxelImageCache::default());
-    let zshape_skips = std::cell::RefCell::default();
     let order = NativeDisplayOrder::from_world(&sim, None);
     let before = (sim.state_hash(), sim.rng_state());
     let mut parents = PlannedObjects::default();
     build_shp_instances_from_inputs(
         &ShpInputs {
+            motion: None,
+            diagnostics: None,
             runtime: &scene.runtime,
             frame: &crate::app::presentation::frame::PresentationFrame::capture(
                 &scene.runtime,
@@ -138,17 +149,11 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
             atlas: Some(&atlas),
             overlay_atlas: None,
             unit_atlas: None,
-            voxel_images: &voxel_images,
-            zshape_skips: &zshape_skips,
             depth_tested_images: None,
             camera: [1160., 2502.],
             render_size: [1024, 768],
             zoom: 4.,
-            building_viewport: super::tactical_world_viewport(
-                [1160., 2502.],
-                [0, 0, 856, 736],
-                Some(&world_zoom),
-            ),
+            building_viewport: super::tactical_world_viewport([1160., 2502.], [0, 0, 214, 184]),
             axis: DepthAxis::NONE,
             local_owner: None,
             ignore_visibility: true,
@@ -167,9 +172,10 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
     assert!(!parent.building_pieces.as_ref().unwrap().is_empty());
     assert_eq!((sim.state_hash(), sim.rng_state()), before);
 
-    let size = world_zoom.source_size();
-    assert_eq!(size, [256, 192]);
+    let size = [1024, 768];
+    let world = [256, 192];
     let mut view = camera(size);
+    view.zoom = 4.;
     view.camera_pos = [1160., 2502.];
     view.world_origin_y = 0.;
     view.world_height = 1.;
@@ -177,9 +183,9 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
     let fog = crate::render::shroud_buffer::ShroudBuffer::fixture(
         &gpu.device,
         &gpu.queue,
-        size,
+        world,
         view.camera_pos,
-        &vec![127; size[0] as usize * size[1] as usize],
+        &vec![127; world[0] as usize * world[1] as usize],
     );
     batch.bind_shroud(&gpu.device, Some(&fog));
     let layer_index = parent.parent.layer.0 as usize;
@@ -195,12 +201,7 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
         wgpu::TextureFormat::Bgra8UnormSrgb,
         &batch,
     );
-    terrain.prepare(
-        &gpu.device,
-        &color,
-        world_zoom.depth_view(),
-        batch.camera_uniform(),
-    );
+    terrain.prepare(&gpu.device, &color, &depth, batch.camera_uniform());
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let background = wgpu::Color {
         r: 1.,
@@ -211,7 +212,7 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
     clear(
         &mut encoder,
         &color_view,
-        world_zoom.depth_view(),
+        &depth,
         u16::MAX,
         wgpu::LoadOp::Clear(background),
     );
@@ -220,9 +221,9 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
             &mut encoder,
             phase,
             &color_view,
-            world_zoom.depth_view(),
+            &depth,
             &mut terrain,
-            world_zoom.world_clip([0, 0, 856, 736]),
+            [0, 0, 856, 736],
             &batch,
             pool.get("roof"),
             layer,
@@ -236,14 +237,7 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
             None,
         );
     }
-    world_zoom.composite(
-        &gpu.device,
-        &mut encoder,
-        &color,
-        [0, 0, 856, 736],
-        background,
-    );
-    let read = gpu.read(&mut encoder, world_zoom.color_texture());
+    let read = gpu.read(&mut encoder, &color);
     let pixels = gpu.finish(encoder, &[read], [1024, 768]).remove(0);
     let pixel = |x: usize, y: usize| -> [u8; 4] {
         pixels[(y * 1024 + x) * 4..(y * 1024 + x + 1) * 4]

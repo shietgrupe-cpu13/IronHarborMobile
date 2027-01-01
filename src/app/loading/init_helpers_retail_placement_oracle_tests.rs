@@ -12,8 +12,9 @@ use crate::map::entities::EntityCategory;
 use crate::map::map_file::{self, MapFile};
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::map::theater;
-use crate::rules::overlay_types::OverlayTypeRegistry;
+use crate::rules::overlay_types::{OverlayId, OverlayTypeRegistry};
 use crate::sim::command::{Command, CommandEnvelope};
+use crate::sim::game_entity::EntityStoreFixtures;
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::pathfinding::PathGrid;
@@ -327,28 +328,32 @@ fn retail_dustbowl_gapowr_blocked_then_valid_placement_oracle() {
             &rules,
         )
         .expect("spawn stock GACNST through lifecycle authority");
-    let provider = sim
+    let (provider, provider_status) = sim
         .entities()
-        .get(provider_id)
+        .get_with_status(provider_id)
         .expect("spawned provider retained");
-    assert!(provider.lifecycle.cell_marked());
-    assert!(provider.seldom.in_logic_vector.is_member());
+    assert!(provider_status.cell_marked());
+    assert!(sim.in_logic_vector(provider_id));
     assert_eq!(provider.seldom.type_facts.foundation().name(), "4x4");
 
     // This placement oracle starts after the yard's construction lifecycle.
+    sim.entities_mut_for_test()
+        .finish_building_construction_for_test(provider_id);
     let provider = sim.entity_mut_for_test(provider_id).unwrap();
-    provider.finish_building_construction_for_test();
     provider.building_art.set_actually_placed_for_test(true);
     sim.append_house_base_building_for_test(provider_id);
     let gapowr_id = sim.intern(POWER_PLANT);
-    assert!(crate::sim::production::enqueue_by_type(
-        &mut sim,
-        &rules,
-        OWNER,
-        POWER_PLANT,
-        &mut crate::sim::world::FrameEffects::default(),
-        false,
-    ));
+    assert!(
+        crate::sim::production::enqueue_by_type(
+            &mut sim,
+            &rules,
+            OWNER,
+            POWER_PLANT,
+            &mut crate::sim::world::FrameEffects::default(),
+            false,
+        )
+        .is_ok()
+    );
     let category = crate::sim::production::category_for_object(
         rules.object(POWER_PLANT).expect("stock GAPOWR profile"),
     );
@@ -377,12 +382,15 @@ fn retail_dustbowl_gapowr_blocked_then_valid_placement_oracle() {
         .unwrap();
     assert!(completed.completion_accounted);
     assert_eq!(completed.entity_id, Some(held_id));
-    assert_eq!(ready_buildings_for_owner(&sim, &rules, OWNER).len(), 1);
-    let held = sim.entities().get(held_id).unwrap();
-    assert!(held.lifecycle.in_limbo() && !held.lifecycle.cell_marked());
+    assert_eq!(
+        ready_buildings_for_owner(sim.interner(), sim.production(), &rules, OWNER).len(),
+        1
+    );
+    let held_status = sim.entities().status(held_id).unwrap();
+    assert!(held_status.in_limbo() && !held_status.cell_marked());
 
     let blocked_cells = rect_cells(fixture.blocked, 2, 2);
-    let overlay_before: BTreeMap<(u16, u16), (Option<u8>, u8)> = blocked_cells
+    let overlay_before: BTreeMap<(u16, u16), (Option<OverlayId>, u8)> = blocked_cells
         .iter()
         .map(|cell| {
             let overlay = sim
@@ -434,7 +442,10 @@ fn retail_dustbowl_gapowr_blocked_then_valid_placement_oracle() {
     assert_eq!(sim.entities().len(), entities_before);
     assert_eq!(sim.next_stable_object_id(), next_id_before);
     assert_eq!(sim.occupancy().generation(), occupancy_generation_before);
-    assert_eq!(ready_buildings_for_owner(&sim, &rules, OWNER).len(), 1);
+    assert_eq!(
+        ready_buildings_for_owner(sim.interner(), sim.production(), &rules, OWNER).len(),
+        1
+    );
     assert_eq!(
         sim.production()
             .factories()
@@ -492,12 +503,12 @@ fn retail_dustbowl_gapowr_blocked_then_valid_placement_oracle() {
     let tick = sim.advance_tick(&[accepted], Some(&rules), Some(&path_grid), None, 67);
     assert_eq!(tick.executed_commands, 1);
     assert!(tick.spawned_entities);
-    assert!(ready_buildings_for_owner(&sim, &rules, OWNER).is_empty());
+    assert!(ready_buildings_for_owner(sim.interner(), sim.production(), &rules, OWNER).is_empty());
 
-    let placed = sim
+    let (placed, placed_status) = sim
         .entities()
-        .values()
-        .find(|entity| {
+        .values_with_status()
+        .find(|(entity, _)| {
             entity.type_ref() == gapowr_id
                 && entity.position.rx() == fixture.valid.0
                 && entity.position.ry() == fixture.valid.1
@@ -505,12 +516,13 @@ fn retail_dustbowl_gapowr_blocked_then_valid_placement_oracle() {
         .expect("accepted command spawned stock GAPOWR");
     assert_eq!(placed.category(), EntityCategory::Structure);
     assert_eq!(placed.seldom.type_facts.foundation().name(), "2x2");
-    assert_eq!(placed.health.current(), 750);
-    assert_eq!(rules.object("GAPOWR").unwrap().strength, 750);
-    assert!(placed.lifecycle.cell_marked());
-    assert!(placed.seldom.in_logic_vector.is_member());
-    assert!(placed.building_up());
     let placed_id = placed.stable_id();
+    let placed_hot = sim.entities().get_with_hot(placed_id).unwrap().1;
+    assert_eq!(placed_hot.health().current(), 750);
+    assert_eq!(rules.object("GAPOWR").unwrap().strength, 750);
+    assert!(placed_status.cell_marked());
+    assert!(sim.in_logic_vector(placed_id));
+    assert!(placed.building_up(placed_hot.mission()));
     assert_eq!(
         placed_id, held_id,
         "placement reuses the completed identity"
@@ -539,8 +551,8 @@ fn retail_dustbowl_gapowr_blocked_then_valid_placement_oracle() {
     assert!(!power.is_low_power());
     assert!(
         sim.entities()
-            .get(placed_id)
-            .is_some_and(|entity| entity.building_up()),
+            .get_with_hot(placed_id)
+            .is_some_and(|(entity, hot)| entity.building_up(hot.mission())),
         "power must be live during the visible buildup"
     );
 }

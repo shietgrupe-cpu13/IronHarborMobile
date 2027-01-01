@@ -122,7 +122,7 @@ impl Simulation {
         debug_assert_eq!(entity.category(), EntityCategory::Aircraft);
         let facts = HuntFacts {
             ammo: entity.ammo().map_or(-1, |ammo| ammo.current()),
-            team: self.team_script_vm.team_for_member(id).is_some(),
+            team: self.team_script_vm.team_of(id).is_some(),
             game_mode: self.session.game_mode_nonzero(),
         };
         hunt_visit(
@@ -149,8 +149,11 @@ impl HuntHost for WorldHunt<'_> {
     type Threat = TargetKind;
 
     fn target(&mut self) -> bool {
-        let entity = self.sim.substrate.entities.get(self.id).unwrap();
-        crate::sim::combat::target_present(entity.attack_target.target(), self.sim)
+        crate::sim::combat::target_present(
+            self.sim.substrate.entities.attack_target_of(self.id),
+            &self.sim.substrate.entities,
+            &self.sim.terrain_objects,
+        )
     }
 
     fn greatest_threat(&mut self, mask: u32) -> Option<TargetKind> {
@@ -162,7 +165,27 @@ impl HuntHost for WorldHunt<'_> {
             },
         };
         crate::sim::world::direct_greatest_threat(
-            self.sim,
+            self.sim.playfield_bounds(),
+            self.sim.playfield_size_height(),
+            &mut self.sim.substrate,
+            &self.sim.bombs,
+            &self.sim.interner,
+            &self.sim.type_tech_levels,
+            &self.sim.terrain_objects,
+            &self.sim.session,
+            &mut self.sim.scenario_rng,
+            &self.sim.fog,
+            &self.sim.house_alliances,
+            &self.sim.active_wave_links,
+            &*self.sim.team_script_vm,
+            &self.sim.houses,
+            &mut self.sim.scan_batch,
+            self.sim.map.zone_grid.as_ref(),
+            self.sim.map.path_grid.as_deref(),
+            self.sim.map.resolved_terrain.as_ref(),
+            self.sim.map.overlay_grid.as_ref(),
+            self.sim.map.bridge_state.as_ref(),
+            &self.sim.power_states,
             self.rules,
             self.ctx.overlay_registry,
             self.id,
@@ -182,7 +205,11 @@ impl HuntHost for WorldHunt<'_> {
     }
 
     fn queue(&mut self, mission: MissionType) {
-        super::queue_mission(&mut self.sim.substrate, self.id, mission);
+        crate::sim::mission::authority::queue_mission(
+            &mut self.sim.substrate.entities,
+            self.id,
+            mission,
+        );
     }
 
     fn enter_idle_mode(&mut self) {
@@ -190,8 +217,20 @@ impl HuntHost for WorldHunt<'_> {
     }
 
     fn leave_team(&mut self) {
+        let placement_scope_depth = self.sim.object_placement_scope_depth();
+        crate::sim::teams::leave_team(
+            placement_scope_depth,
+            &mut self.sim.substrate.entities,
+            &mut self.sim.substrate.call_follow_ups,
+            &self.sim.session,
+            &mut *self.sim.team_script_vm,
+            &self.sim.houses,
+            &mut self.sim.trigger_runtime,
+            self.id,
+            false,
+        );
         self.sim
-            .leave_team(self.id, false, self.rules, &mut self.ctx.effects);
+            .apply_call_follow_ups(self.rules, &mut self.ctx.effects);
     }
 
     fn epilogue(&mut self) -> i32 {

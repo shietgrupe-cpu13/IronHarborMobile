@@ -52,7 +52,7 @@ const STATE_RAISE: i32 = 6;
 
 /// `PUSH 0x600`: the AnimClass draw flags of every rocket puff, Process's and
 /// the spawn manager's Boomer launch alike.
-pub(crate) const PUFF_DRAW_FLAGS: u32 = 0x600;
+pub const PUFF_DRAW_FLAGS: u32 = 0x600;
 
 /// `0x007E2820`, binary64 pi/2: the quarter-turn scale of the pitch keys.
 const HALF_PI: NativeF64Bits = NativeF64Bits::from_bits(0x3FF9_21FB_5444_2D18);
@@ -107,9 +107,17 @@ where
 }
 
 impl RocketRuntime {
+    pub fn replay_trailer_timer(&self) -> CdTimer {
+        self.trailer_timer
+    }
+
+    pub fn resume_replay_trailer(&mut self, timer: CdTimer) {
+        self.trailer_timer = timer;
+    }
+
     /// The constructor (`0x00661EC0`): both timers start now with no length,
     /// the latch is set and every other field is zero.
-    pub(crate) fn constructed(binary_frame: u32) -> Self {
+    pub fn constructed(binary_frame: u32) -> Self {
         let now = binary_frame as i32;
         Self {
             destination: DriveCoord { x: 0, y: 0, z: 0 },
@@ -126,12 +134,12 @@ impl RocketRuntime {
     }
 
     /// `Is_Moving @ 0x00661F50`.
-    pub(crate) fn is_moving(&self) -> bool {
+    pub fn is_moving(&self) -> bool {
         self.destination != (DriveCoord { x: 0, y: 0, z: 0 })
     }
 
     /// `Is_Moving_Now @ 0x00661F90`: climbing, cruising or diving.
-    pub(crate) fn is_moving_now(&self) -> bool {
+    pub fn is_moving_now(&self) -> bool {
         (STATE_CLIMB..=STATE_DIVE).contains(&self.mission_state)
     }
 
@@ -189,35 +197,62 @@ impl RocketRuntime {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_mission_state_for_test(&mut self, state: i32) {
+    pub fn set_mission_state_for_test(&mut self, state: i32) {
         self.mission_state = state;
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn mission_state_for_test(&self) -> i32 {
+    pub fn mission_state_for_test(&self) -> i32 {
         self.mission_state
     }
 
+    /// Frames until the rocket reaches its aim in a straight line at its
+    /// current speed. A rocket that has not picked up speed has no limit.
+    pub fn frames_to_impact(&self, from: DriveCoord) -> i32 {
+        let speed = f64::from_bits(self.current_speed);
+        if !(speed > 0.0) {
+            return i32::MAX;
+        }
+        let gap = |a: i32, b: i32| f64::from(a) - f64::from(b);
+        let to = self.destination;
+        let (x, y, z) = (gap(from.x, to.x), gap(from.y, to.y), gap(from.z, to.z));
+        ((x * x + y * y + z * z).sqrt() / speed) as i32
+    }
+
+    /// Rank already sampled by the flight logic for this payload.
+    pub fn spawner_is_elite(&self) -> bool {
+        self.spawner_is_elite
+    }
+
     /// ILocomotion::Destination661FB0 copies the retained +14 coordinate.
-    pub(crate) fn destination(&self) -> DriveCoord {
+    pub fn destination(&self) -> DriveCoord {
         self.destination
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn current_speed_for_test(&self) -> f64 {
+    pub fn set_current_speed_for_test(&mut self, speed: f64) {
+        self.current_speed = speed.to_bits();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn current_speed_for_test(&self) -> f64 {
         f64::from_bits(self.current_speed)
     }
 }
 
 /// What Process reads from and writes to its owner, the map and the shared
 /// subsystems. Coordinates are world leptons.
-pub(crate) trait RocketHost {
+pub trait RocketHost {
     /// `[0x00A8ED84]`, the frame the timers count from.
     fn binary_frame(&self) -> u32;
     fn trig(&self) -> &TrigTable;
     /// `[Map] Size` width plus height past the original's 512 limit: the pitch
     /// takes the true 64-bit square on a VERA-only map.
     fn vera_only_map(&self) -> bool;
+    /// Whether a missed Dreadnought dive should end once it levels out.
+    fn fix_dreadnought_overshoot(&self) -> bool {
+        false
+    }
     /// Owner `+0x2D4` SpawnOwner is set and `VeterancyStruct::IsElite @
     /// 0x00750010` holds for its `+0x150`.
     fn spawn_owner_is_elite(&self) -> bool;
@@ -272,6 +307,10 @@ pub(crate) trait RocketHost {
     /// `Apply_area_damage @ 0x00489280(&coord, damage, owner, warhead, 1,
     /// null house)`.
     fn area_damage(&mut self, coord: [i32; 3], damage: i32, warhead: &str);
+    /// Kratos hook `0x66304F` in `RocketLocomotionClass::663030`: the rocket
+    /// is about to detonate, so its attached components receive
+    /// `OnRocketExplosion`. Defaults to nothing for hosts without extensions.
+    fn rocket_explosion(&mut self) {}
     /// Ares `RocketLocomotionClass_Explode_CustomMissile2` (Ares.dll
     /// 10060FF0, hook 0x663218): a bullet of the weapon's projectile with its
     /// damage, warhead and Bright, owner and target the rocket itself, is
@@ -312,7 +351,7 @@ pub fn move_to(
 /// `ext` is the owner type's puffs and impact weapon.
 /// The native return, Is_Moving, has no reader (`FootClass::AI` tests the
 /// owner's IsAlive instead).
-pub(crate) fn process(
+pub fn process(
     rocket: &mut RocketRuntime,
     block: &MissileSpawnParams,
     cmisl: bool,
@@ -586,6 +625,20 @@ fn tail(
     }
     let speed = M::load_i32(M::ftol_i32_low_masked(speed));
     let next = along_nose(rocket, &*host, speed);
+    // A missed dive keeps its horizontal heading. Once the pitch rounds
+    // to a level step away from the destination it can fly to the map
+    // edge and stay there, still alive. Check before the bounds test.
+    if rocket.mission_state == STATE_DIVE
+        && host.fix_dreadnought_overshoot()
+        && matches!(
+            M::compare(rocket.pitch_value(), M::load_i32(0)),
+            MaskedX87Ordering::Less | MaskedX87Ordering::Equal
+        )
+        && level_step_away(host.location(), next, rocket.destination)
+    {
+        detonate(rocket, block, ext, host);
+        return;
+    }
     if host.in_bounds(cell_of(next)) {
         host.set_location(next);
     }
@@ -596,6 +649,14 @@ fn tail(
     if host.health() <= 0 {
         detonate(rocket, block, ext, host);
     }
+}
+
+fn level_step_away(here: [i32; 3], next: [i32; 3], target: DriveCoord) -> bool {
+    let delta = |a: i32, b: i32| i128::from(a) - i128::from(b);
+    next[2] == here[2]
+        && delta(next[0], here[0]) * delta(here[0], target.x)
+            + delta(next[1], here[1]) * delta(here[1], target.y)
+            > 0
 }
 
 /// `new AnimClass(V3TAKOFF, &Location, 2, 1, 0x600, -10, 0)`, the takeoff
@@ -669,6 +730,7 @@ fn detonate(
     ext: &RocketTypeExt<'_>,
     host: &mut impl RocketHost,
 ) {
+    host.rocket_explosion();
     host.tracker_remove();
     let impact = along_nose(rocket, &*host, M::load_i32(block.body_length));
     let elite = rocket.spawner_is_elite;
@@ -762,12 +824,26 @@ fn store_f64(value: MaskedX87Value) -> u64 {
     M::store_f64_masked_chop(value).bits()
 }
 
-#[cfg(all(test, tests_sim_movement))]
+#[cfg(all(test, tests_sim_world))]
 mod tests {
     use super::*;
     use crate::rules::missile_spawn::MissileSpawnRules;
     use crate::sim::movement::facing_class::FacingClass;
     use serde_json::{Value, json};
+
+    #[test]
+    fn dreadnought_overshoot_requires_level_flight_away_from_the_target() {
+        let target = DriveCoord {
+            x: 100,
+            y: 200,
+            z: 0,
+        };
+        let here = [80, 230, 45];
+        assert!(level_step_away(here, [39, 232, 45], target));
+        assert!(!level_step_away(here, [39, 232, 44], target));
+        assert!(!level_step_away(here, [121, 232, 45], target));
+        assert!(!level_step_away(here, [77, 228, 45], target));
+    }
 
     /// The oracle's seams (`tools/rocket_oracle/flight.py`), recording each
     /// call as the native harness records it.

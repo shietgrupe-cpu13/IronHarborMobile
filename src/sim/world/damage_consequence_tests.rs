@@ -5,6 +5,8 @@ use crate::rules::{art_data::ArtRegistry, ini_parser::IniFile};
 use crate::sim::command::Command;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::projectile::{ProjectileCoord, ProjectilePayload, ProjectileTarget};
+use crate::sim::world::command_schedule::take_due_commands;
+use crate::sim::world::sim_object_admission::admit_projectile;
 
 fn consequence_rules() -> RuleSet {
     let mut rules = RuleSet::from_ini(&IniFile::from_str(
@@ -48,9 +50,13 @@ fn consequence_world() -> (Simulation, u64, u64) {
         (attacker, "TESLA", "Americans", 5, 300),
         (victim, "TARGET", "Soviet", 8, 10),
     ] {
-        let mut entity = GameEntity::test_default(id, kind, owner, rx, 5);
-        entity.health.set_for_test(hp);
+        let entity = GameEntity::test_default(id, kind, owner, rx, 5);
         sim.substrate.entities.insert(entity);
+        sim.substrate
+            .entities
+            .health_mut_for_test(id)
+            .unwrap()
+            .set_for_test(hp);
     }
     sim.interner = crate::sim::intern::test_interner();
     for id in [attacker, victim] {
@@ -76,7 +82,7 @@ fn delivered_ids(sim: &Simulation) -> Vec<u64> {
     let live = sim.live_object_order_snapshot();
     let selected: Vec<_> = live.into_iter().filter(|id| ids.contains(id)).collect();
     assert_eq!(selected, ids);
-    sim.debug_assert_logic_membership_consistent();
+    sim.object_stores_for_test().debug_assert_membership();
     ids
 }
 
@@ -112,7 +118,7 @@ fn advance_lethal_shot(sim: &mut Simulation, rules: &RuleSet, attacker: u64, vic
         },
     ));
     for _ in 0..60 {
-        let commands = sim.take_due_commands();
+        let commands = take_due_commands(&sim.session, &mut sim.pending_commands);
         sim.advance_tick(&commands, Some(rules), Some(&grid), None, 100);
         if !sim.substrate.voxel_anims.is_empty() {
             return;
@@ -181,7 +187,7 @@ fn ordinary_lethal_fire_commits_debris_animations_and_sparks_once() {
     );
     // No second spark system. This world has no terrain, so the first one's
     // particles are refused their collision query and retire with their
-    // system (`tick_spark_system_with_query`) instead of holding it open.
+    // system (`tick_spark_children`) instead of holding it open.
     assert_eq!(sim.particle_systems().len(), 0);
 }
 
@@ -238,7 +244,17 @@ fn immediate_bullet_commits_before_return_with_its_original_sound_order() {
     spawn.target = ProjectileTarget::Entity(victim);
     spawn.initial_target_position = impact;
     spawn.payload = ProjectilePayload::new(40, sim.interner.intern("AP"), None, false);
-    sim.admit_projectile(projectile, spawn);
+    admit_projectile(
+        &mut sim.substrate,
+        &mut sim.lifecycle_outputs,
+        &mut sim.lifecycle_test_events,
+        &mut sim.projectiles,
+        sim.map.resolved_terrain.as_ref(),
+        &sim.map.shared_cell_dummy,
+        sim.session.binary_frame(),
+        projectile,
+        spawn,
+    );
     // Supply the already-arrived Bullet AI boundary: this consequence-order
     // fixture detonates at the receiver, after native launch placement.
     sim.projectiles
@@ -256,14 +272,7 @@ fn immediate_bullet_commits_before_return_with_its_original_sound_order() {
         sim.substrate.pending_delete.object_ids(),
         vec![victim, projectile]
     );
-    assert!(
-        !sim.substrate
-            .entities
-            .get(victim)
-            .unwrap()
-            .lifecycle
-            .object_alive()
-    );
+    assert!(!sim.substrate.entities.is_object_alive(victim));
     assert_eq!(
         delivery_sounds(&rules, &sim),
         ["DieA", "DEATHREPORT", "DESTROYREPORT"]

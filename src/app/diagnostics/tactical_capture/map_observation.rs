@@ -2,7 +2,9 @@
 //! The launch is the production session DTO; this diagnostic owns no gameplay.
 
 use super::super::integrity::{SealedJsonFile, parse_strict_json, read_stable_regular_bytes};
-use super::super::manifest::{PublishFault, encode_manifest, publish_transaction};
+use super::super::manifest::{
+    PublishFault, encode_manifest, publish_transaction, publish_transaction_with_artifacts,
+};
 use super::*;
 use crate::app::diagnostics::state::{MAP_PRESENTATION_CLOCK_POLICY, MAP_PRESENTATION_INTERVAL_MS};
 use crate::app::presentation::render::GameRenderTimes;
@@ -74,17 +76,13 @@ use input::{MapSidebarToggleReceipt, command_bar_index};
 pub(super) use observation::MapObservation;
 #[cfg(test)]
 use observation::sound_state_sample_count;
-use observation::{MapClock, MapLoadSegment, capture_tooltip, pcm_report, sound_state};
+use observation::{
+    MapClock, MapDropshipCapture, MapLoadSegment, capture_tooltip, pcm_report, sound_state,
+};
 pub(crate) use profile::MapCaptureProfile;
-#[cfg(test)]
-use profile::MapCoordinateRequestScope;
-#[cfg(test)]
-use profile::MapPresentationProfile;
 use profile::{MapAudioProfile, MapGesture, MapKeyEdge};
 use profile::{MapScheduledGesture, MapSidebarTarget, literal_key};
 use profile::{literal_modifier_edges, literal_modifiers, sidebar_tab_name};
-#[cfg(test)]
-use record::unit_atlas_statistics;
 use world::terrain_render_observation;
 use world::{MapCrateSlotObservation, MapEffectObservation, MapElectricBoltDrawObservation};
 use world::{MapElectricBoltObservation, MapFrameObservation, MapLaserObservation};
@@ -93,6 +91,6 @@ use world::{cloak_runtime_observation, diplomacy_row, disguise_inputs, fire_obse
 use world::{prism_observation, retask_observation, spawn_observation, spawn_sample_count};
 use world::{super_weapon_rows, temporal_observation, temporal_sample_count};
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_tactical_capture))]
 #[path = "map_observation/tests.rs"]
 mod tests;

@@ -1,11 +1,8 @@
 use super::*;
+use crate::app::input::commands::{PlaceAction, special_place_type};
 use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
 use crate::sim::superweapon::{SuperWeaponInstance, superweapon_views_for_owner};
 use crate::sim::world::Simulation;
-use crate::ui::gadget::focus::FocusState;
-use crate::ui::gadget::list::{GadgetList, GadgetSpec};
-use crate::ui::gadget::tick::{GadgetInput, TickOutput, tick};
-use crate::ui::gadget::{self, GadgetRect, ListId};
 use crate::ui::sidebar::{self, SidebarAction, SidebarChromeLayoutSpec, SidebarItem, SidebarTab};
 
 fn sidebar_item(
@@ -17,9 +14,8 @@ fn sidebar_item(
     let views = superweapon_views_for_owner(sim, rules, &owner);
     let cameos = sidebar::cameo_order::CameoStrips::layout_fixture(&[], &[], &views);
     let view = sidebar::build_sidebar_view_with_spec(
-        SidebarChromeLayoutSpec::default(),
-        800.0,
-        600.0,
+        SidebarChromeLayoutSpec::stock(),
+        sidebar::SidebarFrame::native(800, 600),
         SidebarTab::Defense,
         0,
         0,
@@ -45,40 +41,20 @@ fn sidebar_item(
         .expect("visible Super cameo")
 }
 
-/// Same GadgetSpec::cameo/tick/hit_test_item used by the retained driver.
+/// The chrome's cameo node and hit_test_item the retained driver uses.
 /// Unavailable drawing does not disable the native press event.
 fn gadget_press(item: &SidebarItem, right: bool) -> SidebarAction {
-    let mut list = GadgetList::new(ListId(1));
     let r = item.rect;
-    list.add_tail(GadgetSpec::cameo(
-        GadgetRect::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32),
-        super::super::gadget_input::ID_CAMEO_BASE,
-    ));
-    let input = GadgetInput {
-        queued_key: if right {
-            gadget::KEY_RMB_DOWN
-        } else {
-            gadget::KEY_LMB_DOWN
-        },
-        event_x: r.x as i32 + 2,
-        event_y: r.y as i32 + 2,
-        mouse_x: r.x as i32 + 2,
-        mouse_y: r.y as i32 + 2,
-        left_held: !right,
-        right_held: right,
-        ..Default::default()
-    };
-    let result = tick(
-        &mut list,
-        &mut FocusState::default(),
-        &input,
-        &mut TickOutput::default(),
-    );
-    assert_eq!(
-        result & !(gadget::RESULT_BUTTON | gadget::RESULT_RIGHT),
-        super::super::gadget_input::ID_CAMEO_BASE
-    );
-    sidebar::hit_test_item(item, result & gadget::RESULT_RIGHT != 0, false)
+    let rect = vera20k_gui::Rect::new(r.x as i32, r.y as i32, r.w as i32, r.h as i32);
+    let (slot, right_marker) = crate::app::input::chrome_input::press_cameo(
+        &[rect],
+        r.x as i32 + 2,
+        r.y as i32 + 2,
+        right,
+    )
+    .expect("the cameo fires on the press");
+    assert_eq!(slot, 0, "the one cameo, id ID_CAMEO_BASE");
+    sidebar::hit_test_item(item, right_marker, false)
 }
 
 #[test]
@@ -145,9 +121,7 @@ fn native_superweapon_cameo_controls_match_modes_and_requests() {
             if prior == -1 {
                 input.begin_building_placement("BUILDING", 7, owner);
             } else {
-                input.targeting_mode = Some(TargetingMode::SuperWeapon(
-                    if prior == 0 { "SUPER" } else { "OTHER" }.to_owned(),
-                ));
+                input.arm_super_weapon(if prior == 0 { "SUPER" } else { "OTHER" });
             }
             let mut gadgets = SidebarGadgetState::default();
             gadgets.repair_mode_on = supplied["repair"].as_bool().unwrap_or(true);
@@ -161,8 +135,7 @@ fn native_superweapon_cameo_controls_match_modes_and_requests() {
                 right,
             );
             let selected = input
-                .targeting_mode
-                .as_ref()
+                .targeting_mode()
                 .and_then(TargetingMode::as_super_weapon)
                 .map_or(-1, |section| if section == "SUPER" { 0 } else { 5 });
             let expected = &row["expected"];
@@ -184,8 +157,7 @@ fn native_superweapon_cameo_controls_match_modes_and_requests() {
             if prior == -1 {
                 assert_eq!(
                     input
-                        .targeting_mode
-                        .as_ref()
+                        .targeting_mode()
                         .and_then(TargetingMode::as_building_placement)
                         .is_some(),
                     expected["placement"][0] != 0,
@@ -210,6 +182,38 @@ fn native_superweapon_cameo_controls_match_modes_and_requests() {
             );
         }
     }
+}
+
+#[test]
+fn npatch_action_name_names_the_armed_type_and_drops_when_off() {
+    let ini = IniFile::from_str(
+        "[SuperWeaponTypes]\n0=IronCurtainSpecial\n\
+         [IronCurtainSpecial]\nType=IronCurtain\nAction=NewIronCurtain\n",
+    );
+    let rules = RuleSet::from_ini(&ini).unwrap();
+    assert_eq!(
+        special_place_type(
+            &rules,
+            "IronCurtainSpecial",
+            PlaceAction::Stock("NewIronCurtain"),
+        ),
+        Some("IronCurtainSpecial")
+    );
+
+    let off = RuleSet::from_ini(&IniFile::from_str(
+        "[General]\nNPatch=no\n\
+         [SuperWeaponTypes]\n0=IronCurtainSpecial\n\
+         [IronCurtainSpecial]\nType=IronCurtain\nAction=NewIronCurtain\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        special_place_type(
+            &off,
+            "IronCurtainSpecial",
+            PlaceAction::Stock("NewIronCurtain"),
+        ),
+        None
+    );
 }
 
 #[path = "superweapon_cameo_retail_tests.rs"]

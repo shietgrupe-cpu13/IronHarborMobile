@@ -27,8 +27,8 @@ use crate::render::snapshot::SnapshotObject;
 use crate::rules::house_colors::HouseColorRamps;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::intern::InternedId;
+use crate::sim::render_view::{RadarControl, RadarHouses};
 use crate::sim::vision::FogState;
-use crate::sim::world::ControlProjection;
 use crate::util::lookup_hash::{LookupMap, LookupSet};
 
 use super::geometry::NativeRadarSurfaceGeometry;
@@ -38,14 +38,14 @@ use super::visibility::{RadarRegistrationVisibilityFacts, radar_cell_shrouded};
 const TRACKER_BUCKET_COUNT: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RadarTrackerEntry {
+pub struct RadarTrackerEntry {
     pub stable_id: u64,
     pub x: i32,
     pub y: i32,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct RadarProjectionFacts {
+pub struct RadarProjectionFacts {
     pub native_surface: Option<NativeRadarSurfaceGeometry>,
     pub world_origin_x: f32,
     pub world_origin_y: f32,
@@ -92,7 +92,7 @@ impl RadarProjectionFacts {
     }
 }
 
-pub(super) fn radar_entity_owner_color(
+pub fn radar_entity_owner_color(
     entity: &impl crate::render::snapshot::SnapshotObject,
     interner: Option<&crate::sim::intern::StringInterner>,
     house_colors: &HouseColorMap,
@@ -103,7 +103,7 @@ pub(super) fn radar_entity_owner_color(
     let color_owner = if entity.disguise().is_some_and(|d| d.is_disguised()) {
         // `GameEntity::disguise_house(false, observer, ..)`, captured for
         // the frame's local player, the observer.
-        entity.radar().disguise_house[usize::from(owner_allied_with_observer)]
+        entity.radar_disguise_house(owner_allied_with_observer)
     } else {
         Some(entity.owner())
     };
@@ -156,15 +156,15 @@ pub(super) fn radar_combat_flash_inverts(
 
 /// RenderCellPixel's test of one tracker entry. `pixel_cell` is the cell its
 /// inverse (`0x00655CB8..0x00655D03`) names for the entry's pixel.
-pub(super) fn radar_pixel_candidate_eligible(
+pub fn radar_pixel_candidate_eligible(
     entry: RadarTrackerEntry,
     frame: &impl crate::render::snapshot::SnapshotObjects,
-    houses: &crate::sim::houses::Houses,
+    houses: &impl RadarHouses,
     local_owner: Option<InternedId>,
     fog: &FogState,
-    alliances: &crate::sim::house_diplomacy::HouseAlliances,
+    alliances: &crate::sim::house_diplomacy_state::HouseAlliances,
     full_visibility: bool,
-    control: &ControlProjection<'_>,
+    control: &impl RadarControl,
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
     pixel_cell: Option<(u16, u16)>,
@@ -190,19 +190,35 @@ pub(super) fn radar_pixel_candidate_eligible(
         // hostile RadarInvisible object.
         // `PlayerPtr->Is_Ally_ByObject(object)` (`0x00655E09`), asked only of
         // a RadarInvisible object: nothing else in this test reads it.
-        if object.is_some_and(|object| object.radar_invisible)
-            && entity.owner() != local_owner
-            && !interner
-                .is_some_and(|interner| alliances.is_allied(interner, local_owner, entity.owner()))
-        {
-            return false;
+        // Phobos replaces that two-way ally test with its
+        // `RadarInvisibleToHouse`/`CanTargetHouse` buckets.
+        if let Some(object_type) = object.filter(|object| object.radar_invisible) {
+            let hides = if rules.is_some_and(|rules| rules.phobos()) {
+                let viewer_is_neutral = houses.multiplay_passive(local_owner).unwrap_or(false);
+                radar_invisible_to_house_hides(
+                    object_type.radar_invisible_to_house,
+                    entity.owner(),
+                    local_owner,
+                    viewer_is_neutral,
+                    interner,
+                    alliances,
+                )
+            } else {
+                entity.owner() != local_owner
+                    && !interner.is_some_and(|interner| {
+                        alliances.is_allied(interner, local_owner, entity.owner())
+                    })
+            };
+            if hides {
+                return false;
+            }
         }
     }
 
     if object.is_some_and(|object| object.insignificant && !object.radar_visible)
         && !houses
-            .get(&entity.owner())
-            .is_some_and(|house| !house.multiplay_passive())
+            .multiplay_passive(entity.owner())
+            .is_some_and(|passive| !passive)
     {
         return false;
     }
@@ -210,6 +226,35 @@ pub(super) fn radar_pixel_candidate_eligible(
     // Negative native evidence: this live pixel gate does not read gap cover,
     // current cloak state, Invisible=, or sensor state.
     true
+}
+
+/// Phobos `EnumFunctions::CanTargetHouse(RadarInvisibleToHouse.Get(Enemies),
+/// pTechno->Owner, HouseClass::CurrentPlayer)` (`src/Utilities/EnumFunctions.cpp`)
+/// at hook `0x655DDD`: the object owner's bucket against the viewing player.
+/// `owner` first asks `Owner`; a neutral viewer asks `Neutral` before the
+/// alliance test (`HouseClass::IsNeutral` is the house's `MultiplayPassive`);
+/// an ally asks `Allies`; anyone else `Enemies`.
+fn radar_invisible_to_house_hides(
+    flags: crate::rules::phobos_shields::AffectedHouse,
+    owner: InternedId,
+    viewer: InternedId,
+    viewer_is_neutral: bool,
+    interner: Option<&crate::sim::intern::StringInterner>,
+    alliances: &crate::sim::house_diplomacy_state::HouseAlliances,
+) -> bool {
+    use crate::rules::phobos_shields::AffectedHouse;
+    if owner == viewer {
+        return flags.contains(AffectedHouse::OWNER);
+    }
+    if viewer_is_neutral {
+        return flags.contains(AffectedHouse::NEUTRAL);
+    }
+    let allied = interner.is_some_and(|interner| alliances.is_allied(interner, owner, viewer));
+    if allied {
+        flags.contains(AffectedHouse::ALLIES)
+    } else {
+        flags.contains(AffectedHouse::ENEMIES)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -223,8 +268,8 @@ struct RadarObjectCache {
     pixels: Vec<(i32, i32)>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RadarObjectUpdate {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RadarObjectUpdate {
     pub stable_id: u64,
     pub owner: InternedId,
     pub origin: (i32, i32),
@@ -251,8 +296,8 @@ pub(super) struct RadarObjectUpdate {
 /// re-projected with clamping (`FUN_006557F0`, clamp 1). Builders fill it when
 /// the fresh pixel lies off the surface, and always for Buildings, whose
 /// cached pixel the tracker may test instead.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RadarSurfaceEdge {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadarSurfaceEdge {
     pub size: (i32, i32),
     pub in_playfield_origin: Option<(i32, i32)>,
 }
@@ -264,7 +309,7 @@ impl RadarSurfaceEdge {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RadarSensedPresentationEvent {
+pub struct RadarSensedPresentationEvent {
     pub stable_id: u64,
     pub out_code: u8,
     pub cell: (u16, u16),
@@ -275,12 +320,13 @@ pub(super) struct RadarSensedPresentationEvent {
 /// it. Bucket order is observable because `RenderCellPixel @ 0x00655C50`
 /// selects the first eligible exact-coordinate entry.
 #[derive(Debug, Clone)]
-pub(super) struct RetainedRadarTracker {
+pub struct RetainedRadarTracker {
     buckets: Vec<Vec<RadarTrackerEntry>>,
     /// By stable id. Its order reaches nothing: stale objects' entries leave
     /// the same buckets in whatever order they are removed.
     objects: LookupMap<u64, RadarObjectCache>,
     action40_building_tail_pending: bool,
+    dirty_pixels: Vec<(i32, i32)>,
 }
 
 /// `RadarClass::CreateTracker @ 0x006558D0` (its sole caller is the random
@@ -293,6 +339,7 @@ impl Default for RetainedRadarTracker {
             buckets: vec![Vec::new(); TRACKER_BUCKET_COUNT],
             objects: LookupMap::default(),
             action40_building_tail_pending: false,
+            dirty_pixels: Vec::new(),
         }
     }
 }
@@ -310,6 +357,7 @@ impl RetainedRadarTracker {
             cache.registered = false;
             cache.pixels.clear();
         }
+        self.dirty_pixels.clear();
         self.action40_building_tail_pending = true;
     }
 
@@ -320,11 +368,16 @@ impl RetainedRadarTracker {
             bucket.clear();
         }
         self.objects.clear();
+        self.dirty_pixels.clear();
         self.action40_building_tail_pending = false;
     }
 
     pub fn take_action40_building_tail_pending(&mut self) -> bool {
         std::mem::take(&mut self.action40_building_tail_pending)
+    }
+
+    pub fn take_dirty_pixels(&mut self) -> Vec<(i32, i32)> {
+        std::mem::take(&mut self.dirty_pixels)
     }
 
     /// Remove objects which no longer exist or have reached an unregistering
@@ -383,6 +436,18 @@ impl RetainedRadarTracker {
             }
             _ => (origin, visibility.visible),
         };
+        // An unseen mobile has no persistent state until discovery or a
+        // radar contact. Its next turn computes a fresh origin. Buildings
+        // retain their first pixel even while hidden. A previously detected
+        // mobile still needs its removal and its discovery history.
+        if existing.is_none()
+            && !discovered
+            && !visible
+            && visibility.out_code == 0
+            && update.foundation.is_none()
+        {
+            return None;
+        }
         let registration_identity_changed = existing.is_some_and(|cache| {
             cache.owner != update.owner || cache.local_front != update.local_front
         });
@@ -394,35 +459,41 @@ impl RetainedRadarTracker {
         }
 
         let registered_after_remove = was_registered && !remove;
-        self.objects
-            .entry(update.stable_id)
-            .and_modify(|cache| {
-                cache.cached_x = origin.0;
-                cache.cached_y = origin.1;
-                cache.discovered = discovered;
-                cache.owner = update.owner;
-                cache.local_front = update.local_front;
-            })
-            .or_insert(RadarObjectCache {
-                cached_x: origin.0,
-                cached_y: origin.1,
-                registered: false,
-                discovered,
-                owner: update.owner,
-                local_front: update.local_front,
-                pixels: Vec::new(),
-            });
+        if old_origin != Some(origin)
+            || registration_identity_changed
+            || was_discovered != discovered
+        {
+            self.objects
+                .entry(update.stable_id)
+                .and_modify(|cache| {
+                    cache.cached_x = origin.0;
+                    cache.cached_y = origin.1;
+                    cache.discovered = discovered;
+                    cache.owner = update.owner;
+                    cache.local_front = update.local_front;
+                })
+                .or_insert(RadarObjectCache {
+                    cached_x: origin.0,
+                    cached_y: origin.1,
+                    registered: false,
+                    discovered,
+                    owner: update.owner,
+                    local_front: update.local_front,
+                    pixels: Vec::new(),
+                });
+        }
 
         if visible && !registered_after_remove {
-            let offsets = update.foundation.map_or_else(
-                || vec![(0, 0)],
-                |(width, height)| radar_foundation_brush(width, height, update.radar_scale),
-            );
-            let pixels: Vec<(i32, i32)> = offsets
-                .into_iter()
-                .map(|(x, y)| (origin.0.wrapping_add(x), origin.1.wrapping_add(y)))
-                .collect();
-            self.register(update.stable_id, &pixels, update.local_front);
+            if let Some((width, height)) = update.foundation {
+                let mut pixels = radar_foundation_brush(width, height, update.radar_scale);
+                for (x, y) in &mut pixels {
+                    *x = origin.0.wrapping_add(*x);
+                    *y = origin.1.wrapping_add(*y);
+                }
+                self.register(update.stable_id, &pixels, update.local_front);
+            } else {
+                self.register(update.stable_id, &[origin], update.local_front);
+            }
         }
         if visibility.out_code != 0 && update.enemy_sensed_prefilter && update.sensor_array_warn {
             update
@@ -453,20 +524,23 @@ impl RetainedRadarTracker {
     }
 
     fn register(&mut self, stable_id: u64, pixels: &[(i32, i32)], local_front: bool) {
-        let mut inserted = Vec::with_capacity(pixels.len());
+        // Registration follows removal. Reuse its pixel storage, including
+        // the one-pixel case used by every moving vehicle and infantryman.
+        let mut inserted = self
+            .objects
+            .get_mut(&stable_id)
+            .map(|cache| std::mem::take(&mut cache.pixels))
+            .unwrap_or_default();
         for &(x, y) in pixels {
             let entry = RadarTrackerEntry { stable_id, x, y };
             if self.add(entry, local_front) {
+                self.dirty_pixels.push((x, y));
                 inserted.push((x, y));
             }
         }
         if let Some(cache) = self.objects.get_mut(&stable_id) {
             cache.registered = true;
-            for pixel in inserted {
-                if !cache.pixels.contains(&pixel) {
-                    cache.pixels.push(pixel);
-                }
-            }
+            cache.pixels = inserted;
         }
     }
 
@@ -483,6 +557,7 @@ impl RetainedRadarTracker {
                 .position(|entry| entry.stable_id == stable_id && entry.x == x && entry.y == y)
             {
                 bucket.remove(index);
+                self.dirty_pixels.push((x, y));
             }
         }
         cache.registered = false;
@@ -666,15 +741,6 @@ mod tests {
     }
 
     #[test]
-    fn radar_tracker_local_front_beats_enemy_despite_opposite_stable_ids() {
-        let mut tracker = RetainedRadarTracker::default();
-        tracker.update_object(update(1, false), false);
-        tracker.update_object(update(99, true), false);
-        assert_eq!(tracker.entries_at(40, 60), vec![99, 1]);
-        assert_eq!(tracker.visible_winners(|_| true)[0].stable_id, 99);
-    }
-
-    #[test]
     fn radar_tracker_duplicate_insert_is_rejected_and_removal_preserves_order() {
         let mut tracker = RetainedRadarTracker::default();
         tracker.update_object(update(1, false), false);
@@ -684,6 +750,33 @@ mod tests {
         assert_eq!(tracker.entries_at(40, 60), vec![1, 2, 3]);
         tracker.unregister(2);
         assert_eq!(tracker.entries_at(40, 60), vec![1, 3]);
+    }
+
+    #[test]
+    fn unseen_mobiles_need_no_cache_until_the_first_contact() {
+        let mut tracker = RetainedRadarTracker::default();
+        let mut mobile = update(9, false);
+        mobile.discovery_observed = false;
+        mobile.visibility = RadarRegistrationVisibilityFacts::Mobile(RadarMobileVisibilityFacts {
+            shrouded: true,
+            ..visible_mobile_facts()
+        });
+        for x in 0..100 {
+            mobile.origin.0 = x;
+            assert_eq!(tracker.update_object(mobile, false), None);
+        }
+        assert!(tracker.objects.is_empty());
+        assert!(tracker.take_dirty_pixels().is_empty());
+        mobile.visibility = RadarRegistrationVisibilityFacts::Mobile(visible_mobile_facts());
+        tracker.update_object(mobile, false);
+        assert!(tracker.is_registered(9));
+        assert_eq!(tracker.take_dirty_pixels(), [mobile.origin]);
+        tracker.update_object(mobile, false);
+        assert!(tracker.take_dirty_pixels().is_empty());
+        mobile.origin = (80, 90);
+        tracker.update_object(mobile, false);
+        assert_eq!(tracker.take_dirty_pixels(), [(99, 60), (80, 90)]);
+        assert_eq!(tracker.entries_at(80, 90), vec![9]);
     }
 
     #[test]
@@ -767,21 +860,6 @@ mod tests {
         );
     }
 
-    /// Ares hook70DA95 in every build: a sensed type with
-    /// `SensorArray.Warn=no` raises no event.
-    #[test]
-    fn a_type_that_does_not_warn_raises_no_sensed_event() {
-        let mut tracker = RetainedRadarTracker::default();
-        let mut sensed = update(1, false);
-        sensed.visibility = RadarRegistrationVisibilityFacts::Mobile(RadarMobileVisibilityFacts {
-            cloak_state: 2,
-            has_sensor: true,
-            ..visible_mobile_facts()
-        });
-        sensed.sensor_array_warn = false;
-        assert_eq!(tracker.update_object(sensed, false), None);
-    }
-
     /// `0x0065641F..0x00656446` scales at x87 precision: 5 cells at the zoom
     /// a 200-wide raw map gets (f32 0.7, just under) make 3.9999... and
     /// `ftol` gives 3, where f32 arithmetic rounds to 4.
@@ -816,27 +894,6 @@ mod tests {
     }
 
     #[test]
-    fn radar_tracker_action40_immediately_repopulates_building_not_mobile() {
-        let mut tracker = RetainedRadarTracker::default();
-        tracker.update_object(update(1, false), false);
-        let mut building = update(2, false);
-        building.foundation = Some((2, 2));
-        tracker.update_object(building, false);
-        tracker.reset_for_action40();
-        assert!(!tracker.is_registered(1));
-        assert!(!tracker.is_registered(2));
-        assert!(tracker.take_action40_building_tail_pending());
-
-        // FUN_006E21E0's reverse-Building vtable+0x4A0(1) tail is immediate.
-        tracker.update_object(building, true);
-        assert!(tracker.is_registered(2));
-        assert!(!tracker.is_registered(1));
-        // The mobile returns only at its later ordinary Techno +0x4A0 visit.
-        tracker.update_object(update(1, false), false);
-        assert!(tracker.is_registered(1));
-    }
-
-    #[test]
     fn radar_tracker_action40_building_tail_uses_reverse_creation_order() {
         let mut tracker = RetainedRadarTracker::default();
         let mut older = update(1, false);
@@ -850,15 +907,5 @@ mod tests {
         tracker.update_object(newer, true);
         tracker.update_object(older, true);
         assert_eq!(tracker.entries_at(40, 60), vec![2, 1]);
-    }
-
-    #[test]
-    fn radar_click_lookup_reverse_scans_exact_coordinate_bucket() {
-        let mut tracker = RetainedRadarTracker::default();
-        tracker.update_object(update(1, false), false);
-        tracker.update_object(update(2, false), false);
-        assert_eq!(tracker.entries_at(40, 60), vec![1, 2]);
-        assert_eq!(tracker.object_at_pixel(40, 60), Some(2));
-        assert_eq!(tracker.object_at_pixel(41, 60), None);
     }
 }

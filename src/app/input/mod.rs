@@ -1,6 +1,10 @@
 //! Input owner (F12): tactical/menu input dispatch, hotkeys, context orders,
 //! command scheduling, camera, cursor, entity picking, sidebar gadget input,
 //! in-game options input, tooltips, and messages.
+//!
+//! `Layer::Messages` and `Layer::Input` modules live in `vera20k-app-input`
+//! and are re-exported here; `Presentation`, `Menus`, `Pages` and `Entry`
+//! input modules stay in the root crate until their layers extract.
 
 #[cfg(target_os = "android")]
 pub(crate) mod android_control_mode;
@@ -54,7 +58,9 @@ pub(crate) mod ares_cursor;
 mod bridge_click_tests;
 pub(crate) mod surrender;
 
-pub(crate) mod sound;
+#[cfg(all(test, tests_app_input_a_c))]
+#[path = "dispatch/control_group_tests.rs"]
+mod control_group_tests;
 
 pub(crate) mod campaign_input;
 pub(crate) mod keyboard;
