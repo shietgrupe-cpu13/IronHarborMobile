@@ -1417,6 +1417,9 @@ pub struct ConfigFileError {
     parse: bool,
 }
 
+#[cfg(test)]
+const CONFIG_FILE_NAME: &str = "config.toml";
+
 impl ConfigFileError {
     fn read(path: &Path) -> Self {
         Self {
@@ -1433,9 +1436,98 @@ impl std::fmt::Display for ConfigFileError {
     }
 }
 
+/// Choose the INI first. On older portable installs, settings beside the
+/// program remain available as import candidates.
+struct ProfileSource {
+    directory: PathBuf,
+    portable: Vec<PathBuf>,
+}
+
+impl ProfileSource {
+    fn local(directory: PathBuf) -> Self {
+        Self { directory, portable: Vec::new() }
+    }
+
+    fn bound(directory: PathBuf, program: &Path) -> Self {
+        Self { directory, portable: vec![program.to_owned()] }
+    }
+
+    fn private(program: &Path, platform: &Path) -> Option<Self> {
+        let directory = legacy::private_directory(platform, program);
+        crate::util::file_system::exists(profile_path(&directory))
+            .then(|| Self::bound(directory, program))
+    }
+
+    fn explicit(folder: &Path, platform: Option<&Path>) -> Self {
+        if let Some(platform) = platform.filter(|p| *p != folder) {
+            if let Some(private) = Self::private(folder, platform) {
+                return private;
+            }
+            if !profile_path(folder).exists()
+                && let Ok(Some(bytes)) = read_optional(&profile_path(platform))
+                && let ini = StartupIni::new(&bytes)
+                && let Ok(Some(owner)) = ini.installation(platform)
+                && let Ok(id) = ini.get("Paths", "InstallId")
+                && legacy::same_installation(&owner, id, folder)
+            {
+                return Self::bound(platform.to_owned(), folder);
+            }
+        }
+        Self::local(folder.to_owned())
+    }
+
+    fn locate(working: &Path, executable: &Path) -> Result<Self> {
+        if let Some(folder) = requested_settings_dir() {
+            return Ok(Self::explicit(folder, default_settings_dir().ok().as_deref()));
+        }
+        if let Some(dir) = std::env::var_os("VERA20K_SETTINGS_DIR").filter(|p| !p.is_empty()) {
+            return Self::discover(vec![working.join(dir)], default_settings_dir());
+        }
+        #[cfg(any(target_os = "android", target_os = "horizon"))]
+        let beside = { let _ = executable; default_settings_dir()? };
+        #[cfg(not(any(target_os = "android", target_os = "horizon")))]
+        let beside = retail_asset_root_from_executable(executable)?;
+        let mut folders = vec![working.to_owned(), beside];
+        folders.dedup();
+        Self::discover(folders, default_settings_dir())
+    }
+
+    fn discover(mut folders: Vec<PathBuf>, default: Result<PathBuf>) -> Result<Self> {
+        use crate::util::file_system as fs;
+        for directory in &folders {
+            if let Ok(platform) = &default
+                && directory != platform
+                && let Some(private) = Self::private(directory, platform)
+            {
+                return Ok(private);
+            }
+            if !matches!(fs::try_exists(profile_path(directory)), Ok(false)) {
+                return Ok(Self::local(directory.clone()));
+            }
+            if (directory.join("Cargo.toml").is_file()
+                || default.is_err()
+                || cfg!(any(target_os = "android", target_os = "horizon")))
+                && (fs::exists(directory.join(legacy::ORIGINAL))
+                    || fs::exists(directory.join(legacy::OLD_FILE)))
+            {
+                return Ok(Self::local(directory.clone()));
+            }
+        }
+        let directory = default?;
+        folders.retain(|p| p != &directory);
+        Ok(Self { directory, portable: folders })
+    }
+}
+
+/// Android's unconfigured install lives beside, not inside, its settings.
+pub fn android_unconfigured_asset_root() -> Result<PathBuf> {
+    Ok(default_settings_dir()?.join("ra2"))
+}
+
 /// Where [`GameConfig::load_from`] looks for config.toml, in order: the
 /// working directory, the Android user-data `Config` folder, then beside the
 /// executable.
+#[cfg(test)]
 fn config_candidates(working_dir: &Path, executable: &Path) -> Result<Vec<PathBuf>> {
     #[cfg(target_os = "android")]
     let android_data_dir = crate::util::platform_dir::get();
@@ -1445,6 +1537,7 @@ fn config_candidates(working_dir: &Path, executable: &Path) -> Result<Vec<PathBu
     config_candidates_with_android_data_dir(working_dir, executable, android_data_dir)
 }
 
+#[cfg(test)]
 fn config_candidates_with_android_data_dir(
     working_dir: &Path,
     executable: &Path,

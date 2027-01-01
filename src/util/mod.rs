@@ -29,7 +29,7 @@ pub mod device_identity;
 pub mod diagnostics;
 pub mod direction;
 pub mod direction_tables;
-pub mod device_identity;
+pub mod extension_setting;
 pub mod display_insets;
 pub mod fixed_math;
 pub mod flh_transform;
