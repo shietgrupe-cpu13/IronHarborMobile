@@ -37,9 +37,9 @@ struct CustomTrack {
 
 #[derive(Clone)]
 enum TrackSource {
-    Indexed(SharedBytes),
+    Indexed(SharedBytes, bool),
     #[cfg(any(target_os = "android", test))]
-    ModFile(PathBuf),
+    ModFile(PathBuf, bool),
 }
 
 /// The indexed, immutable set of player-supplied tracks for one process.
@@ -80,11 +80,11 @@ impl CustomMusicLibrary {
 
     /// Bytes for a virtual custom index, used by the Theme AI's prepare
     /// closure when a custom track was selected.
-    pub(crate) fn bytes_at(&self, index: usize) -> Option<SharedBytes> {
+    pub(crate) fn file_at(&self, index: usize) -> Option<(SharedBytes, bool)> {
         match &self.tracks.get(index)?.source {
-            TrackSource::Indexed(bytes) => Some(bytes.clone()),
+            TrackSource::Indexed(bytes, opus) => Some((bytes.clone(), *opus)),
             #[cfg(any(target_os = "android", test))]
-            TrackSource::ModFile(path) => {
+            TrackSource::ModFile(path, opus) => {
                 use std::io::Read;
                 const MAX_TRACK_BYTES: u64 = 64 * 1024 * 1024;
                 let mut bytes = Vec::new();
@@ -93,7 +93,8 @@ impl CustomMusicLibrary {
                     .take(MAX_TRACK_BYTES + 1)
                     .read_to_end(&mut bytes)
                     .ok()?;
-                (bytes.len() as u64 <= MAX_TRACK_BYTES).then(|| Arc::<[u8]>::from(bytes).into())
+                (bytes.len() as u64 <= MAX_TRACK_BYTES)
+                    .then(|| (Arc::<[u8]>::from(bytes).into(), *opus))
             }
         }
     }
@@ -104,7 +105,7 @@ impl CustomMusicLibrary {
     pub(crate) fn for_test(exclusive: bool, count: usize) -> Arc<Self> {
         let tracks = (0..count)
             .map(|index| CustomTrack {
-                source: TrackSource::Indexed(Arc::<[u8]>::from([]).into()),
+                source: TrackSource::Indexed(Arc::<[u8]>::from([]).into(), false),
                 entry: ThemeEntry {
                     key: format!("custom{index}"),
                     sound: format!("{CUSTOM_STEM_PREFIX}{index}"),
@@ -149,7 +150,7 @@ pub fn load(dir: &Path) -> Option<Arc<CustomMusicLibrary>> {
         let Some(_seconds) = crate::audio::theme::custom_track_duration(&bytes, opus) else {
             continue;
         };
-        found.push((stem, TrackSource::Indexed(bytes)));
+        found.push((stem, TrackSource::Indexed(bytes, opus)));
     }
     build_library(found, exclusive)
 }
@@ -182,12 +183,12 @@ pub(crate) fn load_mod(root: &Path) -> Option<Arc<CustomMusicLibrary>> {
                 exclusive &= read_switch(&ini, "ExclusiveMode", true);
             }
             for path in native_listing(&dir).unwrap_or_default() {
-                if let Some(stem) = music_stem(&path)
+                if let Some((stem, opus)) = music_stem(&path)
                     && path
                         .symlink_metadata()
                         .is_ok_and(|meta| meta.is_file() && meta.len() <= 64 * 1024 * 1024)
                 {
-                    found.push((stem, TrackSource::ModFile(path)));
+                    found.push((stem, TrackSource::ModFile(path, opus)));
                 }
             }
         }

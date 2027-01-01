@@ -453,11 +453,12 @@ impl ThemeRuntime {
             } else {
                 catalog.without_scan()
             };
+            let opus = Arc::clone(catalog.opus_sounds());
             let menu_theme_index =
                 select_menu_theme(&catalog, assets.mod_dir().is_some(), |sound| {
                     gates.launcher_audio_available
                         && !gates.startup_suppressed
-                        && prepare_track(sound, assets).is_some()
+                        && prepare_track(sound, assets, &opus).is_some()
                 });
             if assets.mod_dir().is_some()
                 && menu_theme_index != catalog.from_name(MENU_THEME_SECTION)
@@ -841,7 +842,8 @@ impl ThemeRuntime {
         let index = self
             .menu_theme_index
             .unwrap_or_else(|| self.from_name(MENU_THEME_SECTION));
-        let mut prepare = |stem: &str| prepare_track(stem, assets);
+        let opus = self.opus_sounds();
+        let mut prepare = |stem: &str| prepare_track(stem, assets, &opus);
         self.play_song(index, gates, physical, &mut prepare)
     }
 
@@ -1115,7 +1117,7 @@ impl ThemeRuntime {
                 && let Some((bytes, is_opus)) =
                     custom.as_ref().and_then(|library| library.file_at(index))
             {
-                return prepare_bytes(stem, &bytes);
+                return prepare_file(stem, &bytes, is_opus);
             }
             prepare_track(stem, assets, &opus)
         };
