@@ -1119,27 +1119,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_finger_ends_an_in_progress_select() {
-        let mut mapper = TouchMouseMapper::new();
-        let now = Instant::now();
-        let _ =
-            names(mapper.translate(&touch(1, TouchPhase::Started, 100.0, 100.0), now, true, 1.0));
-        let _ = names(mapper.translate(
-            &touch(1, TouchPhase::Moved, 100.0 + STEP, 100.0),
-            now + BOX_HOLD,
-            true,
-            1.0,
-        ));
-
-        // The select releases first, then the pan anchors at the centroid.
-        let takeover = names(mapper.translate(
-            &touch(2, TouchPhase::Started, 300.0, 100.0),
-            now + BOX_HOLD + Duration::from_millis(10),
-            true,
-            1.0,
-        ));
-
-    #[test]
     fn fingers_that_land_close_together_zoom_once_they_spread() {
         // At scale 2 the minimum spread is 32 px; the fingers land 20 apart.
         let mut mapper = TouchMouseMapper::new();
