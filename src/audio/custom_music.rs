@@ -146,9 +146,9 @@ pub fn load(dir: &Path) -> Option<Arc<CustomMusicLibrary>> {
             continue;
         };
         let bytes: SharedBytes = Arc::<[u8]>::from(data).into();
-        let Some(seconds) = crate::audio::theme::custom_track_duration(&bytes, opus) else {
+        let Some(_seconds) = crate::audio::theme::custom_track_duration(&bytes, opus) else {
             continue;
-        }
+        };
         found.push((stem, TrackSource::Indexed(bytes)));
     }
     build_library(found, exclusive)

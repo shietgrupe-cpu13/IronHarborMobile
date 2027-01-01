@@ -370,29 +370,6 @@ pub struct ThemeRuntime {
     edition_songs_only: bool,
 }
 
-fn select_menu_theme(
-    catalog: &ThemeCatalog,
-    mod_selected: bool,
-    mut can_play: impl FnMut(&str) -> bool,
-) -> i32 {
-    let intro = catalog.from_name(MENU_THEME_SECTION);
-    let intro_track = catalog.entry(intro).map(|entry| entry.sound.as_str());
-    if !mod_selected || intro_track.is_some_and(|sound| !sound.is_empty() && can_play(sound)) {
-        return intro;
-    }
-    catalog
-        .entries()
-        .iter()
-        .enumerate()
-        .find(|(index, entry)| {
-            *index as i32 != intro
-                && entry.normal
-                && !entry.sound.is_empty()
-                && can_play(&entry.sound)
-        })
-        .map_or(intro, |(index, _)| index as i32)
-}
-
 impl Default for ThemeRuntime {
     fn default() -> Self {
         Self {
