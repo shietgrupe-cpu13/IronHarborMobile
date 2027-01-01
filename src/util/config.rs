@@ -513,6 +513,18 @@ pub struct GraphicsConfig {
 pub const CAMERA_ZOOM_SUPPORTED_MIN: f32 = 0.25;
 pub const CAMERA_ZOOM_SUPPORTED_MAX: f32 = 4.0;
 
+impl GraphicsConfig {
+    /// Whether active match fog receives the local translucent presentation.
+    pub fn translucent_shroud(&self, match_fog: bool) -> bool {
+        match_fog || self.translucent_fog
+    }
+
+    /// Whether objects are concealed by the active game fog settings.
+    pub fn conceals_objects(&self, match_fog: bool, fog_of_war: bool) -> bool {
+        (match_fog && fog_of_war) || self.fog_hides_objects
+    }
+}
+
 impl Default for GraphicsConfig {
     fn default() -> Self {
         Self {

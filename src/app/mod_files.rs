@@ -182,6 +182,25 @@ impl FileList {
         all.finalize()
     }
 
+    /// Digest mod files other than room-supplied INIs.
+    pub fn outside_room_inis(
+        &self,
+        shared: &std::collections::BTreeSet<String>,
+    ) -> Option<[u8; 32]> {
+        let mut all = crate::util::sha256::Sha256::new();
+        let mut any = false;
+        all.update(b"VERA20k mod files v1\0");
+        for entry in self.entries.iter().filter(|entry| {
+            !shared.contains(&entry.key) && !only_shown(&entry.key)
+        }) {
+            any = true;
+            all.update(&(entry.key.len() as u64).to_le_bytes());
+            all.update(entry.key.as_bytes());
+            all.update(&entry.digest);
+        }
+        any.then(|| all.finalize())
+    }
+
     /// Read the text of a `mod-files.txt`, or say why it is not one:
     /// [`HEADER`], then a line for each file ([`parse_line`]).
     fn parse(text: &str) -> Result<Self, String> {
