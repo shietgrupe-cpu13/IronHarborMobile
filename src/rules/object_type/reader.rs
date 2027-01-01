@@ -748,11 +748,9 @@ impl ObjectType {
             prerequisite_override: Vec::new(),
             // ReadInt over the constructor's 0x7FFFFFFF (`0x00713152`).
             build_limit: section.read_int("BuildLimit", i32::MAX),
+            build_limit_group: crate::rules::build_limit_group::BuildLimitGroupRules::read(section),
             aibuild_limit: crate::rules::npatch_switch::npatch_read(|| {
                 section.read_int("AIBuildLimit", i32::MAX)
-            }),
-            forbid_parallel_ai_queues: crate::rules::phobos_switch::phobos_read(|| {
-                section.read_bool("ForbidParallelAIQueues", false)
             }),
             forbid_parallel_ai_queues: crate::rules::phobos_parallel_ai_queues::read_forbid_flag(
                 section,
@@ -761,6 +759,17 @@ impl ObjectType {
             // TechnoTypeExt::ExtData::LoadFromINIFile (src/Ext/TechnoType/Body.cpp).
             target_zone_scan_type: crate::rules::phobos_switch::phobos_read(|| {
                 TargetZoneScanType::read_ini(section)
+            }),
+            // Phobos TechnoTypeExt reads the six per-side targeting delays and
+            // DistributeTargetingFrame= here, as Nullable values.
+            targeting_delays: phobos_read(|| {
+                crate::rules::targeting_delay::TargetingDelayOverrides::read(section)
+            }),
+            area_guard_range: phobos_read(|| {
+                section.read_phobos_nullable_leptons("AreaGuardRange", None)
+            }),
+            max_guard_range: phobos_read(|| {
+                section.read_phobos_leptons("MaxGuardRange", DEFAULT_MAX_GUARD_RANGE_LEPTONS)
             }),
             ai_planning_count: crate::rules::npatch_switch::npatch_read(|| {
                 building_int(section, category, "AIPlanningCount") & 0xFF

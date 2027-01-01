@@ -81,15 +81,23 @@ impl ProcessedRulesLayers {
         &self.ares_inputs
     }
 
-    pub(crate) fn npatch_inputs(&self) -> crate::rules::npatch_switch::NPatchInputs {
-        if self.npatch_inputs.is_empty() {
-            crate::rules::npatch_switch::NPatchInputs::from_saved_rules(
-                &self.ini,
-                &self.native_type_construction_trace,
-            )
-        } else {
-            self.npatch_inputs.clone()
-        }
+    pub fn kratos_inputs(&self) -> &crate::rules::kratos_switch::KratosInputs {
+        &self.kratos_inputs
+    }
+
+    pub fn npatch_inputs(&self) -> &crate::rules::npatch_switch::NPatchInputs {
+        &self.npatch_inputs
+    }
+
+    pub fn phobos_inputs(&self) -> &crate::rules::phobos_switch::PhobosInputs {
+        &self.phobos_inputs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phobos_inputs_mut_for_test(
+        &mut self,
+    ) -> &mut crate::rules::phobos_switch::PhobosInputs {
+        &mut self.phobos_inputs
     }
 
     pub(crate) fn ares_global_controls(&self) -> &AresGlobalControls {

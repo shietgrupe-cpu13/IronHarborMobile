@@ -136,9 +136,24 @@ pub struct RulesPassProcessor {
     /// Phobos `[AudioVisual] MissingCameo=`, retained with the other Rules
     /// scalars for the pass.
     pub(super) rules_missing_cameo: String,
+    /// Phobos `[CombatDamage] Parasite.DisableParticleSystem=`, retained with
+    /// the other Rules scalars for the pass.
+    pub(super) rules_parasite_disable_particle_system: bool,
+    /// Phobos `[AudioVisual] Parasite.GrappleAnim=`, retained with the other
+    /// Rules scalars for the pass.
+    pub(super) rules_parasite_grapple_anim: Option<Option<String>>,
     /// Phobos `[General] ArtImageSwap=` (default false): whether a
     /// TechnoType's own ART `Image=` names its visual files.
     pub(super) rules_art_image_swap: bool,
+    /// Whether the effective Phobos switch allows a Phobos key read during
+    /// these passes to act. The rules stack sets it before any pass from the
+    /// launch setting and the final `[General] Phobos=` master switch; the
+    /// image swap also requires its own `ArtImageSwap=` key. A present
+    /// per-type key such as a projectile's `Gravity=` turns Phobos on, so
+    /// this gate is the answer a per-key speed read needs before the final
+    /// projection. Set before the first pass because a later layer cannot
+    /// undo an image swap already applied to a type.
+    pub(super) phobos_art_image_swap: bool,
     pub(super) rules_mind_control_attack_line_frames: i32,
     pub(super) rules_drain_money_frame_delay: i32,
     pub(super) rules_drain_money_amount: i32,
@@ -249,7 +264,11 @@ impl RulesPassProcessor {
             rules_ion_cannon_warhead: registry_state.rules_ion_cannon_warhead,
             rules_timer_blink_color_scheme: registry_state.rules_timer_blink_color_scheme,
             rules_missing_cameo: registry_state.rules_missing_cameo,
+            rules_parasite_disable_particle_system: registry_state
+                .rules_parasite_disable_particle_system,
+            rules_parasite_grapple_anim: registry_state.rules_parasite_grapple_anim,
             rules_art_image_swap: false,
+            phobos_art_image_swap,
             rules_mind_control_attack_line_frames: registry_state
                 .rules_mind_control_attack_line_frames,
             rules_drain_money_frame_delay: registry_state.rules_drain_money_frame_delay,

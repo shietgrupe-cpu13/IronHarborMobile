@@ -396,17 +396,11 @@ impl RulesPassProcessor {
         }
 
         for &(key, family, is_list) in SITES {
-            // RA2 reads the moved keys from [AudioVisual]; absent there, fall
-            // back to [General] so a later pass / map override still works and
-            // YR (no AV section read) is byte-for-byte unchanged.
-            let src = if ra2_av.is_some() && RA2_AUDIOVISUAL_MOVED_KEYS.contains(&key) {
-                ra2_av.unwrap_or(section)
-            } else {
-                section
-            };
+            let src = section_for(key);
             // NPSE's General reader runs after the stock reads, so its
-            // FindOrAllocate identity lands after the vanilla pointers. All
-            // builds read it; only its presence turns on the per-game switch.
+            // FindOrAllocate lands after every vanilla General pointer. Every
+            // build reads it now, marked as an NPatch read, so the key turns
+            // the per-game switch on (`npatch_switch`).
             let _npatch = (key == "VehicleParachute").then(crate::rules::ares_switch::npatch_reads);
             if ares_way
                 && key != "DefaultMirageDisguises"
