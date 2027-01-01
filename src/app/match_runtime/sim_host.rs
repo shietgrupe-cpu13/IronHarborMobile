@@ -695,14 +695,6 @@ impl SimHost {
             let viewer = runtime.simulation.session().current_house();
             let reuse = self.spare.take();
             let started = Instant::now();
-            // File members before the tick leaves, while the Ground objects
-            // and effects are still attached; the frame captured its order.
-            let members_started = Instant::now();
-            frame.display_members(&runtime.simulation);
-            let mut costs = self.snapshot_costs.get();
-            costs.display_members += members_started.elapsed();
-            costs.display_members_builds += 1;
-            self.snapshot_costs.set(costs);
             self.presentation = Some(Box::new(runtime.presentation_copy(viewer, reuse)));
             self.snapshot_costs.copy += started.elapsed();
             self.snapshot_costs.copies += 1;
