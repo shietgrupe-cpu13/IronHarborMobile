@@ -4722,7 +4722,7 @@ dependencies = [
  "vera20k-ui",
  "vera20k-util",
  "wgpu",
- "winit 0.30.13 (registry+https://github.com/rust-lang/crates.io-index)",
+ "winit 0.30.13",
 ]
 
 [[package]]
@@ -4747,7 +4747,7 @@ dependencies = [
  "vera20k-skirmish-launch",
  "vera20k-ui",
  "vera20k-util",
- "winit 0.30.13 (registry+https://github.com/rust-lang/crates.io-index)",
+ "winit 0.30.13",
 ]
 
 [[package]]
@@ -4796,7 +4796,7 @@ dependencies = [
  "wgpu",
  "windows 0.62.2",
  "windows-sys 0.61.2",
- "winit 0.30.13 (registry+https://github.com/rust-lang/crates.io-index)",
+ "winit 0.30.13",
  "x11-dl",
 ]
 
@@ -4844,7 +4844,7 @@ dependencies = [
  "vera20k-sim",
  "vera20k-ui",
  "vera20k-util",
- "winit 0.30.13 (registry+https://github.com/rust-lang/crates.io-index)",
+ "winit 0.30.13",
 ]
 
 [[package]]
@@ -4877,7 +4877,7 @@ dependencies = [
  "vera20k-util",
  "wasm-bindgen-futures",
  "wgpu",
- "winit 0.30.13 (registry+https://github.com/rust-lang/crates.io-index)",
+ "winit 0.30.13",
 ]
 
 [[package]]
@@ -4910,7 +4910,7 @@ dependencies = [
  "vera20k-util",
  "vera20k-wasm-ext",
  "wgpu",
- "winit 0.30.13 (registry+https://github.com/rust-lang/crates.io-index)",
+ "winit 0.30.13",
 ]
 
 [[package]]
@@ -4976,7 +4976,7 @@ dependencies = [
  "vera20k-ui",
  "vera20k-util",
  "wgpu",
- "winit 0.30.13 (registry+https://github.com/rust-lang/crates.io-index)",
+ "winit 0.30.13",
 ]
 
 [[package]]
@@ -5005,7 +5005,7 @@ dependencies = [
  "vera20k-ui",
  "vera20k-util",
  "wgpu",
- "winit 0.30.13 (registry+https://github.com/rust-lang/crates.io-index)",
+ "winit 0.30.13",
 ]
 
 [[package]]
@@ -5292,7 +5292,7 @@ dependencies = [
  "web-sys",
  "wgpu",
  "windows 0.62.2",
- "winit 0.30.13 (registry+https://github.com/rust-lang/crates.io-index)",
+ "winit 0.30.13",
  "zstd",
 ]
 
@@ -5695,7 +5695,7 @@ dependencies = [
  "vera20k-skirmish-launch",
  "vera20k-util",
  "wgpu",
- "winit 0.30.13 (registry+https://github.com/rust-lang/crates.io-index)",
+ "winit 0.30.13",
 ]
 
 [[package]]
@@ -7015,58 +7015,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-web",
- "unicode-segmentation",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-plasma",
- "web-sys",
- "web-time",
- "windows-sys 0.52.0",
- "x11-dl",
- "x11rb",
- "xkbcommon-dl",
-]
-
-[[package]]
-name = "winit"
-version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
-dependencies = [
- "ahash",
- "android-activity",
- "atomic-waker",
- "bitflags 2.13.4",
- "block2 0.5.1",
- "bytemuck",
- "calloop",
- "cfg_aliases",
- "concurrent-queue",
- "core-foundation 0.9.4",
- "core-graphics 0.23.2",
- "cursor-icon",
- "dpi",
- "js-sys",
- "libc",
- "memmap2",
- "ndk",
- "objc2 0.5.3",
- "objc2-app-kit 0.2.2",
- "objc2-foundation 0.2.2",
- "objc2-ui-kit",
- "orbclient",
- "percent-encoding",
- "pin-project",
- "raw-window-handle 0.6.2",
- "redox_syscall 0.4.1",
- "rustix 0.38.44",
- "sctk-adwaita",
- "smithay-client-toolkit",
- "smol_str",
- "tracing",
  "unicode-segmentation",
  "wasm-bindgen",
  "wasm-bindgen-futures",

@@ -510,7 +510,7 @@ glam = "0.29"
 # crates split from it so they resolve alike. Desktop backends: winit gates
 # their crates by target itself; the client adds Android's.
 wgpu = "31.0.1"
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+winit = { path = "tools/vendor/winit-0.30.13", version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # thiserror for structured library errors (AssetError, RulesError, etc.)

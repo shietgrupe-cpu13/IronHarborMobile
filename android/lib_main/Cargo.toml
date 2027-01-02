@@ -31,7 +31,7 @@ phobos = ["vera20k/phobos"]
 # The client, for entry::run_with_loop and the App it drives, with the
 # offline fonts and language files. The preview service loads this same
 # library. Shipping with `--no-default-features` keeps the UI resources.
-vera20k = { path = "../..", default-features = false, features = ["ui-fonts"] }
+vera20k = { path = "../..", default-features = false, features = ["ui-fonts", "phobos"] }
 # The JNI-facing activity type winit takes from the loader.
 android-activity = { version = "=0.6.0", default-features = false, features = ["native-activity"] }
 # Same version and default-feature set as the client's dependency; the Android
