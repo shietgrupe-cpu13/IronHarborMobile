@@ -425,7 +425,7 @@ fn stock_turreted_shp_pieces_lit(
         building_zshape: None,
     };
     let order = frame.display_order();
-    if let Some(carrier) = carrier {
+    if let Some((carrier, light_at)) = carried {
         let mut cargo = record.clone();
         cargo.on_carryall = true;
         let mut pieces = Vec::new();

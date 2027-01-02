@@ -1582,11 +1582,169 @@ fn upload_to_gpu(
     // tooltip (O10). Prepare once: nonsilent TextLabel72A4A0 advances its
     // raw-wall reveal and requests typing audio once per successful paint.
     // Keep the row's existing opaque black background behind its glyphs.
-    let (message_fill, message_text) = crate::app::input::messages::build_message_instances(state);
-    let verdict = crate::app::presentation::outcome_banner::visible_verdict(state);
-    let (outcome_shape, outcome_text) = verdict
-        .map(|kind| crate::app::presentation::outcome_banner::instances(state, kind))
-        .unwrap_or_default();
+    // Android posts its one-shot touch-to-chat line first.
+    #[cfg(target_os = "android")]
+    if *state.frontend.screen == crate::ui::game_screen::GameScreen::InGame {
+        let session_mode = state.match_state.session_mode();
+        let settings_dir = state
+            .config
+            .game_config()
+            .map(|config| config.paths.settings_dir().to_path_buf());
+        let mut ctx = state.match_state.message_ctx_match_rules(
+            state.platform,
+            state.renderer,
+            state.diag,
+            state.frontend,
+            state.settings,
+        );
+        crate::app::input::messages::maybe_post_chat_hint(
+            &mut ctx,
+            session_mode,
+            settings_dir.as_deref(),
+        );
+    }
+    let mut sounds = UiSounds::default();
+    let wall_ms = state
+        .match_state
+        .match_diagnostics
+        .presentation_now_ms(state.diag, state.match_state.sim_runtime) as u32;
+    crate::app::input::messages::advance_messages(
+        state.match_state.messages,
+        state.frontend.screen,
+        wall_ms,
+        &mut sounds,
+    );
+    play_ui_sounds(
+        crate::app::shell_rules::active_rules(
+            rules_source,
+            state.shell_rules,
+            state.match_state.sim_runtime.rules(),
+        ),
+        state.process_assets.audio_catalog(),
+        &mut state.audio.sfx_player,
+        sounds,
+    );
+    let show_messages = crate::app::presentation::field_parts::shows(
+        state.match_state.match_presentation,
+        crate::ui::field_layout::FieldPart::Messages,
+    );
+    let mut message_hud = state
+        .match_state
+        .match_presentation
+        .huds_mut()
+        .take_message_hud();
+    // The experimental chat box sits at the battlefield's bottom left. It
+    // takes typing in a network match, and online it can add buddies.
+    if state.match_state.messages.chat_box_on() {
+        let can_type = state.match_state.session_mode().is_network();
+        let online_buddies = state.frontend.online_buddies;
+        state
+            .match_state
+            .messages
+            .chat_box_mut()
+            .set_modes(can_type, online_buddies);
+    }
+    let chat_box_scene = state.match_state.messages.chat_box_on().then(|| {
+        let (x, y, w, h) = crate::app::input::camera::tactical_viewport_px(
+            state.platform,
+            state.renderer,
+            state.frontend.screen,
+            state.match_state.match_presentation.sidebar_layout_spec(),
+            state.settings,
+        );
+        crate::app::presentation::messages_render::ChatBoxScene {
+            chat_box: state.match_state.messages.chat_box(),
+            tactical: crate::ui::chat_box::BoxRect::new(x as i32, y as i32, w as i32, h as i32),
+            owns_edit: state.match_state.messages.box_owns_edit(),
+            now_ms: state
+                .match_state
+                .match_diagnostics
+                .presentation_now_ms(state.diag, state.match_state.sim_runtime),
+        }
+    });
+    let (mut message_fill, mut message_text, chat_box_drawn) =
+        crate::app::presentation::messages_render::build_message_instances(
+            &state.platform.ime,
+            &state.renderer.bit_font,
+            state.frontend.screen,
+            state.match_state.messages.list(),
+            show_messages,
+            [state.match_state.input.camera_x(), state.match_state.input.camera_y()],
+            chat_box_scene,
+            &mut message_hud,
+        );
+    match chat_box_drawn {
+        Some(drawn) => {
+            let chat_box = state.match_state.messages.chat_box_mut();
+            chat_box.set_rows(drawn.counted.key, &drawn.counted.rows);
+            chat_box.set_drawn(drawn.layout, drawn.names);
+        }
+        None => state.match_state.messages.chat_box_mut().clear_drawn(),
+    }
+    state
+        .match_state
+        .match_presentation
+        .huds_mut()
+        .return_message_hud(message_hud);
+    if *state.frontend.screen == GameScreen::InGame
+        && let Some(time) = state.match_state.match_diagnostics.replay_time()
+        && let Some(bar) = state.match_state.match_diagnostics.replay_bar(
+            crate::app::input::camera::tactical_viewport_px(
+                state.platform, state.renderer, state.frontend.screen,
+                state.match_state.match_presentation.sidebar_layout_spec(), state.settings,
+            ),
+            state.renderer.bit_font.cell_height() as i32,
+        )
+    {
+        let mut names = Vec::new();
+        if let Some(runtime) = state.match_state.sim_runtime.presentation() {
+            let sources = crate::app::match_protocol::house_ui::HouseUiSources::new(
+                state.match_state.match_presentation.house_color_map(),
+                state.match_state.sim_runtime.rules(),
+                state.strings.table(),
+                "Computer",
+            );
+            let sim = &runtime.simulation;
+            for (owner, name) in state.match_state.match_diagnostics.controller_names() {
+                if let Some(id) = sim.interner().get(owner) {
+                    names.push((name.as_str(), sources.text_rgb(sim, id)));
+                }
+            }
+        }
+        replay_hud::draw(
+            bar, time, &state.renderer.bit_font,
+            [state.match_state.input.camera_x(), state.match_state.input.camera_y()],
+            &names, &mut message_fill, &mut message_text,
+        );
+    }
+    let verdict =
+        crate::app::presentation::outcome_banner::visible_verdict(state.match_state.as_view());
+    let mut banner_huds = state
+        .match_state
+        .match_presentation
+        .huds_mut()
+        .take_outcome_banner_huds();
+    let (mut outcome_shape, mut outcome_text) = match verdict {
+        Some(kind) => crate::app::presentation::outcome_banner::instances(
+            state.platform,
+            state.renderer,
+            state.frontend.screen,
+            state.match_state.as_view(),
+            state.strings,
+            state.settings,
+            kind,
+            &mut banner_huds,
+        ),
+        None => {
+            banner_huds.clear();
+            Default::default()
+        }
+    };
+    state
+        .match_state
+        .match_presentation
+        .huds_mut()
+        .return_outcome_banner_huds(banner_huds);
     let rendered_verdict =
         verdict.filter(|_| !outcome_shape.is_empty() || !outcome_text.is_empty());
 

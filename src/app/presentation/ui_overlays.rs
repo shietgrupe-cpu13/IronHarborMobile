@@ -4209,45 +4209,6 @@ mod tests {
         );
     }
 
-    /// Convenience Help's reload row, formatted when drawn from the facts
-    /// the frame captured: an allied unit and an allied building that are
-    /// reloading their magazines each draw the filled VERA:InfoReload row.
-    #[test]
-    fn convenience_reload_rows_reach_allied_units_and_buildings() {
-        use crate::rules::ruleset::RuleSet;
-        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-            "[VehicleTypes]\n0=AMMO\n[AMMO]\nStrength=100\nAmmo=2\nReload=150\n\
-             [BuildingTypes]\n0=AMMOBLDG\n[AMMOBLDG]\nStrength=100\nAmmo=2\nReload=150\n",
-        ))
-        .unwrap();
-        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 7);
-        let mut spend_one = |name: &str, cell: u16| {
-            let id = sim
-                .spawn_object(name, "Americans", cell, cell, 0, &rules)
-                .unwrap();
-            crate::sim::arena_fixture::install_status_ammo_state(
-                sim.entities_mut_for_test().get_mut_for_test(id).unwrap(),
-                rules.object(name).unwrap(),
-                "reloading",
-                Some(1),
-            );
-            id
-        };
-        let unit = spend_one("AMMO", 8);
-        let building = spend_one("AMMOBLDG", 14);
-        let player = sim.interner().get("Americans");
-        sim.session_mut_for_test()
-            .set_current_house_for_test(player);
-        let frame = crate::app::presentation::frame::PresentationFrame::of_test_with_status_rows(
-            &sim, &rules, true,
-        );
-        assert_eq!(
-            super::ammo_pip_frame_for(false),
-            13,
-            "YR conqmd.mix green magazine"
-        );
-    }
-
     /// Phobos `TechnoExt::DrawInsignia` (Body.Visuals.cpp L150-L151): under
     /// `EnemyInsignia=no` an enemy's rank shows only to a player its owner
     /// counts as an ally, or to an observer house.
@@ -4621,45 +4582,7 @@ mod tests {
     /// slots use `AmmoPipFrame` until `EmptyAmmoPipFrame` either paints the rest
     /// or, when negative, ends the row.
     #[test]
-    fn ra2_shows_garrison_occupant_pips_like_yr() {
-        // This test lives in the main crate; its ra2_launch flag is a
-        // separate process-global from vera20k-core's tests. Serialize within
-        // this crate only.
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = crate::util::ra2_launch::enabled();
-        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-            "[InfantryTypes]\n0=E1\n[BuildingTypes]\n0=HOUSE\n\
-             [E1]\nStrength=100\n\
-             [HOUSE]\nStrength=800\nCanBeOccupied=yes\nMaxNumberOccupants=2\n",
-        ))
-        .unwrap();
-        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 7);
-        let building = sim
-            .spawn_object("HOUSE", "Americans", 12, 12, 0, &rules)
-            .unwrap();
-        let e1 = sim
-            .spawn_object("E1", "Americans", 13, 13, 0, &rules)
-            .unwrap();
-        let e2 = sim
-            .spawn_object("E1", "Americans", 14, 14, 0, &rules)
-            .unwrap();
-        {
-            let b = sim
-                .entities_mut_for_test()
-                .get_mut_for_test(building)
-                .unwrap();
-            b.passenger_role_mut_for_test()
-                .set_occupants_for_test(vec![e1, e2], 0);
-        }
-        let entity = sim.entities().get(building).unwrap();
-
-        crate::util::ra2_launch::set(false);
-        let yr = scale_pip_rows(&sim, entity, &rules);
-        assert!(yr.len() >= 2, "YR draws one pip per occupant slot");
-
-        crate::util::ra2_launch::set(true);
-        let ra2 = scale_pip_rows(&sim, entity, &rules);
+    fn phobos_ammo_pips_follow_the_wrap_level_and_empty_frame() {
         assert_eq!(
             super::phobos_ammo_pip_frames(3, 2, 0, 14, 13, -1),
             [13, 13],
@@ -4681,5 +4604,366 @@ mod tests {
             [17, 17],
             "a full magazine reaches the top level of the ladder"
         );
+    }
+
+    /// Phobos `TechnoClass_DrawPips_Tiberium` (Hooks.Pips.cpp:307..424): the
+    /// requested order loses duplicate and out-of-range indices before every
+    /// missing type is appended, and a missing or negative frame falls back to
+    /// 5 for type 1 and 2 otherwise.
+    #[test]
+    fn phobos_tiberium_pips_follow_order_and_frame_fallbacks() {
+        assert_eq!(
+            super::phobos_tiberium_pip_frames(&[1, 1, 1, 1], &[3, 4, 5, 6], 0, &[1, 0, 1, 4], 8),
+            [4, 3, 5, 6, 0, 0, 0, 0],
+            "duplicate 1 and out-of-range 4 are dropped, then 2 and 3 appended"
+        );
+        assert_eq!(
+            super::phobos_tiberium_pip_frames(&[1, 1, 1, 1], &[-1, -1, -1, -1], 0, &[], 6),
+            [2, 2, 2, 5, 0, 0],
+            "the default order and the per-type fallback frames"
+        );
+        assert_eq!(
+            super::phobos_tiberium_pip_frames(&[0, 1, 1, 0], &[], 9, &[], 4),
+            [2, 5, 9, 9],
+            "an absent frame list leaves types 1 and 2 to the fallbacks"
+        );
+    }
+
+    /// The live `PipScale=Ammo` row consumes `AmmoPipSize` and
+    /// `AmmoPipOffset`; the master switch Off ignores both and keeps the
+    /// stock symbols and step.
+    #[test]
+    fn phobos_ammo_layout_consumes_the_type_size_and_offset_only_when_on() {
+        use crate::rules::ruleset::RuleSet;
+
+        let rows = |master: &str| {
+            let ini = crate::sim::arena_fixture::clear_ground_ini(&format!(
+                "[General]\nPhobos={master}\n\
+                 [AudioVisual]\nPips.Ammo.Size=7,2\n\
+                 [VehicleTypes]\n0=TEST\n[TEST]\nStrength=100\n\
+                 PipScale=Ammo\nAmmo=6\nInitialAmmo=2\n\
+                 AmmoPipFrame=21\nEmptyAmmoPipFrame=0\n\
+                 AmmoPipSize=2,1\nAmmoPipOffset=-3,4\n"
+            ));
+            let rules = RuleSet::from_ini(&ini).expect("custom ammo rules");
+            let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0xA11CE);
+            let id = sim
+                .spawn_object("TEST", "Americans", 8, 8, 0, &rules)
+                .expect("ammo unit placement");
+            let entity = sim.entities().get(id).expect("placed entity");
+            super::scale_pip_rows(&sim, entity, rules.object("TEST"), &rules)
+        };
+
+        let on = rows("yes");
+        assert_eq!(on.individual.len(), 6, "six GetPipMax slots");
+        assert!(
+            on.individual
+                .iter()
+                .all(|pip| { pip.step == [2, 1] && pip.offset == [-3, 4] && pip.lift == -3 })
+        );
+        assert_eq!(
+            on.individual
+                .iter()
+                .map(|pip| pip.frame)
+                .collect::<Vec<_>>(),
+            [21, 21, 0, 0, 0, 0],
+            "two loaded rounds, then the custom empty frame"
+        );
+
+        let off = rows("no");
+        assert_eq!(
+            off.individual.len(),
+            2,
+            "the stock empty sentinel ends the row"
+        );
+        assert!(
+            off.individual
+                .iter()
+                .all(|pip| { pip.step == [4, 0] && pip.offset == [0, 0] && pip.lift == -3 })
+        );
+        assert!(
+            off.individual
+                .iter()
+                .all(|pip| pip.frame == usize::from(super::stock_ammo_pip_frame()))
+        );
+    }
+
+    /// A Weeder building's `PipScale=Tiberium` row reads its House's
+    /// `+0x314` weed store, not the building's own cargo.
+    #[test]
+    fn phobos_building_weeder_pips_read_the_house_weed_store() {
+        use crate::rules::ruleset::RuleSet;
+
+        let ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nAres=yes\nPhobos=yes\nWeedCapacity=56\n\
+             [BuildingTypes]\n0=WEEDBLD\n\
+             [WEEDBLD]\nStrength=100\nWeeder=yes\nPipScale=Tiberium\nStorage=200\n",
+        );
+        let rules = RuleSet::from_ini(&ini).expect("custom weeder rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0xBEEF);
+        let building = sim
+            .spawn_object("WEEDBLD", "Americans", 8, 8, 0, &rules)
+            .expect("weeder building placement");
+        let owner = sim.interner().get("Americans").expect("arena house");
+        sim.houses_mut_for_test()
+            .get_mut(&owner)
+            .unwrap()
+            .economy_mut()
+            .give_weed(28, 0, 56);
+        let entity = sim.entities().get(building).expect("placed building");
+        let rows = super::scale_pip_rows(&sim, entity, rules.object("WEEDBLD"), &rules);
+        assert_eq!(rows.individual.len(), 7, "1x1 foundation cap");
+        assert_eq!(
+            rows.individual
+                .iter()
+                .map(|pip| pip.frame)
+                .collect::<Vec<_>>(),
+            [1, 1, 1, 1, 0, 0, 0]
+        );
+    }
+
+    /// Stock 709B61 hides every Building Tiberium tail; only Ares' 709B4E
+    /// re-admits it, and Phobos' Weeder row rides that admitted tail.
+    #[test]
+    fn phobos_building_weeder_pips_need_the_ares_admission() {
+        use crate::app::presentation::frame::PresentationFrame;
+        use crate::rules::ruleset::RuleSet;
+
+        let ini_text = "[General]\nAres=yes\nPhobos=yes\nWeedCapacity=56\n\
+             [BuildingTypes]\n0=WEEDBLD\n\
+             [WEEDBLD]\nStrength=100\nWeeder=yes\nPipScale=Tiberium\nStorage=0\n";
+        let no_ares = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            &ini_text.replace("Ares=yes", "Ares=no"),
+        ))
+        .expect("Ares-off weeder rules");
+        assert!(!no_ares.ares(), "Ares=no must leave Ares off");
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(ini_text))
+            .expect("Ares Phobos weeder rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0xBEEF);
+        let building = sim
+            .spawn_object("WEEDBLD", "Americans", 8, 8, 0, &rules)
+            .expect("weeder building placement");
+        let owner = sim.interner().get("Americans").expect("arena house");
+        let frame = PresentationFrame::of_test(&sim, &rules);
+        let record = frame.object(building).expect("building record");
+        assert!(super::entity_status_pips_drawable(
+            &sim,
+            record,
+            Some(building),
+            Some(owner),
+            Some(&rules),
+        ));
+        assert!(!super::entity_status_pips_drawable(
+            &sim,
+            record,
+            Some(building),
+            Some(owner),
+            Some(&no_ares),
+        ));
+
+        for replacement in [("Phobos=yes", "Phobos=no"), ("Weeder=yes", "Weeder=no")] {
+            let disabled = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+                &ini_text.replace(replacement.0, replacement.1),
+            ))
+            .expect("disabled weeder rules");
+            assert!(
+                !super::entity_status_pips_drawable(
+                    &sim,
+                    record,
+                    Some(building),
+                    Some(owner),
+                    Some(&disabled),
+                ),
+                "{} must remove the Weeder row",
+                replacement.0
+            );
+        }
+
+        // Ares' 709B4E hook also gates a Refinery/ResourceDestination with
+        // Storage= on Refinery.UseStorage=.
+        let gated_text = "[General]\nAres=yes\nPhobos=yes\nWeedCapacity=56\n\
+             [BuildingTypes]\n0=WEEDBLD\n\
+             [WEEDBLD]\nStrength=100\nWeeder=yes\nPipScale=Tiberium\n\
+             Refinery=yes\nStorage=200\n";
+        let gated = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(gated_text))
+            .expect("gated weeder rules");
+        assert!(!super::entity_status_pips_drawable(
+            &sim,
+            record,
+            Some(building),
+            Some(owner),
+            Some(&gated),
+        ));
+        let use_storage = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            &gated_text.replace("Storage=200", "Storage=200\nRefinery.UseStorage=yes"),
+        ))
+        .expect("UseStorage weeder rules");
+        assert!(super::entity_status_pips_drawable(
+            &sim,
+            record,
+            Some(building),
+            Some(owner),
+            Some(&use_storage),
+        ));
+    }
+
+    #[test]
+    fn observer_views_admit_enemy_insignia_and_power_off_markers() {
+        use crate::app::presentation::frame::PresentationFrame;
+        use crate::rules::ruleset::RuleSet;
+
+        let ini_text = "[General]\nAres=yes\nPhobos=yes\n\
+             [BuildingTypes]\n0=PLANT\n\
+             [PLANT]\nStrength=100\nPowered=yes\nPower=-100\n";
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(ini_text))
+            .expect("observer overlay rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0xCAFE);
+        let building = sim
+            .spawn_object("PLANT", "Americans", 8, 8, 0, &rules)
+            .expect("building placement");
+        assert!(sim.go_building_offline(
+            building,
+            &rules,
+            &mut crate::sim::world::FrameEffects::empty(),
+        ));
+
+        let owner = sim.interner().get("Americans").expect("owner house");
+        let enemy = sim.interner().get("Russians").expect("enemy house");
+        sim.houses_mut_for_test()
+            .get_mut(&enemy)
+            .expect("enemy house")
+            .set_is_human_for_test(true);
+        sim.session_mut_for_test()
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Wol);
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(enemy));
+        sim.install_watcher();
+
+        let frame = PresentationFrame::of_test(&sim, &rules);
+        let record = frame.object(building).expect("building record");
+
+        // Following an enemy player hides enemy-only insignia and power-off markers.
+        assert!(!super::ares_insignia_visible(&sim, owner, Some(enemy), false));
+        assert!(!super::power_off_marker_admitted(&sim, record));
+
+        // Live-watch Observer Mode reveals both.
+        assert!(sim.observe());
+        assert!(super::ares_insignia_visible(&sim, owner, Some(enemy), false));
+        assert!(super::power_off_marker_admitted(&sim, record));
+
+        // Tabbing back to the enemy player restores player visibility.
+        assert!(sim.follow_house(enemy));
+        assert!(!super::ares_insignia_visible(&sim, owner, Some(enemy), false));
+        assert!(!super::power_off_marker_admitted(&sim, record));
+
+        // Replay observer view uses the same observer visibility rules.
+        sim.set_replay_observer(true);
+        assert!(super::ares_insignia_visible(&sim, owner, Some(enemy), false));
+        assert!(super::power_off_marker_admitted(&sim, record));
+        sim.set_replay_observer(false);
+        assert!(!super::ares_insignia_visible(&sim, owner, Some(enemy), false));
+        assert!(!super::power_off_marker_admitted(&sim, record));
+    }
+
+    #[test]
+    fn observer_views_reveal_cloaked_enemy_units_and_repair_wrenches() {
+        use crate::app::presentation::frame::PresentationFrame;
+        use crate::rules::ruleset::RuleSet;
+
+        let ini_text = "[General]\nAres=yes\nEnemyWrench=no\n\
+             [BuildingTypes]\n0=PLANT\n\
+             [VehicleTypes]\n0=SUB\n\
+             [PLANT]\nStrength=200\n\
+             [SUB]\nStrength=100\nCloakable=yes\n";
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(ini_text))
+            .expect("observer cloak/wrench rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0xBEEF);
+        let building = sim
+            .spawn_object("PLANT", "Americans", 8, 8, 0, &rules)
+            .expect("building placement");
+        let sub = sim
+            .spawn_object("SUB", "Americans", 10, 10, 0, &rules)
+            .expect("sub placement");
+        sim.entities_mut_for_test()
+            .get_mut(building)
+            .expect("building")
+            .building
+            .repairing
+            .set_for_test(true);
+        let mut cloak = crate::sim::cloak_disguise::CloakRuntime::new(0);
+        cloak.set_state_for_test(2);
+        sim.entities_mut_for_test()
+            .get_mut(sub)
+            .expect("sub")
+            .set_cloak_for_test(Some(Box::new(cloak)));
+
+        let enemy = sim.interner().get("Russians").expect("enemy house");
+        sim.houses_mut_for_test()
+            .get_mut(&enemy)
+            .expect("enemy house")
+            .set_is_human_for_test(true);
+        sim.session_mut_for_test()
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Wol);
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(enemy));
+        sim.install_watcher();
+
+        // Following an enemy player hides unsensed cloaked units (5) and
+        // EnemyWrench=no repair wrenches.
+        let frame = PresentationFrame::of_test(&sim, &rules);
+        assert_eq!(frame.object(sub).expect("sub").seen.visual_character, 5);
+        assert!(!super::repair_wrench_admitted(
+            &sim,
+            frame.object(building).expect("building"),
+            Some(&rules),
+            Some("Russians"),
+        ));
+
+        // Live-watch Observer Mode reveals cloaked units as translucent (3)
+        // and admits enemy repair wrenches.
+        assert!(sim.observe());
+        let frame = PresentationFrame::of_test(&sim, &rules);
+        assert_eq!(frame.object(sub).expect("sub").seen.visual_character, 3);
+        assert!(super::repair_wrench_admitted(
+            &sim,
+            frame.object(building).expect("building"),
+            Some(&rules),
+            Some("Russians"),
+        ));
+
+        // Replay Observer Mode matches live-watch Observer Mode.
+        assert!(sim.follow_house(enemy));
+        sim.set_replay_observer(true);
+        let frame = PresentationFrame::of_test(&sim, &rules);
+        assert_eq!(frame.object(sub).expect("sub").seen.visual_character, 3);
+        assert!(super::repair_wrench_admitted(
+            &sim,
+            frame.object(building).expect("building"),
+            Some(&rules),
+            Some("Russians"),
+        ));
+        sim.set_replay_observer(false);
+
+        // Seated multiplayer observer house reveals cloaked units and wrenches
+        // even though it owns no sensors of its own.
+        let obs = sim.intern("Observer");
+        sim.register_house(crate::sim::house_state::HouseState::new(
+            obs, 2, None, true, 0, 10,
+        ));
+        sim.session_mut_for_test()
+            .install_observer_houses_for_test(vec![obs]);
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(obs));
+        let frame = PresentationFrame::of_test(&sim, &rules);
+        assert_eq!(frame.object(sub).expect("sub").seen.visual_character, 3);
+        assert!(super::repair_wrench_admitted(
+            &sim,
+            frame.object(building).expect("building"),
+            Some(&rules),
+            Some("Observer"),
+        ));
     }
 }

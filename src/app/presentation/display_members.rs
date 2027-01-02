@@ -141,14 +141,17 @@ impl DisplayMembers {
     /// runs join in order, so each loop's members keep Tactical's order.
     /// The caller also files a share before lending the tick.
     pub(crate) fn of(frame: &PresentationFrame, sim: &Simulation) -> Self {
-        let particles: LookupMap<_, _> = sim.particle_systems().display_particle_places().collect();
-        let runs: Vec<_> = frame.display_order().ordered().chunks(FILED_RUN).collect();
-        let filed =
-            crate::sim::parallel::map(&runs, |run| Self::file_run(frame, sim, &particles, run));
-        let mut objects = Vec::with_capacity(filed.iter().map(|(objects, _)| objects.len()).sum());
+        let systems = sim.particle_systems();
+        let particles: LookupMap<_, _> = systems
+            .display_particle_places()
+            .chain(systems.presented_particle_places())
+            .collect();
+        let runs: Vec<_> = frame.display_order().slots().chunks(FILED_RUN).collect();
+        let filed = crate::sim::parallel::map(&runs, |run| file_run(frame, sim, &particles, run));
+        let mut objects = Vec::with_capacity(filed.len());
         let mut effects = Vec::with_capacity(filed.iter().map(|(_, effects)| effects.len()).sum());
         for (run_objects, run_effects) in filed {
-            objects.extend(run_objects);
+            objects.push(run_objects);
             effects.extend(run_effects);
         }
         // The presentation anims hold no Display slot; they follow every
@@ -162,64 +165,30 @@ impl DisplayMembers {
                 });
             }
         }
+        // So do the presentation particle systems and their particles
+        // (`ParticleSystemStore::presented_systems`), which never enter Limbo.
+        for (system, body) in systems.presented_systems() {
+            let at = body.coords();
+            effects.push(EffectMember {
+                id: system,
+                kind: EffectKind::ParticleSystem(Some(screen_point(at.x, at.y, at.z))),
+            });
+            for (index, particle) in body.particles().iter().enumerate() {
+                let at = particle.coords();
+                effects.push(EffectMember {
+                    id: particle.stable_id(),
+                    kind: EffectKind::Particle(
+                        DisplayParticlePlace::InSystem { system, index },
+                        Some(screen_point(at.x, at.y, at.z)),
+                    ),
+                });
+            }
+        }
         Self {
             objects,
             effects,
             particles,
         }
-    }
-
-    /// The objects and effects from one ordered slice of Display members.
-    fn file_run(
-        frame: &PresentationFrame,
-        sim: &Simulation,
-        particles: &LookupMap<u64, DisplayParticlePlace>,
-        run: &[(DisplayLayer, u64)],
-    ) -> (Vec<ObjectMember>, Vec<EffectMember>) {
-        let mut objects = Vec::new();
-        let mut effects = Vec::new();
-        // Every object store shares one id namespace
-        // (`Simulation::allocate_stable_id`), so an id has one store and the
-        // order of these tests picks no winner: records, Anims and Terrain
-        // objects, the many, are asked first.
-        for &(layer, id) in run {
-            let object = |kind| ObjectMember { layer, id, kind };
-            let kind = if let Some((slot, span)) = frame.slot_and_span(id) {
-                objects.push(object(ObjectKind::Record { slot, span }));
-                continue;
-            } else if let Some(anim) = sim.anim(id) {
-                EffectKind::Anim(anim_screen_point(frame, anim, id))
-            } else if sim.terrain_objects().objects().contains_key(&id) {
-                continue;
-            } else if sim.projectiles().get(id).is_some() {
-                objects.push(object(ObjectKind::Bullet));
-                continue;
-            } else if sim.voxel_anims().get(id).is_some() {
-                objects.push(object(ObjectKind::Debris));
-                continue;
-            } else if let Some(light) = frame.scene.spotlights.get(&id) {
-                let [x, y, z] = light.coord;
-                EffectKind::Spotlight(screen_point(x, y, z))
-            } else if let Some(system) = sim.particle_systems().get(id) {
-                let at = system.coords();
-                EffectKind::ParticleSystem(
-                    (!system.in_limbo()).then(|| screen_point(at.x, at.y, at.z)),
-                )
-            } else if let Some(&place) = particles.get(&id) {
-                let point =
-                    sim.particle_systems()
-                        .display_particle_at(id, place)
-                        .map(|(_, particle)| {
-                            let at = particle.coords();
-                            screen_point(at.x, at.y, at.z)
-                        });
-                EffectKind::Particle(place, point)
-            } else {
-                continue;
-            };
-            effects.push(EffectMember { id, kind });
-        }
-        (objects, effects)
     }
 
     /// Visit runs in the original order, including every layer for picking.
@@ -256,9 +225,64 @@ impl DisplayMembers {
     }
 }
 
-/// Keep each pool task large enough to amortize dispatch while preserving
-/// the original Display order when the ordered task results are joined.
+/// How many Display members one task of [`DisplayMembers::of`] files.
 const FILED_RUN: usize = 512;
+
+/// The objects and the effects among `run`'s Display members, in its order.
+fn file_run(
+    frame: &PresentationFrame,
+    sim: &Simulation,
+    particles: &LookupMap<u64, DisplayParticlePlace>,
+    run: &[DrawSlot],
+) -> (ObjectRun, Vec<EffectMember>) {
+    let mut objects = ObjectRun {
+        members: Vec::with_capacity(run.len()),
+        top: f32::INFINITY,
+        bottom: f32::NEG_INFINITY,
+    };
+    let mut effects = Vec::new();
+    // Every object store shares one id namespace
+    // (`Simulation::allocate_stable_id`), so an id has one store and the
+    // order of these tests picks no winner: records, Anims and Terrain
+    // objects, the many, are asked first.
+    for (layer, id) in run.iter().filter_map(DrawSlot::member) {
+        let object = |kind| ObjectMember { layer, id, kind };
+        let kind = if let Some((slot, span)) = frame.slot_and_span(id) {
+            let slot = u32::try_from(slot).expect("a record slot fits the frame index");
+            objects.push(object(ObjectKind::Record { slot, span }));
+            continue;
+        } else if let Some(anim) = sim.anim(id) {
+            EffectKind::Anim(anim_screen_point(frame, anim, id))
+        } else if sim.terrain_objects().objects().contains_key(&id) {
+            continue;
+        } else if sim.projectiles().get(id).is_some() {
+            objects.push(object(ObjectKind::Bullet));
+            continue;
+        } else if sim.voxel_anims().get(id).is_some() {
+            objects.push(object(ObjectKind::Debris));
+            continue;
+        } else if let Some(light) = frame.scene.spotlights.get(&id) {
+            let [x, y, z] = light.coord;
+            EffectKind::Spotlight(screen_point(x, y, z))
+        } else if let Some(system) = sim.particle_systems().get(id) {
+            let at = system.coords();
+            EffectKind::ParticleSystem((!system.in_limbo()).then(|| screen_point(at.x, at.y, at.z)))
+        } else if let Some(&place) = particles.get(&id) {
+            let point =
+                sim.particle_systems()
+                    .display_particle_at(id, place)
+                    .map(|(_, particle)| {
+                        let at = particle.coords();
+                        screen_point(at.x, at.y, at.z)
+                    });
+            EffectKind::Particle(place, point)
+        } else {
+            continue;
+        };
+        effects.push(EffectMember { id, kind });
+    }
+    (objects, effects)
+}
 
 #[cfg(all(test, tests_app_presentation))]
 #[path = "display_members_tests.rs"]

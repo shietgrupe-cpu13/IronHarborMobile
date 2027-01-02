@@ -356,7 +356,7 @@ pub(crate) fn build_shp_instances_from_inputs(
     let mut caches = crate::app::renderer_state::UnitFrameCaches::default();
     let mut visit = shp_visitor(input, ground_order);
     for (entity, _) in super::helpers::drawn_display_entities(input.frame) {
-        visit(ShpDraw::Member(ground_objects), entity);
+        visit(&mut caches, ShpDraw::Member(ground_objects), entity);
     }
 }
 

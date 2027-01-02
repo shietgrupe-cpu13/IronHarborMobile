@@ -357,7 +357,7 @@ pub(super) fn build_world_instances(
     let display_order = match match_state.sim_runtime.presentation() {
         Some(rt) => {
             let world = rt.view().simulation();
-            match state.match_state.sim_runtime.frame() {
+            match cached_frame.as_deref() {
                 Some(frame) => frame.display_order(),
                 None => {
                     own_order = super::draw_plan_lowering::NativeDisplayOrder::from_world(

@@ -85,29 +85,42 @@ fn a_picture_keeps_the_shield_points_and_recovery_decision() {
             (points, points > 0, bar)
         );
     }
-    let frame = PresentationFrame::of_test(&sim, crate::rules::ruleset::RuleSet::empty_for_test());
-    for id in [3, 7, 20] {
-        assert_eq!(frame.object(id).map(|record| record.stable_id()), Some(id));
-    }
-    assert!(frame.object(8).is_none() && frame.object(21).is_none());
-    let order = frame.display_order();
-    assert!(std::ptr::eq(order, frame.display_order()));
 }
 
-/// A bucket lookup answers like a full sorted-id search for dense and sparse
-/// ids, including values outside and between the stored ids.
+/// Paint sits beside the record: a painted unit draws with it, and a unit
+/// under other Kratos effects stores nothing.
 #[test]
-fn the_slot_index_answers_as_a_search_of_every_id() {
-    let ids = [5, 6, 7, 8, 300, 301, 4_000, 1_000_000];
-    let index = SlotIndex::of(&ids);
-    for id in [
-        0, 4, 5, 8, 9, 300, 302, 4_000, 999_999, 1_000_000, 1_000_001,
-    ] {
-        assert_eq!(index.slot(&ids, id), ids.binary_search(&id).ok(), "id {id}");
-    }
-    assert_eq!(index.slot(&ids, u64::MAX), None);
-    assert_eq!(SlotIndex::of(&[]).slot(&[], 5), None);
-    assert_eq!(SlotIndex::of(&[9]).slot(&[9], 9), Some(0));
+fn a_picture_keeps_kratos_paint_only_for_painted_units() {
+    use crate::app::presentation::lighting;
+    use crate::sim::game_entity::GameEntity;
+    use crate::sim::kratos_attach_effect::{KratosAePaintballLook, KratosAeState};
+
+    let sim = Simulation::new();
+    let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+    let capture = |paintball| {
+        let mut state = KratosAeState::default();
+        state.stats.freeze = true;
+        state.stats.paintball = paintball;
+        let mut unit = GameEntity::test_default(7, "MTNK", "Americans", 5, 6);
+        unit.set_kratos_attach_effects(state);
+        let record = ObjectRecord::of_test(&unit);
+        (
+            record.details.is_stored(),
+            lighting::paintball_colour_word(&record, &sim, rules, None),
+            lighting::paintball_brightness_multiplier(&record, &sim),
+        )
+    };
+    let look = KratosAePaintballLook {
+        color_rgb565: 0x1234,
+        color_rgb: [0; 3],
+        is_house_color: false,
+        change_color: true,
+        change_bright: true,
+        bright_multiplier: 1.5,
+        source_house: None,
+    };
+    assert_eq!(capture(Some(look)), (true, Some(0x1234), Some(1.5)));
+    assert_eq!(capture(None), (false, None, None));
 }
 
 /// The building walk lists exactly the Structure records, in stable-id

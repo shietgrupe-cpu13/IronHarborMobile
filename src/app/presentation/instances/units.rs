@@ -855,17 +855,28 @@ pub fn build_unit_instances(
     objects: &mut PlannedObjects,
     display_order: &NativeDisplayOrder,
 ) {
-    if state.match_state.sim_runtime.presentation().is_none() {
-        return;
-    }
-    let Some(frame) = state.match_state.sim_runtime.frame() else {
-        return;
-    };
-    let Some(mut visit) = unit_visitor(state, display_order) else {
+    let Some(frame) = match_state
+        .match_presentation
+        .frame(&match_state.sim_runtime)
+    else {
         return;
     };
-    for (entity, band) in super::helpers::drawn_display_entities(frame) {
-        visit(objects, entity, band, None);
+    let Some(mut visit) = unit_visitor(
+        &frame,
+        platform,
+        renderer,
+        screen,
+        match_state,
+        rules,
+        process_assets,
+        settings,
+        display_order,
+        Default::default(),
+    ) else {
+        return;
+    };
+    for (entity, band) in super::helpers::drawn_display_entities(&frame) {
+        visit(&mut renderer.unit_frame, objects, entity, band, None);
     }
 }
 
@@ -3338,287 +3349,17 @@ fn emit_turret_unit_sprites(
                 turret_layers().map(|(entry, _, [ox, oy])| (entry, [center_x + ox, center_y + oy])),
             ),
     );
-    let (composite_rect, split) =
-        bounds.depth_rect(super::foot_depth::unit_bridge_split(state, entity, true));
-    let body_draw_state = unit_body_draw_state(state, entity, draw_state, bounds);
-    if let Some((entry, texture_source)) = body_entry_opt {
-        let sprite = SpriteInstance {
-            position: [center_x + entry.offset_x, center_y + entry.offset_y],
-            size: entry.pixel_size,
-            uv_origin: entry.uv_origin,
-            uv_size: entry.uv_size,
-            source_palette: 0,
-            depth: entity_depth,
-            tint,
-            palette_light,
-            alpha,
-            draw_state: body_draw_state,
-            z_adjust: voxel_adjust,
-            z_gradient: pack_voxel_z_gradient(ZGradient::Vertical, split),
-            zshape_origin: composite_rect,
-        };
-        push_unit_sprite(texture_source, sprite, pieces);
-    }
-
-    for (entry, texture_source, [ox, oy]) in turret_layers() {
-        let sprite = SpriteInstance {
-            position: [
-                center_x + entry.offset_x + ox,
-                center_y + entry.offset_y + oy,
-            ],
-            size: entry.pixel_size,
-            uv_origin: entry.uv_origin,
-            uv_size: entry.uv_size,
-            source_palette: 0,
-            depth: entity_depth,
-            tint,
-            palette_light,
-            alpha,
-            draw_state: body_draw_state,
-            z_adjust: voxel_adjust,
-            z_gradient: pack_voxel_z_gradient(ZGradient::Vertical, split),
-            zshape_origin: composite_rect,
-        };
-        push_unit_sprite(texture_source, sprite, pieces);
-    }
-    if native_shadow {
-        emit_unit_shadow_sprite(
-            state,
-            drawer,
-            ground_pose.is_some(),
-            native_shadow,
-            no_shadow,
-            voxel_adjust,
-            atlas,
-            entity,
-            type_id,
-            body_facing,
-            center_x,
-            center_y,
-            entity_depth,
-            draw_state,
-            shadow_slope,
-            band,
-            pieces,
-        );
-    }
-}
-
-/// Frames per facing in `OREGATH.SHP`, the literal `15` of
-/// `0x0073D1E2..0x0073D273`.
-const STOCK_GATHER_FRAMES_PER_DIR: i32 = 15;
-
-/// `UnitClass::DrawIt @ 0x0073CEC0`'s gather overlay: which SHP it draws and
-/// which frame of that SHP. Phobos' `UnitClass_DrawIt_OreGath @ 0x73D223` hook
-/// selects both from the resource the harvester is standing on.
-struct HarvestOverlay<'a> {
-    /// The stock OREGATH identity or the selected AnimType identity. The
-    /// animation source owner, rather than raw Image text, resolves its Shape.
-    type_id: &'a str,
-    palette_context: ShpPaletteContext,
-    frame: u16,
-}
-
-/// `UnitClass::DrawIt @ 0x0073CEC0`'s OREGATH.SHP frame, when it draws one: a
-/// `Harvester=` type (`+0xE0E` of the unit's own type `+0x6C4`) whose unit is
-/// harvesting (`+0x6D2`), whose locomotor is not moving now (`[loco+0x80]` at
-/// `0x0073D114`: Drive `0x004AFC20`, rotating or moving with speed), and that
-/// no Temporal weapon is warping (`+0x278`), warping out (vt+0x1D4) or warping
-/// in (vt+0x1D8) (`0x0073D0DB..0x0073D221`). So a miner hopping to its next
-/// ore cell shows none. With Ares, UnitClass_Draw_OreGatherAnim (Ares.dll
-/// `10053E50`, hook `0x0073D219`) also refuses one under EMP (vt+0x37C).
-fn harvest_overlay<'a>(
-    rules: Option<&'a crate::rules::ruleset::RuleSet>,
-    sim: &crate::sim::world::Simulation,
-    entity: &crate::app::presentation::frame::ObjectRecord,
-    display_binary_frame: u32,
-) -> Option<HarvestOverlay<'a>> {
-    let rules = rules?;
-    let object = sim.interner().object_type(entity.type_ref(), rules)?;
-    if !object.harvester
-        || !entity
-            .miner
-            .as_ref()
-            .is_some_and(|miner| miner.harvesting())
-        || entity.temporal.is_warped()
-        || entity.is_warped_out()
-        || entity.is_warping_in()
-        || (rules.ares() && entity.is_under_emp())
-        || {
-            // Captured at the frame before the committed one.
-            let _ = display_binary_frame;
-            entity.place.moving_now
-        }
-    {
-        return None;
-    }
-    let frame = sim.session().binary_frame();
-    let facing = entity.body_facing_current(frame);
-    let counter = entity.body_frame_counter.get();
-    #[cfg(feature = "phobos")]
-    match gather_animation(rules, object, sim, entity) {
-        Ok(Some((anim, frames_per_dir))) => {
-            let (type_id, palette_context) = anim
-                .map_or((HARVEST_OVERLAY_IMAGE, ShpPaletteContext::Legacy), |anim| {
-                    (anim, ShpPaletteContext::Harvest)
-                });
-            return Some(HarvestOverlay {
-                type_id,
-                palette_context,
-                frame: oregath_frame(counter, frame, facing, frames_per_dir)?,
-            });
-        }
-        Ok(None) => {}
-        Err(error) => {
-            log::warn!("Cannot draw ore gathering: {error}");
-            return None;
-        }
-    }
-    Some(HarvestOverlay {
-        type_id: HARVEST_OVERLAY_IMAGE,
-        palette_context: ShpPaletteContext::Legacy,
-        frame: oregath_frame(counter, frame, facing, STOCK_GATHER_FRAMES_PER_DIR)?,
-    })
-}
-
-/// Phobos' `UnitClass_DrawIt_OreGath @ 0x73D223` selection: the cell's
-/// `GetContainedTiberiumIndex @ 0x00485010` indexes `OreGathering.Tiberiums=`,
-/// and the slot it answers picks the animation and its frames per facing. An
-/// empty `Tiberiums=` list means slot 0 for every resource; an empty `Anims=`
-/// list keeps OREGATH.SHP and only takes the custom frame count. `None` means
-/// the cell holds no resource, which leaves the stock draw.
-#[cfg(feature = "phobos")]
-fn gather_animation<'a>(
-    rules: &'a crate::rules::ruleset::RuleSet,
-    object: &'a crate::rules::object_type::ObjectType,
-    sim: &crate::sim::world::Simulation,
-    entity: &crate::app::presentation::frame::ObjectRecord,
-) -> Result<Option<(Option<&'a str>, i32)>, crate::rules::overlay_types::TiberiumImageError> {
-    let gathering = object.ore_gathering();
-    let Some(grid) = sim.overlay_grid() else {
-        return Ok(None);
-    };
-    let Some(resource) = crate::sim::tiberium::tiberium_cell_view(
-        grid,
-        rules.overlay_registry(),
-        &rules.tiberium_types,
-        (entity.position.rx(), entity.position.ry()),
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok((|| {
-        let slot = if gathering.tiberiums.is_empty() {
-            0
-        } else {
-            gathering
-                .tiberiums
-                .iter()
-                .position(|index| *index == i32::from(resource.tiberium_type.0))?
-        };
-        let anim = gathering.anims.get(slot).map(String::as_str);
-        // A slot past the shorter list, or a non-positive frame count, would read
-        // out of the vector or divide-fault the native `%`; both keep the stock
-        // 15-frame row here.
-        let frames = gathering
-            .frames_per_dir
-            .get(slot)
-            .filter(|frames| **frames > 0)
-            .copied()
-            .unwrap_or(STOCK_GATHER_FRAMES_PER_DIR);
-        Some((anim, frames))
-    })())
-}
-
-/// The gather overlay's frame (`0x0073D1E2..0x0073D273`): `(Foot+0x538 + Frame)
-/// % frames`, a signed remainder, in the row
-/// `7 - ((((Current >> 12) + 1) >> 1) & 7)` of the body facing (`+0x388`),
-/// `frames` frames to a row. A negative index draws nothing.
-fn oregath_frame(
-    body_frame_counter: u32,
-    frame: u32,
-    body_facing: u16,
-    frames_per_dir: i32,
-) -> Option<u16> {
-    let within = (body_frame_counter as i32).wrapping_add(frame as i32) % frames_per_dir;
-    let row = 7 - i32::from(crate::util::direction_tables::dir_from_facing16(
-        body_facing,
-    ));
-    u16::try_from(row * frames_per_dir + within).ok()
-}
-
-/// `UnitClass::DrawIt`'s OREGATH point (`0x0073D122..0x0073D1D6`): the render
-/// coordinate (vt+0xAC, a unit's Location) moved 30 leptons (double
-/// `0x007F61D0`) along its body facing rounded to eight directions,
-/// `(((Current >> 12) + 1) >> 1) << 13` (`0x0073D134..0x0073D145`), then
-/// projected by `CoordsToClient2` (`0x0073D1D6`). The step is Walk's
-/// instruction for instruction, with 30 for its speed.
-fn harvest_arm_screen_position(
-    entity: &crate::app::presentation::frame::ObjectRecord,
-    frame: u32,
-) -> (f32, f32) {
-    let current = entity.body_facing_current(frame);
-    // `MOVSX` takes the low word, so a heading from 0xF000 rounds up to north.
-    let eighth = u16::from(crate::util::direction_tables::dir_from_facing16(current)) << 13;
-    crate::render::locomotor_visual::facing_step_screen_position(entity, eighth, 30)
-}
-
-/// Emit the harvest overlay sprite [`harvest_overlay`] selected (OREGATH.SHP,
-/// or a Phobos `OreGathering.Anims=` type's loaded Shape) on the arm point `arm`
-/// ([`harvest_arm_screen_position`]), using the selected type's atlas identity.
-fn emit_harvest_overlay(
-    state: &AppState,
-    entity: &crate::app::presentation::frame::ObjectRecord,
-    overlay: &HarvestOverlay<'_>,
-    arm: (f32, f32),
-    z: u8,
-    tint: [f32; 3],
-    brightness: i32,
-    draw_state: DrawState,
-) -> Option<(usize, SpriteInstance)> {
-    let sprite_atlas = state.match_state.match_presentation.sprite_atlas.as_ref()?;
-    let key = ShpSpriteKey {
-        palette_context: overlay.palette_context,
-        type_id: overlay.type_id.into(),
-        facing: 0,
-        frame: overlay.frame,
-        house_color: HouseColorIndex::default(),
-    };
-    let entry = sprite_atlas.get(&key)?;
-    let page = entry.page as usize;
-    let (draw_x, draw_y) = arm;
-    let depth_y: f32 = draw_y + entry.offset_y + entry.pixel_size[1];
-    let depth: f32 = compute_sprite_depth(state, depth_y, z);
-    Some((
-        page,
-        SpriteInstance {
-            position: [draw_x + entry.offset_x, draw_y + entry.offset_y],
-            size: entry.pixel_size,
-            uv_origin: entry.uv_origin,
-            uv_size: entry.uv_size,
-            source_palette: entry.source_palette,
-            depth,
-            tint,
-            // Unit DrawExtras 0073D276 selects global ANIM Convert, not the
-            // unit ColorScheme, at the body's intensity (`0x0073D22B`): top
-            // plus `body_extra_light`'s bridge, side-cell and ExtraUnitLight
-            // arms (`0x0073D00E..0x0073D0CF`).
-            palette_light: crate::render::palette_light::PaletteLight::plain(53, brightness),
-            alpha: 1.0,
-            draw_state,
-            ..harvest_overlay_depth(super::foot_depth::unit_z_adjust(state, entity, false, None))
-        },
-    ))
-}
-
-/// OREGATH's Z terms. UnitClass::DrawIt passes its own CC_Draw_Shape call
-/// (`0x0073D283`, flags 0x2A00) GetZAdjustment - 2 (`0x0073D236..0x0073D24E`)
-/// and gradient 0 (`XOR ECX,ECX` at `0x0073D223`, pushed at `0x0073D233`):
-/// the ground gradient, not the body's bottom-seeded one.
-fn harvest_overlay_depth(unit_z_adjust: i32) -> SpriteInstance {
-    SpriteInstance {
-        z_adjust: unit_z_adjust.wrapping_add(SHP_DRAW_Z_ADJUST_PX) as f32,
-        z_gradient: pack_z_gradient(ZGradient::Flat, false),
+    let (composite_rect, split) = bounds.depth_rect(unit_depth.split);
+    let body_draw_state = scene.body_state(entity, draw_state, bounds);
+    let part = SpriteInstance {
+        depth: entity_depth,
+        tint,
+        palette_light,
+        alpha,
+        draw_state: body_draw_state,
+        z_adjust: voxel_adjust,
+        z_gradient: pack_voxel_z_gradient(ZGradient::Vertical, split),
+        zshape_origin: composite_rect,
         ..Default::default()
     };
     if let Some((body, gun)) = pictures {

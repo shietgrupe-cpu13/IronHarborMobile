@@ -90,17 +90,19 @@ fn each_display_member_is_filed_under_its_store_and_terrain_is_left_out() {
     assert!(std::ptr::eq(members, frame.display_members(&sim)));
 }
 
-/// Joining worker-filed Display slices keeps the frame's captured order,
-/// even when the source world changes and the order crosses a slice boundary.
+/// A frame's Display order is its world's at capture: a Ground object that
+/// moves past the others afterwards keeps its place. The members, filed a
+/// run at a time, keep that order across runs.
 #[test]
-fn filed_members_keep_captured_order_across_pool_slices() {
+fn a_frame_files_its_members_in_the_order_its_world_had_at_capture() {
     let mut sim = Simulation::new();
     let owner = sim.intern("Americans");
     let tank = sim.intern("MTNK");
+    // A run and two more, each a cell further along the Ground sort.
     let ids: Vec<u64> = (1..=FILED_RUN as u64 + 2).collect();
     for &id in &ids {
         sim.entities_mut_for_test()
-            .insert(GameEntity::new_at_frame_zero_for_test(
+            .insert_pair(GameEntity::new_at_frame_zero_for_test(
                 id,
                 10 + id as u16,
                 10,
@@ -117,7 +119,6 @@ fn filed_members_keep_captured_order_across_pool_slices() {
         sim.submit_object_display_for_test(id, DisplayLayer::GROUND);
     }
     let frame = PresentationFrame::of_test(&sim, RuleSet::empty_for_test());
-    frame.display_order();
     sim.entities_mut_for_test()
         .get_mut_for_test(1)
         .expect("stored")
@@ -125,11 +126,29 @@ fn filed_members_keep_captured_order_across_pool_slices() {
         .set_rx_for_test(20 + ids.len() as u16);
     let filed: Vec<u64> = frame
         .display_members(&sim)
-        .objects()
-        .iter()
+        .objects(None)
         .map(|member| member.id)
         .collect();
     assert_eq!(filed, ids);
+    let members = frame.display_members(&sim);
+    let [x, y] = frame.object(1).unwrap().pose.screen;
+    let view = PassByWindow::around([[x, y, x + 500.0, y + 500.0]]);
+    let visible = |item: &&ObjectMember| match item.kind {
+        ObjectKind::Record { span, .. } => view.reaches(span),
+        _ => true,
+    };
+    let expected: Vec<_> = members.objects(None).filter(visible).collect();
+    assert!(!expected.is_empty());
+    assert!(members.objects(Some(view)).count() < ids.len());
+    assert!(members.objects(Some(view)).filter(visible).eq(expected));
+    // A projectile in a distant run can still enter the view.
+    let mut changed = members.clone();
+    changed.objects.last_mut().unwrap().push(ObjectMember {
+        layer: DisplayLayer::GROUND,
+        id: 1001,
+        kind: ObjectKind::Bullet,
+    });
+    assert_eq!(changed.objects(Some(view)).last().unwrap().id, 1001);
 }
 
 /// An aircraft's shadow, drawn on the ground below it, lies in its span for

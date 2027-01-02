@@ -186,10 +186,23 @@ fn result_view(kind: HouseOutcomeKind, campaign: bool) -> (usize, &'static str) 
     }
 }
 
-pub(crate) fn visible_verdict(state: &AppState) -> Option<HouseOutcomeKind> {
-    local_outcome(state).filter(|_| {
+pub fn visible_verdict(match_state: PresentationMatch<'_>) -> Option<HouseOutcomeKind> {
+    if match_state.is_watching()
+        || match_state
+            .sim_runtime
+            .presentation()
+            .is_some_and(|presentation| {
+                presentation.simulation.session().is_observer_view()
+                    || crate::app::match_runtime::scenario_exit::watching_only_ai(
+                        &presentation.simulation,
+                    )
+            })
+    {
+        return None;
+    }
+    local_outcome(match_state).filter(|_| {
         crate::app::presentation::field_parts::shows(
-            state,
+            &match_state.match_presentation,
             crate::ui::field_layout::FieldPart::Banner,
         )
     })

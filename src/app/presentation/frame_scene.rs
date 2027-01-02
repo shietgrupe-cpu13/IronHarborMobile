@@ -23,6 +23,10 @@ pub(crate) struct SceneFrame {
     /// The planning graph the current house draws, without a hovered or
     /// highlighted node (`render::planning_lines`).
     pub(crate) planning: Option<PlanningGraph>,
+    /// The alpha-image light glows drawn into the tactical shroud plane,
+    /// resolved against live objects at capture so lent-tick draws never
+    /// read the detached entity store.
+    pub(crate) alpha_shapes: Vec<crate::render::shroud_buffer::AlphaShapeDraw>,
 }
 
 /// `Simulation::planning_draw_graph` for `viewer`, with no hovered or
@@ -71,13 +75,18 @@ fn alpha_shapes(at: &Capture<'_>) -> Vec<crate::render::shroud_buffer::AlphaShap
 }
 
 /// The spotlights among the Display members, with what drawing reads of
-/// each. Spotlights are sparse relative to Display members, so ask their
-/// store for candidates and filter by current Display membership.
+/// each. The spotlights are few and the Display members many, so the
+/// spotlights are asked whether they are members.
 fn spotlights(at: &Capture<'_>) -> HashMap<u64, crate::sim::world::BuildingSpotlight> {
     let sim = at.sim;
     sim.spotlight_ids()
         .filter(|&id| sim.display_layers().layer_of(id).is_some())
-        .filter_map(|id| Some((id, sim.building_spotlight(id, at.observer_id, at.rules())?)))
+        .filter_map(|id| {
+            Some((
+                id,
+                sim.building_spotlight(id, at.player_viewer_id, at.rules)?,
+            ))
+        })
         .collect()
 }
 

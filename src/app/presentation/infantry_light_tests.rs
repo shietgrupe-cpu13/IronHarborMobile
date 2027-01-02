@@ -129,7 +129,6 @@ fn assert_shp_light(runtime: &mut SimRuntime, id: u64, light: &CellLightGrid, ex
             .snapshot(),
     );
     let frame = PresentationFrame::capture(runtime, &Default::default(), false);
-    frame.display_order();
     let viewer = sim.session().current_house();
     let presentation = runtime.presentation_copy(viewer, None);
     assert_shp_light_on_frame(&presentation, &frame, id, light, expected);
