@@ -62,11 +62,12 @@
             android:exported="false"
             android:process=":game" />
 
-        <!-- The engine toggles two aliases for its icon preference; both use
-             this fork's original icon and both enter the Kotlin launcher. -->
+        <!-- The engine toggles these two aliases for its icon preference.
+             Both enter the game menu so launch, mod selection, and IronHarbor
+             settings remain in VERAActivity. -->
         <activity-alias
             android:name="org.vera20k.LauncherPrimary"
-            android:targetActivity="org.vera20k.LauncherActivity"
+            android:targetActivity="org.vera20k.VeraActivity"
             android:exported="true"
             android:enabled="true"
             android:icon="@mipmap/ic_launcher_ironharbor"
@@ -82,7 +83,7 @@
 
         <activity-alias
             android:name="org.vera20k.LauncherSecondary"
-            android:targetActivity="org.vera20k.LauncherActivity"
+            android:targetActivity="org.vera20k.VeraActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_ironharbor"
