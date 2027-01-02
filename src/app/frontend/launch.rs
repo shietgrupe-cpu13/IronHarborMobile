@@ -189,7 +189,20 @@ fn version_line() -> Result<String> {
 pub fn headless_command(args: Vec<OsString>) -> Option<Result<String>> {
     version_json(args.clone())
         .or_else(|| probe_json(args.clone()))
-        .or_else(|| generate_map_json(args))
+        .or_else(|| generate_map_command(args))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn generate_map_command(args: Vec<OsString>) -> Option<Result<String>> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        generate_map_json(args)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = args;
+        None
+    }
 }
 
 /// `vera20k --probe [--ra2-dir <dir>] [--map <path>]` (docs/en/spawn.md): print
@@ -411,7 +424,7 @@ fn parse_probe_args(args: impl Iterator<Item = OsString>) -> Result<ProbeArgs> {
 /// (docs/en/spawn.md, "Random maps"): write the random map a share code or
 /// `.SED` file describes to `output` and print one JSON line reporting it.
 /// Headless, like `--probe`; `--mod <folder>` and `--no-mod` choose the mod.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub fn try_generate_map<I>(args: I) -> Option<Result<i32>>
 where
     I: IntoIterator<Item = OsString>,
@@ -419,7 +432,7 @@ where
     generate_map_json(args).map(print_line)
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn generate_map_json<I>(args: I) -> Option<Result<String>>
 where
     I: IntoIterator<Item = OsString>,
@@ -447,13 +460,14 @@ where
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[derive(Debug, PartialEq, Eq)]
 enum GenerateMapInput {
     Code(String),
     Sed(PathBuf),
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn parse_generate_map_args(
     args: impl Iterator<Item = OsString>,
 ) -> Result<(GenerateMapInput, PathBuf)> {
