@@ -1775,7 +1775,7 @@ impl OptionsDialogState {
             }
             LauncherButton::InGameSound => "VERA:ThemesHelp",
             LauncherButton::IronHarborSettings => {
-                return Cow::Borrowed("Open IronHarbor touch, storage, graphics, and diagnostics settings");
+                return Some("Open IronHarbor touch, storage, graphics, and diagnostics settings");
             }
             LauncherButton::InGameExperimental => return Category::Experimental.help(),
             LauncherButton::Exit(LauncherParentResult::Keyboard) => COLUMN[0].tooltip_key,
