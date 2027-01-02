@@ -1091,9 +1091,12 @@ fn packaged_bytes(app: &AndroidApp, file: &str) -> std::io::Result<Vec<u8>> {
 fn install_packaged_map(app: &AndroidApp) -> anyhow::Result<()> {
     use vera20k::map::installed::{ARCTIC_MAP, install_arctic_map};
 
-    let maps = vera20k::util::config::GameConfig::load()?
-        .paths
-        .downloaded_maps_dir();
+    let maps = vera20k::util::config::GameConfig::load_in(
+        std::path::Path::new("."),
+        std::path::Path::new("."),
+    )?
+    .paths
+    .downloaded_maps_dir();
     install_arctic_map(&maps, || packaged_bytes(app, ARCTIC_MAP))?;
     Ok(())
 }
