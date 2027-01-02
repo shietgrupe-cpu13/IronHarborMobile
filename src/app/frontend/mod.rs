@@ -2,11 +2,7 @@
 //! session/settings, every shell render surface, quit cascade, startup
 //! options/splash, and shell slide transitions.
 
-pub(crate) mod campaign_score_shell_render;
-pub(crate) mod campaign_shell_render;
-pub(crate) mod cncnet_spawn;
-pub(crate) mod credits_roll;
-pub(crate) mod fullscreen_movie;
+pub(crate) use vera20k_app_services::app::frontend::spawn_ini;
 pub mod launch;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(crate) mod desktop_options;

@@ -1156,27 +1156,41 @@ pub fn paint_gui_into(
                     .zip(id(node))
                     .and_then(|(art_of, id)| art_of(id))
                     .unwrap_or(style.buttons);
-                let pressed = match art {
-                    ButtonArt::Modal | ButtonArt::ModalCentred | ButtonArt::ModalSqueezed => held,
-                    _ => captured,
-                } == Some(node);
-                match art {
-                    ButtonArt::Host => continue,
-                    ButtonArt::Caption => {}
-                    ButtonArt::Panel | ButtonArt::PanelCentred => {
-                        super::chrome::push_right_panel_button_shp(
-                            &mut paint.controls,
-                            atlas,
+                let pressed = match style
+                    .pressed_of
+                    .zip(id(node))
+                    .and_then(|(pressed_of, id)| pressed_of(id))
+                {
+                    Some(pressed) => pressed,
+                    None => art.pushed(held, captured) == Some(node),
+                };
+                if art == ButtonArt::Side {
+                    let Some(side) = style.side else { return };
+                    let look = PauseMenuButtonState {
+                        pressed,
+                        highlighted: flag(gui, node, Prop::Toggled, false),
+                        enabled,
+                    };
+                    let label = caption(node).filter(|_| !covered);
+                    paint.draw(Material::Side, |art, texts| {
+                        push_side_button(
+                            art,
+                            texts,
+                            font,
+                            side,
                             rect,
-                            vera20k_gui::shell::button::ButtonVisual {
-                                pressed,
-                                highlighted: flag(gui, node, Prop::Toggled, false),
-                            },
-                            !enabled,
-                            SHELL_CONTROL_DEPTH,
+                            label.as_deref(),
+                            look,
+                            glyph,
                         )
-                    }
-                    ButtonArt::Column => {
+                    });
+                    return;
+                }
+                let mut standard_panel_art = false;
+                match (art, atlas) {
+                    (ButtonArt::Host | ButtonArt::Side, _) => return,
+                    (ButtonArt::Caption, _) => {}
+                    (ButtonArt::Column, _) => {
                         let visual = vera20k_gui::shell::button::ButtonVisual {
                             pressed,
                             highlighted: flag(gui, node, Prop::Toggled, false),

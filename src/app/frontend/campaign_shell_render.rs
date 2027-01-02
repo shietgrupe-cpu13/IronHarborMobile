@@ -43,16 +43,9 @@ use crate::ui::shell::slide::ShellFrameWave;
 use crate::ui::single_player_shell::SinglePlayerShellState;
 use vera20k_gui::shell::trackbar::TrackbarRange;
 
-/// Frame counts of the emblems (Allied / Soviet / Boot Camp). Boot Camp is
-/// empty under YR, which has only two emblems.
-pub(crate) fn emblem_frame_counts(state: &AppState) -> [usize; 3] {
-    state
-        .frontend
-        .campaign_art
-        .as_ref()
-        .map_or([0, 0, 0], |art| {
-            [art.allied.len(), art.soviet.len(), art.bootcamp.len()]
-        })
+/// Frame counts of the emblems by slot; 0 where no emblem shows.
+pub fn emblem_frame_counts(campaign_art: Option<&CampaignShellArt>) -> [usize; 4] {
+    campaign_art.map_or([0; 4], |art| art.emblems.each_ref().map(Vec::len))
 }
 
 /// An emblem frame as its kind-4 static paints it in `window`, authored

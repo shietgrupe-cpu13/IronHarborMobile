@@ -193,27 +193,14 @@ pub(super) fn seed_browser_paint<I>(
     layout: &SavedSeedLayout,
     browser: &SavedSeedBrowserState<I>,
     title: &str,
-) -> GuiPaint {
+) -> HudPaint {
     let mut paint = paint_saved_browser(
-        state,
-        Some(atlas),
-        layout,
-        browser,
-        ButtonArt::PanelCentred,
-        true,
-    );
-    super::text::push_text_draw(
-        &mut paint.texts,
-        state,
-        title,
-        super::text::rect_to_text_rect(layout.title),
-        SHELL_LABEL_TEXT_RGB,
-        ShellAlign::H_CENTER | ShellAlign::V_CENTER,
-        super::SHELL_DROPDOWN_TEXT_DEPTH - 0.00012,
-        layout.scale.factor(),
-    );
-    push_saved_browser_box(
-        state,
+        ime,
+        &renderer.bit_font,
+        shell_art,
+        dialogs,
+        rules,
+        strings,
         Some(atlas),
         layout,
         browser,

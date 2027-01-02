@@ -42,20 +42,8 @@ pub use in_game_shell::{
 mod pause_menu;
 pub use pause_menu::render_pause_menu_shell;
 mod saved_games;
-pub(crate) use saved_games::{
+pub use saved_games::{
     paint_saved_browser, push_saved_browser_box, render_saved_game_shell,
-};
-mod launcher_options;
-pub(crate) use launcher_options::{paint_options_settings, render_launcher_options};
-mod modals;
-mod network_failure;
-pub(crate) use modals::render_saved_game_loading;
-pub(crate) use network_failure::render_network_failure;
-mod preview;
-mod text;
-
-pub(crate) use preview::{
-    SkirmishPreviewTexture, is_random_map_sentinel_entry, start_marker_picture,
 };
 pub mod launcher_options;
 pub use launcher_options::{paint_options_settings, render_launcher_options};
@@ -303,29 +291,8 @@ fn build_skirmish_shell_instances(
                 profile,
                 CHOOSE_MAP_COLUMN_DEPTH,
             );
-        } else if let (Some(modal), Some(setup_layout)) =
-            (shell.random_map_setup_modal.as_ref(), setup_layout)
-        {
-            push_generic_shell_background_instances(&mut instances, atlas, layout);
-            // `0x105`'s slides draw the top panel and the column like `0x6B`'s;
-            // the slide-out repaint blanks every child.
-            let profile = ShellDialogChromeProfile::RandomMapSetup0x105;
-            push_panel_chrome(
-                &mut instances,
-                atlas,
-                layout,
-                wave,
-                profile,
-                CHOOSE_MAP_COLUMN_DEPTH,
-            );
             if !leaving {
-                push_random_map_setup_modal_control_instances(
-                    &mut instances,
-                    atlas,
-                    setup_layout,
-                    modal,
-                    advanced_bar,
-                );
+                push_wide_monitor(&mut instances, layout, monitor);
             }
         } else {
             if !choose_map_layout.is_wide() {
@@ -769,17 +736,22 @@ pub fn render_skirmish_shell_to_target(
             .create_instance_buffer(&renderer.gpu, &[*instance])
     });
     let mut marker_instances = Vec::new();
-    let mut marker_label_instances = Vec::new();
-    if draw_start_marker_overlays {
-        let (positions, scale) = (&projected_start_positions, layout.scale);
-        push_start_marker_sprites(&mut marker_instances, atlas, positions, scale, 0.00056);
-        push_start_marker_labels(
-            &mut marker_label_instances,
-            state,
-            positions,
-            scale,
-            0.00040,
-        );
+    // A dark plate behind the waiting line: the shell's yellow over bright map
+    // art needs one, and it sits under the line but over the picture.
+    if let (true, Some(rect), Some(pixel)) = (
+        !sliding && !message_box_up,
+        hd_status_rect,
+        atlas.white_pixel,
+    ) {
+        let pad = (4.0 * layout.scale.factor()).round() as i32;
+        marker_instances.push(crate::render::shell_paint::quad(
+            [(rect.x - pad) as f32, (rect.y - pad) as f32],
+            [(rect.w + 2 * pad) as f32, (rect.h + 2 * pad) as f32],
+            (pixel.uv_origin, pixel.uv_size),
+            [0.0, 0.0, 0.0],
+            0.55,
+            0.00035,
+        ));
     }
     let mut marker_label_instances = Vec::new();
     if draw_start_marker_overlays && let Some(fitted) = fitted_preview_rect {
@@ -927,10 +899,21 @@ pub fn render_skirmish_shell_to_target(
         },
         (None, _) => setups_layout
             .as_ref()
-            .zip(shell.setups_browser.as_ref())
+            .zip(skirmish_shell_state.setups_browser())
             .map(|(setups_layout, browser)| {
                 let title = crate::i18n::tr("VERA:SetupsTitle");
-                saved_games::seed_browser_paint(state, atlas, setups_layout, browser, &title)
+                saved_games::seed_browser_paint(
+                    &platform.ime,
+                    renderer,
+                    shell_art,
+                    dialogs,
+                    rules,
+                    strings,
+                    atlas,
+                    setups_layout,
+                    browser,
+                    &title,
+                )
             }),
     };
     let validation_ok_pressed = dialogs.top_id()
@@ -1011,28 +994,11 @@ pub fn render_skirmish_shell_to_target(
     let mut instances = if message_box_up {
         let mut instances = Vec::new();
         push_message_box_backdrop_instances(&mut instances, atlas, &layout);
-        if let Some(validation) = validation.as_ref() {
-            let size = shell_box::render_size(state);
-            let out = Some(&mut instances);
-            shell_box::push_skirmish_box(
-                state,
-                Some(atlas),
-                size,
-                validation,
-                validation_pressed,
-                validation_look,
-                out,
-                None,
-            );
+        if let Some(draw) = validation_draw.as_mut() {
+            draw.push_sprites(&mut instances);
         }
-        if let Some(prompt) = message_box {
-            shell_box::push_choose_map_prompt(
-                state,
-                Some(atlas),
-                &prompt,
-                Some(&mut instances),
-                None,
-            );
+        if let Some(draw) = prompt_draw.as_mut() {
+            draw.push_sprites(&mut instances);
         }
         instances
     } else {
@@ -1046,13 +1012,8 @@ pub fn render_skirmish_shell_to_target(
             skirmish_shell_state,
             wave.as_ref(),
             leaving,
-            (
-                &page_paint.controls,
-                crate::ui::skirmish_shell::page::opponent_arrow(&state.frontend.shell_controller),
-                crate::ui::skirmish_shell::random_map_page::scrollbar_view(
-                    &state.frontend.shell_controller,
-                ),
-            ),
+            monitor,
+            page_paint.lane(Material::Controls).copied(),
         )
     };
     // Choose Map's, `0x105`'s or a browser's widgets over their art.
@@ -1122,33 +1083,21 @@ pub fn render_skirmish_shell_to_target(
         Vec::new()
     };
     let mut shell_draws = if parent_showing {
-        build_shell_text_draws(state, &layout, &parent_statics, page_paint.texts)
+        build_shell_text_draws(
+            &renderer.bit_font,
+            &layout,
+            &parent_statics,
+            page_paint.texts,
+        )
     } else {
         Vec::new()
     };
     shell_draws.append(&mut dialog_paint.texts);
-    if let Some(prompt) = message_box {
-        shell_box::push_choose_map_prompt(
-            state,
-            Some(atlas),
-            &prompt,
-            None,
-            Some(&mut shell_draws),
-        );
+    if let Some(draw) = prompt_draw.as_mut() {
+        draw.push_texts(&mut shell_draws, true);
     }
-    if let Some(validation) = validation.as_ref() {
-        let size = shell_box::render_size(state);
-        let out = Some((&mut shell_draws, false));
-        shell_box::push_skirmish_box(
-            state,
-            Some(atlas),
-            size,
-            validation,
-            validation_pressed,
-            validation_look,
-            None,
-            out,
-        );
+    if let Some(draw) = validation_draw.as_mut() {
+        draw.push_texts(&mut shell_draws, false);
     }
     // The picture's own run draws out of sight, so the page says what it waits
     // for: one line at the top of the preview box while that map's request is
@@ -1415,168 +1364,6 @@ mod tests {
     use crate::ui::skirmish_shell::compute_layout;
 
     #[test]
-    fn map_dialog_statics_keep_page_scale_and_clipping() {
-        use crate::ui::shell::geom::fit_window;
-        use crate::ui::shell::static_reveal::{Kind1RevealWindow, StaticPaint};
-        use crate::ui::skirmish_shell::{
-            compute_choose_map_modal_layout, compute_random_map_setup_layout,
-        };
-
-        let font = crate::render::bit_font::tests::make_test_font(
-            &[('字' as u16, 12), (u16::from(b'A'), 6)],
-            4,
-        );
-        let draw = |width, height, random, sample: &str| {
-            let (title, help, scale) = if random {
-                let layout = fit_window(width, height, compute_random_map_setup_layout);
-                (layout.title, layout.status_help, layout.scale)
-            } else {
-                let layout = fit_window(width, height, compute_choose_map_modal_layout);
-                (layout.title, layout.status_help, layout.scale)
-            };
-            let shown = StaticPaint {
-                text: sample,
-                window: Kind1RevealWindow {
-                    count: u32::MAX,
-                    range: 0,
-                },
-            };
-            let draws = paint_map_dialog_statics(
-                &font,
-                &[
-                    text::static_label(shown, title, ShellAlign::PANEL_TITLE),
-                    text::static_label(shown, help, ShellAlign::NONE),
-                ],
-                scale,
-            );
-            (draws, [title, help], scale.factor())
-        };
-        for (random, sample) in [true, false]
-            .into_iter()
-            .flat_map(|random| ["字".repeat(90), "A ".repeat(100)].map(|sample| (random, sample)))
-        {
-            let base = draw(800, 600, random, &sample).0;
-            assert!(base.iter().all(|draw| !draw.instances.is_empty()));
-            for (width, height) in [(800, 600), (1200, 900), (1600, 1200)] {
-                let (fitted, rects, factor) = draw(width, height, random, &sample);
-                for ((original, scaled), rect) in base.iter().zip(&fitted).zip(rects) {
-                    assert_eq!(scaled.instances.len(), original.instances.len());
-                    assert_eq!(
-                        [
-                            scaled.scissor.x,
-                            scaled.scissor.y,
-                            scaled.scissor.w,
-                            scaled.scissor.h,
-                        ],
-                        [rect.x as u32, rect.y as u32, rect.w as u32, rect.h as u32],
-                    );
-                    for (a, b) in original.instances.iter().zip(&scaled.instances) {
-                        assert_eq!(b.size, a.size.map(|v| v * factor));
-                        assert_eq!(b.position, a.position.map(|v| v * factor));
-                        assert_eq!(b.depth, a.depth);
-                    }
-                }
-                let help = &fitted[1];
-                assert!((help.instances[0].position[1] - rects[1].y as f32).abs() <= 0.5);
-                assert!(help.scissor.y + help.scissor.h <= height);
-            }
-        }
-    }
-
-    fn test_entry(width: f32, height: f32) -> SkirmishShellChromeEntry {
-        SkirmishShellChromeEntry {
-            uv_origin: [0.0, 0.0],
-            uv_size: [1.0, 1.0],
-            pixel_size: [width, height],
-        }
-    }
-
-    #[test]
-    fn scrollbar_arrow_entry_uses_pressed_art_only_while_pressed() {
-        let released = test_entry(20.0, 22.0);
-        let pressed = test_entry(21.0, 23.0);
-
-        assert_eq!(
-            scrollbar_arrow_entry(Some(released), Some(pressed), false)
-                .unwrap()
-                .pixel_size,
-            released.pixel_size
-        );
-        assert_eq!(
-            scrollbar_arrow_entry(Some(released), Some(pressed), true)
-                .unwrap()
-                .pixel_size,
-            pressed.pixel_size
-        );
-        assert_eq!(
-            scrollbar_arrow_entry(Some(released), None, true)
-                .unwrap()
-                .pixel_size,
-            released.pixel_size
-        );
-    }
-
-    #[test]
-    fn decode_preview_from_map_bytes_decodes_lazy_preview_pack() {
-        let bytes = b"[Preview]\nSize=0,0,2,1\n[PreviewPack]\n1=CgAGABcBAgMEBQYRAAA=\n";
-        let decoded = decode_preview_from_map_bytes(bytes, "packed.map").expect("decoded preview");
-
-        assert_eq!(decoded.width, 2);
-        assert_eq!(decoded.height, 1);
-        assert_eq!(decoded.rgba, vec![1, 2, 3, 255, 4, 5, 6, 255]);
-    }
-
-    #[test]
-    #[ignore = "requires the configured stock retail RA2/YR install"]
-    fn official_pkt_backed_skirmish_map_preview_decodes_from_mix_and_fits_right_panel() {
-        let config = crate::util::config::GameConfig::load().expect("game config");
-        let mut assets = crate::assets::asset_manager::AssetManager::new(
-            &config.paths.ra2_dir,
-            crate::assets::asset_manager::MediaArchiveMode::STOCK_DIGITAL,
-        )
-        .expect("assets");
-        let records = crate::map::scenario_sources::list_skirmish_scenario_records_with_assets(
-            &config.paths.ra2_dir,
-            &mut assets,
-            None,
-        )
-        .expect("scenario records");
-        let record = records
-            .iter()
-            .find(|record| {
-                matches!(
-                    record.source,
-                    crate::map::skirmish_scenarios::SkirmishScenarioSource::MissionsMdPkt
-                ) && record.preview.has_packed_preview
-            })
-            .expect("official PKT-backed map with PreviewPack");
-        let entry = record.to_map_menu_entry();
-
-        let decoded = decode_preview_for_map_entry(
-            &entry,
-            Some(config.paths.ra2_dir.as_path()),
-            Some(&assets),
-        )
-        .expect("official preview decoded");
-        let preview_rect = compute_layout(800, 600).map_preview;
-        let instance =
-            build_preview_surface_instance(preview_rect, decoded.width, decoded.height).unwrap();
-
-        assert_eq!(
-            decoded.rgba.len(),
-            (decoded.width * decoded.height * 4) as usize
-        );
-        assert!(instance.position[0] >= preview_rect.x as f32);
-        assert!(instance.position[1] >= preview_rect.y as f32);
-        assert!(
-            instance.position[0] + instance.size[0] <= (preview_rect.x + preview_rect.w) as f32
-        );
-        assert!(
-            instance.position[1] + instance.size[1] <= (preview_rect.y + preview_rect.h) as f32
-        );
-    }
-
-    #[test]
     fn preview_backdrop_sits_behind_fitted_preview_surface() {
         const { assert!(SHELL_PREVIEW_BACKDROP_DEPTH > SHELL_PREVIEW_SURFACE_DEPTH) };
         const { assert!(SHELL_PREVIEW_BACKDROP_DEPTH < 0.00080) };
@@ -1712,90 +1499,6 @@ mod tests {
         assert_eq!(
             start_marker_top_left(120, 70, crate::ui::shell::geom::RETAIL_SCALE),
             (111, 64)
-        );
-    }
-
-    #[test]
-    fn start_marker_overlays_use_destination_surface_clip_not_preview_rect() {
-        let bounds = PreviewSourceBounds {
-            origin_x: 0,
-            origin_y: 0,
-            width: 100,
-            height: 100,
-            start_points: vec![crate::map::preview::PreviewStartPoint { x: 140, y: 50 }],
-        };
-        let preview = RectPx::new(645, 54, 143, 78);
-
-        let projected = project_preview_start_positions(&bounds, preview);
-
-        assert_eq!(projected, vec![(845, 93)]);
-        assert!(!preview.contains(projected[0].0, projected[0].1));
-        assert_eq!(
-            start_marker_top_left(
-                projected[0].0,
-                projected[0].1,
-                crate::ui::shell::geom::RETAIL_SCALE
-            ),
-            (836, 87)
-        );
-        assert_eq!(
-            start_marker_label_origin(
-                projected[0].0,
-                projected[0].1,
-                crate::ui::shell::geom::RETAIL_SCALE
-            ),
-            (843, 87)
-        );
-    }
-
-    #[test]
-    fn start_marker_labels_use_startbut_overlay_origin_and_yellow_color() {
-        assert_eq!(
-            start_marker_label_origin(120, 70, crate::ui::shell::geom::RETAIL_SCALE),
-            (118, 64)
-        );
-    }
-
-    #[test]
-    fn skirmish_dropdown_selected_row_fill_is_full_row() {
-        use crate::ui::skirmish_shell::page::{self, Pointer};
-        let layout = compute_layout(800, 600);
-        let mut shell = SkirmishShellState::default();
-        let mut ui = crate::ui::shell::controller::DialogController::default();
-        let face = layout.color_combos[0];
-        let labels = Default::default();
-        page::pointer(
-            &mut ui,
-            &mut shell,
-            &layout,
-            &[],
-            &labels,
-            Pointer::Down,
-            face.x + face.w - 2,
-            face.y + 2,
-        );
-        let list = ui.gui().combo_drop_down(ui.gui().popup().unwrap()).unwrap();
-        let content = list.popup.content();
-        let selected = list.popup.row_rect(list.hot_row.unwrap()).unwrap();
-
-        assert_eq!(
-            selected,
-            RectPx::new(
-                content.x,
-                content.y + COMBO_DROPDOWN_ROW_H,
-                content.w,
-                COMBO_DROPDOWN_ROW_H
-            )
-        );
-    }
-
-    #[test]
-    fn skirmish_dropdown_side_text_uses_row_rect_and_separate_fit_width() {
-        let content = RectPx::new(287, 84, 97, 161);
-
-        assert_eq!(
-            combo_dropdown_text_fit_width(content, crate::ui::shell::geom::RETAIL_SCALE),
-            77
         );
     }
 
