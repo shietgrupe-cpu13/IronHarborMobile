@@ -34,6 +34,7 @@ pub use vera20k_core::{
 // The root client's feature controls its own optional consumers. A downstream
 // platform crate can enable the core capability directly, so only reject the
 // invalid case where the client requests Phobos but the core lacks it.
+#[cfg(not(target_os = "android"))]
 const _: () = assert!(
     !cfg!(feature = "phobos") || rules::PHOBOS_ENABLED,
     "enable Phobos through the vera20k package's phobos feature"

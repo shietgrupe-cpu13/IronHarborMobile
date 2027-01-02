@@ -1469,7 +1469,6 @@ impl App {
                                     digital_display_enabled: phobos_client.digital_display_enabled,
                                     show_placement_preview: phobos_client.show_placement_preview,
                                     #[cfg(feature = "phobos")]
-                                    show_flash_on_selecting: phobos_client.show_flash_on_selecting,
                                     show_power_plant_enhancer_range: phobos_client
                                         .show_power_plant_enhancer_range,
                                     show_weeds_counter: phobos_client.show_weeds_counter,

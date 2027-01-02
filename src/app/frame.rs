@@ -4523,7 +4523,14 @@ impl App {
                 target_arch = "wasm32",
                 target_os = "unknown"
             ));
-        let screenshot_central_rect = shake_central_rect(state, &output.texture);
+        let screenshot_central_rect = shake_central_rect(
+            &state.platform,
+            &state.renderer,
+            state.frontend.chrome.screen(),
+            &state.match_state.match_presentation,
+            &state.settings,
+            &output.texture,
+        );
         // Text drawn in the window (`window_ui`) is not in the frame the
         // screenshot retains: this frame's goes over its copy. A zoomed frame
         // is always copied, being the frame's rect of the window.

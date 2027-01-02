@@ -303,7 +303,6 @@ pub(crate) fn build_identity() -> BuildIdentity {
         phobos: crate::rules::PHOBOS_ENABLED,
         // Every build carries NPatch; the game's data decides whether it plays.
         npatch: true,
-        verax: crate::rules::VERAX_ENABLED,
         target: if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
             "wasm32"
         } else {

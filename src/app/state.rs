@@ -160,30 +160,6 @@ pub(crate) fn reset_scenario_exit_runtime(
     }
 }
 
-impl AppState {
-    /// Camera zoom is a local presentation preference; it is never read by the
-    /// simulation or included in synchronized match commands.
-    pub(crate) fn camera_zoom_limits(&self) -> (f32, f32) {
-        self.platform
-            .game_config
-            .as_ref()
-            .map_or((0.75, 2.0), |config| {
-                (
-                    config.graphics.camera_zoom_min,
-                    config.graphics.camera_zoom_max,
-                )
-            })
-    }
-
-    /// Client presentation preference; the simulation never reads this option.
-    pub(crate) fn translucent_fog_enabled(&self) -> bool {
-        self.platform
-            .game_config
-            .as_ref()
-            .is_some_and(|config| config.graphics.translucent_fog)
-    }
-}
-
 pub(crate) use crate::app::session_types::focus_freeze_from_flags;
 
 /// Is the match frozen because the window is not the foreground? Only the
