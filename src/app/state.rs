@@ -182,6 +182,9 @@ impl AppState {
             .as_ref()
             .is_some_and(|config| config.graphics.translucent_fog)
     }
+}
+
+pub(crate) use crate::app::session_types::focus_freeze_from_flags;
 
 /// Is the match frozen because the window is not the foreground? Only the
 /// configured freeze, and only offline: `Main_Tick` (`0x0055D38D`) sleeps

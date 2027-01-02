@@ -120,9 +120,9 @@ pub(crate) mod new_mod;
 /// The build description's native version metadata (`Phobos.version.h`).
 pub(crate) mod os_clipboard;
 pub(crate) mod persistence;
-pub(crate) mod phobos_version;
 pub(crate) mod presentation;
 pub(crate) mod process_assets;
+pub(crate) use vera20k_app_leaf::app::session_types;
 #[cfg(any(feature = "telemetry-dashboard", feature = "perf"))]
 pub(crate) mod process_stats;
 pub(crate) mod radar_movie;
