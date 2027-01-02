@@ -17,8 +17,8 @@ dependencies {
 val ironHarborVersionName = providers.gradleProperty("ironHarborVersionName").orElse("0.5.5").get()
 // versionCode is a monotonically rising integer that Android compares for
 // upgrades; bump it by hand for every published build.
-val veraVersionCode = 268
-val veraBuildLabel = "B61"
+val veraVersionCode = 314
+val veraBuildLabel = "B105"
 val sideBySideDebug = providers.gradleProperty("ironHarborSideBySideDebug").orNull == "true"
 val releaseStoreFile = System.getenv("ANDROID_RELEASE_STORE_FILE")
 val releaseStorePassword = System.getenv("ANDROID_RELEASE_STORE_PASSWORD")
