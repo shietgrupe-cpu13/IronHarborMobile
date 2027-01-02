@@ -250,7 +250,7 @@ pub fn ensure_skirmish_shell_chrome(
 
     // The player's pictures sit beside VERA.INI.
     let config = wide
-        .then(|| crate::util::config::GameConfig::load().ok())
+        .then(|| crate::util::config::GameConfig::load_with_game(None).ok())
         .flatten();
     let started = Instant::now();
     let ready = shell_art.build_skirmish_chrome(

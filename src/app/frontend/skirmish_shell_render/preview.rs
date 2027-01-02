@@ -484,7 +484,7 @@ pub fn is_random_map_sentinel_entry(entry: &MapMenuEntry) -> bool {
 
 pub fn decode_randmap_preview_from_runtime_file()
 -> Option<crate::map::preview::DecodedPreview> {
-    let config = crate::util::config::GameConfig::load().ok()?;
+    let config = crate::util::config::GameConfig::load_with_game(None).ok()?;
     let preview_path = crate::map::source::random_map_dir(&config.paths.ra2_dir)
         .join(crate::map::skirmish_scenarios::RANDMAP_PREVIEW);
     let bytes = match crate::util::file_system::read(&preview_path) {

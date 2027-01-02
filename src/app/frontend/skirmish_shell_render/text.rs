@@ -604,19 +604,11 @@ pub fn random_map_paint(
         if id != i32::from(RandomMapSetupLayout::PROGRESS_BAR) {
             return None;
         }
-        let outline = progress_outline;
-        Some(match atlas.random_map_progress {
-            Some(shape) => FrameArt::RandomMapProgress {
-                shape,
-                outline,
-                percent: modal.progress_percent,
-            },
-            None => FrameArt::Progress {
-                rgb: outline.unwrap_or(SHELL_LABEL_TEXT_RGB),
-                done: u64::from(modal.progress_percent),
-                total: 100,
-                depth: super::SHELL_DROPDOWN_DEPTH - 0.00014,
-            },
+        Some(FrameArt::Progress {
+            rgb: progress_outline.unwrap_or(SHELL_LABEL_TEXT_RGB),
+            done: u64::from(modal.progress_percent),
+            total: 100,
+            depth: super::SHELL_DROPDOWN_DEPTH - 0.00014,
         })
     };
     let style = GuiStyle {
