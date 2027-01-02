@@ -1291,9 +1291,7 @@ impl SidebarModel {
                         !rules.ares_form()
                             || object.entity_id.is_none_or(|id| {
                                 !building(id)
-                                    || crate::sim::production::object_find_factory(
-                                        sim, rules, id, true, true,
-                                    )
+                                    || sim.object_find_factory(rules, id, true, true)
                                     .is_some()
                             })
                     });
