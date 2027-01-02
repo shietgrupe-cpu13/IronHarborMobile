@@ -1399,6 +1399,12 @@ impl ShellCaptureCheckpoint {
             Self::LoadSavedGame0xB7Steady => movies::MoviesTarget::LoadSavedGame0xB7 {
                 entry_tick: None,
                 check_sidebar: false,
+                browser_box: false,
+            },
+            Self::LoadSavedGame0xB7Box => movies::MoviesTarget::LoadSavedGame0xB7 {
+                entry_tick: None,
+                check_sidebar: false,
+                browser_box: true,
             },
             Self::LoadSavedGame0xB7Entry(tick) => movies::MoviesTarget::LoadSavedGame0xB7 {
                 entry_tick: Some(tick),
@@ -2726,6 +2732,12 @@ impl ShellCaptureSession {
             }
             ShellCaptureCheckpoint::Skirmish0x102GameOptions => {
                 Some(skirmish::SkirmishCapture::game_options())
+            }
+            ShellCaptureCheckpoint::Skirmish0x102SetupsBox => {
+                Some(skirmish::SkirmishCapture::setups().with_browser_box())
+            }
+            ShellCaptureCheckpoint::Skirmish0x102SwitchLayout => {
+                Some(skirmish::SkirmishCapture::switch_layout())
             }
             ShellCaptureCheckpoint::Skirmish0x102Setups => {
                 Some(skirmish::SkirmishCapture::setups())
