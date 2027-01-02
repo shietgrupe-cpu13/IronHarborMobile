@@ -686,20 +686,9 @@ pub fn advance(
                 timeout_notice: false,
             }
         }
-        CooperativeRoundStep::Exit(true) => begin_next_mission(state),
-        CooperativeRoundStep::Exit(false) => finish(state),
-        CooperativeRoundStep::TimedOut => {
-            finish(state);
-            let text = state.csf_text("TXT_SYSTEM_NOT_RESPONDING");
-            crate::app::shell_lan::append_chat(
-                state,
-                crate::ui::lan_shell::LanChatLine {
-                    text: text.encode_utf16().collect(),
-                    color: u32::MAX,
-                },
-            );
-        }
-        CooperativeRoundStep::ContinueInRoom => finish(state),
+        CooperativeRoundStep::TimedOut => CoopRoundOutcome::Finish {
+            timeout_notice: true,
+        },
     }
 }
 

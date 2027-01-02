@@ -43,11 +43,8 @@ pub use live_service::{
     DecodedRelayGrant, decode_external_relay_grant, decode_external_watch_grant,
     relay_ticket_is_watch,
 };
-pub(crate) use live_service::{
-    local_choices_agreed, online_cleanup_pending, online_match_id, relay_pass_lapsed,
-};
-pub(crate) use login::{account_form_layout, login_layout, status_key as login_status_key};
-pub(crate) use service::{
+pub use login::{account_form_layout, login_layout, status_key as login_status_key};
+pub use service::{
     NET_STATUS_LOST, SERVER_STATUS_READY, WolApiStatus, WolHighScoreRecord, WolLadderRecord,
     WolLoginAccepted, WolMatch, WolProvider, WolServer, WolServerList, WolServiceEvent,
     WolServiceRequest,
@@ -1188,23 +1185,12 @@ pub fn wol_welcome_sync(
     )
 }
 
-    /// Mode 0's page: the welcome `0x10E` (`0x00798DE0`), or for the normal
-    /// online visit, which has no welcome, its Custom Match sign-in. The
-    /// flow starts over the empty backdrop, as after the welcome's button.
-    fn open_wol_home(state: &mut AppState) {
-        let Some(visit) = state.frontend.wol.as_mut() else {
-            return;
-        };
-        if visit.modern_ui() {
-            Self::commit_wol_action(state, WolMode::CustomMatch);
-            return;
-        }
-        visit.page = WolPage::Welcome;
-        leaf::open_art(state, WOL_WELCOME_DIALOG);
-        state.frontend.shell_controller.reset_to(WOL_WELCOME_DIALOG);
-        let filled = persona::welcome_texts(state);
-        Self::wol_welcome_sync(state, &filled);
-    }
+/// `0x10E`'s persona texts as its statics show them, by control id.
+pub fn wol_welcome_texts(controller: &DialogController) -> Vec<(u16, String)> {
+    let ids = [0x06EF, 0x06F4, 0x06F5, 0x06F0, 0x06F1, 0x0701, 0x0797];
+    ids.map(|id| (id, leaf::text(controller, WOL_WELCOME_DIALOG, id)))
+        .into()
+}
 
 /// The control the top dialog's pointer holds (`SetCapture`), by id.
 pub fn wol_held(controller: &DialogController) -> Option<u16> {
@@ -1224,38 +1210,28 @@ pub fn wol_box_owns_input(wol: Option<&WolVisit>) -> bool {
     wol.is_some_and(|visit| visit.message().is_some() || visit.waiting())
 }
 
-    /// The pointer on the box over the page, else on the welcome. Owner-draw
-    /// buttons play GUIMainButtonSound on the press (`0x00613667..0x00613771`).
-    fn wol_box_or_welcome_pointer(state: &mut AppState, at: leaf::Pointer) {
-        let open = state
-            .frontend
-            .wol
-            .as_ref()
-            .and_then(|visit| match visit.message() {
-                Some(message) => Some(Some(message.clone())),
-                // A hidden wait box takes no pointer.
-                None if visit.waiting() => Some(
-                    visit
-                        .wait_box()
-                        .filter(|wait| wait.shown)
-                        .map(|wait| wait.shell_box.clone()),
-                ),
-                None => None,
-            });
-        if let Some(open) = open {
-            let top = state.frontend.shell_controller.top_id();
-            if let Some(shell_box) = open.filter(|open| top == Some(open.dialog)) {
-                let parts = shell_layout::shell_box_parts(state, &shell_box);
-                let down = match at {
-                    leaf::Pointer::Move => None,
-                    leaf::Pointer::Down => Some(true),
-                    leaf::Pointer::Up => Some(false),
-                };
-                if let Some(answer) = Self::shell_box_pointer(state, &shell_box, &parts, down)
-                    .and_then(|id| shell_box.answer(id))
-                {
-                    service::box_command(state, answer);
-                }
+/// Start Game Now's `0x130` over Quick Match's backdrop takes the input.
+pub fn wol_quick_match_verify(protocol: Option<&NetworkSetupProtocol>) -> bool {
+    crate::app::shell_network_setup::quick_match(protocol)
+        && crate::app::shell_network_setup::verify(protocol).is_some()
+}
+
+/// VERA's Esc menu (`app::shell_menu`): the boxes, popups and player card
+/// over a page keep Esc.
+pub fn wol_leaves_escape(
+    wol: Option<&WolVisit>,
+    protocol: Option<&NetworkSetupProtocol>,
+) -> bool {
+    if wol_quick_match_verify(protocol) || page::open(wol) {
+        return false;
+    }
+    let Some(visit) = wol else {
+        return false;
+    };
+    !visit.waiting()
+        && match &visit.page {
+            WolPage::Login(login) => {
+                login.policy == crate::ui::wol_login::LoginPolicy::Legacy && login.account.is_none()
             }
             WolPage::Lobby => visit.lobby().is_some_and(|lobby| {
                 lobby.interactive() && lobby.ui.popup.is_none() && lobby.ui.card.is_none()

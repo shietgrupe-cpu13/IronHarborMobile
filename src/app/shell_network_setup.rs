@@ -49,11 +49,26 @@ pub use wol::{
     verify_layout, verify_mismatch_parts, verify_pointer, verify_poll_scroll, verify_sync,
 };
 
-use super::{App, AppState};
-use crate::app::frontend::shell_transition;
-use crate::app::frontend::skirmish_session::SetupProfile;
-use crate::app::match_runtime::session::SessionMode;
-use crate::app::match_runtime::session::{MatchSession, NetworkVacancy};
+use crate::app::PlatformState;
+use crate::app::frontend::frontend_owners::SkirmishAuxOwner;
+use crate::app::frontend::online_owners::{MultiplayerSetupOwner, OnlineRoomPrefsOwner};
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_chrome::ShellChromeOwner;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::frontend::skirmish_session::{MultiplayerShellRuntime, SetupProfile};
+use crate::app::lan_service::LanService;
+use crate::app::maps::Maps;
+use crate::net::live_commands::LiveCommandSession;
+use crate::app::match_runtime::session::{MatchSession, NetworkVacancy, SessionMode};
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::scenario_catalog::ScenarioCatalog;
+use crate::app::shell_lan::{ChatTargets, LanShellRuntime};
+use crate::app::shell_route::ShellRoute;
+use crate::app::shell_wol::WolVisit;
+use crate::app::shell_wol::lobby::WolLobbyGlobals;
+use crate::app::strings::Strings;
 use crate::skirmish_launch::{SkirmishHumanSlot, SkirmishLaunchSession};
 use crate::ui::multiplayer_setup::{MultiplayerSetupState, SetupDialog, SetupFlavor};
 use crate::ui::shell::controller::DialogController;

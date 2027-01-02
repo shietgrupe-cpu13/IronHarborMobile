@@ -174,7 +174,7 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 wgpu = { workspace = true, features = ["webgl"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-winit = { workspace = true, features = ["android-native-activity"] }
+winit = { workspace = true, features = ["android-game-activity"] }
 
 [dev-dependencies]
 # The build identity framing tests also exercise CRLF handling.
