@@ -46,9 +46,8 @@ mod browser_lifecycle;
 pub(crate) mod campaign_defeat;
 pub(crate) mod campaign_victory;
 pub(crate) mod chrono_screen;
-mod cncnet;
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-pub(crate) use cncnet::SpawnAction;
+pub(crate) use external_launch::SpawnAction;
 #[cfg(target_os = "android")]
 pub mod android_input;
 pub(crate) mod commander_feedback;
