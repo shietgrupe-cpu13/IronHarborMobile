@@ -15,7 +15,7 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
-import org.vera20k.app.R
+import org.vera20k.R
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -93,7 +93,6 @@ object IronHarborSettingsDialog {
             hudPrefs.edit()
                 .remove(TouchHudSettings.HUD_POSITIONS)
                 .remove(TouchHudSettings.HUD_SIZES)
-                .remove(TouchHudSettings.HUD_BUTTON_OPACITIES)
                 .apply()
             activity.reloadTouchHud()
             Toast.makeText(activity, "Floating HUD reset to defaults.", Toast.LENGTH_SHORT).show()
