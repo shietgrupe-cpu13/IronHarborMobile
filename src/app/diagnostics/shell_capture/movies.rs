@@ -1234,12 +1234,8 @@ impl MoviesCapture {
                 {
                     if check_sidebar {
                         // Start with the process state a confirmed Abort leaves behind.
-                        state.match_state.match_presentation.modal_latch = false;
-                        let layout =
-                            crate::app::frontend::shell_layout::load_saved_game_layout(state);
-                        set_window_pointer_to_rect_center(state, layout.browser.action);
-                        App::handle_load_saved_game_mouse(state, true);
-                        App::handle_load_saved_game_mouse(state, false);
+                        host.owners_mut().match_state.menus.set_modal_latch(false);
+                        click_load_page_button(host, crate::ui::shell::saved_games::LOAD_BUTTON)?;
                         ensure!(
                             host.owners().persistence.pending_load.is_some(),
                             "Load did not queue the selected save"
