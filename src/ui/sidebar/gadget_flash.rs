@@ -283,7 +283,7 @@ impl SidebarGadgetState {
     /// Waypoint byte (+0x11B3, 4AC700) is never armed in YR, and the PlanMgr
     /// planning mode and the bare Super pointer are separate owners these
     /// Display setters do not cancel.
-    pub(crate) fn disable_selection_modes(&mut self, placement_armed: bool) {
+    pub fn disable_selection_modes(&mut self, placement_armed: bool) {
         if !placement_armed {
             self.repair_mode_on = false;
             self.sell_mode_on = false;
@@ -298,7 +298,7 @@ impl SidebarGadgetState {
     /// (owned-building tracking) above zero, else the mode stays off. Return
     /// whether UnselectAll48DC90 must run (`0x004AC89B`, entry only). The
     /// cursor rows reset by vt+0x48/+0x50 follow from the bytes.
-    pub(crate) fn set_power_mode(
+    pub fn set_power_mode(
         &mut self,
         toggle: bool,
         placement_armed: bool,
@@ -322,7 +322,7 @@ impl SidebarGadgetState {
     /// refused while a placement type is set; TAction46 nulls it first.
     /// SetWaypointMode (4AC756) also clears the beacon byte; VERA has no
     /// owner for the Planning-waypoint mode, so that path does not exist here.
-    pub(crate) fn disable_cursor_modes(&mut self) {
+    pub fn disable_cursor_modes(&mut self) {
         self.disable_selection_modes(false);
         self.power_mode_on = false;
         self.place_beacon_mode_on = false;
@@ -334,6 +334,22 @@ impl SidebarGadgetState {
     pub(crate) fn clear_for_new_scenario(&mut self) {
         self.repair_mode_on = false;
         self.sell_mode_on = false;
+        self.power_mode_on = false;
+    }
+
+    /// Apply a validated `SetPlaceBeaconMode` transition, updating its three
+    /// mode bytes and clearing Power mode.
+    pub fn apply_beacon_mode_transition(&mut self, repair: bool, sell: bool, beacon: bool) {
+        self.repair_mode_on = repair;
+        self.sell_mode_on = sell;
+        self.place_beacon_mode_on = beacon;
+        self.power_mode_on = false;
+    }
+
+    /// Restore saved Repair/Sell cursor modes; Power mode is not persisted.
+    pub fn restore_saved_cursor_modes(&mut self, repair: bool, sell: bool) {
+        self.repair_mode_on = repair;
+        self.sell_mode_on = sell;
         self.power_mode_on = false;
     }
 
