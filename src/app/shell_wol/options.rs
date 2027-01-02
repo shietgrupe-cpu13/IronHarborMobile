@@ -42,11 +42,16 @@ pub struct WolOptionsPage {
     pub sound: Option<([u8; 3], bool)>,
 }
 
-pub(crate) fn layout(state: &AppState) -> WolOptionsLayout {
-    if modern(state) {
-        shell_layout::on(state, |width, height, _| {
-            WolOptionsLayout::modern(width, height)
-        })
+pub fn layout(wol: Option<&WolVisit>, gpu: &GpuContext) -> WolOptionsLayout {
+    if modern(wol) {
+        let (w, h) = shell_layout::shell_screen_size(gpu);
+        let (w, h) = (w as i32, h as i32);
+        let wide = super::wide_pages(wol)
+            .then(|| crate::ui::shell::menu_page::wide_scale(w, h));
+        match wide.flatten() {
+            Some(scale) => WolOptionsLayout::modern_on(w, h, scale).widened(),
+            None => WolOptionsLayout::modern(w, h),
+        }
     } else {
         shell_layout::on(gpu, WolOptionsLayout::new)
     }

@@ -267,12 +267,17 @@ pub fn status_key(controller: &DialogController, dialog: DialogResourceId) -> Op
 }
 
 /// The widgets under `dialog`'s root through the generic painter.
-pub(crate) fn paint(
-    state: &AppState,
+pub fn paint(
+    shell_art: &ShellArt,
+    dialogs: &DialogController,
+    ime: &ImeState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    strings: &Strings,
+    bit_font: &BitFont,
     dialog: DialogResourceId,
     scale: ShellScale,
-) -> gui_paint::GuiPaint {
-    let controller = &state.frontend.shell_controller;
+) -> crate::render::hud_paint::HudPaint {
+    let controller = dialogs;
     match controller.root_in(dialog) {
         Some(root) => gui_paint::paint_gui_children(
             ime,
