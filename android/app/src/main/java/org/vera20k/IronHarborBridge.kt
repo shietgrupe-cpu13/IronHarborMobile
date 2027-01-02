@@ -52,14 +52,6 @@ object IronHarborBridge {
     }
 
     @JvmStatic
-    fun getRenderer(context: Context): String =
-        runCatching { nativeGetRenderer(sharedDataRoot(context).absolutePath) }.getOrDefault("auto")
-
-    @JvmStatic
-    fun setRenderer(context: Context, renderer: String): String =
-        runCatching { nativeSetRenderer(renderer, sharedDataRoot(context).absolutePath) }.getOrDefault("auto")
-
-    @JvmStatic
     fun getAresSetting(context: Context): String =
         runCatching { nativeGetAresSetting(sharedDataRoot(context).absolutePath) }.getOrDefault("Auto")
 
@@ -74,15 +66,6 @@ object IronHarborBridge {
     @JvmStatic
     fun setIniProfile(context: Context, profile: String): String =
         runCatching { nativeSetIniProfile(profile, sharedDataRoot(context).absolutePath) }.getOrDefault("yr")
-
-    @JvmStatic
-    external fun nativeSetGameRoot(gameRoot: String, dataDirectory: String): String
-
-    @JvmStatic
-    external fun nativeGetRenderer(dataDirectory: String): String
-
-    @JvmStatic
-    external fun nativeSetRenderer(renderer: String, dataDirectory: String): String
 
     @JvmStatic
     external fun nativeGetAresSetting(dataDirectory: String): String
