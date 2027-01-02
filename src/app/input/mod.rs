@@ -38,6 +38,8 @@ pub(crate) use vera20k_app_menus::app::input::{
 pub(crate) use vera20k_app_online::app::input::{coop_score, multiplayer_setup};
 
 // Entry-layer input modules
+#[cfg(target_os = "android")]
+pub(crate) mod android_control_mode;
 pub(crate) mod ime;
 pub(crate) mod precedence;
 

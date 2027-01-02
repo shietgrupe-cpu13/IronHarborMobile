@@ -252,6 +252,8 @@ pub mod threat_coefficients;
 /// build; every remaining piece's PR moves its sites and deletes its feature
 /// (issue #5361).
 pub const PHOBOS_ENABLED: bool = cfg!(feature = "phobos");
+pub const VERAX_ENABLED: bool = cfg!(feature = "verax");
+pub const NPBUG_ENABLED: bool = cfg!(feature = "npbug");
 pub mod alpha_image_assets;
 pub mod animation_sequence;
 pub(crate) mod ares_abilities;

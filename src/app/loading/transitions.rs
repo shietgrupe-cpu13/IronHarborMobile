@@ -1403,20 +1403,25 @@ fn configure_loaded_view_and_chrome(
     match_state.messages.reset_chat();
     // Clear_Scene6851F0 -> 534450 resets BeaconManagerClass (53499B).
     // Display Init_Clear4A88C0 clears +11B0..+11B2, not beacon mode +11B4.
-    state.match_state.match_presentation.beacons = Default::default();
-    state
-        .match_state
+    match_state.match_presentation.reset_beacons();
+    match_state.match_presentation.reset_teammate_cursors();
+    match_state
         .match_presentation
-        .sidebar_gadget_state
+        .sidebar_mut()
+        .gadgets_mut()
         .clear_for_new_scenario();
-    state.match_state.input.cancel_minimap_press();
-    state.match_state.input.tactical_mouse.reset_for_new_view();
-    state.match_state.input.keys_held.clear();
-    state.match_state.input.cursor_x = tactical_x as f32 + tactical_width as f32 * 0.5;
-    state.match_state.input.cursor_y = tactical_y as f32 + tactical_height as f32 * 0.5;
-    state.platform.frame_pacer.reset_for_new_world();
-    state
-        .match_state
+    match_state.input.cancel_minimap_press();
+    match_state
+        .input
+        .tactical_mouse_mut()
+        .reset_for_new_view();
+    match_state.input.clear_held_keys();
+    match_state.input.set_cursor_position(
+        tactical_x as f32 + tactical_width as f32 * 0.5,
+        tactical_y as f32 + tactical_height as f32 * 0.5,
+    );
+    platform.frame_pacer.reset_for_new_world();
+    match_state
         .network_quality
         .reset(platform.frame_pacer.total_render_deferrals());
     match_state
@@ -1604,15 +1609,17 @@ fn acknowledge_scenario_startup(
                 Ok(effects) => initial_replay_effects = effects,
                 Err(error) => {
                     log::error!("Replay startup failed: {error:#}");
-                    let message = if matches!(
-                        startup,
-                        crate::app::match_bootstrap::LoadingStartup::AuthoredCampaignReplay { .. }
-                    ) {
-                        crate::i18n::tr("VERA:CampaignReplayUnavailable")
-                    } else {
-                        format!("Replay startup failed: {error:#}")
-                    };
-                    state.frontend.external_launch_error = Some(message);
+                    if !frontend.replays.playing() {
+                        let message = if matches!(
+                            startup,
+                            crate::app::match_bootstrap::LoadingStartup::AuthoredCampaignReplay { .. }
+                        ) {
+                            crate::i18n::tr("VERA:CampaignReplayUnavailable")
+                        } else {
+                            format!("Replay startup failed: {error:#}")
+                        };
+                        external_launch.replace_failure(message);
+                    }
                 }
             }
             // A rejected replay is a frozen inspection view, never a fresh

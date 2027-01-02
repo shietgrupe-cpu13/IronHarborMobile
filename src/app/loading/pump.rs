@@ -2559,8 +2559,8 @@ fn poll_network_load_wait(
         {
             // Retire the held result and its asset lease through the normal
             // failure path before the world can be installed.
-            state.frontend.loading_session = Some(session);
-            let text = state.csf_text("TXT_SYSTEM_NOT_RESPONDING");
+            state.loading.park(session);
+            let text = state.strings.text("TXT_SYSTEM_NOT_RESPONDING");
             return Ok(LoadingPump::Failed(anyhow::anyhow!(text)));
         }
         let LoadingStage::AwaitingPeers { result, .. } = session.stage else {
@@ -3707,16 +3707,18 @@ fn fail_loading_with(
         notify,
     );
     let campaign_room = state.match_state.session.campaign_room().is_some();
-    let campaign_replay = state
-        .frontend
-        .loading_session
-        .as_ref()
-        .is_some_and(|loading| {
-            matches!(
-                loading.stage.startup(),
-                LoadingStartup::AuthoredCampaignReplay { .. }
-            )
-        });
+    let is_replay_load = state.loading.attempt().is_some_and(|loading| {
+        matches!(
+            loading.stage.startup(),
+            LoadingStartup::Replay { .. } | LoadingStartup::AuthoredCampaignReplay { .. }
+        )
+    });
+    let campaign_replay = state.loading.attempt().is_some_and(|loading| {
+        matches!(
+            loading.stage.startup(),
+            LoadingStartup::AuthoredCampaignReplay { .. }
+        )
+    });
     let campaign_notice = if campaign_room {
         Some("VERA:CampaignRoomUnavailable")
     } else if campaign_replay {
@@ -3774,7 +3776,17 @@ fn fail_loading_with(
                 .map(crate::i18n::tr)
                 .or_else(|| failed_load_notice(policy, &err))
         {
-            crate::app::App::open_shell_notice(state, text);
+            crate::app::shell_main_menu::open_shell_notice(
+                &state.platform.window,
+                &state.renderer,
+                &mut state.shell_art,
+                &mut state.frontend.main_menu,
+                &mut state.dialogs,
+                &state.process_assets,
+                &state.strings,
+                &state.settings,
+                text,
+            );
         }
     } else if policy == LoadingFailurePolicy::ReportNativeFailure {
         state.frontend.chrome.set_screen(GameScreen::MissionResult {

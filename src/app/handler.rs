@@ -1745,13 +1745,29 @@ impl ApplicationHandler for App {
             for input in super::android_input::drain() {
                 let input = match input {
                     super::android_input::Input::ControlGroup { slot, held } => {
-                        if let Some(state) = self.state.as_mut() {
-                            super::input::dispatch::handle_android_hud_control_group(
-                                state, slot, held,
-                            );
-                            state.platform.window.request_redraw();
+                        let digit = if slot == 0 { 0 } else if slot <= 9 { slot } else { continue };
+                        let physical = match digit {
+                            0 => KeyCode::Digit0,
+                            1 => KeyCode::Digit1,
+                            2 => KeyCode::Digit2,
+                            3 => KeyCode::Digit3,
+                            4 => KeyCode::Digit4,
+                            5 => KeyCode::Digit5,
+                            6 => KeyCode::Digit6,
+                            7 => KeyCode::Digit7,
+                            8 => KeyCode::Digit8,
+                            9 => KeyCode::Digit9,
+                            _ => continue,
+                        };
+                        super::android_input::Input::Key {
+                            physical: PhysicalKey::Code(physical),
+                            logical: winit::keyboard::Key::Character(digit.to_string().into()),
+                            state: if held {
+                                winit::event::ElementState::Pressed
+                            } else {
+                                winit::event::ElementState::Released
+                            },
                         }
-                        continue;
                     }
                     super::android_input::Input::CameraZoomLimits { minimum, maximum } => {
                         if let Some(state) = self.state.as_mut() {
@@ -1759,7 +1775,6 @@ impl ApplicationHandler for App {
                                 config.graphics.camera_zoom_min = minimum;
                                 config.graphics.camera_zoom_max = maximum;
                             }
-                            super::input::camera::apply_camera_zoom_limits(state, minimum, maximum);
                             state.platform.window.request_redraw();
                         }
                         continue;
