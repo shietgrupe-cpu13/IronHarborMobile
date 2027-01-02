@@ -290,6 +290,8 @@ pub enum LauncherButton {
     InGameKeyboard,
     /// Open Themes, including music selection and the volume sliders.
     InGameSound,
+    /// Open the host app's Iron Harbor settings dialog.
+    IronHarborSettings,
     /// Link from the in-game General page to Experimental settings.
     InGameExperimental,
 }
@@ -1877,6 +1879,8 @@ pub enum LauncherOptionsEvent {
     /// (`app::input::pause_menu`).
     InGameKeyboardRequested,
     InGameSoundRequested,
+    /// Android host settings requested from the in-game Options page.
+    IronHarborSettingsRequested,
     /// Edit Layout, which the in-game menu routes the same way: it closes and
     /// the layout edit mode starts.
     EditLayoutRequested,

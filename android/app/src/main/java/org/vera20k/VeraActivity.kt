@@ -163,6 +163,17 @@ class VeraActivity : NativeActivity() {
     /** JNI: display cutout top inset in physical window pixels. */
     fun displayInsetTop(): Int = displayInsetTop
 
+    /** The in-game Options entry opens the Android settings child above the game. */
+    fun openIronHarborSettings() = runOnUiThread {
+        if (!isFinishing && !isDestroyed) IronHarborSettingsDialog.show(this)
+    }
+
+    fun reloadTouchHud() = runOnUiThread { touchHud?.reloadSettings() }
+
+    fun openTouchHudEditor() = runOnUiThread { touchHud?.openLayoutEditor() }
+
+    fun toggleManualKeyboard() = runOnUiThread { showGameTextInput() }
+
     private fun applyGameplayWindowMode() {
         GameImmersiveMode.apply(window, immersiveFullscreen)
     }

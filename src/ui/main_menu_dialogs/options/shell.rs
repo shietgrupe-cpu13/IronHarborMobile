@@ -397,6 +397,12 @@ fn game_controls(
         }
         out.push((Control::Setting(setting), px(dlu_rect(x, y, w, h))));
     }
+    if cfg!(target_os = "android") {
+        out.push((
+            Control::Button(LauncherButton::IronHarborSettings),
+            px(dlu_rect(61, 252, 180, 18)),
+        ));
+    }
 }
 
 /// These preferences have one value for the player, with the same visibility
@@ -806,6 +812,7 @@ impl LauncherOptionsLayout {
             LauncherButton::CheckForUpdates
             | LauncherButton::EditLayout
             | LauncherButton::SetWindowSize
+            | LauncherButton::IronHarborSettings
             | LauncherButton::InGameExperimental => true,
             _ => false,
         }
@@ -1462,6 +1469,7 @@ impl OptionsDialogState {
             }
             LauncherButton::InGameSound if layout.has_match_tabs() => "GUI:Sound",
             LauncherButton::InGameSound => "VERA:Themes",
+            LauncherButton::IronHarborSettings => "IronHarbor Settings",
             LauncherButton::InGameExperimental => Category::Experimental.heading(),
         })
     }
@@ -1766,6 +1774,9 @@ impl OptionsDialogState {
                 IN_GAME_KEYBOARD_HELP
             }
             LauncherButton::InGameSound => "VERA:ThemesHelp",
+            LauncherButton::IronHarborSettings => {
+                return Cow::Borrowed("Open IronHarbor touch, storage, graphics, and diagnostics settings");
+            }
             LauncherButton::InGameExperimental => return Category::Experimental.help(),
             LauncherButton::Exit(LauncherParentResult::Keyboard) => COLUMN[0].tooltip_key,
             LauncherButton::Exit(LauncherParentResult::Back | LauncherParentResult::Terminal) => {
@@ -2105,6 +2116,9 @@ impl OptionsDialogState {
             LauncherButton::SetWindowSize => LauncherOptionsEvent::SetWindowSizeRequested,
             LauncherButton::InGameKeyboard => LauncherOptionsEvent::InGameKeyboardRequested,
             LauncherButton::InGameSound => LauncherOptionsEvent::InGameSoundRequested,
+            LauncherButton::IronHarborSettings => {
+                LauncherOptionsEvent::IronHarborSettingsRequested
+            }
             LauncherButton::InGameExperimental => {
                 return self.select_category(Category::Experimental);
             }

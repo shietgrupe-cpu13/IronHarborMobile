@@ -29,6 +29,7 @@ use winit::platform::android::EventLoopBuilderExtAndroid;
 
 mod map_picture;
 mod touch_hud;
+mod ironharbor_jni;
 
 /// Run `f` with the activity this process belongs to.
 ///
@@ -66,6 +67,17 @@ fn mappic_start() -> bool {
         started
     })
     .unwrap_or(false)
+}
+
+fn open_ironharbor_settings() {
+    with_activity(|env, activity| {
+        if env
+            .call_method(activity, "openIronHarborSettings", "()V", &[])
+            .is_err()
+        {
+            let _ = env.exception_clear();
+        }
+    });
 }
 
 /// Display-inset hook for `vera20k::util::display_insets`.
@@ -1153,6 +1165,7 @@ fn android_main(app: AndroidApp) {
     // winit's Android backend has no IME text events (winit#4736 adds them), so
     // the engine reads the activity's GameTextInput buffer through these hooks.
     let _ = ACTIVITY.set(app.clone());
+    vera20k::util::ironharbor_settings::install(open_ironharbor_settings);
     vera20k::util::android_ime::install(vera20k::util::android_ime::Hooks {
         show: ime_show,
         hide: ime_hide,

@@ -97,6 +97,18 @@ internal class TouchHudOverlay(
 
     fun releaseHeldKeys() = heldKeys.releaseAll()
 
+    fun reloadSettings() {
+        if (windowManager == null) return
+        detach()
+        attach()
+    }
+
+    fun openLayoutEditor() {
+        if (windowManager == null) return
+        editing = true
+        populate()
+    }
+
     private fun populate() {
         val manager = windowManager ?: return
         heldKeys.releaseAll()

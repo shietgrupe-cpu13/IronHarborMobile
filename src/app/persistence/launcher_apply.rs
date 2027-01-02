@@ -132,6 +132,7 @@ pub(crate) fn dispatch_launcher_preview_event(
         // The in-game menu opens these dialogs, and starts the layout edit
         // mode, itself (`app::input::pause_menu`).
         E::InGameKeyboardRequested | E::InGameSoundRequested | E::EditLayoutRequested => {}
+        E::IronHarborSettingsRequested => crate::util::ironharbor_settings::open(),
         // Retail's three boxes apply with the accepted pack and publish
         // nothing. The custom end-game stages are read when a match ends, so
         // a match on screen keeps what it started with; the clip layer reads

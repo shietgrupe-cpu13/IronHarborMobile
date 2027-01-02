@@ -338,6 +338,11 @@ pub(super) fn controls(
                     RectPx::new(right, top + 105, 140, 24),
                 );
             }
+            #[cfg(target_os = "android")]
+            row(
+                Control::Button(LauncherButton::IronHarborSettings),
+                RectPx::new(x, 190, 180, 24),
+            );
             // The experimental features, under their master switch.
             heading(&mut row, "VERA:ExperimentalFeaturesHeading", 224);
             check_with_width(&mut row, Check::ExperimentalMaster, x, 250, 420);
