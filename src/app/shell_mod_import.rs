@@ -1669,17 +1669,14 @@ mod tests {
         };
         assert_eq!(append.shell_box().answer(MAKE_OWN), None);
 
-    fn mod_import_failed(state: &mut AppState, error: anyhow::Error) {
-        log::warn!("Mods: import failed: {error:#}");
-        Self::mod_import_notice(state, tr_fill("VERA:ModImportFailed", &[("error", &error)]));
-    }
-
-    fn mod_import_notice(state: &mut AppState, title: String) {
-        let ok = state.csf_label("TXT_OK", "OK");
-        Self::show_import_box(
-            state,
-            import_box(ShellBox::notice(title, ok), false),
-            Dialog::Notice,
-        );
+        let root = std::env::temp_dir().join(format!("vera-add-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Part")).unwrap();
+        std::fs::write(root.join("Part/rulesmd.ini"), b"[General]\n").unwrap();
+        let mut chosen = Selection::new();
+        chosen.add([root.join("Part")]);
+        assert!(chosen.previewing(), "{:?}", chosen.error);
+        assert_eq!(chosen.shell_box().answer(MAKE_OWN), None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
