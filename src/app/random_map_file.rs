@@ -230,7 +230,7 @@ pub(crate) fn generate_from_game(
 /// play, the mod from VERA.INI unless `--mod` or `--no-mod` chooses. The
 /// file is written beside `output` first and then renamed over it, so no
 /// reader sees part of one.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) fn run_desktop(
     input: &str,
     output: &std::path::Path,

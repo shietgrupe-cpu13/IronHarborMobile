@@ -3970,8 +3970,20 @@ fn wide_loading_picture(
         Some(folder) => folder,
         None if assets.from_mod_folder(art) => return None,
         None => {
-            let config = crate::util::config::GameConfig::load().ok()?;
-            config.paths.settings_dir().to_path_buf()
+            // Native Android's launcher owns the settings directory. A
+            // missing mod backdrop has no user-folder fallback here.
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                crate::util::config::GameConfig::load()
+                    .ok()?
+                    .paths
+                    .settings_dir()
+                    .to_path_buf()
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                return None;
+            }
         }
     };
     crate::render::movie_backdrop::MovieBackdrop::loading(

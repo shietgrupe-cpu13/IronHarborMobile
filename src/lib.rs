@@ -31,11 +31,11 @@ pub use vera20k_core::{
     util,
 };
 
-// Cargo unifies dependency features across a workspace. Refuse a client built
-// without its Phobos consumers when another package enables the core
-// capability; the capability is enabled through the client package.
+// The root client's feature controls its own optional consumers. A downstream
+// platform crate can enable the core capability directly, so only reject the
+// invalid case where the client requests Phobos but the core lacks it.
 const _: () = assert!(
-    cfg!(feature = "phobos") == rules::PHOBOS_ENABLED,
+    !cfg!(feature = "phobos") || rules::PHOBOS_ENABLED,
     "enable Phobos through the vera20k package's phobos feature"
 );
 // VERA20K's own VeraX capability; NPatch has no build boundary because every

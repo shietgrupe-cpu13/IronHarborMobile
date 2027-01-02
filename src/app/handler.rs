@@ -1738,15 +1738,20 @@ impl ApplicationHandler for App {
         pump_android_pointer(self, _event_loop);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+    /// The activity's pointer and HUD wakes. Route queued UI input through the
+    /// same window-event path as native keyboard and IME input.
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
         #[cfg(target_os = "android")]
         {
             use winit::event::{DeviceId, Ime, WindowEvent};
+            pump_android_pointer(self, event_loop);
             for input in super::android_input::drain() {
                 let input = match input {
                     super::android_input::Input::ControlGroup { slot, held } => {
-                        let digit = if slot == 0 { 0 } else if slot <= 9 { slot } else { continue };
-                        let physical = match digit {
+                        if slot > 9 {
+                            continue;
+                        }
+                        let physical = match slot {
                             0 => KeyCode::Digit0,
                             1 => KeyCode::Digit1,
                             2 => KeyCode::Digit2,
@@ -1761,20 +1766,16 @@ impl ApplicationHandler for App {
                         };
                         super::android_input::Input::Key {
                             physical: PhysicalKey::Code(physical),
-                            logical: winit::keyboard::Key::Character(digit.to_string().into()),
+                            logical: winit::keyboard::Key::Character(slot.to_string().into()),
                             state: if held {
-                                winit::event::ElementState::Pressed
+                                ElementState::Pressed
                             } else {
-                                winit::event::ElementState::Released
+                                ElementState::Released
                             },
                         }
                     }
-                    super::android_input::Input::CameraZoomLimits { minimum, maximum } => {
-                        if let Some(state) = self.state.as_mut() {
-                            if let Some(config) = state.platform.game_config.as_mut() {
-                                config.graphics.camera_zoom_min = minimum;
-                                config.graphics.camera_zoom_max = maximum;
-                            }
+                    super::android_input::Input::CameraZoomLimits { .. } => {
+                        if let Some(state) = self.state.as_ref() {
                             state.platform.window.request_redraw();
                         }
                         continue;
@@ -1799,10 +1800,13 @@ impl ApplicationHandler for App {
                     super::android_input::Input::ControlGroup { .. }
                     | super::android_input::Input::CameraZoomLimits { .. } => continue,
                 };
-                self.window_event(_event_loop, window_id, event);
+                self.window_event(event_loop, window_id, event);
             }
         }
+        #[cfg(not(target_os = "android"))]
+        let _ = event_loop;
     }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         crate::util::observability::main_turn();
         // Also while the game still starts: it can have been away by then.
