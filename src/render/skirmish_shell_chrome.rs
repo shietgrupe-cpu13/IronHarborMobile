@@ -133,7 +133,7 @@ pub type SkirmishShellChromeEntry = ChromeAtlasEntry;
 
 /// Whether a cached shell atlas contains the requested Ares country flags.
 /// Filename case and declaration order do not change which files it packs.
-pub(crate) fn same_country_flag_files(cached: &[String], requested: &[String]) -> bool {
+pub fn same_country_flag_files(cached: &[String], requested: &[String]) -> bool {
     cached.len() == requested.len()
         && cached.iter().all(|name| {
             requested
