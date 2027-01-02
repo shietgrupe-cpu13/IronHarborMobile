@@ -2,7 +2,6 @@
 //! under `app/`. GPU initialization remains deferred to `resumed()`.
 
 use crate::util::time::Instant;
-use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -39,19 +38,33 @@ use crate::ui::game_screen::GameScreen;
 use crate::ui::sidebar::SidebarChromeLayoutSpec;
 use crate::util::config::GameConfig;
 
-pub mod app_bundle;
-pub(crate) mod audio_runtime;
+pub use vera20k_app_leaf::app::app_bundle;
+pub(crate) use vera20k_app_leaf::app::audio_runtime;
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
 mod browser_lifecycle;
+#[cfg(any(
+    all(test, tests_app),
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+pub(crate) mod browser_local_house;
 pub(crate) mod campaign_defeat;
+pub mod content_decoder;
 pub(crate) mod campaign_victory;
-pub(crate) mod chrono_screen;
+pub(crate) use vera20k_app_frontend::app::campaign_victory_plan;
+pub(crate) use vera20k_app_leaf::app::cheat_panel;
+pub(crate) use vera20k_app_leaf::app::cheat_rpc;
+pub(crate) use vera20k_app_input::app::cheat_panel_runtime;
+pub(crate) use vera20k_app_presentation::app::chrono_screen;
+#[cfg(any(
+    target_os = "android",
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+pub(crate) use vera20k_app_presentation::app::mobile_hud;
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) use external_launch::SpawnAction;
-#[cfg(target_os = "android")]
-pub mod android_input;
-pub(crate) mod commander_feedback;
-mod cooperative_round;
+pub(crate) use vera20k_app_presentation::app::commander_feedback;
+pub(crate) use vera20k_app_leaf::app::config;
+pub(crate) use vera20k_app_online::app::cooperative_round;
 #[cfg(feature = "debug-tools")]
 pub(crate) use vera20k_app_input::app::debug_tools;
 mod device_loss;
@@ -82,6 +95,9 @@ pub(crate) mod in_game_dispatch;
 pub(crate) mod input;
 pub(crate) mod input_driver;
 
+#[cfg(target_os = "android")]
+pub mod android_input;
+
 /// Android's hardware pointing-device bridge (the JNI entry point in the
 /// `vera20k-android` cdylib).
 #[cfg(target_os = "android")]
@@ -107,25 +123,29 @@ pub use vera20k_app_match::app::match_bootstrap;
 pub(crate) use vera20k_app_match::app::match_diagnostics;
 pub(crate) use vera20k_app_match::app::match_protocol;
 pub(crate) mod match_runtime;
-pub(crate) mod mod_additions;
-pub(crate) mod mod_files;
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-mod mod_import_picker;
-pub(crate) mod mods;
-pub(crate) mod movie_playback;
-pub(crate) mod movie_subtitles;
+pub(crate) mod menus_driver;
+pub(crate) use vera20k_app_leaf::app::mod_additions;
+pub(crate) use vera20k_app_leaf::app::mods;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub(crate) use vera20k_app_leaf::app::mod_import_picker;
+pub(crate) use vera20k_app_leaf::app::movie_playback;
+pub(crate) use vera20k_app_leaf::app::movie_subtitles;
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 mod network_goodbye;
-pub(crate) mod new_mod;
-/// The build description's native version metadata (`Phobos.version.h`).
-pub(crate) mod os_clipboard;
+pub(crate) mod online_driver;
+pub(crate) use vera20k_app_leaf::app::outcome_banner_art;
 pub(crate) mod persistence;
-pub(crate) mod presentation;
-pub(crate) mod process_assets;
+pub(crate) use vera20k_app_presentation::app::presentation;
+mod redraw_policy;
 pub(crate) use vera20k_app_leaf::app::session_types;
-#[cfg(any(feature = "telemetry-dashboard", feature = "perf"))]
-pub(crate) mod process_stats;
-pub(crate) mod radar_movie;
+pub(crate) use vera20k_app_leaf::app::process_assets;
+#[cfg(all(test, tests_app_leaf_host))]
+mod process_assets_session_tests;
+pub(crate) use vera20k_app_leaf::app::process_exit;
+use vera20k_app_leaf::app::process_random;
+#[cfg(feature = "telemetry-dashboard")]
+pub(crate) use vera20k_app_leaf::app::process_stats;
+pub(crate) use vera20k_app_presentation::app::radar_movie;
 pub(crate) mod random_map_file;
 #[cfg(all(test, tests_app))]
 mod random_map_lifecycle_tests;
@@ -208,11 +228,10 @@ use vera20k_app_leaf::app::window_icon;
 /// Main window title. The single-instance gate finds a running copy's window by
 /// this exact title, so `main` hands the same constant to
 /// `util::single_instance::acquire`.
-pub const WINDOW_TITLE: &str = match (crate::rules::PHOBOS_ENABLED, crate::rules::NPBUG_ENABLED) {
-    (true, false) => "VERA20K [Phobos]",
-    (false, false) => "VERA20K",
-    (true, true) => "VERA20K [Phobos+NPBug]",
-    (false, true) => "VERA20K [NPBug]",
+pub const WINDOW_TITLE: &str = if crate::rules::PHOBOS_ENABLED {
+    "VERA20K [Phobos]"
+} else {
+    "VERA20K"
 };
 
 /// Identity stamp shared by the status screen and the telemetry capture. Not a
@@ -480,8 +499,6 @@ impl App {
     /// when it ends (docs/en/sim-thread.md).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_sim_wake(&mut self, proxy: winit::event_loop::EventLoopProxy<()>) {
-        #[cfg(target_os = "android")]
-        android_input::install_proxy(proxy.clone());
         self.sim_wake = Some(proxy);
     }
 

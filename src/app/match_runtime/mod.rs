@@ -9,25 +9,16 @@ pub(crate) use vera20k_app_match::app::match_runtime::{
 };
 
 mod frame_effects;
-pub(crate) mod frame_pacer;
-pub(crate) mod narrative_sync;
-pub(crate) mod network_failure;
-pub(crate) mod network_match;
-pub(crate) mod network_quality;
-pub(crate) mod redraw_gate;
-pub(crate) mod scenario_exit;
-pub(crate) mod scenario_pause;
-pub(crate) mod session;
-pub(crate) mod sim_host;
-pub(crate) mod sim_tick;
-pub(crate) mod sound_dispatch;
+pub(crate) mod narrative_driver;
+pub(crate) use vera20k_app_menus::app::match_runtime::network_failure;
+pub(crate) mod network_match_driver;
+pub(crate) use vera20k_app_leaf::app::match_runtime::{frame_pacer, redraw_gate};
+pub(crate) mod sim_tick_driver;
 pub(crate) mod state;
 pub(crate) use vera20k_app_input::app::match_runtime::{super_selection, watching};
 
 pub(crate) mod restore;
-pub(crate) mod stage_result;
-pub(crate) mod startup;
-pub(crate) mod watching;
+pub(crate) use vera20k_app_online::app::match_runtime::stage_result;
 
 #[cfg(feature = "telemetry-dashboard")]
 pub use vera20k_app_leaf::app::match_runtime::telemetry;
